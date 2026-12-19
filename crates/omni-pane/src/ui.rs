@@ -6,6 +6,35 @@ use gpui_component::{
 };
 
 impl Workspace {
+    /// Animated equalizer bars shown in a tab's label while its audio plays;
+    /// the repeated animation proves liveness (a static glyph would not).
+    fn render_playing_bars(cx: &App) -> AnyElement {
+        let accent = cx.theme().accent;
+        div()
+            .flex()
+            .items_end()
+            .h(px(12.))
+            .w(px(9.))
+            .gap(px(1.))
+            .with_animation(
+                "audio-playing-bars",
+                Animation::new(Duration::from_millis(900)).repeat(),
+                move |el, delta| {
+                    let bar = |offset: f32| {
+                        let bounce =
+                            0.5 + 0.5 * (2.0 * std::f32::consts::PI * (delta + offset)).sin();
+                        div()
+                            .w(px(2.))
+                            .h(px(3. + 8.0 * bounce))
+                            .rounded_full()
+                            .bg(accent)
+                    };
+                    el.child(bar(0.0)).child(bar(0.33)).child(bar(0.66))
+                },
+            )
+            .into_any_element()
+    }
+
     fn tab_visual(&self, id: Id, cx: &App) -> (IconName, String, bool, bool) {
         let title = self.title(id, cx);
         let dirty = self.dirty(id);
@@ -60,6 +89,8 @@ impl Workspace {
             let active = pane.active == id;
             let (icon, title, pinned, dirty) = self.tab_visual(id, cx);
             let is_source = dragging_tab == Some(id);
+            let audio_playing =
+                matches!(self.views.get(&id), Some(View::Audio(v)) if v.read(cx).is_playing());
             let tab = div()
                 .id(("tab", id))
                 .h(px(30.))
@@ -71,7 +102,9 @@ impl Workspace {
                 .flex_shrink_0()
                 .border_r_1()
                 .border_color(cx.theme().border)
-                .when(dragging_tab.is_none(), |d| {
+                // Skip the hover tint on a playing audio tab: the accent
+                // background would hide its accent playing indicator.
+                .when(dragging_tab.is_none() && !audio_playing, |d| {
                     d.hover(|d| d.bg(cx.theme().accent))
                 })
                 .when(active, |d| {
@@ -87,6 +120,7 @@ impl Workspace {
                     title,
                     if dirty { " •" } else { "" }
                 ))
+                .when(audio_playing, |d| d.child(Self::render_playing_bars(cx)))
                 .child(
                     div()
                         .id(("close", id))
@@ -120,6 +154,7 @@ impl Workspace {
             Some(View::Image(view)) => view.clone().into_any_element(),
             Some(View::Pdf(view)) => view.clone().into_any_element(),
             Some(View::Sheet(view)) => view.clone().into_any_element(),
+            Some(View::Audio(view)) => view.clone().into_any_element(),
             Some(View::Large(view)) => view.clone().into_any_element(),
             Some(View::Error(error)) => div().p_4().child(error.clone()).into_any_element(),
             None => div().into_any_element(),
@@ -301,6 +336,7 @@ impl Render for Workspace {
                 Some(View::Image(view)) => view.read(cx).metadata(),
                 Some(View::Pdf(view)) => view.read(cx).metadata(),
                 Some(View::Sheet(view)) => view.read(cx).metadata(),
+                Some(View::Audio(view)) => view.read(cx).metadata(),
                 Some(View::Large(view)) => view.read(cx).metadata(),
                 _ => Vec::new(),
             }

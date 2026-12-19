@@ -11,6 +11,7 @@ pub enum ViewerKind {
     Image,
     Pdf,
     Sheet,
+    Audio,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -230,6 +231,14 @@ pub enum MediaState {
         #[serde(default)]
         sheet: u32,
     },
+    Audio {
+        /// Last playback position; clamped to the decoded duration when the viewer loads.
+        #[serde(default)]
+        position_ms: u64,
+        /// Playback rate; clamped to `MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED` when used.
+        #[serde(default = "default_audio_speed")]
+        speed: f32,
+    },
 }
 
 impl Default for MediaState {
@@ -238,6 +247,55 @@ impl Default for MediaState {
             zoom: ZoomState::default(),
         }
     }
+}
+
+/// Serde default for `MediaState::Audio::speed` (a plain `#[serde(default)]`
+/// would deserialize a missing field as `0.0`, which is not a valid rate).
+fn default_audio_speed() -> f32 {
+    1.0
+}
+
+/// Playback rates the transport cycles through, slowest first.
+pub const AUDIO_SPEEDS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+pub const MIN_AUDIO_SPEED: f32 = 0.5;
+pub const MAX_AUDIO_SPEED: f32 = 2.0;
+
+/// Returns the current speed clamped to a valid playback rate; invalid values
+/// (NaN, out of range) fall back to 1×.
+pub fn clamp_audio_speed(speed: f32) -> f32 {
+    if speed.is_finite() && (MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED).contains(&speed) {
+        speed
+    } else {
+        1.0
+    }
+}
+
+/// Next rate in `AUDIO_SPEEDS`, cycling from 2× back to 0.5×.
+pub fn next_audio_speed(current: f32) -> f32 {
+    let current = clamp_audio_speed(current);
+    let index = AUDIO_SPEEDS.iter().position(|&s| s >= current).unwrap_or(0);
+    AUDIO_SPEEDS[(index + 1) % AUDIO_SPEEDS.len()]
+}
+
+/// Formats milliseconds as `m:ss` (or `h:mm:ss` at or above one hour).
+pub fn format_audio_time(ms: u64) -> String {
+    let total_seconds = ms / 1000;
+    let seconds = total_seconds % 60;
+    let minutes = (total_seconds / 60) % 60;
+    let hours = total_seconds / 3600;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// Clamps a stored playback position into the decoded duration.
+pub fn clamp_audio_position(position_ms: u64, duration_ms: u64) -> u64 {
+    if duration_ms == 0 {
+        return 0;
+    }
+    position_ms.min(duration_ms)
 }
 
 impl MediaState {
@@ -251,6 +309,10 @@ impl MediaState {
                 page: 0,
             },
             ViewerKind::Sheet => Self::Sheet { sheet: 0 },
+            ViewerKind::Audio => Self::Audio {
+                position_ms: 0,
+                speed: 1.0,
+            },
         }
     }
 
@@ -259,15 +321,20 @@ impl MediaState {
             Self::Image { .. } => ViewerKind::Image,
             Self::Pdf { .. } => ViewerKind::Pdf,
             Self::Sheet { .. } => ViewerKind::Sheet,
+            Self::Audio { .. } => ViewerKind::Audio,
         }
     }
 
     pub fn is_valid(&self) -> bool {
         match self {
             // Any sheet index is structurally valid; stale indices are clamped to
-            // the workbook's sheet count when the viewer loads.
+            // the workbook's sheet count when the viewer loads. Any audio position
+            // is valid too; stale positions are clamped to the duration on load.
             Self::Image { zoom } | Self::Pdf { zoom, .. } => zoom.is_valid(),
             Self::Sheet { .. } => true,
+            Self::Audio { speed, .. } => {
+                speed.is_finite() && (MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED).contains(speed)
+            }
         }
     }
 }
@@ -337,6 +404,74 @@ pub fn spreadsheet_format_from_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Audio file label used by the inspector, from the extension only.
+pub fn audio_format_from_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("wav") {
+        Some("WAV")
+    } else if ext.eq_ignore_ascii_case("mp3") {
+        Some("MP3")
+    } else if ext.eq_ignore_ascii_case("flac") {
+        Some("FLAC")
+    } else if ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga") {
+        Some("OGG")
+    } else if ext.eq_ignore_ascii_case("opus") {
+        Some("OPUS")
+    } else if ext.eq_ignore_ascii_case("m4a") {
+        Some("M4A")
+    } else if ext.eq_ignore_ascii_case("aac") {
+        Some("AAC")
+    } else {
+        None
+    }
+}
+
+/// `infer` reports specific audio types (matched before any generic container
+/// rule); this list is its full v1 audio mime set. `video/mp4` stays
+/// unclassified so generic MPEG-4 video does not open the audio viewer.
+fn is_audio_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "audio/mpeg"
+            | "audio/x-wav"
+            | "audio/x-flac"
+            | "audio/ogg"
+            | "audio/opus"
+            | "audio/m4a"
+            | "audio/aac"
+    )
+}
+
+/// Classify an audio format label from `infer` audio mimes first (content wins
+/// over misnamed extensions), falling back to the extension when bytes are
+/// unavailable or unrecognized.
+pub fn detect_audio_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<&'static str> {
+    let ext_format = audio_format_from_extension(path);
+    let Some(buf) = head else {
+        return ext_format;
+    };
+    match infer::get(buf) {
+        Some(ty) => match ty.mime_type() {
+            "audio/mpeg" => Some("MP3"),
+            "audio/x-wav" => Some("WAV"),
+            "audio/x-flac" => Some("FLAC"),
+            "audio/ogg" => Some("OGG"),
+            "audio/opus" => Some("OPUS"),
+            "audio/m4a" => Some("M4A"),
+            "audio/aac" => Some("AAC"),
+            // Known non-audio types (PDF, images, video, archives, etc.) keep
+            // existing behavior instead of trusting the extension.
+            _ => None,
+        },
+        None => ext_format,
+    }
+}
+
+pub fn detect_audio_format(path: &Path) -> Option<&'static str> {
+    let head = read_magic_head(path).ok()?;
+    detect_audio_format_from_bytes(path, head.as_deref())
+}
+
 /// `infer` reports specific OOXML/OLE2 spreadsheet types (matched before its
 /// generic zip rule), so xlsx/xlsm/xls bytes win over the extension while
 /// non-spreadsheet zip content (docx, plain archives) stays unclassified.
@@ -374,15 +509,17 @@ pub fn detect_image_format(path: &Path) -> Option<&'static str> {
     detect_image_format_from_bytes(path, head.as_deref())
 }
 
-/// Classify a viewer kind (image vs PDF vs spreadsheet) using `infer` magic-byte
-/// sniffing first so content overrides misnamed extensions, falling back to
-/// extension when bytes are unavailable or unrecognized (so corrupt/missing
-/// files open their error card).
+/// Classify a viewer kind (image vs PDF vs spreadsheet vs audio) using `infer`
+/// magic-byte sniffing first so content overrides misnamed extensions, falling
+/// back to extension when bytes are unavailable or unrecognized (so
+/// corrupt/missing files open their error card).
 pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<ViewerKind> {
     let ext_kind = if is_pdf_extension(path) {
         Some(ViewerKind::Pdf)
     } else if spreadsheet_format_from_extension(path).is_some() {
         Some(ViewerKind::Sheet)
+    } else if audio_format_from_extension(path).is_some() {
+        Some(ViewerKind::Audio)
     } else if format_from_extension(path).is_some() {
         Some(ViewerKind::Image)
     } else {
@@ -394,6 +531,7 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     match infer::get(buf) {
         Some(ty) if ty.mime_type() == "application/pdf" => Some(ViewerKind::Pdf),
         Some(ty) if is_spreadsheet_mime(ty.mime_type()) => Some(ViewerKind::Sheet),
+        Some(ty) if is_audio_mime(ty.mime_type()) => Some(ViewerKind::Audio),
         Some(_) => detect_image_format_from_bytes(path, Some(buf)).map(|_| ViewerKind::Image),
         None => ext_kind,
     }
@@ -722,6 +860,154 @@ mod tests {
         let roundtrip: MediaState =
             serde_json::from_str(&serde_json::to_string(&with_stale_sheet).unwrap()).unwrap();
         assert_eq!(roundtrip, with_stale_sheet);
+    }
+
+    #[test]
+    fn detects_all_v1_audio_formats() {
+        // Hand-built format heads: magic sits at offset 0 for every v1 audio type.
+        const WAV_HEAD: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt ";
+        const MP3_ID3_HEAD: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00";
+        const MP3_FRAME_HEAD: &[u8] = b"\xFF\xFB\x90\x00";
+        const FLAC_HEAD: &[u8] = b"fLaC\x00\x00\x00\x22";
+        const OGG_HEAD: &[u8] = b"OggS\x00\x02\x00\x00";
+        // Ogg page whose first packet header is `OpusHead` at offset 28.
+        const OGG_OPUS_HEAD: &[u8] = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x00\x00\x00\x01\x00\x00\x00\x00\x01\x1eOpusHead";
+        const M4A_HEAD: &[u8] = b"\x00\x00\x00\x20ftypM4A\x00\x00\x00\x00M4A mp42";
+        const AAC_ADTS_HEAD: &[u8] = b"\xFF\xF1\x50\x80\x00\x1F";
+
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("tone.wav", WAV_HEAD, "WAV"),
+            ("song.mp3", MP3_ID3_HEAD, "MP3"),
+            ("song.mp3", MP3_FRAME_HEAD, "MP3"),
+            ("album.flac", FLAC_HEAD, "FLAC"),
+            ("audio.ogg", OGG_HEAD, "OGG"),
+            ("voice.ogg", OGG_OPUS_HEAD, "OPUS"),
+            ("voice.opus", OGG_OPUS_HEAD, "OPUS"),
+            ("track.m4a", M4A_HEAD, "M4A"),
+            ("stream.aac", AAC_ADTS_HEAD, "AAC"),
+        ];
+        for (name, bytes, expected_fmt) in cases {
+            let path = Path::new(name);
+            assert_eq!(
+                detect_audio_format_from_bytes(path, Some(bytes)),
+                Some(*expected_fmt),
+                "failed for {name}"
+            );
+            assert_eq!(
+                detect_kind_from_bytes(path, Some(bytes)),
+                Some(ViewerKind::Audio),
+                "kind failed for {name}"
+            );
+        }
+
+        // Extension-only labels (bytes unavailable — e.g. restored missing files).
+        assert_eq!(
+            audio_format_from_extension(Path::new("restored.OGA")),
+            Some("OGG")
+        );
+        assert_eq!(
+            audio_format_from_extension(Path::new("restored.wav")),
+            Some("WAV")
+        );
+        assert_eq!(audio_format_from_extension(Path::new("notes.md")), None);
+
+        // Audio magic wins over misnamed extensions.
+        assert_eq!(
+            detect_audio_format_from_bytes(Path::new("song.dat"), Some(MP3_ID3_HEAD)),
+            Some("MP3")
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("tone.txt"), Some(WAV_HEAD)),
+            Some(ViewerKind::Audio)
+        );
+
+        // Generic MPEG-4 video (ftypisom) stays unclassified, even named .m4a.
+        const MP4_VIDEO_HEAD: &[u8] = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomiso2";
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("clip.m4a"), Some(MP4_VIDEO_HEAD)),
+            None
+        );
+
+        // Corrupt bytes with an audio extension still classify as Audio so the
+        // viewer renders its error card; unknown binary without an audio
+        // extension stays None.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("broken.mp3"), Some(b"not-audio")),
+            Some(ViewerKind::Audio)
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("blob.bin"), Some(&[0x00, 0x01, 0x02, 0xff])),
+            None
+        );
+    }
+
+    #[test]
+    fn audio_state_speed_position_and_time_helpers() {
+        // MediaState::Audio serde defaults & validation.
+        let default_audio = MediaState::for_kind(ViewerKind::Audio);
+        assert_eq!(default_audio.kind(), ViewerKind::Audio);
+        assert!(default_audio.is_valid());
+        assert_eq!(
+            default_audio,
+            MediaState::Audio {
+                position_ms: 0,
+                speed: 1.0,
+            }
+        );
+
+        let minimal: MediaState = serde_json::from_str(r#"{"kind":"audio"}"#).unwrap();
+        assert_eq!(minimal, default_audio);
+
+        // Roundtrip with populated fields.
+        let populated = MediaState::Audio {
+            position_ms: 92_000,
+            speed: 1.25,
+        };
+        let roundtrip: MediaState =
+            serde_json::from_str(&serde_json::to_string(&populated).unwrap()).unwrap();
+        assert_eq!(roundtrip, populated);
+
+        // Stale speeds from old sessions stay structurally valid; viewers clamp
+        // on load, but an out-of-range or non-finite speed is rejected outright.
+        assert!(
+            !MediaState::Audio {
+                position_ms: 0,
+                speed: 4.0,
+            }
+            .is_valid()
+        );
+        assert!(
+            !MediaState::Audio {
+                position_ms: 0,
+                speed: f32::NAN,
+            }
+            .is_valid()
+        );
+        assert!(
+            MediaState::Audio {
+                position_ms: u64::MAX,
+                speed: 2.0,
+            }
+            .is_valid()
+        );
+
+        // Speed cycling walks AUDIO_SPEEDS in order and wraps 2× → 0.5×.
+        assert_eq!(next_audio_speed(0.5), 0.75);
+        assert_eq!(next_audio_speed(1.0), 1.25);
+        assert_eq!(next_audio_speed(2.0), 0.5);
+        // Invalid current speeds normalize to 1× before stepping.
+        assert_eq!(next_audio_speed(f32::NAN), 1.25);
+        assert_eq!(next_audio_speed(9.0), 1.25);
+        assert_eq!(clamp_audio_speed(0.4), 1.0);
+        assert_eq!(clamp_audio_speed(1.5), 1.5);
+
+        // Time labels and position clamping.
+        assert_eq!(format_audio_time(0), "0:00");
+        assert_eq!(format_audio_time(4_200), "0:04");
+        assert_eq!(format_audio_time(65_000), "1:05");
+        assert_eq!(format_audio_time(3_723_000), "1:02:03");
+        assert_eq!(clamp_audio_position(150_000, 120_000), 120_000);
+        assert_eq!(clamp_audio_position(150_000, 0), 0);
     }
 
     #[test]

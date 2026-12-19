@@ -50,6 +50,11 @@ pub(super) enum Command {
     SheetMove(i32, i32),
     SheetExtend(i32, i32),
     SheetClearSelection,
+    AudioPlayPause,
+    AudioSeekBackward,
+    AudioSeekForward,
+    AudioSeekStart,
+    AudioSeekEnd,
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Action)]
 #[action(namespace = omni, no_json)]
@@ -168,6 +173,15 @@ fn sheet_viewer_bindings() -> [(&'static str, Command, &'static str); 10] {
         ),
     ]
 }
+fn audio_viewer_bindings() -> [(&'static str, Command, &'static str); 5] {
+    [
+        ("space", Command::AudioPlayPause, "AudioViewer && !Input"),
+        ("left", Command::AudioSeekBackward, "AudioViewer && !Input"),
+        ("right", Command::AudioSeekForward, "AudioViewer && !Input"),
+        ("cmd-left", Command::AudioSeekStart, "AudioViewer && !Input"),
+        ("cmd-right", Command::AudioSeekEnd, "AudioViewer && !Input"),
+    ]
+}
 pub(super) fn install(cx: &mut App) {
     let shortcuts = &cx.global::<Preferences>().0.shortcuts;
     let mut new_defaults = Vec::new();
@@ -198,13 +212,17 @@ pub(super) fn install(cx: &mut App) {
     let sheet_bindings = sheet_viewer_bindings()
         .into_iter()
         .map(|(key, command, ctx)| KeyBinding::new(key, Run { command }, Some(ctx)));
+    let audio_bindings = audio_viewer_bindings()
+        .into_iter()
+        .map(|(key, command, ctx)| KeyBinding::new(key, Run { command }, Some(ctx)));
     cx.bind_keys(
         new_defaults
             .into_iter()
             .chain(bindings)
             .chain(viewer_bindings)
             .chain(pdf_bindings)
-            .chain(sheet_bindings),
+            .chain(sheet_bindings)
+            .chain(audio_bindings),
     );
     // A hidden Explorer can leave focus on a node absent from the current frame.
     // GPUI then dispatches from the root and reaches only the global Run listener.
@@ -250,6 +268,11 @@ pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> Strin
         })
         .or_else(|| {
             KeyContext::parse("SheetViewer")
+                .ok()
+                .and_then(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx))
+        })
+        .or_else(|| {
+            KeyContext::parse("AudioViewer")
                 .ok()
                 .and_then(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx))
         })
@@ -494,7 +517,12 @@ impl Workspace {
             | Command::CopySelection
             | Command::SheetMove(_, _)
             | Command::SheetExtend(_, _)
-            | Command::SheetClearSelection => match self.views.get(&self.state.current()) {
+            | Command::SheetClearSelection
+            | Command::AudioPlayPause
+            | Command::AudioSeekBackward
+            | Command::AudioSeekForward
+            | Command::AudioSeekStart
+            | Command::AudioSeekEnd => match self.views.get(&self.state.current()) {
                 Some(View::Image(view)) => {
                     let view = view.clone();
                     view.update(cx, |view, cx| view.apply_command(cmd, cx));
@@ -504,6 +532,10 @@ impl Workspace {
                     view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
                 }
                 Some(View::Sheet(view)) => {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
+                }
+                Some(View::Audio(view)) => {
                     let view = view.clone();
                     view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
                 }
@@ -893,6 +925,11 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
         ("Find Next Match", FindNext),
         ("Find Previous Match", FindPrevious),
         ("Copy Selection", CopySelection),
+        ("Play/Pause Audio", AudioPlayPause),
+        ("Seek Audio Backward", AudioSeekBackward),
+        ("Seek Audio Forward", AudioSeekForward),
+        ("Go to Audio Start", AudioSeekStart),
+        ("Go to Audio End", AudioSeekEnd),
     ];
     let query = query.to_lowercase();
     commands
@@ -1077,5 +1114,80 @@ mod tests {
                 .iter()
                 .any(|(_, cmd)| *cmd == Command::CopySelection)
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn audio_viewer_keybindings_respect_input_precedence() {
+        #[derive(Clone, Debug, PartialEq, Action)]
+        #[action(namespace = test_audio, no_json)]
+        struct DummyInputAction(&'static str);
+
+        let mut keymap = Keymap::default();
+        // Simulate gpui-component's Input bindings installed before app commands.
+        keymap.add_bindings([
+            KeyBinding::new("left", DummyInputAction("left"), Some("Input")),
+            KeyBinding::new("right", DummyInputAction("right"), Some("Input")),
+            KeyBinding::new("space", DummyInputAction("space"), Some("Input")),
+        ]);
+        for (key, command, ctx) in audio_viewer_bindings() {
+            assert!(valid_shortcut(key), "invalid audio shortcut: {key}");
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, Some(ctx))]);
+        }
+
+        // Focused audio viewer: space toggles, arrows seek ±5s, cmd-arrows jump
+        // to start/end.
+        let audio_ctx = vec![KeyContext::parse("AudioViewer").unwrap()];
+        let (space_b, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("space").unwrap()], &audio_ctx);
+        assert!(space_b[0].action().partial_eq(&Run {
+            command: Command::AudioPlayPause
+        }));
+        let (left_b, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("left").unwrap()], &audio_ctx);
+        assert!(left_b[0].action().partial_eq(&Run {
+            command: Command::AudioSeekBackward
+        }));
+        let (right_b, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("right").unwrap()], &audio_ctx);
+        assert!(right_b[0].action().partial_eq(&Run {
+            command: Command::AudioSeekForward
+        }));
+        let (start_b, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("cmd-left").unwrap()], &audio_ctx);
+        assert!(start_b[0].action().partial_eq(&Run {
+            command: Command::AudioSeekStart
+        }));
+        let (end_b, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("cmd-right").unwrap()], &audio_ctx);
+        assert!(end_b[0].action().partial_eq(&Run {
+            command: Command::AudioSeekEnd
+        }));
+
+        // Inside a text input layered on the viewer: keys stay with Input.
+        let input_ctx = vec![
+            KeyContext::parse("AudioViewer").unwrap(),
+            KeyContext::parse("Input").unwrap(),
+        ];
+        for key in ["left", "right", "space"] {
+            let (b, _) = keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &input_ctx);
+            assert!(
+                b.iter()
+                    .any(|binding| binding.action().partial_eq(&DummyInputAction(key))),
+                "{key} should stay with Input inside the editor"
+            );
+        }
+
+        for (query, command) in [
+            ("playpause", Command::AudioPlayPause),
+            ("seekaudio", Command::AudioSeekBackward),
+            ("audiostart", Command::AudioSeekStart),
+        ] {
+            assert!(
+                palette_matches(query)
+                    .iter()
+                    .any(|(_, cmd)| *cmd == command),
+                "palette should match {query}"
+            );
+        }
     }
 }

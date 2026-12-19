@@ -126,6 +126,10 @@ impl Workspace {
                                 let view = view.clone();
                                 view.update(cx, |v, cx| v.set_path(updated, w, cx));
                             }
+                            Some(View::Audio(view)) => {
+                                let view = view.clone();
+                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+                            }
                             _ => {}
                         }
                     }
@@ -166,6 +170,7 @@ impl Workspace {
                 View::Image(v) => tab.resource = v.read(cx).resource(),
                 View::Pdf(v) => tab.resource = v.read(cx).resource(),
                 View::Sheet(v) => tab.resource = v.read(cx).resource(),
+                View::Audio(v) => tab.resource = v.read(cx).resource(),
                 _ => {}
             }
         }
@@ -208,6 +213,9 @@ impl Workspace {
                     MediaState::Image { zoom } => self.image_view(path, zoom, w, cx),
                     MediaState::Pdf { zoom, page } => self.pdf_view(path, zoom, page, w, cx),
                     MediaState::Sheet { sheet } => self.sheet_view(path, sheet, w, cx),
+                    MediaState::Audio { position_ms, speed } => {
+                        self.audio_view(path, position_ms, speed, w, cx)
+                    }
                 },
                 Resource::Directory(p) => View::Directory(Self::files(vec![], Some(p), w, cx)),
                 Resource::Terminal(p) => {
@@ -301,6 +309,24 @@ impl Workspace {
         View::Sheet(view)
     }
 
+    fn audio_view(
+        &self,
+        path: PathBuf,
+        position_ms: u64,
+        speed: f32,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> View {
+        let weak = cx.weak_entity();
+        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> =
+            Arc::new(move |cmd, w, cx| {
+                let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
+            });
+        let view = cx.new(|cx| AudioView::new(path, position_ms, speed, on_command, w, cx));
+        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
+        View::Audio(view)
+    }
+
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ensure_visible(w, cx);
         if self.state.explorer
@@ -320,6 +346,7 @@ impl Workspace {
             Some(View::Image(v)) => v.focus_handle(cx),
             Some(View::Pdf(v)) => v.focus_handle(cx),
             Some(View::Sheet(v)) => v.focus_handle(cx),
+            Some(View::Audio(v)) => v.focus_handle(cx),
             Some(View::Terminal(v)) => v.focus_handle(cx),
             Some(View::Directory(v)) => v.focus_handle(cx),
             Some(View::Browser(v)) => v.focus_handle(cx),
@@ -584,6 +611,7 @@ impl Workspace {
             View::Image(v) => v.read(cx).resource(),
             View::Pdf(v) => v.read(cx).resource(),
             View::Sheet(v) => v.read(cx).resource(),
+            View::Audio(v) => v.read(cx).resource(),
             _ => self.state.tabs[&id].resource.clone(),
         }
     }

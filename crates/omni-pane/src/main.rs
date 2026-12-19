@@ -1,4 +1,5 @@
 mod appearance;
+mod audio;
 mod browser;
 mod commands;
 mod drag;
@@ -12,6 +13,7 @@ mod viewer;
 mod workspace;
 mod xlsx;
 
+use audio::AudioView;
 use browser::Browser;
 use commands::{Command, Overlay};
 use editor::Buffer;
@@ -60,6 +62,7 @@ enum View {
     Image(Entity<ImageView>),
     Pdf(Entity<PdfView>),
     Sheet(Entity<SheetView>),
+    Audio(Entity<AudioView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),
