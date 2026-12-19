@@ -6,6 +6,7 @@ mod completions;
 mod docx;
 mod drag;
 mod editor;
+mod file_watch;
 mod files;
 mod find_roots;
 #[cfg(test)]
