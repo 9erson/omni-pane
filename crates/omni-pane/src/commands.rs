@@ -62,6 +62,7 @@ pub(super) enum Command {
     ShowJsonTree,
     EditMarkdownSource,
     PreviewMarkdown,
+    CloseFindRoots,
 }
 
 impl Workspace {
@@ -335,6 +336,13 @@ pub(super) fn install(cx: &mut App) {
     let audio_bindings = audio_viewer_bindings()
         .into_iter()
         .map(|(key, command, ctx)| KeyBinding::new(key, Run { command }, Some(ctx)));
+    let find_roots_bindings = [KeyBinding::new(
+        "escape",
+        Run {
+            command: Command::CloseFindRoots,
+        },
+        Some("FindRoots"),
+    )];
     cx.bind_keys(
         new_defaults
             .into_iter()
@@ -342,7 +350,8 @@ pub(super) fn install(cx: &mut App) {
             .chain(viewer_bindings)
             .chain(pdf_bindings)
             .chain(sheet_bindings)
-            .chain(audio_bindings),
+            .chain(audio_bindings)
+            .chain(find_roots_bindings),
     );
     // A hidden Explorer can leave focus on a node absent from the current frame.
     // GPUI then dispatches from the root and reaches only the global Run listener.
@@ -504,6 +513,14 @@ impl Workspace {
             Command::Inspector => {
                 self.state.inspector = !self.state.inspector;
                 self.changed(cx);
+            }
+            Command::CloseFindRoots => {
+                if matches!(self.overlay, Some(Overlay::FindRoots { .. })) {
+                    self.overlay = None;
+                    self.focus_current(w, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
             }
             Command::EditMarkdownSource => self.convert_markdown_tab(false, w, cx),
             Command::PreviewMarkdown => self.convert_markdown_tab(true, w, cx),
@@ -1154,6 +1171,7 @@ impl Workspace {
                             unreachable!()
                         };
                         el.w(px(560.))
+                            .key_context("FindRoots")
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                                 match event.keystroke.key.as_str() {
                                     "escape" => {
@@ -1206,13 +1224,19 @@ impl Workspace {
                                         "Match case: {}",
                                         if *case_sensitive { "On" } else { "Off" }
                                     ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(Overlay::FindRoots {
-                                            case_sensitive, ..
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        let search = if let Some(Overlay::FindRoots {
+                                            case_sensitive,
+                                            search,
+                                            ..
                                         }) = &mut this.overlay
                                         {
                                             *case_sensitive = !*case_sensitive;
-                                        }
+                                            search.clone()
+                                        } else {
+                                            return;
+                                        };
+                                        search.update(cx, |input, cx| input.focus(w, cx));
                                         this.start_find_roots_scan(cx);
                                         cx.notify();
                                     })),
@@ -2125,6 +2149,23 @@ mod tests {
         for (key, command, ctx) in viewer_groups {
             keymap.add_bindings([KeyBinding::new(key, Run { command }, Some(ctx))]);
         }
+        keymap.add_bindings([KeyBinding::new(
+            "escape",
+            Run {
+                command: Command::CloseFindRoots,
+            },
+            Some("FindRoots"),
+        )]);
+        let find_ctx = vec![KeyContext::parse("FindRoots").unwrap()];
+        let (esc_b, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("escape").unwrap()], &find_ctx);
+        assert!(
+            esc_b
+                .iter()
+                .any(|binding| binding.action().partial_eq(&Run {
+                    command: Command::CloseFindRoots
+                }))
+        );
         let stroke = Keystroke::parse("cmd-shift-f").expect("parse cmd-shift-f");
         let no_ctx: Vec<KeyContext> = Vec::new();
         let (bindings, _) = keymap.bindings_for_input(&[stroke.clone()], &no_ctx);
