@@ -134,6 +134,10 @@ impl Workspace {
                                 let view = view.clone();
                                 view.update(cx, |v, cx| v.set_path(updated, w, cx));
                             }
+                            Some(View::JsonTree(view)) => {
+                                let view = view.clone();
+                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+                            }
                             _ => {}
                         }
                     }
@@ -176,6 +180,7 @@ impl Workspace {
                 View::Sheet(v) => tab.resource = v.read(cx).resource(),
                 View::Audio(v) => tab.resource = v.read(cx).resource(),
                 View::Doc(v) => tab.resource = v.read(cx).resource(),
+                View::JsonTree(v) => tab.resource = v.read(cx).resource(),
                 _ => {}
             }
         }
@@ -222,6 +227,7 @@ impl Workspace {
                         self.audio_view(path, position_ms, speed, w, cx)
                     }
                     MediaState::Doc {} => self.doc_view(path, w, cx),
+                    MediaState::Json {} => self.json_tree_view(path, w, cx),
                 },
                 Resource::Directory(p) => View::Directory(Self::files(vec![], Some(p), w, cx)),
                 Resource::Terminal(p) => {
@@ -347,6 +353,12 @@ impl Workspace {
         View::Doc(view)
     }
 
+    fn json_tree_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
+        let view = cx.new(|cx| JsonTreeView::new(path, w, cx));
+        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
+        View::JsonTree(view)
+    }
+
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ensure_visible(w, cx);
         if self.state.explorer
@@ -368,6 +380,7 @@ impl Workspace {
             Some(View::Sheet(v)) => v.focus_handle(cx),
             Some(View::Audio(v)) => v.focus_handle(cx),
             Some(View::Doc(v)) => v.focus_handle(cx),
+            Some(View::JsonTree(v)) => v.focus_handle(cx),
             Some(View::Terminal(v)) => v.focus_handle(cx),
             Some(View::Directory(v)) => v.focus_handle(cx),
             Some(View::Browser(v)) => v.focus_handle(cx),
@@ -634,6 +647,7 @@ impl Workspace {
             View::Sheet(v) => v.read(cx).resource(),
             View::Audio(v) => v.read(cx).resource(),
             View::Doc(v) => v.read(cx).resource(),
+            View::JsonTree(v) => v.read(cx).resource(),
             _ => self.state.tabs[&id].resource.clone(),
         }
     }
