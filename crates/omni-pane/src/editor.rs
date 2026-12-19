@@ -40,10 +40,12 @@ impl Buffer {
 }
 
 impl Workspace {
-    /// The editor language id for the document's current path.
+    /// The editor language id for the document's current path: the single
+    /// path-derived derivation in the codebase, reading omni-core's
+    /// accessor (path-less scratch documents resolve to plain text).
     pub(super) fn editor_language(&self, doc: Id) -> String {
         self.doc_path(doc)
-            .map(|p| omni_core::languages::path_language(p).to_owned())
+            .map(|p| omni_core::languages::current_language(Some(p)).into_owned())
             .unwrap_or_else(|| "text".to_owned())
     }
 
@@ -126,24 +128,29 @@ impl Workspace {
         let settings = self.settings.clone();
         let python = language == "python";
         let input = cx.new(|cx| {
+            // code_editor selects the component's code mode; the language
+            // application itself (highlighter + provider) goes through
+            // apply_language below.
             let mut input = InputState::new(w, cx)
-                .code_editor(language)
+                .code_editor(language.clone())
                 .searchable(true)
                 .line_number(settings.line_numbers)
                 .soft_wrap(settings.wrap);
             if python {
                 // Python indent levels are four spaces; the component defaults to two.
+                // Tab size is construction-time: the component exposes it only as a
+                // builder option (documented constraint).
                 input = input.tab_size(TabSize {
                     tab_size: 4,
                     hard_tabs: false,
                 });
-                // Local in-buffer completions, Python buffers only. The
-                // component owns the popup; we only answer its queries.
-                input.lsp.completion_provider = Some(completions::provider());
             }
             input.set_value(text, w, cx);
             input
         });
+        // The one apply function makes the fresh view consistent with the
+        // language, exactly as Save As will later.
+        apply_language(&input, &language, cx);
         cx.subscribe_in(&input, w, move |this, source, event: &InputEvent, w, cx| {
             // Re-derive Python-ness from the document's current path so Save
             // As refreshes gating on live views without rebuilding them.
@@ -398,7 +405,10 @@ impl Workspace {
                         None
                     })
                     .collect();
-                refresh_editor_language(&views, self.editor_language(doc), cx);
+                let language = self.editor_language(doc);
+                for view in &views {
+                    apply_language(view, &language, cx);
+                }
                 if close && self.state.tabs.contains_key(&tab) {
                     self.finish_close(tab, w, cx);
                 } else {
@@ -457,27 +467,23 @@ fn adjust_python_indent(view: &Entity<InputState>, w: &mut Window, cx: &mut Cont
 }
 
 /// Re-derive language-derived behavior on live editor views, in place: the
-/// highlighter language and the completion provider attach/detach. Used after
-/// Save As when the buffer became a file of a different type. Tab size is set
-/// at construction only — the component (gpui-component 0.5.1) exposes
-/// `tab_size` as a builder method with no live setter — so a tab size change
-/// lands on the next time the view is constructed.
-fn refresh_editor_language(
-    views: &[Entity<InputState>],
-    language: String,
-    cx: &mut Context<Workspace>,
-) {
+/// Make one editor view consistent with `language`: set the highlighter id
+/// and attach or detach the completion provider. Editor construction and
+/// Save As both call this — no other site sets the highlighter or the
+/// provider directly. Tab size is never touched here: the component
+/// (gpui-component 0.5.1) exposes `tab_size` only as a builder option
+/// (documented constraint, not an omission), so a tab size change lands
+/// when the view is next constructed.
+pub(super) fn apply_language(view: &Entity<InputState>, language: &str, cx: &mut App) {
     let python = language == "python";
-    for view in views {
-        view.update(cx, |input, cx| {
-            input.set_highlighter(language.clone(), cx);
-            input.lsp.completion_provider = if python {
-                Some(completions::provider())
-            } else {
-                None
-            };
-        });
-    }
+    view.update(cx, |input, cx| {
+        input.set_highlighter(language.to_owned(), cx);
+        input.lsp.completion_provider = if python {
+            Some(completions::provider())
+        } else {
+            None
+        };
+    });
 }
 
 fn set_editor_values(
