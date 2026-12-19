@@ -4,8 +4,8 @@ use chrono::{Datelike, Timelike};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Focusable,
     ListHorizontalSizingBehavior, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    Render, ScrollStrategy, Timer, UniformListDecoration, UniformListScrollHandle, WeakEntity,
-    Window, div, point, prelude::*, px, uniform_list,
+    Render, ScrollStrategy, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window,
+    div, point, prelude::*, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Sizable,
@@ -18,7 +18,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 const ROW_HEIGHT: f64 = 22.0;
