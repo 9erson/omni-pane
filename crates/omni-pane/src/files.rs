@@ -156,6 +156,10 @@ impl Files {
             .into_iter()
             .map(|p| p.canonicalize().unwrap_or(p))
             .collect::<Vec<_>>();
+        let pins = pins
+            .into_iter()
+            .map(|p| p.canonicalize().unwrap_or(p))
+            .collect::<Vec<_>>();
         let directory = directory.map(|d| d.canonicalize().unwrap_or(d));
         let mut this = Self {
             focus: cx.focus_handle(),
@@ -200,15 +204,13 @@ impl Files {
             cx.emit(FileEvent::Changed)
         }
         self.expanded.insert(path);
-        self.refresh(cx);
-        self.refresh_git_badges(cx)
+        self.refresh(cx)
     }
-    /// Refresh the git status dots in background work; missing git or
-    /// non-repository roots degrade silently to no badges.
     /// Refresh the git status dots in background work; missing git or
     /// non-repository roots degrade silently to no badges. Previously
     /// rendered badges remain until the fresher result swaps in: the
-    /// epoch bump lets an in-flight older run be discarded instead.
+    /// epoch bump lets an in-flight older run be discarded instead, and a
+    /// failed status run returns no result at all so rendered dots stay.
     fn refresh_git_badges(&mut self, cx: &mut Context<Self>) {
         self.git_epoch += 1;
         let epoch = self.git_epoch;
@@ -221,7 +223,15 @@ impl Files {
         cx.spawn(async move |weak, cx| {
             let badges = work.await;
             let _ = weak.update(cx, |this, cx| {
-                if this.git_epoch == epoch && this.git_badges != badges {
+                if this.git_epoch != epoch {
+                    return; // a newer request supersedes this run
+                }
+                // A failed status run yields None: keep the rendered
+                // badges rather than blanking them on a transient failure.
+                let Some(badges) = badges else {
+                    return;
+                };
+                if this.git_badges != badges {
                     this.git_badges = badges;
                     cx.notify();
                 }
@@ -268,7 +278,7 @@ impl Files {
             let list = Listing::load(roots.clone(), pins, dir, expanded, hidden);
             // Index and HEAD changes (staging, commits, checkouts, branch
             // switches) re-token badges even when no browsed file moved.
-            let git_watch = git_status::watch_paths_for_roots(&roots);
+            let git_watch = git_status::watch_paths_for_roots(&roots_for_git);
             (list, git_watch)
         });
         self.scan = Some(cx.spawn(async move |weak, cx| {

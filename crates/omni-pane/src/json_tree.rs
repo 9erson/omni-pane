@@ -9,13 +9,7 @@ use gpui_component::{
     tree::{TreeItem, TreeState, tree},
 };
 use omni_core::{MediaState, Resource, json::JsonTree};
-use std::{fs, path::PathBuf, sync::Arc, time::SystemTime};
-
-type FileStamp = Option<(SystemTime, u64)>;
-
-fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
-    crate::file_watch::Stamp::from_tuple(stamp)
-}
+use std::{fs, path::PathBuf, sync::Arc};
 
 /// Convert a bounded [`JsonTree`] into the tree component's item hierarchy.
 /// Truncation is marked in the model itself (a `"…"` child at the cut site),

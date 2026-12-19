@@ -331,7 +331,7 @@ fn load_delimited_sheet(
     path: &Path,
     stamp: FileStamp,
     file_size: u64,
-    requested_sheet: u32,
+    _requested_sheet: u32,
 ) -> LoadOutcome {
     let fail = |reason: String| LoadOutcome {
         stamp,
