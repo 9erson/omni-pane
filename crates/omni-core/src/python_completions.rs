@@ -13,6 +13,48 @@ const MAX_CANDIDATES: usize = 50;
 /// Minimum query length before completions are produced.
 pub const MIN_QUERY_LEN: usize = 3;
 
+/// The ≥3-character completion trigger's timing rules as a typed state
+/// machine. The editor component calls the provider's hooks inside its own
+/// update, so this tracker deliberately exposes no way to read a document
+/// or an entity: its only inputs are scalar offsets and the inserted text.
+/// Continuity across contiguous identifier keystrokes accumulates the word
+/// length; any discontinuity (a cursor jump or an edit elsewhere) restarts
+/// the count, so stale typing never pops the menu.
+#[derive(Default)]
+pub struct TriggerTracker {
+    /// Cursor offset after the last identifier keystroke, if it continued
+    /// the tracked word.
+    last_end: Option<usize>,
+    /// Length in bytes of the identifier typed so far.
+    len: usize,
+}
+
+impl TriggerTracker {
+    /// Record an identifier keystroke spanning `[start, end)` and answer
+    /// whether the tracked word has reached [`MIN_QUERY_LEN`].
+    pub fn record(&mut self, start: usize, inserted: &str, end: usize) -> bool {
+        let continued = self.last_end.is_some_and(|prev| prev == start);
+        self.len = if continued {
+            self.len + inserted.len()
+        } else {
+            inserted.len()
+        };
+        self.last_end = Some(end);
+        self.len >= MIN_QUERY_LEN
+    }
+
+    /// A non-identifier keystroke (or any dismissal) resets the count.
+    pub fn reset(&mut self) {
+        self.last_end = None;
+        self.len = 0;
+    }
+
+    /// Length in bytes of the identifier typed so far.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
 /// A Python identifier character: ASCII letters, digits, underscore.
 ///
 /// Non-ASCII identifiers are intentionally not matched; the feature stays a
@@ -280,5 +322,54 @@ mod tests {
         let text = "print print print";
         let candidates = completions(text, "pri");
         assert_eq!(candidates, vec!["print"]);
+    }
+}
+
+#[cfg(test)]
+mod trigger_tests {
+    use super::TriggerTracker;
+
+    #[test]
+    fn threshold_boundary_below_three_never_and_at_three_fires() {
+        let mut t = TriggerTracker::default();
+        assert!(!t.record(0, "a", 1), "one character is below the trigger");
+        assert!(!t.record(1, "b", 2), "two characters are below the trigger");
+        assert!(t.record(2, "c", 3), "three contiguous characters fire");
+    }
+
+    #[test]
+    fn discontinuity_restarts_the_count() {
+        let mut t = TriggerTracker::default();
+        assert!(t.record(0, "abc", 3));
+        // A cursor jump: the offset no longer continues the tracked word.
+        assert!(!t.record(40, "x", 41), "a discontinuity restarts the count");
+        assert!(
+            !t.record(41, "y", 42),
+            "the restarted word recounts from one"
+        );
+        assert!(
+            t.record(42, "z", 43),
+            "the restarted word reaches the trigger"
+        );
+    }
+
+    #[test]
+    fn reset_clears_the_count() {
+        let mut t = TriggerTracker::default();
+        assert!(t.record(0, "abc", 3));
+        t.reset();
+        assert_eq!(t.len(), 0);
+        assert!(
+            !t.record(9, "d", 10),
+            "after a reset one character cannot fire"
+        );
+    }
+
+    #[test]
+    fn multi_char_inserts_count_their_full_length() {
+        let mut t = TriggerTracker::default();
+        // A paste of two characters counts both toward the threshold.
+        assert!(!t.record(0, "ab", 2));
+        assert!(t.record(2, "cd", 4));
     }
 }
