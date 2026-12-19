@@ -7,7 +7,7 @@ The Cargo workspace contains two crates. The responsibilities below guide implem
 
 Represent each window as a tree of splits with tab groups at the leaves. Keep focus and sidebars at window scope. Resolve a command against the active window, pane and selection regardless of how it was invoked.
 
-Share a UTF-8 buffer and undo history across views of the same document. Keep selection and scroll position per view. Check the disk revision before replacing a file. Keep recovery data separate from explicit saves. Treat binary data as read-only.
+Share a UTF-8 buffer and undo history across views of the same document. Keep selection and scroll position per view. Check the disk revision before replacing a file. Keep recovery data separate from explicit saves. Treat binary data as read-only. Classify supported images and persist zoom/pan state in `omni-core::viewer`, and render them in `omni-pane::viewer` with EXIF orientation, per-tab bounded caching and downscaled previews for oversized bitmaps.
 
 Connect a real PTY to alacritty_terminal with a working directory derived from the current context. Keep Wry web content isolated from application commands, filesystem access and the shell. Close native resources when their tabs close.
 

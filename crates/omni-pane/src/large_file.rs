@@ -15,6 +15,13 @@ use std::{
 
 const PAGE: u64 = 64 * 1024;
 
+pub(crate) fn reveal_in_finder(path: &Path) {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .spawn();
+}
+
 struct Page {
     text: String,
     start: u64,
@@ -220,10 +227,7 @@ impl Render for LargeFile {
                             .small()
                             .label("Reveal in Finder")
                             .on_click(cx.listener(|this, _, _, _| {
-                                let _ = std::process::Command::new("open")
-                                    .arg("-R")
-                                    .arg(&this.path)
-                                    .spawn();
+                                reveal_in_finder(&this.path);
                             })),
                     )
             })

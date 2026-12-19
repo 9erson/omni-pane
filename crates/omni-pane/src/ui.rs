@@ -12,6 +12,7 @@ impl Workspace {
         let pinned = self.state.tabs[&id].pinned;
         let icon = match &self.state.tabs[&id].resource {
             _ if matches!(self.views.get(&id), Some(View::Large(_))) => IconName::Frame,
+            Resource::Media { .. } => IconName::Eye,
             Resource::Terminal(_) => IconName::SquareTerminal,
             Resource::Browser(_) => IconName::Globe,
             Resource::Directory(_) => IconName::Folder,
@@ -116,6 +117,7 @@ impl Workspace {
             Some(View::Directory(view)) => view.clone().into_any_element(),
             Some(View::Terminal(view)) => view.clone().into_any_element(),
             Some(View::Browser(view)) => view.clone().into_any_element(),
+            Some(View::Image(view)) => view.clone().into_any_element(),
             Some(View::Large(view)) => view.clone().into_any_element(),
             Some(View::Error(error)) => div().p_4().child(error.clone()).into_any_element(),
             None => div().into_any_element(),
@@ -294,6 +296,7 @@ impl Render for Workspace {
             match self.views.get(&current) {
                 Some(View::Browser(view)) => view.read(cx).metadata(),
                 Some(View::Terminal(view)) => view.read(cx).metadata(),
+                Some(View::Image(view)) => view.read(cx).metadata(),
                 Some(View::Large(view)) => view.read(cx).metadata(),
                 _ => Vec::new(),
             }

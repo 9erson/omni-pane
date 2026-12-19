@@ -4,7 +4,7 @@ Omni Pane should let someone start typing immediately, then bring files, a shell
 
 A fresh window opens a numbered scratch editor with both sidebars collapsed. Returning users resume their session. Each window owns its layout. Split any pane horizontally or vertically, drag dividers and move tabs between panes. A preview can be replaced until pinned, edited or dragged.
 
-The explorer and metadata inspector each serve the whole window. Browse multiple roots and favorites with native file icons. In the tree, single-click opens a folder in the active pane's directory tab (replacing only an empty scratch editor) and the disclosure arrow expands it; single-click previews a file and double-click keeps it. Directory tabs list one folder Finder-style with context commands for file operations. The inspector follows the current selection.
+The explorer and metadata inspector each serve the whole window. Browse multiple roots and favorites with native file icons. In the tree, single-click opens a folder in the active pane's directory tab (replacing only an empty scratch editor) and the disclosure arrow expands it; single-click previews a file and double-click keeps it. Directory tabs list one folder Finder-style with context commands for file operations. Images open in a read-only zoom and pan viewer. The inspector follows the current selection.
 
 Use ⌘K to search commands by fuzzy match. Keep common actions available from the keyboard and show context commands where they apply. Editing a file in two panes should feel like editing one document. Saving is explicit. Recovery protects drafts without silently overwriting files.
 

@@ -7,6 +7,7 @@ mod files;
 mod large_file;
 mod terminal;
 mod ui;
+mod viewer;
 mod workspace;
 
 use browser::Browser;
@@ -18,14 +19,16 @@ use gpui_component::{
     ActiveTheme, Root, Theme,
     input::{Input, InputEvent, InputState},
 };
-use omni_core::{Document, Id, Layout, Pane, Resource, Session, Settings, Store, Tab};
+use omni_core::{Document, Id, Layout, MediaState, Pane, Resource, Session, Settings, Store, Tab};
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use terminal::Terminal;
+use viewer::ImageView;
 
 struct Database(Store);
 impl Global for Database {}
@@ -50,6 +53,7 @@ fn name(path: &Path) -> String {
 
 enum View {
     Large(Entity<large_file::LargeFile>),
+    Image(Entity<ImageView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),

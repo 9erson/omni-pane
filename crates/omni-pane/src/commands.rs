@@ -32,6 +32,14 @@ pub(super) enum Command {
     File(usize),
     MoveTab,
     MoveTo(Id),
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    ZoomActual,
+    PanUp,
+    PanDown,
+    PanLeft,
+    PanRight,
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Action)]
 #[action(namespace = omni, no_json)]
@@ -74,6 +82,20 @@ fn shortcut_defaults() -> [(&'static str, Command); 18] {
         ("cmd-,", Command::Settings),
     ]
 }
+fn image_viewer_bindings() -> [(&'static str, Command); 10] {
+    [
+        ("shift-=", Command::ZoomIn),
+        ("=", Command::ZoomIn),
+        ("+", Command::ZoomIn),
+        ("-", Command::ZoomOut),
+        ("cmd-0", Command::ZoomFit),
+        ("cmd-1", Command::ZoomActual),
+        ("up", Command::PanUp),
+        ("down", Command::PanDown),
+        ("left", Command::PanLeft),
+        ("right", Command::PanRight),
+    ]
+}
 pub(super) fn install(cx: &mut App) {
     let shortcuts = &cx.global::<Preferences>().0.shortcuts;
     let mut new_defaults = Vec::new();
@@ -95,7 +117,15 @@ pub(super) fn install(cx: &mut App) {
             bindings.push(binding);
         }
     }
-    cx.bind_keys(new_defaults.into_iter().chain(bindings));
+    let viewer_bindings = image_viewer_bindings()
+        .into_iter()
+        .map(|(key, command)| KeyBinding::new(key, Run { command }, Some("ImageViewer")));
+    cx.bind_keys(
+        new_defaults
+            .into_iter()
+            .chain(bindings)
+            .chain(viewer_bindings),
+    );
     // A hidden Explorer can leave focus on a node absent from the current frame.
     // GPUI then dispatches from the root and reaches only the global Run listener.
     cx.on_action(|action: &Run, cx| {
@@ -125,7 +155,15 @@ fn valid_shortcut(key: &str) -> bool {
 }
 
 pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> String {
-    let Some(binding) = w.highest_precedence_binding_for_action(&Run { command }) else {
+    let action = Run { command };
+    let Some(binding) = w
+        .highest_precedence_binding_for_action(&action)
+        .or_else(|| {
+            KeyContext::parse("ImageViewer")
+                .ok()
+                .and_then(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx))
+        })
+    else {
         return label.to_owned();
     };
     let shortcut = binding
@@ -348,6 +386,19 @@ impl Workspace {
                     }
                 })
                 .detach();
+            }
+            Command::ZoomIn
+            | Command::ZoomOut
+            | Command::ZoomFit
+            | Command::ZoomActual
+            | Command::PanUp
+            | Command::PanDown
+            | Command::PanLeft
+            | Command::PanRight => {
+                if let Some(View::Image(view)) = self.views.get(&self.state.current()) {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_command(cmd, cx));
+                }
             }
         }
     }
@@ -719,6 +770,14 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
         ("Find Workspace File", FindFile),
         ("Open Folder", OpenFolder),
         ("Save", Save),
+        ("Zoom In", ZoomIn),
+        ("Zoom Out", ZoomOut),
+        ("Zoom to Fit", ZoomFit),
+        ("Actual Size (100%)", ZoomActual),
+        ("Pan Image Up", PanUp),
+        ("Pan Image Down", PanDown),
+        ("Pan Image Left", PanLeft),
+        ("Pan Image Right", PanRight),
     ];
     let query = query.to_lowercase();
     commands
@@ -728,4 +787,28 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
             query.chars().all(|c| chars.any(|n| n == c))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn image_viewer_keybindings_and_palette_parse_cleanly() {
+        assert!(KeyContext::parse("ImageViewer").is_ok());
+        for (key, command) in image_viewer_bindings() {
+            assert!(valid_shortcut(key), "invalid viewer shortcut: {key}");
+            let _ = KeyBinding::new(key, Run { command }, Some("ImageViewer"));
+        }
+        assert!(
+            palette_matches("zoomfit")
+                .iter()
+                .any(|(_, cmd)| *cmd == Command::ZoomFit)
+        );
+        assert!(
+            palette_matches("actual")
+                .iter()
+                .any(|(_, cmd)| *cmd == Command::ZoomActual)
+        );
+    }
 }

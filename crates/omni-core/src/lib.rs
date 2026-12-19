@@ -1,4 +1,5 @@
 mod layout;
+pub mod viewer;
 use anyhow::{Context, Result, bail, ensure};
 pub use layout::*;
 use rusqlite::Connection;
@@ -10,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+pub use viewer::{MediaState, ViewerKind, ZoomState};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -77,10 +79,17 @@ impl Settings {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Resource {
     Editor(Id),
+    // Retained for backward compatibility with persisted read-only file-pager tabs;
+    // rich viewers use `Resource::Media` so per-kind viewer state round-trips cleanly.
     File(PathBuf),
     Directory(PathBuf),
     Terminal(PathBuf),
     Browser(String),
+    Media {
+        path: PathBuf,
+        #[serde(default)]
+        state: MediaState,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -165,8 +174,18 @@ impl Session {
             ensure!(p.tabs.contains(&p.active), "Missing active tab");
             for t in &p.tabs {
                 ensure!(ids.insert(t) && self.tabs.contains_key(t), "Invalid tab");
-                if let Resource::Editor(d) = self.tabs[t].resource {
-                    ensure!(self.docs.contains_key(&d), "Missing document");
+                match &self.tabs[t].resource {
+                    Resource::Editor(d) => {
+                        ensure!(self.docs.contains_key(d), "Missing document");
+                    }
+                    Resource::Media { path, state } => {
+                        // Missing or stale on-disk files remain valid so restored windows keep
+                        // their layout and show the viewer's inline error/retry card; only
+                        // structurally invalid state is rejected.
+                        ensure!(!path.as_os_str().is_empty(), "Empty media path");
+                        ensure!(state.is_valid(), "Invalid media viewer state");
+                    }
+                    _ => {}
                 }
             }
         }
@@ -497,5 +516,63 @@ dark_theme = "one-dark-pro"
         assert!(Settings::parse(r#"appearance = "midnight""#).is_err());
         assert!(Settings::parse(r#"font_size = 8"#).is_err());
         assert!(Settings::parse(r#"unknown_key = true"#).is_err());
+    }
+    #[test]
+    fn media_resource_validates_and_restores_stale_paths() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        let mut session = Session::default();
+        let tab_id = session.alloc();
+        session.tabs.insert(
+            tab_id,
+            Tab {
+                resource: Resource::Media {
+                    path: PathBuf::from("/nonexistent/stale/photo.png"),
+                    state: MediaState::Image {
+                        zoom: ZoomState {
+                            scale: Some(2.5),
+                            pan_x: -40.0,
+                            pan_y: 18.0,
+                        },
+                    },
+                },
+                pinned: true,
+                preview: false,
+            },
+        );
+        session.layout.pane_mut(1).tabs.push(tab_id);
+        session.validate()?;
+        let row_id = db.insert(&session)?;
+        assert_eq!(db.load()?, vec![(row_id, session.clone())]);
+
+        // Forward-compatibility: omitted `state` defaults to fit-mode Image.
+        let forward_compat: Resource =
+            serde_json::from_str(r#"{"Media":{"path":"/tmp/missing.webp"}}"#)?;
+        assert_eq!(
+            forward_compat,
+            Resource::Media {
+                path: PathBuf::from("/tmp/missing.webp"),
+                state: MediaState::default(),
+            }
+        );
+
+        // Reject empty paths and out-of-range/non-finite zoom scale.
+        session.tabs.get_mut(&tab_id).unwrap().resource = Resource::Media {
+            path: PathBuf::new(),
+            state: MediaState::default(),
+        };
+        assert!(session.validate().is_err());
+
+        session.tabs.get_mut(&tab_id).unwrap().resource = Resource::Media {
+            path: PathBuf::from("/tmp/bad-zoom.png"),
+            state: MediaState::Image {
+                zoom: ZoomState {
+                    scale: Some(99.0),
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                },
+            },
+        };
+        assert!(session.validate().is_err());
+        Ok(())
     }
 }

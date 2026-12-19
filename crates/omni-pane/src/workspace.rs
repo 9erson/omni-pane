@@ -98,6 +98,26 @@ impl Workspace {
                             });
                         }
                     }
+                    let mut media_updates = Vec::new();
+                    for (&id, tab) in &mut this.state.tabs {
+                        if let Resource::Media { path, .. } = &mut tab.resource
+                            && let Ok(suffix) = path.strip_prefix(old)
+                        {
+                            let updated = if suffix.as_os_str().is_empty() {
+                                new.clone()
+                            } else {
+                                new.join(suffix)
+                            };
+                            *path = updated.clone();
+                            media_updates.push((id, updated));
+                        }
+                    }
+                    for (id, updated) in media_updates {
+                        if let Some(View::Image(view)) = this.views.get(&id) {
+                            let view = view.clone();
+                            view.update(cx, |v, cx| v.set_path(updated, w, cx));
+                        }
+                    }
                 }
                 FileEvent::Changed => {}
             }
@@ -132,6 +152,7 @@ impl Workspace {
                         tab.resource = Resource::Directory(p)
                     }
                 }
+                View::Image(v) => tab.resource = v.read(cx).resource(),
                 _ => {}
             }
         }
@@ -170,6 +191,9 @@ impl Workspace {
                     view => view,
                 },
                 Resource::File(path) => self.paged_view(path, w, cx),
+                Resource::Media { path, state } => match state {
+                    MediaState::Image { zoom } => self.image_view(path, zoom, w, cx),
+                },
                 Resource::Directory(p) => View::Directory(Self::files(vec![], Some(p), w, cx)),
                 Resource::Terminal(p) => {
                     let t = cx.new(|cx| Terminal::new(p, w, cx));
@@ -210,6 +234,23 @@ impl Workspace {
         View::Large(view)
     }
 
+    fn image_view(
+        &self,
+        path: PathBuf,
+        zoom: omni_core::ZoomState,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> View {
+        let weak = cx.weak_entity();
+        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> =
+            Arc::new(move |cmd, w, cx| {
+                let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
+            });
+        let view = cx.new(|cx| ImageView::new(path, zoom, on_command, w, cx));
+        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
+        View::Image(view)
+    }
+
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ensure_visible(w, cx);
         if self.state.explorer
@@ -226,6 +267,7 @@ impl Workspace {
         let handle = match self.views.get(&self.state.current()) {
             Some(View::Editor(v)) => v.focus_handle(cx),
             Some(View::Large(v)) => v.focus_handle(cx),
+            Some(View::Image(v)) => v.focus_handle(cx),
             Some(View::Terminal(v)) => v.focus_handle(cx),
             Some(View::Directory(v)) => v.focus_handle(cx),
             Some(View::Browser(v)) => v.focus_handle(cx),
@@ -411,6 +453,11 @@ impl Workspace {
         }
         let resource = if path.is_dir() {
             Resource::Directory(path)
+        } else if let Some(kind) = omni_core::viewer::detect_kind(&path) {
+            Resource::Media {
+                path,
+                state: MediaState::for_kind(kind),
+            }
         } else {
             let d = self.state.alloc();
             self.state.docs.insert(
@@ -440,7 +487,7 @@ impl Workspace {
     pub(super) fn path(&self, id: Id) -> Option<&PathBuf> {
         match &self.state.tabs[&id].resource {
             Resource::Editor(d) => self.state.docs[d].path.as_ref(),
-            Resource::Directory(p) | Resource::File(p) => Some(p),
+            Resource::Directory(p) | Resource::File(p) | Resource::Media { path: p, .. } => Some(p),
             _ => None,
         }
     }
@@ -482,6 +529,7 @@ impl Workspace {
         match &self.views[&id] {
             View::Terminal(t) => Resource::Terminal(t.read(cx).cwd()),
             View::Browser(b) => Resource::Browser(b.read(cx).url()),
+            View::Image(v) => v.read(cx).resource(),
             _ => self.state.tabs[&id].resource.clone(),
         }
     }
