@@ -372,7 +372,15 @@ impl Workspace {
         if oversized || omni_core::read_text(&path).is_err() {
             return self.paged_view(path, w, cx);
         }
-        let view = cx.new(|cx| MarkdownView::new(path, w, cx));
+        let weak = cx.weak_entity();
+        // Link clicks reuse the browser tab path, like the Word viewer's
+        // hyperlinks: Resource::Browser(url) goes through the same add().
+        let open_url: Arc<dyn Fn(&str, &mut Window, &mut App)> = Arc::new(move |url, w, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.add(Resource::Browser(url.to_owned()), false, w, cx)
+            });
+        });
+        let view = cx.new(|cx| MarkdownView::new(path, open_url, w, cx));
         View::Markdown(view)
     }
 

@@ -1,15 +1,14 @@
 //! Pure, GPUI-free Markdown model over pulldown-cmark: parse document text
-//! into a bounded block list of headings and paragraphs with styled runs.
+//! into a bounded block list of headings, paragraphs, fenced code blocks,
+//! nested lists, blockquotes, pipe tables and styled runs with links.
 //! Parsing is entirely local; the UI crate consumes this Block model, never
 //! the parser. Raw HTML and image syntax contribute nothing — they are
-//! dropped, never rendered. Tables and strikethrough are enabled through
-//! the parser's option flags; table structure itself renders in a later
-//! slice, so table events are skipped.
+//! dropped, never rendered. Only http(s) link targets survive parsing.
 
 use pulldown_cmark::{Options, Parser};
 
-/// Block budget: parsing stops after this many blocks, with `truncated`.
-pub const BLOCK_BUDGET: usize = 20_000;
+/// Block budget: parsing stops at this many blocks, with `truncated`.
+pub const BLOCK_BUDGET: usize = 5_000;
 
 /// Inline content of one block, flattened to the topmost style. Nested
 /// emphasis (e.g. bold wrapping italic) renders with the outer style.
@@ -20,13 +19,51 @@ pub enum Run {
     Italic(String),
     Strikethrough(String),
     Code(String),
+    /// A link whose http(s) target survived parsing; other targets render
+    /// as their text only.
+    Link {
+        target: String,
+        text: String,
+    },
 }
 
-/// One rendered block: a heading with its level or a paragraph.
+/// Column alignment carried from the pipe-table alignment row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// One block. Lists and quotes nest blocks recursively; malformed or
+/// unterminated input renders best-effort.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
-    Heading { level: u8, runs: Vec<Run> },
-    Paragraph { runs: Vec<Run> },
+    Heading {
+        level: u8,
+        runs: Vec<Run>,
+    },
+    Paragraph {
+        runs: Vec<Run>,
+    },
+    /// Fenced or indented code, kept as plain text.
+    CodeBlock {
+        text: String,
+    },
+    /// A blockquote's set-off content.
+    Quote {
+        blocks: Vec<Block>,
+    },
+    /// Ordered when `start` is `Some(first number)`.
+    List {
+        start: Option<u64>,
+        items: Vec<Vec<Block>>,
+    },
+    Table {
+        header: Vec<String>,
+        align: Vec<Align>,
+        rows: Vec<Vec<String>>,
+    },
 }
 
 /// The parsed document: bounded blocks plus a truncation flag.
@@ -44,117 +81,313 @@ enum Style {
     Strikethrough,
 }
 
-/// Parse Markdown text into the bounded Block model. Empty input yields an
-/// empty document (an empty preview, not an error). CRLF line endings
-/// parse like LF.
-pub fn parse(text: &str) -> Document {
-    let mut document = Document::default();
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    let parser = Parser::new_ext(text, options);
-    // The block being collected, if any. `None` between blocks.
-    let mut heading_level: Option<u8> = None;
-    let mut runs: Vec<Run> = Vec::new();
-    // Inline style stack: nested containers flatten to the outermost.
-    let mut styles: Vec<Style> = Vec::new();
-    // Containers whose entire content is dropped: raw HTML blocks and
-    // image syntax (alt text included).
-    let mut skip_depth = 0usize;
+/// Streaming recursive-descent parser over pulldown-cmark events.
+struct State<'a> {
+    events: std::vec::IntoIter<pulldown_cmark::Event<'a>>,
+    budget: usize,
+    truncated: bool,
+}
 
-    let flush = |document: &mut Document, heading_level: &mut Option<u8>, runs: &mut Vec<Run>| {
-        if let Some(level) = heading_level.take() {
-            if document.blocks.len() < BLOCK_BUDGET {
-                document.blocks.push(Block::Heading {
-                    level,
-                    runs: std::mem::take(runs),
-                });
-            } else {
-                document.truncated = true;
-                runs.clear();
-            }
-        }
-    };
-
-    for event in parser {
-        use pulldown_cmark::Event::{
-            Code, End, HardBreak, Html, InlineHtml, SoftBreak, Start, Text,
-        };
-        if skip_depth > 0 {
+impl<'a> State<'a> {
+    /// Parse top-level blocks until EOF. With `until`, stop right after the
+    /// container's matching End event (and include the returned blocks).
+    fn parse_blocks(&mut self, until: Option<pulldown_cmark::TagEnd>) -> Vec<Block> {
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        let mut blocks = Vec::new();
+        while let Some(event) = self.events.next() {
             match event {
-                Start(_) => skip_depth += 1,
-                End(_) => skip_depth -= 1,
+                Event::Start(Tag::Heading { level, .. }) => {
+                    let runs = self.inline_runs(Some(TagEnd::Heading(level)));
+                    self.push(
+                        &mut blocks,
+                        Block::Heading {
+                            level: level as u8,
+                            runs,
+                        },
+                    );
+                }
+                Event::Start(Tag::Paragraph) => {
+                    let runs = self.inline_runs(Some(TagEnd::Paragraph));
+                    self.push(&mut blocks, Block::Paragraph { runs });
+                }
+                Event::Start(Tag::CodeBlock(_)) => {
+                    let text = self.raw_text(TagEnd::CodeBlock);
+                    self.push(&mut blocks, Block::CodeBlock { text });
+                }
+                Event::Start(Tag::List(start)) => {
+                    let items = self.list_items();
+                    self.push(&mut blocks, Block::List { start, items });
+                }
+                Event::Start(Tag::BlockQuote(_)) => {
+                    let inner = self.parse_blocks(Some(TagEnd::BlockQuote(None)));
+                    self.push(&mut blocks, Block::Quote { blocks: inner });
+                }
+                Event::Start(Tag::Table(alignments)) => {
+                    if let Some(table) = self.table(alignments) {
+                        self.push(&mut blocks, table);
+                    }
+                }
+                Event::Start(Tag::HtmlBlock) => {
+                    let _ = self.raw_text(TagEnd::HtmlBlock);
+                }
+                // Unknown or unsupported container: skip its content
+                // wholesale so nothing half-renders.
+                Event::Start(_) => {
+                    let mut depth = 1usize;
+                    for inner in self.events.by_ref() {
+                        match inner {
+                            Event::Start(_) => depth += 1,
+                            Event::End(_) => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Event::End(tag) => {
+                    if Some(&tag) == until.as_ref() {
+                        return blocks;
+                    }
+                }
                 _ => {}
             }
-            continue;
         }
-        match event {
-            Start(tag) => {
-                use pulldown_cmark::Tag::{Heading, Image, Table};
-                match tag {
-                    Heading { level, .. } => {
-                        flush(&mut document, &mut heading_level, &mut runs);
-                        heading_level = Some(level as u8);
-                    }
-                    Image { .. } | Table { .. } => skip_depth += 1,
-                    _ => {
-                        let style = match tag {
-                            pulldown_cmark::Tag::Strong => Some(Style::Bold),
-                            pulldown_cmark::Tag::Emphasis => Some(Style::Italic),
-                            pulldown_cmark::Tag::Strikethrough => Some(Style::Strikethrough),
-                            _ => None,
-                        };
-                        if let Some(style) = style {
-                            styles.push(style);
-                        }
+        blocks
+    }
+
+    /// Push a block, honoring the block budget.
+    fn push(&mut self, blocks: &mut Vec<Block>, block: Block) {
+        if self.budget < BLOCK_BUDGET {
+            self.budget += 1;
+            blocks.push(block);
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    /// Consume raw text until the container closes (code blocks, HTML,
+    /// table cells).
+    fn raw_text(&mut self, until: pulldown_cmark::TagEnd) -> String {
+        use pulldown_cmark::Event;
+        let mut text = String::new();
+        let mut depth = 1usize;
+        for event in self.events.by_ref() {
+            match event {
+                Event::Start(_) => depth += 1,
+                Event::End(tag) => {
+                    depth -= 1;
+                    if depth == 0 || tag == until {
+                        break;
                     }
                 }
+                Event::Text(t) => text.push_str(&t),
+                Event::SoftBreak | Event::HardBreak => text.push('\n'),
+                _ => {}
             }
-            End(tag) => {
-                use pulldown_cmark::TagEnd;
-                match tag {
-                    TagEnd::Paragraph => {
-                        if document.blocks.len() < BLOCK_BUDGET {
-                            document.blocks.push(Block::Paragraph {
-                                runs: std::mem::take(&mut runs),
-                            });
-                        } else {
-                            document.truncated = true;
-                            runs.clear();
+        }
+        text
+    }
+
+    /// One list's items: each item's inner blocks until End(ListItem), and
+    /// the whole list until End(List).
+    fn list_items(&mut self) -> Vec<Vec<Block>> {
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        let mut items = Vec::new();
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::Start(Tag::Item) => {
+                    let inner = self.parse_blocks(Some(TagEnd::Item));
+                    items.push(inner);
+                }
+                Event::End(TagEnd::List(_)) => return items,
+                Event::Start(_) | Event::End(_) => {}
+                _ => {}
+            }
+        }
+        items
+    }
+
+    /// A table: header cells, alignment and body rows, text-only cells.
+    /// Malformed tables degrade to whatever cells arrived.
+    fn table(&mut self, alignments: Vec<pulldown_cmark::Alignment>) -> Option<Block> {
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        let align_of = |a: &pulldown_cmark::Alignment| match a {
+            pulldown_cmark::Alignment::Center => Align::Center,
+            pulldown_cmark::Alignment::Right => Align::Right,
+            _ => Align::Left,
+        };
+        let align: Vec<Align> = alignments.iter().map(align_of).collect();
+        let mut header = Vec::new();
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut in_head = false;
+        let mut row: Vec<String> = Vec::new();
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::Start(Tag::TableHead) => in_head = true,
+                Event::Start(Tag::TableRow) => row = Vec::new(),
+                Event::Start(Tag::TableCell) => {
+                    let text = self.raw_text(TagEnd::TableCell);
+                    if in_head {
+                        header.push(text);
+                    } else {
+                        row.push(text);
+                    }
+                }
+                Event::End(TagEnd::TableHead) => in_head = false,
+                Event::End(TagEnd::TableRow) => {
+                    if !row.is_empty() {
+                        rows.push(std::mem::take(&mut row));
+                    }
+                }
+                Event::End(TagEnd::Table) => {
+                    if header.is_empty() && rows.is_empty() {
+                        return None;
+                    }
+                    return Some(Block::Table {
+                        header,
+                        align,
+                        rows,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if header.is_empty() && rows.is_empty() {
+            None
+        } else {
+            Some(Block::Table {
+                header,
+                align,
+                rows,
+            })
+        }
+    }
+
+    /// Inline runs until `until` (an End event or None for EOF). Image
+    /// syntax drops entirely; HTML strips to nothing; links keep only
+    /// http(s) targets.
+    fn inline_runs(&mut self, until: Option<pulldown_cmark::TagEnd>) -> Vec<Run> {
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        let mut runs = Vec::new();
+        let mut styles: Vec<Style> = Vec::new();
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::End(tag) => {
+                    if Some(&tag) == until.as_ref() {
+                        return runs;
+                    }
+                    match tag {
+                        TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough => {
+                            styles.pop();
                         }
-                        styles.clear();
+                        _ => {}
                     }
-                    TagEnd::Heading(_) => flush(&mut document, &mut heading_level, &mut runs),
-                    TagEnd::Strong => {
-                        styles.pop();
+                }
+                Event::Start(tag) => match tag {
+                    Tag::Strong => styles.push(Style::Bold),
+                    Tag::Emphasis => styles.push(Style::Italic),
+                    Tag::Strikethrough => styles.push(Style::Strikethrough),
+                    Tag::Link { dest_url, .. } => {
+                        // Collect the link's inner text; only http(s) keeps
+                        // its target. Nested markup flattens to text.
+                        let text = self.link_text();
+                        let http =
+                            dest_url.starts_with("http://") || dest_url.starts_with("https://");
+                        if http {
+                            runs.push(Run::Link {
+                                target: dest_url.into_string(),
+                                text,
+                            });
+                        } else if !text.is_empty() {
+                            let style = styles.last().copied();
+                            runs.push(match style {
+                                Some(Style::Bold) => Run::Bold(text),
+                                Some(Style::Italic) => Run::Italic(text),
+                                Some(Style::Strikethrough) => Run::Strikethrough(text),
+                                None => Run::Text(text),
+                            });
+                        }
                     }
-                    TagEnd::Emphasis => {
-                        styles.pop();
-                    }
-                    TagEnd::Strikethrough => {
-                        styles.pop();
+                    Tag::Image { .. } => {
+                        // Drop the whole image container, alt text included.
+                        let mut depth = 1usize;
+                        for inner in self.events.by_ref() {
+                            match inner {
+                                Event::Start(_) => depth += 1,
+                                Event::End(_) => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     _ => {}
+                },
+                Event::Text(t) => {
+                    let style = styles.last().copied();
+                    let run = match style {
+                        Some(Style::Bold) => Run::Bold(t.into_string()),
+                        Some(Style::Italic) => Run::Italic(t.into_string()),
+                        Some(Style::Strikethrough) => Run::Strikethrough(t.into_string()),
+                        None => Run::Text(t.into_string()),
+                    };
+                    runs.push(run);
                 }
+                Event::Code(t) => runs.push(Run::Code(t.into_string())),
+                Event::SoftBreak | Event::HardBreak => runs.push(Run::Text(" ".to_string())),
+                Event::Html(_) | Event::InlineHtml(_) => {}
+                _ => {}
             }
-            Text(text) => {
-                let run = match styles.last() {
-                    Some(Style::Bold) => Run::Bold(text.into_string()),
-                    Some(Style::Italic) => Run::Italic(text.into_string()),
-                    Some(Style::Strikethrough) => Run::Strikethrough(text.into_string()),
-                    _ => Run::Text(text.into_string()),
-                };
-                runs.push(run);
-            }
-            Code(code) => runs.push(Run::Code(code.into_string())),
-            SoftBreak | HardBreak => runs.push(Run::Text(" ".to_string())),
-            Html(_) | InlineHtml(_) => {}
-            _ => {}
         }
+        runs
     }
-    // A heading that hit the budget mid-parse still reports truncation.
-    if document.blocks.len() >= BLOCK_BUDGET && (heading_level.is_some() || !runs.is_empty()) {
-        document.truncated = true;
+
+    /// A link's inner text through nested markup, flattened.
+    fn link_text(&mut self) -> String {
+        use pulldown_cmark::Event;
+        let mut text = String::new();
+        let mut depth = 1usize;
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Event::Text(t) => text.push_str(&t),
+                Event::Code(t) => text.push_str(&t),
+                Event::SoftBreak | Event::HardBreak => text.push(' '),
+                _ => {}
+            }
+        }
+        text
     }
-    document
+}
+
+/// Parse Markdown text into the bounded Block model. Empty input yields an
+/// empty document (an empty preview, not an error). CRLF line endings
+/// parse like LF; malformed constructs render best-effort.
+pub fn parse(text: &str) -> Document {
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    let events: Vec<_> = Parser::new_ext(text, options).collect();
+    let mut state = State {
+        events: events.into_iter(),
+        budget: 0,
+        truncated: false,
+    };
+    let blocks = state.parse_blocks(None);
+    Document {
+        blocks,
+        truncated: state.truncated,
+    }
 }
 
 #[cfg(test)]
@@ -169,10 +402,34 @@ mod tests {
                 | Run::Bold(s)
                 | Run::Italic(s)
                 | Run::Strikethrough(s)
-                | Run::Code(s) => s.clone(),
+                | Run::Code(s)
+                | Run::Link { text: s, .. } => s.clone(),
             })
             .collect();
         strings.join("")
+    }
+
+    fn paragraphs_text(doc: &Document) -> String {
+        let mut out = String::new();
+        for block in &doc.blocks {
+            match block {
+                Block::Heading { runs, .. } | Block::Paragraph { runs } => {
+                    out.push_str(&text_of(runs));
+                    out.push('\n');
+                }
+                Block::CodeBlock { text } => out.push_str(text),
+                Block::Quote { blocks } => {
+                    for b in blocks {
+                        if let Block::Paragraph { runs } = b {
+                            out.push_str(&text_of(runs));
+                        }
+                    }
+                    out.push('\n');
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     #[test]
@@ -238,14 +495,7 @@ mod tests {
         let doc = parse(
             "Before\n\n<div>\nhtml block\n</div>\n\n![alt text](img.png)\n\nInline <b>html</b> is plain text.\n",
         );
-        let text: Vec<String> = doc
-            .blocks
-            .iter()
-            .map(|b| match b {
-                Block::Heading { runs, .. } | Block::Paragraph { runs } => text_of(runs),
-            })
-            .collect();
-        let joined = text.join("\n");
+        let joined = paragraphs_text(&doc);
         assert!(!joined.contains("<div>"), "raw HTML must be dropped");
         assert!(!joined.contains("html block"), "HTML blocks drop entirely");
         assert!(
@@ -258,16 +508,137 @@ mod tests {
     }
 
     #[test]
-    fn table_syntax_does_not_crash_and_stays_out_of_v1_blocks() {
-        let doc = parse("| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter the table.\n");
-        assert!(doc.blocks.iter().any(
-            |b| matches!(b, Block::Paragraph { runs } if text_of(runs) == "After the table.")
-        ));
-        assert!(
-            !doc.blocks
-                .iter()
-                .any(|b| matches!(b, Block::Heading { .. }))
+    fn fenced_code_blocks_stay_plain_text() {
+        let doc = parse("Before\n\n```rust\nfn main() { **not bold** }\n```\n\nAfter.\n");
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(
+            doc.blocks[1],
+            Block::CodeBlock {
+                text: "fn main() { **not bold** }\n".to_string()
+            }
         );
+    }
+
+    #[test]
+    fn unterminated_fence_renders_best_effort() {
+        let doc = parse("```\nnever closed\nrest of the document\n");
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(matches!(doc.blocks[0], Block::CodeBlock { .. }));
+        let text = match &doc.blocks[0] {
+            Block::CodeBlock { text } => text.clone(),
+            _ => String::new(),
+        };
+        assert!(text.contains("rest of the document"));
+    }
+
+    #[test]
+    fn nested_lists_keep_order_markers_and_depth() {
+        let doc =
+            parse("1. first\n2. second\n   - inner a\n   - inner b\n     1. deep\n3. third\n");
+        let Block::List { start, items } = &doc.blocks[0] else {
+            panic!("expected a list");
+        };
+        assert_eq!(*start, Some(1));
+        assert_eq!(items.len(), 3);
+        // The second item carries a nested unordered list whose second item
+        // nests an ordered list.
+        let nested = items[1]
+            .iter()
+            .find_map(|b| matches!(b, Block::List { start: None, .. }).then_some(b));
+        assert!(nested.is_some(), "inner bullet list must nest");
+        let Block::List {
+            items: inner_items, ..
+        } = nested.unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(inner_items.len(), 2);
+        assert!(
+            inner_items[1]
+                .iter()
+                .any(|b| matches!(b, Block::List { start: Some(1), .. }))
+        );
+    }
+
+    #[test]
+    fn deeply_nested_lists_do_not_crash() {
+        let mut text = String::new();
+        for depth in 0..20 {
+            text.push_str(&format!("{}- level {depth}\n", "  ".repeat(depth)));
+        }
+        let doc = parse(&text);
+        assert!(matches!(doc.blocks[0], Block::List { .. }));
+        assert!(!doc.truncated);
+    }
+
+    #[test]
+    fn blockquotes_nest_their_blocks() {
+        let doc = parse("> quoted **bold** line\n> more\n\nAfter.\n");
+        assert_eq!(doc.blocks.len(), 2);
+        let Block::Quote { blocks } = &doc.blocks[0] else {
+            panic!("expected a quote");
+        };
+        let Block::Paragraph { runs } = &blocks[0] else {
+            panic!("expected a paragraph inside the quote");
+        };
+        assert!(
+            runs.iter()
+                .any(|r| matches!(r, Run::Bold(s) if s == "bold"))
+        );
+        assert!(text_of(runs).contains("more"));
+    }
+
+    #[test]
+    fn pipe_tables_keep_header_rows_and_alignment() {
+        let doc = parse("| Left | Right |\n|:---|---:|\n| 1 | 2 |\n| 3 | 4 |\n");
+        let Block::Table {
+            header,
+            align,
+            rows,
+        } = &doc.blocks[0]
+        else {
+            panic!("expected a table");
+        };
+        assert_eq!(header, &["Left".to_string(), "Right".to_string()]);
+        assert_eq!(align, &vec![Align::Left, Align::Right]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], &["1".to_string(), "2".to_string()]);
+    }
+
+    #[test]
+    fn malformed_tables_render_best_effort() {
+        // Missing separator row: CommonMark treats this as paragraphs, not
+        // a crash; the rest of the document still shows.
+        let doc = parse("| a | b |\n| no | separator |\n\nAfter.\n");
+        assert!(paragraphs_text(&doc).contains("After."));
+    }
+
+    #[test]
+    fn links_keep_http_targets_and_reject_others() {
+        let doc = parse(
+            "[site](https://example.com) and [local](ftp://example.com) and [mail](mailto:a@b.c) and [relative](page.html)\n",
+        );
+        let Block::Paragraph { runs } = &doc.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let links: Vec<&Run> = runs
+            .iter()
+            .filter(|r| matches!(r, Run::Link { .. }))
+            .collect();
+        assert_eq!(links.len(), 1, "only http(s) keeps a target");
+        match links[0] {
+            Run::Link { target, text } => {
+                assert_eq!(target, "https://example.com");
+                assert_eq!(text, "site");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            text_of(runs).contains("local"),
+            "rejected links keep their text"
+        );
+        assert!(text_of(runs).contains("mail"));
+        assert!(text_of(runs).contains("relative"));
     }
 
     #[test]
@@ -275,6 +646,19 @@ mod tests {
         let doc = parse("");
         assert!(doc.blocks.is_empty());
         assert!(!doc.truncated);
+    }
+
+    #[test]
+    fn blank_only_input_yields_an_empty_document() {
+        let doc = parse("   \n\n  \n");
+        assert!(doc.blocks.is_empty());
+    }
+
+    #[test]
+    fn no_trailing_newline_parses() {
+        let doc = parse("# Head\n\nfinal paragraph");
+        assert_eq!(doc.blocks.len(), 2);
+        assert!(paragraphs_text(&doc).contains("final paragraph"));
     }
 
     #[test]
@@ -298,18 +682,21 @@ mod tests {
     }
 
     #[test]
+    fn a_single_very_long_line_parses() {
+        let long = format!("# Head\n\n{}\n", "word ".repeat(100_000));
+        let doc = parse(&long);
+        assert_eq!(doc.blocks.len(), 2);
+    }
+
+    #[test]
     fn the_block_budget_truncates_with_a_flag() {
-        let mut text = String::new();
-        for i in 0..200 {
-            text.push_str(&format!("Paragraph {i}.\n\n"));
-        }
-        let doc = parse(&text);
-        assert_eq!(doc.blocks.len(), 200);
-        assert!(!doc.truncated);
-        // 300 paragraphs past a tiny budget: truncated flag set.
-        let small = parse(&"x\n\n".repeat(3));
-        let _ = small;
-        let doc = parse(&text.repeat(200));
+        let small = "x\n\n".repeat(BLOCK_BUDGET);
+        let doc = parse(&small);
+        assert_eq!(doc.blocks.len(), BLOCK_BUDGET);
+        assert!(!doc.truncated, "exactly at the budget is not truncated");
+
+        let big = "x\n\n".repeat(BLOCK_BUDGET + 1);
+        let doc = parse(&big);
         assert!(doc.truncated, "past the budget the flag must set");
         assert_eq!(doc.blocks.len(), BLOCK_BUDGET);
     }
