@@ -61,6 +61,31 @@ pub struct ScanOutcome {
     pub truncated: bool,
     /// A walk cap (visited entries or files) stopped the walk early.
     pub walk_capped: bool,
+    /// Integrity stamps for every file that yielded matches, captured when
+    /// the scan read it. Replace All re-checks them before staging so a
+    /// file that changed on disk since the scan is skipped as stale.
+    pub stamps: Vec<FileStamp>,
+}
+
+/// A scanned file's length and modification time at scan time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStamp {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Whether a file still carries the scan-time stamp: the current
+/// `(len, modified)` metadata must equal the recorded values. `None`
+/// current metadata (unreadable file) never matches.
+pub fn stamp_matches_len_modified(
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    current: Option<(u64, Option<std::time::SystemTime>)>,
+) -> bool {
+    current.is_some_and(|(current_len, current_modified)| {
+        current_len == len && current_modified == modified
+    })
 }
 
 /// Directories the walk never descends into.
@@ -179,19 +204,33 @@ pub fn scan_roots(
         let Some(text) = file_text(&path, live_buffers) else {
             continue;
         };
+        let mut file_matches = Vec::new();
         for (index, line) in text.lines().enumerate() {
             for at in line_matches(line, query) {
-                if outcome.matches.len() >= limits.max_matches {
+                if outcome.matches.len() + file_matches.len() >= limits.max_matches {
                     outcome.truncated = true;
+                    outcome.matches.extend(file_matches);
                     return outcome;
                 }
-                outcome.matches.push(RootMatch {
+                file_matches.push(RootMatch {
                     path: path.clone(),
                     line: index + 1,
                     column: line[..at].chars().count(),
                     preview: line.trim().to_string(),
                 });
             }
+        }
+        if !file_matches.is_empty() {
+            // Stamp matched files at read time so Replace All can skip a
+            // file that changed on disk since the scan.
+            if let Ok(metadata) = fs::metadata(&path) {
+                outcome.stamps.push(FileStamp {
+                    path: path.clone(),
+                    len: metadata.len(),
+                    modified: metadata.modified().ok(),
+                });
+            }
+            outcome.matches.extend(file_matches);
         }
     }
     outcome
@@ -240,11 +279,10 @@ pub fn apply_replacements(
     Some(out)
 }
 
-/// Byte offsets of every non-overlapping match of `query` across a whole
-/// text, ascending. Offsets are exact byte positions in `text`, including
-/// across `\n` and `\r\n` line endings.
-pub fn match_offsets(text: &str, query: &FindQuery) -> Vec<usize> {
-    let mut offsets = Vec::new();
+/// Split `text` on `\n` (trimming a trailing `\r`) and call
+/// `f(line, line_start_byte)` per line. Shared walk for the offset and
+/// staging helpers.
+fn for_each_line<F: FnMut(&str, usize)>(text: &str, mut f: F) {
     let bytes = text.as_bytes();
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -258,15 +296,24 @@ pub fn match_offsets(text: &str, query: &FindQuery) -> Vec<usize> {
         } else {
             end
         };
-        let line = &text[pos..line_end];
-        for at in line_matches(line, query) {
-            offsets.push(pos + at);
-        }
+        f(&text[pos..line_end], pos);
         match newline {
             Some(n) => pos = n + 1,
             None => break,
         }
     }
+}
+
+/// Byte offsets of every non-overlapping match of `query` across a whole
+/// text, ascending. Offsets are exact byte positions in `text`, including
+/// across `\n` and `\r\n` line endings.
+pub fn match_offsets(text: &str, query: &FindQuery) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    for_each_line(text, |line, start| {
+        for at in line_matches(line, query) {
+            offsets.push(start + at);
+        }
+    });
     offsets
 }
 
@@ -282,29 +329,12 @@ pub fn plan_replace_matches(
 ) -> ReplaceDecision {
     let mut current_positions = Vec::new();
     let mut line = 1usize;
-    let bytes = current_text.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let newline = bytes[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|i| pos + i);
-        let end = newline.unwrap_or(bytes.len());
-        let line_end = if end > pos && bytes[end - 1] == b'\r' {
-            end - 1
-        } else {
-            end
-        };
-        let text_line = &current_text[pos..line_end];
+    for_each_line(current_text, |text_line, _start| {
         for at in line_matches(text_line, query) {
             current_positions.push((line, text_line[..at].chars().count()));
         }
         line += 1;
-        match newline {
-            Some(n) => pos = n + 1,
-            None => break,
-        }
-    }
+    });
     if current_positions != scanned {
         return ReplaceDecision::Skipped(SkipReason::Stale);
     }
@@ -686,5 +716,34 @@ mod tests {
         let drifted = "needle here\nneedle again\nextra needle\n";
         let decision = plan_replace_matches(drifted, &scanned, &q, 6, "pin");
         assert_eq!(decision, ReplaceDecision::Skipped(SkipReason::Stale));
+    }
+
+    #[test]
+    fn matched_files_carry_integrity_stamps_and_checks_reject_drift() {
+        let root = temp_tree("stamps");
+        write(&root.join("doc.txt"), "needle\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        assert_eq!(outcome.stamps.len(), 1);
+        let stamp = &outcome.stamps[0];
+        assert_eq!(stamp.path, root.join("doc.txt"));
+        assert_eq!(stamp.len, "needle\n".len() as u64);
+        // Same metadata matches; a changed length never does.
+        assert!(stamp_matches_len_modified(
+            stamp.len,
+            stamp.modified,
+            Some((stamp.len, stamp.modified))
+        ));
+        assert!(!stamp_matches_len_modified(
+            stamp.len,
+            stamp.modified,
+            Some((stamp.len + 1, stamp.modified))
+        ));
+        assert!(!stamp_matches_len_modified(stamp.len, stamp.modified, None));
+        fs::remove_dir_all(&root).ok();
     }
 }
