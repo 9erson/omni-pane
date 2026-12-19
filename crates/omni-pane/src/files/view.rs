@@ -417,6 +417,22 @@ impl Files {
                 s.child(img(icon).size(px(16.)).flex_shrink_0())
             })
             .child(div().flex_1().min_w_0().truncate().child(name(&row.path)));
+        // Git status dot: one color for modified, another for untracked;
+        // clean files render nothing.
+        if let Some(badge) = self.git_badges.get(&row.path).copied() {
+            let color = match badge {
+                git_status::Badge::Modified => cx.theme().warning,
+                git_status::Badge::Untracked => cx.theme().link,
+            };
+            line = line.child(
+                div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(color),
+            )
+        }
         if row.favorite {
             line = line.child(div().text_color(muted).child("★"))
         }
