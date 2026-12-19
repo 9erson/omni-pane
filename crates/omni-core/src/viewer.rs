@@ -10,6 +10,7 @@ pub const ZOOM_STEP: f64 = 1.25;
 pub enum ViewerKind {
     Image,
     Pdf,
+    Sheet,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -224,6 +225,11 @@ pub enum MediaState {
         #[serde(default)]
         page: u32,
     },
+    Sheet {
+        /// Active sheet index; clamped to the workbook's sheet count when used.
+        #[serde(default)]
+        sheet: u32,
+    },
 }
 
 impl Default for MediaState {
@@ -244,6 +250,7 @@ impl MediaState {
                 zoom: ZoomState::default(),
                 page: 0,
             },
+            ViewerKind::Sheet => Self::Sheet { sheet: 0 },
         }
     }
 
@@ -251,12 +258,16 @@ impl MediaState {
         match self {
             Self::Image { .. } => ViewerKind::Image,
             Self::Pdf { .. } => ViewerKind::Pdf,
+            Self::Sheet { .. } => ViewerKind::Sheet,
         }
     }
 
     pub fn is_valid(&self) -> bool {
         match self {
+            // Any sheet index is structurally valid; stale indices are clamped to
+            // the workbook's sheet count when the viewer loads.
             Self::Image { zoom } | Self::Pdf { zoom, .. } => zoom.is_valid(),
+            Self::Sheet { .. } => true,
         }
     }
 }
@@ -312,15 +323,46 @@ fn is_pdf_extension(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
+/// Spreadsheet file label used by the inspector, from the extension only.
+pub fn spreadsheet_format_from_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("xlsx") {
+        Some("XLSX")
+    } else if ext.eq_ignore_ascii_case("xlsm") {
+        Some("XLSM")
+    } else if ext.eq_ignore_ascii_case("xls") {
+        Some("XLS")
+    } else {
+        None
+    }
+}
+
+/// `infer` reports specific OOXML/OLE2 spreadsheet types (matched before its
+/// generic zip rule), so xlsx/xlsm/xls bytes win over the extension while
+/// non-spreadsheet zip content (docx, plain archives) stays unclassified.
+fn is_spreadsheet_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.ms-excel"
+    )
+}
+
 fn read_magic_head(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+    // Image/PDF magic sits at offset 0, but `infer`'s OOXML rule scans zip local
+    // file headers several KiB deep to tell xlsx from docx, so read enough head
+    // for spreadsheet detection to work on real files.
+    const MAGIC_HEAD_LEN: usize = 8192;
     let meta = std::fs::metadata(path).ok();
     if meta.as_ref().is_some_and(|m| m.is_dir()) {
         return Err(());
     }
     if meta.as_ref().is_some_and(|m| m.is_file()) {
         let mut file = File::open(path).map_err(|_| ())?;
-        let mut buf = Vec::with_capacity(512);
-        let _ = (&mut file).take(512).read_to_end(&mut buf);
+        let mut buf = Vec::with_capacity(MAGIC_HEAD_LEN);
+        let _ = (&mut file)
+            .take(MAGIC_HEAD_LEN as u64)
+            .read_to_end(&mut buf);
         Ok(Some(buf))
     } else {
         Ok(None)
@@ -332,12 +374,15 @@ pub fn detect_image_format(path: &Path) -> Option<&'static str> {
     detect_image_format_from_bytes(path, head.as_deref())
 }
 
-/// Classify a viewer kind (image vs PDF) using `infer` magic-byte sniffing first
-/// so content overrides misnamed extensions, falling back to extension when bytes
-/// are unavailable or unrecognized (so corrupt/missing files open their error card).
+/// Classify a viewer kind (image vs PDF vs spreadsheet) using `infer` magic-byte
+/// sniffing first so content overrides misnamed extensions, falling back to
+/// extension when bytes are unavailable or unrecognized (so corrupt/missing
+/// files open their error card).
 pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<ViewerKind> {
     let ext_kind = if is_pdf_extension(path) {
         Some(ViewerKind::Pdf)
+    } else if spreadsheet_format_from_extension(path).is_some() {
+        Some(ViewerKind::Sheet)
     } else if format_from_extension(path).is_some() {
         Some(ViewerKind::Image)
     } else {
@@ -348,6 +393,7 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     };
     match infer::get(buf) {
         Some(ty) if ty.mime_type() == "application/pdf" => Some(ViewerKind::Pdf),
+        Some(ty) if is_spreadsheet_mime(ty.mime_type()) => Some(ViewerKind::Sheet),
         Some(_) => detect_image_format_from_bytes(path, Some(buf)).map(|_| ViewerKind::Image),
         None => ext_kind,
     }
@@ -372,6 +418,63 @@ mod tests {
     const PDF_HEAD: &[u8] = b"%PDF-1.7\n1 0 obj\n";
     // Minimal ISO-BMFF ftyp box for HEIC (`ftypheic`).
     const HEIC_HEAD: &[u8] = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicmif1";
+    // Minimal zip-based OOXML spreadsheet (one sheet, `xl/` entries) so `infer`
+    // classifies it as xlsx rather than a generic zip.
+    const XLSX_B64: &str = concat!(
+        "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",
+        "RQEAANYEAAAAAA=="
+    );
+
+    fn xlsx_head() -> Vec<u8> {
+        fn value(byte: u8) -> u32 {
+            match byte {
+                b'A'..=b'Z' => (byte - b'A') as u32,
+                b'a'..=b'z' => (byte - b'a' + 26) as u32,
+                b'0'..=b'9' => (byte - b'0' + 52) as u32,
+                b'+' => 62,
+                b'/' => 63,
+                _ => 0, // '=' padding
+            }
+        }
+        let compact: Vec<u8> = XLSX_B64
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        let mut out = Vec::with_capacity(compact.len() / 4 * 3);
+        for chunk in compact.chunks(4) {
+            let n: u32 = chunk
+                .iter()
+                .enumerate()
+                .fold(0, |acc, (i, &b)| acc | (value(b) << (18 - 6 * i)));
+            let produced = match chunk.len() {
+                4 if chunk[2] == b'=' => 1,
+                4 if chunk[3] == b'=' => 2,
+                _ => 3,
+            };
+            out.extend_from_slice(&n.to_be_bytes()[(4 - produced)..]);
+        }
+        out
+    }
 
     #[test]
     fn detects_all_v1_image_formats() {
@@ -499,6 +602,35 @@ mod tests {
         std::fs::write(&corrupt, b"corrupt").unwrap();
         assert_eq!(detect_kind(&corrupt), Some(ViewerKind::Image));
 
+        // Zip-based xlsx magic classifies as Sheet even under misnamed extensions.
+        let head = xlsx_head();
+        std::fs::write(dir.join("book.xlsx"), &head).unwrap();
+        std::fs::write(dir.join("book.dat"), &head).unwrap();
+        assert_eq!(detect_kind(&dir.join("book.xlsx")), Some(ViewerKind::Sheet));
+        assert_eq!(detect_kind(&dir.join("book.dat")), Some(ViewerKind::Sheet));
+
+        // Generic zip content that is not a spreadsheet overrides the .xlsx
+        // extension instead of opening a broken viewer tab.
+        let zip_as_xlsx = dir.join("fake.xlsx");
+        std::fs::write(&zip_as_xlsx, b"PK\x03\x04 placeholder-not-xlsx").unwrap();
+        assert_eq!(detect_kind(&zip_as_xlsx), None);
+
+        // Corrupt bytes with a spreadsheet extension still classify as Sheet so
+        // the viewer renders its error card.
+        let corrupt_sheet = dir.join("damaged.xlsx");
+        std::fs::write(&corrupt_sheet, b"not-a-spreadsheet").unwrap();
+        assert_eq!(detect_kind(&corrupt_sheet), Some(ViewerKind::Sheet));
+
+        // Extension fallback keeps restored tabs' kinds when bytes are missing.
+        assert_eq!(
+            detect_kind(&PathBuf::from("/nonexistent/restored.xlsx")),
+            Some(ViewerKind::Sheet)
+        );
+        assert_eq!(
+            detect_kind(&PathBuf::from("/nonexistent/restored.XLS")),
+            Some(ViewerKind::Sheet)
+        );
+
         assert_eq!(detect_kind(&dir), None);
         // Nonexistent path falls back to extension so restored tabs keep their kind.
         assert_eq!(
@@ -571,6 +703,25 @@ mod tests {
                 page: 999999,
             }
         );
+
+        // MediaState::Sheet serde defaults & validation.
+        let default_sheet = MediaState::for_kind(ViewerKind::Sheet);
+        assert_eq!(default_sheet.kind(), ViewerKind::Sheet);
+        assert!(default_sheet.is_valid());
+        assert_eq!(default_sheet, MediaState::Sheet { sheet: 0 });
+
+        let minimal_sheet: MediaState = serde_json::from_str(r#"{"kind":"sheet"}"#).unwrap();
+        assert_eq!(minimal_sheet, default_sheet);
+
+        // Stale sheet indices from old sessions stay valid; viewers clamp on load.
+        let with_stale_sheet: MediaState =
+            serde_json::from_str(r#"{"kind":"sheet","sheet":424242}"#).unwrap();
+        assert!(with_stale_sheet.is_valid());
+        assert_eq!(with_stale_sheet, MediaState::Sheet { sheet: 424242 });
+
+        let roundtrip: MediaState =
+            serde_json::from_str(&serde_json::to_string(&with_stale_sheet).unwrap()).unwrap();
+        assert_eq!(roundtrip, with_stale_sheet);
     }
 
     #[test]

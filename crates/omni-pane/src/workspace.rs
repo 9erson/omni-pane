@@ -122,6 +122,10 @@ impl Workspace {
                                 let view = view.clone();
                                 view.update(cx, |v, cx| v.set_path(updated, w, cx));
                             }
+                            Some(View::Sheet(view)) => {
+                                let view = view.clone();
+                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+                            }
                             _ => {}
                         }
                     }
@@ -161,6 +165,7 @@ impl Workspace {
                 }
                 View::Image(v) => tab.resource = v.read(cx).resource(),
                 View::Pdf(v) => tab.resource = v.read(cx).resource(),
+                View::Sheet(v) => tab.resource = v.read(cx).resource(),
                 _ => {}
             }
         }
@@ -202,6 +207,7 @@ impl Workspace {
                 Resource::Media { path, state } => match state {
                     MediaState::Image { zoom } => self.image_view(path, zoom, w, cx),
                     MediaState::Pdf { zoom, page } => self.pdf_view(path, zoom, page, w, cx),
+                    MediaState::Sheet { sheet } => self.sheet_view(path, sheet, w, cx),
                 },
                 Resource::Directory(p) => View::Directory(Self::files(vec![], Some(p), w, cx)),
                 Resource::Terminal(p) => {
@@ -278,6 +284,23 @@ impl Workspace {
         View::Pdf(view)
     }
 
+    fn sheet_view(
+        &self,
+        path: PathBuf,
+        sheet: u32,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> View {
+        let weak = cx.weak_entity();
+        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> =
+            Arc::new(move |cmd, w, cx| {
+                let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
+            });
+        let view = cx.new(|cx| SheetView::new(path, sheet, on_command, w, cx));
+        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
+        View::Sheet(view)
+    }
+
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ensure_visible(w, cx);
         if self.state.explorer
@@ -296,6 +319,7 @@ impl Workspace {
             Some(View::Large(v)) => v.focus_handle(cx),
             Some(View::Image(v)) => v.focus_handle(cx),
             Some(View::Pdf(v)) => v.focus_handle(cx),
+            Some(View::Sheet(v)) => v.focus_handle(cx),
             Some(View::Terminal(v)) => v.focus_handle(cx),
             Some(View::Directory(v)) => v.focus_handle(cx),
             Some(View::Browser(v)) => v.focus_handle(cx),
@@ -559,6 +583,7 @@ impl Workspace {
             View::Browser(b) => Resource::Browser(b.read(cx).url()),
             View::Image(v) => v.read(cx).resource(),
             View::Pdf(v) => v.read(cx).resource(),
+            View::Sheet(v) => v.read(cx).resource(),
             _ => self.state.tabs[&id].resource.clone(),
         }
     }

@@ -10,6 +10,7 @@ mod terminal;
 mod ui;
 mod viewer;
 mod workspace;
+mod xlsx;
 
 use browser::Browser;
 use commands::{Command, Overlay};
@@ -31,6 +32,7 @@ use std::{
 };
 use terminal::Terminal;
 use viewer::ImageView;
+use xlsx::SheetView;
 
 struct Database(Store);
 impl Global for Database {}
@@ -57,6 +59,7 @@ enum View {
     Large(Entity<large_file::LargeFile>),
     Image(Entity<ImageView>),
     Pdf(Entity<PdfView>),
+    Sheet(Entity<SheetView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),
