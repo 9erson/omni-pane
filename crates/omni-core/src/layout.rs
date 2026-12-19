@@ -138,6 +138,22 @@ impl Layout {
     }
 }
 
+/// Clamp a raw tab insertion slot (`0..=tab_count`) so pinned tabs stay in
+/// `0..=pinned_count` and unpinned tabs stay in `pinned_count..=tab_count`.
+pub fn clamp_tab_insertion_index(
+    raw_index: usize,
+    tab_count: usize,
+    pinned_count: usize,
+    dragged_pinned: bool,
+) -> usize {
+    let pinned_count = pinned_count.min(tab_count);
+    if dragged_pinned {
+        raw_index.min(pinned_count)
+    } else {
+        raw_index.clamp(pinned_count, tab_count)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +176,25 @@ mod tests {
         assert!(!tree.remove(30));
         assert_eq!(tree, Layout::single(2, 20));
         assert!(tree.remove(20));
+    }
+
+    #[test]
+    fn pinned_insertion_clamps_to_region_boundaries() {
+        // Mixed pane: 2 pinned, 3 unpinned (total 5).
+        assert_eq!(clamp_tab_insertion_index(0, 5, 2, true), 0);
+        assert_eq!(clamp_tab_insertion_index(1, 5, 2, true), 1);
+        assert_eq!(clamp_tab_insertion_index(2, 5, 2, true), 2);
+        assert_eq!(clamp_tab_insertion_index(4, 5, 2, true), 2);
+
+        assert_eq!(clamp_tab_insertion_index(0, 5, 2, false), 2);
+        assert_eq!(clamp_tab_insertion_index(2, 5, 2, false), 2);
+        assert_eq!(clamp_tab_insertion_index(3, 5, 2, false), 3);
+        assert_eq!(clamp_tab_insertion_index(5, 5, 2, false), 5);
+        assert_eq!(clamp_tab_insertion_index(9, 5, 2, false), 5);
+
+        // Edge cases: all pinned, no pinned, empty.
+        assert_eq!(clamp_tab_insertion_index(0, 3, 3, false), 3);
+        assert_eq!(clamp_tab_insertion_index(2, 3, 0, true), 0);
+        assert_eq!(clamp_tab_insertion_index(1, 0, 2, false), 0);
     }
 }

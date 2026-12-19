@@ -58,6 +58,7 @@ impl Workspace {
             let _ = weak.update(cx, |this, cx| this.close_window(w, cx));
             false
         });
+        this.init_drag(w, cx);
         this.ensure_visible(w, cx);
         this.focus_current(w, cx);
         this.open_paths(paths, w, cx);
@@ -83,6 +84,7 @@ impl Workspace {
             }
             match event {
                 FileEvent::Open(p, preview) => this.open_path(p.clone(), *preview, w, cx),
+                FileEvent::Navigate(p) => this.navigate_explorer(p.clone(), w, cx),
                 FileEvent::Terminal(p) => this.add(Resource::Terminal(p.clone()), false, w, cx),
                 FileEvent::Renamed(old, new) => {
                     for doc in this.state.docs.values_mut() {
@@ -313,6 +315,79 @@ impl Workspace {
         }
     }
 
+    /// Explorer tree click: enter `path` in the active pane without touching
+    /// other panes. Reuses the pane's directory tab, replaces an empty scratch
+    /// editor, or opens a directory tab beside the document.
+    fn navigate_explorer(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        let path = path.canonicalize().unwrap_or(path);
+        if !path.is_dir() {
+            self.open_path(path, false, w, cx);
+            return;
+        }
+        let pane = self.state.active;
+        let reused = self
+            .state
+            .layout
+            .pane(pane)
+            .tabs
+            .iter()
+            .copied()
+            .find(|&id| {
+                matches!(
+                    self.state.tabs.get(&id),
+                    Some(Tab {
+                        resource: Resource::Directory(_),
+                        ..
+                    })
+                )
+            });
+        if let Some(id) = reused {
+            // Activating materializes the view if the tab was not visible yet.
+            self.activate(id, w, cx);
+            if let Some(View::Directory(files)) = self.views.get(&id) {
+                files.update(cx, |files, cx| {
+                    if files.directory().as_ref() != Some(&path) {
+                        files.navigate(path, cx)
+                    }
+                });
+            }
+            return;
+        }
+        let active = self.state.layout.pane(pane).active;
+        if self.scratch_tab(active) {
+            let id = self.insert(Resource::Directory(path), false);
+            let pane = self.state.layout.pane_mut(self.state.active);
+            pane.tabs.push(id);
+            pane.active = id;
+            self.remove(active);
+            self.focus_current(w, cx);
+        } else {
+            self.add(Resource::Directory(path), false, w, cx);
+        }
+    }
+
+    /// An empty, unmodified, unpinned scratch editor shown by exactly one tab.
+    fn scratch_tab(&self, id: Id) -> bool {
+        matches!(&self.state.tabs[&id], Tab {
+            resource: Resource::Editor(doc),
+            pinned: false,
+            ..
+        } if self.state.docs[doc].path.is_none()
+            && self.state.docs[doc].recovery.as_ref().is_none_or(|(text, _)| text.is_empty())
+            && !self.dirty(id)
+            && self.state.tabs.values().filter(|tab| tab.resource == Resource::Editor(*doc)).count() == 1)
+    }
+
+    /// Turn a preview tab permanent so later edits, drags or pins keep it.
+    pub(super) fn promote(&mut self, id: Id, cx: &mut Context<Self>) {
+        if let Some(tab) = self.state.tabs.get_mut(&id)
+            && tab.preview
+        {
+            tab.preview = false;
+            self.changed(cx);
+        }
+    }
+
     pub(super) fn open_path(
         &mut self,
         path: PathBuf,
@@ -349,13 +424,7 @@ impl Workspace {
             Resource::Editor(d)
         };
         let current = self.state.current();
-        let replace = !preview
-            && matches!(&self.state.tabs[&current], Tab {
-            resource: Resource::Editor(doc), pinned: false, ..
-        } if self.state.docs[doc].path.is_none()
-            && self.state.docs[doc].recovery.as_ref().is_none_or(|(text, _)| text.is_empty())
-            && !self.dirty(current)
-            && self.state.tabs.values().filter(|tab| tab.resource == Resource::Editor(*doc)).count() == 1);
+        let replace = !preview && self.scratch_tab(current);
         if replace {
             let id = self.insert(resource, false);
             let pane = self.state.layout.pane_mut(self.state.active);

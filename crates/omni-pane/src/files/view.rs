@@ -354,14 +354,10 @@ impl Files {
             )
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if row.folder {
-                    if e.click_count() >= 2 {
-                        if tree {
-                            cx.emit(FileEvent::Open(target.clone(), false))
-                        } else {
-                            this.navigate(target.clone(), cx)
-                        }
-                    } else if tree {
-                        this.toggle(target.clone(), cx)
+                    if tree {
+                        cx.emit(FileEvent::Navigate(target.clone()))
+                    } else if e.click_count() >= 2 {
+                        this.navigate(target.clone(), cx)
                     }
                 } else {
                     cx.emit(FileEvent::Open(target.clone(), e.click_count() == 1))
@@ -396,15 +392,25 @@ impl Files {
                 }));
         }
         if tree {
-            line = line.child(div().w(px(10.)).flex_shrink_0().text_color(muted).child(
-                if !row.folder {
-                    ""
-                } else if expanded {
-                    "⌄"
-                } else {
-                    "›"
-                },
-            ));
+            // The disclosure arrow toggles expansion only; its own click
+            // region stops propagation so the row's navigate click never fires.
+            let arrow = row.path.clone();
+            let mut chevron = div()
+                .id(("disclose", i))
+                .w(px(10.))
+                .flex_shrink_0()
+                .text_color(muted);
+            chevron = if row.folder {
+                chevron
+                    .child(if expanded { "⌄" } else { "›" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle(arrow.clone(), cx);
+                        cx.stop_propagation();
+                    }))
+            } else {
+                chevron.child("")
+            };
+            line = line.child(chevron);
         }
         line = line
             .when_some(icon, |s, icon| {

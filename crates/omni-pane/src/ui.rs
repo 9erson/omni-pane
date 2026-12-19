@@ -6,67 +6,107 @@ use gpui_component::{
 };
 
 impl Workspace {
+    fn tab_visual(&self, id: Id, cx: &App) -> (IconName, String, bool, bool) {
+        let title = self.title(id, cx);
+        let dirty = self.dirty(id);
+        let pinned = self.state.tabs[&id].pinned;
+        let icon = match &self.state.tabs[&id].resource {
+            _ if matches!(self.views.get(&id), Some(View::Large(_))) => IconName::Frame,
+            Resource::Terminal(_) => IconName::SquareTerminal,
+            Resource::Browser(_) => IconName::Globe,
+            Resource::Directory(_) => IconName::Folder,
+            Resource::Editor(doc) if self.state.docs[doc].path.is_none() => IconName::BookOpen,
+            Resource::Editor(_) => IconName::File,
+            Resource::File(_) => IconName::Frame,
+        };
+        (icon, title, pinned, dirty)
+    }
+
     fn render_pane(&self, pane: &Pane, cx: &mut Context<Self>) -> AnyElement {
-        let tabs = pane
-            .tabs
-            .iter()
-            .map(|&id| {
-                let active = pane.active == id;
-                let title = self.title(id, cx);
-                let dirty = self.dirty(id);
-                let pinned = self.state.tabs[&id].pinned;
-                let icon = match &self.state.tabs[&id].resource {
-                    _ if matches!(self.views.get(&id), Some(View::Large(_))) => IconName::Frame,
-                    Resource::Terminal(_) => IconName::SquareTerminal,
-                    Resource::Browser(_) => IconName::Globe,
-                    Resource::Directory(_) => IconName::Folder,
-                    Resource::Editor(doc) if self.state.docs[doc].path.is_none() => {
-                        IconName::BookOpen
-                    }
-                    Resource::Editor(_) => IconName::File,
-                    Resource::File(_) => IconName::Frame,
-                };
-                let tab = div()
-                    .id(("tab", id))
-                    .h(px(30.))
-                    .group("tab")
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .border_r_1()
-                    .border_color(cx.theme().border)
-                    .hover(|d| d.bg(cx.theme().accent))
-                    .when(active, |d| {
-                        d.bg(cx.theme().background)
-                            .border_b_2()
-                            .border_color(cx.theme().border)
-                    })
-                    .child(Icon::new(icon).size(px(14.)))
-                    .child(format!(
-                        "{}{}{}",
-                        if pinned { "● " } else { "" },
-                        title,
-                        if dirty { " •" } else { "" }
-                    ))
-                    .child(
-                        div()
-                            .id(("close", id))
-                            .px_1()
-                            .invisible()
-                            .group_hover("tab", |d| d.visible())
-                            .child("×")
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                cx.stop_propagation();
-                                this.activate(id, w, cx);
-                                this.run(Command::Close, w, cx);
-                            })),
-                    )
-                    .on_click(cx.listener(move |this, _, w, cx| this.activate(id, w, cx)));
-                self.tab_drag(id, tab, cx)
-            })
-            .collect::<Vec<_>>();
+        let dragging_tab = self.drag_target.map(|(id, _)| id);
+        let reduce_motion = drag::reduce_motion();
+        let gap_slot = self.tab_gap_slot(pane.id, &pane.tabs, cx);
+        let scroll = self.tab_scroll_handle(pane.id, cx);
+        let drag_border = cx.theme().drag_border;
+        let drop_target = cx.theme().drop_target;
+        let make_gap = |slot: usize| {
+            let bar = div().w(px(2.)).h(px(18.)).rounded_full().bg(drag_border);
+            let base = div()
+                .id(SharedString::from(format!("tab-gap-{}-{}", pane.id, slot)))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(drop_target.opacity(0.35))
+                .child(bar);
+            if reduce_motion {
+                base.w(px(24.)).into_any_element()
+            } else {
+                base.with_animation(
+                    SharedString::from(format!("tab-gap-anim-{}-{}", pane.id, slot)),
+                    Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                    |d, delta| d.w(px(24. * delta)),
+                )
+                .into_any_element()
+            }
+        };
+        let mut tabs = Vec::with_capacity(pane.tabs.len() + usize::from(gap_slot.is_some()));
+        for (ix, &id) in pane.tabs.iter().enumerate() {
+            if gap_slot == Some(ix) {
+                tabs.push(make_gap(ix));
+            }
+            let active = pane.active == id;
+            let (icon, title, pinned, dirty) = self.tab_visual(id, cx);
+            let is_source = dragging_tab == Some(id);
+            let tab = div()
+                .id(("tab", id))
+                .h(px(30.))
+                .group("tab")
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .border_r_1()
+                .border_color(cx.theme().border)
+                .when(dragging_tab.is_none(), |d| {
+                    d.hover(|d| d.bg(cx.theme().accent))
+                })
+                .when(active, |d| {
+                    d.bg(cx.theme().background)
+                        .border_b_2()
+                        .border_color(cx.theme().border)
+                })
+                .when(is_source, |d| d.opacity(0.35))
+                .child(Icon::new(icon.clone()).size(px(14.)))
+                .child(format!(
+                    "{}{}{}",
+                    if pinned { "● " } else { "" },
+                    title,
+                    if dirty { " •" } else { "" }
+                ))
+                .child(
+                    div()
+                        .id(("close", id))
+                        .px_1()
+                        .invisible()
+                        .when(dragging_tab.is_none(), |d| {
+                            d.group_hover("tab", |d| d.visible())
+                        })
+                        .child("×")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.activate(id, w, cx);
+                            this.run(Command::Close, w, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, w, cx| this.activate(id, w, cx)));
+            tabs.push(self.tab_drag(id, pane.id, title, icon, pinned, dirty, tab, cx));
+        }
+        if gap_slot == Some(pane.tabs.len()) {
+            tabs.push(make_gap(pane.tabs.len()));
+        }
         let content: AnyElement = match self.views.get(&pane.active) {
             Some(View::Editor(input)) => Input::new(input)
                 .h_full()
@@ -82,12 +122,44 @@ impl Workspace {
         };
         let pane_id = pane.id;
         let active_tab = pane.active;
+        let drop_overlay = self.pane_drop_preview(pane_id, cx).map(|split| {
+            let preview = div()
+                .absolute()
+                .bg(cx.theme().drop_target)
+                .border_2()
+                .border_color(cx.theme().drag_border)
+                .rounded_sm();
+            let positioned = match split {
+                Some((true, true)) => preview.left_0().top_0().bottom_0().w(relative(0.5)),
+                Some((true, false)) => preview.right_0().top_0().bottom_0().w(relative(0.5)),
+                Some((false, true)) => preview.top_0().left_0().right_0().h(relative(0.5)),
+                Some((false, false)) => preview.bottom_0().left_0().right_0().h(relative(0.5)),
+                None => preview.inset_0(),
+            };
+            if reduce_motion {
+                positioned.into_any_element()
+            } else {
+                let zone = match split {
+                    Some((v, b)) => usize::from(v) * 2 + usize::from(b),
+                    None => 4,
+                };
+                let anim_id = SharedString::from(format!("split-preview-{pane_id}-{zone}"));
+                positioned
+                    .with_animation(
+                        anim_id,
+                        Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+                        |d, delta| d.opacity(0.35 + 0.65 * delta),
+                    )
+                    .into_any_element()
+            }
+        });
         let body = div()
             .id(("pane-content", pane_id))
             .flex_1()
             .min_h_0()
             .text_size(px(self.settings.font_size as f32))
             .child(content)
+            .when_some(drop_overlay, |d, overlay| d.child(overlay))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, w, cx| this.activate(active_tab, w, cx)),
@@ -95,7 +167,7 @@ impl Workspace {
         let body = self.pane_drop(pane_id, body, cx);
         let weak = cx.weak_entity();
         let menu = move |mut menu: gpui_component::menu::PopupMenu,
-                         _: &mut Window,
+                         w: &mut Window,
                          _: &mut Context<gpui_component::menu::PopupMenu>| {
             for (label, command) in [
                 ("Split Right", Command::SplitRight),
@@ -107,16 +179,34 @@ impl Workspace {
                 ("Pin Tab", Command::Pin),
             ] {
                 let weak = weak.clone();
-                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.activate(active_tab, w, cx);
-                        this.run(command, w, cx);
-                    });
-                }));
+                menu = menu.item(
+                    PopupMenuItem::new(commands::shortcut_label(label, command, w)).on_click(
+                        move |_, w, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if !matches!(command, Command::Explorer | Command::Inspector) {
+                                    this.activate(active_tab, w, cx);
+                                }
+                                this.run(command, w, cx);
+                            });
+                        },
+                    ),
+                );
             }
             menu
         };
-        div()
+        let strip = self.tab_strip_drop(
+            pane.id,
+            scroll,
+            div()
+                .id(("tabs", pane.id))
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_x_scroll()
+                .children(tabs),
+            cx,
+        );
+        let pane_el = div()
             .flex()
             .flex_col()
             .size_full()
@@ -128,15 +218,7 @@ impl Workspace {
                     .h(px(30.))
                     .bg(cx.theme().muted)
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .id(("tabs", pane.id))
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .children(tabs),
-                    )
+                    .child(strip)
                     .child(
                         Button::new(("new-tab", pane.id))
                             .label("+")
@@ -151,8 +233,19 @@ impl Workspace {
                             .dropdown_menu(menu),
                     ),
             )
-            .child(body)
-            .into_any_element()
+            .child(body);
+        if self.settling_pane(pane_id, cx) && !reduce_motion {
+            pane_el
+                .with_animation(
+                    ("pane-settle", pane_id),
+                    Animation::new(Duration::from_millis(drag::TAB_GAP_SETTLE_MS))
+                        .with_easing(ease_out_quint()),
+                    |d, delta| d.opacity(0.45 + 0.55 * delta),
+                )
+                .into_any_element()
+        } else {
+            pane_el.into_any_element()
+        }
     }
 
     fn render_layout(&self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
@@ -189,7 +282,8 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_drag_frame(w, cx);
         let layout = if self.maximized {
             self.render_pane(self.state.layout.pane(self.state.active), cx)
         } else {
@@ -274,6 +368,15 @@ impl Render for Workspace {
                 this.route_editor_history(true, w, cx);
             }))
             .on_action(cx.listener(Self::on_run))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    if this.drag_target.is_some() {
+                        this.cancel_tab_drag(w, cx);
+                    }
+                }),
+            )
+            .child(self.drag_threshold_capture(cx))
             .child(
                 div()
                     .h(px(30.))
@@ -306,6 +409,6 @@ impl Render for Workspace {
             .when_some(self.message.clone(), |d, message| {
                 d.child(div().p_2().child(message))
             })
-            .child(self.render_overlay(cx))
+            .child(self.render_overlay(w, cx))
     }
 }

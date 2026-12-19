@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::kbd::Kbd;
 use serde::Deserialize;
 
 mod appearance;
@@ -6,6 +7,8 @@ mod appearance;
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub(super) enum Command {
     NewTab,
+    NextTab,
+    PreviousTab,
     NewWindow,
     Quit,
     SaveAs,
@@ -49,13 +52,15 @@ pub(super) enum Overlay {
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
 }
-fn shortcut_defaults() -> [(&'static str, Command); 16] {
+fn shortcut_defaults() -> [(&'static str, Command); 18] {
     [
+        ("ctrl-tab", Command::NextTab),
+        ("ctrl-shift-tab", Command::PreviousTab),
         ("cmd-n", Command::NewWindow),
         ("cmd-q", Command::Quit),
         ("cmd-shift-s", Command::SaveAs),
-        ("cmd-d", Command::SplitRight),
-        ("cmd-shift-d", Command::SplitDown),
+        ("cmd-alt-right", Command::SplitRight),
+        ("cmd-alt-down", Command::SplitDown),
         ("cmd-b", Command::Explorer),
         ("cmd-alt-b", Command::Inspector),
         ("cmd-j", Command::Terminal),
@@ -70,22 +75,74 @@ fn shortcut_defaults() -> [(&'static str, Command); 16] {
     ]
 }
 pub(super) fn install(cx: &mut App) {
-    let defaults = shortcut_defaults();
-    let shortcuts = cx.global::<Preferences>().0.shortcuts.clone();
-    cx.bind_keys(defaults.into_iter().map(|(default, command)| {
+    let shortcuts = &cx.global::<Preferences>().0.shortcuts;
+    let mut new_defaults = Vec::new();
+    let mut bindings = Vec::new();
+    for (default, command) in shortcut_defaults() {
         let name = format!("{command:?}");
-        let key = shortcuts.get(&name).map(String::as_str).unwrap_or(default);
-        let key = if !key.trim().is_empty()
-            && key
-                .split_whitespace()
-                .all(|part| gpui::Keystroke::parse(part).is_ok())
+        let custom = shortcuts.get(&name).filter(|key| valid_shortcut(key));
+        let key = custom.map_or(default, String::as_str);
+        let binding = KeyBinding::new(key, Run { command }, None);
+        // GPUI prefers later bindings. New defaults must not shadow existing overrides.
+        if custom.is_none()
+            && matches!(
+                command,
+                Command::NextTab | Command::PreviousTab | Command::SplitRight | Command::SplitDown
+            )
         {
-            key
+            new_defaults.push(binding);
         } else {
-            default
+            bindings.push(binding);
+        }
+    }
+    cx.bind_keys(new_defaults.into_iter().chain(bindings));
+    // A hidden Explorer can leave focus on a node absent from the current frame.
+    // GPUI then dispatches from the root and reaches only the global Run listener.
+    cx.on_action(|action: &Run, cx| {
+        let Some(window) = cx.active_window() else {
+            cx.propagate();
+            return;
         };
-        KeyBinding::new(key, Run { command }, None)
-    }));
+        let command = action.command;
+        // GPUI still has the window borrowed for key dispatch.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, w, cx| {
+                if let Some(view) = w.root::<Root>().flatten()
+                    && let Ok(workspace) = view.read(cx).view().clone().downcast::<Workspace>()
+                {
+                    workspace.update(cx, |this, cx| this.run(command, w, cx));
+                }
+            });
+        });
+    });
+}
+
+fn valid_shortcut(key: &str) -> bool {
+    !key.trim().is_empty()
+        && key
+            .split_whitespace()
+            .all(|part| Keystroke::parse(part).is_ok())
+}
+
+pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> String {
+    let Some(binding) = w.highest_precedence_binding_for_action(&Run { command }) else {
+        return label.to_owned();
+    };
+    let shortcut = binding
+        .keystrokes()
+        .iter()
+        .map(|key| {
+            let stroke = key.as_keystroke();
+            let formatted = Kbd::format(stroke);
+            if stroke.modifiers.function {
+                format!("Fn {formatted}")
+            } else {
+                formatted
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{label} {shortcut}")
 }
 impl Workspace {
     pub(super) fn on_run(&mut self, action: &Run, w: &mut Window, cx: &mut Context<Self>) {
@@ -136,6 +193,20 @@ impl Workspace {
             Command::NewTab => {
                 let resource = self.scratch();
                 self.add(resource, false, w, cx);
+            }
+            Command::NextTab | Command::PreviousTab => {
+                let pane = self.state.layout.pane(self.state.active);
+                if pane.tabs.len() > 1
+                    && let Some(index) = pane.tabs.iter().position(|&id| id == pane.active)
+                {
+                    let count = pane.tabs.len();
+                    let offset = if cmd == Command::NextTab {
+                        1
+                    } else {
+                        count - 1
+                    };
+                    self.activate(pane.tabs[(index + offset) % count], w, cx);
+                }
             }
             Command::Terminal => self.add(Resource::Terminal(self.cwd(cx)), false, w, cx),
             Command::Browser => self.add(Resource::Browser(String::new()), false, w, cx),
@@ -317,7 +388,7 @@ impl Workspace {
             }
         }
     }
-    pub(super) fn render_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_overlay(&self, w: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(overlay) = &self.overlay else {
             return div().into_any_element();
         };
@@ -431,10 +502,7 @@ impl Workspace {
                                             return None;
                                         }
                                         let value = input.read(cx).value().to_string();
-                                        let valid = !value.trim().is_empty()
-                                            && value
-                                                .split_whitespace()
-                                                .all(|part| gpui::Keystroke::parse(part).is_ok());
+                                        let valid = valid_shortcut(&value);
                                         Some(
                                             div()
                                                 .id(("apply-shortcut", index))
@@ -537,7 +605,7 @@ impl Workspace {
                                             .px_2()
                                             .py_1()
                                             .when(i == selected, |el| el.bg(cx.theme().accent))
-                                            .child(name)
+                                            .child(shortcut_label(&name, command, w))
                                             .on_click(cx.listener(move |this, _, w, cx| {
                                                 if matches!(command, Command::File(_)) {
                                                     this.run(command, w, cx);
@@ -632,6 +700,8 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
     let commands = [
         ("Move Tab to Pane", MoveTab),
         ("New Tab", NewTab),
+        ("Next Tab", NextTab),
+        ("Previous Tab", PreviousTab),
         ("New Window", NewWindow),
         ("Quit", Quit),
         ("Save As", SaveAs),

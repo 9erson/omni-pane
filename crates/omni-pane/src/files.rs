@@ -16,6 +16,8 @@ use std::{
 #[derive(Clone, Debug)]
 pub enum FileEvent {
     Open(PathBuf, bool),
+    /// Tree view: enter this folder in the active pane's directory tab.
+    Navigate(PathBuf),
     Terminal(PathBuf),
     Renamed(PathBuf, PathBuf),
     Changed,
@@ -251,7 +253,7 @@ impl Files {
         let p = self.selected.as_ref()?;
         self.rows.iter().position(|r| &r.path == p)
     }
-    fn navigate(&mut self, p: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn navigate(&mut self, p: PathBuf, cx: &mut Context<Self>) {
         if !p.is_dir() {
             cx.emit(FileEvent::Open(p, false));
             return;
