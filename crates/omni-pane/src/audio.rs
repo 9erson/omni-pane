@@ -59,6 +59,10 @@ const AUDIO_OUTPUT_UNAVAILABLE: &str = "Audio output unavailable";
 
 type FileStamp = Option<(SystemTime, u64)>;
 
+fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
+    crate::file_watch::Stamp::from_tuple(stamp)
+}
+
 // ---- Shared audio output engine -------------------------------------------
 
 /// One lazily opened OS output stream shared by every open audio tab (mirrors
@@ -100,13 +104,7 @@ struct ProbeOutcome {
 }
 
 fn short_io_error(err: &std::io::Error) -> String {
-    let raw = err.to_string();
-    let first = raw.lines().next().unwrap_or("Unable to read audio").trim();
-    if first.is_empty() {
-        "Unable to read audio".into()
-    } else {
-        first.to_owned()
-    }
+    crate::file_watch::short_error(&err.to_string(), "Unable to read audio")
 }
 
 fn format_symphonia_error(err: &SymphoniaError) -> String {
@@ -447,9 +445,8 @@ pub struct AudioView {
     file_size: u64,
     meta: AudioMeta,
     probed: bool,
-    observed_stamp: Option<FileStamp>,
+    watch: crate::file_watch::FileWatch,
     error: Option<String>,
-    generation: u64,
 
     player: Option<Arc<Player>>,
     position_ms: u64,
@@ -487,9 +484,8 @@ impl AudioView {
             file_size: 0,
             meta: AudioMeta::default(),
             probed: false,
-            observed_stamp: None,
+            watch: crate::file_watch::FileWatch::default(),
             error: None,
-            generation: 0,
             player: None,
             position_ms,
             speed: clamp_audio_speed(speed),
@@ -511,7 +507,7 @@ impl AudioView {
         })
         .detach();
         this.reload(window, cx);
-        this.start_watcher(window, cx);
+        crate::file_watch::poll_loop(window, cx);
         this.start_position_ticker(cx);
         this
     }
@@ -519,7 +515,7 @@ impl AudioView {
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
             self.path = path;
-            self.observed_stamp = None;
+            self.watch.set_path(self.path.clone());
             self.reload(window, cx);
         }
     }
@@ -702,7 +698,7 @@ impl AudioView {
             return;
         };
         let path = self.path.clone();
-        let generation = self.generation;
+        let generation = self.watch.generation();
         let duration = self.duration_ms();
         let target = clamp_audio_position(target_ms, duration);
         let volume = self.volume;
@@ -713,7 +709,7 @@ impl AudioView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                if this.generation != generation {
+                if !this.watch.fresh(generation) {
                     return;
                 }
                 match outcome {
@@ -794,8 +790,8 @@ impl AudioView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
+        self.watch.bump();
+        let generation = self.watch.generation();
         self.probed = false;
         self.error = None;
         // Stopping playback on reload is deliberate: a changed file must never
@@ -871,10 +867,10 @@ impl AudioView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                if this.generation != generation {
+                if !this.watch.fresh(generation) {
                     return;
                 }
-                this.observed_stamp = Some(outcome.stamp);
+                this.watch.observe(shared_stamp(outcome.stamp));
                 this.file_size = outcome.file_size;
                 this.probed = true;
                 match outcome.result {
@@ -903,47 +899,12 @@ impl AudioView {
         cx.spawn_in(window, async move |weak, cx| {
             let peaks = peaks_work.await;
             let _ = weak.update(cx, |this, cx| {
-                if this.generation != generation || this.peaks_generation != peaks_gen {
+                if !this.watch.fresh(generation) || this.peaks_generation != peaks_gen {
                     return;
                 }
                 this.peaks = peaks.map(Arc::new);
                 cx.notify();
             });
-        })
-        .detach();
-    }
-
-    fn start_watcher(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |weak, cx| {
-            loop {
-                Timer::after(Duration::from_secs(1)).await;
-                let Ok((path, previous)) =
-                    weak.update(cx, |this, _| (this.path.clone(), this.observed_stamp))
-                else {
-                    break;
-                };
-                let Some(previous) = previous else {
-                    continue;
-                };
-                let disk_path = path.clone();
-                let current_stamp = cx
-                    .background_executor()
-                    .spawn(async move {
-                        fs::metadata(&disk_path)
-                            .ok()
-                            .and_then(|m| Some((m.modified().ok()?, m.len())))
-                    })
-                    .await;
-                if current_stamp == previous {
-                    continue;
-                }
-                let _ = weak.update_in(cx, |this, window, cx| {
-                    if this.path == path && this.observed_stamp == Some(previous) {
-                        this.observed_stamp = Some(current_stamp);
-                        this.reload(window, cx);
-                    }
-                });
-            }
         })
         .detach();
     }
@@ -1291,6 +1252,18 @@ fn format_file_size(bytes: u64) -> String {
 
 fn px_f64(value: Pixels) -> f64 {
     f32::from(value) as f64
+}
+
+impl crate::file_watch::Watched for AudioView {
+    fn watch(&self) -> &crate::file_watch::FileWatch {
+        &self.watch
+    }
+    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
+        &mut self.watch
+    }
+    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reload(w, cx);
+    }
 }
 
 impl Focusable for AudioView {

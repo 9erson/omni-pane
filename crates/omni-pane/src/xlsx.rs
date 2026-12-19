@@ -35,6 +35,10 @@ const COL_WINDOW_MARGIN: usize = 2;
 const MAX_SHEET_TABS_SHOWN: usize = 5;
 
 type FileStamp = Option<(SystemTime, u64)>;
+
+fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
+    crate::file_watch::Stamp::from_tuple(stamp)
+}
 /// Absolute sheet cell coordinates, `(row, col)`, zero-based.
 type CellRef = (u32, u32);
 
@@ -119,36 +123,11 @@ fn px_f64(value: Pixels) -> f64 {
 }
 
 fn format_file_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB ({bytes} bytes)", b / GB)
-    } else if b >= MB {
-        format!("{:.2} MB ({bytes} bytes)", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB ({bytes} bytes)", b / KB)
-    } else {
-        format!("{bytes} bytes")
-    }
+    crate::file_watch::format_file_size(bytes)
 }
 
 fn short_error(raw: &str) -> String {
-    let first = raw
-        .lines()
-        .next()
-        .unwrap_or("Unable to open spreadsheet")
-        .trim();
-    let stripped = first
-        .strip_prefix("IO error: ")
-        .or_else(|| first.strip_prefix("error: "))
-        .unwrap_or(first);
-    if stripped.is_empty() {
-        "Unable to open spreadsheet".into()
-    } else {
-        stripped.to_owned()
-    }
+    crate::file_watch::short_error(raw, "Unable to open spreadsheet")
 }
 
 /// Rendered spreadsheet column letters for a zero-based index: A..Z, AA..ZZ, ...
@@ -376,8 +355,7 @@ pub struct SheetView {
     loaded: Option<Arc<LoadedSheet>>,
     probed: bool,
     error: Option<String>,
-    generation: u64,
-    observed_stamp: Option<FileStamp>,
+    watch: crate::file_watch::FileWatch,
     file_size: u64,
     /// Selection as `(anchor, head)` in absolute sheet coordinates.
     selection: Option<(CellRef, CellRef)>,
@@ -403,22 +381,21 @@ impl SheetView {
             loaded: None,
             probed: false,
             error: None,
-            generation: 0,
-            observed_stamp: None,
+            watch: crate::file_watch::FileWatch::default(),
             file_size: 0,
             selection: None,
             drag_last: None,
             workspace_run: Some(on_command),
         };
         this.reload(window, cx);
-        this.start_watcher(window, cx);
+        crate::file_watch::poll_loop(window, cx);
         this
     }
 
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
             self.path = path;
-            self.observed_stamp = None;
+            self.watch.set_path(self.path.clone());
             self.reload(window, cx);
         }
     }
@@ -554,8 +531,8 @@ impl SheetView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
+        self.watch.bump();
+        let generation = self.watch.generation();
         self.probed = false;
         self.error = None;
         self.selection = None;
@@ -576,10 +553,10 @@ impl SheetView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                if this.generation != generation {
+                if !this.watch.fresh(generation) {
                     return;
                 }
-                this.observed_stamp = Some(outcome.stamp);
+                this.watch.observe(shared_stamp(outcome.stamp));
                 this.file_size = outcome.file_size;
                 this.probed = true;
                 match outcome.result {
@@ -605,41 +582,6 @@ impl SheetView {
         }
         self.sheet = index;
         self.reload(window, cx);
-    }
-
-    fn start_watcher(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |weak, cx| {
-            loop {
-                Timer::after(Duration::from_secs(1)).await;
-                let Ok((path, previous)) =
-                    weak.update(cx, |this, _| (this.path.clone(), this.observed_stamp))
-                else {
-                    break;
-                };
-                let Some(previous) = previous else {
-                    continue;
-                };
-                let disk_path = path.clone();
-                let current_stamp = cx
-                    .background_executor()
-                    .spawn(async move {
-                        fs::metadata(&disk_path)
-                            .ok()
-                            .and_then(|m| Some((m.modified().ok()?, m.len())))
-                    })
-                    .await;
-                if current_stamp == previous {
-                    continue;
-                }
-                let _ = weak.update_in(cx, |this, window, cx| {
-                    if this.path == path && this.observed_stamp == Some(previous) {
-                        this.observed_stamp = Some(current_stamp);
-                        this.reload(window, cx);
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     fn on_list_visible_window(
@@ -1039,6 +981,18 @@ impl SheetView {
     }
 }
 
+impl crate::file_watch::Watched for SheetView {
+    fn watch(&self) -> &crate::file_watch::FileWatch {
+        &self.watch
+    }
+    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
+        &mut self.watch
+    }
+    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reload(w, cx);
+    }
+}
+
 impl Focusable for SheetView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -1082,7 +1036,7 @@ impl Render for SheetView {
             let weak = cx.weak_entity();
             let empty = self.loaded.as_ref().is_some_and(|s| s.is_empty());
             let list = uniform_list(
-                ("sheet-rows", self.generation),
+                ("sheet-rows", self.watch.generation()),
                 row_count,
                 cx.processor(|this, range: Range<usize>, _, cx| {
                     range
