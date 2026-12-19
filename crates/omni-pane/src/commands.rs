@@ -24,6 +24,7 @@ pub(super) enum Command {
     Palette,
     FindFile,
     Settings,
+    FindAcrossRoots,
     OpenFile,
     OpenFolder,
     Save,
@@ -114,11 +115,34 @@ pub(super) enum Overlay {
         search: Entity<InputState>,
         bindings: Vec<Entity<InputState>>,
     },
+    FindRoots {
+        search: Entity<InputState>,
+        replace: Entity<InputState>,
+        case_sensitive: bool,
+        searching: bool,
+        results: Option<crate::find_roots::ScanOutcome>,
+    },
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
 }
-fn shortcut_defaults() -> [(&'static str, Command); 18] {
+/// Build the Find & Replace Across Roots overlay: search and replace fields
+/// with the cursor (and focus) in the search field. Nothing about this
+/// panel persists into session restore — the overlay dies with the window.
+pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
+    let search = cx.new(|cx| InputState::new(w, cx).placeholder("Find across all roots"));
+    let replace = cx.new(|cx| InputState::new(w, cx).placeholder("Replace with"));
+    let overlay = Overlay::FindRoots {
+        search: search.clone(),
+        replace,
+        case_sensitive: false,
+        searching: false,
+        results: None,
+    };
+    search.update(cx, |input, cx| input.focus(w, cx));
+    overlay
+}
+fn shortcut_defaults() -> [(&'static str, Command); 19] {
     [
         ("ctrl-tab", Command::NextTab),
         ("ctrl-shift-tab", Command::PreviousTab),
@@ -133,6 +157,7 @@ fn shortcut_defaults() -> [(&'static str, Command); 18] {
         ("cmd-shift-b", Command::Browser),
         ("cmd-k", Command::Palette),
         ("cmd-p", Command::FindFile),
+        ("cmd-shift-f", Command::FindAcrossRoots),
         ("cmd-t", Command::NewTab),
         ("cmd-w", Command::Close),
         ("cmd-s", Command::Save),
@@ -428,6 +453,20 @@ impl Workspace {
                 self.state.inspector = !self.state.inspector;
                 self.changed(cx);
             }
+            Command::FindAcrossRoots => {
+                let overlay = find_roots_overlay(w, cx);
+                if let Overlay::FindRoots { search, .. } = &overlay {
+                    cx.subscribe_in(search, w, |this, _, event, _w, cx| {
+                        if matches!(event, InputEvent::PressEnter { .. }) {
+                            this.start_find_roots_scan(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                }
+                self.overlay = Some(overlay);
+            }
             Command::Palette | Command::FindFile | Command::Settings => {
                 self.overlay = Some(if !matches!(cmd, Command::Settings) {
                     let input = cx.new(|cx| {
@@ -688,6 +727,65 @@ impl Workspace {
         cx.set_global(Preferences(settings));
         cx.notify();
     }
+    /// Launch the cross-root scan in the background from the panel's
+    /// current query and match-case toggle. Documents with live buffers are
+    /// searched by their buffer text rather than their disk text. An empty
+    /// query starts nothing; the interface never blocks.
+    fn start_find_roots_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(Overlay::FindRoots {
+            search,
+            case_sensitive,
+            ..
+        }) = &self.overlay
+        else {
+            return;
+        };
+        let text = search.read(cx).value().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let query = crate::find_roots::FindQuery {
+            text,
+            exact_case: *case_sensitive,
+        };
+        let roots = self.explorer.read(cx).roots();
+        let mut live = HashMap::new();
+        for (id, buffer) in &self.buffers {
+            if let Some(path) = self.state.docs.get(id).and_then(|d| d.path.clone()) {
+                live.insert(path, buffer.text().to_string());
+            }
+        }
+        if let Some(Overlay::FindRoots {
+            searching, results, ..
+        }) = &mut self.overlay
+        {
+            *searching = true;
+            *results = None;
+        }
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            crate::find_roots::scan_roots(
+                &roots,
+                &live,
+                &query,
+                &crate::find_roots::ScanLimits::default(),
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let outcome = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(Overlay::FindRoots {
+                    searching, results, ..
+                }) = &mut this.overlay
+                {
+                    *searching = false;
+                    *results = Some(outcome);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Overlay::Palette {
             input, selected, ..
@@ -716,6 +814,7 @@ impl Workspace {
         let label = match overlay {
             Overlay::Palette { .. } => "Commands",
             Overlay::Settings { .. } => "Settings",
+            Overlay::FindRoots { .. } => "Find & Replace Across Roots",
         };
         div()
             .absolute()
@@ -738,6 +837,102 @@ impl Workspace {
                     .p_4()
                     .bg(cx.theme().background)
                     .child(label)
+                    .when(matches!(overlay, Overlay::FindRoots { .. }), |el| {
+                        let Overlay::FindRoots {
+                            search,
+                            replace,
+                            case_sensitive,
+                            searching,
+                            results,
+                        } = overlay
+                        else {
+                            unreachable!()
+                        };
+                        el.w(px(560.))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                                if event.keystroke.key == "escape" {
+                                    this.overlay = None;
+                                    this.focus_current(w, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(Input::new(search))
+                            .child(Input::new(replace))
+                            .child(
+                                div()
+                                    .id("find-roots-case")
+                                    .child(format!(
+                                        "Match case: {}",
+                                        if *case_sensitive { "On" } else { "Off" }
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(Overlay::FindRoots {
+                                            case_sensitive, ..
+                                        }) = &mut this.overlay
+                                        {
+                                            *case_sensitive = !*case_sensitive;
+                                        }
+                                        this.start_find_roots_scan(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(if *searching {
+                                div().child("Searching…").into_any_element()
+                            } else if let Some(outcome) = results {
+                                if outcome.matches.is_empty() {
+                                    div().child("No results").into_any_element()
+                                } else {
+                                    let mut groups: Vec<(PathBuf, Vec<&crate::find_roots::RootMatch>)> =
+                                        Vec::new();
+                                    for m in &outcome.matches {
+                                        match groups.last_mut() {
+                                            Some((path, items)) if *path == m.path => {
+                                                items.push(m)
+                                            }
+                                            _ => groups.push((m.path.clone(), vec![m])),
+                                        }
+                                    }
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .when(outcome.truncated, |el| {
+                                            el.child(format!(
+                                                "Showing the first {} matches",
+                                                crate::find_roots::ScanLimits::default().max_matches
+                                            ))
+                                        })
+                                        .when(outcome.walk_capped, |el| {
+                                            el.child(
+                                                "The walk stopped early at a cap; results may be incomplete",
+                                            )
+                                        })
+                                        .children(groups.into_iter().map(|(path, items)| {
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div().child(path.to_string_lossy().into_owned()),
+                                                )
+                                                .children(items.iter().map(|m| {
+                                                    div().child(format!(
+                                                        "{}  {}",
+                                                        m.line, m.preview
+                                                    ))
+                                                }))
+                                        }))
+                                        .into_any_element()
+                                }
+                            } else {
+                                div()
+                                    .child("Type a query and press Enter to search")
+                                    .into_any_element()
+                            })
+                    })
                     .when(matches!(overlay, Overlay::Settings { .. }), |el| {
                         let settings = &self.settings;
                         let Overlay::Settings { search, bindings } = overlay else {
@@ -1038,6 +1233,7 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
         ("Settings", Settings),
         ("Open File", OpenFile),
         ("Find Workspace File", FindFile),
+        ("Find & Replace Across Roots", FindAcrossRoots),
         ("Open Folder", OpenFolder),
         ("Save", Save),
         ("Zoom In", ZoomIn),
@@ -1419,5 +1615,65 @@ mod tests {
             );
         }
         assert!(!json_command_applies(None, "json"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn find_across_roots_routes_and_binds_like_a_window_command() {
+        // The ⌘K palette lists it, by full name and fuzzy fragments.
+        assert!(
+            palette_matches("findroots")
+                .iter()
+                .any(|(_, cmd)| *cmd == Command::FindAcrossRoots)
+        );
+        assert!(
+            palette_matches("across")
+                .iter()
+                .any(|(_, cmd)| *cmd == Command::FindAcrossRoots)
+        );
+
+        // A global default binding exists, parses, and is the only way the
+        // command is bound (no viewer context takes it).
+        let entry = shortcut_defaults()
+            .into_iter()
+            .find(|(key, _)| *key == "cmd-shift-f")
+            .expect("cmd-shift-f must be a shortcut default");
+        assert_eq!(entry.1, Command::FindAcrossRoots);
+        assert!(valid_shortcut("cmd-shift-f"));
+
+        let mut keymap = Keymap::default();
+        for (key, command) in shortcut_defaults() {
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, None)]);
+        }
+        let viewer_groups = image_viewer_bindings()
+            .into_iter()
+            .map(|(k, c)| (k, c, "ImageViewer"))
+            .chain(pdf_viewer_bindings())
+            .chain(sheet_viewer_bindings())
+            .chain(audio_viewer_bindings());
+        for (key, command, ctx) in viewer_groups {
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, Some(ctx))]);
+        }
+        let stroke = Keystroke::parse("cmd-shift-f").expect("parse cmd-shift-f");
+        let no_ctx: Vec<KeyContext> = Vec::new();
+        let (bindings, _) = keymap.bindings_for_input(&[stroke.clone()], &no_ctx);
+        assert!(
+            bindings
+                .iter()
+                .any(|binding| binding.action().partial_eq(&Run {
+                    command: Command::FindAcrossRoots
+                }))
+        );
+        for context in ["ImageViewer", "PdfViewer", "SheetViewer", "AudioViewer"] {
+            let ctx = vec![KeyContext::parse(context).unwrap()];
+            let (bindings, _) = keymap.bindings_for_input(&[stroke.clone()], &ctx);
+            assert!(
+                bindings
+                    .iter()
+                    .any(|binding| binding.action().partial_eq(&Run {
+                        command: Command::FindAcrossRoots
+                    })),
+                "{context} must not take cmd-shift-f"
+            );
+        }
     }
 }

@@ -8,6 +8,8 @@ mod drag;
 mod editor;
 mod files;
 mod find_roots;
+#[cfg(test)]
+mod find_roots_panel_test;
 mod json_tree;
 mod large_file;
 mod pdf;
