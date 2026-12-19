@@ -110,13 +110,28 @@ impl JsonTreeView {
 
         let path = self.path.clone();
         let work = cx.background_executor().spawn(async move {
-            fs::read_to_string(&path)
-                .map_err(|e| format!("Could not read file: {e}"))
+            // The stamp comes from the background probe; the completion
+            // never stats on the main thread. Both outcomes carry it so a
+            // deleted or replaced file settles the watcher like before.
+            let stamp = crate::file_watch::Stamp::read(&path);
+            let outcome = fs::read_to_string(&path)
+                .map_err(|e| {
+                    format!(
+                        "Could not read file: {}",
+                        crate::file_watch::short_error(&e.to_string(), "unknown error")
+                    )
+                })
                 .and_then(|text| {
                     serde_json::from_str::<serde_json::Value>(&text)
-                        .map_err(|e| format!("Invalid JSON: {e}"))
+                        .map_err(|e| {
+                            format!(
+                                "Invalid JSON: {}",
+                                crate::file_watch::short_error(&e.to_string(), "invalid input")
+                            )
+                        })
                         .map(|value| omni_core::json::tree_model(&value))
-                })
+                });
+            (outcome, stamp)
         });
 
         cx.spawn_in(window, async move |weak, cx| {
@@ -125,7 +140,7 @@ impl JsonTreeView {
                 if !this.watch.fresh(generation) {
                     return;
                 }
-                let stamp = crate::file_watch::Stamp::read(&this.path);
+                let (outcome, stamp) = outcome;
                 this.watch.observe(stamp);
                 if stamp.exists {
                     this.file_size = stamp.len;
