@@ -63,6 +63,7 @@ pub(super) enum Command {
     EditMarkdownSource,
     PreviewMarkdown,
     CloseFindRoots,
+    Viewer(crate::viewer_commands::ViewerCommand),
 }
 
 impl Workspace {
@@ -538,6 +539,9 @@ impl Workspace {
                     self.convert_markdown_tab(true, w, cx);
                 }
             }
+            // Prefactor placeholder: the migrate slices replace this with
+            // owner-based dispatch; the contract slice deletes it.
+            Command::Viewer(_) => {}
             Command::FindAcrossRoots => {
                 let overlay = find_roots_overlay(w, cx);
                 if let Overlay::FindRoots { search, .. } = &overlay {
