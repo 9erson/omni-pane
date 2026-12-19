@@ -95,13 +95,19 @@ impl Workspace {
 /// an editor whose document language is JSON. Oversized (paged read-only) and
 /// binary files never open as editors, so they never qualify either.
 fn json_command_applies(tab: Option<&Tab>, language: &str) -> bool {
+    // The language arrives through the accessor; JSON qualifies because
+    // its table entry says so — no string special case here.
+    let json = omni_core::languages::LANGUAGES
+        .iter()
+        .find(|l| l.extensions.contains(&"json"))
+        .map(|l| l.id);
     matches!(
         tab,
         Some(Tab {
             resource: Resource::Editor(_),
             ..
         })
-    ) && language == "json"
+    ) && json.is_some_and(|id| id == language)
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Action)]
 #[action(namespace = omni, no_json)]
