@@ -42,12 +42,14 @@ impl Default for ScanLimits {
     }
 }
 
-/// One literal match: file path, 1-based line number and a trimmed
-/// single-line preview of the matching line.
+/// One literal match: file path, 1-based line number, 0-based character
+/// column of the match start, and a trimmed single-line preview of the
+/// matching line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootMatch {
     pub path: PathBuf,
     pub line: usize,
+    pub column: usize,
     pub preview: String,
 }
 
@@ -121,13 +123,19 @@ fn file_text(path: &Path, live_buffers: &HashMap<PathBuf, String>) -> Option<Str
     omni_core::read_text(path).ok()
 }
 
-/// Non-overlapping, left-to-right literal matches of `query` within one
-/// line, honoring the case option.
+/// Non-overlapping, left-to-right byte offsets of `query` within one line,
+/// honoring the case option. Offsets always refer to the original line.
+/// Case-insensitive matching folds ASCII bytes, so offsets stay exact for
+/// every query (multi-byte UTF-8 text is matched byte-exactly); Unicode
+/// case folding is intentionally not applied because it would misalign
+/// offsets when folding changes byte lengths.
 fn line_matches(line: &str, query: &FindQuery) -> Vec<usize> {
     let mut hits = Vec::new();
     if query.text.is_empty() {
         return hits;
     }
+    let bytes = line.as_bytes();
+    let needle = query.text.as_bytes();
     if query.exact_case {
         let mut from = 0usize;
         while let Some(at) = line[from..].find(&query.text) {
@@ -135,14 +143,18 @@ fn line_matches(line: &str, query: &FindQuery) -> Vec<usize> {
             hits.push(at);
             from = at + query.text.len();
         }
-    } else {
-        let needle = query.text.to_lowercase();
-        let haystack = line.to_lowercase();
-        let mut from = 0usize;
-        while let Some(at) = haystack[from..].find(&needle) {
-            let at = from + at;
+        return hits;
+    }
+    let mut at = 0usize;
+    while at + needle.len() <= bytes.len() {
+        if bytes[at..at + needle.len()].eq_ignore_ascii_case(needle) {
             hits.push(at);
-            from = at + needle.len();
+            at += needle.len();
+        } else {
+            at += 1;
+        }
+        while at < bytes.len() && !line.is_char_boundary(at) {
+            at += 1;
         }
     }
     hits
@@ -168,7 +180,7 @@ pub fn scan_roots(
             continue;
         };
         for (index, line) in text.lines().enumerate() {
-            for _at in line_matches(line, query) {
+            for at in line_matches(line, query) {
                 if outcome.matches.len() >= limits.max_matches {
                     outcome.truncated = true;
                     return outcome;
@@ -176,6 +188,7 @@ pub fn scan_roots(
                 outcome.matches.push(RootMatch {
                     path: path.clone(),
                     line: index + 1,
+                    column: line[..at].chars().count(),
                     preview: line.trim().to_string(),
                 });
             }
@@ -393,6 +406,27 @@ mod tests {
         assert_eq!(outcome.matches[0].line, 2);
         assert_eq!(outcome.matches[0].preview, "second needle here");
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn match_columns_are_zero_based_char_offsets() {
+        let root = temp_tree("columns");
+        // "needle" starts at character 7 of the second line, in both case modes.
+        write(&root.join("doc.txt"), "first\nsecond Needle here\nthird\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        assert_eq!(outcome.matches.len(), 1);
+        assert_eq!(outcome.matches[0].column, 7);
+        let exact = FindQuery {
+            text: "Needle".to_string(),
+            exact_case: true,
+        };
+        let outcome = scan_roots(&[root], &HashMap::new(), &exact, &ScanLimits::default());
+        assert_eq!(outcome.matches[0].column, 7);
     }
 
     #[test]

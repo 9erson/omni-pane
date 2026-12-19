@@ -121,6 +121,11 @@ pub(super) enum Overlay {
         case_sensitive: bool,
         searching: bool,
         results: Option<crate::find_roots::ScanOutcome>,
+        /// The query the current results belong to; Enter re-scans when the
+        /// query has changed since, and jumps to the selected match when not.
+        results_for: Option<String>,
+        /// Index into the results' flat match list for keyboard activation.
+        selected: usize,
     },
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
@@ -138,6 +143,8 @@ pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
         case_sensitive: false,
         searching: false,
         results: None,
+        results_for: None,
+        selected: 0,
     };
     search.update(cx, |input, cx| input.focus(w, cx));
     overlay
@@ -456,9 +463,9 @@ impl Workspace {
             Command::FindAcrossRoots => {
                 let overlay = find_roots_overlay(w, cx);
                 if let Overlay::FindRoots { search, .. } = &overlay {
-                    cx.subscribe_in(search, w, |this, _, event, _w, cx| {
+                    cx.subscribe_in(search, w, |this, _, event, w, cx| {
                         if matches!(event, InputEvent::PressEnter { .. }) {
-                            this.start_find_roots_scan(cx);
+                            this.enter_find_roots(w, cx);
                         } else {
                             cx.notify();
                         }
@@ -756,11 +763,17 @@ impl Workspace {
             }
         }
         if let Some(Overlay::FindRoots {
-            searching, results, ..
+            searching,
+            results,
+            results_for,
+            selected,
+            ..
         }) = &mut self.overlay
         {
             *searching = true;
             *results = None;
+            *results_for = Some(query.text.clone());
+            *selected = 0;
         }
         cx.notify();
         let work = cx.background_executor().spawn(async move {
@@ -785,6 +798,57 @@ impl Workspace {
             });
         })
         .detach();
+    }
+    /// Enter in the panel's search field: jump to the selected match when
+    /// the results already answer the current query, otherwise launch a
+    /// fresh scan.
+    fn enter_find_roots(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::FindRoots {
+            search,
+            results,
+            results_for,
+            selected,
+            ..
+        }) = &self.overlay
+        else {
+            return;
+        };
+        let query = search.read(cx).value().to_string();
+        let answers_query = matches!(&results, Some(outcome) if !outcome.matches.is_empty())
+            && results_for.as_deref() == Some(query.as_str());
+        if !answers_query {
+            self.start_find_roots_scan(cx);
+            return;
+        }
+        let matches = results.as_ref().unwrap().matches.clone();
+        if let Some(m) = matches.get(*selected) {
+            let m = m.clone();
+            self.jump_to_find_match(&m, w, cx);
+        }
+    }
+    /// Open a result's document in the active pane with finder preview
+    /// semantics (consecutive jumps reuse one preview tab; pinned tabs
+    /// elsewhere stay put) and place the cursor on the match, scrolled
+    /// into view. gpui-component 0.5.1 exposes no public selection-range
+    /// setter, so the jump lands the collapsed cursor exactly on the match
+    /// instead of highlighting it.
+    fn jump_to_find_match(
+        &mut self,
+        m: &crate::find_roots::RootMatch,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_path(m.path.clone(), true, w, cx);
+        if let Some(View::Editor(input)) = self.views.get(&self.state.current()) {
+            let input = input.clone();
+            input.update(cx, |input, cx| {
+                input.set_cursor_position(
+                    gpui_component::input::Position::new(m.line as u32 - 1, m.column as u32),
+                    w,
+                    cx,
+                );
+            });
+        }
     }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Overlay::Palette {
@@ -844,16 +908,42 @@ impl Workspace {
                             case_sensitive,
                             searching,
                             results,
+                            selected,
+                            ..
                         } = overlay
                         else {
                             unreachable!()
                         };
                         el.w(px(560.))
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-                                if event.keystroke.key == "escape" {
-                                    this.overlay = None;
-                                    this.focus_current(w, cx);
-                                    cx.stop_propagation();
+                                match event.keystroke.key.as_str() {
+                                    "escape" => {
+                                        this.overlay = None;
+                                        this.focus_current(w, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "up" | "down" => {
+                                        let count = match &this.overlay {
+                                            Some(Overlay::FindRoots { results, .. }) => {
+                                                results.as_ref().map_or(0, |o| o.matches.len())
+                                            }
+                                            _ => 0,
+                                        };
+                                        if let Some(Overlay::FindRoots {
+                                            selected, ..
+                                        }) = &mut this.overlay
+                                            && count > 0
+                                        {
+                                            *selected = if event.keystroke.key == "up" {
+                                                (*selected + count - 1) % count
+                                            } else {
+                                                (*selected + 1) % count
+                                            };
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    _ => {}
                                 }
                             }))
                             .flex()
@@ -885,14 +975,16 @@ impl Workspace {
                                 if outcome.matches.is_empty() {
                                     div().child("No results").into_any_element()
                                 } else {
-                                    let mut groups: Vec<(PathBuf, Vec<&crate::find_roots::RootMatch>)> =
-                                        Vec::new();
-                                    for m in &outcome.matches {
+                                    let mut groups: Vec<(
+                                        PathBuf,
+                                        Vec<(usize, &crate::find_roots::RootMatch)>,
+                                    )> = Vec::new();
+                                    for (index, m) in outcome.matches.iter().enumerate() {
                                         match groups.last_mut() {
                                             Some((path, items)) if *path == m.path => {
-                                                items.push(m)
+                                                items.push((index, m))
                                             }
-                                            _ => groups.push((m.path.clone(), vec![m])),
+                                            _ => groups.push((m.path.clone(), vec![(index, m)])),
                                         }
                                     }
                                     div()
@@ -918,11 +1010,28 @@ impl Workspace {
                                                 .child(
                                                     div().child(path.to_string_lossy().into_owned()),
                                                 )
-                                                .children(items.iter().map(|m| {
-                                                    div().child(format!(
-                                                        "{}  {}",
-                                                        m.line, m.preview
-                                                    ))
+                                                .children(items.into_iter().map(|(index, m)| {
+                                                    let m = m.clone();
+                                                    div()
+                                                        .id(("find-roots-match", index))
+                                                        .child(format!("{}  {}", m.line, m.preview))
+                                                        .when(index == *selected, |el| {
+                                                            el.bg(cx.theme().accent)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, w, cx| {
+                                                                this.jump_to_find_match(&m, w, cx);
+                                                                if let Some(
+                                                                    Overlay::FindRoots {
+                                                                        selected, ..
+                                                                    },
+                                                                ) = &mut this.overlay
+                                                                {
+                                                                    *selected = index;
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
                                                 }))
                                         }))
                                         .into_any_element()
