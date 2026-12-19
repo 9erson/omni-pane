@@ -422,12 +422,7 @@ impl Render for Workspace {
                 }),
             )
             .child(self.drag_threshold_capture(cx))
-            .child(
-                div()
-                    .h(px(30.))
-                    .flex_shrink_0()
-                    .window_control_area(WindowControlArea::Drag),
-            )
+            .child(self.title_strip(cx))
             .child(
                 div()
                     .flex()
@@ -455,5 +450,63 @@ impl Render for Workspace {
                 d.child(div().p_2().child(message))
             })
             .child(self.render_overlay(w, cx))
+    }
+}
+
+impl Workspace {
+    /// Window-scope title strip: a drag region with a persistent Explorer
+    /// toggle at the left edge (inset clear of the macOS traffic lights) and
+    /// an Inspector toggle at the right edge. Buttons are children of the
+    /// drag-marked strip, so their hitboxes sit above the drag region and
+    /// receive the click while the rest of the strip still drags the window.
+    fn title_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .h(px(30.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .window_control_area(WindowControlArea::Drag)
+            // 78px clears the macOS traffic lights (three 12px buttons plus
+            // their spacing in the default title-bar inset).
+            .pl(px(78.))
+            .pr(px(6.))
+            .child(self.sidebar_toggle_button("title-strip-explorer", true, cx))
+            .child(div().flex_1())
+            .child(self.sidebar_toggle_button("title-strip-inspector", false, cx))
+            .into_any_element()
+    }
+
+    /// Icon button that dispatches the same command the keyboard shortcut,
+    /// palette entry and per-pane context-menu entry dispatch. The icon
+    /// shows the action the click performs: close glyph while the sidebar is
+    /// open, open glyph while it is hidden.
+    fn sidebar_toggle_button(
+        &self,
+        id: &'static str,
+        explorer: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let open = if explorer {
+            self.state.explorer
+        } else {
+            self.state.inspector
+        };
+        let icon = match (explorer, open) {
+            (true, true) => IconName::PanelLeftClose,
+            (true, false) => IconName::PanelLeftOpen,
+            (false, true) => IconName::PanelRightClose,
+            (false, false) => IconName::PanelRightOpen,
+        };
+        let command = if explorer {
+            Command::Explorer
+        } else {
+            Command::Inspector
+        };
+        Button::new(id)
+            .compact()
+            .icon(Icon::new(icon).size(px(14.)))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                this.run(command, w, cx);
+            }))
     }
 }
