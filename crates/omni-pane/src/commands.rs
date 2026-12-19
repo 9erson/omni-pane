@@ -58,6 +58,7 @@ pub(super) enum Command {
     FormatJson,
     MinifyJson,
     ValidateJson,
+    ShowJsonTree,
 }
 
 /// Whether a JSON buffer command applies: only when the active tab resolves to
@@ -565,6 +566,51 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            Command::ShowJsonTree => {
+                let tab = self.state.current();
+                let Some(active) = self.state.tabs.get(&tab) else {
+                    return;
+                };
+                let doc = match active.resource {
+                    Resource::Editor(doc) => doc,
+                    _ => return,
+                };
+                if !json_command_applies(Some(active), &self.editor_language(doc)) {
+                    return;
+                }
+                // The tree always shows the ON-DISK file: a dirty buffer reads
+                // as stale until saved. Opening a .json file still classifies
+                // as an editor; only this command opens the tree.
+                let Some(path) = self.state.docs[&doc].path.clone() else {
+                    return;
+                };
+                // An existing JSON tree tab for the same file is reactivated
+                // instead of stacked; otherwise open as a preview tab, which
+                // the next preview replaces until pinned.
+                if let Some(id) = self.state.tabs.keys().copied().find(|&i| {
+                    matches!(
+                        &self.state.tabs[&i].resource,
+                        Resource::Media { path: p, state: MediaState::Json {} }
+                            if *p == path
+                    )
+                }) {
+                    if !self.state.tabs[&id].preview {
+                        self.state.tabs.get_mut(&id).unwrap().preview = false;
+                    }
+                    self.activate(id, w, cx);
+                } else {
+                    self.add(
+                        Resource::Media {
+                            path,
+                            state: MediaState::Json {},
+                        },
+                        true,
+                        w,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
             Command::ZoomIn
             | Command::ZoomOut
             | Command::ZoomFit
@@ -998,6 +1044,7 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
         ("Format JSON", FormatJson),
         ("Minify JSON", MinifyJson),
         ("Validate JSON", ValidateJson),
+        ("Show JSON Tree", ShowJsonTree),
     ];
     let query = query.to_lowercase();
     commands
@@ -1273,6 +1320,8 @@ mod tests {
             ("formatjson", Command::FormatJson),
             ("minifyjson", Command::MinifyJson),
             ("validatejson", Command::ValidateJson),
+            ("showjsontree", Command::ShowJsonTree),
+            ("json tree", Command::ShowJsonTree),
         ] {
             assert!(
                 palette_matches(query)
@@ -1288,6 +1337,7 @@ mod tests {
             Command::FormatJson,
             Command::MinifyJson,
             Command::ValidateJson,
+            Command::ShowJsonTree,
         ];
         let mut keymap = Keymap::default();
         for (key, command) in shortcut_defaults() {

@@ -7,6 +7,7 @@ mod docx;
 mod drag;
 mod editor;
 mod files;
+mod json_tree;
 mod large_file;
 mod pdf;
 #[cfg(test)]
@@ -28,6 +29,7 @@ use gpui_component::{
     ActiveTheme, Root, Theme,
     input::{Input, InputEvent, InputState, TabSize},
 };
+use json_tree::JsonTreeView;
 use omni_core::{Document, Id, Layout, MediaState, Pane, Resource, Session, Settings, Store, Tab};
 use pdf::PdfView;
 use std::{
@@ -69,6 +71,7 @@ enum View {
     Sheet(Entity<SheetView>),
     Audio(Entity<AudioView>),
     Doc(Entity<DocxView>),
+    JsonTree(Entity<JsonTreeView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),

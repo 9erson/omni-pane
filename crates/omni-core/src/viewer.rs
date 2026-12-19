@@ -13,6 +13,7 @@ pub enum ViewerKind {
     Sheet,
     Audio,
     Doc,
+    Json,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -242,6 +243,10 @@ pub enum MediaState {
     },
     /// DOCX reading view; nothing to persist yet.
     Doc {},
+    /// JSON structure tree, opened only via the "Show JSON Tree" palette
+    /// command; nothing to persist. `.json` files never classify as `Json`
+    /// in `detect_kind` — the editor owns them.
+    Json {},
 }
 
 impl Default for MediaState {
@@ -317,6 +322,7 @@ impl MediaState {
                 speed: 1.0,
             },
             ViewerKind::Doc => Self::Doc {},
+            ViewerKind::Json => Self::Json {},
         }
     }
 
@@ -327,6 +333,7 @@ impl MediaState {
             Self::Sheet { .. } => ViewerKind::Sheet,
             Self::Audio { .. } => ViewerKind::Audio,
             Self::Doc { .. } => ViewerKind::Doc,
+            Self::Json { .. } => ViewerKind::Json,
         }
     }
 
@@ -340,7 +347,7 @@ impl MediaState {
             Self::Audio { speed, .. } => {
                 speed.is_finite() && (MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED).contains(speed)
             }
-            Self::Doc { .. } => true,
+            Self::Doc { .. } | Self::Json { .. } => true,
         }
     }
 }
@@ -1184,6 +1191,31 @@ mod tests {
         let roundtrip: MediaState =
             serde_json::from_str(&serde_json::to_string(&default_doc).unwrap()).unwrap();
         assert_eq!(roundtrip, default_doc);
+    }
+
+    #[test]
+    fn json_is_command_only_and_never_classifies_from_files() {
+        // No extension or magic-byte path ever yields ViewerKind::Json: .json
+        // files open the editor; the tree tab exists only via the palette.
+        for name in ["data.json", "data.JSON", "/nonexistent/data.json"] {
+            assert_eq!(detect_kind(Path::new(name)), None, "{name}");
+        }
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("x.json"), Some(b"{\"a\":1}")),
+            None
+        );
+        assert_eq!(detect_kind_from_bytes(Path::new("x.json"), None), None);
+
+        // MediaState::Json serde defaults, kind and validation match Doc {}.
+        let default_json = MediaState::for_kind(ViewerKind::Json);
+        assert_eq!(default_json.kind(), ViewerKind::Json);
+        assert!(default_json.is_valid());
+        assert_eq!(default_json, MediaState::Json {});
+        let minimal: MediaState = serde_json::from_str(r#"{"kind":"json"}"#).unwrap();
+        assert_eq!(minimal, default_json);
+        let roundtrip: MediaState =
+            serde_json::from_str(&serde_json::to_string(&default_json).unwrap()).unwrap();
+        assert_eq!(roundtrip, default_json);
     }
 
     #[test]
