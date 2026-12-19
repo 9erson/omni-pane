@@ -129,6 +129,32 @@ fn tab_indents_current_line_by_tab_size(cx: &mut TestAppContext) {
     );
 }
 
+/// Enter with the completion flow live (identifier prefix typed) must
+/// dispatch cleanly: no panic, no inline re-entry corruption — the buffer
+/// gains the component's newline. The Shell carries no workspace, so the
+/// language indent does not fire here; the deferred effect-cycle settle is
+/// pinned at the workspace seam in editor_token_test.rs. The popover
+/// itself cannot open headless (it needs a rendered frame), so candidate
+/// acceptance is verified on macOS; what this pins headless is the
+/// clean-dispatch contract the old panic broke.
+#[gpui::test]
+fn enter_dispatches_cleanly_while_the_completion_flow_is_live(cx: &mut TestAppContext) {
+    let (window, input) = editor_window(cx);
+    for key in ["p", "a", "s"] {
+        cx.dispatch_keystroke(window.clone().into(), Keystroke::parse(key).unwrap());
+        cx.run_until_parked();
+    }
+    let with_query = value(&input, cx);
+    assert_eq!(with_query, "def f():\npasspas\n");
+    dispatch(&window, cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(
+        value(&input, cx),
+        "def f():\npasspas\n\n",
+        "Enter dispatches cleanly with the completion flow live"
+    );
+}
+
 #[gpui::test]
 fn shift_tab_outdents_current_line(cx: &mut TestAppContext) {
     let (window, input) = editor_window(cx);
