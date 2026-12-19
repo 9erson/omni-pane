@@ -40,6 +40,14 @@ const ENGINE_NOT_FOUND_REASON: &str = "PDF engine not found";
 const ENCRYPTED_REASON: &str = "Encrypted PDFs are not supported yet";
 
 type FileStamp = Option<(SystemTime, u64)>;
+
+fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
+    crate::file_watch::Stamp::from_tuple(stamp)
+}
+
+fn short_io_error(err: &std::io::Error) -> String {
+    crate::file_watch::short_error(&err.to_string(), "Unable to read PDF")
+}
 type CacheKey = (u32, u32);
 
 struct LruEntry<V> {
@@ -323,16 +331,6 @@ fn spawn_worker_from_candidates(candidates: Vec<PathBuf>) -> Result<PdfWorker, S
         .recv()
         .map_err(|_| "PDF worker exited during startup".to_owned())??;
     Ok(PdfWorker { tx })
-}
-
-fn short_io_error(err: &std::io::Error) -> String {
-    let raw = err.to_string();
-    let first = raw.lines().next().unwrap_or("Unable to read PDF").trim();
-    if first.is_empty() {
-        "Unable to read PDF".into()
-    } else {
-        first.to_owned()
-    }
 }
 
 fn format_pdfium_open_error(err: PdfiumError) -> String {
@@ -676,19 +674,7 @@ fn px_f64(value: Pixels) -> f64 {
 }
 
 fn format_file_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB ({bytes} bytes)", b / GB)
-    } else if b >= MB {
-        format!("{:.2} MB ({bytes} bytes)", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB ({bytes} bytes)", b / KB)
-    } else {
-        format!("{bytes} bytes")
-    }
+    crate::file_watch::format_file_size(bytes)
 }
 
 struct VisibilityTracker {
@@ -741,9 +727,8 @@ pub struct PdfView {
     author: Option<String>,
     file_size: u64,
     probed: bool,
-    observed_stamp: Option<FileStamp>,
+    watch: crate::file_watch::FileWatch,
     error: Option<String>,
-    generation: u64,
 
     page_cache: PageBitmapLru<Arc<RenderImage>>,
     in_flight: HashSet<CacheKey>,
@@ -805,9 +790,8 @@ impl PdfView {
             author: None,
             file_size: 0,
             probed: false,
-            observed_stamp: None,
+            watch: crate::file_watch::FileWatch::default(),
             error: None,
-            generation: 0,
             page_cache: PageBitmapLru::new(PAGE_CACHE_BUDGET_BYTES),
             in_flight: HashSet::new(),
             settled_scale_key: None,
@@ -836,14 +820,14 @@ impl PdfView {
         })
         .detach();
         this.reload(window, cx);
-        this.start_watcher(window, cx);
+        crate::file_watch::poll_loop(window, cx);
         this
     }
 
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
+            self.watch.set_path(path.clone());
             self.path = path;
-            self.observed_stamp = None;
             self.reload(window, cx);
         }
     }
@@ -953,11 +937,11 @@ impl PdfView {
             return;
         }
         self.bump_raster_generation();
-        let generation = self.generation;
+        let generation = self.watch.generation();
         self.zoom_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
             Timer::after(Duration::from_millis(ZOOM_DEBOUNCE_MS)).await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if this.generation != generation {
+                if !this.watch.fresh(generation) {
                     return;
                 }
                 this.backing_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
@@ -1107,7 +1091,7 @@ impl PdfView {
         self.searching = true;
         cx.notify();
 
-        let generation = self.generation;
+        let generation = self.watch.generation();
         let doc_id = doc.id;
         let active_gen = self.active_search_gen.clone();
         let work = cx.background_executor().spawn(async move {
@@ -1131,7 +1115,7 @@ impl PdfView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update(cx, |this, cx| {
-                if this.generation != generation
+                if !this.watch.fresh(generation)
                     || this.search_generation != search_gen
                     || !this.search_open
                 {
@@ -1174,8 +1158,8 @@ impl PdfView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
+        self.watch.bump();
+        let generation = self.watch.generation();
         self.probed = false;
         self.error = None;
         self.zoom_debounce = None;
@@ -1261,11 +1245,11 @@ impl PdfView {
         cx.spawn_in(window, async move |weak, cx| {
             let (handles, outcome) = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if this.generation != generation {
+                if !this.watch.fresh(generation) {
                     return;
                 }
                 this.backing_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
-                this.observed_stamp = Some(outcome.stamp);
+                this.watch.observe(shared_stamp(outcome.stamp));
                 this.file_size = outcome.file_size;
                 this.probed = true;
                 match outcome.result {
@@ -1301,41 +1285,6 @@ impl PdfView {
                 }
                 cx.notify();
             });
-        })
-        .detach();
-    }
-
-    fn start_watcher(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |weak, cx| {
-            loop {
-                Timer::after(Duration::from_secs(1)).await;
-                let Ok((path, previous)) =
-                    weak.update(cx, |this, _| (this.path.clone(), this.observed_stamp))
-                else {
-                    break;
-                };
-                let Some(previous) = previous else {
-                    continue;
-                };
-                let disk_path = path.clone();
-                let current_stamp = cx
-                    .background_executor()
-                    .spawn(async move {
-                        fs::metadata(&disk_path)
-                            .ok()
-                            .and_then(|m| Some((m.modified().ok()?, m.len())))
-                    })
-                    .await;
-                if current_stamp == previous {
-                    continue;
-                }
-                let _ = weak.update_in(cx, |this, window, cx| {
-                    if this.path == path && this.observed_stamp == Some(previous) {
-                        this.observed_stamp = Some(current_stamp);
-                        this.reload(window, cx);
-                    }
-                });
-            }
         })
         .detach();
     }
@@ -1450,7 +1399,7 @@ impl PdfView {
         let key = (page_index, scale_key);
         self.in_flight.insert(key);
 
-        let generation = self.generation;
+        let generation = self.watch.generation();
         let raster_gen = self.raster_generation;
         let active_gen = self.active_raster_gen.clone();
         let doc_id = doc.id;
@@ -1479,7 +1428,7 @@ impl PdfView {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.in_flight.remove(&key);
-                if this.generation != generation || this.raster_generation != raster_gen {
+                if !this.watch.fresh(generation) || this.raster_generation != raster_gen {
                     if let Some((_, _, image)) = outcome {
                         cx.drop_image(image, Some(window));
                     }
@@ -1578,7 +1527,10 @@ impl PdfView {
         if let Some(render_img) = cached {
             card = card.child(
                 img(render_img)
-                    .id(("pdf-page-bitmap", (self.generation << 16) | (index as u64)))
+                    .id((
+                        "pdf-page-bitmap",
+                        (self.watch.generation() << 16) | (index as u64),
+                    ))
                     .object_fit(ObjectFit::Fill)
                     .size_full(),
             );
@@ -1828,6 +1780,18 @@ impl PdfView {
     }
 }
 
+impl crate::file_watch::Watched for PdfView {
+    fn watch(&self) -> &crate::file_watch::FileWatch {
+        &self.watch
+    }
+    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
+        &mut self.watch
+    }
+    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reload(w, cx);
+    }
+}
+
 impl Focusable for PdfView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -1888,7 +1852,7 @@ impl Render for PdfView {
             let count = self.page_sizes.len();
             let weak = cx.weak_entity();
             uniform_list(
-                ("pdf-pages-list", self.generation),
+                ("pdf-pages-list", self.watch.generation()),
                 count,
                 cx.processor(|this, range: Range<usize>, _, cx| {
                     range
