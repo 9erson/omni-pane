@@ -126,6 +126,8 @@ pub(super) enum Overlay {
         results_for: Option<String>,
         /// Index into the results' flat match list for keyboard activation.
         selected: usize,
+        /// Per-file Replace All outcomes from the last staging run.
+        summary: Option<Vec<(PathBuf, crate::find_roots::ReplaceDecision)>>,
     },
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
@@ -145,6 +147,7 @@ pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
         results: None,
         results_for: None,
         selected: 0,
+        summary: None,
     };
     search.update(cx, |input, cx| input.focus(w, cx));
     overlay
@@ -767,6 +770,7 @@ impl Workspace {
             results,
             results_for,
             selected,
+            summary,
             ..
         }) = &mut self.overlay
         {
@@ -774,6 +778,7 @@ impl Workspace {
             *results = None;
             *results_for = Some(query.text.clone());
             *selected = 0;
+            *summary = None;
         }
         cx.notify();
         let work = cx.background_executor().spawn(async move {
@@ -850,6 +855,132 @@ impl Workspace {
             });
         }
     }
+    /// Replace All over the current results, staged per file into editor
+    /// buffers and never written to disk: open clean buffers go through
+    /// the single-undo rewrite path, unopened files get a lazily created
+    /// buffer over the disk baseline (dirty until saved explicitly), dirty
+    /// buffers and drifted files are skipped and reported. Afterwards the
+    /// panel records the per-file summary and re-scans so replaced files
+    /// drop out of the list.
+    fn replace_all_across_roots(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::FindRoots {
+            search,
+            replace,
+            case_sensitive,
+            results,
+            ..
+        }) = &self.overlay
+        else {
+            return;
+        };
+        let Some(outcome) = results else {
+            return;
+        };
+        let query = crate::find_roots::FindQuery {
+            text: search.read(cx).value().to_string(),
+            exact_case: *case_sensitive,
+        };
+        if query.text.is_empty() {
+            return;
+        }
+        let replacement = replace.read(cx).value().to_string();
+        // Group the flat match list by file, preserving order.
+        let mut files: Vec<(PathBuf, Vec<(usize, usize)>)> = Vec::new();
+        for m in &outcome.matches {
+            let scanned = (m.line, m.column);
+            match files.last_mut() {
+                Some((path, items)) if *path == m.path => items.push(scanned),
+                _ => files.push((m.path.clone(), vec![scanned])),
+            }
+        }
+        let mut summary: Vec<(PathBuf, crate::find_roots::ReplaceDecision)> = Vec::new();
+        for (path, scanned) in files {
+            let doc = self
+                .state
+                .docs
+                .iter()
+                .find(|(_, d)| d.path.as_deref() == Some(path.as_path()))
+                .map(|(id, _)| *id);
+            let decision = match doc {
+                Some(doc) if self.buffers.contains_key(&doc) => {
+                    // Buffer-backed: the scan searched this buffer's text.
+                    // Dirty edits skip; a clean buffer is its own snapshot.
+                    if self.buffer_is_dirty(doc) {
+                        crate::find_roots::ReplaceDecision::Skipped(
+                            crate::find_roots::SkipReason::Dirty,
+                        )
+                    } else {
+                        let text = self.buffers[&doc].text().to_string();
+                        let offsets = crate::find_roots::match_offsets(&text, &query);
+                        let decision = crate::find_roots::plan_replace(
+                            &text,
+                            &text,
+                            false,
+                            &offsets,
+                            query.text.len(),
+                            &replacement,
+                        );
+                        if let crate::find_roots::ReplaceDecision::Replaced { text, .. } = &decision
+                        {
+                            // One undo entry per file; every view syncs and
+                            // recovery captures through the change path.
+                            self.rewrite_editor_buffer(doc, text.clone(), w, cx);
+                        }
+                        decision
+                    }
+                }
+                other => {
+                    // Disk-backed (unopened or staged-only): re-check the
+                    // current text against the scanned matches.
+                    let decision = match omni_core::read_text(&path) {
+                        Ok(current) => {
+                            let decision = crate::find_roots::plan_replace_matches(
+                                &current,
+                                &scanned,
+                                &query,
+                                query.text.len(),
+                                &replacement,
+                            );
+                            if let crate::find_roots::ReplaceDecision::Replaced { text, .. } =
+                                &decision
+                            {
+                                let doc = match other {
+                                    Some(doc) => doc,
+                                    None => {
+                                        let d = self.state.alloc();
+                                        self.state.docs.insert(
+                                            d,
+                                            Document {
+                                                path: Some(path.clone()),
+                                                number: 0,
+                                                recovery: None,
+                                            },
+                                        );
+                                        d
+                                    }
+                                };
+                                // The disk text is the staged buffer's saved
+                                // baseline, so it stays dirty until saved.
+                                self.stage_replacement(doc, text.clone(), current);
+                            }
+                            decision
+                        }
+                        Err(_) => crate::find_roots::ReplaceDecision::Skipped(
+                            crate::find_roots::SkipReason::Stale,
+                        ),
+                    };
+                    decision
+                }
+            };
+            summary.push((path, decision));
+        }
+        if let Some(Overlay::FindRoots { summary: slot, .. }) = &mut self.overlay {
+            *slot = Some(summary);
+        }
+        // Refresh from the same sources so replaced files drop out.
+        self.start_find_roots_scan(cx);
+        cx.notify();
+    }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Overlay::Palette {
             input, selected, ..
@@ -909,6 +1040,7 @@ impl Workspace {
                             searching,
                             results,
                             selected,
+                            summary,
                             ..
                         } = overlay
                         else {
@@ -951,6 +1083,15 @@ impl Workspace {
                             .gap_2()
                             .child(Input::new(search))
                             .child(Input::new(replace))
+                            .child(
+                                div()
+                                    .id("find-roots-replace-all")
+                                    .when(*searching, |el| el.opacity(0.5))
+                                    .child("Replace All")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.replace_all_across_roots(w, cx);
+                                    })),
+                            )
                             .child(
                                 div()
                                     .id("find-roots-case")
@@ -1040,6 +1181,30 @@ impl Workspace {
                                 div()
                                     .child("Type a query and press Enter to search")
                                     .into_any_element()
+                            })
+                            .when_some(summary.as_ref(), |el, summary| {
+                                el.flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child("Replace All")
+                                    .children(summary.iter().map(|(path, decision)| {
+                                        div().child(format!(
+                                            "{}  {}",
+                                            path.to_string_lossy(),
+                                            match decision {
+                                                crate::find_roots::ReplaceDecision::Replaced {
+                                                    count,
+                                                    ..
+                                                } => format!("replaced {count}"),
+                                                crate::find_roots::ReplaceDecision::Skipped(
+                                                    crate::find_roots::SkipReason::Dirty,
+                                                ) => "skipped — unsaved edits".to_string(),
+                                                crate::find_roots::ReplaceDecision::Skipped(
+                                                    crate::find_roots::SkipReason::Stale,
+                                                ) => "skipped — changed since scan".to_string(),
+                                            }
+                                        ))
+                                    }))
                             })
                     })
                     .when(matches!(overlay, Overlay::Settings { .. }), |el| {

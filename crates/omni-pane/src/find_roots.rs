@@ -240,6 +240,84 @@ pub fn apply_replacements(
     Some(out)
 }
 
+/// Byte offsets of every non-overlapping match of `query` across a whole
+/// text, ascending. Offsets are exact byte positions in `text`, including
+/// across `\n` and `\r\n` line endings.
+pub fn match_offsets(text: &str, query: &FindQuery) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let newline = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i);
+        let end = newline.unwrap_or(bytes.len());
+        let line_end = if end > pos && bytes[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        };
+        let line = &text[pos..line_end];
+        for at in line_matches(line, query) {
+            offsets.push(pos + at);
+        }
+        match newline {
+            Some(n) => pos = n + 1,
+            None => break,
+        }
+    }
+    offsets
+}
+
+/// Staging check for a file whose scan snapshot is not retained: stage
+/// only when the current text still yields exactly the scanned matches
+/// (same lines and columns), then apply through the replace engine.
+pub fn plan_replace_matches(
+    current_text: &str,
+    scanned: &[(usize, usize)],
+    query: &FindQuery,
+    match_len: usize,
+    replacement: &str,
+) -> ReplaceDecision {
+    let mut current_positions = Vec::new();
+    let mut line = 1usize;
+    let bytes = current_text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let newline = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i);
+        let end = newline.unwrap_or(bytes.len());
+        let line_end = if end > pos && bytes[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        };
+        let text_line = &current_text[pos..line_end];
+        for at in line_matches(text_line, query) {
+            current_positions.push((line, text_line[..at].chars().count()));
+        }
+        line += 1;
+        match newline {
+            Some(n) => pos = n + 1,
+            None => break,
+        }
+    }
+    if current_positions != scanned {
+        return ReplaceDecision::Skipped(SkipReason::Stale);
+    }
+    let offsets = match_offsets(current_text, query);
+    match apply_replacements(current_text, &offsets, match_len, replacement) {
+        Some(text) => ReplaceDecision::Replaced {
+            count: scanned.len(),
+            text,
+        },
+        None => ReplaceDecision::Skipped(SkipReason::Stale),
+    }
+}
+
 /// Decide Replace All for one file: the dirty guard wins, then the stale
 /// guard compares the scan snapshot with the file's current text, and only
 /// a still-matching clean file is staged through [`apply_replacements`].
@@ -577,5 +655,36 @@ mod tests {
                 text: "scan X".to_string()
             }
         );
+    }
+
+    #[test]
+    fn match_offsets_span_whole_text_including_crlf() {
+        let text = "ab ab\r\nab\nplain";
+        let offsets = match_offsets(text, &query("ab"));
+        // Offsets are exact byte positions: (0,0) "ab", (3,3), then the
+        // second line's "ab" after "\r\n".
+        assert_eq!(offsets, vec![0, 3, 7]);
+        let out = apply_replacements(text, &offsets, 2, "-").expect("apply");
+        assert_eq!(out, "- -\r\n-\nplain");
+    }
+
+    #[test]
+    fn staging_still_matches_only_when_scanned_positions_hold() {
+        let q = query("needle");
+        let text = "first\nneedle here\nneedle again\n";
+        let scanned = [(2, 0), (3, 0)];
+        // Same matches: stages.
+        let fresh = plan_replace_matches(text, &scanned, &q, 6, "pin");
+        assert_eq!(
+            fresh,
+            ReplaceDecision::Replaced {
+                count: 2,
+                text: "first\npin here\npin again\n".to_string()
+            }
+        );
+        // Text drifted: a new match appeared and one vanished — stale.
+        let drifted = "needle here\nneedle again\nextra needle\n";
+        let decision = plan_replace_matches(drifted, &scanned, &q, 6, "pin");
+        assert_eq!(decision, ReplaceDecision::Skipped(SkipReason::Stale));
     }
 }
