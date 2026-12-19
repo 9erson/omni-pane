@@ -17,6 +17,11 @@ impl Buffer {
             None
         }
     }
+
+    /// The document's live buffer text, when one exists.
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
 }
 
 impl Buffer {
