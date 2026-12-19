@@ -2,6 +2,7 @@ mod appearance;
 mod audio;
 mod browser;
 mod commands;
+mod docx;
 mod drag;
 mod editor;
 mod files;
@@ -16,6 +17,7 @@ mod xlsx;
 use audio::AudioView;
 use browser::Browser;
 use commands::{Command, Overlay};
+use docx::DocxView;
 use editor::Buffer;
 use files::{FileEvent, Files};
 use gpui::{prelude::*, *};
@@ -63,6 +65,7 @@ enum View {
     Pdf(Entity<PdfView>),
     Sheet(Entity<SheetView>),
     Audio(Entity<AudioView>),
+    Doc(Entity<DocxView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),

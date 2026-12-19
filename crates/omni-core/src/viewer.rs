@@ -12,6 +12,7 @@ pub enum ViewerKind {
     Pdf,
     Sheet,
     Audio,
+    Doc,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -239,6 +240,8 @@ pub enum MediaState {
         #[serde(default = "default_audio_speed")]
         speed: f32,
     },
+    /// DOCX reading view; nothing to persist yet.
+    Doc {},
 }
 
 impl Default for MediaState {
@@ -313,6 +316,7 @@ impl MediaState {
                 position_ms: 0,
                 speed: 1.0,
             },
+            ViewerKind::Doc => Self::Doc {},
         }
     }
 
@@ -322,6 +326,7 @@ impl MediaState {
             Self::Pdf { .. } => ViewerKind::Pdf,
             Self::Sheet { .. } => ViewerKind::Sheet,
             Self::Audio { .. } => ViewerKind::Audio,
+            Self::Doc { .. } => ViewerKind::Doc,
         }
     }
 
@@ -335,6 +340,7 @@ impl MediaState {
             Self::Audio { speed, .. } => {
                 speed.is_finite() && (MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED).contains(speed)
             }
+            Self::Doc { .. } => true,
         }
     }
 }
@@ -426,6 +432,13 @@ pub fn audio_format_from_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Word document label used by the inspector, from the extension only. Legacy
+/// binary `.doc` stays out of scope and maps to `None`.
+pub fn doc_format_from_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    ext.eq_ignore_ascii_case("docx").then_some("DOCX")
+}
+
 /// `infer` reports specific audio types (matched before any generic container
 /// rule); this list is its full v1 audio mime set. `video/mp4` stays
 /// unclassified so generic MPEG-4 video does not open the audio viewer.
@@ -483,6 +496,13 @@ fn is_spreadsheet_mime(mime: &str) -> bool {
     )
 }
 
+/// `infer` reports the Word OOXML type (matched before its generic zip rule),
+/// so docx bytes win over misnamed extensions. Legacy `application/msword`
+/// (binary `.doc`) stays out of scope and never opens the doc viewer.
+fn is_doc_mime(mime: &str) -> bool {
+    mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+}
+
 fn read_magic_head(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     // Image/PDF magic sits at offset 0, but `infer`'s OOXML rule scans zip local
     // file headers several KiB deep to tell xlsx from docx, so read enough head
@@ -520,6 +540,8 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
         Some(ViewerKind::Sheet)
     } else if audio_format_from_extension(path).is_some() {
         Some(ViewerKind::Audio)
+    } else if doc_format_from_extension(path).is_some() {
+        Some(ViewerKind::Doc)
     } else if format_from_extension(path).is_some() {
         Some(ViewerKind::Image)
     } else {
@@ -532,7 +554,22 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
         Some(ty) if ty.mime_type() == "application/pdf" => Some(ViewerKind::Pdf),
         Some(ty) if is_spreadsheet_mime(ty.mime_type()) => Some(ViewerKind::Sheet),
         Some(ty) if is_audio_mime(ty.mime_type()) => Some(ViewerKind::Audio),
-        Some(_) => detect_image_format_from_bytes(path, Some(buf)).map(|_| ViewerKind::Image),
+        Some(ty) if is_doc_mime(ty.mime_type()) => Some(ViewerKind::Doc),
+        Some(ty) if detect_image_format_from_bytes(path, Some(buf)).is_some() => {
+            Some(ViewerKind::Image)
+        }
+        // `infer`'s OOXML scan misses real docx archives whose large early
+        // parts push later zip local headers past its scan window, reporting
+        // a generic zip. A generic-zip result therefore keeps the .docx
+        // extension eligible for the doc viewer, whose error card handles
+        // archives that are not documents after all. Other known types (e.g.
+        // legacy OLE2 .doc misnamed .docx) stay out of scope.
+        Some(ty)
+            if ty.mime_type() == "application/zip" && doc_format_from_extension(path).is_some() =>
+        {
+            Some(ViewerKind::Doc)
+        }
+        Some(_) => None,
         None => ext_kind,
     }
 }
@@ -1008,6 +1045,145 @@ mod tests {
         assert_eq!(format_audio_time(3_723_000), "1:02:03");
         assert_eq!(clamp_audio_position(150_000, 120_000), 120_000);
         assert_eq!(clamp_audio_position(150_000, 0), 0);
+    }
+
+    /// One stored (uncompressed) zip local file header. `infer`'s OOXML rule
+    /// only scans local headers and requires the entry layout of a real
+    /// document: first entry `[Content_Types].xml`, then a relationship part,
+    /// then two consecutive entries under `word/` (its 3rd- and 4th-entry
+    /// subdirectory probe).
+    fn zip_local_entry(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // compressed size
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // uncompressed size
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra length
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn docx_head() -> Vec<u8> {
+        let mut head = zip_local_entry(b"[Content_Types].xml", b"<Types/>");
+        head.extend_from_slice(&zip_local_entry(b"_rels/.rels", b"<Relationships/>"));
+        head.extend_from_slice(&zip_local_entry(b"word/document.xml", b"<w:document/>"));
+        head.extend_from_slice(&zip_local_entry(
+            b"word/_rels/document.xml.rels",
+            b"<Relationships/>",
+        ));
+        head
+    }
+
+    #[test]
+    fn detects_docx_kind_and_rejects_legacy_doc() {
+        // The hand-built header must match infer's real docx classification.
+        assert_eq!(
+            infer::get(&docx_head()).map(|ty| ty.mime_type()),
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        );
+
+        let head = docx_head();
+        // Docx magic wins over misnamed extensions.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("report.docx"), Some(&head)),
+            Some(ViewerKind::Doc)
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("report.dat"), Some(&head)),
+            Some(ViewerKind::Doc)
+        );
+
+        // Corrupt bytes with a docx extension still classify as Doc so the
+        // viewer renders its error card.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("broken.docx"), Some(b"not-a-docx")),
+            Some(ViewerKind::Doc)
+        );
+
+        // Real docx archives whose large early parts push the 4th zip local
+        // header past infer's OOXML scan window report as a generic zip; the
+        // .docx extension keeps them eligible for the doc viewer (the 3-entry
+        // layout below is exactly what infer cannot classify as docx).
+        let mut big_docx_like = zip_local_entry(b"[Content_Types].xml", b"<Types/>");
+        big_docx_like.extend_from_slice(&zip_local_entry(b"_rels/.rels", b"<Relationships/>"));
+        big_docx_like.extend_from_slice(&zip_local_entry(
+            b"word/document.xml",
+            &[b'<'; 4096], // a large document part, no 4th entry nearby
+        ));
+        assert_eq!(
+            infer::get(&big_docx_like).map(|ty| ty.mime_type()),
+            Some("application/zip")
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("big.docx"), Some(&big_docx_like)),
+            Some(ViewerKind::Doc)
+        );
+
+        // The leniency stays extension-bound: a generic zip with any other
+        // extension stays unclassified, and image-zip content still wins.
+        assert_eq!(
+            detect_kind_from_bytes(
+                Path::new("fake.dat"),
+                Some(b"PK\x03\x04 placeholder-not-docx")
+            ),
+            None
+        );
+
+        // Extension fallback keeps restored tabs' kinds when bytes are missing;
+        // legacy binary .doc stays out of scope in both branches.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("/nonexistent/restored.docx"), None),
+            Some(ViewerKind::Doc)
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("/nonexistent/restored.DOCX"), None),
+            Some(ViewerKind::Doc)
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("/nonexistent/legacy.doc"), None),
+            None
+        );
+        const OLE2_HEAD: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00";
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("legacy.doc"), Some(OLE2_HEAD)),
+            None
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("misnamed.docx"), Some(OLE2_HEAD)),
+            None
+        );
+
+        // Disk classification end to end.
+        let dir = std::env::temp_dir().join(format!("omni-viewer-doc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manual.docx"), &head).unwrap();
+        assert_eq!(detect_kind(&dir.join("manual.docx")), Some(ViewerKind::Doc));
+        std::fs::write(dir.join("misnamed.doc"), &head).unwrap();
+        assert_eq!(
+            detect_kind(&dir.join("misnamed.doc")),
+            Some(ViewerKind::Doc)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // MediaState::Doc serde defaults & validation.
+        let default_doc = MediaState::for_kind(ViewerKind::Doc);
+        assert_eq!(default_doc.kind(), ViewerKind::Doc);
+        assert!(default_doc.is_valid());
+        assert_eq!(default_doc, MediaState::Doc {});
+
+        let minimal: MediaState = serde_json::from_str(r#"{"kind":"doc"}"#).unwrap();
+        assert_eq!(minimal, default_doc);
+
+        let roundtrip: MediaState =
+            serde_json::from_str(&serde_json::to_string(&default_doc).unwrap()).unwrap();
+        assert_eq!(roundtrip, default_doc);
     }
 
     #[test]

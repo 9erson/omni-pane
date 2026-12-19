@@ -183,7 +183,7 @@ fn apply_exif_orientation(image: DynamicImage, orientation: u8) -> RgbaImage {
     apply_exif_orientation_rgba(image.into_rgba8(), orientation)
 }
 
-fn rgba_to_bgra_frame(mut rgba: RgbaImage, delay: Option<image::Delay>) -> Frame {
+pub(crate) fn rgba_to_bgra_frame(mut rgba: RgbaImage, delay: Option<image::Delay>) -> Frame {
     for pixel in rgba.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -193,7 +193,10 @@ fn rgba_to_bgra_frame(mut rgba: RgbaImage, delay: Option<image::Delay>) -> Frame
     }
 }
 
-fn rgba_to_render_image(rgba: RgbaImage) -> Arc<RenderImage> {
+/// Converts a decoded RGBA buffer into a GPUI render image; the pixel swap and
+/// frame construction happen off the main thread (callers spawn this on the
+/// background executor before handing the result to `img()`).
+pub(crate) fn rgba_to_render_image(rgba: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([rgba_to_bgra_frame(rgba, None)]))
 }
 

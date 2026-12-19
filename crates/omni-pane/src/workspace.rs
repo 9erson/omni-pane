@@ -130,6 +130,10 @@ impl Workspace {
                                 let view = view.clone();
                                 view.update(cx, |v, cx| v.set_path(updated, w, cx));
                             }
+                            Some(View::Doc(view)) => {
+                                let view = view.clone();
+                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+                            }
                             _ => {}
                         }
                     }
@@ -171,6 +175,7 @@ impl Workspace {
                 View::Pdf(v) => tab.resource = v.read(cx).resource(),
                 View::Sheet(v) => tab.resource = v.read(cx).resource(),
                 View::Audio(v) => tab.resource = v.read(cx).resource(),
+                View::Doc(v) => tab.resource = v.read(cx).resource(),
                 _ => {}
             }
         }
@@ -216,6 +221,7 @@ impl Workspace {
                     MediaState::Audio { position_ms, speed } => {
                         self.audio_view(path, position_ms, speed, w, cx)
                     }
+                    MediaState::Doc {} => self.doc_view(path, w, cx),
                 },
                 Resource::Directory(p) => View::Directory(Self::files(vec![], Some(p), w, cx)),
                 Resource::Terminal(p) => {
@@ -327,6 +333,20 @@ impl Workspace {
         View::Audio(view)
     }
 
+    fn doc_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
+        let weak = cx.weak_entity();
+        // Hyperlink clicks reuse the browser tab path: Resource::Browser(url)
+        // goes through the same add() as the New Browser command.
+        let open_url: Arc<dyn Fn(&str, &mut Window, &mut App)> = Arc::new(move |url, w, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.add(Resource::Browser(url.to_owned()), false, w, cx)
+            });
+        });
+        let view = cx.new(|cx| DocxView::new(path, open_url, w, cx));
+        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
+        View::Doc(view)
+    }
+
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ensure_visible(w, cx);
         if self.state.explorer
@@ -347,6 +367,7 @@ impl Workspace {
             Some(View::Pdf(v)) => v.focus_handle(cx),
             Some(View::Sheet(v)) => v.focus_handle(cx),
             Some(View::Audio(v)) => v.focus_handle(cx),
+            Some(View::Doc(v)) => v.focus_handle(cx),
             Some(View::Terminal(v)) => v.focus_handle(cx),
             Some(View::Directory(v)) => v.focus_handle(cx),
             Some(View::Browser(v)) => v.focus_handle(cx),
@@ -612,6 +633,7 @@ impl Workspace {
             View::Pdf(v) => v.read(cx).resource(),
             View::Sheet(v) => v.read(cx).resource(),
             View::Audio(v) => v.read(cx).resource(),
+            View::Doc(v) => v.read(cx).resource(),
             _ => self.state.tabs[&id].resource.clone(),
         }
     }
