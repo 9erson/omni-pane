@@ -833,8 +833,9 @@ fn short_error(raw: &str) -> String {
 
 /// Parses a docx file into a reading-view document. Runs on the background
 /// executor; contains no GPUI types.
-pub(crate) fn load_docx(path: &Path) -> Result<DocxDocument, String> {
+pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, FileStamp), String> {
     let meta = fs::metadata(path).map_err(|err| short_error(&err.to_string()))?;
+    let stamp: FileStamp = meta.modified().ok().map(|modified| (modified, meta.len()));
     if !meta.is_file() {
         return Err("Not a regular file".into());
     }
@@ -931,7 +932,8 @@ pub(crate) fn load_docx(path: &Path) -> Result<DocxDocument, String> {
         }
     }
 
-    Ok(parser.doc)
+    let doc = parser.doc;
+    Ok((doc, stamp))
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,13 +1056,13 @@ impl DocxView {
 
         let path = self.path.clone();
         let work = cx.background_executor().spawn(async move {
-            load_docx(&path).map(|mut doc| {
+            load_docx(&path).map(|(mut doc, stamp)| {
                 let images = doc
                     .images
                     .drain(..)
                     .map(crate::viewer::rgba_to_render_image)
                     .collect();
-                (doc, images)
+                (doc, images, stamp)
             })
         });
 
@@ -1068,22 +1070,23 @@ impl DocxView {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.watch.fresh(generation) {
-                    if let Ok((_, images)) = outcome {
+                    if let Ok((_, images, _)) = outcome {
                         for image in images {
                             cx.drop_image(image, Some(window));
                         }
                     }
                     return;
                 }
-                let stamp: FileStamp = fs::metadata(&this.path)
-                    .ok()
-                    .and_then(|m| m.modified().ok().map(|modified| (modified, m.len())));
-                this.watch.observe(shared_stamp(stamp));
-                if let Some((_, size)) = stamp {
-                    this.file_size = size;
+                // The stamp arrives from the background probe; the reading
+                // view never stats on the main thread.
+                if let Ok((_, _, stamp)) = &outcome {
+                    this.watch.observe(shared_stamp(*stamp));
+                    if let Some((_, size)) = stamp {
+                        this.file_size = *size;
+                    }
                 }
                 match outcome {
-                    Ok((doc, images)) => {
+                    Ok((doc, images, _)) => {
                         this.doc = Some(Arc::new(doc));
                         this.images = images;
                         this.error = None;
@@ -1628,7 +1631,7 @@ mod tests {
     }
 
     fn load_ok(path: &Path) -> DocxDocument {
-        load_docx(path).expect("fixture should parse")
+        load_docx(path).expect("fixture should parse").0
     }
 
     fn para_text(para: &Paragraph) -> String {
