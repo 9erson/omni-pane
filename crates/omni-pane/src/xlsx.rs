@@ -375,7 +375,8 @@ fn load_delimited_sheet(
                 stamp,
                 file_size,
                 result: Ok((
-                    requested_sheet.min(0),
+                    // One sheet: any stale saved index clamps to 0.
+                    0u32,
                     Arc::new(LoadedSheet {
                         sheet_names: vec![name],
                         start: (0, 0),

@@ -90,6 +90,7 @@ pub fn parse(text: &str, max_cells: u64) -> CsvParse {
         QuoteInQuoted,
     }
     let mut st = St::FieldStart;
+    let mut counting_only = false;
 
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -98,27 +99,33 @@ pub fn parse(text: &str, max_cells: u64) -> CsvParse {
                 if c == '"' && st == St::FieldStart {
                     st = St::Quoted;
                 } else if is_delim(c) {
-                    row.push(std::mem::take(&mut field));
+                    if !counting_only {
+                        row.push(std::mem::take(&mut field));
+                    }
                     cells += 1;
                     st = St::FieldStart;
                 } else if is_record_break(c) {
-                    row.push(std::mem::take(&mut field));
+                    if !counting_only {
+                        row.push(std::mem::take(&mut field));
+                        rows.push(std::mem::take(&mut row));
+                    }
                     cells += 1;
-                    rows.push(std::mem::take(&mut row));
                     // CRLF is one break: swallow the LF after a bare CR.
                     if c == '\r' && chars.peek() == Some(&'\n') {
                         chars.next();
                     }
                     st = St::FieldStart;
                 } else {
-                    field.push(c);
+                    if !counting_only {
+                        field.push(c);
+                    }
                     st = St::Field;
                 }
             }
             St::Quoted => {
                 if c == '"' {
                     st = St::QuoteInQuoted;
-                } else {
+                } else if !counting_only {
                     field.push(c);
                 }
             }
@@ -127,32 +134,44 @@ pub fn parse(text: &str, max_cells: u64) -> CsvParse {
                     field.push('"');
                     st = St::Quoted;
                 } else if is_delim(c) {
-                    row.push(std::mem::take(&mut field));
+                    if !counting_only {
+                        row.push(std::mem::take(&mut field));
+                    }
                     cells += 1;
                     st = St::FieldStart;
                 } else if is_record_break(c) {
-                    row.push(std::mem::take(&mut field));
+                    if !counting_only {
+                        row.push(std::mem::take(&mut field));
+                        rows.push(std::mem::take(&mut row));
+                    }
                     cells += 1;
-                    rows.push(std::mem::take(&mut row));
                     if c == '\r' && chars.peek() == Some(&'\n') {
                         chars.next();
                     }
                     st = St::FieldStart;
                 } else {
                     // Content after the closing quote joins the field.
-                    field.push(c);
+                    if !counting_only {
+                        field.push(c);
+                    }
                     st = St::Field;
                 }
             }
         }
-        if cells > max_cells {
-            return CsvParse::TooLarge { cells };
+        if cells > max_cells && !counting_only {
+            // Past the cap: keep walking to report the exact total (the
+            // workbook path reports the true count too), but stop
+            // materializing strings.
+            counting_only = true;
+            rows.clear();
+            row.clear();
+            field.clear();
         }
     }
     // The final field/record when the text does not end with a break; an
     // empty trailing field still closes the last row.
     if st != St::FieldStart || !field.is_empty() || !row.is_empty() {
-        row.push(field);
+        row.push(std::mem::take(&mut field));
         cells += 1;
         rows.push(row);
     }
