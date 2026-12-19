@@ -214,12 +214,7 @@ impl Files {
         let epoch = self.git_epoch;
         // A directory tab browses one directory and holds no roots; the
         // browsed directory resolves the same badges so both surfaces agree.
-        let roots: Vec<PathBuf> = self
-            .dir
-            .iter()
-            .chain(&self.roots)
-            .cloned()
-            .collect();
+        let roots: Vec<PathBuf> = self.dir.iter().chain(&self.roots).cloned().collect();
         let work = cx
             .background_executor()
             .spawn(async move { git_status::badges_for_roots(&roots) });
@@ -268,12 +263,7 @@ impl Files {
             .cloned()
             .collect();
         let (dir, expanded, hidden) = (self.dir.clone(), self.expanded.clone(), self.hidden);
-        let roots_for_git: Vec<PathBuf> = self
-            .dir
-            .iter()
-            .chain(&self.roots)
-            .cloned()
-            .collect();
+        let roots_for_git: Vec<PathBuf> = self.dir.iter().chain(&self.roots).cloned().collect();
         let load = cx.background_executor().spawn(async move {
             let list = Listing::load(roots.clone(), pins, dir, expanded, hidden);
             // Index and HEAD changes (staging, commits, checkouts, branch
