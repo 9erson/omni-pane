@@ -77,11 +77,12 @@ impl Workspace {
         );
     }
 
-    /// Whether the document's current path edits as Python. Derived live
-    /// through the accessor so Save As flips gating on live views without
-    /// rebuilding them.
+    /// Whether the document's current path edits as Python: the accessor's
+    /// id resolved through the table's Enter-intercepted flag. Derived live
+    /// so Save As flips gating on live views without rebuilding them.
     pub(super) fn python_doc(&self, doc: Id) -> bool {
-        self.editor_language(doc) == "python"
+        omni_core::languages::language_by_id(&self.editor_language(doc))
+            .is_some_and(|l| l.enter_intercepted)
     }
 
     fn doc_path(&self, doc: Id) -> Option<&std::path::Path> {
@@ -126,7 +127,8 @@ impl Workspace {
         let text = self.buffers[&doc].text.clone();
         let language = self.editor_language(doc);
         let settings = self.settings.clone();
-        let python = language == "python";
+        let python =
+            omni_core::languages::language_by_id(&language).is_some_and(|l| l.enter_intercepted);
         let input = cx.new(|cx| {
             // code_editor selects the component's code mode; the language
             // application itself (highlighter + provider) goes through
@@ -470,10 +472,6 @@ fn adjust_python_indent(token: EnterToken, w: &mut Window, cx: &mut Context<Work
     view.update(cx, |input, cx| {
         let value = input.value().to_string();
         let position = input.cursor_position();
-        eprintln!(
-            "DEBUG adjust: value={value:?} pos={:?}",
-            (position.line, position.character)
-        );
         let lines: Vec<&str> = value.split('\n').collect();
         let Some(current) = lines.get(position.line as usize) else {
             return;
@@ -504,10 +502,11 @@ fn adjust_python_indent(token: EnterToken, w: &mut Window, cx: &mut Context<Work
 /// (documented constraint, not an omission), so a tab size change lands
 /// when the view is next constructed.
 pub(super) fn apply_language(view: &Entity<InputState>, language: &str, cx: &mut App) {
-    let python = language == "python";
+    let completions_enabled =
+        omni_core::languages::language_by_id(language).is_some_and(|l| l.completions);
     view.update(cx, |input, cx| {
         input.set_highlighter(language.to_owned(), cx);
-        input.lsp.completion_provider = if python {
+        input.lsp.completion_provider = if completions_enabled {
             Some(completions::provider())
         } else {
             None

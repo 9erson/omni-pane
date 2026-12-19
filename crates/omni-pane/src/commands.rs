@@ -97,10 +97,7 @@ impl Workspace {
 fn json_command_applies(tab: Option<&Tab>, language: &str) -> bool {
     // The language arrives through the accessor; JSON qualifies because
     // its table entry says so — no string special case here.
-    let json = omni_core::languages::LANGUAGES
-        .iter()
-        .find(|l| l.extensions.contains(&"json"))
-        .map(|l| l.id);
+    let json = omni_core::languages::language_by_id("json").map(|l| l.id);
     matches!(
         tab,
         Some(Tab {

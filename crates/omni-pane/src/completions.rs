@@ -37,6 +37,7 @@ fn items_for(rope: &Rope, offset: usize) -> Vec<CompletionItem> {
     let Some(word) = python_completions::word_before(&document, offset) else {
         return Vec::new();
     };
+
     let (start, end) = (offset - word.len(), offset);
     python_completions::completions(&document, word)
         .into_iter()
