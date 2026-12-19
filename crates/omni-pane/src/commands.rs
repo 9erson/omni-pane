@@ -136,6 +136,18 @@ pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
 /// Build the Find & Replace Across Roots overlay: search and replace fields
 /// with the cursor (and focus) in the search field. Nothing about this
 /// panel persists into session restore — the overlay dies with the window.
+/// Group a flat match stream into consecutive per-file buckets, preserving
+/// order. Shared by the results render and Replace All's staging loop.
+fn group_matches<T: Clone>(matches: impl Iterator<Item = (PathBuf, T)>) -> Vec<(PathBuf, Vec<T>)> {
+    let mut groups: Vec<(PathBuf, Vec<T>)> = Vec::new();
+    for (path, item) in matches {
+        match groups.last_mut() {
+            Some((group_path, items)) if *group_path == path => items.push(item),
+            _ => groups.push((path, vec![item])),
+        }
+    }
+    groups
+}
 pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
     let search = cx.new(|cx| InputState::new(w, cx).placeholder("Find across all roots"));
     let replace = cx.new(|cx| InputState::new(w, cx).placeholder("Replace with"));
@@ -501,35 +513,8 @@ impl Workspace {
                     input.update(cx, |input, cx| input.focus(w, cx));
                     let roots = self.explorer.read(cx).roots();
                     let work = cx.background_executor().spawn(async move {
-                        let mut files = Vec::new();
-                        let mut dirs = roots;
-                        let mut visited = 0;
-                        while let Some(dir) = dirs.pop() {
-                            if visited >= 20000 || files.len() >= 10000 {
-                                break;
-                            }
-                            if let Ok(entries) = std::fs::read_dir(dir) {
-                                for entry in entries.flatten() {
-                                    visited += 1;
-                                    if visited >= 20000 {
-                                        break;
-                                    }
-                                    if let Ok(kind) = entry.file_type() {
-                                        if kind.is_dir()
-                                            && !matches!(
-                                                entry.file_name().to_str(),
-                                                Some(".git" | "node_modules" | "target")
-                                            )
-                                        {
-                                            dirs.push(entry.path());
-                                        } else if kind.is_file() {
-                                            files.push(entry.path());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        files.sort();
+                        let (mut files, _capped) =
+                            crate::find_roots::walk_files(&roots, &Default::default());
                         files
                     });
                     cx.spawn(async move |weak, cx| {
@@ -884,16 +869,22 @@ impl Workspace {
             return;
         }
         let replacement = replace.read(cx).value().to_string();
+        // Own the scan-time stamps so the overlay borrow ends before the
+        // staging loop mutates the workspace.
+        let stamps: Vec<(PathBuf, u64, Option<std::time::SystemTime>)> = outcome
+            .stamps
+            .iter()
+            .map(|s| (s.path.clone(), s.len, s.modified))
+            .collect();
         // Group the flat match list by file, preserving order.
-        let mut files: Vec<(PathBuf, Vec<(usize, usize)>)> = Vec::new();
-        for m in &outcome.matches {
-            let scanned = (m.line, m.column);
-            match files.last_mut() {
-                Some((path, items)) if *path == m.path => items.push(scanned),
-                _ => files.push((m.path.clone(), vec![scanned])),
-            }
-        }
+        let files = group_matches(
+            outcome
+                .matches
+                .iter()
+                .map(|m| (m.path.clone(), (m.line, m.column))),
+        );
         let mut summary: Vec<(PathBuf, crate::find_roots::ReplaceDecision)> = Vec::new();
+        let mut staged_any = false;
         for (path, scanned) in files {
             let doc = self
                 .state
@@ -926,21 +917,45 @@ impl Workspace {
                             // recovery captures through the change path.
                             self.rewrite_editor_buffer(doc, text.clone(), w, cx);
                         }
+                        staged_any |= matches!(
+                            decision,
+                            crate::find_roots::ReplaceDecision::Replaced { .. }
+                        );
                         decision
                     }
                 }
                 other => {
-                    // Disk-backed (unopened or staged-only): re-check the
+                    // Disk-backed (unopened or staged-only): the file must
+                    // still carry its scan-time stamp, then re-check the
                     // current text against the scanned matches.
                     let decision = match omni_core::read_text(&path) {
                         Ok(current) => {
-                            let decision = crate::find_roots::plan_replace_matches(
-                                &current,
-                                &scanned,
-                                &query,
-                                query.text.len(),
-                                &replacement,
-                            );
+                            let unchanged = stamps
+                                .iter()
+                                .find(|(stamp_path, len, modified)| {
+                                    *stamp_path == path
+                                        && crate::find_roots::stamp_matches_len_modified(
+                                            *len,
+                                            *modified,
+                                            fs::metadata(&path)
+                                                .map(|meta| (meta.len(), meta.modified().ok()))
+                                                .ok(),
+                                        )
+                                })
+                                .is_some();
+                            let decision = if unchanged {
+                                crate::find_roots::plan_replace_matches(
+                                    &current,
+                                    &scanned,
+                                    &query,
+                                    query.text.len(),
+                                    &replacement,
+                                )
+                            } else {
+                                crate::find_roots::ReplaceDecision::Skipped(
+                                    crate::find_roots::SkipReason::Stale,
+                                )
+                            };
                             if let crate::find_roots::ReplaceDecision::Replaced { text, .. } =
                                 &decision
                             {
@@ -963,6 +978,10 @@ impl Workspace {
                                 // baseline, so it stays dirty until saved.
                                 self.stage_replacement(doc, text.clone(), current);
                             }
+                            staged_any |= matches!(
+                                decision,
+                                crate::find_roots::ReplaceDecision::Replaced { .. }
+                            );
                             decision
                         }
                         Err(_) => crate::find_roots::ReplaceDecision::Skipped(
@@ -976,6 +995,10 @@ impl Workspace {
         }
         if let Some(Overlay::FindRoots { summary: slot, .. }) = &mut self.overlay {
             *slot = Some(summary);
+        }
+        if staged_any {
+            // Capture staged recovery drafts on the debounced persist path.
+            self.changed(cx);
         }
         // Refresh from the same sources so replaced files drop out.
         self.start_find_roots_scan(cx);
@@ -1116,18 +1139,11 @@ impl Workspace {
                                 if outcome.matches.is_empty() {
                                     div().child("No results").into_any_element()
                                 } else {
-                                    let mut groups: Vec<(
-                                        PathBuf,
-                                        Vec<(usize, &crate::find_roots::RootMatch)>,
-                                    )> = Vec::new();
-                                    for (index, m) in outcome.matches.iter().enumerate() {
-                                        match groups.last_mut() {
-                                            Some((path, items)) if *path == m.path => {
-                                                items.push((index, m))
-                                            }
-                                            _ => groups.push((m.path.clone(), vec![(index, m)])),
-                                        }
-                                    }
+                                    let groups = group_matches(
+                                        outcome.matches.iter().enumerate().map(|(index, m)| {
+                                            (m.path.clone(), (index, m))
+                                        }),
+                                    );
                                     div()
                                         .flex()
                                         .flex_col()
