@@ -787,7 +787,6 @@ impl Workspace {
             results,
             results_for,
             selected,
-            summary,
             ..
         }) = &mut self.overlay
         {
@@ -795,7 +794,8 @@ impl Workspace {
             *results = None;
             *results_for = Some(query.text.clone());
             *selected = 0;
-            *summary = None;
+            // The per-file Replace All summary survives refreshes: the user
+            // should still see it after the list updates.
         }
         cx.notify();
         let work = cx.background_executor().spawn(async move {
