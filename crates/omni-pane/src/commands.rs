@@ -513,7 +513,7 @@ impl Workspace {
                     input.update(cx, |input, cx| input.focus(w, cx));
                     let roots = self.explorer.read(cx).roots();
                     let work = cx.background_executor().spawn(async move {
-                        let (mut files, _capped) =
+                        let (files, _capped) =
                             crate::find_roots::walk_files(&roots, &Default::default());
                         files
                     });

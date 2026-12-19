@@ -12,6 +12,7 @@ mod find_roots;
 mod find_roots_panel_test;
 mod json_tree;
 mod large_file;
+mod markdown;
 mod pdf;
 #[cfg(test)]
 mod tab_dispatch_test;
@@ -33,6 +34,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState, TabSize},
 };
 use json_tree::JsonTreeView;
+use markdown::MarkdownView;
 use omni_core::{Document, Id, Layout, MediaState, Pane, Resource, Session, Settings, Store, Tab};
 use pdf::PdfView;
 use std::{
@@ -74,6 +76,7 @@ enum View {
     Sheet(Entity<SheetView>),
     Audio(Entity<AudioView>),
     Doc(Entity<DocxView>),
+    Markdown(Entity<MarkdownView>),
     JsonTree(Entity<JsonTreeView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),

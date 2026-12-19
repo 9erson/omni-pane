@@ -9,7 +9,7 @@ pub fn extension_language(extension: &str) -> &str {
         "py" | "pyi" => "python",
         "js" => "javascript",
         "ts" => "typescript",
-        "md" => "markdown",
+        "md" | "markdown" => "markdown",
         "sh" => "bash",
         other => other,
     }
@@ -42,6 +42,7 @@ mod tests {
         assert_eq!(extension_language("js"), "javascript");
         assert_eq!(extension_language("ts"), "typescript");
         assert_eq!(extension_language("md"), "markdown");
+        assert_eq!(extension_language("markdown"), "markdown");
         assert_eq!(extension_language("sh"), "bash");
     }
 
