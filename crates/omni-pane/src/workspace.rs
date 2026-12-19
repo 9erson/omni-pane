@@ -134,6 +134,10 @@ impl Workspace {
                                 let view = view.clone();
                                 view.update(cx, |v, cx| v.set_path(updated, w, cx));
                             }
+                            Some(View::Markdown(view)) => {
+                                let view = view.clone();
+                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+                            }
                             Some(View::JsonTree(view)) => {
                                 let view = view.clone();
                                 view.update(cx, |v, cx| v.set_path(updated, w, cx));
@@ -180,6 +184,7 @@ impl Workspace {
                 View::Sheet(v) => tab.resource = v.read(cx).resource(),
                 View::Audio(v) => tab.resource = v.read(cx).resource(),
                 View::Doc(v) => tab.resource = v.read(cx).resource(),
+                View::Markdown(v) => tab.resource = v.read(cx).resource(),
                 View::JsonTree(v) => tab.resource = v.read(cx).resource(),
                 _ => {}
             }
@@ -227,6 +232,7 @@ impl Workspace {
                         self.audio_view(path, position_ms, speed, w, cx)
                     }
                     MediaState::Doc {} => self.doc_view(path, w, cx),
+                    MediaState::Markdown {} => self.markdown_view(path, w, cx),
                     MediaState::Json {} => self.json_tree_view(path, w, cx),
                 },
                 Resource::Directory(p) => View::Directory(Self::files(vec![], Some(p), w, cx)),
@@ -358,6 +364,17 @@ impl Workspace {
         cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
         View::JsonTree(view)
     }
+    /// Markdown files preview as a rendered reading view. The oversized
+    /// rule keeps precedence — over the 16 MiB editor gate or unrenderable
+    /// as text, the file keeps opening in the read-only paged viewer.
+    fn markdown_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
+        let oversized = std::fs::metadata(&path).is_ok_and(|m| m.len() > 16 * 1024 * 1024);
+        if oversized || omni_core::read_text(&path).is_err() {
+            return self.paged_view(path, w, cx);
+        }
+        let view = cx.new(|cx| MarkdownView::new(path, w, cx));
+        View::Markdown(view)
+    }
 
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ensure_visible(w, cx);
@@ -380,6 +397,7 @@ impl Workspace {
             Some(View::Sheet(v)) => v.focus_handle(cx),
             Some(View::Audio(v)) => v.focus_handle(cx),
             Some(View::Doc(v)) => v.focus_handle(cx),
+            Some(View::Markdown(v)) => v.focus_handle(cx),
             Some(View::JsonTree(v)) => v.focus_handle(cx),
             Some(View::Terminal(v)) => v.focus_handle(cx),
             Some(View::Directory(v)) => v.focus_handle(cx),
@@ -647,6 +665,7 @@ impl Workspace {
             View::Sheet(v) => v.read(cx).resource(),
             View::Audio(v) => v.read(cx).resource(),
             View::Doc(v) => v.read(cx).resource(),
+            View::Markdown(v) => v.read(cx).resource(),
             View::JsonTree(v) => v.read(cx).resource(),
             _ => self.state.tabs[&id].resource.clone(),
         }

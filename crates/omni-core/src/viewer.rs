@@ -13,6 +13,7 @@ pub enum ViewerKind {
     Sheet,
     Audio,
     Doc,
+    Markdown,
     Json,
 }
 
@@ -243,6 +244,8 @@ pub enum MediaState {
     },
     /// DOCX reading view; nothing to persist yet.
     Doc {},
+    /// Markdown reading preview; nothing to persist yet.
+    Markdown {},
     /// JSON structure tree, opened only via the "Show JSON Tree" palette
     /// command; nothing to persist. `.json` files never classify as `Json`
     /// in `detect_kind` — the editor owns them.
@@ -322,6 +325,7 @@ impl MediaState {
                 speed: 1.0,
             },
             ViewerKind::Doc => Self::Doc {},
+            ViewerKind::Markdown => Self::Markdown {},
             ViewerKind::Json => Self::Json {},
         }
     }
@@ -333,6 +337,7 @@ impl MediaState {
             Self::Sheet { .. } => ViewerKind::Sheet,
             Self::Audio { .. } => ViewerKind::Audio,
             Self::Doc { .. } => ViewerKind::Doc,
+            Self::Markdown { .. } => ViewerKind::Markdown,
             Self::Json { .. } => ViewerKind::Json,
         }
     }
@@ -347,7 +352,7 @@ impl MediaState {
             Self::Audio { speed, .. } => {
                 speed.is_finite() && (MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED).contains(speed)
             }
-            Self::Doc { .. } | Self::Json { .. } => true,
+            Self::Doc { .. } | Self::Markdown { .. } | Self::Json { .. } => true,
         }
     }
 }
@@ -540,7 +545,23 @@ pub fn detect_image_format(path: &Path) -> Option<&'static str> {
 /// magic-byte sniffing first so content overrides misnamed extensions, falling
 /// back to extension when bytes are unavailable or unrecognized (so
 /// corrupt/missing files open their error card).
+/// Markdown's format label, from the `.md`/`.markdown` extension only.
+/// Classification for these extensions never sniffs content: a `.md` file
+/// previews as Markdown whatever bytes it holds.
+pub fn markdown_format_from_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+        Some("Markdown")
+    } else {
+        None
+    }
+}
+
 pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<ViewerKind> {
+    // Extension-only, ahead of any content sniffing.
+    if markdown_format_from_extension(path).is_some() {
+        return Some(ViewerKind::Markdown);
+    }
     let ext_kind = if is_pdf_extension(path) {
         Some(ViewerKind::Pdf)
     } else if spreadsheet_format_from_extension(path).is_some() {
@@ -562,7 +583,7 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
         Some(ty) if is_spreadsheet_mime(ty.mime_type()) => Some(ViewerKind::Sheet),
         Some(ty) if is_audio_mime(ty.mime_type()) => Some(ViewerKind::Audio),
         Some(ty) if is_doc_mime(ty.mime_type()) => Some(ViewerKind::Doc),
-        Some(ty) if detect_image_format_from_bytes(path, Some(buf)).is_some() => {
+        Some(_) if detect_image_format_from_bytes(path, Some(buf)).is_some() => {
             Some(ViewerKind::Image)
         }
         // `infer`'s OOXML scan misses real docx archives whose large early
@@ -823,7 +844,11 @@ mod tests {
             detect_kind(&PathBuf::from("/nonexistent/restored.pdf")),
             Some(ViewerKind::Pdf)
         );
-        assert_eq!(detect_kind(&PathBuf::from("/nonexistent/notes.md")), None);
+        // Markdown classifies by extension only, missing file included.
+        assert_eq!(
+            detect_kind(&PathBuf::from("/nonexistent/notes.md")),
+            Some(ViewerKind::Markdown)
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1191,6 +1216,51 @@ mod tests {
         let roundtrip: MediaState =
             serde_json::from_str(&serde_json::to_string(&default_doc).unwrap()).unwrap();
         assert_eq!(roundtrip, default_doc);
+    }
+
+    #[test]
+    fn markdown_classifies_by_extension_only_with_its_own_state() {
+        let dir = std::env::temp_dir().join(format!("omni-viewer-markdown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let notes = dir.join("notes.md");
+        std::fs::write(&notes, "# Head\n\nBody.\n").unwrap();
+        assert_eq!(detect_kind(&notes), Some(ViewerKind::Markdown));
+
+        let guide = dir.join("guide.MARKDOWN");
+        std::fs::write(&guide, "text\n").unwrap();
+        assert_eq!(detect_kind(&guide), Some(ViewerKind::Markdown));
+
+        // Extension-only: even PNG magic bytes never override a .md name,
+        // and no markdown bytes reclassify another extension.
+        let png_as_md = dir.join("actually-png.md");
+        std::fs::write(&png_as_md, PNG_HEAD).unwrap();
+        assert_eq!(detect_kind(&png_as_md), Some(ViewerKind::Markdown));
+        let md_as_txt = dir.join("notes.txt");
+        std::fs::write(&md_as_txt, b"# Head\n\nBody.\n").unwrap();
+        assert_eq!(detect_kind(&md_as_txt), None);
+        assert_eq!(
+            markdown_format_from_extension(Path::new("a.md")),
+            Some("Markdown")
+        );
+        assert_eq!(
+            markdown_format_from_extension(Path::new("a.markdown")),
+            Some("Markdown")
+        );
+        assert_eq!(markdown_format_from_extension(Path::new("a.mdown")), None);
+
+        // MediaState::Markdown serde defaults, kind and validation.
+        let default_md = MediaState::for_kind(ViewerKind::Markdown);
+        assert_eq!(default_md.kind(), ViewerKind::Markdown);
+        assert!(default_md.is_valid());
+        assert_eq!(default_md, MediaState::Markdown {});
+        let minimal: MediaState = serde_json::from_str(r#"{"kind":"markdown"}"#).unwrap();
+        assert_eq!(minimal, default_md);
+        let roundtrip: MediaState =
+            serde_json::from_str(&serde_json::to_string(&default_md).unwrap()).unwrap();
+        assert_eq!(roundtrip, default_md);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

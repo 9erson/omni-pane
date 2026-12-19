@@ -1,6 +1,7 @@
 pub mod json;
 pub mod languages;
 mod layout;
+pub mod markdown;
 pub mod python_completions;
 pub mod python_indent;
 pub mod viewer;
