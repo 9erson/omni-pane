@@ -61,3 +61,5 @@ symphonia = { version = "0.5", default-features = false, features = [
 
 [dev-dependencies]
 rust_xlsxwriter = { version = "0.106", default-features = false }
+# Windowed dispatch tests for editor key handling (tab indent/outdent).
+gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }

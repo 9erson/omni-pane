@@ -9,6 +9,8 @@ mod editor;
 mod files;
 mod large_file;
 mod pdf;
+#[cfg(test)]
+mod tab_dispatch_test;
 mod terminal;
 mod ui;
 mod viewer;
