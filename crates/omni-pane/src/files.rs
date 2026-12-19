@@ -103,6 +103,8 @@ pub struct Files {
     watched: HashSet<PathBuf>,
     scan: Option<Task<()>>,
     width: Pixels,
+    /// In-memory git status dots for the current roots; never persisted.
+    git_badges: HashMap<PathBuf, git_status::Badge>,
 }
 
 impl Files {
@@ -167,8 +169,10 @@ impl Files {
             watched: HashSet::new(),
             scan: None,
             width: px(0.),
+            git_badges: HashMap::new(),
         };
         this.refresh(cx);
+        this.refresh_git_badges(cx);
         this
     }
     pub fn roots(&self) -> Vec<PathBuf> {
@@ -186,7 +190,26 @@ impl Files {
             cx.emit(FileEvent::Changed)
         }
         self.expanded.insert(path);
-        self.refresh(cx)
+        self.refresh(cx);
+        self.refresh_git_badges(cx)
+    }
+    /// Refresh the git status dots in background work; missing git or
+    /// non-repository roots degrade silently to no badges.
+    fn refresh_git_badges(&mut self, cx: &mut Context<Self>) {
+        let roots = self.roots.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { git_status::badges_for_roots(&roots) });
+        cx.spawn(async move |weak, cx| {
+            let badges = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.git_badges != badges {
+                    this.git_badges = badges;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     pub fn reveal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.dir.is_some() {
