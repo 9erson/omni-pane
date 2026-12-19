@@ -91,7 +91,9 @@ impl FileWatch {
         self.generation += 1;
     }
 
-    /// Reset to an unarmed state.
+    /// Reset to an unarmed state. Part of the module's lifecycle surface
+    /// (ticket #49); the viewer adapters currently re-arm via set_path.
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.path.clear();
         self.observed = None;

@@ -50,9 +50,12 @@ pub fn watch_paths_for_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// Map absolute file paths to badges for the browsed roots. Roots sharing
 /// a work tree share one status result — a repository is queried once no
 /// matter how many roots point into it.
-pub fn badges_for_roots(roots: &[PathBuf]) -> HashMap<PathBuf, Badge> {
+/// `None` means a found work tree's query failed — no fresh result exists
+/// and the caller keeps whatever it rendered before.
+pub fn badges_for_roots(roots: &[PathBuf]) -> Option<HashMap<PathBuf, Badge>> {
     let mut badges = HashMap::new();
     let mut queried_trees: Vec<PathBuf> = Vec::new();
+    let mut any_query_failed = false;
     for root in roots {
         let Some(work_tree) = work_tree_of(root) else {
             continue;
@@ -61,11 +64,12 @@ pub fn badges_for_roots(roots: &[PathBuf]) -> HashMap<PathBuf, Badge> {
             continue;
         }
         queried_trees.push(work_tree.clone());
-        if let Some(output) = status_query(&work_tree) {
-            badges.extend(parse_porcelain(&output, &work_tree));
+        match status_query(&work_tree) {
+            Some(output) => badges.extend(parse_porcelain(&output, &work_tree)),
+            None => any_query_failed = true,
         }
     }
-    badges
+    if any_query_failed { None } else { Some(badges) }
 }
 
 /// The work tree owning `root`, or `None` when git is missing, the root
@@ -251,7 +255,8 @@ mod tests {
 
         let root = dir.clone();
         let sub = dir.join("sub");
-        let badges = badges_for_roots(&[root.clone(), sub.clone(), root.clone()]);
+        let badges = badges_for_roots(&[root.clone(), sub.clone(), root.clone()])
+            .expect("a fresh repository's status query succeeds");
 
         assert_eq!(
             badges[&dir.join("tracked.txt")],
