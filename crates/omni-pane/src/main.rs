@@ -23,7 +23,7 @@ use files::{FileEvent, Files};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Root, Theme,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, TabSize},
 };
 use omni_core::{Document, Id, Layout, MediaState, Pane, Resource, Session, Settings, Store, Tab};
 use pdf::PdfView;
