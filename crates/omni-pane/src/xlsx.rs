@@ -244,6 +244,15 @@ fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
         return fail(stamp, file_size, "File is empty".to_owned());
     }
 
+    // Delimited text (CSV/TSV) parses through the core delimiter parser
+    // into a single sheet named after the file.
+    if matches!(
+        omni_core::viewer::spreadsheet_format_from_extension(path),
+        Some("CSV") | Some("TSV")
+    ) {
+        return load_delimited_sheet(path, stamp, file_size, requested_sheet);
+    }
+
     let mut workbook = match open_workbook_auto(path) {
         Ok(workbook) => workbook,
         Err(err) => {
@@ -312,6 +321,72 @@ fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
                 used_cells,
             }),
         )),
+    }
+}
+
+/// Parse a delimited-text file into a single-sheet grid. The stale sheet
+/// index clamps to the one sheet; the cell cap yields the workbook path's
+/// same too-large outcome.
+fn load_delimited_sheet(
+    path: &Path,
+    stamp: FileStamp,
+    file_size: u64,
+    requested_sheet: u32,
+) -> LoadOutcome {
+    let fail = |reason: String| LoadOutcome {
+        stamp,
+        file_size,
+        result: Err(LoadError::Failed(reason)),
+    };
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) => return fail(short_error(&err.to_string())),
+    };
+    match omni_core::csv::parse(&text, MAX_SHEET_CELLS) {
+        omni_core::csv::CsvParse::TooLarge { cells } => LoadOutcome {
+            stamp,
+            file_size,
+            result: Err(LoadError::TooLarge { cells }),
+        },
+        omni_core::csv::CsvParse::Table(table) => {
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "sheet".to_owned());
+            let rows = table.rows.len() as u32;
+            let cols = table.rows.first().map(|r| r.len()).unwrap_or(0) as u32;
+            let mut grid = Vec::with_capacity(table.rows.len());
+            let mut used_cells = 0u64;
+            for r in &table.rows {
+                let mut row = Vec::with_capacity(r.len());
+                for cell in r {
+                    if !cell.is_empty() {
+                        used_cells += 1;
+                    }
+                    let numeric = !cell.is_empty() && cell.parse::<f64>().is_ok();
+                    row.push(SheetCell {
+                        text: cell.clone(),
+                        numeric,
+                    });
+                }
+                grid.push(row);
+            }
+            LoadOutcome {
+                stamp,
+                file_size,
+                result: Ok((
+                    requested_sheet.min(0),
+                    Arc::new(LoadedSheet {
+                        sheet_names: vec![name],
+                        start: (0, 0),
+                        rows,
+                        cols,
+                        grid,
+                        used_cells,
+                    }),
+                )),
+            }
+        }
     }
 }
 
@@ -1228,6 +1303,53 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn delimited_text_loads_as_a_single_sheet_grid_and_copies_tsv() {
+        let dir = std::env::temp_dir().join(format!("omni-sheet-csv-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("exports.csv");
+        fs::write(&path, "Name,Qty\nWidget,4\nGadget,\n").unwrap();
+        let stamp: FileStamp = None;
+        let outcome = load_delimited_sheet(&path, stamp, 0, 7);
+        // The stale sheet index clamps to the single sheet.
+        let (sheet, loaded) = match outcome.result {
+            Ok((sheet, loaded)) => (sheet, loaded),
+            Err(e) => panic!("csv must load: {e:?}"),
+        };
+        assert_eq!(sheet, 0);
+        assert_eq!(loaded.sheet_names, vec!["exports"]);
+        assert_eq!((loaded.rows, loaded.cols), (3, 2));
+        assert_eq!(loaded.cell((0, 0)).text, "Name");
+        assert_eq!(loaded.cell((1, 1)).text, "4");
+        assert!(loaded.cell((1, 1)).numeric);
+        assert_eq!(loaded.cell((2, 1)).text, "");
+        // The used range renders through the same grid model and a
+        // selection copies as TSV.
+        let range = loaded.grid.clone();
+        assert_eq!(selection_tsv(&range, 0..2, 0..2), "Name\tQty\nWidget\t4");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[::core::prelude::v1::test]
+    fn delimited_text_past_the_cap_shows_the_too_large_card() {
+        let dir = std::env::temp_dir().join(format!("omni-sheet-csv-cap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge.csv");
+        // 700,000 rows x 3 cells passes the 2,000,000-cell cap while the
+        // fixture stays a few megabytes.
+        let mut text = String::with_capacity(6 * 700_000);
+        for _ in 0..700_000 {
+            text.push_str("1,2,3\n");
+        }
+        fs::write(&path, text).unwrap();
+        let outcome = load_delimited_sheet(&path, None, 0, 0);
+        match outcome.result {
+            Err(LoadError::TooLarge { cells }) => assert!(cells > MAX_SHEET_CELLS),
+            other => panic!("past the cap must reject"),
+        }
+        fs::remove_dir_all(dir).ok();
     }
 
     #[::core::prelude::v1::test]

@@ -417,6 +417,10 @@ pub fn spreadsheet_format_from_extension(path: &Path) -> Option<&'static str> {
         Some("XLSM")
     } else if ext.eq_ignore_ascii_case("xls") {
         Some("XLS")
+    } else if ext.eq_ignore_ascii_case("csv") {
+        Some("CSV")
+    } else if ext.eq_ignore_ascii_case("tsv") {
+        Some("TSV")
     } else {
         None
     }
@@ -561,6 +565,14 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     // Extension-only, ahead of any content sniffing.
     if markdown_format_from_extension(path).is_some() {
         return Some(ViewerKind::Markdown);
+    }
+    // Delimited text has no magic bytes: classification is extension-only,
+    // and misnamed content keeps the extension's own classification.
+    if matches!(
+        spreadsheet_format_from_extension(path),
+        Some("CSV") | Some("TSV")
+    ) {
+        return Some(ViewerKind::Sheet);
     }
     let ext_kind = if is_pdf_extension(path) {
         Some(ViewerKind::Pdf)
@@ -1216,6 +1228,49 @@ mod tests {
         let roundtrip: MediaState =
             serde_json::from_str(&serde_json::to_string(&default_doc).unwrap()).unwrap();
         assert_eq!(roundtrip, default_doc);
+    }
+
+    #[test]
+    fn delimited_text_classifies_by_extension_only_as_sheet() {
+        let dir = std::env::temp_dir().join(format!("omni-viewer-csv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let csv = dir.join("exports.csv");
+        std::fs::write(&csv, b"a,b\n1,2\n").unwrap();
+        assert_eq!(detect_kind(&csv), Some(ViewerKind::Sheet));
+
+        let tsv = dir.join("exports.TSV");
+        std::fs::write(&tsv, b"a\tb\n1\t2\n").unwrap();
+        assert_eq!(detect_kind(&tsv), Some(ViewerKind::Sheet));
+
+        // Extension-only: PNG magic bytes under a .csv name keep the
+        // extension's own classification, and text extensions still fall
+        // through to the editor.
+        let png_as_csv = dir.join("actually-png.csv");
+        std::fs::write(&png_as_csv, PNG_HEAD).unwrap();
+        assert_eq!(detect_kind(&png_as_csv), Some(ViewerKind::Sheet));
+        let txt = dir.join("notes.txt");
+        std::fs::write(&txt, b"a,b\n").unwrap();
+        assert_eq!(detect_kind(&txt), None);
+        assert_eq!(detect_kind_from_bytes(Path::new("x.mdx"), None), None);
+
+        // Labels: the inspector reports CSV/TSV like workbook formats,
+        // and xlsx keeps its own label.
+        assert_eq!(
+            spreadsheet_format_from_extension(Path::new("a.csv")),
+            Some("CSV")
+        );
+        assert_eq!(
+            spreadsheet_format_from_extension(Path::new("a.tsv")),
+            Some("TSV")
+        );
+        assert_eq!(
+            spreadsheet_format_from_extension(Path::new("a.xlsx")),
+            Some("XLSX")
+        );
+        assert_eq!(spreadsheet_format_from_extension(Path::new("a.txt")), None);
+
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
