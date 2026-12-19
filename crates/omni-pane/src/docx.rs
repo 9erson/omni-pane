@@ -828,20 +828,7 @@ impl Parser {
 }
 
 fn short_error(raw: &str) -> String {
-    let first = raw
-        .lines()
-        .next()
-        .unwrap_or("Unable to open document")
-        .trim();
-    let stripped = first
-        .strip_prefix("IO error: ")
-        .or_else(|| first.strip_prefix("error: "))
-        .unwrap_or(first);
-    if stripped.is_empty() {
-        "Unable to open document".into()
-    } else {
-        stripped.to_owned()
-    }
+    crate::file_watch::short_error(raw, "Unable to open document")
 }
 
 /// Parses a docx file into a reading-view document. Runs on the background
@@ -977,19 +964,7 @@ pub struct DocxView {
 }
 
 fn format_file_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB ({bytes} bytes)", b / GB)
-    } else if b >= MB {
-        format!("{:.2} MB ({bytes} bytes)", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB ({bytes} bytes)", b / KB)
-    } else {
-        format!("{bytes} bytes")
-    }
+    crate::file_watch::format_file_size(bytes)
 }
 
 impl DocxView {
