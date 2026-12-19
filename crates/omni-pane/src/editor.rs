@@ -73,16 +73,28 @@ impl Workspace {
             .unwrap_or("text")
             .to_owned();
         let settings = self.settings.clone();
+        let python = language == "python";
         let input = cx.new(|cx| {
             let mut input = InputState::new(w, cx)
                 .code_editor(language)
                 .searchable(true)
                 .line_number(settings.line_numbers)
                 .soft_wrap(settings.wrap);
+            if python {
+                // Python indent levels are four spaces; the component defaults to two.
+                input = input.tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                });
+            }
             input.set_value(text, w, cx);
             input
         });
         cx.subscribe_in(&input, w, move |this, source, event: &InputEvent, w, cx| {
+            if python && matches!(event, InputEvent::PressEnter { .. }) {
+                adjust_python_indent(source, w, cx);
+                return;
+            }
             if !matches!(event, InputEvent::Change) {
                 return;
             }
@@ -289,6 +301,34 @@ impl Workspace {
         }
         cx.notify();
     }
+}
+
+/// Python-aware Enter: the component already inserted `\n` plus the previous
+/// line's indent as its baseline; nudge it to the level omni-core computes so
+/// the baseline and the rule never stack.
+fn adjust_python_indent(view: &Entity<InputState>, w: &mut Window, cx: &mut Context<Workspace>) {
+    view.update(cx, |input, cx| {
+        let value = input.value().to_string();
+        let position = input.cursor_position();
+        let lines: Vec<&str> = value.split('\n').collect();
+        let Some(current) = lines.get(position.line as usize) else {
+            return;
+        };
+        let computed =
+            omni_core::python_indent::newline_indent(&lines[..position.line as usize], 4);
+        let baseline = current
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .count();
+        let delta = computed.chars().count() as isize - baseline as isize;
+        if delta > 0 {
+            input.insert(" ".repeat(delta as usize), w, cx);
+        } else if delta < 0 {
+            let end = value[..input.cursor()].encode_utf16().count();
+            let start = end.saturating_sub((-delta) as usize);
+            input.replace_text_in_range(Some(start..end), "", w, cx);
+        }
+    });
 }
 
 fn set_editor_values(
