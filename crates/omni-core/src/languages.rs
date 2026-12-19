@@ -1,25 +1,110 @@
-//! Extension-to-language mapping shared by the editor and its tests.
+//! The per-language definition table and the language derivation shared by
+//! the editor and its tests: adding a language is exactly one
+//! [`LANGUAGES`] entry.
 
-/// Map a file extension to the editor language id. Unknown extensions pass
-/// through unchanged so the code editor can still try them as highlighter
-/// languages. Python stub files are Python.
+/// One language's definition: the highlighter id the editor component
+/// understands, the file extensions that map to it (lowercase), and the
+/// two behavior flags the editor gates on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Language {
+    pub id: &'static str,
+    pub extensions: &'static [&'static str],
+    /// Local in-buffer completions are enabled.
+    pub completions: bool,
+    /// Enter is intercepted (auto-indent applies).
+    pub enter_intercepted: bool,
+}
+
+/// The single per-language registry. JSON is an ordinary entry — the
+/// palette gates it separately by active language, with completions off
+/// and Enter not intercepted. Python's pure rule engines (the indent
+/// heuristic and the completion computation) stay in their own modules;
+/// this table is the registry that points at them via its flags.
+pub const LANGUAGES: &[Language] = &[
+    Language {
+        id: "rust",
+        extensions: &["rs"],
+        completions: false,
+        enter_intercepted: false,
+    },
+    Language {
+        id: "python",
+        extensions: &["py", "pyi"],
+        completions: true,
+        enter_intercepted: true,
+    },
+    Language {
+        id: "javascript",
+        extensions: &["js"],
+        completions: false,
+        enter_intercepted: false,
+    },
+    Language {
+        id: "typescript",
+        extensions: &["ts"],
+        completions: false,
+        enter_intercepted: false,
+    },
+    Language {
+        id: "markdown",
+        extensions: &["md", "markdown"],
+        completions: false,
+        enter_intercepted: false,
+    },
+    Language {
+        id: "bash",
+        extensions: &["sh"],
+        completions: false,
+        enter_intercepted: false,
+    },
+    Language {
+        id: "json",
+        extensions: &["json"],
+        completions: false,
+        enter_intercepted: false,
+    },
+];
+
+/// The table entry for a file extension, folding case so classification
+/// and editor highlighting agree.
+fn table_lookup(extension: &str) -> Option<&'static str> {
+    let lower = extension.to_lowercase();
+    LANGUAGES
+        .iter()
+        .find(|l| l.extensions.iter().any(|e| *e == lower))
+        .map(|l| l.id)
+}
+
+/// Map a file extension to the editor language id. Known extensions map
+/// through the table case-insensitively so classification (which folds
+/// case) and editor highlighting agree; unknown extensions pass through
+/// unchanged so the code editor can still try them as highlighter
+/// languages.
 pub fn extension_language(extension: &str) -> &str {
-    // Known extensions map case-insensitively so classification (which
-    // folds case) and editor highlighting agree; unknown extensions pass
-    // through unchanged.
-    match extension.to_lowercase().as_str() {
-        "rs" => "rust",
-        "py" | "pyi" => "python",
-        "js" => "javascript",
-        "ts" => "typescript",
-        "md" | "markdown" => "markdown",
-        "sh" => "bash",
-        _ => extension,
+    match table_lookup(extension) {
+        Some(id) => id,
+        None => extension,
     }
 }
 
-/// The editor language id for a path: its extension mapped, or `"text"` when
-/// the path has no usable extension.
+/// A document's current language, derived from its current path exactly as
+/// detection works today: known extensions map through the table
+/// (including stub `.pyi` → Python), unknown extensions pass through
+/// unchanged, and extension-less paths or path-less scratch documents
+/// resolve to plain text.
+pub fn current_language(path: Option<&std::path::Path>) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    match path.and_then(|p| p.extension()).and_then(|e| e.to_str()) {
+        Some(ext) => match table_lookup(ext) {
+            Some(id) => Cow::Borrowed(id),
+            None => Cow::Owned(ext.to_string()),
+        },
+        None => Cow::Borrowed("text"),
+    }
+}
+
+/// The editor language id for a path: its extension mapped, or `"text"`
+/// when the path has no usable extension.
 pub fn path_language(path: &std::path::Path) -> &str {
     path.extension()
         .and_then(|s| s.to_str())
@@ -52,9 +137,45 @@ mod tests {
     }
 
     #[test]
+    fn the_table_is_complete_and_json_is_an_ordinary_entry() {
+        for language in LANGUAGES {
+            assert!(!language.id.is_empty(), "every entry declares an id");
+            assert!(
+                !language.extensions.is_empty(),
+                "every entry declares extensions"
+            );
+        }
+        let python = LANGUAGES.iter().find(|l| l.id == "python").unwrap();
+        assert!(python.completions && python.enter_intercepted);
+        assert!(
+            python.extensions.contains(&"pyi"),
+            "stub .pyi maps to Python"
+        );
+        let json = LANGUAGES.iter().find(|l| l.id == "json").unwrap();
+        assert!(!json.completions && !json.enter_intercepted);
+    }
+
+    #[test]
+    fn current_language_derives_from_the_current_path() {
+        // Known mappings, including the stub and markdown pair.
+        assert_eq!(current_language(Some(Path::new("a.rs"))), "rust");
+        assert_eq!(current_language(Some(Path::new("a.py"))), "python");
+        assert_eq!(current_language(Some(Path::new("a.pyi"))), "python");
+        assert_eq!(current_language(Some(Path::new("a.markdown"))), "markdown");
+        assert_eq!(current_language(Some(Path::new("a.json"))), "json");
+        assert_eq!(current_language(Some(Path::new("a.SH"))), "bash");
+        // Unknown extensions pass through unchanged, case included.
+        assert_eq!(current_language(Some(Path::new("a.mdown"))), "mdown");
+        assert_eq!(current_language(Some(Path::new("a.TXT"))), "TXT");
+        // Extension-less and path-less documents resolve to plain text.
+        assert_eq!(current_language(Some(Path::new("README"))), "text");
+        assert_eq!(current_language(None), "text");
+    }
+
+    #[test]
     fn unknown_extensions_pass_through() {
-        assert_eq!(extension_language("json"), "json");
         assert_eq!(extension_language("txt"), "txt");
+        assert_eq!(extension_language("mdown"), "mdown");
     }
 
     #[test]
