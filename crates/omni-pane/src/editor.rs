@@ -20,6 +20,28 @@ impl Buffer {
 }
 
 impl Workspace {
+    /// The editor language id for the document's current path.
+    pub(super) fn editor_language(&self, doc: Id) -> String {
+        self.state
+            .docs
+            .get(&doc)
+            .and_then(|d| d.path.as_ref())
+            .and_then(|p| p.extension())
+            .and_then(|s| s.to_str())
+            .map(|ext| omni_core::languages::extension_language(ext).to_owned())
+            .unwrap_or_else(|| "text".to_owned())
+    }
+
+    /// Whether the document's current path edits as Python. Derived live so
+    /// Save As flips gating without recreating the editor views.
+    pub(super) fn python_doc(&self, doc: Id) -> bool {
+        self.state
+            .docs
+            .get(&doc)
+            .and_then(|d| d.path.as_ref())
+            .is_some_and(|p| omni_core::languages::path_is_python(p))
+    }
+
     pub(super) fn editor(
         &mut self,
         tab: Id,
@@ -56,22 +78,7 @@ impl Workspace {
             self.watch_document(doc, w, cx);
         }
         let text = self.buffers[&doc].text.clone();
-        let language = self.state.docs[&doc]
-            .path
-            .as_ref()
-            .and_then(|p| p.extension())
-            .and_then(|s| s.to_str())
-            .map(|ext| match ext {
-                "rs" => "rust",
-                "py" => "python",
-                "js" => "javascript",
-                "ts" => "typescript",
-                "md" => "markdown",
-                "sh" => "bash",
-                other => other,
-            })
-            .unwrap_or("text")
-            .to_owned();
+        let language = self.editor_language(doc);
         let settings = self.settings.clone();
         let python = language == "python";
         let input = cx.new(|cx| {
@@ -94,6 +101,9 @@ impl Workspace {
             input
         });
         cx.subscribe_in(&input, w, move |this, source, event: &InputEvent, w, cx| {
+            // Re-derive Python-ness from the document's current path so Save
+            // As refreshes gating on live views without rebuilding them.
+            let python = this.python_doc(doc);
             if python && matches!(event, InputEvent::PressEnter { .. }) {
                 adjust_python_indent(source, w, cx);
                 return;
@@ -277,6 +287,28 @@ impl Workspace {
                     document.path = Some(path);
                     document.recovery = None;
                 }
+                // The document became a different file type: re-derive
+                // language-derived behavior on every open view in place, so
+                // Python gating (completions, Enter interception) follows the
+                // new path immediately without closing or reopening the tab.
+                let views: Vec<_> = self
+                    .views
+                    .iter()
+                    .filter_map(|(id, view)| {
+                        if self
+                            .state
+                            .tabs
+                            .get(id)
+                            .is_some_and(|t| t.resource == Resource::Editor(doc))
+                        {
+                            if let View::Editor(input) = view {
+                                return Some(input.clone());
+                            }
+                        }
+                        None
+                    })
+                    .collect();
+                refresh_editor_language(&views, self.editor_language(doc), cx);
                 if close && self.state.tabs.contains_key(&tab) {
                     self.finish_close(tab, w, cx);
                 } else {
@@ -332,6 +364,30 @@ fn adjust_python_indent(view: &Entity<InputState>, w: &mut Window, cx: &mut Cont
             input.replace_text_in_range(Some(start..end), "", w, cx);
         }
     });
+}
+
+/// Re-derive language-derived behavior on live editor views, in place: the
+/// highlighter language and the completion provider attach/detach. Used after
+/// Save As when the buffer became a file of a different type. Tab size is set
+/// at construction only — the component (gpui-component 0.5.1) exposes
+/// `tab_size` as a builder method with no live setter — so a tab size change
+/// lands on the next time the view is constructed.
+fn refresh_editor_language(
+    views: &[Entity<InputState>],
+    language: String,
+    cx: &mut Context<Workspace>,
+) {
+    let python = language == "python";
+    for view in views {
+        view.update(cx, |input, cx| {
+            input.set_highlighter(language.clone(), cx);
+            input.lsp.completion_provider = if python {
+                Some(completions::provider())
+            } else {
+                None
+            };
+        });
+    }
 }
 
 fn set_editor_values(
