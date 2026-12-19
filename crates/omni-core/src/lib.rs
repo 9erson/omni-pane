@@ -1,4 +1,5 @@
 mod layout;
+pub mod python_completions;
 pub mod python_indent;
 pub mod viewer;
 use anyhow::{Context, Result, bail, ensure};

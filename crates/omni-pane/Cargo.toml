@@ -8,6 +8,10 @@ omni-core = { path = "../omni-core" }
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 gpui-component = { version = "0.5.1", features = ["webview", "tree-sitter-languages"] }
 gpui-component-assets = "0.5.1"
+# Rope/text and LSP types are the public surface of the completion provider
+# trait in gpui-component; versions match the entries already in Cargo.lock.
+lsp-types = "0.97"
+ropey = "2.0.0-beta.1"
 wry = { package = "lb-wry", version = "0.53.3" }
 alacritty_terminal = "0.26"
 anyhow.workspace = true
