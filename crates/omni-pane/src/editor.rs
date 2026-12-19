@@ -86,6 +86,9 @@ impl Workspace {
                     tab_size: 4,
                     hard_tabs: false,
                 });
+                // Local in-buffer completions, Python buffers only. The
+                // component owns the popup; we only answer its queries.
+                input.lsp.completion_provider = Some(completions::provider());
             }
             input.set_value(text, w, cx);
             input

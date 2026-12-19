@@ -2,6 +2,7 @@ mod appearance;
 mod audio;
 mod browser;
 mod commands;
+mod completions;
 mod docx;
 mod drag;
 mod editor;
