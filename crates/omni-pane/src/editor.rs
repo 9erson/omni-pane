@@ -77,11 +77,11 @@ impl Workspace {
         );
     }
 
-    /// Whether the document's current path edits as Python. Derived live so
-    /// Save As flips gating without recreating the editor views.
+    /// Whether the document's current path edits as Python. Derived live
+    /// through the accessor so Save As flips gating on live views without
+    /// rebuilding them.
     pub(super) fn python_doc(&self, doc: Id) -> bool {
-        self.doc_path(doc)
-            .is_some_and(|p| omni_core::languages::path_is_python(p))
+        self.editor_language(doc) == "python"
     }
 
     fn doc_path(&self, doc: Id) -> Option<&std::path::Path> {
