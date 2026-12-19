@@ -1,0 +1,2198 @@
+use super::{Command, large_file, name};
+use futures::channel::oneshot;
+use gpui::{
+    Animation, AnimationExt, AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable,
+    ListHorizontalSizingBehavior, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage,
+    ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString, Task, Timer,
+    UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div, ease_out_quint, img,
+    point, prelude::*, px, uniform_list,
+};
+use gpui_component::{
+    ActiveTheme, Disableable, Sizable,
+    button::Button,
+    input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+};
+use image::{Frame, RgbaImage};
+use omni_core::{MediaState, Resource, ZoomState};
+use pdfium_render::prelude::*;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, SystemTime},
+};
+
+pub const PAGE_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+const MAX_PAGE_BITMAP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PAGE_BITMAP_DIM: u32 = 4096;
+const PAGE_GAP_PX: f64 = 16.0;
+const PAGE_SIDE_PAD_PX: f64 = 24.0;
+const ZOOM_DEBOUNCE_MS: u64 = 400;
+const HUD_FADE_DELAY_MS: u64 = 2000;
+const ENGINE_NOT_FOUND_REASON: &str = "PDF engine not found";
+const ENCRYPTED_REASON: &str = "Encrypted PDFs are not supported yet";
+
+type FileStamp = Option<(SystemTime, u64)>;
+type CacheKey = (u32, u32);
+
+struct LruEntry<V> {
+    value: V,
+    bytes: usize,
+}
+
+/// Per-tab bounded LRU cache of rastered PDF page bitmaps keyed by `(page_index, scale_milli)`.
+/// Tracks BGRA byte usage (`width * height * 4`) against a ~48 MiB budget and returns evicted
+/// values so GPUI textures can be released promptly via `cx.drop_image`.
+pub struct PageBitmapLru<V> {
+    budget_bytes: usize,
+    used_bytes: usize,
+    entries: HashMap<CacheKey, LruEntry<V>>,
+    order: VecDeque<CacheKey>,
+}
+
+impl<V> PageBitmapLru<V> {
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            used_bytes: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn contains(&self, key: CacheKey) -> bool {
+        self.entries.contains_key(&key)
+    }
+
+    fn touch(&mut self, key: CacheKey) {
+        if self.order.back() == Some(&key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+    }
+
+    pub fn get(&mut self, key: CacheKey) -> Option<&V> {
+        if !self.entries.contains_key(&key) {
+            return None;
+        }
+        self.touch(key);
+        self.entries.get(&key).map(|e| &e.value)
+    }
+
+    /// Returns the most recently used bitmap for `page_index` at any scale so zooming
+    /// can display a scaled fallback bitmap smoothly during the 400 ms re-raster debounce.
+    pub fn get_fallback(&mut self, page_index: u32) -> Option<&V> {
+        let key = self
+            .order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&(p, _)| p == page_index)?;
+        self.touch(key);
+        self.entries.get(&key).map(|e| &e.value)
+    }
+
+    pub fn insert(&mut self, key: CacheKey, width: u32, height: u32, value: V) -> Vec<V> {
+        let bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        let mut evicted = Vec::new();
+
+        if let Some(old) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+            }
+            evicted.push(old.value);
+        }
+
+        while !self.entries.is_empty() && self.used_bytes.saturating_add(bytes) > self.budget_bytes
+        {
+            let Some(oldest_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest_key) {
+                self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
+                evicted.push(old.value);
+            }
+        }
+
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.entries.insert(key, LruEntry { value, bytes });
+        self.order.push_back(key);
+        evicted
+    }
+
+    pub fn clear(&mut self) -> Vec<V> {
+        self.used_bytes = 0;
+        self.order.clear();
+        self.entries.drain().map(|(_, e)| e.value).collect()
+    }
+}
+
+/// Resolve candidate `libpdfium.dylib` locations in strict priority order:
+/// (a) `OMNI_PDFIUM_PATH` env var
+/// (b) `exe_dir/../Frameworks/libpdfium.dylib` (bundled `.app`)
+/// (c) `exe_dir/libpdfium.dylib`
+/// (d) `target/pdfium/libpdfium.dylib` walking ancestors of `exe_dir` (and `cwd` for dev runs)
+pub fn candidate_pdfium_paths(
+    env_override: Option<&Path>,
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
+    let lib_name = Pdfium::pdfium_platform_library_name();
+    let mut out = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+
+    if let Some(env_path) = env_override
+        && !env_path.as_os_str().is_empty()
+    {
+        if env_path.is_dir() {
+            push_unique(env_path.join(&lib_name));
+        } else {
+            push_unique(env_path.to_path_buf());
+        }
+    }
+
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        push_unique(exe_dir.join("../Frameworks").join(&lib_name));
+        push_unique(exe_dir.join(&lib_name));
+        for ancestor in exe_dir.ancestors() {
+            push_unique(ancestor.join("target/pdfium").join(&lib_name));
+        }
+    }
+
+    if let Some(cwd) = cwd {
+        for ancestor in cwd.ancestors() {
+            push_unique(ancestor.join("target/pdfium").join(&lib_name));
+        }
+    }
+
+    out
+}
+
+fn bind_pdfium_from_candidates(
+    candidates: &[PathBuf],
+) -> Result<Box<dyn PdfiumLibraryBindings>, String> {
+    for candidate in candidates {
+        if let Ok(bindings) = Pdfium::bind_to_library(candidate) {
+            return Ok(bindings);
+        }
+    }
+    Err(ENGINE_NOT_FOUND_REASON.to_owned())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NormalizedRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchMatch {
+    pub page: u32,
+    pub rects: Vec<NormalizedRect>,
+}
+
+struct OpenedPdf {
+    page_sizes: Vec<(f64, f64)>,
+    max_page_width: f64,
+    max_page_height: f64,
+    title: Option<String>,
+    author: Option<String>,
+}
+
+struct OpenOutcome {
+    stamp: FileStamp,
+    file_size: u64,
+    result: Result<OpenedPdf, String>,
+}
+
+struct RasterBitmap {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+enum WorkerReq {
+    Open {
+        doc_id: u64,
+        path: PathBuf,
+        reply: oneshot::Sender<OpenOutcome>,
+    },
+    Raster {
+        doc_id: u64,
+        page_index: u32,
+        pixel_w: u32,
+        pixel_h: u32,
+        expected_gen: u64,
+        active_gen: Arc<AtomicU64>,
+        reply: oneshot::Sender<Result<RasterBitmap, String>>,
+    },
+    Search {
+        doc_id: u64,
+        query: String,
+        expected_gen: u64,
+        active_gen: Arc<AtomicU64>,
+        reply: oneshot::Sender<Option<Vec<SearchMatch>>>,
+    },
+    Close {
+        doc_id: u64,
+    },
+}
+
+#[derive(Clone)]
+struct PdfWorker {
+    tx: mpsc::Sender<WorkerReq>,
+}
+
+struct PdfDocHandle {
+    id: u64,
+    tx: mpsc::Sender<WorkerReq>,
+}
+
+impl Drop for PdfDocHandle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WorkerReq::Close { doc_id: self.id });
+    }
+}
+
+static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
+static ENGINE: Mutex<Option<PdfWorker>> = Mutex::new(None);
+
+fn ensure_engine() -> Result<PdfWorker, String> {
+    let mut guard = ENGINE
+        .lock()
+        .map_err(|_| "PDF engine lock poisoned".to_owned())?;
+    if let Some(worker) = guard.as_ref() {
+        return Ok(worker.clone());
+    }
+    let env_override = std::env::var_os("OMNI_PDFIUM_PATH").map(PathBuf::from);
+    let exe_path = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let candidates =
+        candidate_pdfium_paths(env_override.as_deref(), exe_path.as_deref(), cwd.as_deref());
+    let worker = spawn_worker_from_candidates(candidates)?;
+    *guard = Some(worker.clone());
+    Ok(worker)
+}
+
+fn spawn_worker_from_candidates(candidates: Vec<PathBuf>) -> Result<PdfWorker, String> {
+    let (tx, rx) = mpsc::channel::<WorkerReq>();
+    let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    std::thread::Builder::new()
+        .name("omni-pdfium".into())
+        .spawn(move || match bind_pdfium_from_candidates(&candidates) {
+            Ok(bindings) => {
+                let pdfium = Pdfium::new(bindings);
+                let _ = init_tx.send(Ok(()));
+                run_pdfium_worker(&pdfium, rx);
+            }
+            Err(reason) => {
+                let _ = init_tx.send(Err(reason));
+            }
+        })
+        .map_err(|e| format!("Failed to start PDF worker: {e}"))?;
+    init_rx
+        .recv()
+        .map_err(|_| "PDF worker exited during startup".to_owned())??;
+    Ok(PdfWorker { tx })
+}
+
+fn short_io_error(err: &std::io::Error) -> String {
+    let raw = err.to_string();
+    let first = raw.lines().next().unwrap_or("Unable to read PDF").trim();
+    if first.is_empty() {
+        "Unable to read PDF".into()
+    } else {
+        first.to_owned()
+    }
+}
+
+fn format_pdfium_open_error(err: PdfiumError) -> String {
+    match err {
+        PdfiumError::PdfiumLibraryInternalError(
+            PdfiumInternalError::PasswordError | PdfiumInternalError::SecurityError,
+        ) => ENCRYPTED_REASON.to_owned(),
+        PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::FormatError) => {
+            "Invalid or corrupt PDF format".to_owned()
+        }
+        PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::FileError) => {
+            "Unable to open PDF file".to_owned()
+        }
+        PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PageError) => {
+            "Corrupt PDF page data".to_owned()
+        }
+        PdfiumError::IoError(io) => short_io_error(&io),
+        PdfiumError::NoPagesInDocument => "PDF contains no pages".to_owned(),
+        _ => "Unable to open PDF document".to_owned(),
+    }
+}
+
+fn clean_meta_value(doc: &PdfDocument<'_>, tag: PdfDocumentMetadataTagType) -> Option<String> {
+    let raw = doc.metadata().get(tag)?;
+    let trimmed = raw.value().trim_matches('\0').trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
+    let mut docs: HashMap<u64, PdfDocument<'a>> = HashMap::new();
+    while let Ok(req) = rx.recv() {
+        match req {
+            WorkerReq::Open {
+                doc_id,
+                path,
+                reply,
+            } => {
+                docs.remove(&doc_id);
+                let outcome = open_document_in_worker(pdfium, &mut docs, doc_id, &path);
+                let _ = reply.send(outcome);
+            }
+            WorkerReq::Raster {
+                doc_id,
+                page_index,
+                pixel_w,
+                pixel_h,
+                expected_gen,
+                active_gen,
+                reply,
+            } => {
+                if active_gen.load(Ordering::Relaxed) != expected_gen {
+                    continue;
+                }
+                let result = match docs.get(&doc_id) {
+                    Some(doc) => raster_page_in_worker(doc, page_index, pixel_w, pixel_h),
+                    None => Err("PDF document closed".to_owned()),
+                };
+                if active_gen.load(Ordering::Relaxed) == expected_gen {
+                    let _ = reply.send(result);
+                }
+            }
+            WorkerReq::Search {
+                doc_id,
+                query,
+                expected_gen,
+                active_gen,
+                reply,
+            } => {
+                if active_gen.load(Ordering::Relaxed) != expected_gen {
+                    let _ = reply.send(None);
+                    continue;
+                }
+                let Some(doc) = docs.get(&doc_id) else {
+                    let _ = reply.send(None);
+                    continue;
+                };
+                let matches = search_document_in_worker(doc, &query, expected_gen, &active_gen);
+                let _ = reply.send(matches);
+            }
+            WorkerReq::Close { doc_id } => {
+                docs.remove(&doc_id);
+            }
+        }
+    }
+}
+
+fn open_document_in_worker<'a>(
+    pdfium: &'a Pdfium,
+    docs: &mut HashMap<u64, PdfDocument<'a>>,
+    doc_id: u64,
+    path: &Path,
+) -> OpenOutcome {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return OpenOutcome {
+                stamp: None,
+                file_size: 0,
+                result: Err(short_io_error(&err)),
+            };
+        }
+    };
+    if !meta.is_file() {
+        return OpenOutcome {
+            stamp: None,
+            file_size: 0,
+            result: Err("Not a regular file".to_owned()),
+        };
+    }
+    let file_size = meta.len();
+    let stamp = meta.modified().ok().map(|m| (m, file_size));
+    if file_size == 0 {
+        return OpenOutcome {
+            stamp,
+            file_size,
+            result: Err("File is empty".to_owned()),
+        };
+    }
+
+    let doc = match pdfium.load_pdf_from_file(path, None) {
+        Ok(doc) => doc,
+        Err(err) => {
+            return OpenOutcome {
+                stamp,
+                file_size,
+                result: Err(format_pdfium_open_error(err)),
+            };
+        }
+    };
+
+    // Any standard security handler revision other than Unprotected (-1) indicates encryption.
+    if !matches!(
+        doc.permissions().security_handler_revision(),
+        Ok(PdfSecurityHandlerRevision::Unprotected)
+    ) {
+        return OpenOutcome {
+            stamp,
+            file_size,
+            result: Err(ENCRYPTED_REASON.to_owned()),
+        };
+    }
+
+    let count = doc.pages().len();
+    if count == 0 {
+        return OpenOutcome {
+            stamp,
+            file_size,
+            result: Err("PDF contains no pages".to_owned()),
+        };
+    }
+
+    let mut page_sizes = Vec::with_capacity(count as usize);
+    let mut max_w = 1.0_f64;
+    let mut max_h = 1.0_f64;
+    for i in 0..count {
+        // `page_size(i)` uses `FPDF_GetPageSizeByIndexF`, reading page box dimensions
+        // directly from the page dictionary without loading or rastering page contents.
+        let rect = match doc.pages().page_size(i) {
+            Ok(rect) => rect,
+            Err(err) => {
+                return OpenOutcome {
+                    stamp,
+                    file_size,
+                    result: Err(format_pdfium_open_error(err)),
+                };
+            }
+        };
+        let w = (rect.width().value as f64).max(1.0);
+        let h = (rect.height().value as f64).max(1.0);
+        if !w.is_finite() || !h.is_finite() {
+            return OpenOutcome {
+                stamp,
+                file_size,
+                result: Err("PDF page has invalid dimensions".to_owned()),
+            };
+        }
+        max_w = max_w.max(w);
+        max_h = max_h.max(h);
+        page_sizes.push((w, h));
+    }
+
+    let title = clean_meta_value(&doc, PdfDocumentMetadataTagType::Title);
+    let author = clean_meta_value(&doc, PdfDocumentMetadataTagType::Author);
+    docs.insert(doc_id, doc);
+
+    OpenOutcome {
+        stamp,
+        file_size,
+        result: Ok(OpenedPdf {
+            page_sizes,
+            max_page_width: max_w,
+            max_page_height: max_h,
+            title,
+            author,
+        }),
+    }
+}
+
+fn raster_page_in_worker(
+    doc: &PdfDocument<'_>,
+    page_index: u32,
+    pixel_w: u32,
+    pixel_h: u32,
+) -> Result<RasterBitmap, String> {
+    let idx = u16::try_from(page_index).map_err(|_| "Page index out of bounds".to_owned())?;
+    let page = doc
+        .pages()
+        .get(idx)
+        .map_err(|_| format!("Unable to load page {}", page_index + 1))?;
+    // Keep Pdfium's native BGRA byte order (`set_reverse_byte_order(false)`) so GPUI's
+    // `RenderImage` consumes the buffer directly without a channel-swapping pass.
+    let config = PdfRenderConfig::new()
+        .set_fixed_size(pixel_w.max(1) as i32, pixel_h.max(1) as i32)
+        .set_format(PdfBitmapFormat::BGRA)
+        .set_reverse_byte_order(false);
+    let bitmap = page
+        .render_with_config(&config)
+        .map_err(|_| format!("Unable to render page {}", page_index + 1))?;
+    let width = bitmap.width().max(1) as u32;
+    let height = bitmap.height().max(1) as u32;
+    let bgra = bitmap.as_raw_bytes();
+    Ok(RasterBitmap {
+        width,
+        height,
+        bgra,
+    })
+}
+
+fn normalize_segment_rect(
+    page: &PdfPage<'_>,
+    rect: PdfRect,
+    ref_cfg: &PdfRenderConfig,
+) -> NormalizedRect {
+    const REF_DIM: f32 = 10_000.0;
+    if let (Ok((x0, y0)), Ok((x1, y1))) = (
+        page.points_to_pixels(rect.left(), rect.top(), ref_cfg),
+        page.points_to_pixels(rect.right(), rect.bottom(), ref_cfg),
+    ) {
+        let min_x = (x0.min(x1) as f32 / REF_DIM).clamp(0.0, 1.0);
+        let max_x = (x0.max(x1) as f32 / REF_DIM).clamp(0.0, 1.0);
+        let min_y = (y0.min(y1) as f32 / REF_DIM).clamp(0.0, 1.0);
+        let max_y = (y0.max(y1) as f32 / REF_DIM).clamp(0.0, 1.0);
+        return NormalizedRect {
+            x: min_x,
+            y: min_y,
+            w: (max_x - min_x).max(0.002),
+            h: (max_y - min_y).max(0.002),
+        };
+    }
+
+    let pw = page.width().value.max(1.0);
+    let ph = page.height().value.max(1.0);
+    let x = (rect.left().value / pw).clamp(0.0, 1.0);
+    let y = ((ph - rect.top().value) / ph).clamp(0.0, 1.0);
+    let w = (rect.width().value / pw).clamp(0.002, 1.0 - x);
+    let h = (rect.height().value / ph).clamp(0.002, 1.0 - y);
+    NormalizedRect { x, y, w, h }
+}
+
+fn search_document_in_worker(
+    doc: &PdfDocument<'_>,
+    query: &str,
+    expected_gen: u64,
+    active_gen: &AtomicU64,
+) -> Option<Vec<SearchMatch>> {
+    if query.is_empty() {
+        return Some(Vec::new());
+    }
+    let count = doc.pages().len();
+    let options = PdfSearchOptions::new();
+    let ref_cfg = PdfRenderConfig::new().set_fixed_size(10_000, 10_000);
+    let mut results = Vec::new();
+
+    for page_idx in 0..count {
+        if active_gen.load(Ordering::Relaxed) != expected_gen {
+            return None;
+        }
+        let Ok(page) = doc.pages().get(page_idx) else {
+            continue;
+        };
+        let Ok(text) = page.text() else {
+            continue;
+        };
+        let Ok(search) = text.search(query, &options) else {
+            continue;
+        };
+        for segments in search.iter(PdfSearchDirection::SearchForward) {
+            let rects: Vec<NormalizedRect> = segments
+                .iter()
+                .map(|seg| normalize_segment_rect(&page, seg.bounds(), &ref_cfg))
+                .collect();
+            if !rects.is_empty() {
+                results.push(SearchMatch {
+                    page: page_idx as u32,
+                    rects,
+                });
+            }
+        }
+    }
+
+    if active_gen.load(Ordering::Relaxed) != expected_gen {
+        None
+    } else {
+        Some(results)
+    }
+}
+
+fn target_raster_dimensions(
+    page_w: f64,
+    page_h: f64,
+    display_scale: f64,
+    backing_scale: f64,
+) -> (u32, u32) {
+    let mut desired_w = (page_w * display_scale * backing_scale).round().max(1.0);
+    let mut desired_h = (page_h * display_scale * backing_scale).round().max(1.0);
+
+    let max_dim = desired_w.max(desired_h);
+    if max_dim > MAX_PAGE_BITMAP_DIM as f64 {
+        let ratio = MAX_PAGE_BITMAP_DIM as f64 / max_dim;
+        desired_w = (desired_w * ratio).round().max(1.0);
+        desired_h = (desired_h * ratio).round().max(1.0);
+    }
+
+    let max_pixels = (MAX_PAGE_BITMAP_BYTES / 4) as f64;
+    let pixels = desired_w * desired_h;
+    if pixels > max_pixels {
+        let ratio = (max_pixels / pixels).sqrt();
+        desired_w = (desired_w * ratio).round().max(1.0);
+        desired_h = (desired_h * ratio).round().max(1.0);
+    }
+
+    (desired_w as u32, desired_h as u32)
+}
+
+fn quantize_scale_key(display_scale: f64, backing_scale: f64) -> u32 {
+    ((display_scale * backing_scale * 1000.0).round().max(1.0)) as u32
+}
+
+fn px_f64(value: Pixels) -> f64 {
+    f32::from(value) as f64
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB ({bytes} bytes)", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB ({bytes} bytes)", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB ({bytes} bytes)", b / KB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+struct VisibilityTracker {
+    weak: WeakEntity<PdfView>,
+}
+
+impl UniformListDecoration for VisibilityTracker {
+    fn compute(
+        &self,
+        visible_range: Range<usize>,
+        bounds: Bounds<Pixels>,
+        scroll_offset: Point<Pixels>,
+        item_height: Pixels,
+        item_count: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let _ = self.weak.update(cx, |this, cx| {
+            this.on_list_visible_window(
+                visible_range,
+                bounds,
+                scroll_offset,
+                item_height,
+                item_count,
+                window,
+                cx,
+            );
+        });
+        div().into_any_element()
+    }
+}
+
+pub struct PdfView {
+    path: PathBuf,
+    zoom: ZoomState,
+    current_page: u32,
+    pending_scroll_page: Option<u32>,
+    pinned_scroll_y: Option<Option<f32>>,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    viewport_bounds: Bounds<Pixels>,
+    backing_scale: f64,
+
+    doc: Option<Arc<PdfDocHandle>>,
+    worker: Option<PdfWorker>,
+    page_sizes: Vec<(f64, f64)>,
+    max_page_width: f64,
+    max_page_height: f64,
+    title: Option<String>,
+    author: Option<String>,
+    file_size: u64,
+    probed: bool,
+    observed_stamp: Option<FileStamp>,
+    error: Option<String>,
+    generation: u64,
+
+    page_cache: PageBitmapLru<Arc<RenderImage>>,
+    in_flight: HashSet<CacheKey>,
+    settled_scale_key: Option<u32>,
+    settled_display_scale: Option<f64>,
+    raster_generation: u64,
+    active_raster_gen: Arc<AtomicU64>,
+    zoom_debounce: Option<Task<()>>,
+
+    hud_visible: bool,
+    hud_fade_epoch: u64,
+    hud_hide_task: Option<Task<()>>,
+
+    search_open: bool,
+    search_input: Entity<InputState>,
+    searching: bool,
+    search_generation: u64,
+    active_search_gen: Arc<AtomicU64>,
+    search_matches: Vec<SearchMatch>,
+    matches_by_page: HashMap<u32, Vec<(usize, NormalizedRect)>>,
+    active_match: Option<usize>,
+
+    workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
+}
+
+impl PdfView {
+    pub fn new(
+        path: PathBuf,
+        zoom: ZoomState,
+        page: u32,
+        on_command: Arc<dyn Fn(Command, &mut Window, &mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in PDF…"));
+        cx.subscribe_in(&search_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.on_search_query_changed(window, cx);
+            }
+        })
+        .detach();
+
+        let mut this = Self {
+            path,
+            zoom,
+            current_page: page,
+            pending_scroll_page: (page > 0).then_some(page),
+            pinned_scroll_y: (page > 0).then_some(None),
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            viewport_bounds: Bounds::default(),
+            backing_scale: (window.scale_factor() as f64).clamp(1.0, 2.0),
+            doc: None,
+            worker: None,
+            page_sizes: Vec::new(),
+            max_page_width: 612.0,
+            max_page_height: 792.0,
+            title: None,
+            author: None,
+            file_size: 0,
+            probed: false,
+            observed_stamp: None,
+            error: None,
+            generation: 0,
+            page_cache: PageBitmapLru::new(PAGE_CACHE_BUDGET_BYTES),
+            in_flight: HashSet::new(),
+            settled_scale_key: None,
+            settled_display_scale: None,
+            raster_generation: 1,
+            active_raster_gen: Arc::new(AtomicU64::new(1)),
+            zoom_debounce: None,
+            hud_visible: false,
+            hud_fade_epoch: 0,
+            hud_hide_task: None,
+            search_open: false,
+            search_input,
+            searching: false,
+            search_generation: 1,
+            active_search_gen: Arc::new(AtomicU64::new(1)),
+            search_matches: Vec::new(),
+            matches_by_page: HashMap::new(),
+            active_match: None,
+            workspace_run: Some(on_command),
+        };
+        cx.on_release(|this, cx| {
+            this.doc = None;
+            for img in this.page_cache.clear() {
+                cx.drop_image(img, None);
+            }
+        })
+        .detach();
+        this.reload(window, cx);
+        this.start_watcher(window, cx);
+        this
+    }
+
+    pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.path != path {
+            self.path = path;
+            self.observed_stamp = None;
+            self.reload(window, cx);
+        }
+    }
+
+    pub fn resource(&self) -> Resource {
+        Resource::Media {
+            path: self.path.clone(),
+            state: MediaState::Pdf {
+                zoom: self.zoom,
+                page: self.current_page,
+            },
+        }
+    }
+
+    pub fn metadata(&self) -> Vec<(String, String)> {
+        let mut rows = vec![
+            ("Name".into(), name(&self.path)),
+            ("Format".into(), "PDF".into()),
+        ];
+        if self.probed && self.error.is_none() {
+            rows.push(("Pages".into(), format!("{}", self.page_sizes.len())));
+        }
+        if let Some(title) = &self.title {
+            rows.push(("Title".into(), title.clone()));
+        }
+        if let Some(author) = &self.author {
+            rows.push(("Author".into(), author.clone()));
+        }
+        if self.file_size > 0 || self.error.is_none() {
+            rows.push(("Size".into(), format_file_size(self.file_size)));
+        }
+        let scale = self.current_effective_scale();
+        let pct = (scale * 100.0).round() as i64;
+        let zoom_label = if self.zoom.is_fit() {
+            format!("{pct}% (Fit Width)")
+        } else if (scale - 1.0).abs() < 0.005 {
+            "100% (1:1)".into()
+        } else {
+            format!("{pct}%")
+        };
+        rows.push(("Zoom".into(), zoom_label));
+        rows
+    }
+
+    fn fit_available_width(&self) -> f64 {
+        let vw = px_f64(self.viewport_bounds.size.width);
+        if vw <= 1.0 {
+            self.max_page_width
+        } else if vw > PAGE_SIDE_PAD_PX + 64.0 {
+            vw - PAGE_SIDE_PAD_PX
+        } else {
+            vw
+        }
+    }
+
+    fn current_effective_scale(&self) -> f64 {
+        if !self.probed || self.page_sizes.is_empty() {
+            return self.zoom.scale.unwrap_or(1.0);
+        }
+        if px_f64(self.viewport_bounds.size.width) <= 1.0 && self.zoom.is_fit() {
+            return 1.0;
+        }
+        self.zoom
+            .effective_width_scale(self.max_page_width, self.fit_available_width())
+    }
+
+    fn slot_height_for_scale(&self, scale: f64) -> f64 {
+        (self.max_page_height * scale).round().max(24.0) + PAGE_GAP_PX
+    }
+
+    fn adjust_scroll_for_scale_change(&self, old_scale: f64, new_scale: f64, anchor_y: f64) {
+        if self.page_sizes.is_empty() {
+            return;
+        }
+        let old_slot = self.slot_height_for_scale(old_scale);
+        let new_slot = self.slot_height_for_scale(new_scale);
+        if old_slot <= 0.0 || (new_slot - old_slot).abs() < 0.25 {
+            return;
+        }
+        let ratio = new_slot / old_slot;
+        let base_handle = self.scroll.0.borrow().base_handle.clone();
+        let offset = base_handle.offset();
+        let old_scroll_top = (-px_f64(offset.y)).max(0.0);
+        let new_scroll_top = ((old_scroll_top + anchor_y) * ratio - anchor_y).max(0.0);
+        let old_scroll_left = (-px_f64(offset.x)).max(0.0);
+        let new_scroll_left = if new_scale < old_scale {
+            (old_scroll_left * (new_scale / old_scale.max(1e-6))).max(0.0)
+        } else {
+            old_scroll_left * (new_scale / old_scale.max(1e-6))
+        };
+        base_handle.set_offset(point(
+            px(-(new_scroll_left as f32)),
+            px(-(new_scroll_top as f32)),
+        ));
+    }
+
+    fn bump_raster_generation(&mut self) -> u64 {
+        self.raster_generation += 1;
+        self.active_raster_gen
+            .store(self.raster_generation, Ordering::Relaxed);
+        self.in_flight.clear();
+        self.raster_generation
+    }
+
+    fn schedule_zoom_reraster(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        self.bump_raster_generation();
+        let generation = self.generation;
+        self.zoom_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
+            Timer::after(Duration::from_millis(ZOOM_DEBOUNCE_MS)).await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.backing_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
+                let scale = this.current_effective_scale();
+                this.settled_display_scale = Some(scale);
+                this.settled_scale_key = Some(quantize_scale_key(scale, this.backing_scale));
+                this.zoom_debounce = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reveal_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud_fade_epoch += 1;
+        let epoch = self.hud_fade_epoch;
+        if !self.hud_visible {
+            self.hud_visible = true;
+            cx.notify();
+        }
+        self.hud_hide_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            Timer::after(Duration::from_millis(HUD_FADE_DELAY_MS)).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.hud_fade_epoch == epoch && !this.search_open {
+                    this.hud_visible = false;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn step_page(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        let last = (self.page_sizes.len() - 1) as i64;
+        let next = ((self.current_page as i64) + (delta as i64)).clamp(0, last) as u32;
+        self.current_page = next;
+        self.pinned_scroll_y = Some(None);
+        self.scroll
+            .scroll_to_item_strict(next as usize, ScrollStrategy::Top);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    pub fn apply_command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match cmd {
+            Command::ZoomIn | Command::ZoomOut | Command::ZoomFit | Command::ZoomActual => {
+                if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+                    return;
+                }
+                let old_scale = self.current_effective_scale();
+                match cmd {
+                    Command::ZoomIn => self.zoom.zoom_in(old_scale),
+                    Command::ZoomOut => self.zoom.zoom_out(old_scale),
+                    Command::ZoomFit => self.zoom.reset_fit(),
+                    Command::ZoomActual => self.zoom.set_actual_size(),
+                    _ => unreachable!(),
+                }
+                let new_scale = self.current_effective_scale();
+                let anchor_y = px_f64(self.viewport_bounds.size.height).max(1.0) * 0.5;
+                self.adjust_scroll_for_scale_change(old_scale, new_scale, anchor_y);
+                self.schedule_zoom_reraster(window, cx);
+                self.reveal_hud(window, cx);
+                cx.notify();
+            }
+            Command::NextPage => self.step_page(1, window, cx),
+            Command::PreviousPage => self.step_page(-1, window, cx),
+            Command::FindInPdf => self.open_search(window, cx),
+            Command::FindNext => self.cycle_search(true, cx),
+            Command::FindPrevious => self.cycle_search(false, cx),
+            Command::CloseFind => self.close_search(window, cx),
+            _ => {}
+        }
+    }
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.error.is_some() {
+            return;
+        }
+        self.search_open = true;
+        self.hud_visible = true;
+        let input = self.search_input.clone();
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let query = self.search_input.read(cx).value().to_string();
+        if !query.is_empty() && self.search_matches.is_empty() && !self.searching {
+            self.on_search_query_changed(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_open && self.search_matches.is_empty() {
+            return;
+        }
+        self.search_open = false;
+        self.searching = false;
+        self.search_generation += 1;
+        self.active_search_gen
+            .store(self.search_generation, Ordering::Relaxed);
+        self.search_matches.clear();
+        self.matches_by_page.clear();
+        self.active_match = None;
+        window.focus(&self.focus);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    fn cycle_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let total = self.search_matches.len();
+        if total == 0 {
+            return;
+        }
+        let next = match self.active_match {
+            Some(idx) if forward => (idx + 1) % total,
+            Some(idx) => (idx + total - 1) % total,
+            None => 0,
+        };
+        self.active_match = Some(next);
+        let page = self.search_matches[next].page;
+        self.current_page = page;
+        self.pinned_scroll_y = Some(None);
+        self.scroll
+            .scroll_to_item_strict(page as usize, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    fn on_search_query_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_generation += 1;
+        let search_gen = self.search_generation;
+        self.active_search_gen.store(search_gen, Ordering::Relaxed);
+        self.search_matches.clear();
+        self.matches_by_page.clear();
+        self.active_match = None;
+
+        let query = self.search_input.read(cx).value().to_string();
+        if query.is_empty() {
+            self.searching = false;
+            cx.notify();
+            return;
+        }
+        let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
+            self.searching = false;
+            cx.notify();
+            return;
+        };
+
+        self.searching = true;
+        cx.notify();
+
+        let generation = self.generation;
+        let doc_id = doc.id;
+        let active_gen = self.active_search_gen.clone();
+        let work = cx.background_executor().spawn(async move {
+            let (tx, rx) = oneshot::channel();
+            if worker
+                .tx
+                .send(WorkerReq::Search {
+                    doc_id,
+                    query,
+                    expected_gen: search_gen,
+                    active_gen,
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return None;
+            }
+            rx.await.ok().flatten()
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let outcome = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.generation != generation
+                    || this.search_generation != search_gen
+                    || !this.search_open
+                {
+                    return;
+                }
+                this.searching = false;
+                if let Some(matches) = outcome {
+                    let mut by_page: HashMap<u32, Vec<(usize, NormalizedRect)>> = HashMap::new();
+                    for (idx, m) in matches.iter().enumerate() {
+                        let entry = by_page.entry(m.page).or_default();
+                        for &rect in &m.rects {
+                            entry.push((idx, rect));
+                        }
+                    }
+                    let first_idx = if matches.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            matches
+                                .iter()
+                                .position(|m| m.page >= this.current_page)
+                                .unwrap_or(0),
+                        )
+                    };
+                    this.matches_by_page = by_page;
+                    this.search_matches = matches;
+                    this.active_match = first_idx;
+                    if let Some(idx) = first_idx {
+                        let target_page = this.search_matches[idx].page;
+                        this.current_page = target_page;
+                        this.pinned_scroll_y = Some(None);
+                        this.scroll
+                            .scroll_to_item_strict(target_page as usize, ScrollStrategy::Center);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        self.probed = false;
+        self.error = None;
+        self.zoom_debounce = None;
+        self.settled_scale_key = None;
+        self.settled_display_scale = None;
+        self.bump_raster_generation();
+        self.doc = None;
+
+        // Clear search highlights on reload per design; if search bar was open, close & reset cleanly.
+        self.searching = false;
+        self.search_generation += 1;
+        self.active_search_gen
+            .store(self.search_generation, Ordering::Relaxed);
+        self.search_matches.clear();
+        self.matches_by_page.clear();
+        self.active_match = None;
+        if self.search_open {
+            self.search_open = false;
+            self.search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            window.focus(&self.focus);
+        }
+
+        for img in self.page_cache.clear() {
+            cx.drop_image(img, Some(window));
+        }
+
+        let path = self.path.clone();
+        let doc_id = NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed);
+        let work = cx.background_executor().spawn(async move {
+            let worker = match ensure_engine() {
+                Ok(worker) => worker,
+                Err(reason) => {
+                    let meta = fs::metadata(&path).ok();
+                    let file_size = meta.as_ref().map_or(0, fs::Metadata::len);
+                    let stamp = meta.and_then(|m| Some((m.modified().ok()?, file_size)));
+                    return (
+                        None,
+                        OpenOutcome {
+                            stamp,
+                            file_size,
+                            result: Err(reason),
+                        },
+                    );
+                }
+            };
+            let handle = Arc::new(PdfDocHandle {
+                id: doc_id,
+                tx: worker.tx.clone(),
+            });
+            let (tx, rx) = oneshot::channel();
+            if worker
+                .tx
+                .send(WorkerReq::Open {
+                    doc_id,
+                    path,
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return (
+                    None,
+                    OpenOutcome {
+                        stamp: None,
+                        file_size: 0,
+                        result: Err("PDF worker unavailable".to_owned()),
+                    },
+                );
+            }
+            match rx.await {
+                Ok(outcome) => (Some((worker, handle)), outcome),
+                Err(_) => (
+                    None,
+                    OpenOutcome {
+                        stamp: None,
+                        file_size: 0,
+                        result: Err("PDF worker disconnected".to_owned()),
+                    },
+                ),
+            }
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (handles, outcome) = work.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.backing_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
+                this.observed_stamp = Some(outcome.stamp);
+                this.file_size = outcome.file_size;
+                this.probed = true;
+                match outcome.result {
+                    Ok(opened) => {
+                        if let Some((worker, doc)) = handles {
+                            this.worker = Some(worker);
+                            this.doc = Some(doc);
+                        }
+                        let last_page = (opened.page_sizes.len().saturating_sub(1)) as u32;
+                        let clamped_page = this.current_page.min(last_page);
+                        let need_scroll = this.pending_scroll_page.take().is_some()
+                            || clamped_page != this.current_page;
+                        this.current_page = clamped_page;
+                        this.page_sizes = opened.page_sizes;
+                        this.max_page_width = opened.max_page_width;
+                        this.max_page_height = opened.max_page_height;
+                        this.title = opened.title;
+                        this.author = opened.author;
+                        this.error = None;
+                        if need_scroll {
+                            this.pinned_scroll_y = Some(None);
+                            this.scroll
+                                .scroll_to_item_strict(clamped_page as usize, ScrollStrategy::Top);
+                        }
+                    }
+                    Err(reason) => {
+                        this.doc = None;
+                        this.page_sizes.clear();
+                        this.title = None;
+                        this.author = None;
+                        this.error = Some(reason);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_watcher(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                Timer::after(Duration::from_secs(1)).await;
+                let Ok((path, previous)) =
+                    weak.update(cx, |this, _| (this.path.clone(), this.observed_stamp))
+                else {
+                    break;
+                };
+                let Some(previous) = previous else {
+                    continue;
+                };
+                let disk_path = path.clone();
+                let current_stamp = cx
+                    .background_executor()
+                    .spawn(async move {
+                        fs::metadata(&disk_path)
+                            .ok()
+                            .and_then(|m| Some((m.modified().ok()?, m.len())))
+                    })
+                    .await;
+                if current_stamp == previous {
+                    continue;
+                }
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if this.path == path && this.observed_stamp == Some(previous) {
+                        this.observed_stamp = Some(current_stamp);
+                        this.reload(window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_list_visible_window(
+        &mut self,
+        visible_range: Range<usize>,
+        bounds: Bounds<Pixels>,
+        scroll_offset: Point<Pixels>,
+        item_height: Pixels,
+        item_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width_changed =
+            (px_f64(self.viewport_bounds.size.width) - px_f64(bounds.size.width)).abs() > 0.5;
+        let was_unsized = px_f64(self.viewport_bounds.size.width) <= 1.0;
+        self.viewport_bounds = bounds;
+        self.backing_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
+
+        if item_count == 0 || !self.probed || self.error.is_some() {
+            return;
+        }
+
+        // Update current_page from actual scroll position for HUD and session persistence.
+        let ih = px_f64(item_height);
+        if ih > 0.5 {
+            let raw_y = f32::from(scroll_offset.y);
+            let track_scroll_page = match self.pinned_scroll_y {
+                Some(None) => {
+                    self.pinned_scroll_y = Some(Some(raw_y));
+                    false
+                }
+                Some(Some(pinned_y)) if (pinned_y - raw_y).abs() < 1.0 => false,
+                Some(Some(_)) => {
+                    self.pinned_scroll_y = None;
+                    true
+                }
+                None => true,
+            };
+            if track_scroll_page {
+                let scroll_top = (-px_f64(scroll_offset.y)).max(0.0);
+                let vh = px_f64(bounds.size.height).max(1.0);
+                let probe_y = scroll_top + (ih * 0.35).min(vh * 0.35);
+                let computed = ((probe_y / ih).floor() as usize).min(item_count - 1) as u32;
+                if computed != self.current_page {
+                    self.current_page = computed;
+                    let view = window.current_view();
+                    window.on_next_frame(move |_, cx| {
+                        cx.notify(view);
+                    });
+                }
+            }
+        }
+
+        if px_f64(bounds.size.width) <= 1.0 {
+            return;
+        }
+
+        let current_scale = self.current_effective_scale();
+        let current_key = quantize_scale_key(current_scale, self.backing_scale);
+
+        if self.settled_scale_key.is_none() || was_unsized {
+            self.settled_display_scale = Some(current_scale);
+            self.settled_scale_key = Some(current_key);
+        } else if width_changed && self.zoom.is_fit() && self.settled_scale_key != Some(current_key)
+        {
+            self.schedule_zoom_reraster(window, cx);
+        }
+
+        let (Some(scale_key), Some(raster_display_scale)) =
+            (self.settled_scale_key, self.settled_display_scale)
+        else {
+            return;
+        };
+
+        // Schedule visible pages first, then ±1 neighbors.
+        let start = visible_range.start.saturating_sub(1);
+        let end = (visible_range.end + 1).min(item_count);
+        for page_ix in visible_range
+            .clone()
+            .chain(start..visible_range.start)
+            .chain(visible_range.end..end)
+        {
+            if page_ix >= self.page_sizes.len() {
+                continue;
+            }
+            let key = (page_ix as u32, scale_key);
+            if self.page_cache.contains(key) || self.in_flight.contains(&key) {
+                continue;
+            }
+            self.spawn_page_raster(page_ix as u32, scale_key, raster_display_scale, window, cx);
+        }
+    }
+
+    fn spawn_page_raster(
+        &mut self,
+        page_index: u32,
+        scale_key: u32,
+        display_scale: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
+            return;
+        };
+        let Some(&(page_w, page_h)) = self.page_sizes.get(page_index as usize) else {
+            return;
+        };
+        let (pixel_w, pixel_h) =
+            target_raster_dimensions(page_w, page_h, display_scale, self.backing_scale);
+        let key = (page_index, scale_key);
+        self.in_flight.insert(key);
+
+        let generation = self.generation;
+        let raster_gen = self.raster_generation;
+        let active_gen = self.active_raster_gen.clone();
+        let doc_id = doc.id;
+
+        let work = cx.background_executor().spawn(async move {
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::Raster {
+                    doc_id,
+                    page_index,
+                    pixel_w,
+                    pixel_h,
+                    expected_gen: raster_gen,
+                    active_gen,
+                    reply: tx,
+                })
+                .ok()?;
+            let bitmap = rx.await.ok()?.ok()?;
+            let buf = RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra)?;
+            let render_image = Arc::new(RenderImage::new([Frame::new(buf)]));
+            Some((bitmap.width, bitmap.height, render_image))
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let outcome = work.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.in_flight.remove(&key);
+                if this.generation != generation || this.raster_generation != raster_gen {
+                    if let Some((_, _, image)) = outcome {
+                        cx.drop_image(image, Some(window));
+                    }
+                    return;
+                }
+                if let Some((w, h, image)) = outcome {
+                    let evicted = this.page_cache.insert(key, w, h, image);
+                    for old in evicted {
+                        cx.drop_image(old, Some(window));
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Leave bare scroll/trackpad pan to `uniform_list`; intercept Cmd/Ctrl + wheel for zoom.
+        if !event.modifiers.platform && !event.modifiers.control {
+            return;
+        }
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        let factor = match event.delta {
+            ScrollDelta::Lines(lines) => {
+                let dy = lines.y as f64;
+                if dy.abs() < 1e-4 {
+                    return;
+                }
+                1.15_f64.powf(dy)
+            }
+            ScrollDelta::Pixels(pixels) => {
+                let dy = px_f64(pixels.y);
+                if dy.abs() < 0.05 {
+                    return;
+                }
+                (dy * 0.01).exp()
+            }
+        };
+        let old_scale = self.current_effective_scale();
+        self.zoom.set_scale(old_scale * factor);
+        let new_scale = self.current_effective_scale();
+        let cursor_y = px_f64(event.position.y - self.viewport_bounds.origin.y).max(0.0);
+        self.adjust_scroll_for_scale_change(old_scale, new_scale, cursor_y);
+        self.schedule_zoom_reraster(window, cx);
+        self.reveal_hud(window, cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.probed && self.error.is_none() && !self.page_sizes.is_empty() {
+            self.reveal_hud(window, cx);
+        }
+    }
+
+    fn render_page_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let scale = self.current_effective_scale();
+        let slot_h = self.slot_height_for_scale(scale);
+        let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
+        let row_w = vw.max((self.max_page_width * scale).round() + PAGE_SIDE_PAD_PX);
+
+        let (pw, ph) = self
+            .page_sizes
+            .get(index)
+            .copied()
+            .unwrap_or((612.0, 792.0));
+        let dw = (pw * scale).round().max(1.0);
+        let dh = (ph * scale).round().max(1.0);
+
+        let current_key = quantize_scale_key(scale, self.backing_scale);
+        let page_u32 = index as u32;
+        let cached = self
+            .page_cache
+            .get((page_u32, current_key))
+            .cloned()
+            .or_else(|| self.page_cache.get_fallback(page_u32).cloned());
+
+        let mut card = div()
+            .w(px(dw as f32))
+            .h(px(dh as f32))
+            .relative()
+            .overflow_hidden()
+            .bg(gpui::white())
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_sm();
+
+        if let Some(render_img) = cached {
+            card = card.child(
+                img(render_img)
+                    .id(("pdf-page-bitmap", (self.generation << 16) | (index as u64)))
+                    .object_fit(ObjectFit::Fill)
+                    .size_full(),
+            );
+        }
+
+        if let Some(rects) = self.matches_by_page.get(&page_u32) {
+            for &(match_idx, r) in rects {
+                let is_active = self.active_match == Some(match_idx);
+                let fill = if is_active {
+                    gpui::rgba(0xef444466)
+                } else {
+                    gpui::rgba(0xf59e0b55)
+                };
+                let stroke = if is_active {
+                    gpui::rgba(0xdc2626cc)
+                } else {
+                    gpui::rgba(0xd9770688)
+                };
+                let rx = (r.x as f64 * dw) as f32;
+                let ry = (r.y as f64 * dh) as f32;
+                let rw = ((r.w as f64 * dw).max(2.0)) as f32;
+                let rh = ((r.h as f64 * dh).max(2.0)) as f32;
+                card = card.child(
+                    div()
+                        .absolute()
+                        .left(px(rx))
+                        .top(px(ry))
+                        .w(px(rw))
+                        .h(px(rh))
+                        .rounded(px(2.))
+                        .bg(fill)
+                        .border_1()
+                        .border_color(stroke),
+                );
+            }
+        }
+
+        div()
+            .id(("pdf-page-row", index))
+            .w(px(row_w as f32))
+            .h(px(slot_h as f32))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
+            .into_any_element()
+    }
+
+    fn render_hud_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        if (!self.hud_visible && !self.search_open)
+            || !self.probed
+            || self.error.is_some()
+            || self.page_sizes.is_empty()
+        {
+            return div().into_any_element();
+        }
+
+        let total_pages = self.page_sizes.len();
+        let page_num = (self.current_page as usize + 1).min(total_pages);
+        let at_first = page_num <= 1;
+        let at_last = page_num >= total_pages;
+        let run_prev = self.workspace_run.clone();
+        let run_next = self.workspace_run.clone();
+
+        let mut pill = div()
+            .id("pdf-hud-pill")
+            .occlude()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_md()
+            .text_size(px(12.))
+            .child(
+                Button::new("pdf-prev-page")
+                    .xsmall()
+                    .label("‹")
+                    .disabled(at_first)
+                    .on_click(move |_, w, cx| {
+                        if let Some(run) = &run_prev {
+                            run(Command::PreviousPage, w, cx);
+                        }
+                    }),
+            )
+            .child(
+                div()
+                    .text_color(cx.theme().foreground)
+                    .child(format!("page {page_num} / {total_pages}")),
+            )
+            .child(
+                Button::new("pdf-next-page")
+                    .xsmall()
+                    .label("›")
+                    .disabled(at_last)
+                    .on_click(move |_, w, cx| {
+                        if let Some(run) = &run_next {
+                            run(Command::NextPage, w, cx);
+                        }
+                    }),
+            );
+
+        if self.search_open {
+            let query_empty = self.search_input.read(cx).value().is_empty();
+            let count_label = if query_empty {
+                String::new()
+            } else if self.searching {
+                "…".to_owned()
+            } else if self.search_matches.is_empty() {
+                "0/0".to_owned()
+            } else {
+                let idx = self.active_match.map_or(1, |i| i + 1);
+                format!("{idx}/{}", self.search_matches.len())
+            };
+            let has_matches = !self.search_matches.is_empty();
+            let run_find_prev = self.workspace_run.clone();
+            let run_find_next = self.workspace_run.clone();
+            let run_close = self.workspace_run.clone();
+
+            pill = pill
+                .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+                .child(
+                    div()
+                        .key_context("PdfSearch")
+                        .w(px(180.))
+                        .child(Input::new(&self.search_input).xsmall()),
+                )
+                .when(!count_label.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .min_w(px(36.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(count_label),
+                    )
+                })
+                .child(
+                    Button::new("pdf-match-prev")
+                        .xsmall()
+                        .label("‹")
+                        .disabled(!has_matches)
+                        .on_click(move |_, w, cx| {
+                            if let Some(run) = &run_find_prev {
+                                run(Command::FindPrevious, w, cx);
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("pdf-match-next")
+                        .xsmall()
+                        .label("›")
+                        .disabled(!has_matches)
+                        .on_click(move |_, w, cx| {
+                            if let Some(run) = &run_find_next {
+                                run(Command::FindNext, w, cx);
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("pdf-search-close")
+                        .xsmall()
+                        .label("×")
+                        .on_click(move |_, w, cx| {
+                            if let Some(run) = &run_close {
+                                run(Command::CloseFind, w, cx);
+                            }
+                        }),
+                );
+        }
+
+        let animated = pill.with_animation(
+            SharedString::from(format!("pdf-hud-in-{}", self.search_open as u8)),
+            Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+            |el, delta| el.opacity(0.25 + 0.75 * delta),
+        );
+
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(14.))
+            .flex()
+            .justify_center()
+            .child(animated)
+            .into_any_element()
+    }
+
+    fn render_error_card(&self, reason: &str, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let card_bg = cx.theme().muted;
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .max_w(px(420.))
+                    .p_4()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(card_bg)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(name(&self.path)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child("Format: PDF"),
+                    )
+                    .child(div().text_color(cx.theme().danger).child(reason.to_owned()))
+                    .child(
+                        div()
+                            .mt_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("pdf-retry")
+                                    .small()
+                                    .label("Retry")
+                                    .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
+                            )
+                            .child(
+                                Button::new("pdf-reveal")
+                                    .small()
+                                    .label("Reveal in Finder")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        large_file::reveal_in_finder(&this.path);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Focusable for PdfView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for PdfView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let run_cb = self.workspace_run.clone();
+        let path_for_menu = self.path.clone();
+        let context_menu =
+            move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
+                for (label, cmd) in [
+                    ("Zoom In", Command::ZoomIn),
+                    ("Zoom Out", Command::ZoomOut),
+                    ("Zoom to Fit", Command::ZoomFit),
+                    ("Actual Size (100%)", Command::ZoomActual),
+                ] {
+                    let run_cb = run_cb.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(super::commands::shortcut_label(label, cmd, w))
+                            .on_click(move |_, w, cx| {
+                                if let Some(run) = &run_cb {
+                                    run(cmd, w, cx);
+                                }
+                            }),
+                    );
+                }
+                menu = menu.separator();
+                for (label, cmd) in [
+                    ("Next Page", Command::NextPage),
+                    ("Previous Page", Command::PreviousPage),
+                ] {
+                    let run_cb = run_cb.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(super::commands::shortcut_label(label, cmd, w))
+                            .on_click(move |_, w, cx| {
+                                if let Some(run) = &run_cb {
+                                    run(cmd, w, cx);
+                                }
+                            }),
+                    );
+                }
+                let reveal_path = path_for_menu.clone();
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
+                            large_file::reveal_in_finder(&reveal_path);
+                        }),
+                    )
+            };
+
+        let content: AnyElement = if let Some(reason) = self.error.clone() {
+            self.render_error_card(&reason, cx)
+        } else if !self.probed || self.page_sizes.is_empty() {
+            div().size_full().into_any_element()
+        } else {
+            let count = self.page_sizes.len();
+            let weak = cx.weak_entity();
+            uniform_list(
+                ("pdf-pages-list", self.generation),
+                count,
+                cx.processor(|this, range: Range<usize>, _, cx| {
+                    range
+                        .filter(|i| *i < this.page_sizes.len())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|i| this.render_page_row(i, cx))
+                        .collect()
+                }),
+            )
+            .track_scroll(self.scroll.clone())
+            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+            .with_decoration(VisibilityTracker { weak })
+            .size_full()
+            .into_any_element()
+        };
+
+        let surface = div()
+            .id("pdf-viewer-surface")
+            .key_context("PdfViewer")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(cx.theme().muted)
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .child(content)
+            .child(self.render_hud_overlay(cx));
+
+        div()
+            .id("pdf-viewer-menu")
+            .size_full()
+            .child(surface.context_menu(context_menu))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn lru_cache_tracks_bgra_bytes_promotes_recency_and_evicts_oldest() {
+        // Budget fits two 10x10 BGRA pages (2 * 400 = 800 bytes), not three (1200 bytes).
+        let mut cache: PageBitmapLru<&'static str> = PageBitmapLru::new(800);
+        assert!(cache.insert((0, 1000), 10, 10, "p0_1x").is_empty());
+        assert_eq!(cache.used_bytes(), 400);
+        assert!(cache.insert((1, 1000), 10, 10, "p1_1x").is_empty());
+        assert_eq!(cache.used_bytes(), 800);
+
+        // Touch page 0 so page 1 becomes least recently used.
+        assert_eq!(cache.get((0, 1000)), Some(&"p0_1x"));
+
+        // Inserting page 2 must evict page 1, keeping page 0.
+        let evicted = cache.insert((2, 1000), 10, 10, "p2_1x");
+        assert_eq!(evicted, vec!["p1_1x"]);
+        assert_eq!(cache.used_bytes(), 800);
+        assert!(cache.contains((0, 1000)));
+        assert!(!cache.contains((1, 1000)));
+        assert!(cache.contains((2, 1000)));
+
+        // Fallback returns old-scale bitmap for page 0 during zoom debounce.
+        assert_eq!(cache.get_fallback(0), Some(&"p0_1x"));
+
+        // Replacing same key updates value and byte total without double-counting.
+        let replaced = cache.insert((2, 1000), 5, 10, "p2_small");
+        assert_eq!(replaced, vec!["p2_1x"]);
+        assert_eq!(cache.used_bytes(), 400 + 200);
+
+        let cleared = cache.clear();
+        assert_eq!(cleared.len(), 2);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn dylib_candidate_order_matches_spec() {
+        let candidates = candidate_pdfium_paths(
+            Some(Path::new("/custom/override/libpdfium.dylib")),
+            Some(Path::new(
+                "/Applications/Omni Pane.app/Contents/MacOS/omni-pane",
+            )),
+            Some(Path::new("/workspace/omni-pane")),
+        );
+        assert_eq!(
+            candidates[0],
+            PathBuf::from("/custom/override/libpdfium.dylib")
+        );
+        assert_eq!(
+            candidates[1],
+            PathBuf::from(
+                "/Applications/Omni Pane.app/Contents/MacOS/../Frameworks/libpdfium.dylib"
+            )
+        );
+        assert_eq!(
+            candidates[2],
+            PathBuf::from("/Applications/Omni Pane.app/Contents/MacOS/libpdfium.dylib")
+        );
+        assert!(candidates.contains(&PathBuf::from(
+            "/workspace/omni-pane/target/pdfium/libpdfium.dylib"
+        )));
+
+        let err = bind_pdfium_from_candidates(&[PathBuf::from("/nonexistent/libpdfium.dylib")]);
+        assert_eq!(err.err().as_deref(), Some("PDF engine not found"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn raster_dimensions_cap_oversized_zoom_within_budget() {
+        let (w, h) = target_raster_dimensions(612.0, 792.0, 1.0, 2.0);
+        assert_eq!((w, h), (1224, 1584));
+
+        let (big_w, big_h) = target_raster_dimensions(612.0, 792.0, 8.0, 2.0);
+        assert!(big_w <= MAX_PAGE_BITMAP_DIM);
+        assert!(big_h <= MAX_PAGE_BITMAP_DIM);
+        assert!((big_w as usize) * (big_h as usize) * 4 <= MAX_PAGE_BITMAP_BYTES);
+    }
+
+    fn build_searchable_test_pdf(page_texts: &[&str]) -> Vec<u8> {
+        let mut objects: Vec<String> = Vec::new();
+        // 1: Catalog, 2: Pages, 3: Font (Helvetica), 4: Info
+        objects.push("<< /Type /Catalog /Pages 2 0 R >>".into());
+        let page_count = page_texts.len();
+        let mut kids = Vec::new();
+        for i in 0..page_count {
+            kids.push(format!("{} 0 R", 5 + i * 2));
+        }
+        objects.push(format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            page_count
+        ));
+        objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
+        objects.push("<< /Title (Omni Test Spec) /Author (Omni Author) >>".into());
+
+        for (i, text) in page_texts.iter().enumerate() {
+            let page_obj_num = 5 + i * 2;
+            let content_obj_num = page_obj_num + 1;
+            let stream = format!("BT /F1 24 Tf 72 720 Td ({text}) Tj ET");
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_num} 0 R >>"
+            ));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{stream}\nendstream",
+                stream.len()
+            ));
+        }
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize];
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for &off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_opens_rasters_searches_and_rejects_corrupt_pdfs_when_engine_present() {
+        let Ok(worker) = ensure_engine() else {
+            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-worker-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid_path = dir.join("searchable.pdf");
+        fs::write(
+            &valid_path,
+            build_searchable_test_pdf(&[
+                "alpha beta gamma",
+                "second page needle alpha",
+                "third page omega gamma",
+            ]),
+        )
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9001,
+                path: valid_path,
+                reply: tx,
+            })
+            .unwrap();
+        let outcome = smol::block_on(rx).unwrap();
+        let opened = outcome.result.expect("valid PDF should open");
+        assert_eq!(opened.page_sizes.len(), 3);
+        assert_eq!(opened.page_sizes[0], (612.0, 792.0));
+        assert_eq!(opened.title.as_deref(), Some("Omni Test Spec"));
+        assert_eq!(opened.author.as_deref(), Some("Omni Author"));
+
+        // Raster page 0 on demand.
+        let active_gen = Arc::new(AtomicU64::new(1));
+        let (rtx, rrx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Raster {
+                doc_id: 9001,
+                page_index: 0,
+                pixel_w: 306,
+                pixel_h: 396,
+                expected_gen: 1,
+                active_gen: active_gen.clone(),
+                reply: rtx,
+            })
+            .unwrap();
+        let bitmap = smol::block_on(rrx).unwrap().expect("page 0 should raster");
+        assert_eq!((bitmap.width, bitmap.height), (306, 396));
+        assert_eq!(bitmap.bgra.len(), 306 * 396 * 4);
+
+        // Search across all 3 pages and verify match pages and normalized highlight rects.
+        let (stx, srx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Search {
+                doc_id: 9001,
+                query: "gamma".into(),
+                expected_gen: 1,
+                active_gen,
+                reply: stx,
+            })
+            .unwrap();
+        let matches = smol::block_on(srx)
+            .unwrap()
+            .expect("search should complete");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].page, 0);
+        assert_eq!(matches[1].page, 2);
+        for m in &matches {
+            assert!(!m.rects.is_empty());
+            for r in &m.rects {
+                assert!(r.x >= 0.0 && r.x <= 1.0 && r.w > 0.0);
+                assert!(r.y >= 0.0 && r.y <= 1.0 && r.h > 0.0);
+            }
+        }
+
+        worker.tx.send(WorkerReq::Close { doc_id: 9001 }).unwrap();
+
+        // Corrupt PDF returns a clean error string.
+        let corrupt_path = dir.join("corrupt.pdf");
+        fs::write(&corrupt_path, b"%PDF-1.4\nnot a valid xref").unwrap();
+        let (ctx_tx, ctx_rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9002,
+                path: corrupt_path,
+                reply: ctx_tx,
+            })
+            .unwrap();
+        let corrupt_outcome = smol::block_on(ctx_rx).unwrap();
+        assert!(corrupt_outcome.result.is_err());
+
+        // Encrypted PDF (Standard security handler /Encrypt dictionary) -> explicit v1 error reason.
+        let encrypted_path = dir.join("encrypted.pdf");
+        let mut enc_pdf = Vec::new();
+        enc_pdf.extend_from_slice(b"%PDF-1.4\n");
+        let o1 = enc_pdf.len();
+        enc_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let o2 = enc_pdf.len();
+        enc_pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let o3 = enc_pdf.len();
+        enc_pdf.extend_from_slice(
+            b"3 0 obj\n<< /Filter /Standard /V 1 /R 2 /O <000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F> /U <000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F> /P -4 >>\nendobj\n",
+        );
+        let xref = enc_pdf.len();
+        enc_pdf.extend_from_slice(
+            format!(
+                "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Encrypt 3 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        fs::write(&encrypted_path, enc_pdf).unwrap();
+        let (etx, erx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9003,
+                path: encrypted_path,
+                reply: etx,
+            })
+            .unwrap();
+        let enc_outcome = smol::block_on(erx).unwrap();
+        assert_eq!(
+            enc_outcome.result.err().as_deref(),
+            Some("Encrypted PDFs are not supported yet")
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

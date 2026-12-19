@@ -40,6 +40,12 @@ pub(super) enum Command {
     PanDown,
     PanLeft,
     PanRight,
+    NextPage,
+    PreviousPage,
+    FindInPdf,
+    FindNext,
+    FindPrevious,
+    CloseFind,
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Action)]
 #[action(namespace = omni, no_json)]
@@ -96,6 +102,33 @@ fn image_viewer_bindings() -> [(&'static str, Command); 10] {
         ("right", Command::PanRight),
     ]
 }
+fn pdf_viewer_bindings() -> [(&'static str, Command, &'static str); 23] {
+    [
+        ("pageup", Command::PreviousPage, "PdfViewer && !Input"),
+        ("left", Command::PreviousPage, "PdfViewer && !Input"),
+        ("pagedown", Command::NextPage, "PdfViewer && !Input"),
+        ("right", Command::NextPage, "PdfViewer && !Input"),
+        ("cmd-shift-=", Command::ZoomIn, "PdfViewer"),
+        ("cmd-=", Command::ZoomIn, "PdfViewer"),
+        ("cmd-+", Command::ZoomIn, "PdfViewer"),
+        ("shift-=", Command::ZoomIn, "PdfViewer && !Input"),
+        ("=", Command::ZoomIn, "PdfViewer && !Input"),
+        ("+", Command::ZoomIn, "PdfViewer && !Input"),
+        ("cmd--", Command::ZoomOut, "PdfViewer"),
+        ("-", Command::ZoomOut, "PdfViewer && !Input"),
+        ("cmd-0", Command::ZoomFit, "PdfViewer"),
+        ("cmd-1", Command::ZoomActual, "PdfViewer"),
+        ("cmd-f", Command::FindInPdf, "PdfViewer"),
+        ("enter", Command::FindNext, "PdfViewer && !Input"),
+        ("cmd-g", Command::FindNext, "PdfViewer"),
+        ("shift-enter", Command::FindPrevious, "PdfViewer && !Input"),
+        ("cmd-shift-g", Command::FindPrevious, "PdfViewer"),
+        ("escape", Command::CloseFind, "PdfViewer"),
+        ("enter", Command::FindNext, "PdfSearch > Input"),
+        ("shift-enter", Command::FindPrevious, "PdfSearch > Input"),
+        ("escape", Command::CloseFind, "PdfSearch > Input"),
+    ]
+}
 pub(super) fn install(cx: &mut App) {
     let shortcuts = &cx.global::<Preferences>().0.shortcuts;
     let mut new_defaults = Vec::new();
@@ -120,11 +153,15 @@ pub(super) fn install(cx: &mut App) {
     let viewer_bindings = image_viewer_bindings()
         .into_iter()
         .map(|(key, command)| KeyBinding::new(key, Run { command }, Some("ImageViewer")));
+    let pdf_bindings = pdf_viewer_bindings()
+        .into_iter()
+        .map(|(key, command, ctx)| KeyBinding::new(key, Run { command }, Some(ctx)));
     cx.bind_keys(
         new_defaults
             .into_iter()
             .chain(bindings)
-            .chain(viewer_bindings),
+            .chain(viewer_bindings)
+            .chain(pdf_bindings),
     );
     // A hidden Explorer can leave focus on a node absent from the current frame.
     // GPUI then dispatches from the root and reaches only the global Run listener.
@@ -160,6 +197,11 @@ pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> Strin
         .highest_precedence_binding_for_action(&action)
         .or_else(|| {
             KeyContext::parse("ImageViewer")
+                .ok()
+                .and_then(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx))
+        })
+        .or_else(|| {
+            KeyContext::parse("PdfViewer")
                 .ok()
                 .and_then(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx))
         })
@@ -394,12 +436,23 @@ impl Workspace {
             | Command::PanUp
             | Command::PanDown
             | Command::PanLeft
-            | Command::PanRight => {
-                if let Some(View::Image(view)) = self.views.get(&self.state.current()) {
+            | Command::PanRight
+            | Command::NextPage
+            | Command::PreviousPage
+            | Command::FindInPdf
+            | Command::FindNext
+            | Command::FindPrevious
+            | Command::CloseFind => match self.views.get(&self.state.current()) {
+                Some(View::Image(view)) => {
                     let view = view.clone();
                     view.update(cx, |view, cx| view.apply_command(cmd, cx));
                 }
-            }
+                Some(View::Pdf(view)) => {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
+                }
+                _ => {}
+            },
         }
     }
     fn update_preferences(&mut self, settings: Settings, cx: &mut Context<Self>) {
@@ -778,6 +831,11 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
         ("Pan Image Down", PanDown),
         ("Pan Image Left", PanLeft),
         ("Pan Image Right", PanRight),
+        ("Next Page", NextPage),
+        ("Previous Page", PreviousPage),
+        ("Find in PDF", FindInPdf),
+        ("Find Next Match", FindNext),
+        ("Find Previous Match", FindPrevious),
     ];
     let query = query.to_lowercase();
     commands
@@ -809,6 +867,90 @@ mod tests {
             palette_matches("actual")
                 .iter()
                 .any(|(_, cmd)| *cmd == Command::ZoomActual)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn pdf_viewer_keybindings_and_search_input_precedence_work() {
+        #[derive(Clone, Debug, PartialEq, Action)]
+        #[action(namespace = test_input, no_json)]
+        struct DummyInputAction(&'static str);
+
+        let mut keymap = Keymap::default();
+        // Simulate gpui-component's Input bindings installed before app commands.
+        keymap.add_bindings([
+            KeyBinding::new("left", DummyInputAction("left"), Some("Input")),
+            KeyBinding::new("right", DummyInputAction("right"), Some("Input")),
+            KeyBinding::new("enter", DummyInputAction("enter"), Some("Input")),
+            KeyBinding::new("escape", DummyInputAction("escape"), Some("Input")),
+        ]);
+        for (key, command, ctx) in pdf_viewer_bindings() {
+            assert!(valid_shortcut(key), "invalid pdf shortcut: {key}");
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, Some(ctx))]);
+        }
+
+        let pdf_ctx = vec![KeyContext::parse("PdfViewer").unwrap()];
+        let (left_b, _) = keymap.bindings_for_input(&[Keystroke::parse("left").unwrap()], &pdf_ctx);
+        assert!(left_b[0].action().partial_eq(&Run {
+            command: Command::PreviousPage
+        }));
+        let (right_b, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("right").unwrap()], &pdf_ctx);
+        assert!(right_b[0].action().partial_eq(&Run {
+            command: Command::NextPage
+        }));
+        let (find_b, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("cmd-f").unwrap()], &pdf_ctx);
+        assert!(find_b[0].action().partial_eq(&Run {
+            command: Command::FindInPdf
+        }));
+
+        // Inside the PDF search Input: +/- and left/right stay with Input, while Enter,
+        // Shift-Enter, and Escape route to FindNext, FindPrevious, and CloseFind.
+        let search_ctx = vec![
+            KeyContext::parse("PdfViewer").unwrap(),
+            KeyContext::parse("PdfSearch").unwrap(),
+            KeyContext::parse("Input").unwrap(),
+        ];
+        let (minus_in_search, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("-").unwrap()], &search_ctx);
+        assert!(minus_in_search.is_empty());
+
+        let (left_in_search, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("left").unwrap()], &search_ctx);
+        assert!(
+            left_in_search[0]
+                .action()
+                .partial_eq(&DummyInputAction("left"))
+        );
+
+        let (enter_in_search, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("enter").unwrap()], &search_ctx);
+        assert!(enter_in_search[0].action().partial_eq(&Run {
+            command: Command::FindNext
+        }));
+
+        let (shift_enter_in_search, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("shift-enter").unwrap()], &search_ctx);
+        assert!(shift_enter_in_search[0].action().partial_eq(&Run {
+            command: Command::FindPrevious
+        }));
+
+        let (esc_in_search, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("escape").unwrap()], &search_ctx);
+        assert!(esc_in_search[0].action().partial_eq(&Run {
+            command: Command::CloseFind
+        }));
+
+        assert!(
+            palette_matches("nextpage")
+                .iter()
+                .any(|(_, cmd)| *cmd == Command::NextPage)
+        );
+        assert!(
+            palette_matches("findpdf")
+                .iter()
+                .any(|(_, cmd)| *cmd == Command::FindInPdf)
         );
     }
 }

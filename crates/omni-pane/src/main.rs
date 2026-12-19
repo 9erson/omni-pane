@@ -5,6 +5,7 @@ mod drag;
 mod editor;
 mod files;
 mod large_file;
+mod pdf;
 mod terminal;
 mod ui;
 mod viewer;
@@ -20,6 +21,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 use omni_core::{Document, Id, Layout, MediaState, Pane, Resource, Session, Settings, Store, Tab};
+use pdf::PdfView;
 use std::{
     collections::HashMap,
     fs,
@@ -54,6 +56,7 @@ fn name(path: &Path) -> String {
 enum View {
     Large(Entity<large_file::LargeFile>),
     Image(Entity<ImageView>),
+    Pdf(Entity<PdfView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),

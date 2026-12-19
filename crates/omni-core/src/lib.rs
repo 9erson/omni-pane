@@ -573,6 +573,49 @@ dark_theme = "one-dark-pro"
             },
         };
         assert!(session.validate().is_err());
+
+        // PDF media tabs validate stale paths and large page indices, and forward-compat defaults.
+        session.tabs.get_mut(&tab_id).unwrap().resource = Resource::Media {
+            path: PathBuf::from("/nonexistent/stale/paper.pdf"),
+            state: MediaState::Pdf {
+                zoom: ZoomState {
+                    scale: Some(1.5),
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                },
+                page: 420,
+            },
+        };
+        session.validate()?;
+        db.save(row_id, &session)?;
+        assert_eq!(db.load()?, vec![(row_id, session.clone())]);
+
+        let minimal_pdf: Resource =
+            serde_json::from_str(r#"{"Media":{"path":"/tmp/doc.pdf","state":{"kind":"pdf"}}}"#)?;
+        assert_eq!(
+            minimal_pdf,
+            Resource::Media {
+                path: PathBuf::from("/tmp/doc.pdf"),
+                state: MediaState::Pdf {
+                    zoom: ZoomState::default(),
+                    page: 0,
+                },
+            }
+        );
+
+        // Reject invalid zoom inside MediaState::Pdf as well.
+        session.tabs.get_mut(&tab_id).unwrap().resource = Resource::Media {
+            path: PathBuf::from("/tmp/doc.pdf"),
+            state: MediaState::Pdf {
+                zoom: ZoomState {
+                    scale: Some(0.01),
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                },
+                page: 3,
+            },
+        };
+        assert!(session.validate().is_err());
         Ok(())
     }
 }

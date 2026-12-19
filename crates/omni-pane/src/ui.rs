@@ -118,6 +118,7 @@ impl Workspace {
             Some(View::Terminal(view)) => view.clone().into_any_element(),
             Some(View::Browser(view)) => view.clone().into_any_element(),
             Some(View::Image(view)) => view.clone().into_any_element(),
+            Some(View::Pdf(view)) => view.clone().into_any_element(),
             Some(View::Large(view)) => view.clone().into_any_element(),
             Some(View::Error(error)) => div().p_4().child(error.clone()).into_any_element(),
             None => div().into_any_element(),
@@ -297,6 +298,7 @@ impl Render for Workspace {
                 Some(View::Browser(view)) => view.read(cx).metadata(),
                 Some(View::Terminal(view)) => view.read(cx).metadata(),
                 Some(View::Image(view)) => view.read(cx).metadata(),
+                Some(View::Pdf(view)) => view.read(cx).metadata(),
                 Some(View::Large(view)) => view.read(cx).metadata(),
                 _ => Vec::new(),
             }

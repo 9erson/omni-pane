@@ -9,6 +9,7 @@ pub const ZOOM_STEP: f64 = 1.25;
 #[serde(rename_all = "kebab-case")]
 pub enum ViewerKind {
     Image,
+    Pdf,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +72,22 @@ impl ZoomState {
         match self.scale {
             Some(scale) => Self::clamp_scale(scale),
             None => Self::fit_scale(image_w, image_h, view_w, view_h),
+        }
+    }
+
+    /// Shrink-to-fit-width scale factor (used by continuous-scroll PDF pages),
+    /// never upscaling past 1.0 (100%).
+    pub fn fit_width_scale(content_w: f64, view_w: f64) -> f64 {
+        if content_w <= 0.0 || view_w <= 0.0 || !content_w.is_finite() || !view_w.is_finite() {
+            return 1.0;
+        }
+        (view_w / content_w).min(1.0)
+    }
+
+    pub fn effective_width_scale(&self, content_w: f64, view_w: f64) -> f64 {
+        match self.scale {
+            Some(scale) => Self::clamp_scale(scale),
+            None => Self::fit_width_scale(content_w, view_w),
         }
     }
 
@@ -201,6 +218,12 @@ pub enum MediaState {
         #[serde(default)]
         zoom: ZoomState,
     },
+    Pdf {
+        #[serde(default)]
+        zoom: ZoomState,
+        #[serde(default)]
+        page: u32,
+    },
 }
 
 impl Default for MediaState {
@@ -217,18 +240,23 @@ impl MediaState {
             ViewerKind::Image => Self::Image {
                 zoom: ZoomState::default(),
             },
+            ViewerKind::Pdf => Self::Pdf {
+                zoom: ZoomState::default(),
+                page: 0,
+            },
         }
     }
 
     pub fn kind(&self) -> ViewerKind {
         match self {
             Self::Image { .. } => ViewerKind::Image,
+            Self::Pdf { .. } => ViewerKind::Pdf,
         }
     }
 
     pub fn is_valid(&self) -> bool {
         match self {
-            Self::Image { zoom } => zoom.is_valid(),
+            Self::Image { zoom } | Self::Pdf { zoom, .. } => zoom.is_valid(),
         }
     }
 }
@@ -278,24 +306,56 @@ pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Optio
     }
 }
 
-pub fn detect_image_format(path: &Path) -> Option<&'static str> {
+fn is_pdf_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+fn read_magic_head(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     let meta = std::fs::metadata(path).ok();
     if meta.as_ref().is_some_and(|m| m.is_dir()) {
-        return None;
+        return Err(());
     }
-    let head = if meta.as_ref().is_some_and(|m| m.is_file()) {
-        let mut file = File::open(path).ok()?;
+    if meta.as_ref().is_some_and(|m| m.is_file()) {
+        let mut file = File::open(path).map_err(|_| ())?;
         let mut buf = Vec::with_capacity(512);
         let _ = (&mut file).take(512).read_to_end(&mut buf);
-        Some(buf)
+        Ok(Some(buf))
     } else {
-        None
-    };
+        Ok(None)
+    }
+}
+
+pub fn detect_image_format(path: &Path) -> Option<&'static str> {
+    let head = read_magic_head(path).ok()?;
     detect_image_format_from_bytes(path, head.as_deref())
 }
 
+/// Classify a viewer kind (image vs PDF) using `infer` magic-byte sniffing first
+/// so content overrides misnamed extensions, falling back to extension when bytes
+/// are unavailable or unrecognized (so corrupt/missing files open their error card).
+pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<ViewerKind> {
+    let ext_kind = if is_pdf_extension(path) {
+        Some(ViewerKind::Pdf)
+    } else if format_from_extension(path).is_some() {
+        Some(ViewerKind::Image)
+    } else {
+        None
+    };
+    let Some(buf) = head else {
+        return ext_kind;
+    };
+    match infer::get(buf) {
+        Some(ty) if ty.mime_type() == "application/pdf" => Some(ViewerKind::Pdf),
+        Some(_) => detect_image_format_from_bytes(path, Some(buf)).map(|_| ViewerKind::Image),
+        None => ext_kind,
+    }
+}
+
 pub fn detect_kind(path: &Path) -> Option<ViewerKind> {
-    detect_image_format(path).map(|_| ViewerKind::Image)
+    let head = read_magic_head(path).ok()?;
+    detect_kind_from_bytes(path, head.as_deref())
 }
 
 #[cfg(test)]
@@ -408,7 +468,24 @@ mod tests {
 
         let pdf_as_png = dir.join("not-png.png");
         std::fs::write(&pdf_as_png, PDF_HEAD).unwrap();
-        assert_eq!(detect_kind(&pdf_as_png), None);
+        assert_eq!(detect_image_format(&pdf_as_png), None);
+        assert_eq!(detect_kind(&pdf_as_png), Some(ViewerKind::Pdf));
+
+        let png_as_pdf = dir.join("not-pdf.pdf");
+        std::fs::write(&png_as_pdf, PNG_HEAD).unwrap();
+        assert_eq!(detect_kind(&png_as_pdf), Some(ViewerKind::Image));
+
+        let real_pdf = dir.join("manual.PDF");
+        std::fs::write(&real_pdf, PDF_HEAD).unwrap();
+        assert_eq!(detect_kind(&real_pdf), Some(ViewerKind::Pdf));
+
+        let corrupt_pdf = dir.join("corrupt.pdf");
+        std::fs::write(&corrupt_pdf, b"broken-pdf-bytes").unwrap();
+        assert_eq!(detect_kind(&corrupt_pdf), Some(ViewerKind::Pdf));
+
+        let heic_as_pdf = dir.join("fake.pdf");
+        std::fs::write(&heic_as_pdf, HEIC_HEAD).unwrap();
+        assert_eq!(detect_kind(&heic_as_pdf), None);
 
         let heic = dir.join("iphone.heic");
         std::fs::write(&heic, HEIC_HEAD).unwrap();
@@ -428,9 +505,72 @@ mod tests {
             detect_kind(&PathBuf::from("/nonexistent/restored.gif")),
             Some(ViewerKind::Image)
         );
+        assert_eq!(
+            detect_kind(&PathBuf::from("/nonexistent/restored.pdf")),
+            Some(ViewerKind::Pdf)
+        );
         assert_eq!(detect_kind(&PathBuf::from("/nonexistent/notes.md")), None);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pdf_detection_fit_width_and_media_state_roundtrip() {
+        // PDF magic wins regardless of extension (.pdf, .png, .txt).
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("paper.pdf"), Some(PDF_HEAD)),
+            Some(ViewerKind::Pdf)
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("misnamed.png"), Some(PDF_HEAD)),
+            Some(ViewerKind::Pdf)
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("notes.txt"), Some(PDF_HEAD)),
+            Some(ViewerKind::Pdf)
+        );
+        // Image magic misnamed .pdf classifies as Image.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("scan.pdf"), Some(JPEG_HEAD)),
+            Some(ViewerKind::Image)
+        );
+        // Corrupt/empty .pdf falls back to Pdf so the PDF viewer shows its error card.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("empty.pdf"), Some(b"")),
+            Some(ViewerKind::Pdf)
+        );
+
+        // Fit-width scale never upscales past 1.0 and shrinks wider pages to viewport width.
+        let z = ZoomState::default();
+        assert_eq!(z.effective_width_scale(612.0, 900.0), 1.0);
+        assert!((z.effective_width_scale(800.0, 600.0) - 0.75).abs() < 1e-9);
+        assert_eq!(ZoomState::fit_width_scale(0.0, 600.0), 1.0);
+
+        // MediaState::Pdf serde defaults & validation.
+        let default_pdf = MediaState::for_kind(ViewerKind::Pdf);
+        assert_eq!(default_pdf.kind(), ViewerKind::Pdf);
+        assert!(default_pdf.is_valid());
+        assert_eq!(
+            default_pdf,
+            MediaState::Pdf {
+                zoom: ZoomState::default(),
+                page: 0,
+            }
+        );
+
+        let minimal: MediaState = serde_json::from_str(r#"{"kind":"pdf"}"#).unwrap();
+        assert_eq!(minimal, default_pdf);
+
+        let with_stale_page: MediaState =
+            serde_json::from_str(r#"{"kind":"pdf","page":999999}"#).unwrap();
+        assert!(with_stale_page.is_valid());
+        assert_eq!(
+            with_stale_page,
+            MediaState::Pdf {
+                zoom: ZoomState::default(),
+                page: 999999,
+            }
+        );
     }
 
     #[test]
