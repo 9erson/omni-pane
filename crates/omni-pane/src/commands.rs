@@ -61,6 +61,32 @@ pub(super) enum Command {
     ShowJsonTree,
 }
 
+impl Workspace {
+    /// Rewrite a JSON buffer through `transform`, reporting the outcome on the
+    /// transient message surface. A parse failure leaves the buffer untouched.
+    fn rewrite_json(
+        &mut self,
+        doc: Id,
+        text: &str,
+        transform: fn(&str) -> Result<String, (usize, usize)>,
+        done: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        match transform(text) {
+            Ok(rewritten) => {
+                self.rewrite_editor_buffer(doc, rewritten, w, cx);
+                self.message = Some(done.to_owned());
+            }
+            Err((line, column)) => {
+                self.message = Some(format!(
+                    "Invalid JSON at line {line}, column {column}; buffer unchanged"
+                ));
+            }
+        }
+    }
+}
+
 /// Whether a JSON buffer command applies: only when the active tab resolves to
 /// an editor whose document language is JSON. Oversized (paged read-only) and
 /// binary files never open as editors, so they never qualify either.
@@ -541,28 +567,22 @@ impl Workspace {
                             }
                         });
                     }
-                    Command::FormatJson => match omni_core::json::format(&text) {
-                        Ok(formatted) => {
-                            self.rewrite_editor_buffer(doc, formatted, w, cx);
-                            self.message = Some("JSON formatted".to_owned());
-                        }
-                        Err((line, column)) => {
-                            self.message = Some(format!(
-                                "Invalid JSON at line {line}, column {column}; buffer unchanged"
-                            ));
-                        }
-                    },
-                    _ => match omni_core::json::minify(&text) {
-                        Ok(minified) => {
-                            self.rewrite_editor_buffer(doc, minified, w, cx);
-                            self.message = Some("JSON minified".to_owned());
-                        }
-                        Err((line, column)) => {
-                            self.message = Some(format!(
-                                "Invalid JSON at line {line}, column {column}; buffer unchanged"
-                            ));
-                        }
-                    },
+                    Command::FormatJson => self.rewrite_json(
+                        doc,
+                        &text,
+                        omni_core::json::format,
+                        "JSON formatted",
+                        w,
+                        cx,
+                    ),
+                    _ => self.rewrite_json(
+                        doc,
+                        &text,
+                        omni_core::json::minify,
+                        "JSON minified",
+                        w,
+                        cx,
+                    ),
                 }
                 cx.notify();
             }
@@ -594,9 +614,7 @@ impl Workspace {
                             if *p == path
                     )
                 }) {
-                    if !self.state.tabs[&id].preview {
-                        self.state.tabs.get_mut(&id).unwrap().preview = false;
-                    }
+                    self.state.tabs.get_mut(&id).unwrap().preview = false;
                     self.activate(id, w, cx);
                 } else {
                     self.add(

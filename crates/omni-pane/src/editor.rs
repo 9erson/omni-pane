@@ -19,6 +19,21 @@ impl Buffer {
     }
 }
 
+impl Buffer {
+    /// Replace the buffer text, pushing the previous text as one undo entry
+    /// and bounding the undo stack (entry count and total size).
+    fn apply_edit(&mut self, text: String) {
+        self.undo.push(std::mem::replace(&mut self.text, text));
+        self.redo.clear();
+        while self.undo.len() > 1
+            && (self.undo.len() > 100
+                || self.undo.iter().map(String::len).sum::<usize>() > 8 * 1024 * 1024)
+        {
+            self.undo.remove(0);
+        }
+    }
+}
+
 impl Workspace {
     /// The editor language id for the document's current path.
     pub(super) fn editor_language(&self, doc: Id) -> String {
@@ -126,16 +141,7 @@ impl Workspace {
             if buffer.text == text {
                 return;
             }
-            buffer
-                .undo
-                .push(std::mem::replace(&mut buffer.text, text.clone()));
-            buffer.redo.clear();
-            while buffer.undo.len() > 1
-                && (buffer.undo.len() > 100
-                    || buffer.undo.iter().map(String::len).sum::<usize>() > 8 * 1024 * 1024)
-            {
-                buffer.undo.remove(0);
-            }
+            buffer.apply_edit(text.clone());
             if let Some(tab) = this.state.tabs.get_mut(&tab) {
                 tab.preview = false;
             }
@@ -184,16 +190,7 @@ impl Workspace {
         if buffer.text == text {
             return false;
         }
-        buffer
-            .undo
-            .push(std::mem::replace(&mut buffer.text, text.clone()));
-        buffer.redo.clear();
-        while buffer.undo.len() > 1
-            && (buffer.undo.len() > 100
-                || buffer.undo.iter().map(String::len).sum::<usize>() > 8 * 1024 * 1024)
-        {
-            buffer.undo.remove(0);
-        }
+        buffer.apply_edit(text.clone());
         for t in self.state.tabs.values_mut() {
             if t.resource == Resource::Editor(doc) {
                 t.preview = false;
