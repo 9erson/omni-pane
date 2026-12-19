@@ -39,8 +39,10 @@ impl Workspace {
             visible: vec![],
             drag_target: None,
         };
-        cx.observe_window_appearance(w, |_, w, cx| Theme::sync_system_appearance(Some(w), cx))
-            .detach();
+        cx.observe_window_appearance(w, |_, w, cx| {
+            crate::appearance::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
+        })
+        .detach();
         cx.observe_global_in::<Preferences>(w, |this, w, cx| {
             this.settings = cx.global::<Preferences>().0.clone();
             this.apply_editor_settings(w, cx);

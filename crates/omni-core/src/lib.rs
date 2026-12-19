@@ -11,12 +11,42 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LightTheme {
+    #[default]
+    GithubLight,
+    CatppuccinLatte,
+    AtomOneLight,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DarkTheme {
+    #[default]
+    TokyoNight,
+    CatppuccinMocha,
+    OneDarkPro,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub wrap: bool,
     pub line_numbers: bool,
     pub font_size: u8,
+    pub appearance: Appearance,
+    pub light_theme: LightTheme,
+    pub dark_theme: DarkTheme,
     pub shortcuts: BTreeMap<String, String>,
 }
 impl Default for Settings {
@@ -25,6 +55,9 @@ impl Default for Settings {
             wrap: false,
             line_numbers: true,
             font_size: 13,
+            appearance: Appearance::default(),
+            light_theme: LightTheme::default(),
+            dark_theme: DarkTheme::default(),
             shortcuts: BTreeMap::new(),
         }
     }
@@ -403,5 +436,66 @@ mod tests {
         assert_eq!(read_text(&file)?, "two");
         fs::remove_file(file)?;
         Ok(())
+    }
+    #[test]
+    fn settings_preserve_old_defaults() -> Result<()> {
+        let parsed = Settings::parse(
+            r#"
+wrap = true
+line_numbers = false
+font_size = 16
+"#,
+        )?;
+        assert_eq!(
+            parsed,
+            Settings {
+                wrap: true,
+                line_numbers: false,
+                font_size: 16,
+                appearance: Appearance::System,
+                light_theme: LightTheme::GithubLight,
+                dark_theme: DarkTheme::TokyoNight,
+                shortcuts: BTreeMap::new(),
+            }
+        );
+        assert_eq!(Settings::parse("")?, Settings::default());
+        Ok(())
+    }
+    #[test]
+    fn settings_theme_roundtrip() -> Result<()> {
+        let settings = Settings {
+            wrap: true,
+            line_numbers: false,
+            font_size: 15,
+            appearance: Appearance::Dark,
+            light_theme: LightTheme::CatppuccinLatte,
+            dark_theme: DarkTheme::CatppuccinMocha,
+            shortcuts: BTreeMap::from([("save".into(), "cmd-s".into())]),
+        };
+        let encoded = toml::to_string(&settings)?;
+        assert!(encoded.contains("appearance = \"dark\""));
+        assert!(encoded.contains("light_theme = \"catppuccin-latte\""));
+        assert!(encoded.contains("dark_theme = \"catppuccin-mocha\""));
+        assert_eq!(Settings::parse(&encoded)?, settings);
+
+        let atom_and_one = Settings::parse(
+            r#"
+appearance = "light"
+light_theme = "atom-one-light"
+dark_theme = "one-dark-pro"
+"#,
+        )?;
+        assert_eq!(atom_and_one.appearance, Appearance::Light);
+        assert_eq!(atom_and_one.light_theme, LightTheme::AtomOneLight);
+        assert_eq!(atom_and_one.dark_theme, DarkTheme::OneDarkPro);
+        Ok(())
+    }
+    #[test]
+    fn settings_reject_invalid_combinations() {
+        assert!(Settings::parse(r#"light_theme = "tokyo-night""#).is_err());
+        assert!(Settings::parse(r#"dark_theme = "github-light""#).is_err());
+        assert!(Settings::parse(r#"appearance = "midnight""#).is_err());
+        assert!(Settings::parse(r#"font_size = 8"#).is_err());
+        assert!(Settings::parse(r#"unknown_key = true"#).is_err());
     }
 }

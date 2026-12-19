@@ -11,17 +11,7 @@ use gpui_component::{ActiveTheme, Theme};
 use super::Terminal;
 
 pub(super) fn indexed(index: usize, theme: &Theme) -> Hsla {
-    let ansi = if theme.is_dark() {
-        [
-            0x30333a, 0xf07d82, 0x94c99b, 0xe0ba78, 0x83aff3, 0xca9de8, 0x6dc6cb, 0xced3db,
-            0x838891, 0xff989e, 0xb0e8b2, 0xfada95, 0xa7ceff, 0xe9b7ff, 0x95e2e3, 0xffffff,
-        ]
-    } else {
-        [
-            0x24262a, 0xa32e36, 0x287037, 0x875c0f, 0x265ba9, 0x813d99, 0x146f79, 0xb8bbc2,
-            0x6c717c, 0xcf3546, 0x218448, 0xa76d0e, 0x286cd0, 0x9a4ab8, 0x007e86, 0xe5e7eb,
-        ]
-    };
+    let ansi = crate::appearance::terminal_ansi(theme);
     match index {
         0..16 => rgb(ansi[index]).into(),
         16..232 => {

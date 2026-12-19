@@ -1,6 +1,8 @@
 use super::*;
 use serde::Deserialize;
 
+mod appearance;
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub(super) enum Command {
     NewTab,
@@ -362,6 +364,7 @@ impl Workspace {
                             .flex()
                             .flex_col()
                             .gap_2()
+                            .children(appearance::render_appearance_section(settings, &query, cx))
                             .when("wrap".contains(&query), |el| {
                                 el.child(
                                     div()

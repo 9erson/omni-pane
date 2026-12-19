@@ -8,4 +8,4 @@ The explorer and metadata inspector each serve the whole window. Browse multiple
 
 Use ⌘K to search commands by fuzzy match. Keep common actions available from the keyboard and show context commands where they apply. Editing a file in two panes should feel like editing one document. Saving is explicit. Recovery protects drafts without silently overwriting files.
 
-Settings and sessions stay local. No telemetry. Network access for a requested web page belongs to that page. Cloud sync, LSP, converters and plugins are deferred.
+Settings and sessions stay local. Open Settings with `⌘,` to configure local preferences, including appearance (`System` following macOS, `Light`, or `Dark`) and light/dark theme presets. In `System`, Settings shows both light and dark theme rows; in `Light` or `Dark`, it shows only the matching preview row while remembering both selections. Appearance and theme changes apply live across open windows. No telemetry. Network access for a requested web page belongs to that page. Cloud sync, LSP, converters and plugins are deferred.

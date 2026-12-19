@@ -1,3 +1,4 @@
+mod appearance;
 mod browser;
 mod commands;
 mod drag;
@@ -162,6 +163,16 @@ fn main() {
             .and_then(|s| commands::parse_settings(&s).ok())
             .unwrap_or_default();
         cx.set_global(Preferences(settings));
+        let current = cx.global::<Preferences>().0.clone();
+        appearance::apply(&current, cx);
+        cx.observe_global::<Preferences>(|cx| {
+            let settings = cx.global::<Preferences>().0.clone();
+            appearance::apply(&settings, cx);
+            for w in cx.windows() {
+                let _ = w.update(cx, |_, w, _| w.refresh());
+            }
+        })
+        .detach();
         commands::install(cx);
         let paths = std::env::args_os()
             .skip(1)
