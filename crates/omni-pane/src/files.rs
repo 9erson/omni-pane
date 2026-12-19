@@ -1,3 +1,4 @@
+mod git_status;
 mod listing;
 mod operations;
 mod view;
