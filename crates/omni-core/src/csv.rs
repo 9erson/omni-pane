@@ -1,0 +1,279 @@
+//! Pure, GPUI-free delimiter-separated-text parser with RFC 4180 quoting:
+//! text in, rectangular rows of cells out. No UI types, no I/O, no
+//! third-party dependency. Delimiter sniffing is content-driven (comma,
+//! semicolon or tab, counted outside quoted regions), so the same routine
+//! serves CSV and TSV and a semicolon-delimited `.csv` still columns
+//! correctly.
+
+/// The delimiter candidates sniffing counts, in tie-break priority order.
+const CANDIDATES: [char; 3] = [',', ';', '\t'];
+
+/// A sentinel meaning "no delimiter present": every line is one cell.
+const NO_DELIMITER: char = '\u{0}';
+
+/// A parsed table: rectangular rows (padded to the widest row) and the
+/// delimiter the sniffer chose.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CsvTable {
+    pub rows: Vec<Vec<String>>,
+    pub delimiter: char,
+}
+
+/// The parse outcome: a table, or the too-large verdict when the cell count
+/// passes `max_cells` — the same boundary semantics the spreadsheet path
+/// applies (`>` the cap rejects, exactly at the cap is allowed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CsvParse {
+    Table(CsvTable),
+    TooLarge { cells: u64 },
+}
+
+/// Count delimiter candidates outside quoted regions; the most frequent
+/// wins (ties break in [`CANDIDATES`] order). A text containing none of
+/// them parses as a single column.
+fn sniff(text: &str) -> char {
+    let mut counts = [0usize; 3];
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            // A doubled quote is a literal, not a region toggle.
+            if chars.peek() == Some(&'"') {
+                chars.next();
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if !in_quotes && let Some(index) = CANDIDATES.iter().position(|&d| d == c) {
+            counts[index] += 1;
+        }
+    }
+    let mut best = 0usize;
+    for (index, count) in counts.iter().enumerate() {
+        if *count > counts[best] {
+            best = index;
+        }
+    }
+    if counts[best] == 0 {
+        NO_DELIMITER
+    } else {
+        CANDIDATES[best]
+    }
+}
+
+/// Whether `c` terminates a record outside quotes: LF, CRLF or bare CR.
+fn is_record_break(c: char) -> bool {
+    c == '\n' || c == '\r'
+}
+
+/// Parse delimiter-separated text into a rectangular table under the cell
+/// cap. A leading UTF-8 BOM is stripped; CRLF, bare CR and LF all
+/// terminate records; a quoted field may contain delimiters and line
+/// breaks and a doubled quote unescapes to one quote character; rows are
+/// padded to the widest row with empty cells. An empty input yields zero
+/// rows.
+pub fn parse(text: &str, max_cells: u64) -> CsvParse {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let delimiter = sniff(text);
+    let is_delim = |c: char| delimiter != NO_DELIMITER && c == delimiter;
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut cells: u64 = 0;
+    // Field states: unquoted from start, unquoted continuing, inside
+    // quotes, and right after a quote inside quotes.
+    #[derive(PartialEq)]
+    enum St {
+        FieldStart,
+        Field,
+        Quoted,
+        QuoteInQuoted,
+    }
+    let mut st = St::FieldStart;
+
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match st {
+            St::FieldStart | St::Field => {
+                if c == '"' && st == St::FieldStart {
+                    st = St::Quoted;
+                } else if is_delim(c) {
+                    row.push(std::mem::take(&mut field));
+                    cells += 1;
+                    st = St::FieldStart;
+                } else if is_record_break(c) {
+                    row.push(std::mem::take(&mut field));
+                    cells += 1;
+                    rows.push(std::mem::take(&mut row));
+                    // CRLF is one break: swallow the LF after a bare CR.
+                    if c == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    st = St::FieldStart;
+                } else {
+                    field.push(c);
+                    st = St::Field;
+                }
+            }
+            St::Quoted => {
+                if c == '"' {
+                    st = St::QuoteInQuoted;
+                } else {
+                    field.push(c);
+                }
+            }
+            St::QuoteInQuoted => {
+                if c == '"' {
+                    field.push('"');
+                    st = St::Quoted;
+                } else if is_delim(c) {
+                    row.push(std::mem::take(&mut field));
+                    cells += 1;
+                    st = St::FieldStart;
+                } else if is_record_break(c) {
+                    row.push(std::mem::take(&mut field));
+                    cells += 1;
+                    rows.push(std::mem::take(&mut row));
+                    if c == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    st = St::FieldStart;
+                } else {
+                    // Content after the closing quote joins the field.
+                    field.push(c);
+                    st = St::Field;
+                }
+            }
+        }
+        if cells > max_cells {
+            return CsvParse::TooLarge { cells };
+        }
+    }
+    // The final field/record when the text does not end with a break; an
+    // empty trailing field still closes the last row.
+    if st != St::FieldStart || !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        cells += 1;
+        rows.push(row);
+    }
+    if cells > max_cells {
+        return CsvParse::TooLarge { cells };
+    }
+    let widest = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    for r in &mut rows {
+        r.resize(widest, String::new());
+    }
+    CsvParse::Table(CsvTable {
+        rows,
+        delimiter: if delimiter == NO_DELIMITER {
+            ','
+        } else {
+            delimiter
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(text: &str) -> CsvTable {
+        match parse(text, u64::MAX) {
+            CsvParse::Table(t) => t,
+            CsvParse::TooLarge { cells } => panic!("unexpected TooLarge ({cells})"),
+        }
+    }
+
+    #[test]
+    fn comma_semicolon_and_tab_each_win_in_turn() {
+        assert_eq!(table("a,b\nc,d").delimiter, ',');
+        assert_eq!(table("a;b\nc;d").delimiter, ';');
+        assert_eq!(table("a\tb\nc\td").delimiter, '\t');
+        // A semicolon-heavy file still columns on its own winner.
+        assert_eq!(table("x;y;z\n1;2;3").delimiter, ';');
+    }
+
+    #[test]
+    fn quoted_delimiter_heavy_column_does_not_fool_sniffing() {
+        // Three semicolons live inside quotes; the comma outside wins.
+        let t = table("name,role\n\"smith;john;jr\",engineer\n");
+        assert_eq!(t.delimiter, ',');
+        assert_eq!(t.rows[1], vec!["smith;john;jr", "engineer"]);
+    }
+
+    #[test]
+    fn none_present_parses_as_single_column() {
+        let t = table("just one long line\nand another\n");
+        assert_eq!(t.delimiter, ',');
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows[0], vec!["just one long line"]);
+        assert_eq!(t.rows[1], vec!["and another"]);
+    }
+
+    #[test]
+    fn doubled_quotes_unescape_to_one_quote() {
+        let t = table("\"He said \"\"hi\"\" to me\"\n");
+        assert_eq!(t.rows[0], vec!["He said \"hi\" to me"]);
+    }
+
+    #[test]
+    fn delimiters_and_line_breaks_inside_quotes_stay_one_cell_one_row() {
+        let t = table("\"a,b\",\"line1\nline2\"\nnext,row\n");
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows[0], vec!["a,b", "line1\nline2"]);
+        assert_eq!(t.rows[1], vec!["next", "row"]);
+    }
+
+    #[test]
+    fn a_leading_utf8_bom_is_stripped() {
+        let t = table("\u{feff}a,b\nc,d\n");
+        assert_eq!(t.rows[0], vec!["a", "b"]);
+    }
+
+    #[test]
+    fn crlf_bare_cr_and_lf_all_terminate_records() {
+        let crlf = table("a,b\r\nc,d\r\n");
+        assert_eq!(crlf.rows.len(), 2);
+        let cr = table("a,b\rc,d\r");
+        assert_eq!(cr.rows.len(), 2);
+        assert_eq!(cr.rows[1], vec!["c", "d"]);
+        let lf = table("a,b\nc,d\n");
+        assert_eq!(lf.rows.len(), 2);
+        // No trailing break: the last line still closes.
+        let none = table("a,b\nc,d");
+        assert_eq!(none.rows.len(), 2);
+    }
+
+    #[test]
+    fn ragged_rows_pad_to_the_widest_row() {
+        let t = table("a,b,c\none\ntwo,three\n");
+        assert_eq!(
+            t.rows,
+            vec![
+                vec!["a", "b", "c"],
+                vec!["one", "", ""],
+                vec!["two", "three", ""],
+            ]
+        );
+    }
+
+    #[test]
+    fn cell_cap_rejects_past_and_allows_exactly_at() {
+        // 6 cells: past a cap of 5 rejects with the count.
+        match parse("a,b,c\n1,2,3\n", 5) {
+            CsvParse::TooLarge { cells } => assert_eq!(cells, 6),
+            _ => panic!("past the cap must reject"),
+        }
+        // Exactly 6 cells at a cap of 6 parses.
+        match parse("a,b,c\n1,2,3\n", 6) {
+            CsvParse::Table(t) => assert_eq!(t.rows.len(), 2),
+            CsvParse::TooLarge { cells } => panic!("at the cap must parse ({cells})"),
+        }
+    }
+
+    #[test]
+    fn empty_input_yields_zero_rows() {
+        let t = table("");
+        assert!(t.rows.is_empty());
+    }
+}
