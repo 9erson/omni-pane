@@ -7,6 +7,7 @@ mod docx;
 mod drag;
 mod editor;
 mod files;
+mod find_roots;
 mod json_tree;
 mod large_file;
 mod pdf;
