@@ -1,6 +1,6 @@
 use super::{large_file, name};
 use gpui::{
-    App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render, Timer,
+    App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render,
     UnderlineStyle, Window, div, hash, img, prelude::*, px, relative,
 };
 use gpui_component::{
@@ -20,7 +20,7 @@ use std::{
     io::Read as _,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 // ---------------------------------------------------------------------------

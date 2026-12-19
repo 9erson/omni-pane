@@ -1,7 +1,6 @@
 use super::{large_file, name};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, Timer, Window, div,
-    prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, Window, div, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme, Sizable,
@@ -10,19 +9,12 @@ use gpui_component::{
     tree::{TreeItem, TreeState, tree},
 };
 use omni_core::{MediaState, Resource, json::JsonTree};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{fs, path::PathBuf, sync::Arc, time::SystemTime};
 
 type FileStamp = Option<(SystemTime, u64)>;
 
-fn read_stamp(path: &PathBuf) -> FileStamp {
-    fs::metadata(path)
-        .ok()
-        .and_then(|m| Some((m.modified().ok()?, m.len())))
+fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
+    crate::file_watch::Stamp::from_tuple(stamp)
 }
 
 /// Convert a bounded [`JsonTree`] into the tree component's item hierarchy.
@@ -52,8 +44,7 @@ pub struct JsonTreeView {
     tree: Option<Arc<JsonTree>>,
     probed: bool,
     error: Option<String>,
-    generation: u64,
-    observed_stamp: FileStamp,
+    watch: crate::file_watch::FileWatch,
     file_size: u64,
 }
 
@@ -66,19 +57,18 @@ impl JsonTreeView {
             tree: None,
             probed: false,
             error: None,
-            generation: 0,
-            observed_stamp: None,
+            watch: crate::file_watch::FileWatch::default(),
             file_size: 0,
         };
         this.reload(window, cx);
-        this.start_watcher(window, cx);
+        crate::file_watch::poll_loop(window, cx);
         this
     }
 
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
             self.path = path;
-            self.observed_stamp = None;
+            self.watch.set_path(self.path.clone());
             self.reload(window, cx);
         }
     }
@@ -108,8 +98,8 @@ impl JsonTreeView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
+        self.watch.bump();
+        let generation = self.watch.generation();
         self.probed = false;
         self.error = None;
         self.tree = None;
@@ -132,12 +122,13 @@ impl JsonTreeView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if this.generation != generation {
+                if !this.watch.fresh(generation) {
                     return;
                 }
-                this.observed_stamp = read_stamp(&this.path);
-                if let Some((_, size)) = this.observed_stamp {
-                    this.file_size = size;
+                let stamp = crate::file_watch::Stamp::read(&this.path);
+                this.watch.observe(stamp);
+                if stamp.exists {
+                    this.file_size = stamp.len;
                 }
                 match outcome {
                     Ok(tree) => {
@@ -159,37 +150,6 @@ impl JsonTreeView {
                 cx.notify();
                 let _ = window;
             });
-        })
-        .detach();
-    }
-
-    fn start_watcher(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |weak, cx| {
-            loop {
-                Timer::after(Duration::from_secs(1)).await;
-                let Ok((path, previous)) =
-                    weak.update(cx, |this, _| (this.path.clone(), this.observed_stamp))
-                else {
-                    break;
-                };
-                let Some(previous) = previous else {
-                    continue;
-                };
-                let disk_path = path.clone();
-                let current_stamp = cx
-                    .background_executor()
-                    .spawn(async move { read_stamp(&disk_path) })
-                    .await;
-                if current_stamp == Some(previous) {
-                    continue;
-                }
-                let _ = weak.update_in(cx, |this, window, cx| {
-                    if this.path == path && this.observed_stamp == Some(previous) {
-                        this.observed_stamp = current_stamp;
-                        this.reload(window, cx);
-                    }
-                });
-            }
         })
         .detach();
     }
@@ -236,6 +196,18 @@ impl JsonTreeView {
     }
 }
 
+impl crate::file_watch::Watched for JsonTreeView {
+    fn watch(&self) -> &crate::file_watch::FileWatch {
+        &self.watch
+    }
+    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
+        &mut self.watch
+    }
+    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reload(w, cx);
+    }
+}
+
 impl Focusable for JsonTreeView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -273,7 +245,7 @@ impl Render for JsonTreeView {
                 );
             }
             div()
-                .id(("json-tree-scroll", self.generation))
+                .id(("json-tree-scroll", self.watch.generation()))
                 .size_full()
                 .overflow_y_scroll()
                 .p(px(12.))
