@@ -2,12 +2,16 @@
 //! un-recreated editor view flips Python → non-Python → Python through
 //! `apply_language` — the exact function Save As drives — with the
 //! completion provider attaching and detaching and text, cursor and undo
-//! state untouched.
+//! text and cursor untouched (undo is the component's edit path and is not
+//! asserted here).
 
 use gpui::{
-    Context, Entity, IntoElement, ParentElement, Render, TestAppContext, Window, div, prelude::*,
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, TestAppContext, Window, div,
+    prelude::*,
 };
 use gpui_component::input::{Input, InputState};
+use std::cell::Cell;
+use std::rc::Rc;
 
 use crate::{Preferences, commands, editor};
 
@@ -63,4 +67,65 @@ fn apply_language_flips_a_view_in_place(cx: &mut TestAppContext) {
         assert_eq!(view.read(cx).value().to_string(), text);
         assert_eq!(view.entity_id(), entity_id);
     });
+}
+
+/// The provider's results resume from the executor rather than completing
+/// inline: the continuation only runs after the executor gets a cycle, and
+/// it yields a non-empty response for a seeded identifier.
+#[gpui::test]
+fn provider_results_resume_from_the_executor(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+    });
+    let ran = Rc::new(Cell::new(false));
+    let window = cx.add_window(|window, cx| {
+        let input = cx.new(|cx| InputState::new(window, cx).code_editor("python"));
+        Shell(input)
+    });
+    {
+        let ran_in_task = ran.clone();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.0.update(cx, |input, cx| {
+                    input.set_value("def f():\n    passwords\npassword", window, cx);
+                    let provider = crate::completions::provider();
+                    let rope = ropey::Rope::from("def f():\n    passwords\npassword");
+                    let task = provider.completions(
+                        &rope,
+                        rope.len(),
+                        lsp_types::CompletionContext {
+                            trigger_kind: lsp_types::CompletionTriggerKind::INVOKED,
+                            trigger_character: None,
+                        },
+                        window,
+                        cx,
+                    );
+                    cx.spawn(async move |_, cx| {
+                        let response = task.await.expect("provider task completes with Ok");
+                        ran_in_task.set(true);
+                        let lsp_types::CompletionResponse::Array(items) = response else {
+                            panic!("expected an array response");
+                        };
+                        assert!(!items.is_empty(), "the seeded identifier completes");
+                        assert!(
+                            items.iter().any(|i| i.label == "passwords"),
+                            "the query completes to the sibling identifier"
+                        );
+                        let _ = cx;
+                    })
+                    .detach();
+                    // Synchronously after the call the continuation has
+                    // not run: the result is not produced inline in the
+                    // component's call frame.
+                    assert!(
+                        !ran.get(),
+                        "the result must not complete inline at call time"
+                    );
+                });
+            })
+            .unwrap();
+    }
+    assert!(!ran.get(), "still not run before the executor gets a cycle");
+    cx.run_until_parked();
+    assert!(ran.get(), "the continuation ran from the executor");
 }

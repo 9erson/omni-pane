@@ -75,6 +75,11 @@ fn table_lookup(extension: &str) -> Option<&'static str> {
         .map(|l| l.id)
 }
 
+/// The table entry whose id matches `id`.
+pub fn language_by_id(id: &str) -> Option<&'static Language> {
+    LANGUAGES.iter().find(|l| l.id == id)
+}
+
 /// Map a file extension to the editor language id. Known extensions map
 /// through the table case-insensitively so classification (which folds
 /// case) and editor highlighting agree; unknown extensions pass through
@@ -101,20 +106,6 @@ pub fn current_language(path: Option<&std::path::Path>) -> std::borrow::Cow<'sta
         },
         None => Cow::Borrowed("text"),
     }
-}
-
-/// The editor language id for a path: its extension mapped, or `"text"`
-/// when the path has no usable extension.
-pub fn path_language(path: &std::path::Path) -> &str {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .map(extension_language)
-        .unwrap_or("text")
-}
-
-/// Whether a file path should edit as Python.
-pub fn path_is_python(path: &std::path::Path) -> bool {
-    path_language(path) == "python"
 }
 
 #[cfg(test)]
@@ -179,11 +170,11 @@ mod tests {
     }
 
     #[test]
-    fn python_paths() {
-        assert!(path_is_python(Path::new("scratch.py")));
-        assert!(path_is_python(Path::new("types.pyi")));
-        assert!(!path_is_python(Path::new("notes.txt")));
-        assert!(!path_is_python(Path::new("noext")));
-        assert!(!path_is_python(Path::new("dir.PYI.bak")));
+    fn python_paths_resolve_through_the_accessor() {
+        assert_eq!(current_language(Some(Path::new("scratch.py"))), "python");
+        assert_eq!(current_language(Some(Path::new("types.pyi"))), "python");
+        assert_eq!(current_language(Some(Path::new("notes.txt"))), "txt");
+        assert_eq!(current_language(Some(Path::new("noext"))), "text");
+        assert_eq!(current_language(Some(Path::new("dir.PYI.bak"))), "bak");
     }
 }
