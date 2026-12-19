@@ -100,6 +100,9 @@ struct Workspace {
     settings: Settings,
     pending: Option<Task<()>>,
     message: Option<String>,
+    /// Editor cursor parked when a tab converts to the Markdown preview,
+    /// restored when it converts back — the view rebuild resets otherwise.
+    pending_cursor: Option<(Id, gpui_component::input::Position)>,
     visible: Vec<Id>,
     drag_target: Option<(Id, Option<(bool, bool)>)>,
 }

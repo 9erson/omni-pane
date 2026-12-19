@@ -36,6 +36,7 @@ impl Workspace {
             settings: cx.global::<Preferences>().0.clone(),
             pending: None,
             message: None,
+            pending_cursor: None,
             visible: vec![],
             drag_target: None,
         };
@@ -345,15 +346,19 @@ impl Workspace {
         View::Audio(view)
     }
 
-    fn doc_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
-        let weak = cx.weak_entity();
-        // Hyperlink clicks reuse the browser tab path: Resource::Browser(url)
-        // goes through the same add() as the New Browser command.
-        let open_url: Arc<dyn Fn(&str, &mut Window, &mut App)> = Arc::new(move |url, w, cx| {
+    /// Hyperlink clicks reuse the browser tab path: Resource::Browser(url)
+    /// goes through the same add() as the New Browser command.
+    fn browser_opener(weak: gpui::WeakEntity<Self>) -> Arc<dyn Fn(&str, &mut Window, &mut App)> {
+        Arc::new(move |url, w, cx| {
             let _ = weak.update(cx, |this, cx| {
                 this.add(Resource::Browser(url.to_owned()), false, w, cx)
             });
-        });
+        })
+    }
+
+    fn doc_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
+        let weak = cx.weak_entity();
+        let open_url = Self::browser_opener(weak);
         let view = cx.new(|cx| DocxView::new(path, open_url, w, cx));
         cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
         View::Doc(view)
@@ -373,13 +378,7 @@ impl Workspace {
             return self.paged_view(path, w, cx);
         }
         let weak = cx.weak_entity();
-        // Link clicks reuse the browser tab path, like the Word viewer's
-        // hyperlinks: Resource::Browser(url) goes through the same add().
-        let open_url: Arc<dyn Fn(&str, &mut Window, &mut App)> = Arc::new(move |url, w, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                this.add(Resource::Browser(url.to_owned()), false, w, cx)
-            });
-        });
+        let open_url = Self::browser_opener(weak);
         let view = cx.new(|cx| MarkdownView::new(path, open_url, w, cx));
         View::Markdown(view)
     }
