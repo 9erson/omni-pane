@@ -3,7 +3,7 @@
 //! match case off, no in-flight search, and focus already in the search
 //! field — through the same overlay constructor the dispatch arm uses.
 
-use gpui::{Focusable, IntoElement, ParentElement, Render, Styled, TestAppContext, div};
+use gpui::{Focusable, IntoElement, Render, TestAppContext, div};
 
 use crate::{Preferences, commands};
 
@@ -22,8 +22,8 @@ fn find_across_roots_invocation_opens_the_overlay(cx: &mut TestAppContext) {
         cx.set_global(Preferences(Default::default()));
         commands::install(cx);
     });
-    let window = cx.add_window(|_, cx| Blank);
-    window.update(cx, |_, w, cx| {
+    let window = cx.add_window(|_, _cx| Blank);
+    let _ = window.update(cx, |_, w, cx| {
         let overlay = commands::find_roots_overlay(w, cx);
         let commands::Overlay::FindRoots {
             search,
