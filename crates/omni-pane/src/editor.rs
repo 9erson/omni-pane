@@ -22,24 +22,20 @@ impl Buffer {
 impl Workspace {
     /// The editor language id for the document's current path.
     pub(super) fn editor_language(&self, doc: Id) -> String {
-        self.state
-            .docs
-            .get(&doc)
-            .and_then(|d| d.path.as_ref())
-            .and_then(|p| p.extension())
-            .and_then(|s| s.to_str())
-            .map(|ext| omni_core::languages::extension_language(ext).to_owned())
+        self.doc_path(doc)
+            .map(|p| omni_core::languages::path_language(p).to_owned())
             .unwrap_or_else(|| "text".to_owned())
     }
 
     /// Whether the document's current path edits as Python. Derived live so
     /// Save As flips gating without recreating the editor views.
     pub(super) fn python_doc(&self, doc: Id) -> bool {
-        self.state
-            .docs
-            .get(&doc)
-            .and_then(|d| d.path.as_ref())
+        self.doc_path(doc)
             .is_some_and(|p| omni_core::languages::path_is_python(p))
+    }
+
+    fn doc_path(&self, doc: Id) -> Option<&std::path::Path> {
+        self.state.docs.get(&doc).and_then(|d| d.path.as_deref())
     }
 
     pub(super) fn editor(

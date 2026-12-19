@@ -23,10 +23,14 @@ pub fn newline_indent(lines_before: &[&str], tab_size: usize) -> String {
             _ => break,
         }
     }
-    let code = strip_trailing_comment(line);
+    let (comment, unterminated) = scan_quotes(line);
+    let code = match comment {
+        Some(index) => &line[..index],
+        None => line,
+    };
     let trimmed = code.trim_end();
     let mut levels = 0i32;
-    if trimmed.ends_with(':') && !unterminated_string(code) {
+    if trimmed.ends_with(':') && !unterminated {
         levels += 1;
     }
     if starts_with_dedent_keyword(line.trim_start()) {
@@ -36,9 +40,11 @@ pub fn newline_indent(lines_before: &[&str], tab_size: usize) -> String {
     " ".repeat(width)
 }
 
-/// Cut the line at the first `#` that is not inside a single- or
-/// double-quoted string literal (escape-aware, per line).
-fn strip_trailing_comment(line: &str) -> &str {
+/// Walk one line tracking single- and double-quoted string state
+/// (escape-aware). Returns the index of the first `#` outside a string —
+/// the start of the trailing comment, if any — and whether the line up to
+/// that point ends inside an unterminated string literal.
+fn scan_quotes(line: &str) -> (Option<usize>, bool) {
     let mut quote: Option<char> = None;
     let mut escaped = false;
     for (index, ch) in line.char_indices() {
@@ -55,35 +61,11 @@ fn strip_trailing_comment(line: &str) -> &str {
                     quote = Some(ch);
                 }
             }
-            '#' if quote.is_none() => return &line[..index],
+            '#' if quote.is_none() => return (Some(index), quote.is_some()),
             _ => {}
         }
     }
-    line
-}
-
-/// True when the code ends inside an unterminated string literal.
-fn unterminated_string(code: &str) -> bool {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in code.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if quote.is_some() => escaped = true,
-            '\'' | '"' => {
-                if quote == Some(ch) {
-                    quote = None;
-                } else if quote.is_none() {
-                    quote = Some(ch);
-                }
-            }
-            _ => {}
-        }
-    }
-    quote.is_some()
+    (None, quote.is_some())
 }
 
 fn starts_with_dedent_keyword(trimmed: &str) -> bool {

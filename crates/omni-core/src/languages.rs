@@ -15,11 +15,18 @@ pub fn extension_language(extension: &str) -> &str {
     }
 }
 
-/// Whether a file path should edit as Python.
-pub fn path_is_python(path: &std::path::Path) -> bool {
+/// The editor language id for a path: its extension mapped, or `"text"` when
+/// the path has no usable extension.
+pub fn path_language(path: &std::path::Path) -> &str {
     path.extension()
         .and_then(|s| s.to_str())
-        .is_some_and(|ext| extension_language(ext) == "python")
+        .map(extension_language)
+        .unwrap_or("text")
+}
+
+/// Whether a file path should edit as Python.
+pub fn path_is_python(path: &std::path::Path) -> bool {
+    path_language(path) == "python"
 }
 
 #[cfg(test)]
