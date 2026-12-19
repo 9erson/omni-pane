@@ -1,3 +1,4 @@
+pub mod languages;
 mod layout;
 pub mod python_completions;
 pub mod python_indent;
