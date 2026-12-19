@@ -34,6 +34,18 @@ const SVG_RASTER_SCALE: f32 = 2.0;
 
 type FileStamp = Option<(SystemTime, u64)>;
 
+fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
+    crate::file_watch::Stamp::from_tuple(stamp)
+}
+
+fn format_file_size(bytes: u64) -> String {
+    crate::file_watch::format_file_size(bytes)
+}
+
+fn short_error(raw: &str) -> String {
+    crate::file_watch::short_error(raw, "Unable to decode image")
+}
+
 /// Per-tab bounded GPUI `ImageCache` so decoded textures are capped per tab and
 /// evicted from all windows as soon as the tab closes or reloads.
 pub struct BoundedTabImageCache {
@@ -319,41 +331,6 @@ fn read_exif(path: &Path) -> ExifMetadata {
     ExifMetadata { orientation, rows }
 }
 
-fn short_error(raw: &str) -> String {
-    let first = raw
-        .lines()
-        .next()
-        .unwrap_or("Unable to decode image")
-        .trim();
-    let stripped = first
-        .strip_prefix("image error: ")
-        .or_else(|| first.strip_prefix("svg error: "))
-        .or_else(|| first.strip_prefix("IO error: "))
-        .or_else(|| first.strip_prefix("error: "))
-        .unwrap_or(first);
-    if stripped.is_empty() {
-        "Unable to decode image".into()
-    } else {
-        stripped.to_owned()
-    }
-}
-
-fn format_file_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB ({bytes} bytes)", b / GB)
-    } else if b >= MB {
-        format!("{:.2} MB ({bytes} bytes)", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB ({bytes} bytes)", b / KB)
-    } else {
-        format!("{bytes} bytes")
-    }
-}
-
 fn px_f64(value: Pixels) -> f64 {
     f32::from(value) as f64
 }
@@ -507,9 +484,8 @@ pub struct ImageView {
     large_image: Option<Arc<RenderImage>>,
     downscale_target: (u32, u32),
     resize_debounce: Option<Task<()>>,
-    observed_stamp: Option<FileStamp>,
+    watch: crate::file_watch::FileWatch,
     error: Option<String>,
-    generation: u64,
     workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
 
@@ -542,9 +518,8 @@ impl ImageView {
             large_image: None,
             downscale_target: (2048, 2048),
             resize_debounce: None,
-            observed_stamp: None,
+            watch: crate::file_watch::FileWatch::default(),
             error: None,
-            generation: 0,
             workspace_run: Some(on_command),
         };
         cx.on_release(|this, cx| {
@@ -554,14 +529,14 @@ impl ImageView {
         })
         .detach();
         this.reload(window, cx);
-        this.start_watcher(window, cx);
+        crate::file_watch::poll_loop(window, cx);
         this
     }
 
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
+            self.watch.set_path(path.clone());
             self.path = path;
-            self.observed_stamp = None;
             self.reload(window, cx);
         }
     }
@@ -640,8 +615,8 @@ impl ImageView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
+        self.watch.bump();
+        let generation = self.watch.generation();
         self.probed = false;
         self.error = None;
         self.resize_debounce = None;
@@ -659,13 +634,13 @@ impl ImageView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if this.generation != generation {
+                if !this.watch.fresh(generation) {
                     if let Ok(ProbedImage::Large { image, .. }) = outcome.result {
                         cx.drop_image(image, Some(window));
                     }
                     return;
                 }
-                this.observed_stamp = Some(outcome.stamp);
+                this.watch.observe(shared_stamp(outcome.stamp));
                 this.file_size = outcome.file_size;
                 this.format = outcome.format;
                 let orientation = outcome.exif.orientation;
@@ -706,41 +681,6 @@ impl ImageView {
         .detach();
     }
 
-    fn start_watcher(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |weak, cx| {
-            loop {
-                Timer::after(Duration::from_secs(1)).await;
-                let Ok((path, previous)) =
-                    weak.update(cx, |this, _| (this.path.clone(), this.observed_stamp))
-                else {
-                    break;
-                };
-                let Some(previous) = previous else {
-                    continue;
-                };
-                let disk_path = path.clone();
-                let current_stamp = cx
-                    .background_executor()
-                    .spawn(async move {
-                        fs::metadata(&disk_path)
-                            .ok()
-                            .and_then(|m| Some((m.modified().ok()?, m.len())))
-                    })
-                    .await;
-                if current_stamp == previous {
-                    continue;
-                }
-                let _ = weak.update_in(cx, |this, window, cx| {
-                    if this.path == path && this.observed_stamp == Some(previous) {
-                        this.observed_stamp = Some(current_stamp);
-                        this.reload(window, cx);
-                    }
-                });
-            }
-        })
-        .detach();
-    }
-
     fn schedule_large_rescale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_large || self.error.is_some() {
             return;
@@ -751,7 +691,7 @@ impl ImageView {
         {
             return;
         }
-        let generation = self.generation;
+        let generation = self.watch.generation();
         let path = self.path.clone();
         let orientation = self.exif.orientation;
         self.resize_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
@@ -761,7 +701,7 @@ impl ImageView {
             });
             let result = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if this.generation != generation || !this.is_large {
+                if !this.watch.fresh(generation) || !this.is_large {
                     if let Ok(image) = result {
                         cx.drop_image(image, Some(window));
                     }
@@ -936,6 +876,18 @@ impl ImageView {
     }
 }
 
+impl crate::file_watch::Watched for ImageView {
+    fn watch(&self) -> &crate::file_watch::FileWatch {
+        &self.watch
+    }
+    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
+        &mut self.watch
+    }
+    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reload(w, cx);
+    }
+}
+
 impl Focusable for ImageView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -1003,7 +955,7 @@ impl Render for ImageView {
                 let (iw, ih, vw, vh) = self.image_and_view_size();
                 let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
                 img(render_img)
-                    .id(("viewer-large-img", self.generation))
+                    .id(("viewer-large-img", self.watch.generation()))
                     .object_fit(ObjectFit::Fill)
                     .absolute()
                     .left(px(x as f32))
@@ -1021,7 +973,7 @@ impl Render for ImageView {
             // Attach a stable ElementId so GPUI's `Img` maintains `ImgState` and
             // schedules `request_animation_frame()` for animated GIF and WebP files.
             img(self.path.clone())
-                .id(("viewer-img", self.generation))
+                .id(("viewer-img", self.watch.generation()))
                 .object_fit(ObjectFit::Fill)
                 .absolute()
                 .left(px(x as f32))
@@ -1033,7 +985,7 @@ impl Render for ImageView {
             // Unsized SVG before first rasterization completes: mount `img(path)` inside
             // the tab cache so `BoundedTabImageCache::load` decodes and reports dimensions.
             img(self.path.clone())
-                .id(("viewer-img", self.generation))
+                .id(("viewer-img", self.watch.generation()))
                 .w(px(0.))
                 .h(px(0.))
                 .into_any_element()

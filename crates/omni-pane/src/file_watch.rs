@@ -30,6 +30,18 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    /// The viewers' legacy tuple stamp, converted at the migration seam.
+    pub fn from_tuple(stamp: Option<(SystemTime, u64)>) -> Self {
+        match stamp {
+            Some((modified, len)) => Self {
+                modified: Some(modified),
+                len,
+                exists: true,
+            },
+            None => Self::default(),
+        }
+    }
+
     /// Read the stamp for `path`; a missing or unreadable file yields the
     /// not-existing stamp.
     pub fn read(path: &Path) -> Self {
@@ -71,6 +83,12 @@ impl FileWatch {
             self.observed = None;
             self.generation += 1;
         }
+    }
+
+    /// Invalidate in-flight work without clearing the observed stamp: a
+    /// viewer-initiated reload supersedes its previous background work.
+    pub fn bump(&mut self) {
+        self.generation += 1;
     }
 
     /// Reset to an unarmed state.
@@ -183,7 +201,9 @@ pub fn format_file_size(bytes: u64) -> String {
 pub fn short_error(raw: &str, fallback: &str) -> String {
     let first = raw.lines().next().unwrap_or(fallback).trim();
     let stripped = first
-        .strip_prefix("IO error: ")
+        .strip_prefix("image error: ")
+        .or_else(|| first.strip_prefix("svg error: "))
+        .or_else(|| first.strip_prefix("IO error: "))
         .or_else(|| first.strip_prefix("error: "))
         .unwrap_or(first);
     if stripped.is_empty() {
