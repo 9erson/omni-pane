@@ -184,6 +184,76 @@ pub fn scan_roots(
     outcome
 }
 
+/// Why Replace All left one file untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The file has unsaved edits; staging would clobber them.
+    Dirty,
+    /// The file's text changed since the scan; the offsets no longer hold.
+    Stale,
+}
+
+/// Replace All's per-file verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaceDecision {
+    /// Every scanned match was replaced in the returned text.
+    Replaced {
+        count: usize,
+        text: String,
+    },
+    Skipped(SkipReason),
+}
+
+/// Apply replacements back-to-front over ascending match offsets so each
+/// earlier offset stays valid while later ones are applied. Returns `None`
+/// when an offset is out of bounds or not on a char boundary.
+pub fn apply_replacements(
+    text: &str,
+    match_offsets: &[usize],
+    match_len: usize,
+    replacement: &str,
+) -> Option<String> {
+    let mut out = text.to_string();
+    // Back-to-front: each application leaves every earlier offset valid.
+    for &at in match_offsets.iter().rev() {
+        if at + match_len > out.len()
+            || !out.is_char_boundary(at)
+            || !out.is_char_boundary(at + match_len)
+        {
+            return None;
+        }
+        out.replace_range(at..at + match_len, replacement);
+    }
+    Some(out)
+}
+
+/// Decide Replace All for one file: the dirty guard wins, then the stale
+/// guard compares the scan snapshot with the file's current text, and only
+/// a still-matching clean file is staged through [`apply_replacements`].
+pub fn plan_replace(
+    scan_text: &str,
+    current_text: &str,
+    dirty: bool,
+    match_offsets: &[usize],
+    match_len: usize,
+    replacement: &str,
+) -> ReplaceDecision {
+    if dirty {
+        return ReplaceDecision::Skipped(SkipReason::Dirty);
+    }
+    if current_text != scan_text {
+        return ReplaceDecision::Skipped(SkipReason::Stale);
+    }
+    match apply_replacements(scan_text, match_offsets, match_len, replacement) {
+        Some(text) => ReplaceDecision::Replaced {
+            count: match_offsets.len(),
+            text,
+        },
+        // The offsets no longer line up with the text; treat as stale.
+        None => ReplaceDecision::Skipped(SkipReason::Stale),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +493,55 @@ mod tests {
         assert!(outcome.matches.is_empty());
         assert!(!outcome.truncated);
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn replacements_apply_back_to_front() {
+        // Two one-byte matches with a two-byte replacement: applied later
+        // offset first, so the earlier offset stays valid.
+        let out = apply_replacements("aaaa", &[1, 2], 1, "QQ").expect("apply");
+        assert_eq!(out, "aQQQQa");
+    }
+
+    #[test]
+    fn adjacent_matches_replace_cleanly() {
+        // "aa" in "aaaaa": non-overlapping but adjacent, offsets 0 and 2.
+        let out = apply_replacements("aaaaa", &[0, 2], 2, "-").expect("apply");
+        assert_eq!(out, "--a");
+    }
+
+    #[test]
+    fn overlapping_adjacent_matches_replace_cleanly() {
+        // "ab" in "abab": each match ends where the next begins.
+        let out = apply_replacements("abab", &[0, 2], 2, "X").expect("apply");
+        assert_eq!(out, "XX");
+    }
+
+    #[test]
+    fn out_of_bounds_offsets_do_not_panic() {
+        assert_eq!(apply_replacements("abc", &[5], 1, "X"), None);
+        assert_eq!(apply_replacements("abc", &[1, 9], 1, "X"), None);
+    }
+
+    #[test]
+    fn dirty_files_are_skipped_not_rewritten() {
+        let decision = plan_replace("same", "same", true, &[0], 4, "X");
+        assert_eq!(decision, ReplaceDecision::Skipped(SkipReason::Dirty));
+    }
+
+    #[test]
+    fn stale_and_fresh_files_are_decided_both_ways() {
+        // Text changed since the scan: stale.
+        let stale = plan_replace("scan text", "scan text!", false, &[0], 4, "X");
+        assert_eq!(stale, ReplaceDecision::Skipped(SkipReason::Stale));
+        // Text still matches the scan snapshot: staged.
+        let fresh = plan_replace("scan text", "scan text", false, &[5], 4, "X");
+        assert_eq!(
+            fresh,
+            ReplaceDecision::Replaced {
+                count: 1,
+                text: "scan X".to_string()
+            }
+        );
     }
 }
