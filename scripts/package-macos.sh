@@ -32,6 +32,25 @@ then
     exit 0
 fi
 
+pdfium_tag="chromium/8206"
+pdfium_url="https://github.com/bblanchon/pdfium-binaries/releases/download/$pdfium_tag/pdfium-mac-arm64.tgz"
+pdfium_sha="ff8b91a67548f723170700a4b6ca68d4facf40c12996b503f33b7a8b440fbc45"
+cache="target/pdfium"
+dylib="$cache/libpdfium.dylib"
+if [[ ! -f "$dylib" || "$(cat "$cache/pdfium.sha256" 2>/dev/null)" != "$pdfium_sha" ]]
+then
+    echo "Fetching pdfium $pdfium_tag"
+    mkdir -p "$cache"
+    archive="$cache/pdfium-mac-arm64.tgz"
+    curl -sfL "$pdfium_url" -o "$archive"
+    echo "$pdfium_sha  $archive" | shasum -a 256 -c -
+    rm -rf "$cache/lib"
+    tar -xzf "$archive" -C "$cache" lib/libpdfium.dylib
+    mv "$cache/lib/libpdfium.dylib" "$dylib"
+    rmdir "$cache/lib"
+    printf '%s\n' "$pdfium_sha" > "$cache/pdfium.sha256"
+fi
+
 args=(build --locked -p omni-pane --target-dir target)
 if [[ "$profile" == release ]]
 then
@@ -39,6 +58,9 @@ then
 fi
 cargo "${args[@]}"
 install -m 755 "target/$profile/omni-pane" "$contents/MacOS/omni-pane"
+mkdir -p "$contents/Frameworks"
+install -m 644 "$dylib" "$contents/Frameworks/libpdfium.dylib"
+codesign --force --sign - "$contents/Frameworks/libpdfium.dylib"
 codesign --force --sign - "$stage/Omni Pane.app"
 codesign --verify --strict "$stage/Omni Pane.app"
 rm -rf "target/Omni Pane.app"
