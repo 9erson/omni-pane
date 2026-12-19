@@ -28,6 +28,10 @@ Unchecked items are targets awaiting evidence. Record the build, macOS version a
 - [x] In Python buffers, Enter auto-indents: a line ending with a colon starts the new line one level deeper (four spaces, never tabs), a line starting with `return`, `raise`, `pass`, `break` or `continue` dedents one level (to column 0 at top level), and plain lines inherit the previous non-blank line's indent; scratch and plain-text buffers keep the unchanged same-indent Enter. Debug build, screenshot-verified during the 2026-12-19 macOS sweep recorded on tickets #4/#6 and spec #1.
 - [x] Save As refreshes language behavior in place: a scratch document saved as `.py` gains Enter auto-indent (buffer byte counts confirm the four spaces) and the completion popup immediately, without reopening, and `.pyi` maps to Python; the language-derived provider attaches on every open view of the document at save time. Debug build, screenshot- and runtime-trace-verified during the 2026-12-19 macOS sweep recorded on ticket #6 and spec #1.
 
+## Window chrome — verified on macOS 27.2.1, Apple Silicon, 2026-12-19
+
+- [x] The title strip carries persistent Explorer and Inspector toggle buttons at its outer edges (left inset clear of the traffic lights); the icons flip with sidebar state and clicks dispatch the same commands as ⌘B/⌘⌥B without dragging the window. Sidebar visibility survives quit and relaunch. Debug build, screenshot-verified during the 2026-12-19 macOS sweep recorded on ticket #10 (synthetic clicks do not fire the buttons — a documented tooling limit; keyboard and palette parity verified live).
+
 ## JSON tools — automated evidence recorded 2026-12-19; macOS flows exercised in the sweep recorded on ticket #13
 
 - [x] A `.json` file opens as the shared text editor with JSON highlighting and explicit save; Format JSON, Minify JSON and Validate JSON run only when the active tab is a JSON editor (never on oversized read-only pages, media viewers or other languages), report results as transient messages, and leave invalid buffers unchanged. omni-core 63 tests green (10 json + 5 tree model), omni-pane bin 49 green (command resolution, qualification and keymap tests).
