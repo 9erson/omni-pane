@@ -19,37 +19,13 @@ use ropey::Rope;
 
 use omni_core::python_completions;
 
-/// Per-editor state for the ≥3-character trigger rule. The component calls
-/// `is_completion_trigger` from inside its own update, so the document cannot
-/// be read there; the word length is instead tracked by offset continuity
-/// across consecutive identifier keystrokes.
-#[derive(Default)]
-struct WordTracker {
-    /// Cursor offset after the last identifier keystroke, if it continued the
-    /// tracked word.
-    last_end: Option<usize>,
-    /// Length in bytes of the identifier typed so far.
-    len: usize,
-}
-
-impl WordTracker {
-    /// Record an identifier keystroke spanning `[start, end)` and answer
-    /// whether the tracked word has reached the trigger length.
-    fn record_and_should_trigger(&mut self, start: usize, inserted: &str, end: usize) -> bool {
-        let continued = self.last_end.is_some_and(|prev| prev == start);
-        self.len = if continued {
-            self.len + inserted.len()
-        } else {
-            inserted.len()
-        };
-        self.last_end = Some(end);
-        self.len >= python_completions::MIN_QUERY_LEN
-    }
-}
-
 /// Provider attached only to Python-buffer editors. One instance per editor.
 pub(crate) struct PythonCompletionProvider {
-    word: RefCell<WordTracker>,
+    /// The pure trigger state machine (omni-core). The component calls the
+    /// hook inside its own update, so the hook body only hands scalars to
+    /// this tracker — reading the document or the entity there is
+    /// structurally impossible.
+    word: RefCell<python_completions::TriggerTracker>,
 }
 
 /// Build completion items from the document rope at the cursor offset. Each
@@ -107,12 +83,12 @@ mod tests {
 
     #[test]
     fn word_tracker_requires_contiguous_typing() {
-        let mut t = WordTracker::default();
-        assert!(!t.record_and_should_trigger(10, "n", 11));
-        assert!(!t.record_and_should_trigger(11, "a", 12));
-        assert!(t.record_and_should_trigger(12, "m", 13));
+        let mut t = python_completions::TriggerTracker::default();
+        assert!(!t.record(10, "n", 11));
+        assert!(!t.record(11, "a", 12));
+        assert!(t.record(12, "m", 13));
         // A jump in offset (new word elsewhere) restarts the count.
-        assert!(!t.record_and_should_trigger(40, "p", 41));
+        assert!(!t.record(40, "p", 41));
     }
 }
 
@@ -150,13 +126,11 @@ impl CompletionProvider for PythonCompletionProvider {
             return false;
         };
         if !python_completions::is_word_char(last) {
-            self.word.borrow_mut().last_end = None;
+            self.word.borrow_mut().reset();
             return false;
         }
         let start = offset.saturating_sub(new_text.len());
-        self.word
-            .borrow_mut()
-            .record_and_should_trigger(start, new_text, offset)
+        self.word.borrow_mut().record(start, new_text, offset)
     }
 }
 
