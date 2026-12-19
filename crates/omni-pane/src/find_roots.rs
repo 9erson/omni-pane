@@ -1,0 +1,427 @@
+//! GPUI-free scan engine behind "Find & Replace Across Roots".
+//!
+//! Walks the workspace's explorer roots under the same constraints as the
+//! file finder (entry and file caps, `.git`/`node_modules`/`target` skip
+//! list), extracts text through [`omni_core::read_text`] so exactly the
+//! files the editor can open are searched, prefers live buffer text over
+//! disk text, and returns capped, path-ordered line matches. The later
+//! panel slice runs [`scan_roots`] on the background executor; this module
+//! holds no GPUI types.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Search text and case behavior for one scan.
+#[derive(Debug, Clone)]
+pub struct FindQuery {
+    pub text: String,
+    /// When false (the default), matching ignores case.
+    pub exact_case: bool,
+}
+
+/// Walker and display caps. Defaults mirror the file finder's constraints
+/// and the panel's display cap.
+#[derive(Debug, Clone)]
+pub struct ScanLimits {
+    /// Stop the walk after visiting this many directory entries.
+    pub max_visited: usize,
+    /// Stop the walk after collecting this many files.
+    pub max_files: usize,
+    /// Cap the returned match set.
+    pub max_matches: usize,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_visited: 20_000,
+            max_files: 10_000,
+            max_matches: 1_000,
+        }
+    }
+}
+
+/// One literal match: file path, 1-based line number and a trimmed
+/// single-line preview of the matching line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootMatch {
+    pub path: PathBuf,
+    pub line: usize,
+    pub preview: String,
+}
+
+/// Ordered matches plus explicit truncation signals.
+#[derive(Debug, Clone, Default)]
+pub struct ScanOutcome {
+    pub matches: Vec<RootMatch>,
+    /// The 1,000-match display cap stopped match collection.
+    pub truncated: bool,
+    /// A walk cap (visited entries or files) stopped the walk early.
+    pub walk_capped: bool,
+}
+
+/// Directories the walk never descends into.
+fn skipped_dir(name: &str) -> bool {
+    matches!(name, ".git" | "node_modules" | "target")
+}
+
+/// Collect searchable files under `roots` with the file finder's caps and
+/// skip list. Returns the sorted file list and whether a cap stopped the
+/// walk early. Pure filesystem work; no GPUI types.
+pub fn walk_files(roots: &[PathBuf], limits: &ScanLimits) -> (Vec<PathBuf>, bool) {
+    let mut files = Vec::new();
+    let mut dirs: Vec<PathBuf> = roots.to_vec();
+    let mut visited = 0usize;
+    let mut capped = false;
+    while let Some(dir) = dirs.pop() {
+        if visited >= limits.max_visited {
+            capped = true;
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited >= limits.max_visited {
+                capped = true;
+                break;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if !skipped_dir(name) {
+                        dirs.push(entry.path());
+                    }
+                }
+            } else if kind.is_file() {
+                if files.len() >= limits.max_files {
+                    capped = true;
+                    break;
+                }
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort();
+    (files, capped)
+}
+
+/// Text for one candidate file: the live buffer's text when the document is
+/// open, otherwise the disk text through the shared editor reader, so
+/// exactly the files the editor can open are searched. `None` skips the
+/// file (unreadable, binary or over the 16 MiB editor limit).
+fn file_text(path: &Path, live_buffers: &HashMap<PathBuf, String>) -> Option<String> {
+    if let Some(text) = live_buffers.get(path) {
+        return Some(text.clone());
+    }
+    omni_core::read_text(path).ok()
+}
+
+/// Non-overlapping, left-to-right literal matches of `query` within one
+/// line, honoring the case option.
+fn line_matches(line: &str, query: &FindQuery) -> Vec<usize> {
+    let mut hits = Vec::new();
+    if query.text.is_empty() {
+        return hits;
+    }
+    if query.exact_case {
+        let mut from = 0usize;
+        while let Some(at) = line[from..].find(&query.text) {
+            let at = from + at;
+            hits.push(at);
+            from = at + query.text.len();
+        }
+    } else {
+        let needle = query.text.to_lowercase();
+        let haystack = line.to_lowercase();
+        let mut from = 0usize;
+        while let Some(at) = haystack[from..].find(&needle) {
+            let at = from + at;
+            hits.push(at);
+            from = at + needle.len();
+        }
+    }
+    hits
+}
+
+/// Scan the explorer roots for literal matches. Matches carry the file
+/// path, a 1-based line number and a trimmed single-line preview, ordered
+/// by file path with within-file matches in reading order. Queries are
+/// matched per line; cross-line queries match nothing.
+pub fn scan_roots(
+    roots: &[PathBuf],
+    live_buffers: &HashMap<PathBuf, String>,
+    query: &FindQuery,
+    limits: &ScanLimits,
+) -> ScanOutcome {
+    let (files, walk_capped) = walk_files(roots, limits);
+    let mut outcome = ScanOutcome {
+        walk_capped,
+        ..ScanOutcome::default()
+    };
+    for path in files {
+        let Some(text) = file_text(&path, live_buffers) else {
+            continue;
+        };
+        for (index, line) in text.lines().enumerate() {
+            for _at in line_matches(line, query) {
+                if outcome.matches.len() >= limits.max_matches {
+                    outcome.truncated = true;
+                    return outcome;
+                }
+                outcome.matches.push(RootMatch {
+                    path: path.clone(),
+                    line: index + 1,
+                    preview: line.trim().to_string(),
+                });
+            }
+        }
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static TREE_ID: AtomicU32 = AtomicU32::new(0);
+
+    /// Create a unique temp directory and return its path. The caller
+    /// drops the guard to clean up.
+    fn temp_tree(tag: &str) -> PathBuf {
+        let id = TREE_ID.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "omni-find-roots-{}-{}-{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        fs::create_dir_all(&dir).expect("create temp tree");
+        dir
+    }
+
+    fn write(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(path, text).expect("write file");
+    }
+
+    fn query(text: &str) -> FindQuery {
+        FindQuery {
+            text: text.to_string(),
+            exact_case: false,
+        }
+    }
+
+    #[test]
+    fn walker_skips_ignored_directories() {
+        let root = temp_tree("skips");
+        write(&root.join(".git/config"), "needle\n");
+        write(&root.join("node_modules/pkg/index.js"), "needle\n");
+        write(&root.join("target/debug/out.txt"), "needle\n");
+        write(&root.join("src/main.rs"), "needle\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        assert_eq!(outcome.matches.len(), 1);
+        assert_eq!(outcome.matches[0].path, root.join("src/main.rs"));
+        assert!(!outcome.truncated);
+        assert!(!outcome.walk_capped);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn walker_reports_early_stop_by_visited_entries() {
+        let root = temp_tree("visited-cap");
+        for i in 0..8 {
+            write(&root.join(format!("d{i}/f.txt")), "x\n");
+        }
+        let limits = ScanLimits {
+            max_visited: 4,
+            max_files: 100,
+            max_matches: 1000,
+        };
+        let (files, capped) = walk_files(&[root.clone()], &limits);
+        assert!(capped, "visited cap must be reported");
+        assert!(files.len() < 8);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn walker_reports_early_stop_by_file_count() {
+        let root = temp_tree("file-cap");
+        for i in 0..6 {
+            write(&root.join(format!("f{i}.txt")), "x\n");
+        }
+        let limits = ScanLimits {
+            max_visited: 100,
+            max_files: 3,
+            max_matches: 1000,
+        };
+        let (files, capped) = walk_files(&[root.clone()], &limits);
+        assert_eq!(files.len(), 3);
+        assert!(capped, "file cap must be reported");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn binary_and_oversize_files_are_rejected() {
+        let root = temp_tree("reject");
+        write(&root.join("bin.dat"), "a\0b needle\n");
+        let big = "x".repeat(16 * 1024 * 1024) + " needle\n";
+        write(&root.join("big.txt"), &big);
+        write(&root.join("ok.txt"), "needle\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        assert_eq!(outcome.matches.len(), 1);
+        assert_eq!(outcome.matches[0].path, root.join("ok.txt"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn live_buffer_text_wins_over_disk_text() {
+        let root = temp_tree("buffer");
+        let path = root.join("doc.txt");
+        write(&path, "disk only\n");
+        let mut live = HashMap::new();
+        live.insert(path.clone(), "buffer needle\n".to_string());
+        let outcome = scan_roots(
+            &[root.clone()],
+            &live,
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        assert_eq!(outcome.matches.len(), 1);
+        assert!(outcome.matches[0].preview.contains("buffer"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn line_numbers_and_previews_are_reported() {
+        let root = temp_tree("lines");
+        write(&root.join("doc.txt"), "first\nsecond needle here\nthird\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        assert_eq!(outcome.matches.len(), 1);
+        assert_eq!(outcome.matches[0].line, 2);
+        assert_eq!(outcome.matches[0].preview, "second needle here");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn occurrences_are_non_overlapping_and_left_to_right() {
+        let root = temp_tree("overlap");
+        write(&root.join("doc.txt"), "aaaaa\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("aa"),
+            &ScanLimits::default(),
+        );
+        assert_eq!(
+            outcome.matches.len(),
+            2,
+            "\"aa\" in \"aaaaa\" matches twice"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn case_option_switches_between_insensitive_and_exact() {
+        let root = temp_tree("case");
+        write(&root.join("doc.txt"), "Needle needle NEEDLE\n");
+        let insensitive = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        assert_eq!(insensitive.matches.len(), 3);
+        let exact = FindQuery {
+            text: "needle".to_string(),
+            exact_case: true,
+        };
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &exact,
+            &ScanLimits::default(),
+        );
+        assert_eq!(outcome.matches.len(), 1);
+        assert_eq!(outcome.matches[0].line, 1);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn match_cap_sets_the_truncation_flag() {
+        let root = temp_tree("cap");
+        write(&root.join("doc.txt"), "hit hit hit hit\n");
+        let limits = ScanLimits {
+            max_visited: 100,
+            max_files: 100,
+            max_matches: 3,
+        };
+        let outcome = scan_roots(&[root.clone()], &HashMap::new(), &query("hit"), &limits);
+        assert_eq!(outcome.matches.len(), 3);
+        assert!(outcome.truncated);
+        assert!(!outcome.walk_capped);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn results_are_ordered_by_path_then_reading_order() {
+        let root = temp_tree("order");
+        write(&root.join("b.txt"), "one two one\n");
+        write(&root.join("a.txt"), "one\n");
+        write(&root.join("c.txt"), "one\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("one"),
+            &ScanLimits::default(),
+        );
+        let paths: Vec<&Path> = outcome.matches.iter().map(|m| m.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                root.join("a.txt").as_path(),
+                root.join("b.txt").as_path(),
+                root.join("b.txt").as_path(),
+                root.join("c.txt").as_path(),
+            ]
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn empty_query_matches_nothing() {
+        let root = temp_tree("empty");
+        write(&root.join("doc.txt"), "text\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query(""),
+            &ScanLimits::default(),
+        );
+        assert!(outcome.matches.is_empty());
+        assert!(!outcome.truncated);
+        fs::remove_dir_all(&root).ok();
+    }
+}
