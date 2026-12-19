@@ -60,6 +60,8 @@ pub(super) enum Command {
     MinifyJson,
     ValidateJson,
     ShowJsonTree,
+    EditMarkdownSource,
+    PreviewMarkdown,
 }
 
 impl Workspace {
@@ -187,6 +189,34 @@ fn shortcut_defaults() -> [(&'static str, Command); 19] {
         ("cmd-,", Command::Settings),
     ]
 }
+/// Edit Source applies only to a Markdown preview tab: a media tab whose
+/// state is the Markdown reading view.
+pub(super) fn edit_markdown_applies(tab: Option<&Tab>) -> bool {
+    matches!(
+        tab,
+        Some(Tab {
+            resource: Resource::Media {
+                state: MediaState::Markdown {},
+                ..
+            },
+            ..
+        })
+    )
+}
+
+/// Preview applies only to an editor tab whose document path has a
+/// Markdown extension — classification and highlighting agree through the
+/// same extension vocabulary.
+pub(super) fn preview_markdown_applies(tab: Option<&Tab>, path: Option<&Path>) -> bool {
+    matches!(
+        tab,
+        Some(Tab {
+            resource: Resource::Editor(_),
+            ..
+        })
+    ) && path.is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
+}
+
 fn image_viewer_bindings() -> [(&'static str, Command); 10] {
     [
         ("shift-=", Command::ZoomIn),
@@ -475,6 +505,8 @@ impl Workspace {
                 self.state.inspector = !self.state.inspector;
                 self.changed(cx);
             }
+            Command::EditMarkdownSource => self.convert_markdown_tab(false, w, cx),
+            Command::PreviewMarkdown => self.convert_markdown_tab(true, w, cx),
             Command::FindAcrossRoots => {
                 let overlay = find_roots_overlay(w, cx);
                 if let Overlay::FindRoots { search, .. } = &overlay {
@@ -1003,6 +1035,58 @@ impl Workspace {
         // Refresh from the same sources so replaced files drop out.
         self.start_find_roots_scan(cx);
         cx.notify();
+    }
+    /// Convert the active tab in place between a Markdown reading preview
+    /// and the ordinary shared editor, without closing or reopening
+    /// anything. `to_preview` picks the direction; the other side must
+    /// apply (the gating functions refuse before dispatch). Tab identity,
+    /// document and buffer survive: the preview renders saved file content
+    /// while unsaved edits, drafts and undo history stay in the buffer, and
+    /// toggling back resumes the buffer exactly as it was.
+    fn convert_markdown_tab(&mut self, to_preview: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let id = self.state.current();
+        if to_preview {
+            let Some(path) = self.path(id).cloned() else {
+                return;
+            };
+            let tab = self.state.tabs.get_mut(&id).unwrap();
+            tab.resource = Resource::Media {
+                path,
+                state: MediaState::Markdown {},
+            };
+        } else {
+            let path = match &self.state.tabs.get(&id).unwrap().resource {
+                Resource::Media { path, .. } => path.clone(),
+                _ => return,
+            };
+            // Reuse the document when one exists for this path (it holds
+            // the buffer with unsaved edits); else allocate one.
+            let doc = self
+                .state
+                .docs
+                .iter()
+                .find(|(_, d)| d.path.as_deref() == Some(path.as_path()))
+                .map(|(doc, _)| *doc)
+                .unwrap_or_else(|| {
+                    let doc = self.state.alloc();
+                    self.state.docs.insert(
+                        doc,
+                        Document {
+                            path: Some(path.clone()),
+                            number: 0,
+                            recovery: None,
+                        },
+                    );
+                    doc
+                });
+            let tab = self.state.tabs.get_mut(&id).unwrap();
+            tab.resource = Resource::Editor(doc);
+        }
+        // The old view is stale: drop it so the tab re-materializes as the
+        // converted kind.
+        self.views.remove(&id);
+        self.changed(cx);
+        self.ensure_visible(w, cx);
     }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Overlay::Palette {
@@ -1549,6 +1633,8 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
         ("Minify JSON", MinifyJson),
         ("Validate JSON", ValidateJson),
         ("Show JSON Tree", ShowJsonTree),
+        ("Edit Markdown Source", EditMarkdownSource),
+        ("Preview Markdown", PreviewMarkdown),
     ];
     let query = query.to_lowercase();
     commands
@@ -1905,6 +1991,102 @@ mod tests {
             );
         }
         assert!(!json_command_applies(None, "json"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn markdown_conversion_commands_gate_exactly_and_take_no_keybindings() {
+        // Palette: both commands are fuzzy-findable.
+        for (query, command) in [
+            ("editsource", Command::EditMarkdownSource),
+            ("editmarkdown", Command::EditMarkdownSource),
+            ("previewmarkdown", Command::PreviewMarkdown),
+            ("previewmd", Command::PreviewMarkdown),
+        ] {
+            assert!(
+                palette_matches(query)
+                    .iter()
+                    .any(|(_, cmd)| *cmd == command),
+                "palette should match {query}"
+            );
+        }
+
+        // Gating: Edit Source only on a Markdown preview tab; Preview only
+        // on an editor tab whose document path is Markdown.
+        let markdown_path = PathBuf::from("/tmp/notes.md");
+        let other_path = PathBuf::from("/tmp/notes.txt");
+        let preview_tab = tab(Resource::Media {
+            path: markdown_path.clone(),
+            state: MediaState::Markdown {},
+        });
+        let image_tab = tab(Resource::Media {
+            path: PathBuf::from("/tmp/photo.png"),
+            state: Default::default(),
+        });
+        let editor_tab = tab(Resource::Editor(7));
+
+        assert!(edit_markdown_applies(Some(&preview_tab)));
+        assert!(!edit_markdown_applies(Some(&editor_tab)));
+        assert!(!edit_markdown_applies(Some(&image_tab)));
+        assert!(!edit_markdown_applies(None));
+
+        assert!(preview_markdown_applies(
+            Some(&editor_tab),
+            Some(markdown_path.as_path())
+        ));
+        assert!(
+            !preview_markdown_applies(Some(&editor_tab), Some(other_path.as_path())),
+            "non-markdown editors never qualify"
+        );
+        assert!(
+            !preview_markdown_applies(Some(&editor_tab), None),
+            "scratch editors have no path and never qualify"
+        );
+        assert!(!preview_markdown_applies(
+            Some(&preview_tab),
+            Some(markdown_path.as_path())
+        ));
+        assert!(!preview_markdown_applies(
+            None,
+            Some(markdown_path.as_path())
+        ));
+
+        // Palette-only in v1: no default keybinding anywhere — global
+        // defaults or any viewer context resolves neither command.
+        let conversions = [Command::EditMarkdownSource, Command::PreviewMarkdown];
+        let mut keymap = Keymap::default();
+        for (key, command) in shortcut_defaults() {
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, None)]);
+            assert!(
+                !conversions.contains(&command),
+                "conversion commands take no default keybinding"
+            );
+        }
+        let viewer_groups = image_viewer_bindings()
+            .into_iter()
+            .map(|(k, c)| (k, c, "ImageViewer"))
+            .chain(pdf_viewer_bindings())
+            .chain(sheet_viewer_bindings())
+            .chain(audio_viewer_bindings());
+        for (key, command, ctx) in viewer_groups {
+            assert!(!conversions.contains(&command));
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, Some(ctx))]);
+        }
+        for context in ["ImageViewer", "PdfViewer", "SheetViewer", "AudioViewer"] {
+            let ctx = vec![KeyContext::parse(context).unwrap()];
+            for key in shortcut_defaults().map(|(key, _)| key) {
+                let (bindings, _) =
+                    keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &ctx);
+                for binding in bindings {
+                    let is_conversion = conversions
+                        .iter()
+                        .any(|cmd| binding.action().partial_eq(&Run { command: *cmd }));
+                    assert!(
+                        !is_conversion,
+                        "{context} resolved a conversion command for {key}"
+                    );
+                }
+            }
+        }
     }
 
     #[::core::prelude::v1::test]

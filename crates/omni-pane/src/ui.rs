@@ -208,10 +208,18 @@ impl Workspace {
             );
         let body = self.pane_drop(pane_id, body, cx);
         let weak = cx.weak_entity();
+        // Markdown conversion entries gate on the active tab's kind: Edit
+        // Source only on a Markdown preview, Preview only on an editor of
+        // a Markdown file.
+        let active = self.state.tabs.get(&active_tab);
+        let edit_source = active.is_some_and(|t| commands::edit_markdown_applies(Some(t)));
+        let preview_md = active.is_some_and(|t| {
+            commands::preview_markdown_applies(Some(t), self.path(active_tab).map(|p| p.as_path()))
+        });
         let menu = move |mut menu: gpui_component::menu::PopupMenu,
                          w: &mut Window,
                          _: &mut Context<gpui_component::menu::PopupMenu>| {
-            for (label, command) in [
+            let mut entries: Vec<(&str, Command)> = vec![
                 ("Split Right", Command::SplitRight),
                 ("Split Down", Command::SplitDown),
                 ("New Terminal", Command::Terminal),
@@ -219,7 +227,14 @@ impl Workspace {
                 ("Toggle Explorer", Command::Explorer),
                 ("Toggle Inspector", Command::Inspector),
                 ("Pin Tab", Command::Pin),
-            ] {
+            ];
+            if edit_source {
+                entries.push(("Edit Markdown Source", Command::EditMarkdownSource));
+            }
+            if preview_md {
+                entries.push(("Preview Markdown", Command::PreviewMarkdown));
+            }
+            for (label, command) in entries {
                 let weak = weak.clone();
                 menu = menu.item(
                     PopupMenuItem::new(commands::shortcut_label(label, command, w)).on_click(
