@@ -27,6 +27,26 @@ pub enum Badge {
     Untracked,
 }
 
+/// The repository files whose changes re-token badges: each distinct work
+/// tree's index (staging, commits) and HEAD reference (checkouts, branch
+/// switches). Roots outside any work tree contribute nothing.
+pub fn watch_paths_for_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let Some(tree) = work_tree_of(root) else {
+            continue;
+        };
+        if seen.contains(&tree) {
+            continue;
+        }
+        seen.push(tree.clone());
+        out.push(tree.join(".git/index"));
+        out.push(tree.join(".git/HEAD"));
+    }
+    out
+}
+
 /// Map absolute file paths to badges for the browsed roots. Roots sharing
 /// a work tree share one status result — a repository is queried once no
 /// matter how many roots point into it.

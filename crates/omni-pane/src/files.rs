@@ -105,6 +105,9 @@ pub struct Files {
     width: Pixels,
     /// In-memory git status dots for the current roots; never persisted.
     git_badges: HashMap<PathBuf, git_status::Badge>,
+    /// Bumped on every badge refresh request so an in-flight older run
+    /// never clobbers a fresher one.
+    git_epoch: u64,
 }
 
 impl Files {
@@ -147,6 +150,13 @@ impl Files {
             }
         })
         .detach();
+        // Canonicalize roots and the browsed directory so row paths line up
+        // with the resolved paths git status reports (macOS /tmp symlinks).
+        let roots = roots
+            .into_iter()
+            .map(|p| p.canonicalize().unwrap_or(p))
+            .collect::<Vec<_>>();
+        let directory = directory.map(|d| d.canonicalize().unwrap_or(d));
         let mut this = Self {
             focus: cx.focus_handle(),
             input,
@@ -170,9 +180,9 @@ impl Files {
             scan: None,
             width: px(0.),
             git_badges: HashMap::new(),
+            git_epoch: 0,
         };
         this.refresh(cx);
-        this.refresh_git_badges(cx);
         this
     }
     pub fn roots(&self) -> Vec<PathBuf> {
@@ -195,15 +205,28 @@ impl Files {
     }
     /// Refresh the git status dots in background work; missing git or
     /// non-repository roots degrade silently to no badges.
+    /// Refresh the git status dots in background work; missing git or
+    /// non-repository roots degrade silently to no badges. Previously
+    /// rendered badges remain until the fresher result swaps in: the
+    /// epoch bump lets an in-flight older run be discarded instead.
     fn refresh_git_badges(&mut self, cx: &mut Context<Self>) {
-        let roots = self.roots.clone();
+        self.git_epoch += 1;
+        let epoch = self.git_epoch;
+        // A directory tab browses one directory and holds no roots; the
+        // browsed directory resolves the same badges so both surfaces agree.
+        let roots: Vec<PathBuf> = self
+            .dir
+            .iter()
+            .chain(&self.roots)
+            .cloned()
+            .collect();
         let work = cx
             .background_executor()
             .spawn(async move { git_status::badges_for_roots(&roots) });
         cx.spawn(async move |weak, cx| {
             let badges = work.await;
             let _ = weak.update(cx, |this, cx| {
-                if this.git_badges != badges {
+                if this.git_epoch == epoch && this.git_badges != badges {
                     this.git_badges = badges;
                     cx.notify();
                 }
@@ -236,6 +259,7 @@ impl Files {
         self.refresh(cx)
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git_badges(cx);
         let roots = self.roots.clone();
         let pins = self
             .pins
@@ -244,17 +268,33 @@ impl Files {
             .cloned()
             .collect();
         let (dir, expanded, hidden) = (self.dir.clone(), self.expanded.clone(), self.hidden);
-        let load = cx
-            .background_executor()
-            .spawn(async move { Listing::load(roots, pins, dir, expanded, hidden) });
+        let roots_for_git: Vec<PathBuf> = self
+            .dir
+            .iter()
+            .chain(&self.roots)
+            .cloned()
+            .collect();
+        let load = cx.background_executor().spawn(async move {
+            let list = Listing::load(roots.clone(), pins, dir, expanded, hidden);
+            // Index and HEAD changes (staging, commits, checkouts, branch
+            // switches) re-token badges even when no browsed file moved.
+            let git_watch = git_status::watch_paths_for_roots(&roots);
+            (list, git_watch)
+        });
         self.scan = Some(cx.spawn(async move |weak, cx| {
-            let list = load.await;
+            let (list, git_watch) = load.await;
             let _ = weak.update(cx, |this, cx| {
                 if let Some(w) = &mut this.watcher {
                     for p in this.watched.difference(&list.watched) {
                         let _ = w.unwatch(p);
                     }
                     for p in list.watched.difference(&this.watched) {
+                        let _ = w.watch(p, RecursiveMode::NonRecursive);
+                    }
+                    // Re-assert the git watch paths every cycle: the index
+                    // may not exist yet, and watch() on a live path is
+                    // idempotent.
+                    for p in &git_watch {
                         let _ = w.watch(p, RecursiveMode::NonRecursive);
                     }
                 }
