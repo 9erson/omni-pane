@@ -43,6 +43,7 @@ pub struct MarkdownView {
     focus: FocusHandle,
     doc: Arc<omni_core::markdown::Document>,
     file_size: u64,
+    watch: crate::file_watch::FileWatch,
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
 }
 
@@ -58,9 +59,11 @@ impl MarkdownView {
             focus: cx.focus_handle(),
             doc: Arc::new(omni_core::markdown::Document::default()),
             file_size: 0,
+            watch: crate::file_watch::FileWatch::default(),
             open_url,
         };
         this.reload(window, cx);
+        crate::file_watch::poll_loop(window, cx);
         this
     }
 
@@ -73,21 +76,41 @@ impl MarkdownView {
 
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
+            self.watch.set_path(path.clone());
             self.path = path;
             self.reload(window, cx);
         }
     }
 
-    fn reload(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        let (doc, file_size) = match std::fs::metadata(&self.path) {
-            Ok(meta) => match omni_core::read_text(&self.path) {
-                Ok(text) => (Arc::new(omni_core::markdown::parse(&text)), meta.len()),
-                Err(_) => (self.doc.clone(), meta.len()),
-            },
-            Err(_) => (self.doc.clone(), self.file_size),
-        };
-        self.doc = doc;
-        self.file_size = file_size;
+    /// Re-parse the saved file in the background; the stamp arrives from
+    /// the same probe and both outcomes settle the watcher (a deleted file
+    /// stops re-triggering like the other viewers). A failed read keeps the
+    /// last good preview.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch.bump();
+        let generation = self.watch.generation();
+        let path = self.path.clone();
+        let work = cx.background_executor().spawn(async move {
+            let stamp = crate::file_watch::Stamp::read(&path);
+            let doc =
+                omni_core::read_text(&path).map(|text| Arc::new(omni_core::markdown::parse(&text)));
+            (doc, stamp)
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let (doc, stamp) = work.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                if !this.watch.fresh(generation) {
+                    return;
+                }
+                this.watch.observe(stamp);
+                if let Ok(doc) = doc {
+                    this.doc = doc;
+                }
+                this.file_size = stamp.len;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
@@ -324,6 +347,18 @@ impl MarkdownView {
                     .into_any_element()
             }
         }
+    }
+}
+
+impl crate::file_watch::Watched for MarkdownView {
+    fn watch(&self) -> &crate::file_watch::FileWatch {
+        &self.watch
+    }
+    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
+        &mut self.watch
+    }
+    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reload(w, cx);
     }
 }
 
