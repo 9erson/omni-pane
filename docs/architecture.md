@@ -1,0 +1,14 @@
+# Architecture
+
+The Cargo workspace contains two crates. The responsibilities below guide implementation. See the [acceptance checks](roadmap.md) for verification status.
+
+- `omni-core` owns pure Rust models and transitions for layout, tabs, document identity and session state. Keep native handles and UI types out of the models.
+- `omni-pane` integrates GPUI 0.2.2, GPUI Component 0.5.1 and Lucide assets with macOS. It owns rendering, input, native dialogs, file access and persistence.
+
+Represent each window as a tree of splits with tab groups at the leaves. Keep focus and sidebars at window scope. Resolve a command against the active window, pane and selection regardless of how it was invoked.
+
+Share a UTF-8 buffer and undo history across views of the same document. Keep selection and scroll position per view. Check the disk revision before replacing a file. Keep recovery data separate from explicit saves. Treat binary data as read-only.
+
+Connect a real PTY to alacritty_terminal with a working directory derived from the current context. Keep Wry web content isolated from application commands, filesystem access and the shell. Close native resources when their tabs close.
+
+Use TOML for editable preferences and SQLite for local sessions. Persist reconstructible state such as paths, layout and drafts. Recreate native resources on restore without replaying shell commands. Avoid speculative plugin hosts.

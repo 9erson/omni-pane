@@ -1,0 +1,421 @@
+mod listing;
+mod operations;
+mod view;
+use gpui::{prelude::*, *};
+use gpui_component::input::{InputEvent, InputState};
+use listing::{Listing, Row};
+use notify::{RecursiveMode, Watcher};
+use operations::{Operation, Undo, child, duplicate};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[derive(Clone, Debug)]
+pub enum FileEvent {
+    Open(PathBuf, bool),
+    Terminal(PathBuf),
+    Renamed(PathBuf, PathBuf),
+    Changed,
+}
+impl EventEmitter<FileEvent> for Files {}
+impl Focusable for Files {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+thread_local! {static CLIP:RefCell<Option<(PathBuf,bool)>>=const{RefCell::new(None)};}
+fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+fn pins_file() -> PathBuf {
+    home().join("Library/Application Support/Omni Pane/favorites.json")
+}
+fn name(p: &Path) -> String {
+    p.file_name()
+        .unwrap_or(p.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+fn containing(p: &Path) -> PathBuf {
+    if p.is_dir() {
+        p
+    } else {
+        p.parent().unwrap_or(p)
+    }
+    .to_owned()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Command {
+    NewFile,
+    NewFolder,
+    Rename,
+    Move,
+    Location,
+    Duplicate,
+    Copy,
+    Cut,
+    Paste,
+    Trash,
+    Undo,
+    Terminal,
+    Finder,
+    External,
+    QuickLook,
+    CopyPath,
+    Pin,
+    Remove,
+    Open,
+    Hidden,
+    Refresh,
+    Back,
+    Forward,
+    Up,
+    Add,
+}
+
+pub struct Files {
+    focus: FocusHandle,
+    input: Entity<InputState>,
+    edit: Option<(Command, PathBuf)>,
+    roots: Vec<PathBuf>,
+    pins: Vec<PathBuf>,
+    dir: Option<PathBuf>,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    expanded: HashSet<PathBuf>,
+    hidden: bool,
+    rows: Vec<Row>,
+    selected: Option<PathBuf>,
+    scroll: UniformListScrollHandle,
+    icons: HashMap<PathBuf, Arc<Image>>,
+    error: Option<String>,
+    undo: Vec<Undo>,
+    busy: bool,
+    watcher: Option<notify::RecommendedWatcher>,
+    watched: HashSet<PathBuf>,
+    scan: Option<Task<()>>,
+    width: Pixels,
+}
+
+impl Files {
+    pub fn new(
+        roots: Vec<PathBuf>,
+        directory: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let value = input.read(cx).value().to_string();
+                this.submit(value, window, cx);
+            }
+        })
+        .detach();
+        let pins = std::fs::read(pins_file())
+            .ok()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_else(|| {
+                ["Desktop", "Documents", "Downloads"]
+                    .map(|s| home().join(s))
+                    .to_vec()
+            });
+        let (tx, rx) = smol::channel::bounded(1);
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if event.is_ok_and(|e| !e.kind.is_access()) {
+                let _ = tx.try_send(());
+            }
+        })
+        .ok();
+        cx.spawn(async move |weak, cx| {
+            while rx.recv().await.is_ok() {
+                Timer::after(std::time::Duration::from_millis(180)).await;
+                let _ = rx.try_recv();
+                if weak.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let mut this = Self {
+            focus: cx.focus_handle(),
+            input,
+            edit: None,
+            expanded: roots.iter().cloned().collect(),
+            roots,
+            pins,
+            dir: directory,
+            back: vec![],
+            forward: vec![],
+            hidden: false,
+            rows: vec![],
+            selected: None,
+            scroll: UniformListScrollHandle::new(),
+            icons: HashMap::new(),
+            error: None,
+            undo: vec![],
+            busy: false,
+            watcher,
+            watched: HashSet::new(),
+            scan: None,
+            width: px(0.),
+        };
+        this.refresh(cx);
+        this
+    }
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.roots.clone()
+    }
+    pub fn directory(&self) -> Option<PathBuf> {
+        self.dir.clone()
+    }
+    pub fn add_root(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !path.is_dir() {
+            return;
+        }
+        if !self.roots.contains(&path) {
+            self.roots.push(path.clone());
+            cx.emit(FileEvent::Changed)
+        }
+        self.expanded.insert(path);
+        self.refresh(cx)
+    }
+    pub fn reveal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.dir.is_some() {
+            self.navigate(containing(&path), cx)
+        } else if let Some(root) = self
+            .roots
+            .iter()
+            .chain(&self.pins)
+            .find(|p| path.starts_with(p))
+        {
+            for p in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
+                self.expanded.insert(p.to_owned());
+            }
+        } else {
+            self.add_root(containing(&path), cx)
+        }
+        if path
+            .components()
+            .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+        {
+            self.hidden = true
+        }
+        self.selected = Some(path);
+        self.refresh(cx)
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let roots = self.roots.clone();
+        let pins = self
+            .pins
+            .iter()
+            .filter(|p| !roots.contains(p))
+            .cloned()
+            .collect();
+        let (dir, expanded, hidden) = (self.dir.clone(), self.expanded.clone(), self.hidden);
+        let load = cx
+            .background_executor()
+            .spawn(async move { Listing::load(roots, pins, dir, expanded, hidden) });
+        self.scan = Some(cx.spawn(async move |weak, cx| {
+            let list = load.await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(w) = &mut this.watcher {
+                    for p in this.watched.difference(&list.watched) {
+                        let _ = w.unwatch(p);
+                    }
+                    for p in list.watched.difference(&this.watched) {
+                        let _ = w.watch(p, RecursiveMode::NonRecursive);
+                    }
+                }
+                this.watched = list.watched;
+                if list.error.is_some() {
+                    this.error = list.error
+                }
+                this.rows = list.rows;
+                if let Some(i) = this.index() {
+                    this.scroll.scroll_to_item(i, ScrollStrategy::Center)
+                } else {
+                    this.selected = None
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify()
+    }
+    fn index(&self) -> Option<usize> {
+        let p = self.selected.as_ref()?;
+        self.rows.iter().position(|r| &r.path == p)
+    }
+    fn navigate(&mut self, p: PathBuf, cx: &mut Context<Self>) {
+        if !p.is_dir() {
+            cx.emit(FileEvent::Open(p, false));
+            return;
+        }
+        if let Some(prev) = self.dir.replace(p.clone())
+            && prev != p
+        {
+            self.back.push(prev);
+            self.forward.clear()
+        }
+        self.reset(cx)
+    }
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.rows.clear();
+        self.scroll = UniformListScrollHandle::new();
+        self.refresh(cx);
+        cx.emit(FileEvent::Changed)
+    }
+    fn save_pins(&mut self, cx: &mut Context<Self>) {
+        let p = pins_file();
+        if let Err(e) = std::fs::create_dir_all(p.parent().unwrap())
+            .and_then(|_| std::fs::write(p, serde_json::to_vec(&self.pins)?))
+        {
+            self.error = Some(e.to_string())
+        }
+        self.refresh(cx)
+    }
+    fn run(&mut self, op: Operation, undo: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            self.error = Some("Another file operation is in progress".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        let work = cx.background_executor().spawn(async move {
+            let result = op.run();
+            (op, result)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (op, result) = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Err(e) => this.error = Some(e.to_string()),
+                    Ok(inverse) => {
+                        if undo {
+                            this.undo.pop();
+                        } else if let Some(u) = inverse {
+                            this.undo.push(u)
+                        }
+                        match op {
+                            Operation::Move(a, b) => {
+                                CLIP.with_borrow_mut(|c| {
+                                    if c.as_ref() == Some(&(a.clone(), true)) {
+                                        *c = None
+                                    }
+                                });
+                                for p in this
+                                    .roots
+                                    .iter_mut()
+                                    .chain(&mut this.pins)
+                                    .chain(&mut this.dir)
+                                {
+                                    if let Ok(suffix) = p.strip_prefix(&a) {
+                                        *p = b.join(suffix)
+                                    }
+                                }
+                                if this.expanded.remove(&a) {
+                                    this.expanded.insert(b.clone());
+                                }
+                                this.selected = Some(b.clone());
+                                cx.emit(FileEvent::Renamed(a, b));
+                            }
+                            Operation::Create(p, _) | Operation::Copy(_, p) => {
+                                if let Some(parent) = p.parent() {
+                                    this.expanded.insert(parent.to_owned());
+                                }
+                                this.selected = Some(p)
+                            }
+                            Operation::Trash(_) => this.selected = None,
+                        }
+                        cx.emit(FileEvent::Changed);
+                        this.refresh(cx)
+                    }
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+        cx.notify()
+    }
+    fn submit(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        use Command::*;
+        let Some((cmd, p)) = self.edit.clone() else {
+            return;
+        };
+        let target = if value == "~" {
+            home()
+        } else if let Some(rest) = value.strip_prefix("~/") {
+            home().join(rest)
+        } else {
+            PathBuf::from(&value)
+        };
+        let result = (|| -> anyhow::Result<()> {
+            match cmd {
+                Location | Add => {
+                    anyhow::ensure!(
+                        target.is_absolute() && target.exists(),
+                        "Enter an existing absolute path"
+                    );
+                    if cmd == Add {
+                        anyhow::ensure!(target.is_dir(), "Choose a folder");
+                        self.add_root(target, cx)
+                    } else if self.dir.is_some() {
+                        self.navigate(target, cx)
+                    } else {
+                        self.reveal(target, cx)
+                    }
+                }
+                NewFile | NewFolder => self.run(
+                    Operation::Create(child(&p, &value)?, cmd == NewFolder),
+                    false,
+                    cx,
+                ),
+                Rename => self.run(
+                    Operation::Move(p.clone(), child(p.parent().unwrap_or(&p), &value)?),
+                    false,
+                    cx,
+                ),
+                Move => {
+                    anyhow::ensure!(
+                        target.is_absolute() && target.is_dir(),
+                        "Enter a destination folder"
+                    );
+                    self.transfer(p, target, true, cx)
+                }
+                _ => {}
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.error = Some(e.to_string())
+        } else {
+            self.edit = None;
+            self.error = None;
+            window.focus(&self.focus)
+        }
+        cx.notify()
+    }
+    fn transfer(&mut self, p: PathBuf, folder: PathBuf, cut: bool, cx: &mut Context<Self>) {
+        let Some(file) = p.file_name() else { return };
+        let to = folder.join(file);
+        if cut && p == to {
+            return;
+        }
+        self.run(
+            if cut {
+                Operation::Move(p, to)
+            } else {
+                Operation::Copy(p, to)
+            },
+            false,
+            cx,
+        )
+    }
+}

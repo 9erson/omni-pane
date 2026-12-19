@@ -1,0 +1,313 @@
+mod watch;
+use super::*;
+
+pub(super) struct Buffer {
+    text: String,
+    saved: String,
+    scratch: bool,
+    undo: Vec<String>,
+    redo: Vec<String>,
+}
+
+impl Buffer {
+    pub(super) fn recovery(&self) -> Option<(String, String)> {
+        if self.scratch || self.text != self.saved {
+            Some((self.text.clone(), self.saved.clone()))
+        } else {
+            None
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn editor(
+        &mut self,
+        tab: Id,
+        doc: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> View {
+        if !self.buffers.contains_key(&doc) {
+            let document = &self.state.docs[&doc];
+            let (text, saved) = if let Some(recovery) = document.recovery.clone() {
+                recovery
+            } else {
+                let disk = match &document.path {
+                    Some(path) => match omni_core::read_text(path) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            return View::Error(format!("Cannot open {}: {error}", path.display()));
+                        }
+                    },
+                    None => String::new(),
+                };
+                (disk.clone(), disk)
+            };
+            self.buffers.insert(
+                doc,
+                Buffer {
+                    text,
+                    saved,
+                    scratch: document.path.is_none(),
+                    undo: Vec::new(),
+                    redo: Vec::new(),
+                },
+            );
+            self.watch_document(doc, w, cx);
+        }
+        let text = self.buffers[&doc].text.clone();
+        let language = self.state.docs[&doc]
+            .path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|s| s.to_str())
+            .map(|ext| match ext {
+                "rs" => "rust",
+                "py" => "python",
+                "js" => "javascript",
+                "ts" => "typescript",
+                "md" => "markdown",
+                "sh" => "bash",
+                other => other,
+            })
+            .unwrap_or("text")
+            .to_owned();
+        let settings = self.settings.clone();
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(w, cx)
+                .code_editor(language)
+                .searchable(true)
+                .line_number(settings.line_numbers)
+                .soft_wrap(settings.wrap);
+            input.set_value(text, w, cx);
+            input
+        });
+        cx.subscribe_in(&input, w, move |this, source, event: &InputEvent, w, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            let text = source.read(cx).value().to_string();
+            let Some(buffer) = this.buffers.get_mut(&doc) else {
+                return;
+            };
+            if buffer.text == text {
+                return;
+            }
+            buffer
+                .undo
+                .push(std::mem::replace(&mut buffer.text, text.clone()));
+            buffer.redo.clear();
+            while buffer.undo.len() > 1
+                && (buffer.undo.len() > 100
+                    || buffer.undo.iter().map(String::len).sum::<usize>() > 8 * 1024 * 1024)
+            {
+                buffer.undo.remove(0);
+            }
+            if let Some(tab) = this.state.tabs.get_mut(&tab) {
+                tab.preview = false;
+            }
+            let others: Vec<_> = this
+                .views
+                .iter()
+                .filter_map(|(&id, view)| {
+                    if id != tab
+                        && this
+                            .state
+                            .tabs
+                            .get(&id)
+                            .is_some_and(|t| t.resource == Resource::Editor(doc))
+                    {
+                        if let View::Editor(input) = view {
+                            return Some(input.clone());
+                        }
+                    }
+                    None
+                })
+                .collect();
+            set_editor_values(others, &text, w, cx);
+            this.changed(cx);
+        })
+        .detach();
+        View::Editor(input)
+    }
+
+    pub(super) fn editor_history(&mut self, redo: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.state.layout.pane(self.state.active).active;
+        let Some(Tab {
+            resource: Resource::Editor(doc),
+            ..
+        }) = self.state.tabs.get(&tab)
+        else {
+            return;
+        };
+        let doc = *doc;
+        let Some(buffer) = self.buffers.get_mut(&doc) else {
+            return;
+        };
+        let (source, destination) = if redo {
+            (&mut buffer.redo, &mut buffer.undo)
+        } else {
+            (&mut buffer.undo, &mut buffer.redo)
+        };
+        let Some(text) = source.pop() else {
+            return;
+        };
+        destination.push(std::mem::replace(&mut buffer.text, text.clone()));
+        let views: Vec<_> = self
+            .views
+            .iter()
+            .filter_map(|(id, view)| {
+                if self
+                    .state
+                    .tabs
+                    .get(id)
+                    .is_some_and(|tab| tab.resource == Resource::Editor(doc))
+                {
+                    if let View::Editor(input) = view {
+                        return Some(input.clone());
+                    }
+                }
+                None
+            })
+            .collect();
+        set_editor_values(views, &text, w, cx);
+        self.changed(cx);
+    }
+
+    pub(super) fn dirty(&self, tab: Id) -> bool {
+        let Some(Tab {
+            resource: Resource::Editor(doc),
+            ..
+        }) = self.state.tabs.get(&tab)
+        else {
+            return false;
+        };
+        self.buffers
+            .get(doc)
+            .map(|b| b.text != b.saved || (b.scratch && !b.text.is_empty()))
+            .unwrap_or_else(|| {
+                self.state.docs[doc]
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|(text, saved)| text != saved)
+            })
+    }
+
+    pub(super) fn save(
+        &mut self,
+        tab: Id,
+        save_as: bool,
+        close: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Tab {
+            resource: Resource::Editor(doc),
+            ..
+        }) = self.state.tabs.get(&tab)
+        else {
+            return;
+        };
+        let doc = *doc;
+        let path = self.state.docs[&doc].path.clone();
+        if save_as || path.is_none() {
+            let directory = path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(Path::to_owned)
+                .unwrap_or_else(home);
+            let answer = cx.prompt_for_new_path(
+                &directory,
+                path.as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str()),
+            );
+            cx.spawn_in(w, async move |weak, cx| {
+                if let Ok(Ok(Some(path))) = answer.await {
+                    let _ = weak.update_in(cx, |this, w, cx| {
+                        this.write_editor(tab, doc, path, true, close, w, cx)
+                    });
+                }
+            })
+            .detach();
+        } else if let Some(path) = path {
+            self.write_editor(tab, doc, path, false, close, w, cx);
+        }
+    }
+
+    fn write_editor(
+        &mut self,
+        tab: Id,
+        doc: Id,
+        path: PathBuf,
+        save_as: bool,
+        close: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(buffer) = self.buffers.get_mut(&doc) else {
+            return;
+        };
+        let same_path = self.state.docs[&doc].path.as_ref() == Some(&path);
+        let expected = if !save_as || same_path {
+            Some(buffer.saved.as_str())
+        } else {
+            None
+        };
+        match omni_core::save_text(&path, expected, &buffer.text) {
+            Ok(()) => {
+                buffer.saved = buffer.text.clone();
+                buffer.scratch = false;
+                if let Some(document) = self.state.docs.get_mut(&doc) {
+                    document.path = Some(path);
+                    document.recovery = None;
+                }
+                if close && self.state.tabs.contains_key(&tab) {
+                    self.finish_close(tab, w, cx);
+                } else {
+                    self.changed(cx);
+                }
+            }
+            Err(error) => {
+                self.message = Some(format!(
+                    "Cannot save {}: {error}. The file may have changed or already exist; choose a new name to preserve your changes.",
+                    path.display()
+                ));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn apply_editor_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        for view in self.views.values() {
+            if let View::Editor(input) = view {
+                input.update(cx, |input, cx| {
+                    input.set_line_number(self.settings.line_numbers, w, cx);
+                    input.set_soft_wrap(self.settings.wrap, w, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn set_editor_values(
+    views: Vec<Entity<InputState>>,
+    text: &str,
+    w: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let focused = w.focused(cx);
+    for view in views {
+        view.update(cx, |input, cx| {
+            let position = input.cursor_position();
+            input.set_value(text.to_owned(), w, cx);
+            if focused.is_some() {
+                input.set_cursor_position(position, w, cx);
+            }
+        });
+    }
+    if let Some(handle) = focused {
+        w.focus(&handle);
+    }
+}

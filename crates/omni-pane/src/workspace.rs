@@ -1,0 +1,576 @@
+use super::*;
+
+impl Workspace {
+    pub(super) fn route_editor_history(
+        &mut self,
+        redo: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_none()
+            && let Some(View::Editor(input)) = self.views.get(&self.state.current())
+            && input.focus_handle(cx).is_focused(w)
+        {
+            cx.stop_propagation();
+            self.editor_history(redo, w, cx);
+        }
+    }
+    pub(super) fn new(
+        id: i64,
+        state: Session,
+        paths: Vec<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let explorer = Self::files(state.roots.clone(), None, w, cx);
+        let mut this = Self {
+            resize_origin: Default::default(),
+            id,
+            state,
+            views: HashMap::new(),
+            buffers: HashMap::new(),
+            explorer,
+            focus: cx.focus_handle(),
+            maximized: false,
+            overlay: None,
+            settings: cx.global::<Preferences>().0.clone(),
+            pending: None,
+            message: None,
+            visible: vec![],
+            drag_target: None,
+        };
+        cx.observe_window_appearance(w, |_, w, cx| Theme::sync_system_appearance(Some(w), cx))
+            .detach();
+        cx.observe_global_in::<Preferences>(w, |this, w, cx| {
+            this.settings = cx.global::<Preferences>().0.clone();
+            this.apply_editor_settings(w, cx);
+        })
+        .detach();
+        cx.on_app_quit(|this, cx| {
+            this.persist(cx);
+            async {}
+        })
+        .detach();
+        let weak = cx.weak_entity();
+        w.on_window_should_close(cx, move |w, cx| {
+            let _ = weak.update(cx, |this, cx| this.close_window(w, cx));
+            false
+        });
+        this.ensure_visible(w, cx);
+        this.focus_current(w, cx);
+        this.open_paths(paths, w, cx);
+        this
+    }
+
+    fn files(
+        roots: Vec<PathBuf>,
+        directory: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Files> {
+        let files = cx.new(|cx| Files::new(roots, directory, w, cx));
+        cx.subscribe_in(&files, w, |this, source, event: &FileEvent, w, cx| {
+            if let Some((&id, _)) = this
+                .views
+                .iter()
+                .find(|(_, v)| matches!(v,View::Directory(d) if d==source))
+            {
+                if let Some(path) = source.read(cx).directory() {
+                    this.state.tabs.get_mut(&id).unwrap().resource = Resource::Directory(path);
+                }
+            }
+            match event {
+                FileEvent::Open(p, preview) => this.open_path(p.clone(), *preview, w, cx),
+                FileEvent::Terminal(p) => this.add(Resource::Terminal(p.clone()), false, w, cx),
+                FileEvent::Renamed(old, new) => {
+                    for doc in this.state.docs.values_mut() {
+                        if let Some(path) = &doc.path
+                            && let Ok(suffix) = path.strip_prefix(old)
+                        {
+                            doc.path = Some(if suffix.as_os_str().is_empty() {
+                                new.clone()
+                            } else {
+                                new.join(suffix)
+                            });
+                        }
+                    }
+                }
+                FileEvent::Changed => {}
+            }
+            this.changed(cx);
+        })
+        .detach();
+        files
+    }
+
+    pub(super) fn changed(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_none() {
+            self.pending = Some(cx.spawn(async |weak, cx| {
+                Timer::after(Duration::from_millis(400)).await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.persist(cx);
+                    this.pending = None;
+                });
+            }));
+        }
+        cx.notify()
+    }
+
+    fn persist(&mut self, cx: &mut Context<Self>) {
+        self.state.roots = self.explorer.read(cx).roots();
+        for (&id, view) in &self.views {
+            let tab = self.state.tabs.get_mut(&id).unwrap();
+            match view {
+                View::Terminal(t) => tab.resource = Resource::Terminal(t.read(cx).cwd()),
+                View::Browser(b) => tab.resource = Resource::Browser(b.read(cx).url()),
+                View::Directory(f) => {
+                    if let Some(p) = f.read(cx).directory() {
+                        tab.resource = Resource::Directory(p)
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (&id, buffer) in &self.buffers {
+            self.state.docs.get_mut(&id).unwrap().recovery = buffer.recovery();
+        }
+        if let Err(e) = cx.global::<Database>().0.save(self.id, &self.state) {
+            self.message = Some(format!("Recovery failed: {e}"));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn ensure_visible(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let active: Vec<_> = self
+            .state
+            .layout
+            .panes()
+            .into_iter()
+            .filter(|p| !self.maximized || p.id == self.state.active)
+            .map(|p| p.active)
+            .collect();
+        for &id in &active {
+            if self.views.contains_key(&id) {
+                continue;
+            }
+            let view = match self.state.tabs[&id].resource.clone() {
+                Resource::Editor(d) => match self.editor(id, d, w, cx) {
+                    View::Error(_)
+                        if self.state.docs[&d]
+                            .path
+                            .as_ref()
+                            .is_some_and(|p| p.is_file()) =>
+                    {
+                        self.paged_view(self.state.docs[&d].path.clone().unwrap(), w, cx)
+                    }
+                    view => view,
+                },
+                Resource::File(path) => self.paged_view(path, w, cx),
+                Resource::Directory(p) => View::Directory(Self::files(vec![], Some(p), w, cx)),
+                Resource::Terminal(p) => {
+                    let t = cx.new(|cx| Terminal::new(p, w, cx));
+                    cx.observe(&t, |_, _, cx| cx.notify()).detach();
+                    View::Terminal(t)
+                }
+                Resource::Browser(url) => {
+                    let b = cx.new(|cx| Browser::new(url, w, cx));
+                    cx.subscribe_in(&b, w, |this, _, event: &browser::NewTab, w, cx| {
+                        this.add(Resource::Browser(event.0.clone()), false, w, cx)
+                    })
+                    .detach();
+                    cx.observe(&b, |this, _, cx| this.changed(cx)).detach();
+                    View::Browser(b)
+                }
+            };
+            self.views.insert(id, view);
+        }
+        let visible = if self.overlay.is_some() || self.drag_target.is_some() {
+            vec![]
+        } else {
+            active
+        };
+        for (&id, view) in &self.views {
+            if let View::Browser(b) = view {
+                let show = visible.contains(&id);
+                if show != self.visible.contains(&id) {
+                    b.update(cx, |b, cx| b.set_visible(show, cx));
+                }
+            }
+        }
+        self.visible = visible;
+    }
+
+    fn paged_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
+        let view = cx.new(|cx| large_file::LargeFile::new(path, w, cx));
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        View::Large(view)
+    }
+
+    pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_visible(w, cx);
+        if self.state.explorer
+            && let Some(path) = self.path(self.state.current()).cloned()
+            && self
+                .explorer
+                .read(cx)
+                .roots()
+                .iter()
+                .any(|root| path.starts_with(root))
+        {
+            self.explorer.update(cx, |e, cx| e.reveal(path, cx));
+        }
+        let handle = match self.views.get(&self.state.current()) {
+            Some(View::Editor(v)) => v.focus_handle(cx),
+            Some(View::Large(v)) => v.focus_handle(cx),
+            Some(View::Terminal(v)) => v.focus_handle(cx),
+            Some(View::Directory(v)) => v.focus_handle(cx),
+            Some(View::Browser(v)) => v.focus_handle(cx),
+            _ => self.focus.clone(),
+        };
+        w.focus(&handle);
+        self.changed(cx);
+    }
+
+    pub(super) fn activate(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self
+            .state
+            .layout
+            .panes()
+            .into_iter()
+            .find(|p| p.tabs.contains(&id))
+        {
+            self.state.active = p.id;
+            self.state.layout.pane_mut(self.state.active).active = id;
+            self.focus_current(w, cx);
+        }
+    }
+
+    pub(super) fn scratch(&mut self) -> Resource {
+        self.state.scratch += 1;
+        let id = self.state.alloc();
+        self.state.docs.insert(
+            id,
+            Document {
+                number: self.state.scratch,
+                path: None,
+                recovery: None,
+            },
+        );
+        Resource::Editor(id)
+    }
+
+    fn insert(&mut self, resource: Resource, preview: bool) -> Id {
+        let id = self.state.alloc();
+        self.state.tabs.insert(
+            id,
+            Tab {
+                resource,
+                pinned: false,
+                preview,
+            },
+        );
+        id
+    }
+
+    pub(super) fn add(
+        &mut self,
+        resource: Resource,
+        preview: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.insert(resource, preview);
+        let p = self.state.layout.pane_mut(self.state.active);
+        let previous = if preview {
+            p.tabs.iter().copied().find(|i| self.state.tabs[i].preview)
+        } else {
+            None
+        };
+        p.tabs.push(id);
+        p.active = id;
+        if let Some(old) = previous {
+            self.remove(old)
+        }
+        self.focus_current(w, cx);
+    }
+
+    pub(super) fn open_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            if path.is_dir() {
+                self.state.explorer = true;
+                self.explorer.update(cx, |e, cx| {
+                    e.add_root(path.canonicalize().unwrap_or_else(|_| path.clone()), cx)
+                });
+            }
+            self.open_path(path, false, w, cx);
+        }
+    }
+
+    pub(super) fn open_path(
+        &mut self,
+        path: PathBuf,
+        preview: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = path.canonicalize().unwrap_or(path);
+        if let Some(id) = self
+            .state
+            .tabs
+            .keys()
+            .copied()
+            .find(|&i| self.path(i) == Some(&path))
+        {
+            if !preview {
+                self.state.tabs.get_mut(&id).unwrap().preview = false
+            }
+            self.activate(id, w, cx);
+            return;
+        }
+        let resource = if path.is_dir() {
+            Resource::Directory(path)
+        } else {
+            let d = self.state.alloc();
+            self.state.docs.insert(
+                d,
+                Document {
+                    path: Some(path),
+                    number: 0,
+                    recovery: None,
+                },
+            );
+            Resource::Editor(d)
+        };
+        let current = self.state.current();
+        let replace = !preview
+            && matches!(&self.state.tabs[&current], Tab {
+            resource: Resource::Editor(doc), pinned: false, ..
+        } if self.state.docs[doc].path.is_none()
+            && self.state.docs[doc].recovery.as_ref().is_none_or(|(text, _)| text.is_empty())
+            && !self.dirty(current)
+            && self.state.tabs.values().filter(|tab| tab.resource == Resource::Editor(*doc)).count() == 1);
+        if replace {
+            let id = self.insert(resource, false);
+            let pane = self.state.layout.pane_mut(self.state.active);
+            pane.tabs.push(id);
+            pane.active = id;
+            self.remove(current);
+            self.focus_current(w, cx);
+        } else {
+            self.add(resource, preview, w, cx)
+        }
+    }
+
+    pub(super) fn path(&self, id: Id) -> Option<&PathBuf> {
+        match &self.state.tabs[&id].resource {
+            Resource::Editor(d) => self.state.docs[d].path.as_ref(),
+            Resource::Directory(p) | Resource::File(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub(super) fn cwd(&self, cx: &App) -> PathBuf {
+        let id = self.state.current();
+        if let Some(View::Terminal(t)) = self.views.get(&id) {
+            return t.read(cx).cwd();
+        }
+        self.path(id)
+            .map(|p| {
+                if p.is_dir() {
+                    p.clone()
+                } else {
+                    p.parent().unwrap_or(p).to_owned()
+                }
+            })
+            .or_else(|| self.explorer.read(cx).roots().first().cloned())
+            .unwrap_or_else(home)
+    }
+
+    pub(super) fn title(&self, id: Id, cx: &App) -> String {
+        if let Some(p) = self.path(id) {
+            return name(p);
+        }
+        match self.views.get(&id) {
+            Some(View::Terminal(t)) => t.read(cx).title(),
+            Some(View::Browser(b)) => b.read(cx).title(),
+            _ => match &self.state.tabs[&id].resource {
+                Resource::Editor(d) => format!("Untitled {}", self.state.docs[d].number),
+                Resource::Browser(s) => s.clone(),
+                _ => "Terminal".into(),
+            },
+        }
+    }
+
+    pub(super) fn duplicate(&self, cx: &App) -> Resource {
+        let id = self.state.current();
+        match &self.views[&id] {
+            View::Terminal(t) => Resource::Terminal(t.read(cx).cwd()),
+            View::Browser(b) => Resource::Browser(b.read(cx).url()),
+            _ => self.state.tabs[&id].resource.clone(),
+        }
+    }
+
+    pub(super) fn split(
+        &mut self,
+        vertical: bool,
+        before: bool,
+        source: Option<Id>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dest = self.state.active;
+        let id = if let Some(id) = source {
+            if self.state.layout.pane(dest).tabs == [id] {
+                return;
+            }
+            self.state.layout.remove(id);
+            id
+        } else {
+            self.insert(self.duplicate(cx), false)
+        };
+        let pane = self.state.alloc();
+        let divider = self.state.alloc();
+        self.state
+            .layout
+            .split(dest, divider, Layout::single(pane, id), vertical, before);
+        self.state.active = pane;
+        self.maximized = false;
+        self.focus_current(w, cx);
+    }
+
+    pub(super) fn sort_pins(&mut self) {
+        for p in self
+            .state
+            .layout
+            .panes()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>()
+        {
+            let pane = self.state.layout.pane_mut(p);
+            pane.tabs.sort_by_key(|id| !self.state.tabs[id].pinned);
+            let mut preview = false;
+            for id in &pane.tabs {
+                let tab = self.state.tabs.get_mut(id).unwrap();
+                if preview {
+                    tab.preview = false
+                }
+                preview |= tab.preview;
+            }
+        }
+    }
+
+    fn remove(&mut self, id: Id) {
+        self.views.remove(&id);
+        if let Some(Tab {
+            resource: Resource::Editor(d),
+            ..
+        }) = self.state.tabs.remove(&id)
+            && !self
+                .state
+                .tabs
+                .values()
+                .any(|t| t.resource == Resource::Editor(d))
+        {
+            self.buffers.remove(&d);
+            self.state.docs.remove(&d);
+        }
+        if self.state.layout.remove(id) {
+            let scratch = self.scratch();
+            let tab = self.insert(scratch, false);
+            self.state.layout = Layout::single(self.state.active, tab);
+        }
+        let panes = self.state.layout.panes();
+        if !panes.iter().any(|p| p.id == self.state.active) {
+            self.state.active = panes[0].id;
+            self.maximized = false
+        }
+    }
+
+    pub(super) fn close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let last = self
+            .state
+            .tabs
+            .values()
+            .filter(|t| t.resource == self.state.tabs[&id].resource)
+            .count()
+            == 1;
+        let dirty = last && self.dirty(id);
+        let busy = matches!(self.views.get(&id),Some(View::Terminal(t)) if t.read(cx).busy());
+        if dirty || busy {
+            let options = if dirty {
+                vec!["Save", "Cancel", "Discard"]
+            } else {
+                vec!["Terminate", "Cancel"]
+            };
+            let answer = w.prompt(
+                PromptLevel::Warning,
+                if dirty {
+                    "Save changes before closing?"
+                } else {
+                    "Terminate the running process?"
+                },
+                Some(&self.title(id, cx)),
+                &options,
+                cx,
+            );
+            cx.spawn_in(w, async move |weak, cx| {
+                let Ok(choice) = answer.await else { return };
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    if !this.state.tabs.contains_key(&id) {
+                        return;
+                    }
+                    match choice {
+                        0 if dirty => this.save(id, false, true, w, cx),
+                        0 | 2 => this.finish_close(id, w, cx),
+                        _ => {}
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.finish_close(id, w, cx)
+        }
+    }
+
+    pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        self.remove(id);
+        self.focus_current(w, cx);
+        self.persist(cx);
+    }
+
+    pub(super) fn close_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.persist(cx);
+        let busy = self
+            .views
+            .values()
+            .any(|v| matches!(v,View::Terminal(t) if t.read(cx).busy()));
+        let dirty = self.state.tabs.keys().any(|&i| self.dirty(i));
+        if dirty || busy {
+            let response = w.prompt(
+                PromptLevel::Warning,
+                "Close this window?",
+                Some("Unsaved text will be recovered at next launch. Running terminals will stop."),
+                &["Close", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(w, async move |weak, cx| {
+                if let Ok(0) = response.await {
+                    let _ = weak.update_in(cx, |this, w, cx| {
+                        this.persist(cx);
+                        w.remove_window();
+                    });
+                }
+            })
+            .detach();
+        } else {
+            let _ = cx.global::<Database>().0.forget(self.id);
+            w.remove_window()
+        }
+    }
+}

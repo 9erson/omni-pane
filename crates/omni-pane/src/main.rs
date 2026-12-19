@@ -1,0 +1,187 @@
+mod browser;
+mod commands;
+mod drag;
+mod editor;
+mod files;
+mod large_file;
+mod terminal;
+mod ui;
+mod workspace;
+
+use browser::Browser;
+use commands::{Command, Overlay};
+use editor::Buffer;
+use files::{FileEvent, Files};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    ActiveTheme, Root, Theme,
+    input::{Input, InputEvent, InputState},
+};
+use omni_core::{Document, Id, Layout, Pane, Resource, Session, Settings, Store, Tab};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use terminal::Terminal;
+
+struct Database(Store);
+impl Global for Database {}
+struct Preferences(Settings);
+impl Global for Preferences {}
+
+fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+fn support() -> PathBuf {
+    home().join("Library/Application Support/Omni Pane")
+}
+fn settings_file() -> PathBuf {
+    support().join("settings.toml")
+}
+fn name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+enum View {
+    Large(Entity<large_file::LargeFile>),
+    Editor(Entity<InputState>),
+    Directory(Entity<Files>),
+    Terminal(Entity<Terminal>),
+    Browser(Entity<Browser>),
+    Error(String),
+}
+
+struct Workspace {
+    // GPUI rebuilds the handle between mouse-down and the drag threshold.
+    resize_origin: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
+    id: i64,
+    state: Session,
+    views: HashMap<Id, View>,
+    buffers: HashMap<Id, Buffer>,
+    explorer: Entity<Files>,
+    focus: FocusHandle,
+    maximized: bool,
+    overlay: Option<Overlay>,
+    settings: Settings,
+    pending: Option<Task<()>>,
+    message: Option<String>,
+    visible: Vec<Id>,
+    drag_target: Option<(Id, Option<(bool, bool)>)>,
+}
+
+fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App) {
+    let (id, state) = saved.unwrap_or_else(|| {
+        let state = Session::default();
+        let id = cx
+            .global::<Database>()
+            .0
+            .insert(&state)
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                0
+            });
+        (id, state)
+    });
+    let mut bounds = Bounds::centered(None, size(px(1040.), px(720.)), cx);
+    let offset = px((cx.windows().len() % 6) as f32 * 20.);
+    bounds.origin += point(offset, offset);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(460.), px(280.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Omni Pane".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.), px(9.))),
+        }),
+        ..Default::default()
+    };
+    if let Err(error) = cx.open_window(options, move |window, cx| {
+        let workspace = cx.new(|cx| Workspace::new(id, state, paths, window, cx));
+        cx.new(|cx| Root::new(workspace, window, cx))
+    }) {
+        eprintln!("Cannot open window: {error:#}")
+    }
+}
+
+fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(handle) = cx
+        .active_window()
+        .or_else(|| cx.windows().into_iter().next())
+    {
+        let _ = handle.update(cx, |_, w, cx| {
+            if let Ok(view) = Root::read(w, cx).view().clone().downcast::<Workspace>() {
+                view.update(cx, |this, cx| this.open_paths(paths, w, cx));
+                w.activate_window();
+            }
+        });
+    } else {
+        open_window(None, paths, cx)
+    }
+}
+
+fn main() {
+    let application = Application::new().with_assets(gpui_component_assets::Assets);
+    let (tx, rx) = smol::channel::unbounded();
+    application.on_open_urls(move |urls| {
+        let _ = tx.try_send(
+            urls.into_iter()
+                .filter_map(|s| url::Url::parse(&s).ok()?.to_file_path().ok())
+                .collect::<Vec<_>>(),
+        );
+    });
+    application.on_reopen(|cx| {
+        if cx.windows().is_empty() {
+            open_window(None, vec![], cx)
+        }
+    });
+    application.run(move |cx| {
+        gpui_component::init(cx);
+        Theme::sync_system_appearance(None, cx);
+        let db = fs::create_dir_all(support())
+            .map_err(anyhow::Error::from)
+            .and_then(|_| Store::open(&support().join("session.sqlite3")))
+            .unwrap_or_else(|error| {
+                eprintln!("Session storage unavailable: {error}");
+                Store::open(Path::new(":memory:")).unwrap()
+            });
+        let sessions = db.load().unwrap_or_else(|e| {
+            eprintln!("{e}");
+            vec![]
+        });
+        cx.set_global(Database(db));
+        let settings = fs::read_to_string(settings_file())
+            .ok()
+            .and_then(|s| commands::parse_settings(&s).ok())
+            .unwrap_or_default();
+        cx.set_global(Preferences(settings));
+        commands::install(cx);
+        let paths = std::env::args_os()
+            .skip(1)
+            .filter(|s| !s.to_string_lossy().starts_with("-psn_"))
+            .map(PathBuf::from)
+            .collect();
+        if sessions.is_empty() {
+            open_window(None, paths, cx)
+        } else {
+            for saved in sessions {
+                open_window(Some(saved), vec![], cx)
+            }
+            open_paths(paths, cx)
+        }
+        cx.spawn(async move |cx| {
+            while let Ok(paths) = rx.recv().await {
+                let _ = cx.update(|cx| open_paths(paths, cx));
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+}

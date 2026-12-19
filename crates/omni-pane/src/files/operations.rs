@@ -1,0 +1,164 @@
+use anyhow::{Context, Result, ensure};
+use objc2_foundation::{NSFileManager, NSURL};
+use std::{
+    ffi::CString,
+    fs,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug)]
+pub(super) enum Operation {
+    Create(PathBuf, bool),
+    Copy(PathBuf, PathBuf),
+    Move(PathBuf, PathBuf),
+    Trash(PathBuf),
+}
+
+pub(super) fn child(dir: &Path, name: &str) -> Result<PathBuf> {
+    ensure!(
+        !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
+        "Enter one file or folder name"
+    );
+    Ok(dir.join(name))
+}
+
+pub(super) fn duplicate(path: &Path) -> Result<PathBuf> {
+    let stem = path.file_stem().context("No file name")?;
+    for i in 1..10000 {
+        let mut name = stem.to_owned();
+        name.push(if i == 1 {
+            " copy".into()
+        } else {
+            format!(" copy {i}")
+        });
+        if let Some(ext) = path.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+        let candidate = path.with_file_name(name);
+        if !candidate.try_exists()? && !candidate.is_symlink() {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!("No available copy name")
+}
+
+pub(super) struct Undo(Operation, u64, u64);
+
+impl Undo {
+    pub fn checked(&self) -> Result<Operation> {
+        let m = self.0.source().symlink_metadata()?;
+        ensure!(
+            (m.dev(), m.ino()) == (self.1, self.2),
+            "Item replaced since last operation"
+        );
+        Ok(self.0.clone())
+    }
+}
+
+impl Operation {
+    pub fn source(&self) -> &Path {
+        match self {
+            Self::Create(p, _) | Self::Copy(p, _) | Self::Move(p, _) | Self::Trash(p) => p,
+        }
+    }
+    pub fn run(&self) -> Result<Option<Undo>> {
+        use Operation::*;
+        let url = |p: &Path| NSURL::from_file_path(p).context("Invalid file URL");
+        let manager = NSFileManager::defaultManager();
+        let inverse = match self {
+            Create(p, folder) => {
+                if *folder {
+                    fs::create_dir(p)?
+                } else {
+                    fs::File::create_new(p)?;
+                }
+                Trash(p.clone())
+            }
+            Copy(from, to) => {
+                if !from.is_symlink() && from.is_dir() {
+                    let parent = to.parent().context("Missing destination")?.canonicalize()?;
+                    ensure!(
+                        !parent.starts_with(from.canonicalize()?),
+                        "Cannot copy a folder inside itself"
+                    );
+                }
+                ensure!(
+                    !to.try_exists()? && !to.is_symlink(),
+                    "Destination already exists"
+                );
+                manager
+                    .copyItemAtURL_toURL_error(&*url(from)?, &*url(to)?)
+                    .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
+                Trash(to.clone())
+            }
+            Move(from, to) => {
+                let a = CString::new(from.as_os_str().as_bytes())?;
+                let b = CString::new(to.as_os_str().as_bytes())?;
+                // Both paths remain NUL-terminated for the call. Never replace an existing item.
+                if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                Move(to.clone(), from.clone())
+            }
+            Trash(p) => {
+                let mut target = None;
+                manager
+                    .trashItemAtURL_resultingItemURL_error(&*url(p)?, Some(&mut target))
+                    .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
+                let Some(target) = target.and_then(|t| t.to_file_path()) else {
+                    return Ok(None);
+                };
+                Move(target, p.clone())
+            }
+        };
+        Ok(inverse
+            .source()
+            .symlink_metadata()
+            .ok()
+            .map(|m| Undo(inverse, m.dev(), m.ino())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exclusive_operations() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "omni-ops-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        for bad in ["", "../escape", "..", ".", "/tmp"] {
+            assert!(child(&dir, bad).is_err())
+        }
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, "source")?;
+        fs::write(&b, "existing")?;
+        assert!(Operation::Move(a.clone(), b.clone()).run().is_err());
+        assert!(Operation::Copy(a.clone(), b.clone()).run().is_err());
+        assert!(Operation::Create(b.clone(), false).run().is_err());
+        assert!(
+            Operation::Copy(dir.clone(), dir.join("nested"))
+                .run()
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&b)?, "existing");
+        let copy = duplicate(&a)?;
+        Operation::Copy(a.clone(), copy.clone()).run()?;
+        assert_eq!(duplicate(&a)?, dir.join("a copy 2.txt"));
+        let undo = Operation::Move(a.clone(), dir.join("moved"))
+            .run()?
+            .unwrap();
+        undo.checked()?.run()?;
+        assert_eq!(fs::read_to_string(a)?, "source");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

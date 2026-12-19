@@ -1,0 +1,11 @@
+# Product intent
+
+Omni Pane should let someone start typing immediately, then bring files, a shell or a reference page alongside their work. macOS comes first. Follow the system appearance, use 13 px interface text and Lucide icons, and leave out permanent toolbars and status bars.
+
+A fresh window opens a numbered scratch editor with both sidebars collapsed. Returning users resume their session. Each window owns its layout. Split any pane horizontally or vertically, drag dividers and move tabs between panes. A preview can be replaced until pinned or edited.
+
+The explorer and metadata inspector each serve the whole window. Browse multiple roots and favorites with native file icons. Use a directory tab for a detailed listing and context commands for file operations. The inspector follows the current selection.
+
+Use ⌘K to search commands by fuzzy match. Keep common actions available from the keyboard and show context commands where they apply. Editing a file in two panes should feel like editing one document. Saving is explicit. Recovery protects drafts without silently overwriting files.
+
+Settings and sessions stay local. No telemetry. Network access for a requested web page belongs to that page. Cloud sync, LSP, converters and plugins are deferred.

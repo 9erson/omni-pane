@@ -1,0 +1,686 @@
+use super::*;
+use Command::*;
+use gpui_component::{
+    ActiveTheme, Sizable,
+    input::Input,
+    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+};
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::NSString;
+
+#[derive(Clone)]
+struct Drag(PathBuf, bool);
+impl Render for Drag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(cx.theme().popover)
+            .rounded_md()
+            .px_2()
+            .child(name(&self.0))
+    }
+}
+
+impl Files {
+    fn command(&mut self, cmd: Command, p: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        let folder = containing(&p);
+        match cmd {
+            NewFile | NewFolder | Rename | Move | Location | Add => {
+                let value = match cmd {
+                    Rename => name(&p),
+                    Location | Move => folder.display().to_string(),
+                    Add => home().display().to_string(),
+                    _ => String::new(),
+                };
+                self.edit = Some((
+                    cmd,
+                    if matches!(cmd, NewFile | NewFolder) {
+                        folder
+                    } else {
+                        p
+                    },
+                ));
+                self.input.update(cx, |input, cx| {
+                    input.set_value(value, w, cx);
+                    input.focus(w, cx)
+                });
+            }
+            Open => cx.emit(FileEvent::Open(p, false)),
+            Terminal => cx.emit(FileEvent::Terminal(folder)),
+            External | Finder | QuickLook => {
+                let mut command = std::process::Command::new(if cmd == QuickLook {
+                    "/usr/bin/qlmanage"
+                } else {
+                    "/usr/bin/open"
+                });
+                if cmd == Finder {
+                    command.arg("-R");
+                } else if cmd == QuickLook {
+                    command.arg("-p");
+                }
+                command.arg(p);
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = command.status();
+                    })
+                    .detach();
+            }
+            CopyPath => cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string())),
+            Copy | Cut => CLIP.with_borrow_mut(|c| *c = Some((p, cmd == Cut))),
+            Paste => {
+                if let Some((from, cut)) = CLIP.with_borrow(Clone::clone) {
+                    self.transfer(from, folder, cut, cx)
+                }
+            }
+            Duplicate => match duplicate(&p) {
+                Ok(to) => self.run(Operation::Copy(p, to), false, cx),
+                Err(e) => self.error = Some(e.to_string()),
+            },
+            Trash => self.run(Operation::Trash(p), false, cx),
+            Undo => {
+                if let Some(u) = self.undo.last() {
+                    match u.checked() {
+                        Ok(op) => self.run(op, true, cx),
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
+                }
+            }
+            Pin => {
+                if self.pins.contains(&p) {
+                    self.pins.retain(|x| x != &p)
+                } else {
+                    self.pins.push(p)
+                }
+                self.save_pins(cx)
+            }
+            Remove => {
+                self.roots.retain(|x| x != &p);
+                self.refresh(cx);
+                cx.emit(FileEvent::Changed)
+            }
+            Hidden => {
+                self.hidden = !self.hidden;
+                self.refresh(cx)
+            }
+            Refresh => self.refresh(cx),
+            Back | Forward => {
+                let (src, dst) = if cmd == Back {
+                    (&mut self.back, &mut self.forward)
+                } else {
+                    (&mut self.forward, &mut self.back)
+                };
+                if let Some(next) = src.pop() {
+                    if let Some(prev) = self.dir.replace(next) {
+                        dst.push(prev)
+                    }
+                    self.reset(cx)
+                }
+            }
+            Up => {
+                if let Some(parent) = p.parent() {
+                    self.navigate(parent.to_owned(), cx)
+                }
+            }
+        }
+        cx.notify()
+    }
+    fn toggle(&mut self, p: PathBuf, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&p) {
+            self.expanded.insert(p);
+        }
+        self.refresh(cx)
+    }
+    fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        if self.edit.is_some() {
+            if k.key == "escape" {
+                self.edit = None;
+                w.focus(&self.focus);
+                cx.notify();
+                cx.stop_propagation()
+            }
+            return;
+        }
+        let current = self
+            .dir
+            .clone()
+            .or_else(|| self.roots.first().cloned())
+            .unwrap_or_else(home);
+        let p = self.selected.clone().unwrap_or_else(|| current.clone());
+        let cmd = match (k.modifiers.platform, k.key.as_str()) {
+            (true, "l") => Some(Location),
+            (true, "[") => Some(Back),
+            (true, "]") => Some(Forward),
+            (true, "up") if self.dir.is_some() => Some(Up),
+            (true, ".") => Some(Hidden),
+            (true, "r") => Some(Refresh),
+            (true, "z") => Some(Undo),
+            (true, "v") => Some(Paste),
+            (true, "n") if k.modifiers.shift => Some(NewFolder),
+            _ if self.selected.is_none() => None,
+            (true, "c") => Some(if k.modifiers.alt { CopyPath } else { Copy }),
+            (true, "x") => Some(Cut),
+            (true, "d") => Some(Duplicate),
+            (true, "backspace") => Some(Trash),
+            (false, "space") => Some(QuickLook),
+            (false, "f2") => Some(Rename),
+            _ => None,
+        };
+        if let Some(cmd) = cmd {
+            self.command(
+                cmd,
+                if matches!(cmd, Location | Up) {
+                    current
+                } else {
+                    p
+                },
+                w,
+                cx,
+            )
+        } else if !self.rows.is_empty() {
+            let index = self.index();
+            let i = index.unwrap_or(0);
+            let row = self.rows[i].clone();
+            let next = match k.key.as_str() {
+                "down" if !k.modifiers.platform => {
+                    index.map_or(0, |i| (i + 1).min(self.rows.len() - 1))
+                }
+                "up" => i.saturating_sub(1),
+                "home" => 0,
+                "end" => self.rows.len() - 1,
+                "left" if self.dir.is_none() => {
+                    if self.expanded.remove(&row.path) {
+                        self.refresh(cx);
+                        i
+                    } else {
+                        self.rows[..i]
+                            .iter()
+                            .rposition(|r| r.depth < row.depth)
+                            .unwrap_or(i)
+                    }
+                }
+                "right" if row.folder && self.dir.is_none() => {
+                    if self.expanded.insert(row.path) {
+                        self.refresh(cx);
+                        i
+                    } else if self.rows.get(i + 1).is_some_and(|r| r.depth > row.depth) {
+                        i + 1
+                    } else {
+                        i
+                    }
+                }
+                "enter" | "down" | "right" => {
+                    if row.folder && self.dir.is_some() {
+                        self.navigate(row.path, cx)
+                    } else if row.folder && !k.modifiers.platform {
+                        self.toggle(row.path, cx)
+                    } else {
+                        cx.emit(FileEvent::Open(row.path, false))
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => return,
+            };
+            self.selected = Some(self.rows[next].path.clone());
+            self.scroll.scroll_to_item(next, ScrollStrategy::Center);
+            cx.notify();
+        } else {
+            return;
+        }
+        cx.stop_propagation()
+    }
+    fn menu(
+        &self,
+        p: PathBuf,
+        folder: bool,
+        background: bool,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+        let mut items = vec![("New File…", NewFile), ("New Folder…", NewFolder)];
+        if !background {
+            items.extend([
+                ("Open in Tab", Open),
+                ("Open Externally", External),
+                ("Quick Look", QuickLook),
+            ]);
+            if self.roots.contains(&p) {
+                items.push(("Remove from Workspace", Remove))
+            } else if folder && self.dir.is_none() {
+                items.push((
+                    if self.pins.contains(&p) {
+                        "Unpin"
+                    } else {
+                        "Pin to Favorites"
+                    },
+                    Pin,
+                ))
+            }
+            items.extend([
+                ("Rename…", Rename),
+                ("Duplicate", Duplicate),
+                ("Move to Folder…", Move),
+                ("Copy", Copy),
+                ("Cut", Cut),
+            ]);
+        }
+        if CLIP.with_borrow(|c| c.is_some()) {
+            items.push(("Paste", Paste))
+        }
+        items.extend([
+            ("Copy Path", CopyPath),
+            ("Reveal in Finder", Finder),
+            ("Terminal Here", Terminal),
+        ]);
+        if !background {
+            items.push(("Move to Trash", Trash))
+        }
+        if !self.undo.is_empty() {
+            items.push(("Undo", Undo))
+        }
+        let weak = cx.weak_entity();
+        move |mut menu, _, _| {
+            for &(label, cmd) in &items {
+                if matches!(cmd, Open | Rename | CopyPath | Trash) {
+                    menu = menu.separator()
+                }
+                let weak = weak.clone();
+                let p = p.clone();
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                    let _ = weak.update(cx, |this, cx| this.command(cmd, p.clone(), w, cx));
+                }));
+            }
+            menu
+        }
+    }
+    fn icon(&mut self, row: &Row) -> Option<Arc<Image>> {
+        let key = if row.depth == 0 && self.dir.is_none()
+            || row.path.extension().is_some_and(|s| s == "app")
+        {
+            row.path.clone()
+        } else if row.folder {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(row.path.extension().unwrap_or_default())
+        };
+        if let Some(image) = self.icons.get(&key) {
+            return Some(image.clone());
+        }
+        let icon =
+            NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(row.path.to_str()?));
+        let data = icon.TIFFRepresentation()?;
+        let image = Arc::new(Image::from_bytes(ImageFormat::Tiff, data.to_vec()));
+        if self.icons.len() > 256 {
+            self.icons.clear()
+        }
+        self.icons.insert(key, image.clone());
+        Some(image)
+    }
+}
+
+impl Files {
+    fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let row = self.rows[i].clone();
+        let p = row.path.clone();
+        let selected = self.selected.as_ref() == Some(&p);
+        let tree = self.dir.is_none();
+        let expanded = self.expanded.contains(&p);
+        let icon = self.icon(&row);
+        let muted = cx.theme().muted_foreground;
+        let hover = cx.theme().list_hover;
+        let active = cx.theme().list_active;
+        let menu = self.menu(p.clone(), row.folder, false, cx);
+        let target = p.clone();
+        let external = p.clone();
+        let mut line = div()
+            .id(("entry", i))
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(24.))
+            .w_full()
+            .rounded_sm()
+            .pr_2()
+            .pl(px(7. + row.depth as f32 * 15.))
+            .hover(move |s| s.bg(hover))
+            .when(selected, |s| s.bg(active))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, w, cx| {
+                    w.focus(&this.focus);
+                    this.selected = Some(p.clone());
+                    cx.notify()
+                }),
+            )
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                if row.folder {
+                    if e.click_count() >= 2 {
+                        if tree {
+                            cx.emit(FileEvent::Open(target.clone(), false))
+                        } else {
+                            this.navigate(target.clone(), cx)
+                        }
+                    } else if tree {
+                        this.toggle(target.clone(), cx)
+                    }
+                } else {
+                    cx.emit(FileEvent::Open(target.clone(), e.click_count() == 1))
+                }
+            }))
+            .on_drag(Drag(row.path.clone(), row.favorite), |d, _, _, cx| {
+                cx.new(|_| d.clone())
+            });
+        if row.folder {
+            let dest = row.path.clone();
+            line = line
+                .drag_over::<Drag>(|s, _, _, cx| s.bg(cx.theme().drop_target))
+                .drag_over::<ExternalPaths>(|s, _, _, cx| s.bg(cx.theme().drop_target))
+                .on_drop(cx.listener(move |this, d: &Drag, _, cx| {
+                    if d.1 && row.favorite {
+                        if let (Some(a), Some(b)) = (
+                            this.pins.iter().position(|p| p == &d.0),
+                            this.pins.iter().position(|p| p == &dest),
+                        ) {
+                            let pin = this.pins.remove(a);
+                            this.pins.insert(b, pin);
+                            this.save_pins(cx)
+                        }
+                    } else if !d.1 && d.0 != dest {
+                        this.transfer(d.0.clone(), dest.clone(), true, cx)
+                    }
+                    cx.stop_propagation()
+                }))
+                .on_drop(cx.listener(move |this, d: &ExternalPaths, _, cx| {
+                    this.finder_drop(d, Some(external.clone()), cx);
+                    cx.stop_propagation()
+                }));
+        }
+        if tree {
+            line = line.child(div().w(px(10.)).flex_shrink_0().text_color(muted).child(
+                if !row.folder {
+                    ""
+                } else if expanded {
+                    "⌄"
+                } else {
+                    "›"
+                },
+            ));
+        }
+        line = line
+            .when_some(icon, |s, icon| {
+                s.child(img(icon).size(px(16.)).flex_shrink_0())
+            })
+            .child(div().flex_1().min_w_0().truncate().child(name(&row.path)));
+        if row.favorite {
+            line = line.child(div().text_color(muted).child("★"))
+        }
+        if !tree {
+            line = self.columns(line, row.date, row.size, cx)
+        }
+        div()
+            .id(("file-menu", i))
+            .child(line.context_menu(menu))
+            .into_any_element()
+    }
+    fn columns(
+        &self,
+        mut line: Stateful<Div>,
+        date: String,
+        size: String,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let col = |n, text| {
+            div()
+                .w(px(n))
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
+        if self.width > px(470.) {
+            line = line.child(col(138., date))
+        }
+        if self.width > px(280.) {
+            line = line.child(col(76., size).text_right())
+        }
+        line
+    }
+    fn finder_drop(&mut self, d: &ExternalPaths, to: Option<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(to) = to {
+            if let [p] = d.paths() {
+                self.transfer(p.clone(), to, false, cx)
+            } else {
+                self.error = Some("Drop one item at a time".into());
+                cx.notify()
+            }
+        } else {
+            for p in d.paths() {
+                if p.is_dir() {
+                    self.add_root(p.clone(), cx)
+                } else {
+                    cx.emit(FileEvent::Open(p.clone(), false))
+                }
+            }
+        }
+    }
+    fn toolbar(&self, cx: &mut Context<Self>) -> Div {
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .h(px(30.))
+            .flex_shrink_0()
+            .overflow_hidden();
+        let current = self
+            .dir
+            .clone()
+            .or_else(|| self.roots.first().cloned())
+            .unwrap_or_else(home);
+        let hover = cx.theme().list_hover;
+        let button = |id: usize, label: String, cmd, p: PathBuf| {
+            div()
+                .id(("file-control", id))
+                .px_1()
+                .rounded_sm()
+                .truncate()
+                .hover(move |s| s.bg(hover))
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |this, _, w, cx| this.command(cmd, p.clone(), w, cx)))
+        };
+        if let Some(dir) = &self.dir {
+            for (i, label, cmd, enabled) in [
+                (0, "‹", Back, !self.back.is_empty()),
+                (1, "›", Forward, !self.forward.is_empty()),
+                (2, "↑", Up, dir.parent().is_some()),
+            ] {
+                bar = bar.child(
+                    button(i, label.into(), cmd, current.clone())
+                        .flex_shrink_0()
+                        .text_size(px(16.))
+                        .when(!enabled, |s| s.opacity(0.35)),
+                );
+            }
+            let mut crumbs = div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .overflow_hidden();
+            let count = if self.width > px(550.) { 5 } else { 2 };
+            let paths = dir.ancestors().take(count).collect::<Vec<_>>();
+            for (i, p) in paths.into_iter().rev().enumerate() {
+                if i > 0 {
+                    crumbs = crumbs.child(div().text_color(cx.theme().muted_foreground).child("›"))
+                }
+                let path = p.to_owned();
+                crumbs = crumbs.child(
+                    div()
+                        .id(("crumb", i))
+                        .truncate()
+                        .px_1()
+                        .rounded_sm()
+                        .hover(move |s| s.bg(hover))
+                        .child(name(p))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.dir.as_ref() == Some(&path) {
+                                this.command(Location, path.clone(), w, cx)
+                            } else {
+                                this.navigate(path.clone(), cx)
+                            }
+                        })),
+                );
+            }
+            bar = bar.child(crumbs);
+        } else {
+            bar = bar
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Explorer"),
+                )
+                .child(button(3, "＋".into(), Add, current.clone()));
+        }
+        bar.child(
+            button(
+                4,
+                if self.hidden {
+                    "Hide Dotfiles"
+                } else {
+                    "Dotfiles"
+                }
+                .into(),
+                Hidden,
+                current.clone(),
+            )
+            .text_size(px(11.))
+            .text_color(cx.theme().muted_foreground),
+        )
+        .child(button(5, "↻".into(), Refresh, current.clone()))
+        .child(
+            button(6, "•••".into(), Location, current.clone())
+                .context_menu(self.menu(current, true, true, cx)),
+        )
+    }
+}
+
+impl Render for Files {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.weak_entity();
+        let dir = self.dir.clone();
+        let target = dir.clone();
+        let mut root = div()
+            .id("files")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(cx.theme().foreground)
+            .bg(cx.theme().background)
+            .on_key_down(cx.listener(Self::key))
+            .on_drop(cx.listener(move |this, d: &ExternalPaths, _, cx| {
+                this.finder_drop(d, dir.clone(), cx);
+                cx.stop_propagation()
+            }))
+            .on_drop(cx.listener(move |this, d: &Drag, _, cx| {
+                if let Some(p) = target.clone()
+                    && !d.1
+                {
+                    this.transfer(d.0.clone(), p, true, cx)
+                }
+            }))
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.width != bounds.size.width {
+                                this.width = bounds.size.width;
+                                cx.notify()
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .w_full()
+                .h(px(0.)),
+            )
+            .child(self.toolbar(cx));
+        if let Some((cmd, _)) = &self.edit {
+            let label = match cmd {
+                NewFile => "New file",
+                NewFolder => "New folder",
+                Rename => "Rename",
+                Move => "Move to",
+                Add => "Add folder",
+                _ => "Path",
+            };
+            root = root.child(
+                div()
+                    .flex()
+                    .px_2()
+                    .gap_1()
+                    .items_center()
+                    .child(label)
+                    .child(Input::new(&self.input).small()),
+            );
+        }
+        if let Some(err) = self.error.clone() {
+            root = root.child(
+                div()
+                    .id("file-error")
+                    .px_2()
+                    .text_color(cx.theme().danger)
+                    .child(err)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.error = None;
+                        cx.notify()
+                    })),
+            )
+        }
+        if let Some(dir) = self.dir.clone() {
+            let header = self.columns(
+                div()
+                    .id("columns")
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .h(px(24.))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(div().flex_1().child("Name")),
+                "Date Modified".into(),
+                "Size".into(),
+                cx,
+            );
+            root = root.child(header.context_menu(self.menu(dir, true, true, cx)));
+        }
+        let list = uniform_list(
+            "files-list",
+            self.rows.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .filter(|i| *i < this.rows.len())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|i| this.row(i, cx))
+                    .collect()
+            }),
+        )
+        .track_scroll(self.scroll.clone())
+        .flex_1()
+        .min_h_0()
+        .w_full();
+        root.child(list)
+            .when(self.busy, |s| s.child(div().px_2().child("Working…")))
+    }
+}

@@ -1,0 +1,658 @@
+use super::*;
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub(super) enum Command {
+    NewTab,
+    NewWindow,
+    Quit,
+    SaveAs,
+    Terminal,
+    Browser,
+    SplitRight,
+    SplitDown,
+    Close,
+    Pin,
+    Maximize,
+    Explorer,
+    Inspector,
+    Palette,
+    FindFile,
+    Settings,
+    OpenFile,
+    OpenFolder,
+    Save,
+    Activate(Id),
+    Line(u32),
+    File(usize),
+    MoveTab,
+    MoveTo(Id),
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Action)]
+#[action(namespace = omni, no_json)]
+pub(super) struct Run {
+    pub command: Command,
+}
+pub(super) enum Overlay {
+    Palette {
+        input: Entity<InputState>,
+        selected: usize,
+        files: Vec<PathBuf>,
+    },
+    Settings {
+        search: Entity<InputState>,
+        bindings: Vec<Entity<InputState>>,
+    },
+}
+pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
+    Settings::parse(s)
+}
+fn shortcut_defaults() -> [(&'static str, Command); 16] {
+    [
+        ("cmd-n", Command::NewWindow),
+        ("cmd-q", Command::Quit),
+        ("cmd-shift-s", Command::SaveAs),
+        ("cmd-d", Command::SplitRight),
+        ("cmd-shift-d", Command::SplitDown),
+        ("cmd-b", Command::Explorer),
+        ("cmd-alt-b", Command::Inspector),
+        ("cmd-j", Command::Terminal),
+        ("cmd-shift-b", Command::Browser),
+        ("cmd-k", Command::Palette),
+        ("cmd-p", Command::FindFile),
+        ("cmd-t", Command::NewTab),
+        ("cmd-w", Command::Close),
+        ("cmd-s", Command::Save),
+        ("cmd-o", Command::OpenFile),
+        ("cmd-,", Command::Settings),
+    ]
+}
+pub(super) fn install(cx: &mut App) {
+    let defaults = shortcut_defaults();
+    let shortcuts = cx.global::<Preferences>().0.shortcuts.clone();
+    cx.bind_keys(defaults.into_iter().map(|(default, command)| {
+        let name = format!("{command:?}");
+        let key = shortcuts.get(&name).map(String::as_str).unwrap_or(default);
+        let key = if !key.trim().is_empty()
+            && key
+                .split_whitespace()
+                .all(|part| gpui::Keystroke::parse(part).is_ok())
+        {
+            key
+        } else {
+            default
+        };
+        KeyBinding::new(key, Run { command }, None)
+    }));
+}
+impl Workspace {
+    pub(super) fn on_run(&mut self, action: &Run, w: &mut Window, cx: &mut Context<Self>) {
+        self.run(action.command, w, cx);
+    }
+    pub(super) fn run(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
+        match cmd {
+            Command::Activate(id) => self.activate(id, w, cx),
+            Command::Line(line) => {
+                if let Some(View::Editor(input)) = self.views.get(&self.state.current()) {
+                    input.update(cx, |input, cx| {
+                        input.set_cursor_position(
+                            gpui_component::input::Position::new(line - 1, 0),
+                            w,
+                            cx,
+                        )
+                    });
+                }
+            }
+            Command::File(index) => {
+                if let Some(Overlay::Palette { files, .. }) = &self.overlay {
+                    if let Some(path) = files.get(index).cloned() {
+                        self.open_paths(vec![path], w, cx);
+                    }
+                }
+            }
+            Command::MoveTab => {
+                self.run(Command::Palette, w, cx);
+                if let Some(Overlay::Palette { input, .. }) = &self.overlay {
+                    input.update(cx, |input, cx| input.set_value("move to pane ", w, cx));
+                }
+            }
+            Command::MoveTo(pane) => {
+                if self.state.layout.panes().iter().any(|p| p.id == pane)
+                    && pane != self.state.active
+                {
+                    self.state.layout.move_tab(self.state.current(), pane, None);
+                    self.state.active = pane;
+                    self.sort_pins();
+                    self.changed(cx);
+                }
+            }
+            Command::NewWindow => open_window(None, vec![], cx),
+            // Closing the window deletes clean sessions. Quit instead lets each
+            // workspace persist its layout through its on_app_quit callback.
+            Command::Quit => cx.quit(),
+            Command::SaveAs => self.save(self.state.current(), true, false, w, cx),
+            Command::NewTab => {
+                let resource = self.scratch();
+                self.add(resource, false, w, cx);
+            }
+            Command::Terminal => self.add(Resource::Terminal(self.cwd(cx)), false, w, cx),
+            Command::Browser => self.add(Resource::Browser(String::new()), false, w, cx),
+            Command::SplitRight => self.split(true, false, None, w, cx),
+            Command::SplitDown => self.split(false, false, None, w, cx),
+            Command::Close => self.close(self.state.current(), w, cx),
+            Command::Save => self.save(self.state.current(), false, false, w, cx),
+            Command::Pin => {
+                let tab = self.state.tabs.get_mut(&self.state.current()).unwrap();
+                tab.pinned = !tab.pinned;
+                tab.preview = false;
+                self.sort_pins();
+                self.changed(cx);
+            }
+            Command::Maximize => {
+                self.maximized = !self.maximized;
+                self.ensure_visible(w, cx);
+                self.changed(cx);
+            }
+            Command::Explorer => {
+                self.state.explorer = !self.state.explorer;
+                self.changed(cx);
+            }
+            Command::Inspector => {
+                self.state.inspector = !self.state.inspector;
+                self.changed(cx);
+            }
+            Command::Palette | Command::FindFile | Command::Settings => {
+                self.overlay = Some(if !matches!(cmd, Command::Settings) {
+                    let input = cx.new(|cx| {
+                        let mut field =
+                            InputState::new(w, cx).placeholder("Commands, @ tabs, / files, : line");
+                        if matches!(cmd, Command::FindFile) {
+                            field.set_value("/", w, cx);
+                        }
+                        field
+                    });
+                    cx.subscribe_in(&input, w, |this, _, event, w, cx| {
+                        if matches!(event, InputEvent::PressEnter { .. }) {
+                            this.execute_palette(w, cx);
+                        } else {
+                            if let Some(Overlay::Palette { selected, .. }) = &mut this.overlay {
+                                *selected = 0;
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                    input.update(cx, |input, cx| input.focus(w, cx));
+                    let roots = self.explorer.read(cx).roots();
+                    let work = cx.background_executor().spawn(async move {
+                        let mut files = Vec::new();
+                        let mut dirs = roots;
+                        let mut visited = 0;
+                        while let Some(dir) = dirs.pop() {
+                            if visited >= 20000 || files.len() >= 10000 {
+                                break;
+                            }
+                            if let Ok(entries) = std::fs::read_dir(dir) {
+                                for entry in entries.flatten() {
+                                    visited += 1;
+                                    if visited >= 20000 {
+                                        break;
+                                    }
+                                    if let Ok(kind) = entry.file_type() {
+                                        if kind.is_dir()
+                                            && !matches!(
+                                                entry.file_name().to_str(),
+                                                Some(".git" | "node_modules" | "target")
+                                            )
+                                        {
+                                            dirs.push(entry.path());
+                                        } else if kind.is_file() {
+                                            files.push(entry.path());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        files.sort();
+                        files
+                    });
+                    cx.spawn(async move |weak, cx| {
+                        let files = work.await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(Overlay::Palette { files: current, .. }) = &mut this.overlay
+                            {
+                                *current = files;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                    Overlay::Palette {
+                        input,
+                        selected: 0,
+                        files: Vec::new(),
+                    }
+                } else {
+                    let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search settings"));
+                    cx.subscribe_in(&search, w, |_, _, _: &InputEvent, _, cx| cx.notify())
+                        .detach();
+                    let bindings = shortcut_defaults()
+                        .into_iter()
+                        .map(|(default, command)| {
+                            let value = self
+                                .settings
+                                .shortcuts
+                                .get(&format!("{command:?}"))
+                                .cloned()
+                                .unwrap_or_else(|| default.to_owned());
+                            let input = cx.new(|cx| {
+                                let mut input = InputState::new(w, cx);
+                                input.set_value(value, w, cx);
+                                input
+                            });
+                            cx.subscribe_in(&input, w, |_, _, _: &InputEvent, _, cx| cx.notify())
+                                .detach();
+                            input
+                        })
+                        .collect();
+                    search.update(cx, |field, cx| field.focus(w, cx));
+                    Overlay::Settings { search, bindings }
+                });
+                self.ensure_visible(w, cx);
+                cx.notify();
+            }
+            Command::OpenFile | Command::OpenFolder => {
+                let folder = matches!(cmd, Command::OpenFolder);
+                let response = cx.prompt_for_paths(PathPromptOptions {
+                    files: !folder,
+                    directories: folder,
+                    multiple: true,
+                    prompt: None,
+                });
+                cx.spawn_in(w, async move |weak, cx| {
+                    if let Ok(Ok(Some(paths))) = response.await {
+                        let _ = weak.update_in(cx, |this, w, cx| this.open_paths(paths, w, cx));
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+    fn update_preferences(&mut self, settings: Settings, cx: &mut Context<Self>) {
+        let result = (|| -> anyhow::Result<()> {
+            let path = settings_file();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, toml::to_string_pretty(&settings)?)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("Could not save settings: {error:#}");
+            return;
+        }
+        cx.set_global(Preferences(settings));
+        cx.notify();
+    }
+    fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Palette {
+            input, selected, ..
+        }) = &self.overlay
+        else {
+            return;
+        };
+        let commands = self.palette_matches(&input.read(cx).value().to_string(), cx);
+        if let Some((_, cmd)) = commands.get(*selected).cloned() {
+            if matches!(cmd, Command::File(_)) {
+                self.run(cmd, w, cx);
+                self.overlay = None;
+            } else {
+                self.overlay = None;
+                self.run(cmd, w, cx);
+            }
+            if self.overlay.is_none() && !matches!(cmd, Command::Quit) {
+                self.focus_current(w, cx);
+            }
+        }
+    }
+    pub(super) fn render_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(overlay) = &self.overlay else {
+            return div().into_any_element();
+        };
+        let label = match overlay {
+            Overlay::Palette { .. } => "Commands",
+            Overlay::Settings { .. } => "Settings",
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.14))
+            .occlude()
+            .flex()
+            .justify_center()
+            .items_start()
+            .child(
+                div()
+                    .id("workspace-overlay")
+                    .mt(px(40.))
+                    .max_h(relative(0.85))
+                    .overflow_y_scroll()
+                    .rounded_lg()
+                    .shadow_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .p_4()
+                    .bg(cx.theme().background)
+                    .child(label)
+                    .when(matches!(overlay, Overlay::Settings { .. }), |el| {
+                        let settings = &self.settings;
+                        let Overlay::Settings { search, bindings } = overlay else {
+                            unreachable!()
+                        };
+                        let query = search.read(cx).value().to_lowercase();
+                        el.w(px(500.))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                                if event.keystroke.key == "escape" {
+                                    this.overlay = None;
+                                    this.focus_current(w, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(Input::new(search))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .when("wrap".contains(&query), |el| {
+                                el.child(
+                                    div()
+                                        .id("settings-wrap")
+                                        .child(format!(
+                                            "Wrap: {}",
+                                            if settings.wrap { "On" } else { "Off" }
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let mut settings = this.settings.clone();
+                                            settings.wrap = !settings.wrap;
+                                            this.update_preferences(settings, cx);
+                                        })),
+                                )
+                            })
+                            .when("line numbers".contains(&query), |el| {
+                                el.child(
+                                    div()
+                                        .id("settings-lines")
+                                        .child(format!(
+                                            "Line numbers: {}",
+                                            if settings.line_numbers { "On" } else { "Off" }
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let mut settings = this.settings.clone();
+                                            settings.line_numbers = !settings.line_numbers;
+                                            this.update_preferences(settings, cx);
+                                        })),
+                                )
+                            })
+                            .when("font size".contains(&query), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(div().id("font-smaller").child("−").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                let mut settings = this.settings.clone();
+                                                settings.font_size =
+                                                    settings.font_size.saturating_sub(1).max(9);
+                                                this.update_preferences(settings, cx);
+                                            }),
+                                        ))
+                                        .child(format!("Font size: {}", settings.font_size))
+                                        .child(div().id("font-larger").child("+").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                let mut settings = this.settings.clone();
+                                                settings.font_size =
+                                                    settings.font_size.saturating_add(1).min(36);
+                                                this.update_preferences(settings, cx);
+                                            }),
+                                        )),
+                                )
+                            })
+                            .child("Shortcuts (restart required)")
+                            .children(
+                                shortcut_defaults()
+                                    .into_iter()
+                                    .zip(bindings.iter())
+                                    .enumerate()
+                                    .filter_map(|(index, ((_, command), input))| {
+                                        let name = format!("{command:?}");
+                                        if !name.to_lowercase().contains(&query.replace(' ', "")) {
+                                            return None;
+                                        }
+                                        let value = input.read(cx).value().to_string();
+                                        let valid = !value.trim().is_empty()
+                                            && value
+                                                .split_whitespace()
+                                                .all(|part| gpui::Keystroke::parse(part).is_ok());
+                                        Some(
+                                            div()
+                                                .id(("apply-shortcut", index))
+                                                .flex()
+                                                .gap_2()
+                                                .child(name.clone())
+                                                .child(Input::new(input))
+                                                .child(if valid {
+                                                    "Apply"
+                                                } else {
+                                                    "Invalid shortcut"
+                                                })
+                                                .when(valid, |el| {
+                                                    el.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            let mut settings =
+                                                                this.settings.clone();
+                                                            settings.shortcuts.insert(
+                                                                name.clone(),
+                                                                value.clone(),
+                                                            );
+                                                            this.update_preferences(settings, cx);
+                                                        },
+                                                    ))
+                                                }),
+                                        )
+                                    }),
+                            )
+                    })
+                    .when_some(
+                        match overlay {
+                            Overlay::Palette {
+                                input, selected, ..
+                            } => Some((input, *selected)),
+                            _ => None,
+                        },
+                        |el, (input, selected)| {
+                            let matches =
+                                self.palette_matches(&input.read(cx).value().to_string(), cx);
+                            el.w(px(400.))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                                    match event.keystroke.key.as_str() {
+                                        "escape" => {
+                                            if let Some(Overlay::Palette { input, .. }) =
+                                                &this.overlay
+                                            {
+                                                if input
+                                                    .read(cx)
+                                                    .value()
+                                                    .starts_with("move to pane ")
+                                                {
+                                                    input.update(cx, |input, cx| {
+                                                        input.set_value("", w, cx)
+                                                    });
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            }
+                                            this.overlay = None;
+                                            this.focus_current(w, cx);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                        "up" | "down" => {
+                                            let count =
+                                                if let Some(Overlay::Palette { input, .. }) =
+                                                    &this.overlay
+                                                {
+                                                    this.palette_matches(
+                                                        &input.read(cx).value().to_string(),
+                                                        cx,
+                                                    )
+                                                    .len()
+                                                } else {
+                                                    0
+                                                };
+                                            if let Some(Overlay::Palette { selected, .. }) =
+                                                &mut this.overlay
+                                            {
+                                                if count > 0 {
+                                                    *selected = if event.keystroke.key == "up" {
+                                                        (*selected + count - 1) % count
+                                                    } else {
+                                                        (*selected + 1) % count
+                                                    };
+                                                }
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                        _ => {}
+                                    }
+                                }))
+                                .child(Input::new(input))
+                                .children(matches.into_iter().enumerate().map(
+                                    |(i, (name, command))| {
+                                        div()
+                                            .id(("palette-command", i))
+                                            .px_2()
+                                            .py_1()
+                                            .when(i == selected, |el| el.bg(cx.theme().accent))
+                                            .child(name)
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                if matches!(command, Command::File(_)) {
+                                                    this.run(command, w, cx);
+                                                    this.overlay = None;
+                                                } else {
+                                                    this.overlay = None;
+                                                    this.run(command, w, cx);
+                                                }
+                                                if this.overlay.is_none()
+                                                    && !matches!(command, Command::Quit)
+                                                {
+                                                    this.focus_current(w, cx);
+                                                }
+                                            }))
+                                    },
+                                ))
+                        },
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-overlay")
+                            .child("Close")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.overlay = None;
+                                this.focus_current(w, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+    fn palette_matches(&self, query: &str, cx: &App) -> Vec<(String, Command)> {
+        fn fuzzy(name: &str, query: &str) -> bool {
+            let lower = name.to_lowercase();
+            let mut chars = lower.chars();
+            query.to_lowercase().chars().all(|c| chars.any(|n| n == c))
+        }
+        if let Some(query) = query.strip_prefix("move to pane ") {
+            return self
+                .state
+                .layout
+                .panes()
+                .into_iter()
+                .enumerate()
+                .filter(|(_, pane)| pane.id != self.state.active)
+                .filter_map(|(index, pane)| {
+                    let label = format!("Pane {} — {}", index + 1, self.title(pane.active, cx));
+                    fuzzy(&label, query).then_some((label, Command::MoveTo(pane.id)))
+                })
+                .collect();
+        }
+        if let Some(query) = query.strip_prefix('@') {
+            return self
+                .state
+                .tabs
+                .keys()
+                .filter_map(|&id| {
+                    let title = self.title(id, cx);
+                    fuzzy(&title, query).then_some((title, Command::Activate(id)))
+                })
+                .collect();
+        }
+        if let Some(query) = query.strip_prefix(':') {
+            return query
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(|n| vec![(format!("Go to line {n}"), Command::Line(n))])
+                .unwrap_or_default();
+        }
+        if let Some(query) = query.strip_prefix('/') {
+            if let Some(Overlay::Palette { files, .. }) = &self.overlay {
+                return files
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, path)| {
+                        let name = path.to_string_lossy().into_owned();
+                        fuzzy(&name, query).then_some((name, Command::File(i)))
+                    })
+                    .take(100)
+                    .collect();
+            }
+        }
+        palette_matches(query)
+            .into_iter()
+            .map(|(s, c)| (s.to_owned(), c))
+            .collect()
+    }
+}
+
+fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
+    use Command::*;
+    let commands = [
+        ("Move Tab to Pane", MoveTab),
+        ("New Tab", NewTab),
+        ("New Window", NewWindow),
+        ("Quit", Quit),
+        ("Save As", SaveAs),
+        ("New Terminal", Terminal),
+        ("New Browser", Browser),
+        ("Split Right", SplitRight),
+        ("Split Down", SplitDown),
+        ("Close Tab", Close),
+        ("Pin Tab", Pin),
+        ("Maximize Pane", Maximize),
+        ("Toggle Explorer", Explorer),
+        ("Toggle Inspector", Inspector),
+        ("Settings", Settings),
+        ("Open File", OpenFile),
+        ("Find Workspace File", FindFile),
+        ("Open Folder", OpenFolder),
+        ("Save", Save),
+    ];
+    let query = query.to_lowercase();
+    commands
+        .into_iter()
+        .filter(|(name, _)| {
+            let mut chars = name.to_lowercase().chars().collect::<Vec<_>>().into_iter();
+            query.chars().all(|c| chars.any(|n| n == c))
+        })
+        .collect()
+}

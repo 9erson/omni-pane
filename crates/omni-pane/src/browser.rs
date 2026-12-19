@@ -1,0 +1,299 @@
+use gpui::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Task, Window, div,
+    prelude::*,
+};
+use gpui_component::{
+    Sizable,
+    button::Button,
+    input::{Input, InputEvent, InputState},
+    webview::WebView,
+};
+use wry::{NewWindowResponse, WebContext, WebViewBuilder};
+
+pub struct NewTab(pub String);
+impl EventEmitter<NewTab> for Browser {}
+
+enum Message {
+    Url(String),
+    Title(String),
+    NewTab(String),
+    Download(String),
+}
+
+pub struct Browser {
+    address: Entity<InputState>,
+    web: Option<Entity<WebView>>,
+    _context: WebContext,
+    _events: Task<()>,
+    url: String,
+    title: String,
+    error: Option<String>,
+    download: Option<String>,
+}
+
+fn safe_download_name(value: &str) -> String {
+    let name = value.rsplit(['/', '\\']).next().unwrap_or("");
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control() && *c != ':')
+        .collect();
+    let name = name.trim().trim_matches('.');
+    if name.is_empty() {
+        "download".into()
+    } else {
+        name.into()
+    }
+}
+
+fn allowed_url(value: &str) -> bool {
+    url::Url::parse(value)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
+fn address_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let candidate = if value.contains("://") {
+        value.to_string()
+    } else if value == "localhost"
+        || value.starts_with("localhost:")
+        || value.starts_with("localhost/")
+        || value.starts_with("127.0.0.1")
+        || value.starts_with("[::1]")
+    {
+        format!("http://{value}")
+    } else {
+        format!("https://{value}")
+    };
+    let url = url::Url::parse(&candidate).ok()?;
+    if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() {
+        Some(url.into())
+    } else {
+        None
+    }
+}
+
+impl Browser {
+    pub fn new(url: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let address =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Enter a URL or localhost"));
+        cx.subscribe_in(&address, window, |this, input, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let value = input.read(cx).value().to_string();
+                this.navigate(&value, window, cx);
+            }
+        })
+        .detach();
+        let (tx, rx) = smol::channel::unbounded();
+        let events = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    match event {
+                        Message::Url(url) => {
+                            this.url = url.clone();
+                            this.address
+                                .update(cx, |input, cx| input.set_value(url, window, cx));
+                        }
+                        Message::Title(title) => this.title = title,
+                        Message::NewTab(url) => cx.emit(NewTab(url)),
+                        Message::Download(status) => this.download = Some(status),
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        let profile = std::env::var_os("HOME").map(|home| {
+            std::path::PathBuf::from(home).join("Library/Application Support/Omni Pane/WebView")
+        });
+        if let Some(path) = &profile {
+            let _ = std::fs::create_dir_all(path);
+        }
+        let mut context = WebContext::new(profile);
+        let nav = tx.clone();
+        let title_tx = tx.clone();
+        let tab_tx = tx.clone();
+        let download_tx = tx.clone();
+        let completed_tx = tx.clone();
+        let builder = WebViewBuilder::new_with_web_context(&mut context)
+            .with_navigation_handler(move |url| allowed_url(&url))
+            .with_download_started_handler(move |_, destination| {
+                let Some(marker) = objc2::MainThreadMarker::new() else {
+                    return false;
+                };
+                let panel = objc2_app_kit::NSSavePanel::savePanel(marker);
+                let name = safe_download_name(&destination.to_string_lossy());
+                panel.setNameFieldStringValue(&objc2_foundation::NSString::from_str(&name));
+                if panel.runModal() != objc2_app_kit::NSModalResponseOK {
+                    return false;
+                }
+                let Some(path) = panel.URL().and_then(|url| url.path()) else {
+                    return false;
+                };
+                let path = std::path::PathBuf::from(path.to_string());
+                if !path.is_absolute() || std::fs::symlink_metadata(&path).is_ok() {
+                    return false;
+                }
+                *destination = path;
+                let _ = download_tx.try_send(Message::Download(format!("Downloading {name}…")));
+                true
+            })
+            .with_download_completed_handler(move |url, _, success| {
+                let status = if success {
+                    "Download completed"
+                } else {
+                    "Download failed"
+                };
+                let _ = completed_tx.try_send(Message::Download(format!("{status}: {url}")));
+            })
+            .with_on_page_load_handler(move |_, url| {
+                let _ = nav.try_send(Message::Url(url));
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = title_tx.try_send(Message::Title(title));
+            })
+            .with_new_window_req_handler(move |url, _| {
+                if allowed_url(&url) {
+                    let _ = tab_tx.try_send(Message::NewTab(url));
+                }
+                NewWindowResponse::Deny
+            });
+        let built = builder.build_as_child(window);
+        let (web, error) = match built {
+            Ok(web) => (Some(cx.new(|cx| WebView::new(web, window, cx))), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        let mut this = Self {
+            address,
+            web,
+            _context: context,
+            _events: events,
+            url: String::new(),
+            title: String::new(),
+            error,
+            download: None,
+        };
+        if !url.is_empty() {
+            this.navigate(&url, window, cx);
+        } else {
+            this.address.read(cx).focus_handle(cx).focus(window);
+        }
+        this
+    }
+    fn navigate(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = address_url(value) else {
+            self.error = Some("Enter a valid HTTP or HTTPS address".into());
+            cx.notify();
+            return;
+        };
+        if let Some(web) = &self.web {
+            if let Err(err) = web.read(cx).raw().load_url(&url) {
+                self.error = Some(err.to_string());
+            } else {
+                self.error = None;
+                self.url = url.clone();
+                self.address
+                    .update(cx, |input, cx| input.set_value(url, window, cx));
+            }
+        }
+        cx.notify();
+    }
+    pub fn title(&self) -> String {
+        if self.title.is_empty() {
+            if self.url.is_empty() {
+                "Browser".into()
+            } else {
+                self.url.clone()
+            }
+        } else {
+            self.title.clone()
+        }
+    }
+    pub fn metadata(&self) -> Vec<(String, String)> {
+        vec![("URL".into(), self.url.clone())]
+    }
+    pub fn url(&self) -> String {
+        self.url.clone()
+    }
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if let Some(web) = &self.web {
+            web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
+        }
+    }
+}
+impl Focusable for Browser {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.address.read(cx).focus_handle(cx)
+    }
+}
+impl Render for Browser {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(Button::new("back").small().label("←").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(web) = &this.web {
+                                let _ = web.read(cx).raw().evaluate_script("history.back()");
+                            }
+                        },
+                    )))
+                    .child(
+                        Button::new("forward")
+                            .small()
+                            .label("→")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(web) = &this.web {
+                                    let _ = web.read(cx).raw().evaluate_script("history.forward()");
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("reload")
+                            .small()
+                            .label("↻")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(web) = &this.web {
+                                    let _ = web.read(cx).raw().evaluate_script("location.reload()");
+                                }
+                            })),
+                    )
+                    .child(div().flex_1().child(Input::new(&self.address).small())),
+            )
+            .when_some(self.download.clone(), |el, status| {
+                el.child(div().child(status))
+            })
+            .when_some(self.error.clone(), |el, err| el.child(div().child(err)))
+            .when_some(self.web.clone(), |el, web| {
+                el.child(div().flex_1().min_h_0().child(web))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_download_names() {
+        assert_eq!(safe_download_name("../../file.txt"), "file.txt");
+        assert_eq!(safe_download_name(".."), "download");
+        assert_eq!(safe_download_name("a\\b\n.txt"), "b.txt");
+    }
+
+    #[test]
+    fn navigation_only_accepts_http_and_https() {
+        assert!(allowed_url("https://example.com/"));
+        assert!(allowed_url("http://localhost:3000/"));
+        assert!(!allowed_url("file:///etc/passwd"));
+        assert!(!allowed_url("javascript:alert(1)"));
+        assert!(!allowed_url("example.com"));
+    }
+}

@@ -1,0 +1,9 @@
+# Working on Omni Pane
+
+Read [product](docs/product.md) and [architecture](docs/architecture.md) before changing behavior. Keep the two-crate workspace small. Add abstractions when a concrete feature needs them.
+
+Keep model logic testable without GPUI. Route shortcuts, palette actions and context menus through the same commands. Protect unsaved content across close, conflict and recovery paths. Keep user data local and omit telemetry.
+
+Run `cargo fmt --all -- --check`, `cargo test -p omni-core` and `cargo check -p omni-pane` for Rust changes. Exercise affected UI flows on macOS. For bundle changes run `scripts/package-macos.sh check` and verify a packaged launch. Keep plist versions aligned with the workspace version.
+
+Update the relevant docs when behavior changes. Mark [roadmap](docs/roadmap.md) checks complete only with evidence. Report skipped checks and remaining gaps.
