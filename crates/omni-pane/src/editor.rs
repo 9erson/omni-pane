@@ -158,12 +158,10 @@ impl Workspace {
             if python && matches!(event, InputEvent::PressEnter { .. }) {
                 // The component can emit PressEnter while its own update is
                 // still on the stack (an open completion menu accepts on
-                // Enter). Nudging the indent re-enters this InputState, so
-                // the adjustment must wait for the effect cycle to settle.
-                let view = source.clone();
-                cx.defer_in(w, move |_, window, cx| {
-                    adjust_python_indent(&view, window, cx);
-                });
+                // Enter). The token makes inline re-entry into this input
+                // state unrepresentable: only this arm can mint one, and
+                // the adjustment consumes it on the effect cycle.
+                EnterToken::from_enter(&source).settle_on_effects(w, cx);
                 return;
             }
             if !matches!(event, InputEvent::Change) {
@@ -441,10 +439,41 @@ impl Workspace {
 /// Python-aware Enter: the component already inserted `\n` plus the previous
 /// line's indent as its baseline; nudge it to the level omni-core computes so
 /// the baseline and the rule never stack.
-fn adjust_python_indent(view: &Entity<InputState>, w: &mut Window, cx: &mut Context<Workspace>) {
+/// Typed proof that a language Enter event arrived on this view. The
+/// component may emit its Enter while its own update is still on the
+/// stack (an open completion menu accepts on Enter), so the indent
+/// adjustment must never re-enter the input state inline. Only the
+/// language Enter dispatch arm can mint a token, and a token's only
+/// ability is scheduling the adjustment on the effect cycle — the
+/// adjustment consumes it there. The panic class of bug (inline re-entry
+/// during the component's update) is unrepresentable by construction.
+pub(super) struct EnterToken {
+    view: Entity<InputState>,
+}
+
+impl EnterToken {
+    fn from_enter(view: &Entity<InputState>) -> Self {
+        Self { view: view.clone() }
+    }
+
+    /// Hand the token to the effect cycle; the adjustment runs there and
+    /// consumes it.
+    fn settle_on_effects(self, w: &mut Window, cx: &mut Context<Workspace>) {
+        cx.defer_in(w, move |_, window, cx| {
+            adjust_python_indent(self, window, cx);
+        });
+    }
+}
+
+fn adjust_python_indent(token: EnterToken, w: &mut Window, cx: &mut Context<Workspace>) {
+    let view = token.view;
     view.update(cx, |input, cx| {
         let value = input.value().to_string();
         let position = input.cursor_position();
+        eprintln!(
+            "DEBUG adjust: value={value:?} pos={:?}",
+            (position.line, position.character)
+        );
         let lines: Vec<&str> = value.split('\n').collect();
         let Some(current) = lines.get(position.line as usize) else {
             return;

@@ -8,6 +8,8 @@ mod drag;
 mod editor;
 #[cfg(test)]
 mod editor_apply_test;
+#[cfg(test)]
+mod editor_token_test;
 mod file_watch;
 mod files;
 mod find_roots;
