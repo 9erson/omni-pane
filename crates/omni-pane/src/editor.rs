@@ -27,6 +27,11 @@ impl Workspace {
             .unwrap_or_else(|| "text".to_owned())
     }
 
+    /// The document's current buffer text, when a live buffer exists.
+    pub(super) fn editor_text(&self, doc: Id) -> Option<String> {
+        self.buffers.get(&doc).map(|b| b.text.clone())
+    }
+
     /// Whether the document's current path edits as Python. Derived live so
     /// Save As flips gating without recreating the editor views.
     pub(super) fn python_doc(&self, doc: Id) -> bool {
@@ -157,6 +162,63 @@ impl Workspace {
         })
         .detach();
         View::Editor(input)
+    }
+
+    /// Replace a document's buffer text as ONE logical edit: a single undo
+    /// entry (one undo reverts the whole rewrite), redo cleared, all editor
+    /// views for the document synced through the same set_editor_values path
+    /// the edit/reload flow uses (cursor preservation included), and recovery
+    /// captured by `changed` from the buffer. Other views' Change handlers
+    /// see the already-updated buffer text and no-op, so nothing stacks.
+    /// Returns false when the document has no live buffer or is unchanged.
+    pub(super) fn rewrite_editor_buffer(
+        &mut self,
+        doc: Id,
+        text: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(buffer) = self.buffers.get_mut(&doc) else {
+            return false;
+        };
+        if buffer.text == text {
+            return false;
+        }
+        buffer
+            .undo
+            .push(std::mem::replace(&mut buffer.text, text.clone()));
+        buffer.redo.clear();
+        while buffer.undo.len() > 1
+            && (buffer.undo.len() > 100
+                || buffer.undo.iter().map(String::len).sum::<usize>() > 8 * 1024 * 1024)
+        {
+            buffer.undo.remove(0);
+        }
+        for t in self.state.tabs.values_mut() {
+            if t.resource == Resource::Editor(doc) {
+                t.preview = false;
+            }
+        }
+        let views: Vec<_> = self
+            .views
+            .iter()
+            .filter_map(|(&id, view)| {
+                if self
+                    .state
+                    .tabs
+                    .get(&id)
+                    .is_some_and(|t| t.resource == Resource::Editor(doc))
+                {
+                    if let View::Editor(input) = view {
+                        return Some(input.clone());
+                    }
+                }
+                None
+            })
+            .collect();
+        set_editor_values(views, &text, w, cx);
+        self.changed(cx);
+        true
     }
 
     pub(super) fn editor_history(&mut self, redo: bool, w: &mut Window, cx: &mut Context<Self>) {

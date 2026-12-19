@@ -55,6 +55,22 @@ pub(super) enum Command {
     AudioSeekForward,
     AudioSeekStart,
     AudioSeekEnd,
+    FormatJson,
+    MinifyJson,
+    ValidateJson,
+}
+
+/// Whether a JSON buffer command applies: only when the active tab resolves to
+/// an editor whose document language is JSON. Oversized (paged read-only) and
+/// binary files never open as editors, so they never qualify either.
+fn json_command_applies(tab: Option<&Tab>, language: &str) -> bool {
+    matches!(
+        tab,
+        Some(Tab {
+            resource: Resource::Editor(_),
+            ..
+        })
+    ) && language == "json"
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Action)]
 #[action(namespace = omni, no_json)]
@@ -500,6 +516,55 @@ impl Workspace {
                 })
                 .detach();
             }
+            Command::FormatJson | Command::MinifyJson | Command::ValidateJson => {
+                let tab = self.state.current();
+                let Some(active) = self.state.tabs.get(&tab) else {
+                    return;
+                };
+                let doc = match active.resource {
+                    Resource::Editor(doc) => doc,
+                    _ => return,
+                };
+                if !json_command_applies(Some(active), &self.editor_language(doc)) {
+                    return;
+                }
+                let Some(text) = self.editor_text(doc) else {
+                    return;
+                };
+                match cmd {
+                    Command::ValidateJson => {
+                        self.message = Some(match omni_core::json::validate(&text) {
+                            Ok(()) => "JSON valid".to_owned(),
+                            Err((line, column)) => {
+                                format!("Invalid JSON at line {line}, column {column}")
+                            }
+                        });
+                    }
+                    Command::FormatJson => match omni_core::json::format(&text) {
+                        Ok(formatted) => {
+                            self.rewrite_editor_buffer(doc, formatted, w, cx);
+                            self.message = Some("JSON formatted".to_owned());
+                        }
+                        Err((line, column)) => {
+                            self.message = Some(format!(
+                                "Invalid JSON at line {line}, column {column}; buffer unchanged"
+                            ));
+                        }
+                    },
+                    _ => match omni_core::json::minify(&text) {
+                        Ok(minified) => {
+                            self.rewrite_editor_buffer(doc, minified, w, cx);
+                            self.message = Some("JSON minified".to_owned());
+                        }
+                        Err((line, column)) => {
+                            self.message = Some(format!(
+                                "Invalid JSON at line {line}, column {column}; buffer unchanged"
+                            ));
+                        }
+                    },
+                }
+                cx.notify();
+            }
             Command::ZoomIn
             | Command::ZoomOut
             | Command::ZoomFit
@@ -930,6 +995,9 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
         ("Seek Audio Forward", AudioSeekForward),
         ("Go to Audio Start", AudioSeekStart),
         ("Go to Audio End", AudioSeekEnd),
+        ("Format JSON", FormatJson),
+        ("Minify JSON", MinifyJson),
+        ("Validate JSON", ValidateJson),
     ];
     let query = query.to_lowercase();
     commands
@@ -1189,5 +1257,99 @@ mod tests {
                 "palette should match {query}"
             );
         }
+    }
+
+    fn tab(resource: Resource) -> Tab {
+        Tab {
+            resource,
+            pinned: false,
+            preview: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn json_commands_are_palette_entries_only() {
+        for (query, command) in [
+            ("formatjson", Command::FormatJson),
+            ("minifyjson", Command::MinifyJson),
+            ("validatejson", Command::ValidateJson),
+        ] {
+            assert!(
+                palette_matches(query)
+                    .iter()
+                    .any(|(_, cmd)| *cmd == command),
+                "palette should match {query}"
+            );
+        }
+
+        // Palette-only: no keybinding anywhere — global defaults or any
+        // viewer context — resolves to a JSON command.
+        let json = [
+            Command::FormatJson,
+            Command::MinifyJson,
+            Command::ValidateJson,
+        ];
+        let mut keymap = Keymap::default();
+        for (key, command) in shortcut_defaults() {
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, None)]);
+            assert!(!json.contains(&command), "JSON commands take no keybinding");
+        }
+        let viewer_groups = image_viewer_bindings()
+            .into_iter()
+            .map(|(k, c)| (k, c, "ImageViewer"))
+            .chain(pdf_viewer_bindings())
+            .chain(sheet_viewer_bindings())
+            .chain(audio_viewer_bindings());
+        for (key, command, ctx) in viewer_groups {
+            assert!(!json.contains(&command), "JSON commands take no keybinding");
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, Some(ctx))]);
+        }
+        for context in ["ImageViewer", "PdfViewer", "SheetViewer", "AudioViewer"] {
+            let ctx = vec![KeyContext::parse(context).unwrap()];
+            for (key, _) in shortcut_defaults() {
+                let (bindings, _) =
+                    keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &ctx);
+                for binding in bindings {
+                    let run_matches_json = json
+                        .iter()
+                        .any(|cmd| binding.action().partial_eq(&Run { command: *cmd }));
+                    assert!(
+                        !run_matches_json,
+                        "{context} resolved a JSON command for {key}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn json_commands_qualify_only_on_json_editor_tabs() {
+        let editor = Tab {
+            resource: Resource::Editor(7),
+            pinned: false,
+            preview: false,
+        };
+        assert!(json_command_applies(Some(&editor), "json"));
+        assert!(!json_command_applies(Some(&editor), "python"));
+        assert!(!json_command_applies(Some(&editor), "text"));
+
+        let non_editors = [
+            tab(Resource::Media {
+                path: PathBuf::from("/tmp/photo.png"),
+                state: Default::default(),
+            }),
+            tab(Resource::File(PathBuf::from("/tmp/huge.json"))),
+            tab(Resource::Directory(PathBuf::from("/tmp"))),
+            tab(Resource::Terminal(PathBuf::from("/tmp"))),
+            tab(Resource::Browser(String::new())),
+        ];
+        for non_editor in &non_editors {
+            assert!(
+                !json_command_applies(Some(non_editor), "json"),
+                "{:?} must never qualify",
+                non_editor.resource
+            );
+        }
+        assert!(!json_command_applies(None, "json"));
     }
 }
