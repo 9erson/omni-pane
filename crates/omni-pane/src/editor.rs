@@ -52,6 +52,29 @@ impl Workspace {
         self.buffers.get(&doc).map(|b| b.text.clone())
     }
 
+    /// Whether the document's live buffer holds unsaved edits.
+    pub(super) fn buffer_is_dirty(&self, doc: Id) -> bool {
+        self.buffers.get(&doc).is_some_and(|b| b.text != b.saved)
+    }
+
+    /// Stage a replacement for a document without a live buffer: the
+    /// buffer holds the replaced text over the disk text as its saved
+    /// baseline, so it is dirty until the user saves explicitly through
+    /// the ordinary save path. A later view construction reuses this
+    /// buffer instead of re-reading the file.
+    pub(super) fn stage_replacement(&mut self, doc: Id, replaced: String, baseline: String) {
+        self.buffers.insert(
+            doc,
+            Buffer {
+                text: replaced,
+                saved: baseline,
+                scratch: false,
+                undo: Vec::new(),
+                redo: Vec::new(),
+            },
+        );
+    }
+
     /// Whether the document's current path edits as Python. Derived live so
     /// Save As flips gating without recreating the editor views.
     pub(super) fn python_doc(&self, doc: Id) -> bool {
