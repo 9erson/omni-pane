@@ -4,14 +4,17 @@
 /// through unchanged so the code editor can still try them as highlighter
 /// languages. Python stub files are Python.
 pub fn extension_language(extension: &str) -> &str {
-    match extension {
+    // Known extensions map case-insensitively so classification (which
+    // folds case) and editor highlighting agree; unknown extensions pass
+    // through unchanged.
+    match extension.to_lowercase().as_str() {
         "rs" => "rust",
         "py" | "pyi" => "python",
         "js" => "javascript",
         "ts" => "typescript",
         "md" | "markdown" => "markdown",
         "sh" => "bash",
-        other => other,
+        _ => extension,
     }
 }
 
@@ -43,6 +46,8 @@ mod tests {
         assert_eq!(extension_language("ts"), "typescript");
         assert_eq!(extension_language("md"), "markdown");
         assert_eq!(extension_language("markdown"), "markdown");
+        assert_eq!(extension_language("MD"), "markdown");
+        assert_eq!(extension_language("Markdown"), "markdown");
         assert_eq!(extension_language("sh"), "bash");
     }
 

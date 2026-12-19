@@ -119,6 +119,8 @@ impl<'a> State<'a> {
                     self.push(&mut blocks, Block::List { start, items });
                 }
                 Event::Start(Tag::BlockQuote(_)) => {
+                    // BlockQuote carries a kind only under ENABLE_GFM, which stays off;
+                    // construct the exact terminator the parser can emit here.
                     let inner = self.parse_blocks(Some(TagEnd::BlockQuote(None)));
                     self.push(&mut blocks, Block::Quote { blocks: inner });
                 }

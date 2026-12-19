@@ -522,8 +522,19 @@ impl Workspace {
                     cx.notify();
                 }
             }
-            Command::EditMarkdownSource => self.convert_markdown_tab(false, w, cx),
-            Command::PreviewMarkdown => self.convert_markdown_tab(true, w, cx),
+            Command::EditMarkdownSource => {
+                let tab = self.state.tabs.get(&self.state.current());
+                if edit_markdown_applies(tab) {
+                    self.convert_markdown_tab(false, w, cx);
+                }
+            }
+            Command::PreviewMarkdown => {
+                let id = self.state.current();
+                let tab = self.state.tabs.get(&id);
+                if preview_markdown_applies(tab, self.path(id).map(|p| p.as_path())) {
+                    self.convert_markdown_tab(true, w, cx);
+                }
+            }
             Command::FindAcrossRoots => {
                 let overlay = find_roots_overlay(w, cx);
                 if let Overlay::FindRoots { search, .. } = &overlay {
@@ -1063,6 +1074,12 @@ impl Workspace {
     fn convert_markdown_tab(&mut self, to_preview: bool, w: &mut Window, cx: &mut Context<Self>) {
         let id = self.state.current();
         if to_preview {
+            // Park the editor cursor so the round trip resumes where the
+            // reader left off; the view rebuild resets it otherwise.
+            if let Some(View::Editor(input)) = self.views.get(&id) {
+                let position = input.read(cx).cursor_position();
+                self.pending_cursor = Some((id, position));
+            }
             let Some(path) = self.path(id).cloned() else {
                 return;
             };
@@ -1104,6 +1121,16 @@ impl Workspace {
         self.views.remove(&id);
         self.changed(cx);
         self.ensure_visible(w, cx);
+        if let (Some((doc, position)), Some(View::Editor(input))) =
+            (self.pending_cursor, self.views.get(&id))
+            && matches!(self.state.tabs[&id].resource, Resource::Editor(d) if d == doc)
+        {
+            let input = input.clone();
+            input.update(cx, |input, cx| {
+                input.set_cursor_position(position, w, cx);
+            });
+            self.pending_cursor = None;
+        }
     }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Overlay::Palette {
