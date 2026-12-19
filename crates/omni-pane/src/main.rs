@@ -24,6 +24,7 @@ mod tab_dispatch_test;
 mod terminal;
 mod ui;
 mod viewer;
+mod viewer_commands;
 mod workspace;
 mod xlsx;
 
