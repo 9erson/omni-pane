@@ -952,6 +952,10 @@ pub(crate) fn load_docx(path: &Path) -> Result<DocxDocument, String> {
 // ---------------------------------------------------------------------------
 
 type FileStamp = Option<(SystemTime, u64)>;
+
+fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
+    crate::file_watch::Stamp::from_tuple(stamp)
+}
 /// Wider text column keeps lines readable at 13px.
 const CONTENT_MAX_WIDTH: f32 = 760.;
 const BODY_SIZE: f32 = 13.;
@@ -967,8 +971,7 @@ pub struct DocxView {
     images: Vec<Arc<gpui::RenderImage>>,
     probed: bool,
     error: Option<String>,
-    generation: u64,
-    observed_stamp: Option<FileStamp>,
+    watch: crate::file_watch::FileWatch,
     file_size: u64,
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
 }
@@ -1003,8 +1006,7 @@ impl DocxView {
             images: Vec::new(),
             probed: false,
             error: None,
-            generation: 0,
-            observed_stamp: None,
+            watch: crate::file_watch::FileWatch::default(),
             file_size: 0,
             open_url,
         };
@@ -1016,14 +1018,14 @@ impl DocxView {
         })
         .detach();
         this.reload(window, cx);
-        this.start_watcher(window, cx);
+        crate::file_watch::poll_loop(window, cx);
         this
     }
 
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
             self.path = path;
-            self.observed_stamp = None;
+            self.watch.set_path(self.path.clone());
             self.reload(window, cx);
         }
     }
@@ -1065,8 +1067,8 @@ impl DocxView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
+        self.watch.bump();
+        let generation = self.watch.generation();
         self.probed = false;
         self.error = None;
         self.doc = None;
@@ -1090,7 +1092,7 @@ impl DocxView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if this.generation != generation {
+                if !this.watch.fresh(generation) {
                     if let Ok((_, images)) = outcome {
                         for image in images {
                             cx.drop_image(image, Some(window));
@@ -1101,7 +1103,7 @@ impl DocxView {
                 let stamp: FileStamp = fs::metadata(&this.path)
                     .ok()
                     .and_then(|m| m.modified().ok().map(|modified| (modified, m.len())));
-                this.observed_stamp = Some(stamp);
+                this.watch.observe(shared_stamp(stamp));
                 if let Some((_, size)) = stamp {
                     this.file_size = size;
                 }
@@ -1118,41 +1120,6 @@ impl DocxView {
                 this.probed = true;
                 cx.notify();
             });
-        })
-        .detach();
-    }
-
-    fn start_watcher(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |weak, cx| {
-            loop {
-                Timer::after(Duration::from_secs(1)).await;
-                let Ok((path, previous)) =
-                    weak.update(cx, |this, _| (this.path.clone(), this.observed_stamp))
-                else {
-                    break;
-                };
-                let Some(previous) = previous else {
-                    continue;
-                };
-                let disk_path = path.clone();
-                let current_stamp = cx
-                    .background_executor()
-                    .spawn(async move {
-                        fs::metadata(&disk_path)
-                            .ok()
-                            .and_then(|m| Some((m.modified().ok()?, m.len())))
-                    })
-                    .await;
-                if current_stamp == previous {
-                    continue;
-                }
-                let _ = weak.update_in(cx, |this, window, cx| {
-                    if this.path == path && this.observed_stamp == Some(previous) {
-                        this.observed_stamp = Some(current_stamp);
-                        this.reload(window, cx);
-                    }
-                });
-            }
         })
         .detach();
     }
@@ -1403,6 +1370,18 @@ impl DocxView {
     }
 }
 
+impl crate::file_watch::Watched for DocxView {
+    fn watch(&self) -> &crate::file_watch::FileWatch {
+        &self.watch
+    }
+    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
+        &mut self.watch
+    }
+    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reload(w, cx);
+    }
+}
+
 impl Focusable for DocxView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -1475,7 +1454,7 @@ impl Render for DocxView {
             // CONTENT_MAX_WIDTH; percentage widths against a flex-row parent
             // resolve indefinite and collapse text to one character per line.
             div()
-                .id(("docx-scroll", self.generation))
+                .id(("docx-scroll", self.watch.generation()))
                 .size_full()
                 .overflow_y_scroll()
                 .flex()
