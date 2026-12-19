@@ -105,7 +105,14 @@ impl Workspace {
             // As refreshes gating on live views without rebuilding them.
             let python = this.python_doc(doc);
             if python && matches!(event, InputEvent::PressEnter { .. }) {
-                adjust_python_indent(source, w, cx);
+                // The component can emit PressEnter while its own update is
+                // still on the stack (an open completion menu accepts on
+                // Enter). Nudging the indent re-enters this InputState, so
+                // the adjustment must wait for the effect cycle to settle.
+                let view = source.clone();
+                cx.defer_in(w, move |_, window, cx| {
+                    adjust_python_indent(&view, window, cx);
+                });
                 return;
             }
             if !matches!(event, InputEvent::Change) {
