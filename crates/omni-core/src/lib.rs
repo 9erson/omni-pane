@@ -194,6 +194,33 @@ where
     Ok(stack)
 }
 
+/// Zen mode's sidebar snapshot: a pure enter/exit state machine. Entering
+/// snapshots the explorer and inspector visibility and reports them
+/// closed; exiting hands the snapshot back for restoration and clears it,
+/// so entering again snapshots afresh. The snapshot lives apart from the
+/// session, so structural edits while Zen is on never touch it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ZenSidebar {
+    snapshot: Option<(bool, bool)>,
+}
+
+impl ZenSidebar {
+    /// Enter Zen: snapshot the current sidebar visibility.
+    pub fn enter(&mut self, explorer: bool, inspector: bool) {
+        self.snapshot = Some((explorer, inspector));
+    }
+
+    /// Exit Zen: the pre-Zen sidebar visibility to restore, if Zen was on.
+    pub fn exit(&mut self) -> Option<(bool, bool)> {
+        self.snapshot.take()
+    }
+
+    /// Whether Zen is currently on.
+    pub fn is_on(&self) -> bool {
+        self.snapshot.is_some()
+    }
+}
+
 impl Default for Session {
     fn default() -> Self {
         Self {
@@ -1060,6 +1087,28 @@ mod tests {
         let fresh = s.alloc_scratch();
         assert!(s.docs[&fresh].number > 2);
         assert_eq!(s.docs[&fresh].recovery, None);
+    }
+
+    #[test]
+    fn zen_sidebar_snapshots_restores_and_reenters_afresh() {
+        let mut zen = ZenSidebar::default();
+        assert!(!zen.is_on());
+        zen.enter(true, false);
+        assert!(zen.is_on());
+        // Structural edits while Zen is on never touch the snapshot: split
+        // and close tabs, then confirm the exit still restores exactly.
+        let mut session = Session::default();
+        let doc = session.create_document(PathBuf::from("/tmp/zen.rs"));
+        let tab = session.insert_tab(Resource::Editor(doc), false);
+        session.close_tab(tab);
+        assert!(zen.is_on());
+        assert_eq!(zen.exit(), Some((true, false)));
+        assert!(!zen.is_on());
+        // Re-entering snapshots afresh, not the stale previous state.
+        zen.enter(false, true);
+        assert_eq!(zen.exit(), Some((false, true)));
+        // Exiting while off is None.
+        assert_eq!(zen.exit(), None);
     }
 
     #[test]

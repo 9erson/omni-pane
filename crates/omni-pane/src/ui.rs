@@ -361,7 +361,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
-        let layout = if self.maximized {
+        let layout = if self.zen.is_on() {
             self.render_pane(self.state.layout.pane(self.state.active), cx)
         } else {
             self.render_layout(&self.state.layout, cx)

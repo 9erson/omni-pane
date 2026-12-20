@@ -52,7 +52,8 @@ pub(super) enum Command {
     ReopenClosedTab,
     Close,
     Pin,
-    Maximize,
+    /// Window-scoped Zen focus toggle (render-time collapse).
+    Zen,
     Explorer,
     Inspector,
     Palette,
@@ -639,7 +640,7 @@ impl Workspace {
                 // A maximized pane releases to show the swapped layout,
                 // mirroring how splitting behaves.
                 if self.state.layout.swap_sibling(self.state.active) {
-                    self.maximized = false;
+                    self.exit_zen();
                     self.changed(cx);
                 }
             }
@@ -663,8 +664,14 @@ impl Workspace {
                 self.sort_pins();
                 self.changed(cx);
             }
-            Command::Maximize => {
-                self.maximized = !self.maximized;
+            Command::Zen => {
+                if self.zen.is_on() {
+                    self.exit_zen();
+                } else {
+                    self.zen.enter(self.state.explorer, self.state.inspector);
+                    self.state.explorer = false;
+                    self.state.inspector = false;
+                }
                 self.ensure_visible(w, cx);
                 self.changed(cx);
             }

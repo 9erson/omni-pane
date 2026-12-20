@@ -98,7 +98,7 @@ struct Workspace {
     buffers: HashMap<Id, Buffer>,
     explorer: Entity<Files>,
     focus: FocusHandle,
-    maximized: bool,
+    zen: omni_core::ZenSidebar,
     overlay: Option<Overlay>,
     settings: Settings,
     pending: Option<Task<()>>,

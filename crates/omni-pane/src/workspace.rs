@@ -44,7 +44,7 @@ impl Workspace {
             buffers: HashMap::new(),
             explorer,
             focus: cx.focus_handle(),
-            maximized: false,
+            zen: Default::default(),
             overlay: None,
             settings: cx.global::<Preferences>().0.clone(),
             pending: None,
@@ -220,7 +220,7 @@ impl Workspace {
             .layout
             .panes()
             .into_iter()
-            .filter(|p| !self.maximized || p.id == self.state.active)
+            .filter(|p| !self.zen.is_on() || p.id == self.state.active)
             .map(|p| p.active)
             .collect();
         for &id in &active {
@@ -734,7 +734,8 @@ impl Workspace {
         let Some((_pane, _divider)) = self.state.split_pane(dest, id, vertical, before) else {
             return;
         };
-        self.maximized = false;
+        // Zen survives splits: the render-time collapse follows the
+        // window's active pane.
         self.focus_current(w, cx);
     }
 
@@ -769,9 +770,7 @@ impl Workspace {
         let Some(target) = self.state.layout.neighbor(pane, direction) else {
             return;
         };
-        if self.maximized {
-            self.maximized = false;
-        }
+        self.exit_zen();
         self.activate_pane(target, w, cx);
     }
 
@@ -788,10 +787,17 @@ impl Workspace {
         let Some(target) = target.filter(|target| *target != pane) else {
             return;
         };
-        if self.maximized {
-            self.maximized = false;
-        }
+        self.exit_zen();
         self.activate_pane(target, w, cx);
+    }
+
+    /// Leave Zen, restoring the snapshotted sidebar visibility. A no-op
+    /// when Zen is off.
+    pub(super) fn exit_zen(&mut self) {
+        if let Some((explorer, inspector)) = self.zen.exit() {
+            self.state.explorer = explorer;
+            self.state.inspector = inspector;
+        }
     }
 
     fn remove(&mut self, id: Id) {
@@ -803,9 +809,9 @@ impl Workspace {
         for doc in verdict.orphaned_docs {
             self.buffers.remove(&doc);
         }
-        if verdict.maximize_released {
-            self.maximized = false;
-        }
+        // Zen survives pane closes: the collapse retargets the window's
+        // active pane at render time.
+        let _ = verdict.maximize_released;
         let _ = verdict.active_pane;
         let _ = verdict.active_tab;
     }
