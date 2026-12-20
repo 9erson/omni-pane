@@ -436,6 +436,10 @@ pub struct SheetView {
     /// Selection as `(anchor, head)` in absolute sheet coordinates.
     selection: Option<(CellRef, CellRef)>,
     drag_last: Option<CellRef>,
+    editing: bool,
+    edits: omni_core::sheet_edit::SheetEdits,
+    edit_input: gpui::Entity<gpui_component::input::InputState>,
+    save_status: Option<String>,
     workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
 
@@ -448,6 +452,7 @@ impl SheetView {
         cx: &mut Context<Self>,
     ) -> Self {
         let watch = crate::file_watch::FileWatch::for_path(path.clone());
+        let edit_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx));
         let mut this = Self {
             path,
             sheet,
@@ -462,6 +467,10 @@ impl SheetView {
             file_size: 0,
             selection: None,
             drag_last: None,
+            editing: false,
+            edits: omni_core::sheet_edit::SheetEdits::new(),
+            edit_input,
+            save_status: None,
             workspace_run: Some(on_command),
         };
         this.reload(window, cx);
@@ -562,9 +571,131 @@ impl SheetView {
                     cx.notify();
                 }
             }
+            SheetCommand::ToggleEdit => {
+                self.editing = !self.editing;
+                self.save_status = None;
+                cx.notify();
+            }
+            SheetCommand::SaveEdits => {
+                self.save_edits(cx);
+            }
         }
     }
 
+    fn effective_cell_text(&self, row: usize, col: usize, baseline: &str) -> String {
+        self.edits
+            .cell_value(self.sheet as usize, row, col, baseline)
+            .to_owned()
+    }
+
+    fn apply_inline_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let target = self.selection.map(|(_, head)| head).unwrap_or(loaded.start);
+        let rel_r = target.0.saturating_sub(loaded.start.0) as usize;
+        let rel_c = target.1.saturating_sub(loaded.start.1) as usize;
+        let baseline = loaded
+            .grid
+            .get(rel_r)
+            .and_then(|r| r.get(rel_c))
+            .map(|c| c.text.as_str())
+            .unwrap_or("");
+        let value = self.edit_input.read(cx).value().to_string();
+        if self
+            .edits
+            .set_cell(self.sheet as usize, rel_r, rel_c, baseline, value)
+        {
+            self.save_status = Some("Unsaved changes".into());
+            cx.notify();
+        }
+    }
+
+    fn save_edits(&mut self, cx: &mut Context<Self>) {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let sheet_name = loaded
+            .sheet_names
+            .get(self.sheet as usize)
+            .map(String::as_str)
+            .unwrap_or("Sheet1");
+        let rows: Vec<Vec<String>> = loaded
+            .grid
+            .iter()
+            .enumerate()
+            .map(|(r, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(c, cell)| self.effective_cell_text(r, c, &cell.text))
+                    .collect()
+            })
+            .collect();
+        match save_sheet_atomic(&self.path, sheet_name, &rows) {
+            Ok(()) => {
+                self.edits.clear_dirty();
+                self.save_status = Some("Saved".into());
+            }
+            Err(err) => {
+                omni_core::observability::error(
+                    "omni_pane::xlsx",
+                    "save_error",
+                    format!("Failed to save spreadsheet: {err}"),
+                    Some(serde_json::json!({ "path": self.path.display().to_string() })),
+                );
+                self.save_status = Some(format!("Save failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn save_sheet_atomic(path: &Path, sheet_name: &str, rows: &[Vec<String>]) -> anyhow::Result<()> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let tmp = path.with_extension(format!("{ext}.omni-tmp"));
+    let write_res: anyhow::Result<()> = match ext.as_str() {
+        "csv" => {
+            let content = omni_core::sheet_edit::serialize_delimited(rows, ',');
+            fs::write(&tmp, content).map_err(Into::into)
+        }
+        "tsv" => {
+            let content = omni_core::sheet_edit::serialize_delimited(rows, '\t');
+            fs::write(&tmp, content).map_err(Into::into)
+        }
+        _ => (|| {
+            let mut book = rust_xlsxwriter::Workbook::new();
+            let ws = book.add_worksheet().set_name(sheet_name)?;
+            for (r, row) in rows.iter().enumerate() {
+                for (c, val) in row.iter().enumerate() {
+                    if let Ok(num) = val.parse::<f64>()
+                        && num.is_finite()
+                        && !val.trim().is_empty()
+                    {
+                        ws.write_number(r as u32, c as u16, num)?;
+                    } else {
+                        ws.write_string(r as u32, c as u16, val)?;
+                    }
+                }
+            }
+            book.save(&tmp)?;
+            Ok(())
+        })(),
+    };
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    fs::rename(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        err.into()
+    })
+}
+
+impl SheetView {
     fn first_cell(&self) -> Option<CellRef> {
         let sheet = self.loaded.as_ref()?;
         (!sheet.is_empty()).then_some(sheet.start)
@@ -1087,10 +1218,13 @@ impl Render for SheetView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.workspace_run.clone();
         let path_for_menu = self.path.clone();
+        let is_editing = self.editing;
         let context_menu = move |mut menu: PopupMenu,
                                  w: &mut Window,
                                  _: &mut Context<PopupMenu>| {
-            let run_cb = run_cb.clone();
+            let run_copy = run_cb.clone();
+            let run_edit = run_cb.clone();
+            let run_save = run_cb.clone();
             menu = menu.item(
                 PopupMenuItem::new(super::commands::shortcut_label(
                     "Copy Selection",
@@ -1100,7 +1234,7 @@ impl Render for SheetView {
                     w,
                 ))
                 .on_click(move |_, w, cx| {
-                    if let Some(run) = &run_cb {
+                    if let Some(run) = &run_copy {
                         run(
                             crate::commands::Command::Viewer(
                                 crate::viewer_commands::ViewerCommand::Sheet(
@@ -1114,6 +1248,40 @@ impl Render for SheetView {
                 }),
             );
             let reveal_path = path_for_menu.clone();
+            let edit_label = if is_editing {
+                "View Spreadsheet"
+            } else {
+                "Edit Spreadsheet"
+            };
+            menu = menu
+                .item(PopupMenuItem::new(edit_label).on_click(move |_, w, cx| {
+                    if let Some(run) = &run_edit {
+                        run(
+                            crate::commands::Command::Viewer(
+                                crate::viewer_commands::ViewerCommand::Sheet(
+                                    crate::viewer_commands::SheetCommand::ToggleEdit,
+                                ),
+                            ),
+                            w,
+                            cx,
+                        );
+                    }
+                }))
+                .item(
+                    PopupMenuItem::new("Save Spreadsheet").on_click(move |_, w, cx| {
+                        if let Some(run) = &run_save {
+                            run(
+                                crate::commands::Command::Viewer(
+                                    crate::viewer_commands::ViewerCommand::Sheet(
+                                        crate::viewer_commands::SheetCommand::SaveEdits,
+                                    ),
+                                ),
+                                w,
+                                cx,
+                            );
+                        }
+                    }),
+                );
             menu.separator()
                 .item(
                     PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
@@ -1172,11 +1340,83 @@ impl Render for SheetView {
             body.into_any_element()
         };
 
+        let edit_bar = self.editing.then(|| {
+            let cell_ref = self
+                .selection
+                .map(|(_, head)| format!("{}{}", column_label(head.1), head.0 + 1))
+                .unwrap_or_else(|| "A1".into());
+            let status = self.save_status.clone().unwrap_or_else(|| {
+                if self.edits.is_dirty() {
+                    "Unsaved"
+                } else {
+                    "Edit mode"
+                }
+                .into()
+            });
+            div()
+                .h(px(34.))
+                .flex_shrink_0()
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(cx.theme().muted)
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(div().text_size(px(12.)).child(cell_ref))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.))
+                        .child(gpui_component::input::Input::new(&self.edit_input).small()),
+                )
+                .child(
+                    Button::new("sheet-apply-cell")
+                        .label("Apply")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_inline_edit(cx))),
+                )
+                .child(
+                    Button::new("sheet-undo-cell")
+                        .label("Undo")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.edits.undo().is_some() {
+                                this.save_status = Some("Undid edit".into());
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("sheet-save-file")
+                        .label("Save")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| this.save_edits(cx))),
+                )
+                .child(
+                    Button::new("sheet-done-edit")
+                        .label("View")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.editing = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(status),
+                )
+        });
+
         let surface = div()
             .id("sheet-viewer-surface")
             .key_context(crate::command_registry::KEY_CTX_SHEET)
             .track_focus(&self.focus)
             .size_full()
+            .flex()
+            .flex_col()
             .relative()
             .overflow_hidden()
             .bg(cx.theme().background)
@@ -1184,7 +1424,8 @@ impl Render for SheetView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .child(content);
+            .children(edit_bar)
+            .child(div().flex_1().min_h_0().relative().child(content));
 
         div()
             .id("sheet-viewer-menu")
@@ -1571,5 +1812,25 @@ mod tests {
             huge.write(1_600, 1_300, "far").unwrap();
         });
         println!("oversized fixture written to /tmp/omni-sheet-too-large.xlsx");
+    }
+
+    #[::core::prelude::v1::test]
+    fn save_sheet_atomic_round_trips_xlsx_via_calamine() {
+        let dir = std::env::temp_dir().join(format!("omni-xlsx-save-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("edited.xlsx");
+        let rows = vec![
+            vec!["Item".into(), "Qty".into()],
+            vec!["Widget".into(), "42".into()],
+        ];
+        save_sheet_atomic(&path, "Data", &rows).expect("save xlsx");
+
+        let mut wb = calamine::open_workbook_auto(&path).expect("reopen saved xlsx");
+        let range = wb.worksheet_range("Data").expect("Data sheet");
+        assert_eq!(range.get((0, 0)).unwrap().to_string(), "Item");
+        assert_eq!(range.get((1, 0)).unwrap().to_string(), "Widget");
+        assert_eq!(range.get((1, 1)).unwrap().to_string(), "42");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
