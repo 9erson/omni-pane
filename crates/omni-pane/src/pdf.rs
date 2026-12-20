@@ -1009,6 +1009,7 @@ impl PdfView {
         match cmd {
             PdfCommand::ZoomIn
             | PdfCommand::ZoomOut
+            | PdfCommand::ZoomBy(_)
             | PdfCommand::ZoomFit
             | PdfCommand::ZoomActual => {
                 if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
@@ -1018,6 +1019,7 @@ impl PdfView {
                 match cmd {
                     PdfCommand::ZoomIn => self.zoom.zoom_in(old_scale),
                     PdfCommand::ZoomOut => self.zoom.zoom_out(old_scale),
+                    PdfCommand::ZoomBy(factor) => self.zoom.zoom_by_factor(old_scale, factor),
                     PdfCommand::ZoomFit => self.zoom.reset_fit(),
                     PdfCommand::ZoomActual => self.zoom.set_actual_size(),
                     _ => unreachable!(),

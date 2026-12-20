@@ -687,6 +687,10 @@ impl ImageView {
                 self.zoom.zoom_out(current);
                 self.zoom.clamp_pan(iw, ih, vw, vh);
             }
+            ImageViewCommand::ZoomBy(factor) => {
+                self.zoom.zoom_by_factor(current, factor);
+                self.zoom.clamp_pan(iw, ih, vw, vh);
+            }
             ImageViewCommand::ZoomFit => self.zoom.reset_fit(),
             ImageViewCommand::ZoomActual => self.zoom.set_actual_size(),
             ImageViewCommand::PanLeft => self.zoom.pan_by(PAN_STEP_PX, 0.0, iw, ih, vw, vh),
