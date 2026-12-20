@@ -8,6 +8,17 @@ pub(super) trait DirSource: Send + Sync {
     fn read_dir(&self, path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, String>;
 }
 
+/// Pure display label for the directory-tab Kind column. Does not reuse the
+/// omni-core viewer classifier.
+pub(super) fn kind_label(path: &Path, folder: bool) -> String {
+    if folder {
+        return "Folder".to_owned();
+    }
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if !ext.is_empty() => ext.to_uppercase(),
+        _ => "File".to_owned(),
+    }
+}
 /// Default OS filesystem implementation of [`DirSource`].
 pub(super) struct FsDirSource;
 
@@ -30,10 +41,11 @@ fn read_dir_rows(path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, S
             .file_type()
             .is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir()));
         let mut row = Row {
-            path,
+            path: path.clone(),
             folder,
             depth: 0,
             favorite: false,
+            kind: kind_label(&path, folder),
             size: String::new(),
             date: String::new(),
         };
@@ -168,6 +180,7 @@ pub(super) struct Row {
     pub depth: usize,
     pub folder: bool,
     pub favorite: bool,
+    pub kind: String,
     pub size: String,
     pub date: String,
 }
@@ -179,6 +192,7 @@ impl Row {
             depth: 0,
             folder: true,
             favorite,
+            kind: "Folder".to_owned(),
             size: String::new(),
             date: String::new(),
         }
@@ -244,10 +258,11 @@ impl Listing {
                 .file_type()
                 .is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir()));
             let mut row = Row {
-                path,
+                path: path.clone(),
                 folder,
                 depth,
                 favorite: false,
+                kind: kind_label(&path, folder),
                 size: String::new(),
                 date: String::new(),
             };
@@ -431,8 +446,25 @@ mod cache_tests {
             depth: 0,
             folder: true,
             favorite: false,
+            kind: "Folder".to_owned(),
             size: String::new(),
             date: String::new(),
+        }
+    }
+
+    #[test]
+    fn kind_label_table() {
+        let cases = [
+            ("folder", true, "Folder"),
+            ("photo.png", false, "PNG"),
+            ("Cargo.toml", false, "TOML"),
+            ("archive.tar.gz", false, "GZ"),
+            (".gitignore", false, "File"),
+            ("Makefile", false, "File"),
+            ("notes.äöü", false, "ÄÖÜ"),
+        ];
+        for (name, folder, expected) in cases {
+            assert_eq!(kind_label(Path::new(name), folder), expected, "{name}");
         }
     }
 
