@@ -84,8 +84,8 @@ fn zoom_label(
                     // The active tab is the image; its metadata carries the
                     // zoom row.
                     let current = workspace.state.current();
-                    if let Some(crate::View::Image(view)) = workspace.views.get(&current) {
-                        for (key, value) in view.read(cx).metadata() {
+                    if let Some(view) = workspace.views.get(&current) {
+                        for (key, value) in view.inspector_metadata(cx) {
                             if key == "Zoom" {
                                 label = value;
                             }

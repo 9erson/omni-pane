@@ -1,13 +1,11 @@
 // Targeted imports (replacing the crate-root glob).
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    AudioView, Browser, Command, Database, DocxView, FileEvent, Files, ImageView, JsonTreeView,
-    MarkdownView, PdfView, Preferences, SheetView, Terminal, View, Workspace, browser, home,
-    large_file, name,
+    Browser, Database, FileEvent, Files, Preferences, TabView, Terminal, Workspace, browser, home,
+    name,
 };
 use gpui::{App, AppContext as _, Context, Entity, Focusable as _, PromptLevel, Timer, Window};
 use gpui_component::input::InputState;
@@ -21,7 +19,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.overlay.is_none()
-            && let Some(View::Editor(input)) = self.views.get(&self.state.current())
+            && let Some(input) = self
+                .views
+                .get(&self.state.current())
+                .and_then(|v| v.as_editor())
             && input.focus_handle(cx).is_focused(w)
         {
             cx.stop_propagation();
@@ -91,7 +92,7 @@ impl Workspace {
             if let Some((&id, _)) = this
                 .views
                 .iter()
-                .find(|(_, v)| matches!(v,View::Directory(d) if d==source))
+                .find(|(_, v)| v.as_directory().is_some_and(|d| d == source))
             {
                 if let Some(path) = source.read(cx).directory() {
                     this.state.set_tab_resource(id, Resource::Directory(path));
@@ -105,36 +106,8 @@ impl Workspace {
                 FileEvent::Renamed(old, new) => {
                     let media_updates = this.state.rename_path(old, new);
                     for (id, updated) in media_updates {
-                        match this.views.get(&id) {
-                            Some(View::Image(view)) => {
-                                let view = view.clone();
-                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-                            }
-                            Some(View::Pdf(view)) => {
-                                let view = view.clone();
-                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-                            }
-                            Some(View::Sheet(view)) => {
-                                let view = view.clone();
-                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-                            }
-                            Some(View::Audio(view)) => {
-                                let view = view.clone();
-                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-                            }
-                            Some(View::Doc(view)) => {
-                                let view = view.clone();
-                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-                            }
-                            Some(View::Markdown(view)) => {
-                                let view = view.clone();
-                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-                            }
-                            Some(View::JsonTree(view)) => {
-                                let view = view.clone();
-                                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-                            }
-                            _ => {}
+                        if let Some(view) = this.views.get(&id) {
+                            view.set_path(updated, w, cx);
                         }
                     }
                 }
@@ -164,22 +137,7 @@ impl Workspace {
         let updates: Vec<(Id, Resource)> = self
             .views
             .iter()
-            .filter_map(|(&id, view)| {
-                let resource = match view {
-                    View::Terminal(t) => Resource::Terminal(t.read(cx).cwd()),
-                    View::Browser(b) => Resource::Browser(b.read(cx).url()),
-                    View::Directory(f) => Resource::Directory(f.read(cx).directory()?),
-                    View::Image(v) => v.read(cx).resource(),
-                    View::Pdf(v) => v.read(cx).resource(),
-                    View::Sheet(v) => v.read(cx).resource(),
-                    View::Audio(v) => v.read(cx).resource(),
-                    View::Doc(v) => v.read(cx).resource(),
-                    View::Markdown(v) => v.read(cx).resource(),
-                    View::JsonTree(v) => v.read(cx).resource(),
-                    _ => return None,
-                };
-                Some((id, resource))
-            })
+            .filter_map(|(&id, view)| view.live_resource(cx).map(|resource| (id, resource)))
             .collect();
         for (id, resource) in updates {
             self.state.set_tab_resource(id, resource);
@@ -207,33 +165,23 @@ impl Workspace {
             }
             let view = match self.state.tabs()[&id].resource.clone() {
                 Resource::Editor(d) => match self.editor(id, d, w, cx) {
-                    View::Error(_)
-                        if self.state.docs()[&d]
+                    view if view.is_error()
+                        && self.state.docs()[&d]
                             .path
                             .as_ref()
                             .is_some_and(|p| p.is_file()) =>
                     {
-                        self.paged_view(self.state.docs()[&d].path.clone().unwrap(), w, cx)
+                        TabView::paged(self.state.docs()[&d].path.clone().unwrap(), w, cx)
                     }
                     view => view,
                 },
-                Resource::File(path) => self.paged_view(path, w, cx),
-                Resource::Media { path, state } => match state {
-                    MediaState::Image { zoom } => self.image_view(path, zoom, w, cx),
-                    MediaState::Pdf { zoom, page } => self.pdf_view(path, zoom, page, w, cx),
-                    MediaState::Sheet { sheet } => self.sheet_view(path, sheet, w, cx),
-                    MediaState::Audio { position_ms, speed } => {
-                        self.audio_view(path, position_ms, speed, w, cx)
-                    }
-                    MediaState::Doc {} => self.doc_view(path, w, cx),
-                    MediaState::Markdown {} => self.markdown_view(path, w, cx),
-                    MediaState::Json {} => self.json_tree_view(path, w, cx),
-                },
-                Resource::Directory(p) => View::Directory(Self::files(vec![], Some(p), w, cx)),
+                Resource::File(path) => TabView::paged(path, w, cx),
+                Resource::Media { path, state } => TabView::media(path, state, w, cx),
+                Resource::Directory(p) => TabView::Directory(Self::files(vec![], Some(p), w, cx)),
                 Resource::Terminal(p) => {
                     let t = cx.new(|cx| Terminal::new(p, w, cx));
                     cx.observe(&t, |_, _, cx| cx.notify()).detach();
-                    View::Terminal(t)
+                    TabView::Terminal(t)
                 }
                 Resource::Browser(url) => {
                     let b = cx.new(|cx| Browser::new(url, w, cx));
@@ -242,7 +190,7 @@ impl Workspace {
                     })
                     .detach();
                     cx.observe(&b, |this, _, cx| this.changed(cx)).detach();
-                    View::Browser(b)
+                    TabView::Browser(b)
                 }
             };
             self.views.insert(id, view);
@@ -253,7 +201,7 @@ impl Workspace {
             active
         };
         for (&id, view) in &self.views {
-            if let View::Browser(b) = view {
+            if let Some(b) = view.as_browser() {
                 let show = visible.contains(&id);
                 if show != self.visible.contains(&id) {
                     b.update(cx, |b, cx| b.set_visible(show, cx));
@@ -261,120 +209,6 @@ impl Workspace {
             }
         }
         self.visible = visible;
-    }
-
-    fn paged_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
-        let view = cx.new(|cx| large_file::LargeFile::new(path, w, cx));
-        cx.observe(&view, |_, _, cx| cx.notify()).detach();
-        View::Large(view)
-    }
-
-    fn image_view(
-        &self,
-        path: PathBuf,
-        zoom: omni_core::ZoomState,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> View {
-        let weak = cx.weak_entity();
-        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> =
-            Arc::new(move |cmd, w, cx| {
-                let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
-            });
-        let view = cx.new(|cx| ImageView::new(path, zoom, on_command, w, cx));
-        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
-        View::Image(view)
-    }
-
-    fn pdf_view(
-        &self,
-        path: PathBuf,
-        zoom: omni_core::ZoomState,
-        page: u32,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> View {
-        let weak = cx.weak_entity();
-        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> =
-            Arc::new(move |cmd, w, cx| {
-                let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
-            });
-        let view = cx.new(|cx| PdfView::new(path, zoom, page, on_command, w, cx));
-        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
-        View::Pdf(view)
-    }
-
-    fn sheet_view(
-        &self,
-        path: PathBuf,
-        sheet: u32,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> View {
-        let weak = cx.weak_entity();
-        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> =
-            Arc::new(move |cmd, w, cx| {
-                let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
-            });
-        let view = cx.new(|cx| SheetView::new(path, sheet, on_command, w, cx));
-        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
-        View::Sheet(view)
-    }
-
-    fn audio_view(
-        &self,
-        path: PathBuf,
-        position_ms: u64,
-        speed: f32,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> View {
-        let weak = cx.weak_entity();
-        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> =
-            Arc::new(move |cmd, w, cx| {
-                let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
-            });
-        let view = cx.new(|cx| AudioView::new(path, position_ms, speed, on_command, w, cx));
-        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
-        View::Audio(view)
-    }
-
-    /// Hyperlink clicks reuse the browser tab path: Resource::Browser(url)
-    /// goes through the same add() as the New Browser command.
-    fn browser_opener(weak: gpui::WeakEntity<Self>) -> Arc<dyn Fn(&str, &mut Window, &mut App)> {
-        Arc::new(move |url, w, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                this.add(Resource::Browser(url.to_owned()), false, w, cx)
-            });
-        })
-    }
-
-    fn doc_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
-        let weak = cx.weak_entity();
-        let open_url = Self::browser_opener(weak);
-        let view = cx.new(|cx| DocxView::new(path, open_url, w, cx));
-        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
-        View::Doc(view)
-    }
-
-    fn json_tree_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
-        let view = cx.new(|cx| JsonTreeView::new(path, w, cx));
-        cx.observe(&view, |this, _, cx| this.changed(cx)).detach();
-        View::JsonTree(view)
-    }
-    /// Markdown files preview as a rendered reading view. The oversized
-    /// rule keeps precedence — over the 16 MiB editor gate or unrenderable
-    /// as text, the file keeps opening in the read-only paged viewer.
-    fn markdown_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
-        let oversized = std::fs::metadata(&path)
-            .is_ok_and(|m| m.len() > omni_core::buffers::MAX_EDITABLE_BYTES as u64);
-        if oversized || omni_core::read_text(&path).is_err() {
-            return self.paged_view(path, w, cx);
-        }
-        let weak = cx.weak_entity();
-        let open_url = Self::browser_opener(weak);
-        let view = cx.new(|cx| MarkdownView::new(path, open_url, w, cx));
-        View::Markdown(view)
     }
 
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -390,21 +224,11 @@ impl Workspace {
         {
             self.explorer.update(cx, |e, cx| e.reveal(path, cx));
         }
-        let handle = match self.views.get(&self.state.current()) {
-            Some(View::Editor(v)) => v.focus_handle(cx),
-            Some(View::Large(v)) => v.focus_handle(cx),
-            Some(View::Image(v)) => v.focus_handle(cx),
-            Some(View::Pdf(v)) => v.focus_handle(cx),
-            Some(View::Sheet(v)) => v.focus_handle(cx),
-            Some(View::Audio(v)) => v.focus_handle(cx),
-            Some(View::Doc(v)) => v.focus_handle(cx),
-            Some(View::Markdown(v)) => v.focus_handle(cx),
-            Some(View::JsonTree(v)) => v.focus_handle(cx),
-            Some(View::Terminal(v)) => v.focus_handle(cx),
-            Some(View::Directory(v)) => v.focus_handle(cx),
-            Some(View::Browser(v)) => v.focus_handle(cx),
-            _ => self.focus.clone(),
-        };
+        let handle = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.focus_handle(cx))
+            .unwrap_or_else(|| self.focus.clone());
         w.focus(&handle);
         self.changed(cx);
     }
@@ -501,7 +325,7 @@ impl Workspace {
         if let Some(id) = reused {
             // Activating materializes the view if the tab was not visible yet.
             self.activate(id, w, cx);
-            if let Some(View::Directory(files)) = self.views.get(&id) {
+            if let Some(files) = self.views.get(&id).and_then(|v| v.as_directory()) {
                 // Navigating a reused tab to a different folder is a new
                 // open of that folder; the tab's own drill-down path also
                 // records through Navigated, so this only fires for the
@@ -626,7 +450,7 @@ impl Workspace {
                     .tab(id)
                     .is_some_and(|tab| tab.resource == Resource::Editor(doc))
                 {
-                    if let View::Editor(input) = view {
+                    if let Some(input) = view.as_editor() {
                         return Some(input.clone());
                     }
                 }
@@ -645,7 +469,7 @@ impl Workspace {
 
     pub(super) fn cwd(&self, cx: &App) -> PathBuf {
         let id = self.state.current();
-        if let Some(View::Terminal(t)) = self.views.get(&id) {
+        if let Some(t) = self.views.get(&id).and_then(|v| v.as_terminal()) {
             return t.read(cx).cwd();
         }
         self.path(id)
@@ -664,31 +488,22 @@ impl Workspace {
         if let Some(p) = self.path(id) {
             return name(p);
         }
-        match self.views.get(&id) {
-            Some(View::Terminal(t)) => t.read(cx).title(),
-            Some(View::Browser(b)) => b.read(cx).title(),
-            _ => match &self.state.tabs()[&id].resource {
-                Resource::Editor(d) => format!("Untitled {}", self.state.docs()[d].number),
-                Resource::Browser(s) => s.clone(),
-                _ => "Terminal".into(),
-            },
+        if let Some(title) = self.views.get(&id).and_then(|v| v.live_title(cx)) {
+            return title;
+        }
+        match &self.state.tabs()[&id].resource {
+            Resource::Editor(d) => format!("Untitled {}", self.state.docs()[d].number),
+            Resource::Browser(s) => s.clone(),
+            _ => "Terminal".into(),
         }
     }
 
     pub(super) fn duplicate(&self, cx: &App) -> Resource {
         let id = self.state.current();
-        match &self.views[&id] {
-            View::Terminal(t) => Resource::Terminal(t.read(cx).cwd()),
-            View::Browser(b) => Resource::Browser(b.read(cx).url()),
-            View::Image(v) => v.read(cx).resource(),
-            View::Pdf(v) => v.read(cx).resource(),
-            View::Sheet(v) => v.read(cx).resource(),
-            View::Audio(v) => v.read(cx).resource(),
-            View::Doc(v) => v.read(cx).resource(),
-            View::Markdown(v) => v.read(cx).resource(),
-            View::JsonTree(v) => v.read(cx).resource(),
-            _ => self.state.tabs()[&id].resource.clone(),
-        }
+        self.views
+            .get(&id)
+            .and_then(|v| v.live_resource(cx))
+            .unwrap_or_else(|| self.state.tabs()[&id].resource.clone())
     }
 
     pub(super) fn split(
@@ -763,7 +578,7 @@ impl Workspace {
             return;
         }
         // The active editor's selection, reported in UTF-16 offsets.
-        let range = if let Some(View::Editor(input)) = self.views.get(&current) {
+        let range = if let Some(input) = self.views.get(&current).and_then(|v| v.as_editor()) {
             input.update(cx, |input, cx| {
                 input
                     .selected_text_range(true, w, cx)
@@ -894,7 +709,7 @@ impl Workspace {
             .count()
             == 1;
         let dirty = last && self.dirty(id);
-        let busy = matches!(self.views.get(&id),Some(View::Terminal(t)) if t.read(cx).busy());
+        let busy = self.views.get(&id).is_some_and(|v| v.is_busy(cx));
         if dirty || busy {
             let options = if dirty {
                 vec!["Save", "Cancel", "Discard"]
@@ -932,7 +747,7 @@ impl Workspace {
     }
 
     pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        self.capture_closed(id);
+        self.capture_closed(id, cx);
         self.remove(id);
         self.focus_current(w, cx);
         self.persist(cx);
@@ -952,23 +767,28 @@ impl Workspace {
         Session::closed_entry_for(resource, editor_doc, buffer_text, dirty)
     }
 
-    fn capture_closed(&mut self, id: Id) {
+    fn capture_closed(&mut self, id: Id, cx: &App) {
         let Some(tab) = self.state.tab(id) else {
             return;
         };
+        let resource = self
+            .views
+            .get(&id)
+            .and_then(|v| v.live_resource(cx))
+            .unwrap_or_else(|| tab.resource.clone());
         let dirty = self.dirty(id);
-        let editor_doc = match &tab.resource {
+        let editor_doc = match &resource {
             Resource::Editor(doc) => {
                 let document = &self.state.docs()[doc];
                 Some((document.path.as_deref(), document.number))
             }
             _ => None,
         };
-        let buffer_text = match (&tab.resource, &editor_doc) {
-            (Resource::Editor(doc), _) => self.buffers.text(*doc),
+        let buffer_text = match &resource {
+            Resource::Editor(doc) => self.buffers.text(*doc),
             _ => None,
         };
-        let entry = Self::build_closed_entry(&tab.resource, editor_doc, buffer_text, dirty);
+        let entry = Self::build_closed_entry(&resource, editor_doc, buffer_text, dirty);
         self.state.push_closed(entry);
     }
 
@@ -1025,10 +845,7 @@ impl Workspace {
 
     pub(super) fn close_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.persist(cx);
-        let busy = self
-            .views
-            .values()
-            .any(|v| matches!(v,View::Terminal(t) if t.read(cx).busy()));
+        let busy = self.views.values().any(|v| v.is_busy(cx));
         let dirty = self.state.tabs().keys().any(|&i| self.dirty(i));
         if dirty || busy {
             let response = w.prompt(
@@ -1150,5 +967,59 @@ mod closed_entry_tests {
             true,
         );
         assert_eq!(entry.draft, None);
+    }
+
+    #[gpui::test]
+    fn capture_closed_reads_live_directory_before_debounce_flushes(cx: &mut gpui::TestAppContext) {
+        let dir_a = std::env::temp_dir().join("omni-capture-live-a");
+        let dir_b = std::env::temp_dir().join("omni-capture-live-b");
+        let _ = std::fs::create_dir_all(&dir_a);
+        let _ = std::fs::create_dir_all(&dir_b);
+        let dir_a = dir_a.canonicalize().expect("dir_a");
+        let dir_b = dir_b.canonicalize().expect("dir_b");
+        let initial = dir_a.clone();
+        let target = dir_b.clone();
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Preferences(Default::default()));
+            cx.set_global(Database(
+                omni_core::Store::open(Path::new(":memory:")).expect("store"),
+            ));
+            crate::commands::install(cx);
+        });
+        let window = cx.add_window(move |window, cx| {
+            let workspace =
+                cx.new(|cx| Workspace::new(1, Session::default(), vec![initial], window, cx));
+            gpui_component::Root::new(workspace, window, cx)
+        });
+
+        let _ = window.update(cx, |root: &mut gpui_component::Root, window, cx| {
+            let entity = root
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .expect("workspace");
+            entity.update(cx, |workspace, cx| {
+                workspace.add(Resource::Directory(dir_a.clone()), false, window, cx);
+                let id = workspace.state.current();
+                let files = workspace
+                    .views
+                    .get(&id)
+                    .and_then(|v| v.as_directory())
+                    .expect("directory view")
+                    .clone();
+                // Navigate live view directly without persisting tab.resource.
+                files.update(cx, |f, cx| f.navigate(target.clone(), cx));
+                workspace.capture_closed(id, cx);
+                assert_eq!(
+                    workspace.state.closed().first().map(|e| &e.descriptor),
+                    Some(&ClosedTabDescriptor::Directory(target))
+                );
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

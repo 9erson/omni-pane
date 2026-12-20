@@ -2,7 +2,7 @@
 use std::{fs, time::Duration};
 
 use super::commands::Command;
-use super::{View, Workspace, commands, drag};
+use super::{Workspace, commands, drag};
 use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _,
@@ -14,7 +14,6 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Icon, IconName,
     button::Button,
-    input::Input,
     menu::{DropdownMenu, PopupMenuItem},
 };
 use omni_core::{Id, Layout, Pane, Resource};
@@ -54,7 +53,7 @@ impl Workspace {
         let dirty = self.dirty(id);
         let pinned = self.state.tabs()[&id].pinned;
         let icon = match &self.state.tabs()[&id].resource {
-            _ if matches!(self.views.get(&id), Some(View::Large(_))) => IconName::Frame,
+            _ if let Some(icon) = self.views.get(&id).and_then(|v| v.tab_icon_override()) => icon,
             Resource::Media { .. } => IconName::Eye,
             Resource::Terminal(_) => IconName::SquareTerminal,
             Resource::Browser(_) => IconName::Globe,
@@ -103,8 +102,7 @@ impl Workspace {
             let active = pane.active == id;
             let (icon, title, pinned, dirty) = self.tab_visual(id, cx);
             let is_source = dragging_tab == Some(id);
-            let audio_playing =
-                matches!(self.views.get(&id), Some(View::Audio(v)) if v.read(cx).is_playing());
+            let audio_playing = self.views.get(&id).is_some_and(|v| v.is_playing(cx));
             let tab = div()
                 .id(("tab", id))
                 .h(px(30.))
@@ -156,26 +154,11 @@ impl Workspace {
         if gap_slot == Some(pane.tabs.len()) {
             tabs.push(make_gap(pane.tabs.len()));
         }
-        let content: AnyElement = match self.views.get(&pane.active) {
-            Some(View::Editor(input)) => Input::new(input)
-                .h_full()
-                .appearance(false)
-                .bordered(false)
-                .into_any_element(),
-            Some(View::Directory(view)) => view.clone().into_any_element(),
-            Some(View::Terminal(view)) => view.clone().into_any_element(),
-            Some(View::Browser(view)) => view.clone().into_any_element(),
-            Some(View::Image(view)) => view.clone().into_any_element(),
-            Some(View::Pdf(view)) => view.clone().into_any_element(),
-            Some(View::Sheet(view)) => view.clone().into_any_element(),
-            Some(View::Audio(view)) => view.clone().into_any_element(),
-            Some(View::Doc(view)) => view.clone().into_any_element(),
-            Some(View::Markdown(view)) => view.clone().into_any_element(),
-            Some(View::JsonTree(view)) => view.clone().into_any_element(),
-            Some(View::Large(view)) => view.clone().into_any_element(),
-            Some(View::Error(error)) => div().p_4().child(error.clone()).into_any_element(),
-            None => div().into_any_element(),
-        };
+        let content: AnyElement = self
+            .views
+            .get(&pane.active)
+            .map(|view| view.render())
+            .unwrap_or_else(|| div().into_any_element());
         let pane_id = pane.id;
         let active_tab = pane.active;
         let drop_overlay = self.pane_drop_preview(pane_id, cx).map(|split| {
@@ -369,27 +352,16 @@ impl Render for Workspace {
         };
         let current = self.state.current();
         let mut metadata = if self.state.inspector() {
-            match self.views.get(&current) {
-                Some(View::Browser(view)) => view.read(cx).metadata(),
-                Some(View::Terminal(view)) => view.read(cx).metadata(),
-                Some(View::Image(view)) => view.read(cx).metadata(),
-                Some(View::Pdf(view)) => view.read(cx).metadata(),
-                Some(View::Sheet(view)) => view.read(cx).metadata(),
-                Some(View::Audio(view)) => view.read(cx).metadata(),
-                Some(View::Doc(view)) => view.read(cx).metadata(),
-                Some(View::Markdown(view)) => view.read(cx).metadata(),
-                Some(View::JsonTree(view)) => view.read(cx).metadata(),
-                Some(View::Large(view)) => view.read(cx).metadata(),
-                _ => Vec::new(),
-            }
+            self.views
+                .get(&current)
+                .map(|view| view.inspector_metadata(cx))
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
         if self.state.inspector() {
             match &self.state.tabs()[&current].resource {
-                Resource::Editor(id)
-                    if !matches!(self.views.get(&current), Some(View::Large(_))) =>
-                {
+                Resource::Editor(id) if !self.views.get(&current).is_some_and(|v| v.is_large()) => {
                     let doc = &self.state.docs()[id];
                     metadata.push((
                         "Path".into(),
@@ -398,7 +370,7 @@ impl Render for Workspace {
                             .map(|p| p.display().to_string())
                             .unwrap_or_else(|| "Untitled".into()),
                     ));
-                    if let Some(View::Editor(input)) = self.views.get(&current) {
+                    if let Some(input) = self.views.get(&current).and_then(|v| v.as_editor()) {
                         let text = input.read(cx).value();
                         metadata.push(("Size".into(), format!("{} bytes", text.len())));
                         metadata.push(("Lines".into(), format!("{}", text.lines().count().max(1))));
@@ -460,9 +432,9 @@ impl Render for Workspace {
                 if event.keystroke.key != "escape" || this.overlay.is_some() {
                     return;
                 }
-                let editor_focused = this.views.values().any(|view| match view {
-                    View::Editor(input) => input.read(cx).focus_handle(cx).is_focused(w),
-                    _ => false,
+                let editor_focused = this.views.values().any(|view| {
+                    view.as_editor()
+                        .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(w))
                 });
                 if editor_focused {
                     return;
