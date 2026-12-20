@@ -253,6 +253,8 @@ pub enum MediaState {
         /// Active sheet index; clamped to the workbook's sheet count when used.
         #[serde(default)]
         sheet: u32,
+        #[serde(default)]
+        zoom: ZoomState,
     },
     Audio {
         /// Last playback position; clamped to the decoded duration when the viewer loads.
@@ -262,8 +264,11 @@ pub enum MediaState {
         #[serde(default = "default_audio_speed")]
         speed: f32,
     },
-    /// DOCX reading view; nothing to persist yet.
-    Doc {},
+    /// DOCX reading view.
+    Doc {
+        #[serde(default)]
+        zoom: ZoomState,
+    },
     /// Markdown reading preview; nothing to persist yet.
     Markdown {},
     /// JSON structure tree, opened only via the "Show JSON Tree" palette
@@ -339,12 +344,17 @@ impl MediaState {
                 zoom: ZoomState::default(),
                 page: 0,
             },
-            ViewerKind::Sheet => Self::Sheet { sheet: 0 },
+            ViewerKind::Sheet => Self::Sheet {
+                sheet: 0,
+                zoom: ZoomState::default(),
+            },
             ViewerKind::Audio => Self::Audio {
                 position_ms: 0,
                 speed: 1.0,
             },
-            ViewerKind::Doc => Self::Doc {},
+            ViewerKind::Doc => Self::Doc {
+                zoom: ZoomState::default(),
+            },
             ViewerKind::Markdown => Self::Markdown {},
             ViewerKind::Json => Self::Json {},
         }
@@ -367,12 +377,14 @@ impl MediaState {
             // Any sheet index is structurally valid; stale indices are clamped to
             // the workbook's sheet count when the viewer loads. Any audio position
             // is valid too; stale positions are clamped to the duration on load.
-            Self::Image { zoom } | Self::Pdf { zoom, .. } => zoom.is_valid(),
-            Self::Sheet { .. } => true,
+            Self::Image { zoom }
+            | Self::Pdf { zoom, .. }
+            | Self::Sheet { zoom, .. }
+            | Self::Doc { zoom } => zoom.is_valid(),
             Self::Audio { speed, .. } => {
                 speed.is_finite() && (MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED).contains(speed)
             }
-            Self::Doc { .. } | Self::Markdown { .. } | Self::Json { .. } => true,
+            Self::Markdown { .. } | Self::Json { .. } => true,
         }
     }
 }
@@ -947,7 +959,13 @@ mod tests {
         let default_sheet = MediaState::for_kind(ViewerKind::Sheet);
         assert_eq!(default_sheet.kind(), ViewerKind::Sheet);
         assert!(default_sheet.is_valid());
-        assert_eq!(default_sheet, MediaState::Sheet { sheet: 0 });
+        assert_eq!(
+            default_sheet,
+            MediaState::Sheet {
+                sheet: 0,
+                zoom: ZoomState::default()
+            }
+        );
 
         let minimal_sheet: MediaState = serde_json::from_str(r#"{"kind":"sheet"}"#).unwrap();
         assert_eq!(minimal_sheet, default_sheet);
@@ -956,7 +974,13 @@ mod tests {
         let with_stale_sheet: MediaState =
             serde_json::from_str(r#"{"kind":"sheet","sheet":424242}"#).unwrap();
         assert!(with_stale_sheet.is_valid());
-        assert_eq!(with_stale_sheet, MediaState::Sheet { sheet: 424242 });
+        assert_eq!(
+            with_stale_sheet,
+            MediaState::Sheet {
+                sheet: 424242,
+                zoom: ZoomState::default()
+            }
+        );
 
         let roundtrip: MediaState =
             serde_json::from_str(&serde_json::to_string(&with_stale_sheet).unwrap()).unwrap();
@@ -1240,7 +1264,12 @@ mod tests {
         let default_doc = MediaState::for_kind(ViewerKind::Doc);
         assert_eq!(default_doc.kind(), ViewerKind::Doc);
         assert!(default_doc.is_valid());
-        assert_eq!(default_doc, MediaState::Doc {});
+        assert_eq!(
+            default_doc,
+            MediaState::Doc {
+                zoom: ZoomState::default()
+            }
+        );
 
         let minimal: MediaState = serde_json::from_str(r#"{"kind":"doc"}"#).unwrap();
         assert_eq!(minimal, default_doc);

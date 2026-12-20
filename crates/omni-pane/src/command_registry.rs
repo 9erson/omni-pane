@@ -4,7 +4,7 @@
 
 use crate::commands::Command;
 use crate::viewer_commands::{
-    AudioCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
 };
 use omni_core::{MediaState, Resource, Tab, ViewerKind};
 use std::path::Path;
@@ -14,6 +14,7 @@ pub(crate) const KEY_CTX_PDF: &str = "PdfViewer";
 pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
 pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
 pub(crate) const KEY_CTX_AUDIO: &str = "AudioViewer";
+pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
 pub(crate) const KEY_CTX_FIND_ROOTS: &str = "FindRoots";
 
 pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
@@ -54,6 +55,9 @@ const fn sheet(c: SheetCommand) -> Command {
 }
 const fn audio(c: AudioCommand) -> Command {
     Command::Viewer(ViewerCommand::Audio(c))
+}
+const fn doc(c: DocCommand) -> Command {
+    Command::Viewer(ViewerCommand::Doc(c))
 }
 
 const fn spec(label: &'static str, command: Command, scope: CommandScope) -> CommandSpec {
@@ -247,6 +251,36 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         "Save Spreadsheet",
         sheet(SheetCommand::SaveEdits),
         CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Zoom In",
+        sheet(SheetCommand::ZoomIn),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Zoom Out",
+        sheet(SheetCommand::ZoomOut),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Actual Size (100%)",
+        sheet(SheetCommand::ZoomActual),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Zoom In",
+        doc(DocCommand::ZoomIn),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Zoom Out",
+        doc(DocCommand::ZoomOut),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Actual Size (100%)",
+        doc(DocCommand::ZoomActual),
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Play/Pause Audio",
@@ -450,6 +484,17 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         sheet(SheetCommand::ClearSelection),
         KEY_CTX_SHEET_NON_INPUT,
     ),
+    ("cmd-shift-=", sheet(SheetCommand::ZoomIn), KEY_CTX_SHEET),
+    ("cmd-=", sheet(SheetCommand::ZoomIn), KEY_CTX_SHEET),
+    ("cmd-+", sheet(SheetCommand::ZoomIn), KEY_CTX_SHEET),
+    ("cmd--", sheet(SheetCommand::ZoomOut), KEY_CTX_SHEET),
+    ("cmd-0", sheet(SheetCommand::ZoomActual), KEY_CTX_SHEET),
+    // Word document viewer (5)
+    ("cmd-shift-=", doc(DocCommand::ZoomIn), KEY_CTX_DOC),
+    ("cmd-=", doc(DocCommand::ZoomIn), KEY_CTX_DOC),
+    ("cmd-+", doc(DocCommand::ZoomIn), KEY_CTX_DOC),
+    ("cmd--", doc(DocCommand::ZoomOut), KEY_CTX_DOC),
+    ("cmd-0", doc(DocCommand::ZoomActual), KEY_CTX_DOC),
     // Audio viewer (5)
     (
         "space",
@@ -500,7 +545,8 @@ pub(crate) const fn viewer_context(kind: ViewerKind) -> Option<&'static str> {
         ViewerKind::Pdf => Some(KEY_CTX_PDF),
         ViewerKind::Sheet => Some(KEY_CTX_SHEET),
         ViewerKind::Audio => Some(KEY_CTX_AUDIO),
-        ViewerKind::Doc | ViewerKind::Markdown | ViewerKind::Json => None,
+        ViewerKind::Doc => Some(KEY_CTX_DOC),
+        ViewerKind::Markdown | ViewerKind::Json => None,
     }
 }
 
@@ -621,6 +667,7 @@ mod tests {
             KEY_CTX_PDF_SEARCH,
             KEY_CTX_SHEET,
             KEY_CTX_AUDIO,
+            KEY_CTX_DOC,
             KEY_CTX_FIND_ROOTS,
         ] {
             assert!(KeyContext::parse(base).is_ok(), "invalid context {base}");
