@@ -313,13 +313,7 @@ impl Workspace {
         }
         pane_el = pane_el.child(body);
         if !zen_single_tab && let Some(view) = self.views.get(&pane.active) {
-            let active_path = self.state.tab(pane.active).and_then(|t| match &t.resource {
-                Resource::Editor(doc_id) => self.state.doc(*doc_id).and_then(|d| d.path.as_deref()),
-                Resource::File(p) | Resource::Directory(p) | Resource::Media { path: p, .. } => {
-                    Some(p.as_path())
-                }
-                Resource::Terminal(_) | Resource::Browser(_) => None,
-            });
+            let active_path = self.path(pane.active).map(|p| p.as_path());
             let info = view.footer_info(active_path, cx);
             pane_el = pane_el.child(
                 div()
@@ -473,7 +467,7 @@ impl Render for Workspace {
                 // Toasts sit at the bottom of the Esc order: they dismiss
                 // only when no overlay is open and no editor input holds
                 // focus — an editor keeps Esc for its completion popup.
-                if event.keystroke.key != "escape" || this.overlay.is_some() {
+                if event.keystroke.key != "escape" || this.has_overlay() {
                     return;
                 }
                 let editor_focused = this.views.values().any(|view| {
@@ -509,16 +503,7 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(layout))
                     .when(self.state.inspector(), |d| {
                         let current_id = self.state.current();
-                        let active_path =
-                            self.state.tab(current_id).and_then(|t| match &t.resource {
-                                Resource::Editor(doc_id) => {
-                                    self.state.doc(*doc_id).and_then(|d| d.path.as_deref())
-                                }
-                                Resource::File(p)
-                                | Resource::Directory(p)
-                                | Resource::Media { path: p, .. } => Some(p.as_path()),
-                                Resource::Terminal(_) | Resource::Browser(_) => None,
-                            });
+                        let active_path = self.path(current_id).map(|p| p.as_path());
                         let preview = self
                             .views
                             .get(&current_id)

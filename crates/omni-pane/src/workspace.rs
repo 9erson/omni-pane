@@ -52,6 +52,7 @@ impl Workspace {
             pending_cursor: None,
             visible: vec![],
             drag_target: None,
+            drag_ui: Default::default(),
             command_mru: Default::default(),
             toasts: Default::default(),
         };
@@ -250,6 +251,79 @@ impl Workspace {
         Resource::Editor(self.state.alloc_scratch())
     }
 
+    /// Apply a model removal verdict: drop the removed tab's view (when any)
+    /// and release orphaned in-memory buffers.
+    pub(super) fn apply_removed_verdict(
+        &mut self,
+        removed_tab: Option<Id>,
+        verdict: omni_core::CloseVerdict,
+    ) {
+        if let Some(tab) = removed_tab {
+            self.views.remove(&tab);
+        }
+        for doc in verdict.orphaned_docs {
+            self.buffers.remove(doc);
+        }
+    }
+
+    pub(super) fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    pub(super) fn dismiss_overlay(&mut self) {
+        self.overlay = None;
+    }
+
+    pub(super) fn overlay(&self) -> Option<&crate::Overlay> {
+        self.overlay.as_ref()
+    }
+
+    pub(super) fn overlay_mut(&mut self) -> Option<&mut crate::Overlay> {
+        self.overlay.as_mut()
+    }
+
+    pub(super) fn set_overlay(&mut self, overlay: crate::Overlay) {
+        self.overlay = Some(overlay);
+    }
+
+    pub(super) fn settings(&self) -> &omni_core::Settings {
+        &self.settings
+    }
+
+    pub(super) fn buffer_texts_by_path(&self) -> Vec<(PathBuf, String)> {
+        self.buffers
+            .iter()
+            .filter_map(|(id, buffer)| {
+                self.state
+                    .doc(id)
+                    .and_then(|d| d.path.clone())
+                    .map(|path| (path, buffer.text().to_owned()))
+            })
+            .collect()
+    }
+
+    pub(super) fn open_document_for_replace(&mut self, path: &Path) -> Id {
+        self.state
+            .document_for_path(path)
+            .unwrap_or_else(|| self.state.create_document(path.to_path_buf()))
+    }
+
+    pub(super) fn doc_for_path(&self, path: &Path) -> Option<Id> {
+        self.state.document_for_path(path)
+    }
+
+    pub(super) fn has_live_buffer(&self, doc: Id) -> bool {
+        self.buffers.contains(doc)
+    }
+
+    pub(super) fn current_tab_id(&self) -> Id {
+        self.state.current()
+    }
+
+    pub(super) fn active_view(&self) -> Option<&TabView> {
+        self.views.get(&self.state.current())
+    }
+
     fn insert(&mut self, resource: Resource, preview: bool) -> Id {
         self.state.insert_tab(resource, preview)
     }
@@ -265,10 +339,7 @@ impl Workspace {
         // the verdict by dropping the replaced tab's view.
         let (_id, replaced) = self.state.append_to_active(resource, preview);
         if let Some((old_tab, verdict)) = replaced {
-            self.views.remove(&old_tab);
-            for doc in verdict.orphaned_docs {
-                self.buffers.remove(doc);
-            }
+            self.apply_removed_verdict(Some(old_tab), verdict);
         }
         self.ensure_visible(w, cx);
         self.focus_current(w, cx);
@@ -328,10 +399,7 @@ impl Workspace {
         if self.scratch_tab(active, cx) {
             let id = self.insert(Resource::Directory(path), false);
             let verdict = self.state.replace_tab(active, id);
-            self.views.remove(&active);
-            for doc in verdict.orphaned_docs {
-                self.buffers.remove(doc);
-            }
+            self.apply_removed_verdict(Some(active), verdict);
             self.focus_current(w, cx);
         } else {
             self.add(Resource::Directory(path), false, w, cx);
@@ -411,12 +479,9 @@ impl Workspace {
         let replace = !preview && self.scratch_tab(current, cx);
         if replace {
             // Drop the replaced scratch's view alongside the model swap.
-            self.views.remove(&current);
             let tab = self.state.insert_tab(resource, false);
             let verdict = self.state.replace_tab(current, tab);
-            for doc in verdict.orphaned_docs {
-                self.buffers.remove(doc);
-            }
+            self.apply_removed_verdict(Some(current), verdict);
             self.focus_current(w, cx);
         } else {
             self.add(resource, preview, w, cx)
@@ -670,18 +735,16 @@ impl Workspace {
     }
 
     fn remove(&mut self, id: Id) {
-        self.views.remove(&id);
         let verdict = self.state.close_tab(id);
-        // The shell does only what only it can: release orphaned buffers
-        // and mark a reseeded scratch for materialization (the view builds
-        // lazily on focus).
-        for doc in verdict.orphaned_docs {
-            self.buffers.remove(doc);
-        }
+        // The shell does only what only it can: drop the removed tab's view
+        // and release orphaned buffers.
+        let active_pane = verdict.active_pane;
+        let active_tab = verdict.active_tab;
+        self.apply_removed_verdict(Some(id), verdict);
         // Zen survives pane closes: the collapse retargets the window's
         // active pane at render time.
-        let _ = verdict.active_pane;
-        let _ = verdict.active_tab;
+        let _ = active_pane;
+        let _ = active_tab;
     }
 
     pub(super) fn close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {

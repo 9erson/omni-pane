@@ -1,6 +1,6 @@
 // Targeted imports (replacing the crate-root glob).
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
@@ -12,7 +12,7 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    AnyElement, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, EntityId, MouseButton,
+    AnyElement, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, Stateful, Subscription,
     Task, Timer, Window, canvas, div, point, px,
 };
@@ -70,7 +70,7 @@ enum DropTarget {
     },
 }
 
-struct DragUiState {
+pub(super) struct DragUiState {
     source_pane: Id,
     hover_target: Option<DropTarget>,
     tab_scrolls: HashMap<Id, ScrollHandle>,
@@ -96,17 +96,6 @@ impl Default for DragUiState {
             _escape_sub: None,
         }
     }
-}
-
-thread_local! {
-    static DRAG_STATES: RefCell<HashMap<EntityId, DragUiState>> = RefCell::new(HashMap::new());
-}
-
-fn with_drag_state<R>(entity: EntityId, f: impl FnOnce(&mut DragUiState) -> R) -> R {
-    DRAG_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        f(states.entry(entity).or_default())
-    })
 }
 
 pub(super) fn reduce_motion() -> bool {
@@ -449,7 +438,6 @@ impl Workspace {
     }
 
     pub(super) fn init_drag(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let entity_id = cx.entity_id();
         let weak = cx.weak_entity();
         let window_handle = w.window_handle();
         let sub = cx.intercept_keystrokes(move |event, w, cx| {
@@ -470,22 +458,13 @@ impl Workspace {
                 }
             }
         });
-        with_drag_state(entity_id, |state| {
-            state._escape_sub = Some(sub);
-        });
-        cx.on_release(move |_, _| {
-            DRAG_STATES.with(|states| {
-                states.borrow_mut().remove(&entity_id);
-            });
-        })
-        .detach();
+        self.drag_ui.borrow_mut()._escape_sub = Some(sub);
     }
 
     pub(super) fn sync_drag_frame(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.drag_target.is_some() && !cx.has_active_drag() {
             self.reset_tab_drag_state(w, cx);
         }
-        let entity_id = cx.entity_id();
         let pane_ids: Vec<Id> = self
             .state
             .layout()
@@ -493,21 +472,20 @@ impl Workspace {
             .into_iter()
             .map(|p| p.id)
             .collect();
-        with_drag_state(entity_id, |state| {
-            state.tab_scrolls.retain(|id, _| pane_ids.contains(id));
-            state
-                .rendered_gap_slots
-                .retain(|id, _| pane_ids.contains(id));
-            if let Some((_, started)) = state.settling_pane
-                && started.elapsed() >= Duration::from_millis(TAB_GAP_SETTLE_MS)
-            {
-                state.settling_pane = None;
-            }
-        });
+        let mut state = self.drag_ui.borrow_mut();
+        state.tab_scrolls.retain(|id, _| pane_ids.contains(id));
+        state
+            .rendered_gap_slots
+            .retain(|id, _| pane_ids.contains(id));
+        if let Some((_, started)) = state.settling_pane
+            && started.elapsed() >= Duration::from_millis(TAB_GAP_SETTLE_MS)
+        {
+            state.settling_pane = None;
+        }
     }
 
-    pub(super) fn drag_threshold_capture(&self, cx: &Context<Self>) -> AnyElement {
-        let pending = with_drag_state(cx.entity_id(), |state| state.pending_press.clone());
+    pub(super) fn drag_threshold_capture(&self, _cx: &Context<Self>) -> AnyElement {
+        let pending = self.drag_ui.borrow().pending_press.clone();
         canvas(
             |_, _, _| {},
             move |_, _, window, _| {
@@ -541,53 +519,57 @@ impl Workspace {
         .into_any_element()
     }
 
-    pub(super) fn tab_scroll_handle(&self, pane: Id, cx: &Context<Self>) -> ScrollHandle {
-        with_drag_state(cx.entity_id(), |state| {
-            state.tab_scrolls.entry(pane).or_default().clone()
-        })
+    pub(super) fn tab_scroll_handle(&self, pane: Id, _cx: &Context<Self>) -> ScrollHandle {
+        self.drag_ui
+            .borrow_mut()
+            .tab_scrolls
+            .entry(pane)
+            .or_default()
+            .clone()
     }
 
     pub(super) fn tab_gap_slot(
         &self,
         pane: Id,
         pane_tabs: &[Id],
-        cx: &Context<Self>,
+        _cx: &Context<Self>,
     ) -> Option<usize> {
         let drag_tab = self.drag_target.map(|(tab, _)| tab);
-        with_drag_state(cx.entity_id(), |state| {
-            let slot = match (drag_tab, state.hover_target) {
-                (
-                    Some(tab),
-                    Some(DropTarget::TabStrip {
-                        pane: p,
-                        insert_idx,
-                    }),
-                ) if p == pane => {
-                    let source_idx = pane_tabs.iter().position(|&t| t == tab);
-                    effective_gap_index(insert_idx, state.source_pane == pane, source_idx)
-                }
-                _ => None,
-            };
-            state.rendered_gap_slots.insert(pane, slot);
-            slot
-        })
+        let mut state = self.drag_ui.borrow_mut();
+        let slot = match (drag_tab, state.hover_target) {
+            (
+                Some(tab),
+                Some(DropTarget::TabStrip {
+                    pane: p,
+                    insert_idx,
+                }),
+            ) if p == pane => {
+                let source_idx = pane_tabs.iter().position(|&t| t == tab);
+                effective_gap_index(insert_idx, state.source_pane == pane, source_idx)
+            }
+            _ => None,
+        };
+        state.rendered_gap_slots.insert(pane, slot);
+        slot
     }
 
-    pub(super) fn settling_pane(&self, pane: Id, cx: &Context<Self>) -> bool {
-        with_drag_state(cx.entity_id(), |state| {
-            state.settling_pane.is_some_and(|(id, started)| {
+    pub(super) fn settling_pane(&self, pane: Id, _cx: &Context<Self>) -> bool {
+        self.drag_ui
+            .borrow()
+            .settling_pane
+            .is_some_and(|(id, started)| {
                 id == pane && started.elapsed() < Duration::from_millis(TAB_GAP_SETTLE_MS)
             })
-        })
     }
 
     pub(super) fn pane_drop_preview(
         &self,
         pane: Id,
-        cx: &Context<Self>,
+        _cx: &Context<Self>,
     ) -> Option<Option<(bool, bool)>> {
         self.drag_target?;
-        with_drag_state(cx.entity_id(), |state| match state.hover_target {
+        let state = self.drag_ui.borrow();
+        match state.hover_target {
             Some(DropTarget::PaneContent { pane: p, split }) if p == pane => {
                 if split.is_some() || state.source_pane != pane {
                     Some(split)
@@ -596,18 +578,19 @@ impl Workspace {
                 }
             }
             _ => None,
-        })
+        }
     }
 
     fn begin_tab_drag(&mut self, tab: Id, source_pane: Id, w: &mut Window, cx: &mut Context<Self>) {
         self.drag_target = Some((tab, None));
-        with_drag_state(cx.entity_id(), |state| {
+        {
+            let mut state = self.drag_ui.borrow_mut();
             state.source_pane = source_pane;
             state.hover_target = None;
             state.auto_scroll = None;
             state.auto_scroll_task = None;
             state.pending_press.set(None);
-        });
+        }
         w.focus(&self.focus);
         self.ensure_visible(w, cx);
         cx.notify();
@@ -615,14 +598,15 @@ impl Workspace {
 
     fn reset_tab_drag_state(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.drag_target = None;
-        with_drag_state(cx.entity_id(), |state| {
+        {
+            let mut state = self.drag_ui.borrow_mut();
             state.source_pane = 0;
             state.hover_target = None;
             state.auto_scroll = None;
             state.auto_scroll_task = None;
             state.rendered_gap_slots.clear();
             state.pending_press.set(None);
-        });
+        }
         self.ensure_visible(w, cx);
     }
 
@@ -641,7 +625,7 @@ impl Workspace {
         pane: Id,
         dragged_tab: Id,
         cursor_x: Pixels,
-        cx: &Context<Self>,
+        _cx: &Context<Self>,
     ) -> usize {
         let pane_tabs = &self.state.layout().pane(pane).tabs;
         let pinned_count = pane_tabs
@@ -649,9 +633,15 @@ impl Workspace {
             .filter(|id| self.state.tab(**id).is_some_and(|t| t.pinned))
             .count();
         let dragged_pinned = self.state.tab(dragged_tab).is_some_and(|t| t.pinned);
-        let midpoints = with_drag_state(cx.entity_id(), |state| {
+        let midpoints = {
+            let state = self.drag_ui.borrow();
             let Some(scroll) = state.tab_scrolls.get(&pane) else {
-                return Vec::new();
+                return omni_core::clamp_tab_insertion_index(
+                    pane_tabs.len(),
+                    pane_tabs.len(),
+                    pinned_count,
+                    dragged_pinned,
+                );
             };
             let gap_slot = state.rendered_gap_slots.get(&pane).copied().flatten();
             let offset_x = scroll.offset().x;
@@ -666,7 +656,7 @@ impl Workspace {
                 }
             }
             mids
-        });
+        };
         if midpoints.len() == pane_tabs.len() {
             tab_insertion_index(cursor_x.into(), &midpoints, pinned_count, dragged_pinned)
         } else {
@@ -683,10 +673,14 @@ impl Workspace {
         let Some((drag_tab, _)) = self.drag_target else {
             return false;
         };
-        let entity_id = cx.entity_id();
-        let next = with_drag_state(entity_id, |state| {
-            let (pane, last_pos) = state.auto_scroll?;
-            let scroll = state.tab_scrolls.get(&pane)?.clone();
+        let next = {
+            let mut state = self.drag_ui.borrow_mut();
+            let Some((pane, last_pos)) = state.auto_scroll else {
+                return false;
+            };
+            let Some(scroll) = state.tab_scrolls.get(&pane).cloned() else {
+                return false;
+            };
             let bounds = scroll.bounds();
             let max_w: f32 = scroll.max_offset().width.into();
             let offset_x = scroll.offset().x;
@@ -707,19 +701,17 @@ impl Workspace {
             if step == 0. {
                 state.auto_scroll = None;
                 state.auto_scroll_task = None;
-                return None;
+                return false;
             }
             let new_x = (offset_x + px(step)).clamp(-scroll.max_offset().width, px(0.));
             scroll.set_offset(point(new_x, px(0.)));
             Some((pane, pos))
-        });
+        };
         let Some((pane, pos)) = next else {
             return false;
         };
         let insert_idx = self.compute_tab_insert_index(pane, drag_tab, pos.x, cx);
-        with_drag_state(entity_id, |state| {
-            state.hover_target = Some(DropTarget::TabStrip { pane, insert_idx });
-        });
+        self.drag_ui.borrow_mut().hover_target = Some(DropTarget::TabStrip { pane, insert_idx });
         cx.notify();
         true
     }
@@ -735,7 +727,7 @@ impl Workspace {
         tab: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pending_press = with_drag_state(cx.entity_id(), |state| state.pending_press.clone());
+        let pending_press = self.drag_ui.borrow().pending_press.clone();
         let weak = cx.weak_entity();
         tab.on_mouse_down(MouseButton::Left, move |event, _, _| {
             pending_press.set(Some(event.position));
@@ -772,9 +764,9 @@ impl Workspace {
                 cx.listener(move |this, event: &DragMoveEvent<TabDrag>, w, cx| {
                     let drag = event.drag(cx).clone();
                     let pos = event.event.position;
-                    let entity_id = cx.entity_id();
                     if !event.bounds.contains(&pos) {
-                        let changed = with_drag_state(entity_id, |state| {
+                        let changed = {
+                            let mut state = this.drag_ui.borrow_mut();
                             let was_here = matches!(
                                 state.hover_target,
                                 Some(DropTarget::TabStrip { pane: p, .. }) if p == pane
@@ -787,7 +779,7 @@ impl Workspace {
                                 state.auto_scroll_task = None;
                             }
                             was_here
-                        });
+                        };
                         if changed {
                             cx.notify();
                         }
@@ -801,10 +793,11 @@ impl Workspace {
                         scroll.max_offset().width.into(),
                     );
                     if scroll_delta != 0. {
-                        let needs_spawn = with_drag_state(entity_id, |state| {
+                        let needs_spawn = {
+                            let mut state = this.drag_ui.borrow_mut();
                             state.auto_scroll = Some((pane, pos));
                             state.auto_scroll_task.is_none()
-                        });
+                        };
                         if needs_spawn {
                             let task = cx.spawn_in(w, async move |weak, cx| {
                                 loop {
@@ -819,27 +812,26 @@ impl Workspace {
                                     }
                                 }
                             });
-                            with_drag_state(entity_id, |state| {
-                                if state.auto_scroll.is_some() {
-                                    state.auto_scroll_task = Some(task);
-                                }
-                            });
+                            let mut state = this.drag_ui.borrow_mut();
+                            if state.auto_scroll.is_some() {
+                                state.auto_scroll_task = Some(task);
+                            }
                         }
                     } else {
-                        with_drag_state(entity_id, |state| {
-                            if state.auto_scroll.is_some_and(|(p, _)| p == pane) {
-                                state.auto_scroll = None;
-                                state.auto_scroll_task = None;
-                            }
-                        });
+                        let mut state = this.drag_ui.borrow_mut();
+                        if state.auto_scroll.is_some_and(|(p, _)| p == pane) {
+                            state.auto_scroll = None;
+                            state.auto_scroll_task = None;
+                        }
                     }
                     let insert_idx = this.compute_tab_insert_index(pane, drag.tab, pos.x, cx);
                     let next_target = DropTarget::TabStrip { pane, insert_idx };
-                    let changed = with_drag_state(entity_id, |state| {
+                    let changed = {
+                        let mut state = this.drag_ui.borrow_mut();
                         let prev = state.hover_target;
                         state.hover_target = Some(next_target);
                         prev != Some(next_target)
-                    });
+                    };
                     if this.drag_target != Some((drag.tab, None)) {
                         this.drag_target = Some((drag.tab, None));
                     }
@@ -879,9 +871,9 @@ impl Workspace {
                 cx.listener(move |this, event: &DragMoveEvent<TabDrag>, _, cx| {
                     let drag = event.drag(cx).clone();
                     let bounds = event.bounds;
-                    let entity_id = cx.entity_id();
                     if !bounds.contains(&event.event.position) {
-                        let changed = with_drag_state(entity_id, |state| {
+                        let changed = {
+                            let mut state = this.drag_ui.borrow_mut();
                             let was_here = matches!(
                                 state.hover_target,
                                 Some(DropTarget::PaneContent { pane: p, .. }) if p == pane
@@ -890,7 +882,7 @@ impl Workspace {
                                 state.hover_target = None;
                             }
                             was_here
-                        });
+                        };
                         if changed {
                             this.drag_target = Some((drag.tab, None));
                             cx.notify();
@@ -909,13 +901,14 @@ impl Workspace {
                         edge = None;
                     }
                     let next_target = DropTarget::PaneContent { pane, split: edge };
-                    let changed = with_drag_state(entity_id, |state| {
+                    let changed = {
+                        let mut state = this.drag_ui.borrow_mut();
                         state.auto_scroll = None;
                         state.auto_scroll_task = None;
                         let prev = state.hover_target;
                         state.hover_target = Some(next_target);
                         prev != Some(next_target)
-                    });
+                    };
                     if this.drag_target != Some((drag.tab, edge)) {
                         this.drag_target = Some((drag.tab, edge));
                     }
@@ -925,11 +918,10 @@ impl Workspace {
                 }),
             )
             .on_drop(cx.listener(move |this, drag: &TabDrag, w, cx| {
-                let entity_id = cx.entity_id();
-                let edge = with_drag_state(entity_id, |state| match state.hover_target {
+                let edge = match this.drag_ui.borrow().hover_target {
                     Some(DropTarget::PaneContent { pane: p, split }) if p == pane => split,
                     _ => this.drag_target.and_then(|(_, e)| e),
-                });
+                };
                 if let Some((vertical, before)) = edge {
                     if pane == drag.source_pane && this.state.layout().pane(pane).tabs.len() <= 1 {
                         this.cancel_tab_drag(w, cx);
@@ -939,9 +931,7 @@ impl Workspace {
                     this.state.focus_pane(pane);
                     this.split(vertical, before, Some(drag.tab), w, cx);
                     let new_pane = this.state.active();
-                    with_drag_state(entity_id, |state| {
-                        state.settling_pane = Some((new_pane, Instant::now()));
-                    });
+                    this.drag_ui.borrow_mut().settling_pane = Some((new_pane, Instant::now()));
                     this.promote(drag.tab, cx);
                     this.clear_tab_drag(w, cx);
                     cx.stop_propagation();

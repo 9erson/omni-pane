@@ -88,6 +88,7 @@ struct Workspace {
     pending_cursor: Option<(Id, gpui_component::input::Position)>,
     visible: Vec<Id>,
     drag_target: Option<(Id, Option<(bool, bool)>)>,
+    drag_ui: std::cell::RefCell<drag::DragUiState>,
     /// Per-window, in-memory most-recent-first record of executed palette
     /// rows feeding the palette's ranking. Never persisted.
     command_mru: palette::CommandMru,

@@ -619,10 +619,7 @@ impl Workspace {
                 // the next preview replaces until pinned.
                 let (id, _reactivated, replaced) = self.state.open_json_tree(path);
                 if let Some((old_tab, verdict)) = replaced {
-                    self.views.remove(&old_tab);
-                    for doc in verdict.orphaned_docs {
-                        self.buffers.remove(doc);
-                    }
+                    self.apply_removed_verdict(Some(old_tab), verdict);
                 }
                 self.activate(id, w, cx);
                 cx.notify();

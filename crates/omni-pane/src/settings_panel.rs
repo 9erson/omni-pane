@@ -380,7 +380,7 @@ pub(crate) fn render_appearance_section(
                 })
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let mut next = this.settings.clone();
+                    let mut next = this.settings().clone();
                     next.appearance = mode;
                     this.update_preferences(next, cx);
                 }))
@@ -537,7 +537,7 @@ fn render_theme_row<T: Copy + 'static>(
                         )
                         .child(div().text_xs().child(name))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut next = this.settings.clone();
+                            let mut next = this.settings().clone();
                             apply_theme(&mut next, theme);
                             this.update_preferences(next, cx);
                         }))
@@ -567,13 +567,13 @@ pub(crate) fn render_overlay_settings(
     let crate::commands::Overlay::Settings { search, bindings } = overlay else {
         return div().into_any_element();
     };
-    let settings = &this.settings;
+    let settings = this.settings();
     let query = search.read(cx).value().to_lowercase();
     div()
         .w(px(500.))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
             if event.keystroke.key == "escape" {
-                this.overlay = None;
+                this.dismiss_overlay();
                 this.focus_current(w, cx);
                 cx.stop_propagation();
             }
@@ -592,7 +592,7 @@ pub(crate) fn render_overlay_settings(
                         if settings.wrap { "On" } else { "Off" }
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let mut settings = this.settings.clone();
+                        let mut settings = this.settings().clone();
                         settings.wrap = !settings.wrap;
                         this.update_preferences(settings, cx);
                     })),
@@ -607,7 +607,7 @@ pub(crate) fn render_overlay_settings(
                         if settings.line_numbers { "On" } else { "Off" }
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let mut settings = this.settings.clone();
+                        let mut settings = this.settings().clone();
                         settings.line_numbers = !settings.line_numbers;
                         this.update_preferences(settings, cx);
                     })),
@@ -620,7 +620,7 @@ pub(crate) fn render_overlay_settings(
                     .gap_2()
                     .child(div().id("font-smaller").child("−").on_click(cx.listener(
                         |this, _, _, cx| {
-                            let mut settings = this.settings.clone();
+                            let mut settings = this.settings().clone();
                             settings.font_size = settings.font_size.saturating_sub(1).max(9);
                             this.update_preferences(settings, cx);
                         },
@@ -628,7 +628,7 @@ pub(crate) fn render_overlay_settings(
                     .child(format!("Font size: {}", settings.font_size))
                     .child(div().id("font-larger").child("+").on_click(cx.listener(
                         |this, _, _, cx| {
-                            let mut settings = this.settings.clone();
+                            let mut settings = this.settings().clone();
                             settings.font_size = settings.font_size.saturating_add(1).min(36);
                             this.update_preferences(settings, cx);
                         },
@@ -658,7 +658,7 @@ pub(crate) fn render_overlay_settings(
                             .child(if valid { "Apply" } else { "Invalid shortcut" })
                             .when(valid, |el| {
                                 el.on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut settings = this.settings.clone();
+                                    let mut settings = this.settings().clone();
                                     settings.shortcuts.insert(name.clone(), value.clone());
                                     this.update_preferences(settings, cx);
                                 }))

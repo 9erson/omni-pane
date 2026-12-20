@@ -431,7 +431,7 @@ impl FindRootsPanel {
             }
         })
         .detach();
-        workspace.overlay = Some(crate::commands::Overlay::FindRoots(panel));
+        workspace.set_overlay(crate::commands::Overlay::FindRoots(panel));
     }
 
     /// Launch the cross-root scan in the background from the panel's current
@@ -441,7 +441,7 @@ impl FindRootsPanel {
         workspace: &mut crate::Workspace,
         cx: &mut gpui::Context<crate::Workspace>,
     ) {
-        let Some(crate::commands::Overlay::FindRoots(panel)) = &workspace.overlay else {
+        let Some(crate::commands::Overlay::FindRoots(panel)) = workspace.overlay() else {
             return;
         };
         let text = panel.search.read(cx).value().to_string();
@@ -453,13 +453,8 @@ impl FindRootsPanel {
             exact_case: panel.case_sensitive,
         };
         let roots = workspace.explorer.read(cx).roots();
-        let mut live = HashMap::new();
-        for (id, buffer) in workspace.buffers.iter() {
-            if let Some(path) = workspace.state.doc(id).and_then(|d| d.path.clone()) {
-                live.insert(path, buffer.text().to_string());
-            }
-        }
-        if let Some(crate::commands::Overlay::FindRoots(panel)) = &mut workspace.overlay {
+        let live: HashMap<PathBuf, String> = workspace.buffer_texts_by_path().into_iter().collect();
+        if let Some(crate::commands::Overlay::FindRoots(panel)) = workspace.overlay_mut() {
             panel.searching = true;
             panel.results = None;
             panel.results_for = Some(query.text.clone());
@@ -472,7 +467,7 @@ impl FindRootsPanel {
         cx.spawn(async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update(cx, |this, cx| {
-                if let Some(crate::commands::Overlay::FindRoots(panel)) = &mut this.overlay {
+                if let Some(crate::commands::Overlay::FindRoots(panel)) = this.overlay_mut() {
                     panel.searching = false;
                     panel.results = Some(outcome);
                     cx.notify();
@@ -489,7 +484,7 @@ impl FindRootsPanel {
         w: &mut gpui::Window,
         cx: &mut gpui::Context<crate::Workspace>,
     ) {
-        let Some(crate::commands::Overlay::FindRoots(panel)) = &workspace.overlay else {
+        let Some(crate::commands::Overlay::FindRoots(panel)) = workspace.overlay() else {
             return;
         };
         let query = panel.search.read(cx).value().to_string();
@@ -515,11 +510,7 @@ impl FindRootsPanel {
         cx: &mut gpui::Context<crate::Workspace>,
     ) {
         workspace.open_path(m.path.clone(), true, w, cx);
-        if let Some(input) = workspace
-            .views
-            .get(&workspace.state.current())
-            .and_then(|v| v.as_editor())
-        {
+        if let Some(input) = workspace.active_view().and_then(|v| v.as_editor()) {
             let input = input.clone();
             input.update(cx, |input, cx| {
                 input.set_cursor_position(
@@ -538,7 +529,7 @@ impl FindRootsPanel {
         w: &mut gpui::Window,
         cx: &mut gpui::Context<crate::Workspace>,
     ) {
-        let Some(crate::commands::Overlay::FindRoots(panel)) = &workspace.overlay else {
+        let Some(crate::commands::Overlay::FindRoots(panel)) = workspace.overlay() else {
             return;
         };
         let Some(outcome) = &panel.results else {
@@ -562,13 +553,13 @@ impl FindRootsPanel {
         let mut summary: Vec<(PathBuf, ReplaceDecision)> = Vec::new();
         let mut staged_any = false;
         for (path, scanned) in files {
-            let doc = workspace.state.document_for_path(path.as_path());
+            let doc = workspace.doc_for_path(path.as_path());
             let decision = match doc {
-                Some(doc) if workspace.buffers.contains(doc) => {
+                Some(doc) if workspace.has_live_buffer(doc) => {
                     if workspace.buffer_is_dirty(doc) {
                         ReplaceDecision::Skipped(SkipReason::Dirty)
                     } else {
-                        let text = workspace.buffers.text(doc).unwrap_or_default().to_string();
+                        let text = workspace.editor_text(doc).unwrap_or_default();
                         let offsets = match_offsets(&text, &query);
                         let decision = plan_replace(
                             &text,
@@ -606,9 +597,8 @@ impl FindRootsPanel {
                                 ReplaceDecision::Skipped(SkipReason::Stale)
                             };
                             if let ReplaceDecision::Replaced { text, .. } = &decision {
-                                let doc = other.unwrap_or_else(|| {
-                                    workspace.state.create_document(path.clone())
-                                });
+                                let doc = other
+                                    .unwrap_or_else(|| workspace.open_document_for_replace(&path));
                                 workspace.stage_replacement(doc, text.clone(), current);
                             }
                             staged_any |= matches!(decision, ReplaceDecision::Replaced { .. });
@@ -621,7 +611,7 @@ impl FindRootsPanel {
             };
             summary.push((path, decision));
         }
-        if let Some(crate::commands::Overlay::FindRoots(panel)) = &mut workspace.overlay {
+        if let Some(crate::commands::Overlay::FindRoots(panel)) = workspace.overlay_mut() {
             panel.summary = Some(summary);
         }
         if staged_any {
@@ -645,18 +635,18 @@ impl FindRootsPanel {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => {
-                        this.overlay = None;
+                        this.dismiss_overlay();
                         this.focus_current(w, cx);
                         cx.stop_propagation();
                     }
                     "up" | "down" => {
-                        let count = match &this.overlay {
+                        let count = match this.overlay() {
                             Some(crate::commands::Overlay::FindRoots(panel)) => {
                                 panel.results.as_ref().map_or(0, |o| o.matches.len())
                             }
                             _ => 0,
                         };
-                        if let Some(crate::commands::Overlay::FindRoots(panel)) = &mut this.overlay
+                        if let Some(crate::commands::Overlay::FindRoots(panel)) = this.overlay_mut()
                             && count > 0
                         {
                             panel.selected = if event.keystroke.key == "up" {
@@ -694,7 +684,7 @@ impl FindRootsPanel {
                     ))
                     .on_click(cx.listener(|this, _, w, cx| {
                         let search = if let Some(crate::commands::Overlay::FindRoots(panel)) =
-                            &mut this.overlay
+                            this.overlay_mut()
                         {
                             panel.case_sensitive = !panel.case_sensitive;
                             panel.search.clone()
@@ -748,7 +738,7 @@ impl FindRootsPanel {
                                             Self::jump_to_match(this, &m, w, cx);
                                             if let Some(crate::commands::Overlay::FindRoots(
                                                 panel,
-                                            )) = &mut this.overlay
+                                            )) = this.overlay_mut()
                                             {
                                                 panel.selected = index;
                                             }

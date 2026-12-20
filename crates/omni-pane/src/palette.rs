@@ -572,7 +572,7 @@ pub(crate) fn render_overlay_palette(
             } else {
                 0
             };
-            let outcome = match &mut this.overlay {
+            let outcome = match this.overlay_mut() {
                 Some(crate::commands::Overlay::Palette { palette, .. }) => {
                     palette.handle_key(key, count)
                 }
@@ -580,7 +580,7 @@ pub(crate) fn render_overlay_palette(
             };
             match outcome {
                 KeyOutcome::ClearQuery => {
-                    if let Some(crate::commands::Overlay::Palette { input, .. }) = &this.overlay {
+                    if let Some(crate::commands::Overlay::Palette { input, .. }) = this.overlay() {
                         let input = input.clone();
                         input.update(cx, |input, cx| input.set_value("", w, cx));
                     }
@@ -588,7 +588,7 @@ pub(crate) fn render_overlay_palette(
                     cx.notify();
                 }
                 KeyOutcome::Close => {
-                    this.overlay = None;
+                    this.dismiss_overlay();
                     this.focus_current(w, cx);
                     cx.stop_propagation();
                     cx.notify();
