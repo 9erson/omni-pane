@@ -60,29 +60,29 @@ pub(crate) enum ViewerCommand {
     Audio(AudioCommand),
 }
 
-/// Whether a wrapped viewer command applies to the active tab: exactly when
-/// the tab's viewer kind is the command's owning viewer. Editors, terminals,
-/// browsers, directories, oversized read-only files and the no-tab case
-/// never qualify.
-pub(crate) fn viewer_command_applies(tab: Option<&crate::Tab>, command: &ViewerCommand) -> bool {
-    use crate::MediaState;
-    use crate::Resource;
-    let kind = tab.and_then(|tab| match &tab.resource {
-        Resource::Media { state, .. } => match state {
-            MediaState::Image { .. } => Some("image"),
-            MediaState::Pdf { .. } => Some("pdf"),
-            MediaState::Sheet { .. } => Some("sheet"),
-            MediaState::Audio { .. } => Some("audio"),
-            MediaState::Markdown {} | MediaState::Doc {} | MediaState::Json {} => None,
-        },
-        _ => None,
-    });
-    match command {
-        ViewerCommand::Image(_) => kind == Some("image"),
-        ViewerCommand::Pdf(_) => kind == Some("pdf"),
-        ViewerCommand::Sheet(_) => kind == Some("sheet"),
-        ViewerCommand::Audio(_) => kind == Some("audio"),
+impl ViewerCommand {
+    /// Typed owning viewer kind from `omni-core`.
+    pub(crate) const fn kind(&self) -> omni_core::ViewerKind {
+        match self {
+            Self::Image(_) => omni_core::ViewerKind::Image,
+            Self::Pdf(_) => omni_core::ViewerKind::Pdf,
+            Self::Sheet(_) => omni_core::ViewerKind::Sheet,
+            Self::Audio(_) => omni_core::ViewerKind::Audio,
+        }
     }
+}
+
+/// Whether a wrapped viewer command applies to the active tab: exactly when
+/// the tab's viewer kind matches the command's owning `ViewerKind`.
+pub(crate) fn viewer_command_applies(tab: Option<&crate::Tab>, command: &ViewerCommand) -> bool {
+    use crate::Resource;
+    matches!(
+        tab,
+        Some(crate::Tab {
+            resource: Resource::Media { state, .. },
+            ..
+        }) if state.kind() == command.kind()
+    )
 }
 
 #[cfg(test)]

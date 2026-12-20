@@ -1,0 +1,742 @@
+//! Single declarative command registry: palette rows, applicability scopes
+//! (typed with [`omni_core::ViewerKind`]), shared key-context constants,
+//! global default shortcuts, and viewer context bindings.
+
+use crate::commands::Command;
+use crate::viewer_commands::{
+    AudioCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+};
+use omni_core::{MediaState, Resource, Tab, ViewerKind};
+use std::path::Path;
+
+pub(crate) const KEY_CTX_IMAGE: &str = "ImageViewer";
+pub(crate) const KEY_CTX_PDF: &str = "PdfViewer";
+pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
+pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
+pub(crate) const KEY_CTX_AUDIO: &str = "AudioViewer";
+pub(crate) const KEY_CTX_FIND_ROOTS: &str = "FindRoots";
+
+pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
+pub(crate) const KEY_CTX_PDF_SEARCH_INPUT: &str = "PdfSearch > Input";
+pub(crate) const KEY_CTX_SHEET_NON_INPUT: &str = "SheetViewer && !Input";
+pub(crate) const KEY_CTX_AUDIO_NON_INPUT: &str = "AudioViewer && !Input";
+
+/// Where a registered command is applicable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandScope {
+    Always,
+    Editor,
+    /// JSON rewrite/validate verbs: accept JSON-sniffing scratchpads.
+    JsonEditor,
+    /// File-backed JSON actions (Show JSON Tree): path-derived only.
+    JsonFile,
+    MarkdownPreview,
+    MarkdownSource,
+    Viewer(ViewerKind),
+}
+
+/// One declarative palette command entry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CommandSpec {
+    pub(crate) label: &'static str,
+    pub(crate) command: Command,
+    pub(crate) scope: CommandScope,
+}
+
+const fn img(c: ImageViewCommand) -> Command {
+    Command::Viewer(ViewerCommand::Image(c))
+}
+const fn pdf(c: PdfCommand) -> Command {
+    Command::Viewer(ViewerCommand::Pdf(c))
+}
+const fn sheet(c: SheetCommand) -> Command {
+    Command::Viewer(ViewerCommand::Sheet(c))
+}
+const fn audio(c: AudioCommand) -> Command {
+    Command::Viewer(ViewerCommand::Audio(c))
+}
+
+const fn spec(label: &'static str, command: Command, scope: CommandScope) -> CommandSpec {
+    CommandSpec {
+        label,
+        command,
+        scope,
+    }
+}
+
+/// Static palette command table (zero heap allocation to iterate or search).
+pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
+    spec("Move Tab to Pane", Command::MoveTab, CommandScope::Always),
+    spec("New Tab", Command::NewTab, CommandScope::Always),
+    spec("Next Tab", Command::NextTab, CommandScope::Always),
+    spec("Previous Tab", Command::PreviousTab, CommandScope::Always),
+    spec("New Window", Command::NewWindow, CommandScope::Always),
+    spec("Quit", Command::Quit, CommandScope::Always),
+    spec("Save As", Command::SaveAs, CommandScope::Editor),
+    spec("New Terminal", Command::Terminal, CommandScope::Always),
+    spec("New Browser", Command::Browser, CommandScope::Always),
+    spec("Split Right", Command::SplitRight, CommandScope::Always),
+    spec("Split Down", Command::SplitDown, CommandScope::Always),
+    spec("Split Left", Command::SplitLeft, CommandScope::Always),
+    spec("Split Up", Command::SplitUp, CommandScope::Always),
+    spec(
+        "Focus Pane Left",
+        Command::FocusPaneLeft,
+        CommandScope::Always,
+    ),
+    spec(
+        "Focus Pane Right",
+        Command::FocusPaneRight,
+        CommandScope::Always,
+    ),
+    spec("Focus Pane Up", Command::FocusPaneUp, CommandScope::Always),
+    spec(
+        "Focus Pane Down",
+        Command::FocusPaneDown,
+        CommandScope::Always,
+    ),
+    spec(
+        "Focus Next Pane",
+        Command::FocusNextPane,
+        CommandScope::Always,
+    ),
+    spec(
+        "Focus Previous Pane",
+        Command::FocusPreviousPane,
+        CommandScope::Always,
+    ),
+    spec("Swap Panes", Command::SwapPanes, CommandScope::Always),
+    spec(
+        "Equalize Splits",
+        Command::EqualizeSplits,
+        CommandScope::Always,
+    ),
+    spec("Go to Tab 1", Command::JumpToTab(1), CommandScope::Always),
+    spec("Go to Tab 2", Command::JumpToTab(2), CommandScope::Always),
+    spec("Go to Tab 3", Command::JumpToTab(3), CommandScope::Always),
+    spec("Go to Tab 4", Command::JumpToTab(4), CommandScope::Always),
+    spec("Go to Tab 5", Command::JumpToTab(5), CommandScope::Always),
+    spec("Go to Tab 6", Command::JumpToTab(6), CommandScope::Always),
+    spec("Go to Tab 7", Command::JumpToTab(7), CommandScope::Always),
+    spec("Go to Tab 8", Command::JumpToTab(8), CommandScope::Always),
+    spec(
+        "Go to Last Tab",
+        Command::JumpToLastTab,
+        CommandScope::Always,
+    ),
+    spec(
+        "Reopen Closed Tab",
+        Command::ReopenClosedTab,
+        CommandScope::Always,
+    ),
+    spec("Sort Lines", Command::SortLines, CommandScope::Editor),
+    spec(
+        "Deduplicate Lines",
+        Command::DeduplicateLines,
+        CommandScope::Editor,
+    ),
+    spec(
+        "Trim Trailing Whitespace",
+        Command::TrimTrailingWhitespace,
+        CommandScope::Editor,
+    ),
+    spec("Base64 Encode", Command::Base64Encode, CommandScope::Editor),
+    spec("Base64 Decode", Command::Base64Decode, CommandScope::Editor),
+    spec("URL Encode", Command::UrlEncode, CommandScope::Editor),
+    spec("URL Decode", Command::UrlDecode, CommandScope::Editor),
+    spec(
+        "Convert Timestamp",
+        Command::ConvertTimestamp,
+        CommandScope::Editor,
+    ),
+    spec("Close Tab", Command::Close, CommandScope::Always),
+    spec("Pin Tab", Command::Pin, CommandScope::Always),
+    spec("Zen Mode", Command::Zen, CommandScope::Always),
+    spec("Toggle Explorer", Command::Explorer, CommandScope::Always),
+    spec("Toggle Inspector", Command::Inspector, CommandScope::Always),
+    spec("Settings", Command::Settings, CommandScope::Always),
+    spec("Open File", Command::OpenFile, CommandScope::Always),
+    spec(
+        "Find Workspace File",
+        Command::FindFile,
+        CommandScope::Always,
+    ),
+    spec(
+        "Find & Replace Across Roots",
+        Command::FindAcrossRoots,
+        CommandScope::Always,
+    ),
+    spec("Open Folder", Command::OpenFolder, CommandScope::Always),
+    spec("Save", Command::Save, CommandScope::Editor),
+    spec(
+        "Zoom In",
+        img(ImageViewCommand::ZoomIn),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Zoom Out",
+        img(ImageViewCommand::ZoomOut),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Zoom to Fit",
+        img(ImageViewCommand::ZoomFit),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Actual Size (100%)",
+        img(ImageViewCommand::ZoomActual),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Pan Image Up",
+        img(ImageViewCommand::PanUp),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Pan Image Down",
+        img(ImageViewCommand::PanDown),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Pan Image Left",
+        img(ImageViewCommand::PanLeft),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Pan Image Right",
+        img(ImageViewCommand::PanRight),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Next Page",
+        pdf(PdfCommand::NextPage),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Previous Page",
+        pdf(PdfCommand::PreviousPage),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Find in PDF",
+        pdf(PdfCommand::OpenFind),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Find Next Match",
+        pdf(PdfCommand::FindNext),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Find Previous Match",
+        pdf(PdfCommand::FindPrevious),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Copy Selection",
+        sheet(SheetCommand::CopySelection),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Play/Pause Audio",
+        audio(AudioCommand::PlayPause),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Seek Audio Backward",
+        audio(AudioCommand::SeekBackward),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Seek Audio Forward",
+        audio(AudioCommand::SeekForward),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Go to Audio Start",
+        audio(AudioCommand::GoToStart),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Go to Audio End",
+        audio(AudioCommand::GoToEnd),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec("Format JSON", Command::FormatJson, CommandScope::JsonEditor),
+    spec("Minify JSON", Command::MinifyJson, CommandScope::JsonEditor),
+    spec(
+        "Validate JSON",
+        Command::ValidateJson,
+        CommandScope::JsonEditor,
+    ),
+    spec(
+        "Show JSON Tree",
+        Command::ShowJsonTree,
+        CommandScope::JsonFile,
+    ),
+    spec(
+        "Edit Markdown Source",
+        Command::EditMarkdownSource,
+        CommandScope::MarkdownPreview,
+    ),
+    spec(
+        "Preview Markdown",
+        Command::PreviewMarkdown,
+        CommandScope::MarkdownSource,
+    ),
+];
+
+/// Global default shortcut entry: `(default_key, command, low_precedence)`.
+/// `low_precedence` entries install before custom overrides so GPUI's
+/// later-wins precedence preserves existing user shortcuts.
+pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
+    ("ctrl-tab", Command::NextTab, true),
+    ("ctrl-shift-tab", Command::PreviousTab, true),
+    ("cmd-n", Command::NewWindow, false),
+    ("cmd-q", Command::Quit, false),
+    ("cmd-shift-s", Command::SaveAs, false),
+    ("cmd-alt-shift-right", Command::SplitRight, true),
+    ("cmd-alt-shift-down", Command::SplitDown, true),
+    ("cmd-alt-shift-left", Command::SplitLeft, true),
+    ("cmd-alt-shift-up", Command::SplitUp, true),
+    ("ctrl-1", Command::JumpToTab(1), false),
+    ("ctrl-2", Command::JumpToTab(2), false),
+    ("ctrl-3", Command::JumpToTab(3), false),
+    ("ctrl-4", Command::JumpToTab(4), false),
+    ("ctrl-5", Command::JumpToTab(5), false),
+    ("ctrl-6", Command::JumpToTab(6), false),
+    ("ctrl-7", Command::JumpToTab(7), false),
+    ("ctrl-8", Command::JumpToTab(8), false),
+    ("ctrl-9", Command::JumpToLastTab, false),
+    ("cmd-shift-t", Command::ReopenClosedTab, false),
+    ("cmd-alt-z", Command::Zen, false),
+    ("cmd-alt-left", Command::FocusPaneLeft, true),
+    ("cmd-alt-right", Command::FocusPaneRight, true),
+    ("cmd-alt-up", Command::FocusPaneUp, true),
+    ("cmd-alt-down", Command::FocusPaneDown, true),
+    ("ctrl-alt-right", Command::FocusNextPane, true),
+    ("ctrl-alt-left", Command::FocusPreviousPane, true),
+    ("cmd-b", Command::Explorer, false),
+    ("cmd-alt-b", Command::Inspector, false),
+    ("cmd-j", Command::Terminal, false),
+    ("cmd-shift-b", Command::Browser, false),
+    ("cmd-k", Command::Palette, false),
+    ("cmd-p", Command::FindFile, false),
+    ("cmd-shift-f", Command::FindAcrossRoots, false),
+    ("cmd-t", Command::NewTab, false),
+    ("cmd-w", Command::Close, false),
+    ("cmd-s", Command::Save, false),
+    ("cmd-o", Command::OpenFile, false),
+    ("cmd-,", Command::Settings, false),
+];
+
+/// Viewer key-context bindings: `(key, command, context)`.
+pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
+    // Image viewer (10)
+    ("shift-=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
+    ("=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
+    ("+", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
+    ("-", img(ImageViewCommand::ZoomOut), KEY_CTX_IMAGE),
+    ("cmd-0", img(ImageViewCommand::ZoomFit), KEY_CTX_IMAGE),
+    ("cmd-1", img(ImageViewCommand::ZoomActual), KEY_CTX_IMAGE),
+    ("up", img(ImageViewCommand::PanUp), KEY_CTX_IMAGE),
+    ("down", img(ImageViewCommand::PanDown), KEY_CTX_IMAGE),
+    ("left", img(ImageViewCommand::PanLeft), KEY_CTX_IMAGE),
+    ("right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
+    // PDF viewer (23)
+    (
+        "pageup",
+        pdf(PdfCommand::PreviousPage),
+        KEY_CTX_PDF_NON_INPUT,
+    ),
+    ("left", pdf(PdfCommand::PreviousPage), KEY_CTX_PDF_NON_INPUT),
+    ("pagedown", pdf(PdfCommand::NextPage), KEY_CTX_PDF_NON_INPUT),
+    ("right", pdf(PdfCommand::NextPage), KEY_CTX_PDF_NON_INPUT),
+    ("cmd-shift-=", pdf(PdfCommand::ZoomIn), KEY_CTX_PDF),
+    ("cmd-=", pdf(PdfCommand::ZoomIn), KEY_CTX_PDF),
+    ("cmd-+", pdf(PdfCommand::ZoomIn), KEY_CTX_PDF),
+    ("shift-=", pdf(PdfCommand::ZoomIn), KEY_CTX_PDF_NON_INPUT),
+    ("=", pdf(PdfCommand::ZoomIn), KEY_CTX_PDF_NON_INPUT),
+    ("+", pdf(PdfCommand::ZoomIn), KEY_CTX_PDF_NON_INPUT),
+    ("cmd--", pdf(PdfCommand::ZoomOut), KEY_CTX_PDF),
+    ("-", pdf(PdfCommand::ZoomOut), KEY_CTX_PDF_NON_INPUT),
+    ("cmd-0", pdf(PdfCommand::ZoomFit), KEY_CTX_PDF),
+    ("cmd-1", pdf(PdfCommand::ZoomActual), KEY_CTX_PDF),
+    ("cmd-f", pdf(PdfCommand::OpenFind), KEY_CTX_PDF),
+    ("enter", pdf(PdfCommand::FindNext), KEY_CTX_PDF_NON_INPUT),
+    ("cmd-g", pdf(PdfCommand::FindNext), KEY_CTX_PDF),
+    (
+        "shift-enter",
+        pdf(PdfCommand::FindPrevious),
+        KEY_CTX_PDF_NON_INPUT,
+    ),
+    ("cmd-shift-g", pdf(PdfCommand::FindPrevious), KEY_CTX_PDF),
+    ("escape", pdf(PdfCommand::CloseFind), KEY_CTX_PDF),
+    ("enter", pdf(PdfCommand::FindNext), KEY_CTX_PDF_SEARCH_INPUT),
+    (
+        "shift-enter",
+        pdf(PdfCommand::FindPrevious),
+        KEY_CTX_PDF_SEARCH_INPUT,
+    ),
+    (
+        "escape",
+        pdf(PdfCommand::CloseFind),
+        KEY_CTX_PDF_SEARCH_INPUT,
+    ),
+    // Sheet viewer (10)
+    (
+        "cmd-c",
+        sheet(SheetCommand::CopySelection),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "up",
+        sheet(SheetCommand::MoveSelection(-1, 0)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "down",
+        sheet(SheetCommand::MoveSelection(1, 0)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "left",
+        sheet(SheetCommand::MoveSelection(0, -1)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "right",
+        sheet(SheetCommand::MoveSelection(0, 1)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "shift-up",
+        sheet(SheetCommand::ExtendSelection(-1, 0)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "shift-down",
+        sheet(SheetCommand::ExtendSelection(1, 0)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "shift-left",
+        sheet(SheetCommand::ExtendSelection(0, -1)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "shift-right",
+        sheet(SheetCommand::ExtendSelection(0, 1)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "escape",
+        sheet(SheetCommand::ClearSelection),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    // Audio viewer (5)
+    (
+        "space",
+        audio(AudioCommand::PlayPause),
+        KEY_CTX_AUDIO_NON_INPUT,
+    ),
+    (
+        "left",
+        audio(AudioCommand::SeekBackward),
+        KEY_CTX_AUDIO_NON_INPUT,
+    ),
+    (
+        "right",
+        audio(AudioCommand::SeekForward),
+        KEY_CTX_AUDIO_NON_INPUT,
+    ),
+    (
+        "cmd-left",
+        audio(AudioCommand::GoToStart),
+        KEY_CTX_AUDIO_NON_INPUT,
+    ),
+    (
+        "cmd-right",
+        audio(AudioCommand::GoToEnd),
+        KEY_CTX_AUDIO_NON_INPUT,
+    ),
+];
+
+/// Zero-allocation MRU label lookup for a dispatched command.
+pub(crate) fn palette_label(cmd: &Command) -> Option<&'static str> {
+    PALETTE_COMMANDS
+        .iter()
+        .find(|spec| spec.command == *cmd)
+        .map(|spec| spec.label)
+}
+
+/// Zero-allocation iterator over all registered palette `(label, command)` rows.
+pub(crate) fn palette_iter() -> impl Iterator<Item = (&'static str, Command)> {
+    PALETTE_COMMANDS
+        .iter()
+        .map(|spec| (spec.label, spec.command))
+}
+
+/// Key context string for a viewer kind.
+pub(crate) const fn viewer_context(kind: ViewerKind) -> Option<&'static str> {
+    match kind {
+        ViewerKind::Image => Some(KEY_CTX_IMAGE),
+        ViewerKind::Pdf => Some(KEY_CTX_PDF),
+        ViewerKind::Sheet => Some(KEY_CTX_SHEET),
+        ViewerKind::Audio => Some(KEY_CTX_AUDIO),
+        ViewerKind::Doc | ViewerKind::Markdown | ViewerKind::Json => None,
+    }
+}
+
+/// Key context used when resolving a command's shortcut label.
+pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Viewer(viewer) => viewer_context(viewer.kind()),
+        _ => None,
+    }
+}
+
+/// True when `scope` applies to `tab` under the active language/path context.
+pub(crate) fn scope_applies(
+    tab: Option<&Tab>,
+    scope: CommandScope,
+    sniffed_json_language: Option<&str>,
+    pathed_json_language: Option<&str>,
+    active_path: Option<&Path>,
+) -> bool {
+    let is_editor = matches!(
+        tab,
+        Some(Tab {
+            resource: Resource::Editor(_),
+            ..
+        })
+    );
+    match scope {
+        CommandScope::Always => true,
+        CommandScope::Editor => is_editor,
+        CommandScope::JsonEditor => {
+            is_editor && sniffed_json_language.is_some_and(|lang| lang == "json")
+        }
+        CommandScope::JsonFile => {
+            is_editor && pathed_json_language.is_some_and(|lang| lang == "json")
+        }
+        CommandScope::MarkdownPreview => matches!(
+            tab,
+            Some(Tab {
+                resource: Resource::Media {
+                    state: MediaState::Markdown {},
+                    ..
+                },
+                ..
+            })
+        ),
+        CommandScope::MarkdownSource => {
+            is_editor
+                && active_path
+                    .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
+        }
+        CommandScope::Viewer(kind) => matches!(
+            tab,
+            Some(Tab {
+                resource: Resource::Media { state, .. },
+                ..
+            }) if state.kind() == kind
+        ),
+    }
+}
+
+/// Unified applicability check driven directly by `PALETTE_COMMANDS`.
+pub(crate) fn command_applies(
+    tab: Option<&Tab>,
+    sniffed_json_language: Option<&str>,
+    pathed_json_language: Option<&str>,
+    active_path: Option<&Path>,
+    command: &Command,
+) -> bool {
+    if let Command::Viewer(viewer) = command {
+        return scope_applies(
+            tab,
+            CommandScope::Viewer(viewer.kind()),
+            sniffed_json_language,
+            pathed_json_language,
+            active_path,
+        );
+    }
+    PALETTE_COMMANDS
+        .iter()
+        .find(|spec| spec.command == *command)
+        .is_none_or(|spec| {
+            scope_applies(
+                tab,
+                spec.scope,
+                sniffed_json_language,
+                pathed_json_language,
+                active_path,
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::KeyContext;
+    use std::collections::HashSet;
+
+    #[test]
+    fn global_shortcuts_are_unique_and_parse() {
+        let mut keys = HashSet::new();
+        for &(key, _, _) in GLOBAL_SHORTCUTS {
+            assert!(
+                crate::commands::valid_shortcut(key),
+                "invalid global shortcut {key}"
+            );
+            assert!(keys.insert(key), "duplicate global shortcut {key}");
+        }
+        assert_eq!(GLOBAL_SHORTCUTS.len(), 38);
+    }
+
+    #[test]
+    fn context_bindings_parse_and_have_no_duplicates_per_context() {
+        for base in [
+            KEY_CTX_IMAGE,
+            KEY_CTX_PDF,
+            KEY_CTX_PDF_SEARCH,
+            KEY_CTX_SHEET,
+            KEY_CTX_AUDIO,
+            KEY_CTX_FIND_ROOTS,
+        ] {
+            assert!(KeyContext::parse(base).is_ok(), "invalid context {base}");
+        }
+        let mut seen = HashSet::new();
+        for &(key, command, ctx) in CONTEXT_BINDINGS {
+            assert!(
+                crate::commands::valid_shortcut(key),
+                "invalid binding {key} in {ctx}"
+            );
+            let _ = gpui::KeyBinding::new(key, crate::commands::Run { command }, Some(ctx));
+            assert!(seen.insert((ctx, key)), "duplicate binding ({ctx}, {key})");
+        }
+        assert_eq!(CONTEXT_BINDINGS.len(), 48);
+    }
+
+    #[test]
+    fn mru_label_lookup_is_accurate_and_palette_scopes_align() {
+        assert_eq!(palette_label(&Command::Save), Some("Save"));
+        assert_eq!(
+            palette_label(&Command::Viewer(ViewerCommand::Image(
+                ImageViewCommand::ZoomIn
+            ))),
+            Some("Zoom In")
+        );
+        assert_eq!(palette_label(&Command::CloseFindRoots), None);
+
+        assert_eq!(
+            label_context(&Command::Viewer(ViewerCommand::Image(
+                ImageViewCommand::ZoomIn
+            ))),
+            Some(KEY_CTX_IMAGE)
+        );
+        assert_eq!(
+            label_context(&Command::Viewer(ViewerCommand::Pdf(PdfCommand::ZoomIn))),
+            Some(KEY_CTX_PDF)
+        );
+        assert_eq!(
+            label_context(&Command::Viewer(ViewerCommand::Sheet(
+                SheetCommand::CopySelection
+            ))),
+            Some(KEY_CTX_SHEET)
+        );
+        assert_eq!(
+            label_context(&Command::Viewer(ViewerCommand::Audio(
+                AudioCommand::PlayPause
+            ))),
+            Some(KEY_CTX_AUDIO)
+        );
+        assert_eq!(label_context(&Command::Save), None);
+
+        // No duplicate palette label within the same scope.
+        let mut seen = HashSet::new();
+        for spec in PALETTE_COMMANDS {
+            assert!(
+                seen.insert((spec.label, std::mem::discriminant(&spec.scope))),
+                "duplicate palette label {:?}",
+                spec.label
+            );
+        }
+    }
+
+    #[test]
+    fn scope_gating_respects_viewer_kind_json_and_markdown() {
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        let image = Tab {
+            resource: Resource::Media {
+                path: Path::new("/tmp/a.png").to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let md_preview = Tab {
+            resource: Resource::Media {
+                path: Path::new("/tmp/readme.md").to_path_buf(),
+                state: MediaState::Markdown {},
+            },
+            pinned: false,
+            preview: false,
+        };
+        assert!(command_applies(
+            Some(&editor),
+            Some("json"),
+            None,
+            None,
+            &Command::FormatJson
+        ));
+        assert!(!command_applies(
+            Some(&editor),
+            Some("json"),
+            Some("text"),
+            None,
+            &Command::ShowJsonTree
+        ));
+        assert!(command_applies(
+            Some(&editor),
+            Some("text"),
+            Some("text"),
+            Some(Path::new("/tmp/notes.md")),
+            &Command::PreviewMarkdown
+        ));
+        assert!(command_applies(
+            Some(&md_preview),
+            None,
+            None,
+            None,
+            &Command::EditMarkdownSource
+        ));
+        assert!(command_applies(
+            Some(&image),
+            None,
+            None,
+            None,
+            &Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit))
+        ));
+        assert!(!command_applies(
+            Some(&image),
+            None,
+            None,
+            None,
+            &Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage))
+        ));
+        assert!(!command_applies(
+            Some(&image),
+            None,
+            None,
+            None,
+            &Command::Save
+        ));
+    }
+}
