@@ -986,22 +986,6 @@ impl PdfView {
         cx.notify();
     }
 
-    /// Temporary flat-verb compatibility until the contract slice (#67)
-    /// deletes the remaining flat PDF variants; routes into the sub-enum.
-    pub fn apply_command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::viewer_commands::PdfCommand;
-        let pdf = match cmd {
-            Command::NextPage => PdfCommand::NextPage,
-            Command::PreviousPage => PdfCommand::PreviousPage,
-            Command::FindInPdf => PdfCommand::OpenFind,
-            Command::FindNext => PdfCommand::FindNext,
-            Command::FindPrevious => PdfCommand::FindPrevious,
-            Command::CloseFind => PdfCommand::CloseFind,
-            _ => return,
-        };
-        self.apply_pdf_command(pdf, window, cx);
-    }
-
     /// The PDF viewer's own command surface, matched exhaustively over its
     /// sub-enum — no wildcard fallthrough over foreign viewer verbs.
     pub fn apply_pdf_command(
@@ -1642,7 +1626,15 @@ impl PdfView {
                     .disabled(at_first)
                     .on_click(move |_, w, cx| {
                         if let Some(run) = &run_prev {
-                            run(Command::PreviousPage, w, cx);
+                            run(
+                                crate::commands::Command::Viewer(
+                                    crate::viewer_commands::ViewerCommand::Pdf(
+                                        crate::viewer_commands::PdfCommand::PreviousPage,
+                                    ),
+                                ),
+                                w,
+                                cx,
+                            );
                         }
                     }),
             )
@@ -1658,7 +1650,15 @@ impl PdfView {
                     .disabled(at_last)
                     .on_click(move |_, w, cx| {
                         if let Some(run) = &run_next {
-                            run(Command::NextPage, w, cx);
+                            run(
+                                crate::commands::Command::Viewer(
+                                    crate::viewer_commands::ViewerCommand::Pdf(
+                                        crate::viewer_commands::PdfCommand::NextPage,
+                                    ),
+                                ),
+                                w,
+                                cx,
+                            );
                         }
                     }),
             );
@@ -1703,7 +1703,15 @@ impl PdfView {
                         .disabled(!has_matches)
                         .on_click(move |_, w, cx| {
                             if let Some(run) = &run_find_prev {
-                                run(Command::FindPrevious, w, cx);
+                                run(
+                                    crate::commands::Command::Viewer(
+                                        crate::viewer_commands::ViewerCommand::Pdf(
+                                            crate::viewer_commands::PdfCommand::FindPrevious,
+                                        ),
+                                    ),
+                                    w,
+                                    cx,
+                                );
                             }
                         }),
                 )
@@ -1714,7 +1722,15 @@ impl PdfView {
                         .disabled(!has_matches)
                         .on_click(move |_, w, cx| {
                             if let Some(run) = &run_find_next {
-                                run(Command::FindNext, w, cx);
+                                run(
+                                    crate::commands::Command::Viewer(
+                                        crate::viewer_commands::ViewerCommand::Pdf(
+                                            crate::viewer_commands::PdfCommand::FindNext,
+                                        ),
+                                    ),
+                                    w,
+                                    cx,
+                                );
                             }
                         }),
                 )
@@ -1724,7 +1740,15 @@ impl PdfView {
                         .label("×")
                         .on_click(move |_, w, cx| {
                             if let Some(run) = &run_close {
-                                run(Command::CloseFind, w, cx);
+                                run(
+                                    crate::commands::Command::Viewer(
+                                        crate::viewer_commands::ViewerCommand::Pdf(
+                                            crate::viewer_commands::PdfCommand::CloseFind,
+                                        ),
+                                    ),
+                                    w,
+                                    cx,
+                                );
                             }
                         }),
                 );
