@@ -397,6 +397,19 @@ impl Session {
         }
     }
 
+    /// Toggle the pin flag on a tab; pinning a preview promotes it.
+    /// Returns the new pinned state.
+    pub fn toggle_pin(&mut self, id: Id) -> bool {
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return false;
+        };
+        tab.pinned = !tab.pinned;
+        if tab.pinned {
+            tab.preview = false;
+        }
+        tab.pinned
+    }
+
     /// Promote a tab to permanent (clears the preview flag).
     pub fn promote_tab(&mut self, id: Id) {
         if let Some(tab) = self.tabs.get_mut(&id)

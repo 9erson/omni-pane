@@ -532,9 +532,7 @@ impl Workspace {
             Command::Close => self.close(self.state.current(), w, cx),
             Command::Save => self.save(self.state.current(), false, false, w, cx),
             Command::Pin => {
-                let tab = self.state.tabs.get_mut(&self.state.current()).unwrap();
-                tab.pinned = !tab.pinned;
-                tab.preview = false;
+                self.state.toggle_pin(self.state.current());
                 self.sort_pins();
                 self.changed(cx);
             }
