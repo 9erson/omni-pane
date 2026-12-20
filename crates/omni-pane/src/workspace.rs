@@ -216,6 +216,39 @@ impl Workspace {
         self.focus_current_inner(true, w, cx);
     }
 
+    /// Pure verdict mapping for `confirm`: index `0` is the confirm button;
+    /// any other index cancels.
+    pub(super) fn confirm_choice_proceeds(choice: usize) -> bool {
+        choice == 0
+    }
+
+    /// Window-local native warning confirmation prompt: runs `on_confirm` only
+    /// when the user picks `confirm_label` (choice 0).
+    #[allow(dead_code)] // First call site arrives in #195 (DeleteFile).
+    pub(super) fn confirm(
+        &mut self,
+        title: String,
+        body: String,
+        confirm_label: &'static str,
+        cancel_label: &'static str,
+        on_confirm: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let options = [confirm_label, cancel_label];
+        let answer = w.prompt(PromptLevel::Warning, &title, Some(&body), &options, cx);
+        cx.spawn_in(w, async move |weak, cx| {
+            let Ok(choice) = answer.await else { return };
+            if !Self::confirm_choice_proceeds(choice) {
+                return;
+            }
+            let _ = weak.update_in(cx, |this, w, cx| {
+                on_confirm(this, w, cx);
+            });
+        })
+        .detach();
+    }
+
     #[cfg(test)]
     pub(super) fn explorer_focus(&self, cx: &App) -> gpui::FocusHandle {
         gpui::Focusable::focus_handle(self.explorer.read(cx), cx)
@@ -1123,5 +1156,12 @@ mod closed_entry_tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn confirm_choice_proceeds_only_for_first_button() {
+        assert!(Workspace::confirm_choice_proceeds(0));
+        assert!(!Workspace::confirm_choice_proceeds(1));
+        assert!(!Workspace::confirm_choice_proceeds(2));
     }
 }
