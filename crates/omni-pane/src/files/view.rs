@@ -117,9 +117,17 @@ impl Files {
             }
             Hidden => {
                 self.hidden = !self.hidden;
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.clear();
+                }
                 self.refresh(cx)
             }
-            Refresh => self.refresh(cx),
+            Refresh => {
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.clear();
+                }
+                self.refresh(cx)
+            }
             Back | Forward => {
                 let (src, dst) = if cmd == Back {
                     (&mut self.back, &mut self.forward)
@@ -144,6 +152,8 @@ impl Files {
     fn toggle(&mut self, p: PathBuf, cx: &mut Context<Self>) {
         if !self.expanded.remove(&p) {
             self.expanded.insert(p);
+        } else if let Ok(mut cache) = self.cache.lock() {
+            cache.remove(&p);
         }
         self.refresh(cx)
     }
@@ -206,6 +216,9 @@ impl Files {
                 "end" => self.rows.len() - 1,
                 "left" if self.dir.is_none() => {
                     if self.expanded.remove(&row.path) {
+                        if let Ok(mut cache) = self.cache.lock() {
+                            cache.remove(&row.path);
+                        }
                         self.refresh(cx);
                         i
                     } else {
