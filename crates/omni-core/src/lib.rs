@@ -1,3 +1,4 @@
+pub mod buffers;
 pub mod csv;
 pub mod json;
 pub mod languages;
@@ -861,7 +862,7 @@ pub fn read_text(path: &Path) -> Result<String> {
     let metadata = fs::metadata(path)?;
     ensure!(metadata.is_file(), "Not a regular file");
     ensure!(
-        metadata.len() <= 16 * 1024 * 1024,
+        metadata.len() <= buffers::MAX_EDITABLE_BYTES as u64,
         "File exceeds the 16 MiB editor limit"
     );
     let text = fs::read_to_string(path).context("Cannot read as UTF-8")?;
