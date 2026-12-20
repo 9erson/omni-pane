@@ -50,6 +50,9 @@ pub(super) enum Command {
     /// Focus the last tab of the active pane whatever the count.
     JumpToLastTab,
     ReopenClosedTab,
+    /// Palette-only text transform: sort the whole buffer or the selected
+    /// whole lines ascending.
+    SortLines,
     Close,
     Pin,
     /// Window-scoped Zen focus toggle (render-time collapse).
@@ -643,6 +646,7 @@ impl Workspace {
                 }
             }
             Command::ReopenClosedTab => self.reopen_closed(w, cx),
+            Command::SortLines => self.sort_lines(w, cx),
             Command::SwapPanes => {
                 // Whole sibling subtrees exchange; the pane keeps its
                 // active tab, so focus rides along. No sibling → silent.
@@ -1669,6 +1673,19 @@ fn palette_matches(query: &str, mru: &crate::palette::CommandMru) -> Vec<(String
     })
 }
 
+/// Convert a UTF-16 offset in `text` to a byte offset (the input state's
+/// selection is reported in UTF-16 code units).
+pub(super) fn utf16_offset_to_byte(text: &str, utf16: usize) -> usize {
+    let mut units = 0;
+    for (byte_index, c) in text.char_indices() {
+        if units >= utf16 {
+            return byte_index;
+        }
+        units += c.len_utf16();
+    }
+    text.len()
+}
+
 /// The tab a ctrl-number jump lands on: `position` is 1-based into the
 /// strip's visual order (pinned region first, exactly as displayed);
 /// position 9 means the last tab whatever the count; out of range → None.
@@ -1712,6 +1729,15 @@ fn palette_command_applies(
         }
         Command::ShowJsonTree => {
             json_command_applies(active, pathed_json_language.unwrap_or("text"))
+        }
+        Command::SortLines => {
+            matches!(
+                active,
+                Some(Tab {
+                    resource: Resource::Editor(_),
+                    ..
+                })
+            )
         }
         Command::EditMarkdownSource => edit_markdown_applies(active),
         Command::PreviewMarkdown => preview_markdown_applies(active, active_path),
@@ -2026,6 +2052,72 @@ mod tests {
             pinned: false,
             preview: false,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn sort_lines_is_admitted_in_editors_and_inert_elsewhere() {
+        let editor = Tab {
+            resource: Resource::Editor(7),
+            pinned: false,
+            preview: false,
+        };
+        let python = Tab {
+            resource: Resource::Editor(8),
+            pinned: false,
+            preview: false,
+        };
+        let scratchpad = Tab {
+            resource: Resource::Editor(9),
+            pinned: false,
+            preview: false,
+        };
+        let terminal = Tab {
+            resource: Resource::Terminal(PathBuf::from("/tmp")),
+            pinned: false,
+            preview: false,
+        };
+        let image = Tab {
+            resource: Resource::Media {
+                path: PathBuf::from("/tmp/pic.png"),
+                state: MediaState::Image {
+                    zoom: omni_core::ZoomState::default(),
+                },
+            },
+            pinned: false,
+            preview: false,
+        };
+        // Admitted in editors of any language and in scratchpads.
+        for active in [&editor, &python, &scratchpad] {
+            assert!(palette_command_applies(
+                Some(active),
+                Some("text"),
+                Some("text"),
+                None,
+                &Command::SortLines
+            ));
+        }
+        // Inert (hidden) on non-editor surfaces.
+        for active in [&terminal, &image] {
+            assert!(!palette_command_applies(
+                Some(active),
+                None,
+                None,
+                None,
+                &Command::SortLines
+            ));
+        }
+        // Palette fuzzy-findable.
+        assert!(
+            palette_matches("sortlines", &CommandMru::default())
+                .iter()
+                .any(|(_, cmd)| *cmd == Command::SortLines)
+        );
+        // No keybinding, no editor context-menu entry: not in defaults.
+        assert!(
+            !shortcut_defaults()
+                .iter()
+                .any(|(_, cmd)| *cmd == Command::SortLines)
+        );
     }
 
     #[::core::prelude::v1::test]
