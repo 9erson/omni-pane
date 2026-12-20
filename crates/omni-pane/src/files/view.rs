@@ -313,6 +313,7 @@ impl Files {
                         PopupMenuItem::new("Move to Trash").on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 this.selected = Some(target.clone());
+                                w.focus(&this.focus);
                                 cx.notify();
                             });
                             w.dispatch_action(

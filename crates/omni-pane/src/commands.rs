@@ -410,15 +410,19 @@ impl Workspace {
                 }
             }
             Command::DeleteFile => {
-                if !self.state.explorer() {
+                // If a directory tab's Files view holds focus, delete its selection;
+                // otherwise fall back to the sidebar explorer (palette path).
+                let target_files = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_directory())
+                    .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
+                    .cloned()
+                    .or_else(|| self.state.explorer().then(|| self.explorer.clone()));
+                let Some(files) = target_files else {
                     return;
-                }
-                let Some(path) = self
-                    .explorer
-                    .read(cx)
-                    .selected()
-                    .map(std::path::Path::to_owned)
-                else {
+                };
+                let Some(path) = files.read(cx).selected().map(std::path::Path::to_owned) else {
                     return;
                 };
                 let name = crate::name(&path);
@@ -430,8 +434,8 @@ impl Workspace {
                     body,
                     "Delete",
                     "Cancel",
-                    move |this, _w, cx| {
-                        this.explorer.update(cx, |files, cx| files.trash(path, cx));
+                    move |_this, _w, cx| {
+                        files.update(cx, |files, cx| files.trash(path, cx));
                     },
                     w,
                     cx,
