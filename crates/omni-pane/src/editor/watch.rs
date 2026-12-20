@@ -261,7 +261,9 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Buffer, Id, Resource, View, Workspace, name, set_editor_values};
+    use super::{ReloadDecision, post_prompt_applies, reload_allowed, reload_decision};
+    use crate::editor::set_editor_values;
+    use crate::{Buffer, Id, Resource, View, Workspace, name};
     use anyhow::{Result, anyhow as _anyhow};
     use gpui::{App, Context, Entity, PromptLevel, Timer, Window};
     use gpui_component::input::InputState;

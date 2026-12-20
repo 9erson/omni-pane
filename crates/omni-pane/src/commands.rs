@@ -1,7 +1,26 @@
-use super::*;
-use crate::viewer_commands::viewer_command_applies;
-use gpui_component::kbd::Kbd;
+// Targeted imports (replacing the crate-root glob).
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::{Preferences, View, Workspace, open_window, settings_file};
+use gpui::prelude::{
+    FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _,
+};
+use gpui::{
+    Action, App, AppContext as _, AsKeystroke as _, Context, Entity, KeyBinding, KeyContext,
+    KeyDownEvent, Keystroke, PathPromptOptions, Window, div, px, relative,
+};
+use gpui_component::{
+    ActiveTheme, Root,
+    input::{Input, InputEvent, InputState},
+    kbd::Kbd,
+};
+use omni_core::{Document, Id, MediaState, Resource, Settings, Tab};
 use serde::Deserialize;
+
+use crate::viewer_commands::viewer_command_applies;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub(super) enum Command {
@@ -1501,6 +1520,7 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Keymap;
 
     #[::core::prelude::v1::test]
     fn label_context_resolves_only_the_owning_viewer_context() {

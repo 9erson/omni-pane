@@ -1,5 +1,9 @@
-use super::*;
-use omni_core::{Appearance, DarkTheme, LightTheme};
+// Targeted imports (replacing the crate-root glob).
+use super::Workspace;
+use gpui::prelude::FluentBuilder;
+use gpui::{Context, FontWeight, div, px, relative, rgb};
+use gpui_component::ActiveTheme;
+use omni_core::{Appearance, DarkTheme, LightTheme, Settings};
 
 const LIGHT_THEMES: [(LightTheme, &str); 3] = [
     (LightTheme::GithubLight, "GitHub Light"),
