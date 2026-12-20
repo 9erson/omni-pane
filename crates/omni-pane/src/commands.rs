@@ -40,11 +40,6 @@ pub(super) enum Command {
     FindNext,
     FindPrevious,
     CloseFind,
-    AudioPlayPause,
-    AudioSeekBackward,
-    AudioSeekForward,
-    AudioSeekStart,
-    AudioSeekEnd,
     FormatJson,
     MinifyJson,
     ValidateJson,
@@ -326,12 +321,34 @@ fn sheet_viewer_bindings() -> [(&'static str, Command, &'static str); 10] {
     ]
 }
 fn audio_viewer_bindings() -> [(&'static str, Command, &'static str); 5] {
+    use crate::viewer_commands::{AudioCommand, ViewerCommand};
+    let audio = |c| Command::Viewer(ViewerCommand::Audio(c));
     [
-        ("space", Command::AudioPlayPause, "AudioViewer && !Input"),
-        ("left", Command::AudioSeekBackward, "AudioViewer && !Input"),
-        ("right", Command::AudioSeekForward, "AudioViewer && !Input"),
-        ("cmd-left", Command::AudioSeekStart, "AudioViewer && !Input"),
-        ("cmd-right", Command::AudioSeekEnd, "AudioViewer && !Input"),
+        (
+            "space",
+            audio(AudioCommand::PlayPause),
+            "AudioViewer && !Input",
+        ),
+        (
+            "left",
+            audio(AudioCommand::SeekBackward),
+            "AudioViewer && !Input",
+        ),
+        (
+            "right",
+            audio(AudioCommand::SeekForward),
+            "AudioViewer && !Input",
+        ),
+        (
+            "cmd-left",
+            audio(AudioCommand::GoToStart),
+            "AudioViewer && !Input",
+        ),
+        (
+            "cmd-right",
+            audio(AudioCommand::GoToEnd),
+            "AudioViewer && !Input",
+        ),
     ]
 }
 pub(super) fn install(cx: &mut App) {
@@ -781,6 +798,12 @@ impl Workspace {
                             view.update(cx, |view, cx| view.apply_sheet_command(sheet, cx));
                         }
                     }
+                    crate::viewer_commands::ViewerCommand::Audio(audio) => {
+                        if let Some(View::Audio(view)) = self.views.get(&current) {
+                            let view = view.clone();
+                            view.update(cx, |view, cx| view.apply_audio_command(audio, w, cx));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -797,17 +820,7 @@ impl Workspace {
                     view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
                 }
             }
-            Command::AudioPlayPause
-            | Command::AudioSeekBackward
-            | Command::AudioSeekForward
-            | Command::AudioSeekStart
-            | Command::AudioSeekEnd => match self.views.get(&self.state.current()) {
-                Some(View::Audio(view)) => {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
-                }
-                _ => {}
-            },
+            _ => {}
         }
     }
     fn update_preferences(&mut self, settings: Settings, cx: &mut Context<Self>) {
@@ -1690,7 +1703,7 @@ impl Workspace {
 }
 
 fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
-    use crate::viewer_commands::{ImageViewCommand, PdfCommand, SheetCommand};
+    use crate::viewer_commands::{AudioCommand, ImageViewCommand, PdfCommand, SheetCommand};
     use Command::*;
     let commands = [
         ("Move Tab to Pane", MoveTab),
@@ -1771,11 +1784,26 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
             "Copy Selection",
             Command::Viewer(ViewerCommand::Sheet(SheetCommand::CopySelection)),
         ),
-        ("Play/Pause Audio", AudioPlayPause),
-        ("Seek Audio Backward", AudioSeekBackward),
-        ("Seek Audio Forward", AudioSeekForward),
-        ("Go to Audio Start", AudioSeekStart),
-        ("Go to Audio End", AudioSeekEnd),
+        (
+            "Play/Pause Audio",
+            Command::Viewer(ViewerCommand::Audio(AudioCommand::PlayPause)),
+        ),
+        (
+            "Seek Audio Backward",
+            Command::Viewer(ViewerCommand::Audio(AudioCommand::SeekBackward)),
+        ),
+        (
+            "Seek Audio Forward",
+            Command::Viewer(ViewerCommand::Audio(AudioCommand::SeekForward)),
+        ),
+        (
+            "Go to Audio Start",
+            Command::Viewer(ViewerCommand::Audio(AudioCommand::GoToStart)),
+        ),
+        (
+            "Go to Audio End",
+            Command::Viewer(ViewerCommand::Audio(AudioCommand::GoToEnd)),
+        ),
         ("Format JSON", FormatJson),
         ("Minify JSON", MinifyJson),
         ("Validate JSON", ValidateJson),
@@ -2002,31 +2030,33 @@ mod tests {
 
         // Focused audio viewer: space toggles, arrows seek ±5s, cmd-arrows jump
         // to start/end.
+        use crate::viewer_commands::{AudioCommand, ViewerCommand};
+        let audio = |c| Command::Viewer(ViewerCommand::Audio(c));
         let audio_ctx = vec![KeyContext::parse("AudioViewer").unwrap()];
         let (space_b, _) =
             keymap.bindings_for_input(&[Keystroke::parse("space").unwrap()], &audio_ctx);
         assert!(space_b[0].action().partial_eq(&Run {
-            command: Command::AudioPlayPause
+            command: audio(AudioCommand::PlayPause)
         }));
         let (left_b, _) =
             keymap.bindings_for_input(&[Keystroke::parse("left").unwrap()], &audio_ctx);
         assert!(left_b[0].action().partial_eq(&Run {
-            command: Command::AudioSeekBackward
+            command: audio(AudioCommand::SeekBackward)
         }));
         let (right_b, _) =
             keymap.bindings_for_input(&[Keystroke::parse("right").unwrap()], &audio_ctx);
         assert!(right_b[0].action().partial_eq(&Run {
-            command: Command::AudioSeekForward
+            command: audio(AudioCommand::SeekForward)
         }));
         let (start_b, _) =
             keymap.bindings_for_input(&[Keystroke::parse("cmd-left").unwrap()], &audio_ctx);
         assert!(start_b[0].action().partial_eq(&Run {
-            command: Command::AudioSeekStart
+            command: audio(AudioCommand::GoToStart)
         }));
         let (end_b, _) =
             keymap.bindings_for_input(&[Keystroke::parse("cmd-right").unwrap()], &audio_ctx);
         assert!(end_b[0].action().partial_eq(&Run {
-            command: Command::AudioSeekEnd
+            command: audio(AudioCommand::GoToEnd)
         }));
 
         // Inside a text input layered on the viewer: keys stay with Input.
@@ -2043,10 +2073,11 @@ mod tests {
             );
         }
 
+        let audio = |c| Command::Viewer(ViewerCommand::Audio(c));
         for (query, command) in [
-            ("playpause", Command::AudioPlayPause),
-            ("seekaudio", Command::AudioSeekBackward),
-            ("audiostart", Command::AudioSeekStart),
+            ("playpause", audio(AudioCommand::PlayPause)),
+            ("seekaudio", audio(AudioCommand::SeekBackward)),
+            ("audiostart", audio(AudioCommand::GoToStart)),
         ] {
             assert!(
                 palette_matches(query)
