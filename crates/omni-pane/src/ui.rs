@@ -238,7 +238,9 @@ impl Workspace {
                 entries.push(Command::PreviewMarkdown);
             }
             for command in entries {
-                let label = crate::command_registry::palette_label(&command).unwrap_or("");
+                let Some(label) = crate::command_registry::palette_label(&command) else {
+                    continue;
+                };
                 let weak = weak.clone();
                 menu = menu.item(
                     PopupMenuItem::new(commands::shortcut_label(label, command, w)).on_click(

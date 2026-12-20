@@ -22,7 +22,7 @@ pub(crate) const KEY_CTX_SHEET_NON_INPUT: &str = "SheetViewer && !Input";
 pub(crate) const KEY_CTX_AUDIO_NON_INPUT: &str = "AudioViewer && !Input";
 
 /// Where a registered command is applicable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CommandScope {
     Always,
     Editor,
@@ -516,10 +516,12 @@ pub(crate) fn scope_applies(
         CommandScope::Always => true,
         CommandScope::Editor => is_editor,
         CommandScope::JsonEditor => {
-            is_editor && sniffed_json_language.is_some_and(|lang| lang == "json")
+            let json = omni_core::languages::language_by_id("json").map(|l| l.id);
+            is_editor && sniffed_json_language.is_some_and(|lang| json == Some(lang))
         }
         CommandScope::JsonFile => {
-            is_editor && pathed_json_language.is_some_and(|lang| lang == "json")
+            let json = omni_core::languages::language_by_id("json").map(|l| l.id);
+            is_editor && pathed_json_language.is_some_and(|lang| json == Some(lang))
         }
         CommandScope::MarkdownPreview => matches!(
             tab,
@@ -655,15 +657,46 @@ mod tests {
         );
         assert_eq!(label_context(&Command::Save), None);
 
-        // No duplicate palette label within the same scope.
+        // No duplicate palette label within the same exact scope (including ViewerKind).
         let mut seen = HashSet::new();
         for spec in PALETTE_COMMANDS {
             assert!(
-                seen.insert((spec.label, std::mem::discriminant(&spec.scope))),
-                "duplicate palette label {:?}",
-                spec.label
+                seen.insert((spec.label, spec.scope)),
+                "duplicate palette label {:?} in scope {:?}",
+                spec.label,
+                spec.scope
             );
         }
+
+        // Low-precedence defaults must not shadow custom user overrides in GPUI Keymap.
+        let mut keymap = gpui::Keymap::default();
+        for &(key, command, low_precedence) in GLOBAL_SHORTCUTS {
+            if low_precedence {
+                keymap.add_bindings([gpui::KeyBinding::new(
+                    key,
+                    crate::commands::Run { command },
+                    None,
+                )]);
+            }
+        }
+        let override_binding = gpui::KeyBinding::new(
+            "ctrl-tab",
+            crate::commands::Run {
+                command: Command::NewTab,
+            },
+            None,
+        );
+        keymap.add_bindings([override_binding]);
+        let stroke = [gpui::Keystroke::parse("ctrl-tab").expect("stroke")];
+        let matched = keymap.bindings_for_input(&stroke, &[]).0;
+        assert_eq!(
+            matched
+                .first()
+                .and_then(|b| b.action().as_any().downcast_ref::<crate::commands::Run>())
+                .map(|r| r.command),
+            Some(Command::NewTab),
+            "custom override must win over low-precedence default"
+        );
     }
 
     #[test]
