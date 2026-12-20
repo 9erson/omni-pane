@@ -101,3 +101,77 @@ fn implicit_open_keeps_explorer_focus_for_media_and_focuses_editor(cx: &mut Test
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn explicit_navigation_always_focuses_activated_viewer_and_editor(cx: &mut TestAppContext) {
+    use crate::commands::Command;
+    let (window, workspace, img, txt) = setup_workspace(cx);
+
+    window
+        .update(cx, |_, window, cx| {
+            let explorer_focus = workspace.read(cx).explorer_focus(cx);
+            workspace.update(cx, |ws, cx| {
+                // Open editor tab (1) and image viewer tab (2).
+                ws.open_path(txt.clone(), false, window, cx);
+                ws.open_path(img.clone(), false, window, cx);
+            });
+
+            // Helper: park focus on explorer, run command, assert active view holds focus.
+            for (label, cmd) in [
+                ("JumpToTab(1) editor", Command::JumpToTab(1)),
+                ("JumpToTab(2) image", Command::JumpToTab(2)),
+                ("PreviousTab editor", Command::PreviousTab),
+                ("NextTab image", Command::NextTab),
+                ("JumpToTab(1) before last", Command::JumpToTab(1)),
+                ("JumpToLastTab image", Command::JumpToLastTab),
+            ] {
+                window.focus(&explorer_focus);
+                workspace.update(cx, |ws, cx| {
+                    ws.run(cmd, window, cx);
+                });
+                let active_focus = workspace
+                    .read(cx)
+                    .active_view_focus(cx)
+                    .expect("active view focus handle");
+                assert!(
+                    active_focus.is_focused(window),
+                    "{label} must focus active view"
+                );
+            }
+
+            // Split the image tab into a second pane and verify directional/cyclic pane focus.
+            window.focus(&explorer_focus);
+            workspace.update(cx, |ws, cx| {
+                ws.run(Command::SplitRight, window, cx);
+            });
+            let split_focus = workspace
+                .read(cx)
+                .active_view_focus(cx)
+                .expect("split image focus handle");
+            assert!(
+                split_focus.is_focused(window),
+                "SplitRight must focus the new pane's view"
+            );
+
+            for (label, cmd) in [
+                ("FocusPaneLeft", Command::FocusPaneLeft),
+                ("FocusPaneRight", Command::FocusPaneRight),
+                ("FocusPreviousPane", Command::FocusPreviousPane),
+                ("FocusNextPane", Command::FocusNextPane),
+            ] {
+                window.focus(&explorer_focus);
+                workspace.update(cx, |ws, cx| {
+                    ws.run(cmd, window, cx);
+                });
+                let active_focus = workspace
+                    .read(cx)
+                    .active_view_focus(cx)
+                    .expect("active pane focus handle");
+                assert!(
+                    active_focus.is_focused(window),
+                    "{label} must focus active pane view"
+                );
+            }
+        })
+        .unwrap();
+}
