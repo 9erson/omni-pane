@@ -144,7 +144,6 @@ pub(crate) fn palette_table() -> Vec<(&'static str, crate::commands::Command)> {
     ]
 }
 
-#[allow(dead_code)]
 impl Palette {
     /// Open a fresh palette in the given mode; Commands is the default.
     pub fn open(mode: PaletteMode) -> Self {
@@ -163,43 +162,10 @@ impl Palette {
         self.selected = 0;
     }
 
-    /// Parse one typed character at the seam: a mode prefix switches the
-    /// mode and clears the query; anything else (including further prefix
-    /// characters mid-query) extends the query text.
-    pub fn type_char(&mut self, c: char) {
-        if self.query.is_empty()
-            && self.mode == PaletteMode::Commands
-            && matches!(c, '@' | ':' | '/')
-        {
-            self.mode = match c {
-                '@' => PaletteMode::Tabs,
-                ':' => PaletteMode::Lines,
-                _ => PaletteMode::Files,
-            };
-            return;
-        }
-        self.query.push(c);
-    }
-
-    /// Backspace: pop the last query character; popping a mode prefix
-    /// returns to Commands mode with an empty query.
-    pub fn backspace(&mut self) {
-        if let Some(c) = self.query.pop() {
-            if self.query.is_empty()
-                && matches!(c, '@' | ':' | '/')
-                && self.mode != PaletteMode::Commands
-            {
-                self.mode = PaletteMode::Commands;
-            }
-        }
-        self.selected = 0;
-    }
-
-    /// Parse the input value once at the seam: the leading mode prefix (or
-    /// the seeded MoveToPane prompt) selects the mode and the remaining
-    /// text becomes the match query. Everything downstream matches on the
-    /// mode, never on prefix strings.
-    pub fn sync_from_input(&mut self, value: &str) {
+    /// Sync the palette state machine from the input box text: leading mode
+    /// prefixes (`"move to pane "`, `@`, `:`, `/`) select the mode and the
+    /// remainder becomes the match query; resets selection to row 0.
+    pub fn set_query(&mut self, value: &str) {
         const MOVE_PROMPT: &str = "move to pane ";
         if let Some(rest) = value.strip_prefix(MOVE_PROMPT) {
             self.mode = PaletteMode::MoveToPane;
@@ -225,11 +191,12 @@ impl Palette {
         &self.query
     }
 
-    /// The keyboard semantics for one keystroke key name.
-    pub fn key(&mut self, key: &str, match_count: usize) -> KeyOutcome {
+    /// Unified keyboard handler for the palette overlay. In `MoveToPane`,
+    /// Escape always backs out to `Commands` (even with an empty query).
+    pub fn handle_key(&mut self, key: &str, match_count: usize) -> KeyOutcome {
         match key {
             "escape" => {
-                if self.mode == PaletteMode::MoveToPane && !self.query.is_empty() {
+                if self.mode == PaletteMode::MoveToPane {
                     self.query.clear();
                     self.mode = PaletteMode::Commands;
                     self.selected = 0;
@@ -608,39 +575,57 @@ mod tests {
     }
 
     #[test]
-    fn typing_a_mode_character_switches_modes() {
+    fn set_query_switches_modes_and_syncs_query() {
         let mut p = Palette::open(PaletteMode::Commands);
-        p.type_char('@');
+        p.set_query("@");
         assert_eq!(p.mode, PaletteMode::Tabs);
-        assert_eq!(p.query, "");
-        p.type_char('a');
+        assert_eq!(p.match_query(), "");
+        p.set_query("@a");
         assert_eq!(p.mode, PaletteMode::Tabs);
-        assert_eq!(p.query, "a");
+        assert_eq!(p.match_query(), "a");
         // A prefix character mid-query is an ordinary character.
-        p.type_char('@');
+        p.set_query("@a@");
         assert_eq!(p.mode, PaletteMode::Tabs);
-        assert_eq!(p.query, "a@");
+        assert_eq!(p.match_query(), "a@");
+        p.set_query("/src/main.rs");
+        assert_eq!(p.mode, PaletteMode::Files);
+        assert_eq!(p.match_query(), "src/main.rs");
+        p.set_query(":42");
+        assert_eq!(p.mode, PaletteMode::Lines);
+        assert_eq!(p.match_query(), "42");
+        p.set_query("move to pane 2");
+        assert_eq!(p.mode, PaletteMode::MoveToPane);
+        assert_eq!(p.match_query(), "2");
+        p.set_query("zoom");
+        assert_eq!(p.mode, PaletteMode::Commands);
+        assert_eq!(p.match_query(), "zoom");
     }
 
     #[test]
     fn esc_in_move_to_pane_clears_query_and_returns_to_commands() {
+        // Non-empty query.
         let mut p = Palette::open(PaletteMode::Commands);
-        p.seed(PaletteMode::MoveToPane, "move to pane ");
-        p.query.push_str("pane 2");
+        p.set_query("move to pane 2");
         assert_eq!(
-            p.key("escape", 3),
+            p.handle_key("escape", 3),
             KeyOutcome::ClearQuery,
             "Esc in MoveToPane clears the query"
         );
         assert_eq!(p.mode, PaletteMode::Commands);
-        assert_eq!(p.query, "");
+        assert_eq!(p.match_query(), "");
+
+        // Empty query also resets to Commands (matching production).
+        p.set_query("move to pane ");
+        assert_eq!(p.match_query(), "");
+        assert_eq!(p.handle_key("escape", 2), KeyOutcome::ClearQuery);
+        assert_eq!(p.mode, PaletteMode::Commands);
     }
 
     #[test]
     fn esc_otherwise_closes() {
         let mut p = Palette::open(PaletteMode::Commands);
-        p.query.push_str("zoom");
-        assert_eq!(p.key("escape", 2), KeyOutcome::Close);
+        p.set_query("zoom");
+        assert_eq!(p.handle_key("escape", 2), KeyOutcome::Close);
     }
 
     #[test]
@@ -658,29 +643,25 @@ mod tests {
     fn up_and_down_wrap_modulo_the_match_count() {
         let mut p = Palette::open(PaletteMode::Commands);
         p.selected = 0;
-        assert_eq!(p.key("up", 3), KeyOutcome::Move(-1));
+        assert_eq!(p.handle_key("up", 3), KeyOutcome::Move(-1));
         assert_eq!(p.selected, 2, "up from 0 wraps to the last row");
         p.selected = 2;
-        assert_eq!(p.key("down", 3), KeyOutcome::Move(1));
+        assert_eq!(p.handle_key("down", 3), KeyOutcome::Move(1));
         assert_eq!(p.selected, 0, "down from the last row wraps to the first");
         // Zero visible matches: no movement.
-        assert_eq!(p.key("down", 0), KeyOutcome::None);
+        assert_eq!(p.handle_key("down", 0), KeyOutcome::None);
     }
 
     #[test]
     fn enter_executes() {
         let mut p = Palette::open(PaletteMode::Commands);
-        assert_eq!(p.key("enter", 5), KeyOutcome::Execute);
+        assert_eq!(p.handle_key("enter", 5), KeyOutcome::Execute);
     }
 }
 
-/// The palette overlay's presentation and input layer, moved from the
-/// dispatcher: rendering, keyboard handling (Esc, Up, Down, Enter) and
-/// click-to-run end to end, driven by the workspace's matches and
-/// listeners. File candidates clear the overlay before running;
-/// non-file commands run after clearing; focus returns to the editor
-/// after close except after Quit; the Close control dismisses and
-/// refocuses.
+/// The palette overlay's presentation and input layer, driven by the unified
+/// `Palette` state machine (`set_query` on input change, `handle_key` on
+/// keydown).
 pub(crate) fn render_overlay_palette(
     this: &crate::Workspace,
     overlay: &crate::commands::Overlay,
@@ -693,60 +674,38 @@ pub(crate) fn render_overlay_palette(
         return div().into_any_element();
     };
     let selected = palette.selected;
-    let matches = this.palette_matches(&input.read(cx).value().to_string(), cx);
+    let matches = this.palette_matches(cx);
     div()
         .w(px(400.))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-            match event.keystroke.key.as_str() {
-                "escape" => {
-                    // In MoveToPane, Esc backs out to Commands without
-                    // closing; otherwise Esc closes the palette.
-                    if let Some(crate::commands::Overlay::Palette { palette, input, .. }) =
-                        &this.overlay
-                    {
-                        if palette.mode == crate::palette::PaletteMode::MoveToPane {
-                            input.update(cx, |input, cx| input.set_value("", w, cx));
-                            let mut p = palette.clone();
-                            p.seed(crate::palette::PaletteMode::Commands, "");
-                            if let Some(crate::commands::Overlay::Palette { palette, .. }) =
-                                &mut this.overlay
-                            {
-                                *palette = p;
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
+            let key = event.keystroke.key.as_str();
+            let count = this.palette_matches(cx).len();
+            let outcome = match &mut this.overlay {
+                Some(crate::commands::Overlay::Palette { palette, .. }) => {
+                    palette.handle_key(key, count)
+                }
+                _ => return,
+            };
+            match outcome {
+                KeyOutcome::ClearQuery => {
+                    if let Some(crate::commands::Overlay::Palette { input, .. }) = &this.overlay {
+                        let input = input.clone();
+                        input.update(cx, |input, cx| input.set_value("", w, cx));
                     }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                KeyOutcome::Close => {
                     this.overlay = None;
                     this.focus_current(w, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
-                "up" | "down" => {
-                    let count = if let Some(crate::commands::Overlay::Palette { input, .. }) =
-                        &this.overlay
-                    {
-                        this.palette_matches(&input.read(cx).value().to_string(), cx)
-                            .len()
-                    } else {
-                        0
-                    };
-                    if let Some(crate::commands::Overlay::Palette { palette, .. }) =
-                        &mut this.overlay
-                    {
-                        if count > 0 {
-                            palette.selected = if event.keystroke.key == "up" {
-                                (palette.selected + count - 1) % count
-                            } else {
-                                (palette.selected + 1) % count
-                            };
-                        }
-                    }
+                KeyOutcome::Move(_) => {
                     cx.stop_propagation();
                     cx.notify();
                 }
-                _ => {}
+                KeyOutcome::Execute | KeyOutcome::None => {}
             }
         }))
         .child(Input::new(input))

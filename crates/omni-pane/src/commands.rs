@@ -716,14 +716,15 @@ impl Workspace {
                             crate::palette::PaletteMode::Commands
                         });
                     if matches!(cmd, Command::FindFile) {
-                        palette.sync_from_input("/");
+                        palette.set_query("/");
                     }
-                    cx.subscribe_in(&input, w, |this, _, event, w, cx| {
+                    cx.subscribe_in(&input, w, |this, source, event, w, cx| {
                         if matches!(event, InputEvent::PressEnter { .. }) {
                             this.execute_palette(w, cx);
-                        } else {
+                        } else if matches!(event, InputEvent::Change) {
+                            let value = source.read(cx).value().to_string();
                             if let Some(Overlay::Palette { palette, .. }) = &mut this.overlay {
-                                palette.selected = 0;
+                                palette.set_query(&value);
                             }
                             cx.notify();
                         }
@@ -954,11 +955,12 @@ impl Workspace {
         }
     }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Overlay::Palette { input, palette, .. }) = &self.overlay else {
+        let Some(Overlay::Palette { palette, .. }) = &self.overlay else {
             return;
         };
-        let commands = self.palette_matches(&input.read(cx).value().to_string(), cx);
-        if let Some((_, cmd)) = commands.get(palette.selected).cloned() {
+        let selected = palette.selected;
+        let commands = self.palette_matches(cx);
+        if let Some((_, cmd)) = commands.get(selected).cloned() {
             if matches!(cmd, Command::File(_)) {
                 self.run(cmd, w, cx);
                 self.overlay = None;
@@ -1034,7 +1036,7 @@ impl Workspace {
             )
             .into_any_element()
     }
-    pub(super) fn palette_matches(&self, query: &str, cx: &App) -> Vec<(String, Command)> {
+    pub(super) fn palette_matches(&self, cx: &App) -> Vec<(String, Command)> {
         use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
         // The active tab's ownership gate, shared by every Commands-mode
         // path: viewer verbs defer to the owner-applicability function and
@@ -1113,7 +1115,7 @@ impl Workspace {
                     .collect(),
             };
         }
-        palette_matches(query, &self.command_mru)
+        palette_matches("", &self.command_mru)
             .into_iter()
             .filter(|(_, c)| gate(c))
             .collect()
