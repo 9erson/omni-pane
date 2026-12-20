@@ -96,6 +96,21 @@ struct Workspace {
     command_mru: palette::CommandMru,
     /// Per-window floating toast pill stack (runtime-only).
     toasts: omni_core::ToastStack,
+    /// Active inline rename editor for either the active tab title or the inspector.
+    inline_rename: Option<InlineRename>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenameTarget {
+    Tab(Id),
+    Inspector(Id),
+}
+
+pub(crate) struct InlineRename {
+    target: RenameTarget,
+    path: PathBuf,
+    input: Entity<gpui_component::input::InputState>,
+    _sub: gpui::Subscription,
 }
 
 fn epoch_ms() -> u64 {

@@ -202,6 +202,24 @@ impl Files {
             self.run(op, false, cx);
         }
     }
+    /// Rename `path` to `new_name` in its parent directory through the shared
+    /// validation, collision check, and async no-clobber move funnel.
+    pub fn rename_item(&mut self, path: PathBuf, new_name: &str, cx: &mut Context<Self>) {
+        let current = name(&path);
+        match rename::validate_rename(&current, new_name) {
+            rename::RenameValidation::Unchanged => {}
+            rename::RenameValidation::Invalid(msg) => {
+                cx.emit(FileEvent::Error(msg.to_owned()));
+            }
+            rename::RenameValidation::Valid(valid) => {
+                let parent = path.parent().unwrap_or(&path);
+                match rename::check_collision(parent, &valid) {
+                    Ok(dest) => self.run(Operation::Move(path, dest), false, cx),
+                    Err(msg) => cx.emit(FileEvent::Error(msg)),
+                }
+            }
+        }
+    }
     pub fn directory(&self) -> Option<PathBuf> {
         self.dir.clone()
     }

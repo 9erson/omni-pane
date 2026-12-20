@@ -103,6 +103,12 @@ impl Workspace {
             let (icon, title, pinned, dirty) = self.tab_visual(id, cx);
             let is_source = dragging_tab == Some(id);
             let audio_playing = self.views.get(&id).is_some_and(|v| v.is_playing(cx));
+            let tab_path = active.then(|| self.path(id).cloned()).flatten();
+            let editing_tab = self
+                .inline_rename
+                .as_ref()
+                .filter(|r| r.target == crate::RenameTarget::Tab(id))
+                .map(|r| r.input.clone());
             let tab = div()
                 .id(("tab", id))
                 .h(px(30.))
@@ -126,13 +132,57 @@ impl Workspace {
                 })
                 .when(is_source, |d| d.opacity(0.35))
                 .child(Icon::new(icon.clone()).size(px(14.)))
-                .child(format!(
-                    "{}{}{}",
-                    if pinned { "● " } else { "" },
-                    title,
-                    if dirty { " •" } else { "" }
-                ))
+                .child(if let Some(input) = editing_tab {
+                    div()
+                        .w(px(140.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
+                            if e.keystroke.key == "escape" {
+                                cx.stop_propagation();
+                                this.finish_inline_rename(
+                                    crate::files::rename::InlineEditEvent::CancelEsc,
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .child(gpui_component::Sizable::xsmall(
+                            gpui_component::input::Input::new(&input),
+                        ))
+                        .into_any_element()
+                } else {
+                    div()
+                        .child(format!(
+                            "{}{}{}",
+                            if pinned { "● " } else { "" },
+                            title,
+                            if dirty { " •" } else { "" }
+                        ))
+                        .into_any_element()
+                })
                 .when(audio_playing, |d| d.child(Self::render_playing_bars(cx)))
+                .when_some(tab_path, |d, rename_path| {
+                    d.child(
+                        div()
+                            .id(("rename-tab", id))
+                            .px_1()
+                            .invisible()
+                            .when(dragging_tab.is_none(), |d| {
+                                d.group_hover("tab", |d| d.visible())
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child("✎")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                cx.stop_propagation();
+                                this.start_inline_rename(
+                                    crate::RenameTarget::Tab(id),
+                                    rename_path.clone(),
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
                 .child(
                     div()
                         .id(("close", id))
