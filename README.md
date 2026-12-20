@@ -31,6 +31,7 @@ Press <kbd>⌘K</kbd> to find any command.
 | <kbd>⌃⌥→</kbd> / <kbd>⌃⌥←</kbd> | Focus next / previous pane |
 | <kbd>⌃1</kbd>–<kbd>⌃8</kbd> / <kbd>⌃9</kbd> | Focus the tab at that strip position / the last tab |
 | <kbd>⇧⌘T</kbd> | Reopen the most recently closed tab |
+| <kbd>⌥⌘Z</kbd> | Toggle Zen focus mode |
 | <kbd>⌘B</kbd> / <kbd>⌥⌘B</kbd> | Toggle explorer / inspector |
 | <kbd>⌘J</kbd> / <kbd>⇧⌘B</kbd> | Open a terminal / browser |
 | <kbd>⌘T</kbd> / <kbd>⌘W</kbd> | Create / close a tab |

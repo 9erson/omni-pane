@@ -283,13 +283,13 @@ impl Workspace {
                 .children(tabs),
             cx,
         );
-        let pane_el = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .child(
+        // In Zen a pane holding exactly one tab hides its header row: the
+        // single document fills the pane edge to edge. Several tabs keep
+        // the header for switching.
+        let zen_single_tab = self.zen.is_on() && pane.tabs.len() == 1;
+        let mut pane_el = div().flex().flex_col().size_full().min_w_0().min_h_0();
+        if !zen_single_tab {
+            pane_el = pane_el.child(
                 div()
                     .flex()
                     .h(px(30.))
@@ -309,8 +309,9 @@ impl Workspace {
                             .label("⋯")
                             .dropdown_menu(menu),
                     ),
-            )
-            .child(body);
+            );
+        }
+        pane_el = pane_el.child(body);
         if self.settling_pane(pane_id, cx) && !reduce_motion {
             pane_el
                 .with_animation(

@@ -184,7 +184,7 @@ pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
     search.update(cx, |input, cx| input.focus(w, cx));
     overlay
 }
-pub(super) fn shortcut_defaults() -> [(&'static str, Command); 37] {
+pub(super) fn shortcut_defaults() -> [(&'static str, Command); 38] {
     [
         ("ctrl-tab", Command::NextTab),
         ("ctrl-shift-tab", Command::PreviousTab),
@@ -205,6 +205,7 @@ pub(super) fn shortcut_defaults() -> [(&'static str, Command); 37] {
         ("ctrl-8", Command::JumpToTab(8)),
         ("ctrl-9", Command::JumpToLastTab),
         ("cmd-shift-t", Command::ReopenClosedTab),
+        ("cmd-alt-z", Command::Zen),
         ("cmd-alt-left", Command::FocusPaneLeft),
         ("cmd-alt-right", Command::FocusPaneRight),
         ("cmd-alt-up", Command::FocusPaneUp),
@@ -2008,6 +2009,73 @@ mod tests {
             pinned: false,
             preview: false,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn zen_binds_to_cmd_alt_z_and_leaves_redo_alone() {
+        #[derive(Clone, Debug, PartialEq, Action)]
+        #[action(namespace = test_redo, no_json)]
+        struct DummyRedo(&'static str);
+
+        // Palette row + valid shortcut.
+        assert!(
+            palette_matches("zenmode", &CommandMru::default())
+                .iter()
+                .any(|(_, cmd)| *cmd == Command::Zen)
+        );
+        assert!(valid_shortcut("cmd-alt-z"));
+        // ⌘⌥Z resolves to Zen in a plain window context.
+        let mut keymap = Keymap::default();
+        for (key, command) in shortcut_defaults() {
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, None)]);
+        }
+        let no_ctx: Vec<KeyContext> = Vec::new();
+        let (bindings, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("cmd-alt-z").unwrap()], &no_ctx);
+        assert!(
+            bindings
+                .iter()
+                .any(|binding| binding.action().partial_eq(&Run {
+                    command: Command::Zen
+                })),
+            "cmd-alt-z must resolve to Zen"
+        );
+        // ⌘⇧Z is not ours: no default binds it, so the editor input
+        // context keeps owning Redo. With an Input-context Redo binding
+        // present (gpui-component's own), it resolves there and Zen does
+        // not shadow it.
+        let mut input_keymap = Keymap::default();
+        for (key, command) in shortcut_defaults() {
+            input_keymap.add_bindings([KeyBinding::new(key, Run { command }, None)]);
+        }
+        input_keymap.add_bindings([KeyBinding::new(
+            "cmd-shift-z",
+            DummyRedo("redo"),
+            Some("Input"),
+        )]);
+        let input_ctx = vec![KeyContext::parse("Input").unwrap()];
+        let (redo, _) = input_keymap
+            .bindings_for_input(&[Keystroke::parse("cmd-shift-z").unwrap()], &input_ctx);
+        assert!(
+            redo.iter()
+                .any(|binding| binding.action().partial_eq(&DummyRedo("redo"))),
+            "cmd-shift-z must stay the editor's Redo"
+        );
+        let mut zen_shadowed = false;
+        for binding in &redo {
+            if binding.action().partial_eq(&Run {
+                command: Command::Zen,
+            }) {
+                zen_shadowed = true;
+            }
+        }
+        assert!(!zen_shadowed, "Zen must not shadow the editor's Redo");
+        // And no default binding claims cmd-shift-z anywhere.
+        assert!(
+            !shortcut_defaults()
+                .iter()
+                .any(|(key, _)| *key == "cmd-shift-z")
+        );
     }
 
     #[::core::prelude::v1::test]
