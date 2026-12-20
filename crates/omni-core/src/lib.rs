@@ -278,6 +278,328 @@ pub struct CloseVerdict {
 }
 
 impl Session {
+    pub const SIDEBAR_MIN_WIDTH: f32 = 120.;
+    pub const SIDEBAR_MAX_WIDTH: f32 = 600.;
+
+    // --- Read-only accessors ---
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn active(&self) -> Id {
+        self.active
+    }
+
+    pub fn active_pane(&self) -> &Pane {
+        self.layout.pane(self.active)
+    }
+
+    pub fn tabs(&self) -> &BTreeMap<Id, Tab> {
+        &self.tabs
+    }
+
+    pub fn tab(&self, id: Id) -> Option<&Tab> {
+        self.tabs.get(&id)
+    }
+
+    pub fn docs(&self) -> &BTreeMap<Id, Document> {
+        &self.docs
+    }
+
+    pub fn doc(&self, id: Id) -> Option<&Document> {
+        self.docs.get(&id)
+    }
+
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    pub fn explorer(&self) -> bool {
+        self.explorer
+    }
+
+    pub fn inspector(&self) -> bool {
+        self.inspector
+    }
+
+    pub fn left(&self) -> f32 {
+        self.left
+    }
+
+    pub fn right(&self) -> f32 {
+        self.right
+    }
+
+    pub fn recents(&self) -> &[PathBuf] {
+        &self.recents
+    }
+
+    pub fn closed(&self) -> &[ClosedTab] {
+        &self.closed
+    }
+
+    // --- Intent-named transitions ---
+
+    pub fn set_roots(&mut self, roots: Vec<PathBuf>) {
+        self.roots = roots;
+    }
+
+    pub fn set_explorer(&mut self, open: bool) {
+        self.explorer = open;
+    }
+
+    pub fn toggle_explorer(&mut self) -> bool {
+        self.explorer = !self.explorer;
+        self.explorer
+    }
+
+    pub fn set_inspector(&mut self, open: bool) {
+        self.inspector = open;
+    }
+
+    pub fn toggle_inspector(&mut self) -> bool {
+        self.inspector = !self.inspector;
+        self.inspector
+    }
+
+    pub fn set_sidebar_width(&mut self, explorer_side: bool, width: f32) {
+        let clamped = width.clamp(Self::SIDEBAR_MIN_WIDTH, Self::SIDEBAR_MAX_WIDTH);
+        if explorer_side {
+            self.left = clamped;
+        } else {
+            self.right = clamped;
+        }
+    }
+
+    pub fn resize_split(&mut self, id: Id, ratio: f32) {
+        self.layout.resize(id, ratio);
+    }
+
+    pub fn equalize_splits(&mut self) -> bool {
+        if !matches!(self.layout, Layout::Split { .. }) {
+            return false;
+        }
+        let mut equalized = self.layout.clone();
+        equalized.equalize();
+        if equalized == self.layout {
+            return false;
+        }
+        self.layout = equalized;
+        true
+    }
+
+    pub fn swap_active_sibling(&mut self) -> bool {
+        self.layout.swap_sibling(self.active)
+    }
+
+    pub fn enter_zen(&mut self, zen: &mut ZenSidebar) {
+        zen.enter(self.explorer, self.inspector);
+        self.explorer = false;
+        self.inspector = false;
+    }
+
+    pub fn exit_zen(&mut self, zen: &mut ZenSidebar) {
+        if let Some((explorer, inspector)) = zen.exit() {
+            self.explorer = explorer;
+            self.inspector = inspector;
+        }
+    }
+
+    pub fn set_tab_resource(&mut self, id: Id, resource: Resource) {
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.resource = resource;
+        }
+    }
+
+    pub fn set_doc_recovery(&mut self, doc: Id, recovery: Option<(String, String)>) {
+        if let Some(document) = self.docs.get_mut(&doc) {
+            document.recovery = recovery;
+        }
+    }
+
+    pub fn mark_doc_saved(&mut self, doc: Id, path: PathBuf) {
+        if let Some(document) = self.docs.get_mut(&doc) {
+            document.path = Some(path);
+            document.recovery = None;
+        }
+    }
+
+    pub fn document_for_path(&self, path: &Path) -> Option<Id> {
+        self.docs
+            .iter()
+            .find(|(_, d)| d.path.as_deref() == Some(path))
+            .map(|(id, _)| *id)
+    }
+
+    pub fn ensure_document_for_path(&mut self, path: PathBuf) -> Id {
+        self.document_for_path(&path)
+            .unwrap_or_else(|| self.create_document(path))
+    }
+
+    /// Propagate a file or folder rename across all document and media paths
+    /// under `old`, returning `(tab_id, updated_path)` for affected media tabs.
+    pub fn rename_path(&mut self, old: &Path, new: &Path) -> Vec<(Id, PathBuf)> {
+        let remap = |path: &Path| -> Option<PathBuf> {
+            let suffix = path.strip_prefix(old).ok()?;
+            Some(if suffix.as_os_str().is_empty() {
+                new.to_path_buf()
+            } else {
+                new.join(suffix)
+            })
+        };
+        for doc in self.docs.values_mut() {
+            if let Some(path) = doc.path.as_deref()
+                && let Some(updated) = remap(path)
+            {
+                doc.path = Some(updated);
+            }
+        }
+        let mut media_updates = Vec::new();
+        for (&id, tab) in &mut self.tabs {
+            if let Resource::Media { path, .. } = &mut tab.resource
+                && let Some(updated) = remap(path)
+            {
+                *path = updated.clone();
+                media_updates.push((id, updated));
+            }
+        }
+        media_updates
+    }
+
+    /// Toggle a Markdown tab in place between editor and rendered preview,
+    /// keeping tab identity and document ID intact. Returns the new resource.
+    pub fn swap_markdown_tab(&mut self, tab_id: Id, to_preview: bool) -> Option<Resource> {
+        let current = self.tabs.get(&tab_id)?.resource.clone();
+        let next = if to_preview {
+            let path = match current {
+                Resource::Editor(doc) => self.docs.get(&doc)?.path.clone()?,
+                _ => return None,
+            };
+            Resource::Media {
+                path,
+                state: MediaState::Markdown {},
+            }
+        } else {
+            let path = match current {
+                Resource::Media { path, .. } => path,
+                _ => return None,
+            };
+            let doc = self.ensure_document_for_path(path);
+            Resource::Editor(doc)
+        };
+        self.set_tab_resource(tab_id, next.clone());
+        Some(next)
+    }
+
+    /// Open a read-only JSON tree viewer for `path`, reactivating an existing
+    /// tree tab for the same path when one is already open. Returns
+    /// `(tab_id, reactivated, replaced_preview)`.
+    pub fn open_json_tree(&mut self, path: PathBuf) -> (Id, bool, Option<(Id, CloseVerdict)>) {
+        if let Some(id) = self.tabs.iter().find_map(|(&id, tab)| {
+            matches!(
+                &tab.resource,
+                Resource::Media {
+                    path: existing,
+                    state: MediaState::Json {},
+                } if existing == &path
+            )
+            .then_some(id)
+        }) {
+            self.clear_preview(id);
+            return (id, true, None);
+        }
+        let (id, replaced) = self.append_to_active(
+            Resource::Media {
+                path,
+                state: MediaState::Json {},
+            },
+            false,
+        );
+        (id, false, replaced)
+    }
+
+    /// Build a closed-tab stack entry from a resource and optional editor
+    /// document metadata/buffer text. Maps `Resource::Directory` to
+    /// `ClosedTabDescriptor::Directory` (preserving directory reopen).
+    pub fn closed_entry_for(
+        resource: &Resource,
+        editor_doc: Option<(Option<&Path>, Id)>,
+        buffer_text: Option<&str>,
+        dirty: bool,
+    ) -> ClosedTab {
+        let (descriptor, draft) = match resource {
+            Resource::Editor(_) => {
+                let draft = if dirty {
+                    buffer_text.map(str::to_owned)
+                } else {
+                    None
+                };
+                let descriptor = match editor_doc {
+                    Some((Some(path), _)) => ClosedTabDescriptor::File(path.to_path_buf()),
+                    Some((None, number)) => ClosedTabDescriptor::Scratch { number },
+                    None => ClosedTabDescriptor::File(PathBuf::new()),
+                };
+                (descriptor, draft)
+            }
+            Resource::Media { path, state } => (
+                ClosedTabDescriptor::Media {
+                    path: path.clone(),
+                    state: state.clone(),
+                },
+                None,
+            ),
+            Resource::Directory(p) => (ClosedTabDescriptor::Directory(p.clone()), None),
+            Resource::File(p) => (ClosedTabDescriptor::File(p.clone()), None),
+            Resource::Browser(url) => (ClosedTabDescriptor::Browser(url.clone()), None),
+            Resource::Terminal(p) => (ClosedTabDescriptor::Terminal(p.clone()), None),
+        };
+        let mut entry = ClosedTab { descriptor, draft };
+        entry.enforce_draft_cap();
+        entry
+    }
+
+    /// Activate the tab at 1-based `position` in the active pane (`9` jumps to
+    /// the last tab). Returns the activated tab id if in range.
+    pub fn jump_to_tab(&mut self, position: usize) -> Option<Id> {
+        let tabs = &self.layout.pane(self.active).tabs;
+        let target = match position {
+            0 => None,
+            9 => tabs.last().copied(),
+            n => tabs.get(n - 1).copied(),
+        }?;
+        self.activate(self.active, target);
+        Some(target)
+    }
+
+    /// Step to the next or previous tab in the active pane, wrapping around.
+    pub fn cycle_tab(&mut self, forward: bool) -> Option<Id> {
+        let pane = self.layout.pane(self.active);
+        let len = pane.tabs.len();
+        if len < 2 {
+            return None;
+        }
+        let current = pane.tabs.iter().position(|&id| id == pane.active)?;
+        let next = if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        };
+        let target = pane.tabs[next];
+        self.activate(self.active, target);
+        Some(target)
+    }
+
+    /// Activate `pane` (keeping its own active tab) if it exists in the layout.
+    pub fn focus_pane(&mut self, pane: Id) -> bool {
+        if !self.layout.panes().iter().any(|p| p.id == pane) {
+            return false;
+        }
+        let tab = self.layout.pane(pane).active;
+        self.activate(pane, tab);
+        true
+    }
+
     pub fn alloc(&mut self) -> Id {
         let id = self.next;
         self.next += 1;
@@ -1095,7 +1417,7 @@ mod tests {
     #[test]
     fn closed_stack_pushes_orders_evicts_and_isolates_per_window() {
         let mut a = Session::default();
-        let mut b = Session::default();
+        let b = Session::default();
         let entry = |descriptor: ClosedTabDescriptor| ClosedTab {
             descriptor,
             draft: None,
@@ -1225,6 +1547,91 @@ mod tests {
         let fresh = s.alloc_scratch();
         assert!(s.docs[&fresh].number > 2);
         assert_eq!(s.docs[&fresh].recovery, None);
+    }
+
+    #[test]
+    fn session_transitions_round_trip() {
+        let mut session = Session::default();
+        let mut zen = ZenSidebar::default();
+
+        // Sidebar visibility & clamping.
+        assert!(!session.explorer());
+        assert!(session.toggle_explorer());
+        assert!(session.toggle_inspector());
+        session.set_sidebar_width(true, 10.);
+        assert_eq!(session.left(), Session::SIDEBAR_MIN_WIDTH);
+        session.set_sidebar_width(false, 999.);
+        assert_eq!(session.right(), Session::SIDEBAR_MAX_WIDTH);
+
+        // Zen enter/exit restores exact pre-Zen visibility.
+        session.enter_zen(&mut zen);
+        assert!(zen.is_on());
+        assert!(!session.explorer());
+        assert!(!session.inspector());
+        session.exit_zen(&mut zen);
+        assert!(!zen.is_on());
+        assert!(session.explorer());
+        assert!(session.inspector());
+
+        // Rename updates both docs and media tabs under a directory prefix.
+        let doc = session.create_document(PathBuf::from("/root/old/note.md"));
+        let md_tab = session.insert_tab(Resource::Editor(doc), false);
+        let img_tab = session.insert_tab(
+            Resource::Media {
+                path: PathBuf::from("/root/old/pic.png"),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            false,
+        );
+        let updates = session.rename_path(Path::new("/root/old"), Path::new("/root/new"));
+        assert_eq!(
+            session.doc(doc).and_then(|d| d.path.as_deref()),
+            Some(Path::new("/root/new/note.md"))
+        );
+        assert_eq!(updates, vec![(img_tab, PathBuf::from("/root/new/pic.png"))]);
+
+        // Markdown swap preserves tab identity and document ID round-trip.
+        assert_eq!(
+            session.swap_markdown_tab(md_tab, true),
+            Some(Resource::Media {
+                path: PathBuf::from("/root/new/note.md"),
+                state: MediaState::Markdown {},
+            })
+        );
+        assert_eq!(
+            session.swap_markdown_tab(md_tab, false),
+            Some(Resource::Editor(doc))
+        );
+
+        // JSON tree open deduplicates by path and clears preview.
+        let json_path = PathBuf::from("/root/data.json");
+        let (tree_id, reactivated, _) = session.open_json_tree(json_path.clone());
+        assert!(!reactivated);
+        let (tree_again, reactivated_again, _) = session.open_json_tree(json_path);
+        assert!(reactivated_again);
+        assert_eq!(tree_id, tree_again);
+
+        // Closed-tab bijection preserves Directory descriptor.
+        let dir_entry = Session::closed_entry_for(
+            &Resource::Directory(PathBuf::from("/root/folder")),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            dir_entry.descriptor,
+            ClosedTabDescriptor::Directory(PathBuf::from("/root/folder"))
+        );
+
+        // Tab jump (1-based & 9 = last) and cycle wrap.
+        let (t2, _) = session.append_to_active(Resource::Browser("https://a".into()), false);
+        let (t3, _) = session.append_to_active(Resource::Terminal(PathBuf::from("/tmp")), false);
+        assert_eq!(session.jump_to_tab(1), Some(2));
+        assert_eq!(session.jump_to_tab(9), Some(t3));
+        assert_eq!(session.cycle_tab(true), Some(2));
+        assert_eq!(session.cycle_tab(false), Some(t3));
+        assert_eq!(session.jump_to_tab(0), None);
+        let _ = t2;
     }
 
     #[test]
