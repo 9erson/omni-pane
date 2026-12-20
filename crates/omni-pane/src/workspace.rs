@@ -325,7 +325,7 @@ impl Workspace {
         // Both creation branches are user-initiated folder opens and
         // record.
         self.state.record_recent(&path);
-        if self.scratch_tab(active) {
+        if self.scratch_tab(active, cx) {
             let id = self.insert(Resource::Directory(path), false);
             let verdict = self.state.replace_tab(active, id);
             self.views.remove(&active);
@@ -339,14 +339,14 @@ impl Workspace {
     }
 
     /// An empty, unmodified, unpinned scratch editor shown by exactly one tab.
-    fn scratch_tab(&self, id: Id) -> bool {
+    fn scratch_tab(&self, id: Id, cx: &App) -> bool {
         matches!(&self.state.tabs()[&id], Tab {
             resource: Resource::Editor(doc),
             pinned: false,
             ..
         } if self.state.docs()[doc].path.is_none()
             && self.state.docs()[doc].recovery.as_ref().is_none_or(|(text, _)| text.is_empty())
-            && !self.dirty(id)
+            && !self.dirty(id, cx)
             && self.state.tabs().values().filter(|tab| tab.resource == Resource::Editor(*doc)).count() == 1)
     }
 
@@ -408,7 +408,7 @@ impl Workspace {
         let current = self.state.current();
         // The emptiness judgment (live buffer inspection) stays in the
         // shell; the replacement itself is shared model removal semantics.
-        let replace = !preview && self.scratch_tab(current);
+        let replace = !preview && self.scratch_tab(current, cx);
         if replace {
             // Drop the replaced scratch's view alongside the model swap.
             self.views.remove(&current);
@@ -692,7 +692,7 @@ impl Workspace {
             .filter(|t| t.resource == self.state.tabs()[&id].resource)
             .count()
             == 1;
-        let dirty = last && self.dirty(id);
+        let dirty = last && self.dirty(id, cx);
         let busy = self.views.get(&id).is_some_and(|v| v.is_busy(cx));
         if dirty || busy {
             let options = if dirty {
@@ -760,7 +760,7 @@ impl Workspace {
             .get(&id)
             .and_then(|v| v.live_resource(cx))
             .unwrap_or_else(|| tab.resource.clone());
-        let dirty = self.dirty(id);
+        let dirty = self.dirty(id, cx);
         let editor_doc = match &resource {
             Resource::Editor(doc) => {
                 let document = &self.state.docs()[doc];
@@ -830,12 +830,20 @@ impl Workspace {
     pub(super) fn close_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.persist(cx);
         let busy = self.views.values().any(|v| v.is_busy(cx));
-        let dirty = self.state.tabs().keys().any(|&i| self.dirty(i));
+        let dirty_viewer = self.state.tabs().keys().any(|&i| {
+            !matches!(self.state.tabs()[&i].resource, Resource::Editor(_)) && self.dirty(i, cx)
+        });
+        let dirty = self.state.tabs().keys().any(|&i| self.dirty(i, cx));
         if dirty || busy {
+            let detail = if dirty_viewer {
+                "Unsaved text will be recovered at next launch. Unsaved DOCX, spreadsheet, or audio edits will be discarded. Running terminals will stop."
+            } else {
+                "Unsaved text will be recovered at next launch. Running terminals will stop."
+            };
             let response = w.prompt(
                 PromptLevel::Warning,
                 "Close this window?",
-                Some("Unsaved text will be recovered at next launch. Running terminals will stop."),
+                Some(detail),
                 &["Close", "Cancel"],
                 cx,
             );

@@ -636,7 +636,7 @@ impl SheetView {
                 cx.notify();
             }
             SheetCommand::SaveEdits => {
-                self.save_edits(cx);
+                self.save_edits(cx).detach();
             }
             SheetCommand::ZoomIn => {
                 let current = self.zoom_scale();
@@ -686,15 +686,22 @@ impl SheetView {
         }
     }
 
-    fn save_edits(&mut self, cx: &mut Context<Self>) {
+    pub fn is_dirty(&self) -> bool {
+        self.edits.is_dirty()
+    }
+
+    pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
         let Some(loaded) = self.loaded.as_ref() else {
-            return;
+            return gpui::Task::ready(Ok(()));
         };
+        let path = self.path.clone();
+        let expected = self.watch.observed();
+        let snapshot = self.edits.clone();
         let sheet_name = loaded
             .sheet_names
             .get(self.sheet as usize)
-            .map(String::as_str)
-            .unwrap_or("Sheet1");
+            .cloned()
+            .unwrap_or_else(|| "Sheet1".into());
         let rows: Vec<Vec<String>> = loaded
             .grid
             .iter()
@@ -706,22 +713,36 @@ impl SheetView {
                     .collect()
             })
             .collect();
-        match save_sheet_atomic(&self.path, sheet_name, &rows) {
-            Ok(()) => {
-                self.edits.clear_dirty();
-                self.save_status = Some("Saved".into());
-            }
-            Err(err) => {
-                omni_core::observability::error(
-                    "omni_pane::xlsx",
-                    "save_error",
-                    format!("Failed to save spreadsheet: {err}"),
-                    Some(serde_json::json!({ "path": self.path.display().to_string() })),
-                );
-                self.save_status = Some(format!("Save failed: {err}"));
-            }
-        }
-        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            crate::file_watch::check_save_conflict(&path, expected)?;
+            save_sheet_atomic(&path, &sheet_name, &rows).map_err(|err| format!("{err}"))?;
+            Ok::<_, String>(crate::file_watch::Stamp::read(&path))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |this, cx| match &result {
+                Ok(stamp) => {
+                    this.watch.observe(*stamp);
+                    this.file_size = stamp.len;
+                    if this.edits == snapshot {
+                        this.edits.clear_dirty();
+                    }
+                    this.save_status = Some("Saved".into());
+                    cx.notify();
+                }
+                Err(err) => {
+                    omni_core::observability::error(
+                        "omni_pane::xlsx",
+                        "save_error",
+                        format!("Failed to save spreadsheet: {err}"),
+                        Some(serde_json::json!({ "path": this.path.display().to_string() })),
+                    );
+                    this.save_status = Some(format!("Save failed: {err}"));
+                    cx.notify();
+                }
+            });
+            result.map(|_| ())
+        })
     }
 }
 
@@ -1279,6 +1300,12 @@ impl crate::file_watch::Watched for SheetView {
         &mut self.watch
     }
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.edits.is_dirty() {
+            self.save_status =
+                Some("File changed on disk — save or discard edits before reloading".into());
+            cx.notify();
+            return;
+        }
         self.reload(w, cx);
     }
 }
@@ -1477,7 +1504,9 @@ impl Render for SheetView {
                     Button::new("sheet-save-file")
                         .label("Save")
                         .xsmall()
-                        .on_click(cx.listener(|this, _, _, cx| this.save_edits(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_edits(cx).detach();
+                        })),
                 )
                 .child(
                     Button::new("sheet-done-edit")

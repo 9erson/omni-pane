@@ -427,6 +427,42 @@ impl TabView {
         }
     }
 
+    pub(super) fn is_dirty(&self, cx: &App) -> bool {
+        match self {
+            Self::Doc(view) => view.read(cx).is_dirty(cx),
+            Self::Sheet(view) => view.read(cx).is_dirty(),
+            Self::Audio(view) => view.read(cx).is_dirty(),
+            Self::Editor(_)
+            | Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
+            | Self::Error(_) => false,
+        }
+    }
+
+    pub(super) fn save_edits(&self, cx: &mut App) -> Option<gpui::Task<Result<(), String>>> {
+        match self {
+            Self::Doc(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
+            Self::Sheet(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
+            Self::Audio(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
+            Self::Editor(_)
+            | Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
+            | Self::Error(_) => None,
+        }
+    }
+
     pub(super) fn is_busy(&self, cx: &App) -> bool {
         match self {
             Self::Terminal(t) => t.read(cx).busy(),

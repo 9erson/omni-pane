@@ -63,6 +63,22 @@ impl Stamp {
     }
 }
 
+/// Verify `path`'s current disk stamp still matches `expected` before
+/// overwriting it, returning a clear error message on conflict.
+pub fn check_save_conflict(path: &Path, expected: Option<Stamp>) -> Result<(), String> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let current = Stamp::read(path);
+    if current.changed_from(&expected) {
+        return Err(format!(
+            "Cannot save {}: the file changed on disk since it was opened.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The embedded watch state a viewer carries.
 #[derive(Clone, Debug, Default)]
 pub struct FileWatch {
@@ -219,7 +235,7 @@ pub fn short_error(raw: &str, fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::file_watch::{FileWatch, Stamp, short_error};
+    use crate::file_watch::{FileWatch, Stamp, check_save_conflict, short_error};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
@@ -298,6 +314,23 @@ mod tests {
         let mut moved = watch.clone();
         moved.observe(stamp(11));
         assert!(!moved.applies(&PathBuf::from("/tmp/a.txt"), previous));
+    }
+
+    #[test]
+    fn check_save_conflict_detects_changed_disk_stamp() {
+        let dir = std::env::temp_dir().join(format!("omni-save-conflict-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "v1").unwrap();
+        let initial = Stamp::read(&file);
+
+        assert!(check_save_conflict(&file, None).is_ok());
+        assert!(check_save_conflict(&file, Some(initial)).is_ok());
+
+        std::fs::write(&file, "v2-longer").unwrap();
+        assert!(check_save_conflict(&file, Some(initial)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

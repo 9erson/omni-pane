@@ -658,11 +658,19 @@ impl AudioView {
                     }
                 }
             }
+        } else if self.is_dirty() {
+            self.edit_status = Some("Unsaved WAV edits kept in memory".into());
         } else {
             self.reload(window, cx);
         }
         self.editing = !self.editing;
         cx.notify();
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.edit_buffer
+            .as_ref()
+            .is_some_and(omni_core::audio_edit::AudioBuffer::is_dirty)
     }
 
     fn edit_frame_range(&self) -> (usize, usize) {
@@ -675,32 +683,55 @@ impl AudioView {
         (a.min(b), a.max(b))
     }
 
-    fn save_audio_edits(&mut self, cx: &mut Context<Self>) {
-        let Some(buf) = self.edit_buffer.as_mut() else {
-            self.edit_status = Some("Only 16-bit PCM WAV files can be overwritten in place".into());
+    pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        let Some(buf) = self.edit_buffer.as_ref() else {
+            let msg = "Only 16-bit PCM WAV files can be overwritten in place".to_owned();
+            self.edit_status = Some(msg.clone());
             cx.notify();
-            return;
+            return gpui::Task::ready(Err(msg));
         };
-        let tmp = self.path.with_extension("wav.omni-tmp");
-        let bytes = buf.encode_wav_pcm16();
-        let result = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, &self.path));
-        match result {
-            Ok(()) => {
-                buf.clear_dirty();
-                self.edit_status = Some("Saved WAV".into());
-            }
-            Err(err) => {
-                let _ = fs::remove_file(&tmp);
-                omni_core::observability::error(
-                    "omni_pane::audio",
-                    "save_error",
-                    format!("Failed to save WAV: {err}"),
-                    Some(serde_json::json!({ "path": self.path.display().to_string() })),
-                );
-                self.edit_status = Some(format!("Save failed: {err}"));
-            }
-        }
-        cx.notify();
+        let path = self.path.clone();
+        let expected = self.watch.observed();
+        let snapshot = buf.clone();
+        let work = cx.background_executor().spawn(async move {
+            crate::file_watch::check_save_conflict(&path, expected)?;
+            let tmp = path.with_extension("wav.omni-tmp");
+            let bytes = snapshot.encode_wav_pcm16();
+            fs::write(&tmp, bytes)
+                .and_then(|_| fs::rename(&tmp, &path))
+                .map_err(|err| {
+                    let _ = fs::remove_file(&tmp);
+                    format!("{err}")
+                })?;
+            Ok::<_, String>((crate::file_watch::Stamp::read(&path), snapshot))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |this, cx| match &result {
+                Ok((stamp, snapshot)) => {
+                    this.watch.observe(*stamp);
+                    this.file_size = stamp.len;
+                    if let Some(buf) = this.edit_buffer.as_mut()
+                        && buf.samples() == snapshot.samples()
+                    {
+                        buf.clear_dirty();
+                    }
+                    this.edit_status = Some("Saved WAV".into());
+                    cx.notify();
+                }
+                Err(err) => {
+                    omni_core::observability::error(
+                        "omni_pane::audio",
+                        "save_error",
+                        format!("Failed to save WAV: {err}"),
+                        Some(serde_json::json!({ "path": this.path.display().to_string() })),
+                    );
+                    this.edit_status = Some(format!("Save failed: {err}"));
+                    cx.notify();
+                }
+            });
+            result.map(|_| ())
+        })
     }
 
     fn render_edit_mode(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -848,8 +879,9 @@ impl AudioView {
                         })),
                     )
                     .child(
-                        btn("audio-save", "Save WAV")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_audio_edits(cx))),
+                        btn("audio-save", "Save WAV").on_click(cx.listener(|this, _, _, cx| {
+                            this.save_edits(cx).detach();
+                        })),
                     )
                     .child(
                         btn("audio-play-mode", "Play Mode")
@@ -1538,6 +1570,12 @@ impl crate::file_watch::Watched for AudioView {
         &mut self.watch
     }
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.is_dirty() {
+            self.edit_status =
+                Some("File changed on disk — save or discard edits before reloading".into());
+            cx.notify();
+            return;
+        }
         self.reload(w, cx);
     }
 }

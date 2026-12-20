@@ -50,7 +50,7 @@ impl Workspace {
 
     fn tab_visual(&self, id: Id, cx: &App) -> (IconName, String, bool, bool) {
         let title = self.title(id, cx);
-        let dirty = self.dirty(id);
+        let dirty = self.dirty(id, cx);
         let pinned = self.state.tabs()[&id].pinned;
         let icon = match &self.state.tabs()[&id].resource {
             _ if let Some(icon) = self.views.get(&id).and_then(|v| v.tab_icon_override()) => icon,

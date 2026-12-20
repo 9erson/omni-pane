@@ -189,19 +189,18 @@ impl Workspace {
         self.changed(cx);
     }
 
-    pub(super) fn dirty(&self, tab: Id) -> bool {
-        let Some(Tab {
-            resource: Resource::Editor(doc),
-            ..
-        }) = self.state.tab(tab)
-        else {
+    pub(super) fn dirty(&self, tab: Id, cx: &App) -> bool {
+        let Some(entry) = self.state.tab(tab) else {
             return false;
         };
+        let Resource::Editor(doc) = entry.resource else {
+            return self.views.get(&tab).is_some_and(|v| v.is_dirty(cx));
+        };
         self.buffers
-            .get(*doc)
+            .get(doc)
             .map(Buffer::is_close_dirty)
             .unwrap_or_else(|| {
-                self.state.docs()[doc]
+                self.state.docs()[&doc]
                     .recovery
                     .as_ref()
                     .is_some_and(|(text, saved)| text != saved)
@@ -216,14 +215,34 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Tab {
-            resource: Resource::Editor(doc),
-            ..
-        }) = self.state.tab(tab)
-        else {
+        let Some(entry) = self.state.tab(tab) else {
             return;
         };
-        let doc = *doc;
+        let doc = match entry.resource {
+            Resource::Editor(doc) => doc,
+            _ => {
+                if !save_as && let Some(task) = self.views.get(&tab).and_then(|v| v.save_edits(cx))
+                {
+                    cx.spawn_in(w, async move |weak, cx| {
+                        let result = task.await;
+                        let _ = weak.update_in(cx, |this, w, cx| match result {
+                            Ok(()) => {
+                                if close && this.state.tab(tab).is_some() {
+                                    this.finish_close(tab, w, cx);
+                                } else {
+                                    this.changed(cx);
+                                }
+                            }
+                            Err(error) => {
+                                this.report_toast(error, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                return;
+            }
+        };
         let path = self.state.docs()[&doc].path.clone();
         if save_as || path.is_none() {
             let directory = path

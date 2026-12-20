@@ -966,6 +966,8 @@ pub struct DocxView {
     editing: bool,
     editor: gpui::Entity<gpui_component::input::InputState>,
     edit_loaded: bool,
+    edit_baseline: Option<String>,
+    _editor_sub: gpui::Subscription,
     save_status: Option<String>,
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
 }
@@ -981,6 +983,11 @@ impl DocxView {
         let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let editor =
             cx.new(|cx| gpui_component::input::InputState::new(window, cx).multi_line(true));
+        let _editor_sub = cx.subscribe(&editor, |_, _, event, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let mut this = Self {
             path,
             zoom,
@@ -994,6 +1001,8 @@ impl DocxView {
             editing: false,
             editor,
             edit_loaded: false,
+            edit_baseline: None,
+            _editor_sub,
             save_status: None,
             open_url,
         };
@@ -1080,10 +1089,17 @@ impl DocxView {
         cx.notify();
     }
 
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.edit_baseline
+            .as_deref()
+            .is_some_and(|baseline| self.editor.read(cx).value().as_ref() != baseline)
+    }
+
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editing && !self.edit_loaded {
             match crate::docx_edit::extract_docx_text(&self.path) {
                 Ok(text) => {
+                    self.edit_baseline = Some(text.clone());
                     self.editor.update(cx, |input, cx| {
                         input.set_value(text, window, cx);
                     });
@@ -1097,28 +1113,49 @@ impl DocxView {
         }
         self.editing = !self.editing;
         if !self.editing {
-            self.reload(window, cx);
+            if self.is_dirty(cx) {
+                self.save_status = Some("Unsaved changes kept in edit buffer".into());
+            } else {
+                self.reload(window, cx);
+            }
         }
         cx.notify();
     }
 
-    pub fn save_edits(&mut self, cx: &mut Context<Self>) {
+    pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        let path = self.path.clone();
+        let expected = self.watch.observed();
         let text = self.editor.read(cx).value().to_string();
-        match crate::docx_edit::save_docx_atomic(&self.path, &text) {
-            Ok(()) => {
-                self.save_status = Some("Saved".into());
-            }
-            Err(err) => {
-                omni_core::observability::error(
-                    "omni_pane::docx",
-                    "save_error",
-                    format!("Failed to save docx: {err}"),
-                    Some(serde_json::json!({ "path": self.path.display().to_string() })),
-                );
-                self.save_status = Some(format!("Save failed: {err}"));
-            }
-        }
-        cx.notify();
+        let text_for_write = text.clone();
+        let work = cx.background_executor().spawn(async move {
+            crate::file_watch::check_save_conflict(&path, expected)?;
+            crate::docx_edit::save_docx_atomic(&path, &text_for_write)
+                .map_err(|err| format!("{err}"))?;
+            Ok::<_, String>(crate::file_watch::Stamp::read(&path))
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |this, cx| match &result {
+                Ok(stamp) => {
+                    this.watch.observe(*stamp);
+                    this.file_size = stamp.len;
+                    this.edit_baseline = Some(text);
+                    this.save_status = Some("Saved".into());
+                    cx.notify();
+                }
+                Err(err) => {
+                    omni_core::observability::error(
+                        "omni_pane::docx",
+                        "save_error",
+                        format!("Failed to save docx: {err}"),
+                        Some(serde_json::json!({ "path": this.path.display().to_string() })),
+                    );
+                    this.save_status = Some(format!("Save failed: {err}"));
+                    cx.notify();
+                }
+            });
+            result.map(|_| ())
+        })
     }
 
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
@@ -1486,6 +1523,12 @@ impl crate::file_watch::Watched for DocxView {
         &mut self.watch
     }
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.is_dirty(cx) {
+            self.save_status =
+                Some("File changed on disk — save or discard edits before reloading".into());
+            cx.notify();
+            return;
+        }
         self.reload(w, cx);
     }
 }
@@ -1530,7 +1573,9 @@ impl Render for DocxView {
                                 .border_color(cx.theme().border)
                                 .cursor_pointer()
                                 .child("Save")
-                                .on_click(cx.listener(|this, _, _, cx| this.save_edits(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_edits(cx).detach();
+                                })),
                         )
                         .child(
                             div()
@@ -1663,7 +1708,9 @@ impl Render for DocxView {
                 if is_editing {
                     menu = menu.item(PopupMenuItem::new("Save Document").on_click(
                         move |_, _, cx| {
-                            let _ = weak_save.update(cx, |this, cx| this.save_edits(cx));
+                            let _ = weak_save.update(cx, |this, cx| {
+                                this.save_edits(cx).detach();
+                            });
                         },
                     ));
                 }
