@@ -755,12 +755,19 @@ impl Workspace {
         self.focus_current(w, cx);
     }
 
-    /// Sort Lines: the whole buffer when nothing is selected, else the
-    /// selected lines expanded to whole-line bounds. The rewrite rides the
-    /// shared single-undo path; a transform equal to the input leaves the
-    /// buffer untouched; a missing buffer (oversized or unmaterialized) is
-    /// skipped with a transient note. Inert outside editors.
-    pub(super) fn sort_lines(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    /// Every text transform rides this path: resolve the active editor's
+    /// buffer and selection (UTF-16 offsets converted to bytes), apply the
+    /// pure transform, and land the result through the shared single-undo
+    /// rewrite. Inert outside editors; a no-op transform costs nothing; a
+    /// missing buffer (oversized or unmaterialized) is skipped with a
+    /// transient note; a strict failure reports its reason transiently.
+    pub(super) fn apply_transform(
+        &mut self,
+        success: &'static str,
+        transform: impl Fn(&str, Option<(usize, usize)>) -> Result<String, omni_core::TransformError>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use gpui::EntityInputHandler;
         let current = self.state.current();
         let Some(Resource::Editor(doc)) = self.state.tabs.get(&current).map(|t| t.resource.clone())
@@ -791,13 +798,19 @@ impl Workspace {
         } else {
             None
         };
-        let transformed = omni_core::transforms::sort_lines(&text, range);
+        let transformed = match transform(&text, range) {
+            Ok(transformed) => transformed,
+            Err(error) => {
+                self.report_toast(format!("Cannot {success}: {error}"), cx);
+                return;
+            }
+        };
         if transformed == text {
             // No-op transform: no undo entry, no dirty state.
             return;
         }
         self.rewrite_editor_buffer(doc, transformed, w, cx);
-        self.report_toast("Lines sorted", cx);
+        self.report_toast(success, cx);
     }
 
     /// The JSON gate languages for `doc`: the pathed derivation, except

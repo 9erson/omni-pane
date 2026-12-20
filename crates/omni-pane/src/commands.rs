@@ -53,6 +53,13 @@ pub(super) enum Command {
     /// Palette-only text transform: sort the whole buffer or the selected
     /// whole lines ascending.
     SortLines,
+    DeduplicateLines,
+    TrimTrailingWhitespace,
+    Base64Encode,
+    Base64Decode,
+    UrlEncode,
+    UrlDecode,
+    ConvertTimestamp,
     Close,
     Pin,
     /// Window-scoped Zen focus toggle (render-time collapse).
@@ -646,7 +653,51 @@ impl Workspace {
                 }
             }
             Command::ReopenClosedTab => self.reopen_closed(w, cx),
-            Command::SortLines => self.sort_lines(w, cx),
+            Command::SortLines => self.apply_transform(
+                "Lines sorted",
+                |text, range| Ok(omni_core::transforms::sort_lines(text, range)),
+                w,
+                cx,
+            ),
+            Command::DeduplicateLines => self.apply_transform(
+                "Duplicates removed",
+                |text, range| Ok(omni_core::transforms::deduplicate_lines(text, range)),
+                w,
+                cx,
+            ),
+            Command::TrimTrailingWhitespace => self.apply_transform(
+                "Trailing whitespace trimmed",
+                |text, range| Ok(omni_core::transforms::trim_trailing_whitespace(text, range)),
+                w,
+                cx,
+            ),
+            Command::Base64Encode => self.apply_transform(
+                "Base64 encoded",
+                |text, range| Ok(omni_core::transforms::base64_encode(text, range)),
+                w,
+                cx,
+            ),
+            Command::Base64Decode => self.apply_transform(
+                "Base64 decoded",
+                omni_core::transforms::base64_decode,
+                w,
+                cx,
+            ),
+            Command::UrlEncode => self.apply_transform(
+                "URL encoded",
+                |text, range| Ok(omni_core::transforms::url_encode(text, range)),
+                w,
+                cx,
+            ),
+            Command::UrlDecode => {
+                self.apply_transform("URL decoded", omni_core::transforms::url_decode, w, cx)
+            }
+            Command::ConvertTimestamp => self.apply_transform(
+                "Timestamp converted",
+                omni_core::transforms::convert_timestamp,
+                w,
+                cx,
+            ),
             Command::SwapPanes => {
                 // Whole sibling subtrees exchange; the pane keeps its
                 // active tab, so focus rides along. No sibling → silent.
@@ -1730,7 +1781,14 @@ fn palette_command_applies(
         Command::ShowJsonTree => {
             json_command_applies(active, pathed_json_language.unwrap_or("text"))
         }
-        Command::SortLines => {
+        Command::SortLines
+        | Command::DeduplicateLines
+        | Command::TrimTrailingWhitespace
+        | Command::Base64Encode
+        | Command::Base64Decode
+        | Command::UrlEncode
+        | Command::UrlDecode
+        | Command::ConvertTimestamp => {
             matches!(
                 active,
                 Some(Tab {
@@ -2051,6 +2109,58 @@ mod tests {
             resource,
             pinned: false,
             preview: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn remaining_transforms_are_palette_only_and_editor_gated() {
+        let editor = Tab {
+            resource: Resource::Editor(7),
+            pinned: false,
+            preview: false,
+        };
+        let terminal = Tab {
+            resource: Resource::Terminal(PathBuf::from("/tmp")),
+            pinned: false,
+            preview: false,
+        };
+        let transforms = [
+            ("deduplicatelines", Command::DeduplicateLines),
+            ("trimtrailing", Command::TrimTrailingWhitespace),
+            ("base64encode", Command::Base64Encode),
+            ("base64decode", Command::Base64Decode),
+            ("urlencode", Command::UrlEncode),
+            ("urldecode", Command::UrlDecode),
+            ("converttimestamp", Command::ConvertTimestamp),
+        ];
+        // Palette fuzz-findable and admitted in editors.
+        for (query, command) in &transforms {
+            assert!(
+                palette_matches(query, &CommandMru::default())
+                    .iter()
+                    .any(|(_, cmd)| *cmd == *command),
+                "palette should match {query}"
+            );
+            assert!(palette_command_applies(
+                Some(&editor),
+                Some("text"),
+                Some("text"),
+                None,
+                command
+            ));
+            // Palette-only: no keybinding invokes them.
+            assert!(!shortcut_defaults().iter().any(|(_, cmd)| *cmd == *command));
+        }
+        // Inert on non-editor surfaces.
+        for (query, command) in &transforms {
+            assert!(!palette_command_applies(
+                Some(&terminal),
+                None,
+                None,
+                None,
+                command
+            ));
+            let _ = query;
         }
     }
 
