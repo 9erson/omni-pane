@@ -955,6 +955,7 @@ const LIST_MARKER_WIDTH: f32 = 26.;
 
 pub struct DocxView {
     path: PathBuf,
+    zoom: omni_core::ZoomState,
     focus: FocusHandle,
     doc: Option<Arc<DocxDocument>>,
     images: Vec<Arc<gpui::RenderImage>>,
@@ -976,6 +977,7 @@ fn format_file_size(bytes: u64) -> String {
 impl DocxView {
     pub fn new(
         path: PathBuf,
+        zoom: omni_core::ZoomState,
         open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -985,6 +987,7 @@ impl DocxView {
             cx.new(|cx| gpui_component::input::InputState::new(window, cx).multi_line(true));
         let mut this = Self {
             path,
+            zoom,
             focus: cx.focus_handle(),
             doc: None,
             images: Vec::new(),
@@ -1021,8 +1024,64 @@ impl DocxView {
     pub fn resource(&self) -> Resource {
         Resource::Media {
             path: self.path.clone(),
-            state: MediaState::Doc {},
+            state: MediaState::Doc { zoom: self.zoom },
         }
+    }
+
+    fn zoom_scale(&self) -> f64 {
+        self.zoom.scale.unwrap_or(1.0).clamp(0.5, 3.0)
+    }
+
+    pub(crate) fn apply_doc_command(
+        &mut self,
+        cmd: crate::viewer_commands::DocCommand,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::viewer_commands::DocCommand;
+        match cmd {
+            DocCommand::ZoomIn => {
+                let current = self.zoom_scale();
+                self.zoom.zoom_in(current);
+                self.zoom.set_scale(self.zoom_scale());
+                cx.notify();
+            }
+            DocCommand::ZoomOut => {
+                let current = self.zoom_scale();
+                self.zoom.zoom_out(current);
+                self.zoom.set_scale(self.zoom_scale());
+                cx.notify();
+            }
+            DocCommand::ZoomActual => {
+                self.zoom.set_actual_size();
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_scroll_wheel(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.modifiers.platform && !event.modifiers.control {
+            return;
+        }
+        let factor = match event.delta {
+            gpui::ScrollDelta::Lines(lines) => {
+                omni_core::viewer::zoom_factor_from_scroll(true, lines.y as f64)
+            }
+            gpui::ScrollDelta::Pixels(pixels) => {
+                omni_core::viewer::zoom_factor_from_scroll(false, f64::from(pixels.y))
+            }
+        };
+        let Some(factor) = factor else {
+            return;
+        };
+        let next = (self.zoom_scale() * factor).clamp(0.5, 3.0);
+        self.zoom.set_scale(next);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1601,11 +1660,13 @@ impl Render for DocxView {
 
         let surface = div()
             .id("docx-viewer-surface")
-            .key_context("DocViewer")
+            .key_context(crate::command_registry::KEY_CTX_DOC)
             .track_focus(&self.focus)
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().background)
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .text_size(px(BODY_SIZE * self.zoom_scale() as f32))
             .child(content);
 
         div()

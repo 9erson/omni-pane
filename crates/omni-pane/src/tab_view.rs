@@ -132,11 +132,12 @@ impl TabView {
     pub(super) fn sheet(
         path: PathBuf,
         sheet: u32,
+        zoom: ZoomState,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
         let on_command = command_callback(cx.weak_entity());
-        let view = cx.new(|cx| SheetView::new(path, sheet, on_command, w, cx));
+        let view = cx.new(|cx| SheetView::new(path, sheet, zoom, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Sheet(view)
     }
@@ -154,9 +155,14 @@ impl TabView {
         Self::Audio(view)
     }
 
-    pub(super) fn doc(path: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    pub(super) fn doc(
+        path: PathBuf,
+        zoom: ZoomState,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
         let open_url = browser_opener(cx.weak_entity());
-        let view = cx.new(|cx| DocxView::new(path, open_url, w, cx));
+        let view = cx.new(|cx| DocxView::new(path, zoom, open_url, w, cx));
         observe_changed(&view, cx);
         Self::Doc(view)
     }
@@ -189,11 +195,11 @@ impl TabView {
         match state {
             MediaState::Image { zoom } => Self::image(path, zoom, w, cx),
             MediaState::Pdf { zoom, page } => Self::pdf(path, zoom, page, w, cx),
-            MediaState::Sheet { sheet } => Self::sheet(path, sheet, w, cx),
+            MediaState::Sheet { sheet, zoom } => Self::sheet(path, sheet, zoom, w, cx),
             MediaState::Audio { position_ms, speed } => {
                 Self::audio(path, position_ms, speed, w, cx)
             }
-            MediaState::Doc {} => Self::doc(path, w, cx),
+            MediaState::Doc { zoom } => Self::doc(path, zoom, w, cx),
             MediaState::Markdown {} => Self::markdown(path, w, cx),
             MediaState::Json {} => Self::json_tree(path, w, cx),
         }
@@ -594,8 +600,16 @@ impl TabView {
                     false
                 }
             }
+            Self::Doc(view) => {
+                if let ViewerCommand::Doc(doc) = cmd {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_doc_command(doc, cx));
+                    true
+                } else {
+                    false
+                }
+            }
             Self::Large(_)
-            | Self::Doc(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
             | Self::Editor(_)

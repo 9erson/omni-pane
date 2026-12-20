@@ -424,6 +424,7 @@ impl UniformListDecoration for VisibilityTracker {
 pub struct SheetView {
     path: PathBuf,
     sheet: u32,
+    zoom: omni_core::ZoomState,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     viewport_bounds: Bounds<Pixels>,
@@ -447,6 +448,7 @@ impl SheetView {
     pub fn new(
         path: PathBuf,
         sheet: u32,
+        zoom: omni_core::ZoomState,
         on_command: Arc<dyn Fn(Command, &mut Window, &mut App)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -456,6 +458,7 @@ impl SheetView {
         let mut this = Self {
             path,
             sheet,
+            zoom,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             viewport_bounds: Bounds::default(),
@@ -489,8 +492,41 @@ impl SheetView {
     pub fn resource(&self) -> Resource {
         Resource::Media {
             path: self.path.clone(),
-            state: MediaState::Sheet { sheet: self.sheet },
+            state: MediaState::Sheet {
+                sheet: self.sheet,
+                zoom: self.zoom,
+            },
         }
+    }
+
+    fn zoom_scale(&self) -> f64 {
+        self.zoom.scale.unwrap_or(1.0).clamp(0.5, 3.0)
+    }
+
+    fn on_scroll_wheel(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.modifiers.platform && !event.modifiers.control {
+            return;
+        }
+        let factor = match event.delta {
+            gpui::ScrollDelta::Lines(lines) => {
+                omni_core::viewer::zoom_factor_from_scroll(true, lines.y as f64)
+            }
+            gpui::ScrollDelta::Pixels(pixels) => {
+                omni_core::viewer::zoom_factor_from_scroll(false, f64::from(pixels.y))
+            }
+        };
+        let Some(factor) = factor else {
+            return;
+        };
+        let next = (self.zoom_scale() * factor).clamp(0.5, 3.0);
+        self.zoom.set_scale(next);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
@@ -578,6 +614,22 @@ impl SheetView {
             }
             SheetCommand::SaveEdits => {
                 self.save_edits(cx);
+            }
+            SheetCommand::ZoomIn => {
+                let current = self.zoom_scale();
+                self.zoom.zoom_in(current);
+                self.zoom.set_scale(self.zoom_scale());
+                cx.notify();
+            }
+            SheetCommand::ZoomOut => {
+                let current = self.zoom_scale();
+                self.zoom.zoom_out(current);
+                self.zoom.set_scale(self.zoom_scale());
+                cx.notify();
+            }
+            SheetCommand::ZoomActual => {
+                self.zoom.set_actual_size();
+                cx.notify();
             }
         }
     }
@@ -1122,7 +1174,7 @@ impl SheetView {
                     .px_2()
                     .flex()
                     .items_center()
-                    .text_size(px(12.))
+                    .text_size(px(12. * self.zoom_scale() as f32))
                     .when(active, |el| {
                         el.bg(cx.theme().background)
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1424,6 +1476,7 @@ impl Render for SheetView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .children(edit_bar)
             .child(div().flex_1().min_h_0().relative().child(content));
 

@@ -41,6 +41,17 @@ pub(crate) enum SheetCommand {
     ClearSelection,
     ToggleEdit,
     SaveEdits,
+    ZoomIn,
+    ZoomOut,
+    ZoomActual,
+}
+
+/// Word document viewer verbs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum DocCommand {
+    ZoomIn,
+    ZoomOut,
+    ZoomActual,
 }
 
 /// Audio player verbs.
@@ -61,6 +72,7 @@ pub(crate) enum ViewerCommand {
     Pdf(PdfCommand),
     Sheet(SheetCommand),
     Audio(AudioCommand),
+    Doc(DocCommand),
 }
 
 impl ViewerCommand {
@@ -71,6 +83,7 @@ impl ViewerCommand {
             Self::Pdf(_) => omni_core::ViewerKind::Pdf,
             Self::Sheet(_) => omni_core::ViewerKind::Sheet,
             Self::Audio(_) => omni_core::ViewerKind::Audio,
+            Self::Doc(_) => omni_core::ViewerKind::Doc,
         }
     }
 }
@@ -118,7 +131,13 @@ mod tests {
             zoom: Default::default(),
             page: 0,
         });
-        let sheet = media(MediaState::Sheet { sheet: 0 });
+        let sheet = media(MediaState::Sheet {
+            sheet: 0,
+            zoom: Default::default(),
+        });
+        let doc = media(MediaState::Doc {
+            zoom: Default::default(),
+        });
         let audio = media(MediaState::Audio {
             position_ms: 0,
             speed: 1.0,
@@ -146,9 +165,20 @@ mod tests {
             ViewerCommand::Sheet(SheetCommand::MoveSelection(-1, 0)),
             ViewerCommand::Sheet(SheetCommand::ExtendSelection(0, 1)),
             ViewerCommand::Sheet(SheetCommand::ClearSelection),
+            ViewerCommand::Sheet(SheetCommand::ZoomIn),
+            ViewerCommand::Sheet(SheetCommand::ZoomOut),
+            ViewerCommand::Sheet(SheetCommand::ZoomActual),
         ] {
             assert!(viewer_command_applies(sheet.as_ref(), &command));
             assert!(!viewer_command_applies(audio.as_ref(), &command));
+        }
+        for command in [
+            ViewerCommand::Doc(DocCommand::ZoomIn),
+            ViewerCommand::Doc(DocCommand::ZoomOut),
+            ViewerCommand::Doc(DocCommand::ZoomActual),
+        ] {
+            assert!(viewer_command_applies(doc.as_ref(), &command));
+            assert!(!viewer_command_applies(sheet.as_ref(), &command));
         }
         for command in [
             ViewerCommand::Audio(AudioCommand::PlayPause),
