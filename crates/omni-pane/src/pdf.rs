@@ -986,18 +986,45 @@ impl PdfView {
         cx.notify();
     }
 
+    /// Temporary flat-verb compatibility until the contract slice (#67)
+    /// deletes the remaining flat PDF variants; routes into the sub-enum.
     pub fn apply_command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::viewer_commands::PdfCommand;
+        let pdf = match cmd {
+            Command::NextPage => PdfCommand::NextPage,
+            Command::PreviousPage => PdfCommand::PreviousPage,
+            Command::FindInPdf => PdfCommand::OpenFind,
+            Command::FindNext => PdfCommand::FindNext,
+            Command::FindPrevious => PdfCommand::FindPrevious,
+            Command::CloseFind => PdfCommand::CloseFind,
+            _ => return,
+        };
+        self.apply_pdf_command(pdf, window, cx);
+    }
+
+    /// The PDF viewer's own command surface, matched exhaustively over its
+    /// sub-enum — no wildcard fallthrough over foreign viewer verbs.
+    pub fn apply_pdf_command(
+        &mut self,
+        cmd: crate::viewer_commands::PdfCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::viewer_commands::PdfCommand;
         match cmd {
-            Command::ZoomIn | Command::ZoomOut | Command::ZoomFit | Command::ZoomActual => {
+            PdfCommand::ZoomIn
+            | PdfCommand::ZoomOut
+            | PdfCommand::ZoomFit
+            | PdfCommand::ZoomActual => {
                 if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
                     return;
                 }
                 let old_scale = self.current_effective_scale();
                 match cmd {
-                    Command::ZoomIn => self.zoom.zoom_in(old_scale),
-                    Command::ZoomOut => self.zoom.zoom_out(old_scale),
-                    Command::ZoomFit => self.zoom.reset_fit(),
-                    Command::ZoomActual => self.zoom.set_actual_size(),
+                    PdfCommand::ZoomIn => self.zoom.zoom_in(old_scale),
+                    PdfCommand::ZoomOut => self.zoom.zoom_out(old_scale),
+                    PdfCommand::ZoomFit => self.zoom.reset_fit(),
+                    PdfCommand::ZoomActual => self.zoom.set_actual_size(),
                     _ => unreachable!(),
                 }
                 let new_scale = self.current_effective_scale();
@@ -1007,13 +1034,12 @@ impl PdfView {
                 self.reveal_hud(window, cx);
                 cx.notify();
             }
-            Command::NextPage => self.step_page(1, window, cx),
-            Command::PreviousPage => self.step_page(-1, window, cx),
-            Command::FindInPdf => self.open_search(window, cx),
-            Command::FindNext => self.cycle_search(true, cx),
-            Command::FindPrevious => self.cycle_search(false, cx),
-            Command::CloseFind => self.close_search(window, cx),
-            _ => {}
+            PdfCommand::NextPage => self.step_page(1, window, cx),
+            PdfCommand::PreviousPage => self.step_page(-1, window, cx),
+            PdfCommand::OpenFind => self.open_search(window, cx),
+            PdfCommand::FindNext => self.cycle_search(true, cx),
+            PdfCommand::FindPrevious => self.cycle_search(false, cx),
+            PdfCommand::CloseFind => self.close_search(window, cx),
         }
     }
 
@@ -1804,11 +1830,13 @@ impl Render for PdfView {
         let path_for_menu = self.path.clone();
         let context_menu =
             move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
+                use crate::viewer_commands::{PdfCommand, ViewerCommand};
+                let pdf = |c| Command::Viewer(ViewerCommand::Pdf(c));
                 for (label, cmd) in [
-                    ("Zoom In", Command::ZoomIn),
-                    ("Zoom Out", Command::ZoomOut),
-                    ("Zoom to Fit", Command::ZoomFit),
-                    ("Actual Size (100%)", Command::ZoomActual),
+                    ("Zoom In", pdf(PdfCommand::ZoomIn)),
+                    ("Zoom Out", pdf(PdfCommand::ZoomOut)),
+                    ("Zoom to Fit", pdf(PdfCommand::ZoomFit)),
+                    ("Actual Size (100%)", pdf(PdfCommand::ZoomActual)),
                 ] {
                     let run_cb = run_cb.clone();
                     menu = menu.item(
@@ -1822,8 +1850,8 @@ impl Render for PdfView {
                 }
                 menu = menu.separator();
                 for (label, cmd) in [
-                    ("Next Page", Command::NextPage),
-                    ("Previous Page", Command::PreviousPage),
+                    ("Next Page", pdf(PdfCommand::NextPage)),
+                    ("Previous Page", pdf(PdfCommand::PreviousPage)),
                 ] {
                     let run_cb = run_cb.clone();
                     menu = menu.item(

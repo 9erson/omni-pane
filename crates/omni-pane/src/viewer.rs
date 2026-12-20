@@ -927,11 +927,13 @@ impl Render for ImageView {
         let path_for_menu = self.path.clone();
         let context_menu =
             move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
+                use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+                let image = |c| Command::Viewer(ViewerCommand::Image(c));
                 for (label, cmd) in [
-                    ("Zoom In", Command::ZoomIn),
-                    ("Zoom Out", Command::ZoomOut),
-                    ("Zoom to Fit", Command::ZoomFit),
-                    ("Actual Size (100%)", Command::ZoomActual),
+                    ("Zoom In", image(ImageViewCommand::ZoomIn)),
+                    ("Zoom Out", image(ImageViewCommand::ZoomOut)),
+                    ("Zoom to Fit", image(ImageViewCommand::ZoomFit)),
+                    ("Actual Size (100%)", image(ImageViewCommand::ZoomActual)),
                 ] {
                     let run_cb = run_cb.clone();
                     menu = menu.item(
