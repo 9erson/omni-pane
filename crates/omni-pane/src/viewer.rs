@@ -1001,7 +1001,7 @@ impl Render for ImageView {
 
         let container = div()
             .id("image-viewer-surface")
-            .key_context("ImageViewer")
+            .key_context(crate::command_registry::KEY_CTX_IMAGE)
             .track_focus(&self.focus)
             .size_full()
             .relative()

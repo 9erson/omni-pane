@@ -1692,7 +1692,7 @@ impl PdfView {
                 .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
                 .child(
                     div()
-                        .key_context("PdfSearch")
+                        .key_context(crate::command_registry::KEY_CTX_PDF_SEARCH)
                         .w(px(180.))
                         .child(Input::new(&self.search_input).xsmall()),
                 )
@@ -1932,7 +1932,7 @@ impl Render for PdfView {
 
         let surface = div()
             .id("pdf-viewer-surface")
-            .key_context("PdfViewer")
+            .key_context(crate::command_registry::KEY_CTX_PDF)
             .track_focus(&self.focus)
             .size_full()
             .relative()

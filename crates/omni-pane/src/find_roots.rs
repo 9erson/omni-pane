@@ -437,7 +437,7 @@ impl FindRootsPanel {
             crate::commands::Run {
                 command: crate::commands::Command::CloseFindRoots,
             },
-            Some("FindRoots"),
+            Some(crate::command_registry::KEY_CTX_FIND_ROOTS),
         )]
     }
 
@@ -673,7 +673,7 @@ impl FindRootsPanel {
         };
         use gpui_component::{ActiveTheme, input::Input};
         el.w(px(560.))
-            .key_context("FindRoots")
+            .key_context(crate::command_registry::KEY_CTX_FIND_ROOTS)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => {
