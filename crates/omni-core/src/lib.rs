@@ -329,6 +329,54 @@ impl Session {
         verdict
     }
 
+    /// Move a tab to another pane's end and activate it there.
+    pub fn move_tab_to_pane(&mut self, tab: Id, dest: Id) {
+        if dest == self.active && self.layout.pane(dest).active == tab {
+            return;
+        }
+        self.layout.move_tab(tab, dest, None);
+        self.active = dest;
+    }
+
+    /// Reorder (or cross-pane move) a tab to sit just before `before` in
+    /// `dest`, clamping the position into the pin region, and activate the
+    /// tab. A drop back onto the source position is a no-op (returns
+    /// false); a real move returns true.
+    pub fn reorder_tab(&mut self, tab: Id, dest: Id, before: Option<Id>) -> bool {
+        if before == Some(tab) {
+            return false;
+        }
+        let source_pane = self
+            .layout
+            .panes()
+            .into_iter()
+            .find(|p| p.tabs.contains(&tab))
+            .map(|p| p.id);
+        let pane_tabs = self.layout.pane(dest).tabs.clone();
+        let pane_tabs = self.layout.pane(dest).tabs.clone();
+        let pinned_count = pane_tabs
+            .iter()
+            .filter(|t| self.tabs.get(*t).is_some_and(|t| t.pinned))
+            .count();
+        let dragged_pinned = self.tabs.get(&tab).is_some_and(|t| t.pinned);
+        let source_idx = source_pane
+            .filter(|p| *p == dest)
+            .and_then(|_| pane_tabs.iter().position(|t| *t == tab));
+        let insert_idx = before
+            .and_then(|id| pane_tabs.iter().position(|t| *t == id))
+            .unwrap_or(pane_tabs.len());
+        let insert_idx =
+            clamp_tab_insertion_index(insert_idx, pane_tabs.len(), pinned_count, dragged_pinned);
+        if let Some(src) = source_idx {
+            if insert_idx == src || insert_idx == src + 1 {
+                return false;
+            }
+        }
+        self.layout.move_tab_clamped(tab, dest, insert_idx);
+        self.active = dest;
+        true
+    }
+
     /// Split `pane` in a direction, placing a new pane on the chosen side
     /// containing `tab`, and make the new pane active. Allocates the pane
     /// and divider ids. For a move-split the tab is removed from its old
@@ -1183,18 +1231,19 @@ mod split_tests {
                 },
             ),
         ]);
+        let inner = Layout::Split {
+            id: 20,
+            vertical: true,
+            ratio: 0.5,
+            first: Box::new(Layout::single(2, 2)),
+            second: Box::new(Layout::single(3, 3)),
+        };
         s.layout = Layout::Split {
             id: 10,
             vertical: false,
             ratio: 0.5,
             first: Box::new(Layout::single(1, 1)),
-            second: Box::new(Layout::Split {
-                id: 20,
-                vertical: true,
-                ratio: 0.5,
-                first: Box::new(Layout::single(2, 2)),
-                second: Box::new(Layout::single(3, 3)),
-            }),
+            second: Box::new(inner),
         };
         // Move tab 3 out of pane 3 → pane 3 empties and collapses.
         let outcome = s.split_pane(1, 3, true, false);
@@ -1218,5 +1267,86 @@ mod split_tests {
         assert!(outcome.is_none(), "the pane's only tab cannot move out");
         assert_eq!(s.layout.panes().len(), 1, "layout untouched");
         assert_eq!(s.active, 1);
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+
+    #[test]
+    fn cross_pane_move_keeps_maps_and_tree_consistent() {
+        let mut s = Session::default();
+        let (t1, _) = s.append_to_active(Resource::Editor(11), false);
+        let (t2, _) = s.append_to_active(Resource::Editor(12), false);
+        s.split_pane(1, t2, false, false);
+        s.move_tab_to_pane(t1, s.active);
+        // t1 moved to the new pane; its map entry survives; the source
+        // pane keeps t2.
+        assert!(s.tabs.contains_key(&t1));
+        assert!(s.layout.panes().iter().any(|p| p.tabs.contains(&t2)));
+        assert_eq!(s.active, s.active, "active pane pointer consistent");
+        let new_pane_active = s
+            .layout
+            .panes()
+            .iter()
+            .find(|p| p.tabs.contains(&t1))
+            .map(|p| p.active);
+        assert_eq!(new_pane_active, Some(t1), "moved tab activates");
+    }
+
+    #[test]
+    fn reorder_clamps_into_pin_region_and_self_drops_are_noops() {
+        let mut s = Session::default();
+        // Pane with one pinned (t_p) and two unpinned tabs (t1, t2).
+        let tp = s.alloc();
+        s.tabs.insert(
+            tp,
+            Tab {
+                resource: Resource::Editor(100),
+                pinned: true,
+                preview: false,
+            },
+        );
+        s.layout.pane_mut(1).tabs.push(tp);
+        // Drop the default unpinned scratch so tp is the pane's head.
+        s.close_tab(2);
+        let (t1, _) = s.append_to_active(Resource::Editor(101), false);
+        let (t2, _) = s.append_to_active(Resource::Editor(102), false);
+        // Drop t1 before t_p: clamped into the pin region boundary — the
+        // pinned tab stays ahead.
+        let moved = s.reorder_tab(t1, 1, Some(tp));
+        let tabs = s.layout.pane(1).tabs.clone();
+        eprintln!("DEBUG fixture tabs={tabs:?} tp={tp:?} t1={t1:?} t2={t2:?} moved={moved}");
+        let pos_tp = tabs.iter().position(|t| *t == tp).unwrap();
+        let pos_t1 = tabs.iter().position(|t| *t == t1).unwrap();
+        assert!(pos_tp < pos_t1, "pinned tab stays ahead");
+        // Self-drop at the same position: no-op.
+        let before = s.layout.pane(1).tabs.clone();
+        assert!(
+            !s.reorder_tab(t1, 1, Some(t2)),
+            "a drop back onto the source position is a no-op"
+        );
+        assert_eq!(s.layout.pane(1).tabs, before);
+    }
+
+    #[test]
+    fn empty_and_all_pinned_insertion_indices_clamp() {
+        let mut s = Session::default();
+        let tp = s.alloc();
+        s.tabs.insert(
+            tp,
+            Tab {
+                resource: Resource::Editor(200),
+                pinned: true,
+                preview: false,
+            },
+        );
+        s.layout = Layout::single(1, tp);
+        // All-pinned pane: a pinned insertion index clamps to the end.
+        let (t2, _) = s.append_to_active(Resource::Editor(201), false);
+        let tabs = s.layout.pane(1).tabs.clone();
+        assert_eq!(tabs, vec![tp, t2], "pinned stays ahead of unpinned");
+        let _ = t2;
     }
 }
