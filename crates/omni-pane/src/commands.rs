@@ -115,9 +115,6 @@ impl Workspace {
     }
 }
 
-/// Whether a JSON buffer command applies: only when the active tab resolves to
-/// an editor whose document language is JSON. Oversized (paged read-only) and
-/// binary files never open as editors, so they never qualify either.
 /// Whether buffer content sniffs as JSON: the first non-whitespace
 /// character is `{` or `[`. The scratchpad admission path of the JSON
 /// gate — content alone, no path required.
@@ -125,6 +122,9 @@ pub(crate) fn json_content_sniffs(content: &str) -> bool {
     content.trim_start().starts_with(['{', '['])
 }
 
+/// Whether a JSON command applies to the tab: only when the tab resolves to
+/// an editor whose gate language is JSON. Oversized (paged read-only) and
+/// binary files never open as editors, so they never qualify either.
 fn json_command_applies(tab: Option<&Tab>, language: &str) -> bool {
     // The language arrives through the accessor; JSON qualifies because
     // its table entry says so — no string special case here.
@@ -1735,6 +1735,19 @@ pub(super) fn utf16_offset_to_byte(text: &str, utf16: usize) -> usize {
         units += c.len_utf16();
     }
     text.len()
+}
+
+#[::core::prelude::v1::test]
+fn utf16_offsets_map_to_char_boundaries() {
+    // ASCII: identity.
+    assert_eq!(utf16_offset_to_byte("abc", 1), 1);
+    // Astral char (surrogate pair = 2 UTF-16 units) lands after it.
+    assert_eq!(utf16_offset_to_byte("𐐷x", 2), 4);
+    assert_eq!(utf16_offset_to_byte("𐐷x", 3), 5);
+    // BMP char counts as one unit.
+    assert_eq!(utf16_offset_to_byte("é", 1), 2);
+    // Past-end clamps to len.
+    assert_eq!(utf16_offset_to_byte("abc", 99), 3);
 }
 
 /// The tab a ctrl-number jump lands on: `position` is 1-based into the

@@ -70,20 +70,11 @@ pub fn sort_lines(text: &str, range: Option<(usize, usize)>) -> String {
     let (start, end) = line_span(text, range);
     let (head, region, tail) = (&text[..start], &text[start..end], &text[end..]);
     let sorted = map_lines(region, |lines| {
-        let mut sorted: Vec<(String, &str)> = lines
-            .iter()
-            .map(|line| (line.to_lowercase(), *line))
-            .collect();
-        // Stable sort by the whole line's text.
-        sorted.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then(b.1.len().cmp(&a.1.len()))
-                .then(a.1.cmp(b.1))
-        });
-        sorted
-            .into_iter()
-            .map(|(_, line)| line.to_owned())
-            .collect()
+        // Ascending lexicographic, stable: equal lines keep their
+        // original relative order.
+        let mut sorted: Vec<&str> = lines.to_vec();
+        sorted.sort();
+        sorted.into_iter().map(|line| line.to_owned()).collect()
     });
     format!("{head}{sorted}{tail}")
 }
@@ -332,20 +323,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_unicode() {
-        let unicode = "héllo → 世界";
-        let encoded = base64_encode(unicode, None);
-        println!("encoded: {encoded} len={}", encoded.len());
-        let decoded = base64_decode(&encoded, None);
-        println!("decoded: {decoded:?}");
-    }
-
-    #[test]
     fn sort_lines_is_stable_and_expands_partial_line_selections() {
         let text = "pear\nApple\npear\nbanana\n";
-        // Equal "pear" lines keep their original relative order (stable).
+        // Ascending lexicographic (byte order: uppercase before
+        // lowercase); the two equal "pear" lines keep their original
+        // relative order (stable).
         let sorted = sort_lines(text, None);
         assert_eq!(sorted, "Apple\nbanana\npear\npear\n");
+        let discriminating = "b\na\nab\nB\n";
+        assert_eq!(sort_lines(discriminating, None), "B\na\nab\nb\n");
         // A partial-line selection expands to whole lines.
         let start = text.find("Apple").unwrap() + 2; // mid-"Apple"
         let end = text.find("banana").unwrap() + 3; // mid-"banana"
