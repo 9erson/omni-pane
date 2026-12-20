@@ -527,7 +527,7 @@ impl Files {
             line = line.child(div().text_color(muted).child("★"))
         }
         if !tree {
-            line = self.columns(line, row.date, row.size, cx)
+            line = self.columns(line, row.date, row.size, row.kind, cx)
         }
         div()
             .id(("file-menu", i))
@@ -539,6 +539,7 @@ impl Files {
         mut line: Stateful<Div>,
         date: String,
         size: String,
+        kind: String,
         cx: &App,
     ) -> Stateful<Div> {
         let col = |n, text| {
@@ -549,11 +550,15 @@ impl Files {
                 .text_color(cx.theme().muted_foreground)
                 .child(text)
         };
-        if self.width > px(470.) {
+        let (show_date, show_size, show_kind) = visible_columns(f32::from(self.width));
+        if show_date {
             line = line.child(col(138., date))
         }
-        if self.width > px(280.) {
+        if show_size {
             line = line.child(col(76., size).text_right())
+        }
+        if show_kind {
+            line = line.child(col(72., kind))
         }
         line
     }
@@ -777,6 +782,7 @@ impl Render for Files {
                     .child(div().flex_1().child("Name")),
                 "Date Modified".into(),
                 "Size".into(),
+                "Kind".into(),
                 cx,
             );
             root = root.child(header.context_menu(self.menu(dir, true, true, cx)));
@@ -811,6 +817,12 @@ impl Render for Files {
     }
 }
 
+/// Width-gated column visibility for directory tabs:
+/// `(show_date, show_size, show_kind)`.
+fn visible_columns(width: f32) -> (bool, bool, bool) {
+    (width > 470.0, width > 280.0, width > 560.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,9 +833,18 @@ mod tests {
             folder,
             depth,
             favorite: false,
+            kind: String::new(),
             size: String::new(),
             date: String::new(),
         }
+    }
+
+    #[test]
+    fn visible_columns_gates_by_width() {
+        assert_eq!(visible_columns(240.0), (false, false, false));
+        assert_eq!(visible_columns(320.0), (false, true, false));
+        assert_eq!(visible_columns(500.0), (true, true, false));
+        assert_eq!(visible_columns(600.0), (true, true, true));
     }
 
     #[test]
