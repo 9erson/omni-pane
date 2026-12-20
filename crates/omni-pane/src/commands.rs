@@ -115,13 +115,6 @@ impl Workspace {
     }
 }
 
-/// Whether buffer content sniffs as JSON: the first non-whitespace
-/// character is `{` or `[`. The scratchpad admission path of the JSON
-/// gate — content alone, no path required.
-pub(crate) fn json_content_sniffs(content: &str) -> bool {
-    content.trim_start().starts_with(['{', '['])
-}
-
 /// Whether a JSON command applies to the tab: only when the tab resolves to
 /// an editor whose gate language is JSON. Oversized (paged read-only) and
 /// binary files never open as editors, so they never qualify either.
@@ -1053,8 +1046,8 @@ impl Workspace {
         };
         let roots = self.explorer.read(cx).roots();
         let mut live = HashMap::new();
-        for (id, buffer) in &self.buffers {
-            if let Some(path) = self.state.docs.get(id).and_then(|d| d.path.clone()) {
+        for (id, buffer) in self.buffers.iter() {
+            if let Some(path) = self.state.docs.get(&id).and_then(|d| d.path.clone()) {
                 live.insert(path, buffer.text().to_string());
             }
         }
@@ -1201,7 +1194,7 @@ impl Workspace {
                 .find(|(_, d)| d.path.as_deref() == Some(path.as_path()))
                 .map(|(id, _)| *id);
             let decision = match doc {
-                Some(doc) if self.buffers.contains_key(&doc) => {
+                Some(doc) if self.buffers.contains(doc) => {
                     // Buffer-backed: the scan searched this buffer's text.
                     // Dirty edits skip; a clean buffer is its own snapshot.
                     if self.buffer_is_dirty(doc) {
@@ -1209,7 +1202,7 @@ impl Workspace {
                             crate::find_roots::SkipReason::Dirty,
                         )
                     } else {
-                        let text = self.buffers[&doc].text().to_string();
+                        let text = self.buffers.text(doc).unwrap_or_default().to_string();
                         let offsets = crate::find_roots::match_offsets(&text, &query);
                         let decision = crate::find_roots::plan_replace(
                             &text,
@@ -1724,32 +1717,6 @@ fn palette_matches(query: &str, mru: &crate::palette::CommandMru) -> Vec<(String
     })
 }
 
-/// Convert a UTF-16 offset in `text` to a byte offset (the input state's
-/// selection is reported in UTF-16 code units).
-pub(super) fn utf16_offset_to_byte(text: &str, utf16: usize) -> usize {
-    let mut units = 0;
-    for (byte_index, c) in text.char_indices() {
-        if units >= utf16 {
-            return byte_index;
-        }
-        units += c.len_utf16();
-    }
-    text.len()
-}
-
-#[::core::prelude::v1::test]
-fn utf16_offsets_map_to_char_boundaries() {
-    // ASCII: identity.
-    assert_eq!(utf16_offset_to_byte("abc", 1), 1);
-    // Astral char (surrogate pair = 2 UTF-16 units) lands after it.
-    assert_eq!(utf16_offset_to_byte("𐐷x", 2), 4);
-    assert_eq!(utf16_offset_to_byte("𐐷x", 3), 5);
-    // BMP char counts as one unit.
-    assert_eq!(utf16_offset_to_byte("é", 1), 2);
-    // Past-end clamps to len.
-    assert_eq!(utf16_offset_to_byte("abc", 99), 3);
-}
-
 /// The tab a ctrl-number jump lands on: `position` is 1-based into the
 /// strip's visual order (pinned region first, exactly as displayed);
 /// position 9 means the last tab whatever the count; out of range → None.
@@ -2246,14 +2213,14 @@ mod tests {
     #[::core::prelude::v1::test]
     fn json_sniff_admits_only_json_shaped_scratchpads() {
         // Sniff positives: `{` and `[` after leading whitespace.
-        assert!(json_content_sniffs("{\n  \"a\": 1\n}"));
-        assert!(json_content_sniffs("   \t [1, 2]"));
-        assert!(json_content_sniffs("[\n]"));
+        assert!(omni_core::buffers::json_content_sniffs("{\n  \"a\": 1\n}"));
+        assert!(omni_core::buffers::json_content_sniffs("   \t [1, 2]"));
+        assert!(omni_core::buffers::json_content_sniffs("[\n]"));
         // Sniff negatives: not JSON-shaped at all.
-        assert!(!json_content_sniffs("print('hello')"));
-        assert!(!json_content_sniffs(""));
-        assert!(!json_content_sniffs("   "));
-        assert!(!json_content_sniffs("def f(): pass"));
+        assert!(!omni_core::buffers::json_content_sniffs("print('hello')"));
+        assert!(!omni_core::buffers::json_content_sniffs(""));
+        assert!(!omni_core::buffers::json_content_sniffs("   "));
+        assert!(!omni_core::buffers::json_content_sniffs("def f(): pass"));
         // The gate composition: the sniffed language admits the rewrite
         // verbs for a scratchpad; the pathed language (Show JSON Tree)
         // does not.

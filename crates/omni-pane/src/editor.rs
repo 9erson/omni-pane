@@ -3,55 +3,9 @@ mod watch;
 use super::{View, Workspace, home};
 use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window};
 use gpui_component::input::{InputEvent, InputState, TabSize};
+use omni_core::buffers::Buffer;
 use omni_core::{Id, Resource, Tab};
 use std::path::{Path, PathBuf};
-
-pub(super) struct Buffer {
-    text: String,
-    saved: String,
-    scratch: bool,
-    undo: Vec<String>,
-    redo: Vec<String>,
-}
-
-impl Buffer {
-    pub(super) fn recovery(&self) -> Option<(String, String)> {
-        if self.scratch || self.text != self.saved {
-            Some((self.text.clone(), self.saved.clone()))
-        } else {
-            None
-        }
-    }
-
-    /// The document's live buffer text, when one exists.
-    pub(super) fn text(&self) -> &str {
-        &self.text
-    }
-}
-
-impl Buffer {
-    /// The reload buffer transition: saved snapshot and text set to the
-    /// disk content, undo and redo history cleared.
-    fn apply_reload(&mut self, disk: &str) {
-        self.saved = disk.to_owned();
-        self.text = disk.to_owned();
-        self.undo.clear();
-        self.redo.clear();
-    }
-
-    /// Replace the buffer text, pushing the previous text as one undo entry
-    /// and bounding the undo stack (entry count and total size).
-    fn apply_edit(&mut self, text: String) {
-        self.undo.push(std::mem::replace(&mut self.text, text));
-        self.redo.clear();
-        while self.undo.len() > 1
-            && (self.undo.len() > 100
-                || self.undo.iter().map(String::len).sum::<usize>() > 8 * 1024 * 1024)
-        {
-            self.undo.remove(0);
-        }
-    }
-}
 
 impl Workspace {
     /// The editor language id for the document's current path: the single
@@ -65,12 +19,12 @@ impl Workspace {
 
     /// The document's current buffer text, when a live buffer exists.
     pub(super) fn editor_text(&self, doc: Id) -> Option<String> {
-        self.buffers.get(&doc).map(|b| b.text.clone())
+        self.buffers.text(doc).map(str::to_owned)
     }
 
     /// Whether the document's live buffer holds unsaved edits.
     pub(super) fn buffer_is_dirty(&self, doc: Id) -> bool {
-        self.buffers.get(&doc).is_some_and(|b| b.text != b.saved)
+        self.buffers.is_dirty(doc)
     }
 
     /// Stage a replacement for a document without a live buffer: the
@@ -79,16 +33,7 @@ impl Workspace {
     /// the ordinary save path. A later view construction reuses this
     /// buffer instead of re-reading the file.
     pub(super) fn stage_replacement(&mut self, doc: Id, replaced: String, baseline: String) {
-        self.buffers.insert(
-            doc,
-            Buffer {
-                text: replaced,
-                saved: baseline,
-                scratch: false,
-                undo: Vec::new(),
-                redo: Vec::new(),
-            },
-        );
+        self.buffers.stage_replacement(doc, replaced, baseline);
     }
 
     /// Whether the document's current path edits as Python: the accessor's
@@ -110,7 +55,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> View {
-        if !self.buffers.contains_key(&doc) {
+        if !self.buffers.contains(doc) {
             let document = &self.state.docs[&doc];
             let (text, saved) = if let Some(recovery) = document.recovery.clone() {
                 recovery
@@ -126,19 +71,11 @@ impl Workspace {
                 };
                 (disk.clone(), disk)
             };
-            self.buffers.insert(
-                doc,
-                Buffer {
-                    text,
-                    saved,
-                    scratch: document.path.is_none(),
-                    undo: Vec::new(),
-                    redo: Vec::new(),
-                },
-            );
+            self.buffers
+                .insert(doc, Buffer::new(text, saved, document.path.is_none()));
             self.watch_document(doc, w, cx);
         }
-        let text = self.buffers[&doc].text.clone();
+        let text = self.buffers.text(doc).unwrap_or_default().to_owned();
         let language = self.editor_language(doc);
         let settings = self.settings.clone();
         let python =
@@ -184,13 +121,9 @@ impl Workspace {
                 return;
             }
             let text = source.read(cx).value().to_string();
-            let Some(buffer) = this.buffers.get_mut(&doc) else {
-                return;
-            };
-            if buffer.text == text {
+            if !this.buffers.apply_edit(doc, text.clone()) {
                 return;
             }
-            buffer.apply_edit(text.clone());
             this.state.promote_tab(tab);
             // The typing view already carries the text: sync every other
             // open view of the document.
@@ -220,13 +153,9 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(buffer) = self.buffers.get_mut(&doc) else {
-            return false;
-        };
-        if buffer.text == text {
+        if !self.buffers.apply_edit(doc, text.clone()) {
             return false;
         }
-        buffer.apply_edit(text.clone());
         self.state.promote_document(doc);
         let views = self.editor_views_of(doc);
         set_editor_values(views, &text, w, cx);
@@ -244,18 +173,14 @@ impl Workspace {
             return;
         };
         let doc = *doc;
-        let Some(buffer) = self.buffers.get_mut(&doc) else {
-            return;
-        };
-        let (source, destination) = if redo {
-            (&mut buffer.redo, &mut buffer.undo)
+        let next = if redo {
+            self.buffers.redo(doc)
         } else {
-            (&mut buffer.undo, &mut buffer.redo)
+            self.buffers.undo(doc)
         };
-        let Some(text) = source.pop() else {
+        let Some(text) = next.map(str::to_owned) else {
             return;
         };
-        destination.push(std::mem::replace(&mut buffer.text, text.clone()));
         let views = self.editor_views_of(doc);
         set_editor_values(views, &text, w, cx);
         self.changed(cx);
@@ -270,8 +195,8 @@ impl Workspace {
             return false;
         };
         self.buffers
-            .get(doc)
-            .map(|b| b.text != b.saved || (b.scratch && !b.text.is_empty()))
+            .get(*doc)
+            .map(Buffer::is_close_dirty)
             .unwrap_or_else(|| {
                 self.state.docs[doc]
                     .recovery
@@ -332,12 +257,16 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(buffer) = self.buffers.get_mut(&doc) else {
+        let Some((saved, text)) = self
+            .buffers
+            .get(doc)
+            .map(|b| (b.saved().to_owned(), b.text().to_owned()))
+        else {
             return;
         };
         let same_path = self.state.docs[&doc].path.as_ref() == Some(&path);
         let expected = if !save_as || same_path {
-            Some(buffer.saved.as_str())
+            Some(saved.as_str())
         } else {
             // Save As pointing the editor at a new path is a user-initiated
             // open and records — canonicalized so the entry matches walked
@@ -346,10 +275,9 @@ impl Workspace {
                 .record_recent(&path.canonicalize().unwrap_or_else(|_| path.clone()));
             None
         };
-        match omni_core::save_text(&path, expected, &buffer.text) {
+        match omni_core::save_text(&path, expected, &text) {
             Ok(()) => {
-                buffer.saved = buffer.text.clone();
-                buffer.scratch = false;
+                self.buffers.mark_saved(doc);
                 if let Some(document) = self.state.docs.get_mut(&doc) {
                     document.path = Some(path);
                     document.recovery = None;
