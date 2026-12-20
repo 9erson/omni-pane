@@ -1,6 +1,7 @@
 pub mod audio_edit;
 pub mod buffers;
 pub mod csv;
+pub mod history;
 pub mod json;
 pub mod languages;
 mod layout;
@@ -156,6 +157,10 @@ pub struct Session {
     /// all panes, used to reuse an existing folder tab on explorer open.
     #[serde(skip)]
     last_active_dir_tab: Option<Id>,
+    /// Runtime-only, unbounded session undo/redo registry for cross-workflow
+    /// actions (not serialized to SQLite).
+    #[serde(skip)]
+    history: history::ActionHistory,
 }
 
 /// What a closed tab can be reopened as: every resource kind's descriptor.
@@ -272,6 +277,7 @@ impl Default for Session {
             recents: Vec::new(),
             closed: Vec::new(),
             last_active_dir_tab: None,
+            history: history::ActionHistory::new(),
         }
     }
 }
@@ -312,6 +318,14 @@ impl Session {
 
     pub fn tabs(&self) -> &BTreeMap<Id, Tab> {
         &self.tabs
+    }
+
+    pub fn history(&self) -> &history::ActionHistory {
+        &self.history
+    }
+
+    pub fn history_mut(&mut self) -> &mut history::ActionHistory {
+        &mut self.history
     }
 
     pub fn tab(&self, id: Id) -> Option<&Tab> {
