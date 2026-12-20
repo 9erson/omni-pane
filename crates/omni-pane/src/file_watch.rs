@@ -181,6 +181,16 @@ pub fn poll_loop<V: Watched + 'static>(window: &mut Window, cx: &mut Context<V>)
             }
             let _ = weak.update_in(cx, |this, w, cx| {
                 if this.watch().applies(&path, previous) && this.watch().fresh(generation) {
+                    omni_core::observability::debug(
+                        "omni_pane::file_watch",
+                        "file_changed",
+                        "Watched file stamp changed; reloading viewer",
+                        Some(serde_json::json!({
+                            "path": path.display().to_string(),
+                            "len": current.len,
+                            "exists": current.exists,
+                        })),
+                    );
                     this.watch_mut().observe(current);
                     this.changed_on_disk(w, cx);
                 }

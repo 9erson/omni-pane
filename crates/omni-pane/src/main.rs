@@ -109,7 +109,12 @@ fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App)
             .0
             .insert(&state)
             .unwrap_or_else(|e| {
-                eprintln!("{e}");
+                omni_core::observability::error(
+                    "omni_pane::main",
+                    "session_insert_error",
+                    format!("{e}"),
+                    None,
+                );
                 0
             });
         (id, state)
@@ -131,7 +136,12 @@ fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App)
         let workspace = cx.new(|cx| Workspace::new(id, state, paths, window, cx));
         cx.new(|cx| Root::new(workspace, window, cx))
     }) {
-        eprintln!("Cannot open window: {error:#}")
+        omni_core::observability::error(
+            "omni_pane::main",
+            "window_open_error",
+            format!("Cannot open window: {error:#}"),
+            None,
+        );
     }
 }
 
@@ -172,22 +182,45 @@ fn main() {
     application.run(move |cx| {
         gpui_component::init(cx);
         Theme::sync_system_appearance(None, cx);
-        let db = fs::create_dir_all(support())
-            .map_err(anyhow::Error::from)
-            .and_then(|_| Store::open(&support().join("session.sqlite3")))
-            .unwrap_or_else(|error| {
-                eprintln!("Session storage unavailable: {error}");
-                Store::open(Path::new(":memory:")).unwrap()
-            });
-        let sessions = db.load().unwrap_or_else(|e| {
-            eprintln!("{e}");
-            vec![]
-        });
-        cx.set_global(Database(db));
         let settings = fs::read_to_string(settings_file())
             .ok()
             .and_then(|s| commands::parse_settings(&s).ok())
             .unwrap_or_default();
+        omni_core::observability::init(omni_core::observability::LogConfig {
+            level: settings.log_level,
+            log_to_file: settings.log_to_file,
+            log_to_stderr: settings.log_to_stderr,
+            file_path: Some(support().join("logs/omni-pane.jsonl")),
+            max_bytes: omni_core::observability::DEFAULT_MAX_LOG_BYTES,
+        });
+        omni_core::observability::info(
+            "omni_pane::main",
+            "startup",
+            "Omni Pane initialized",
+            Some(serde_json::json!({ "log_level": settings.log_level.as_str() })),
+        );
+        let db = fs::create_dir_all(support())
+            .map_err(anyhow::Error::from)
+            .and_then(|_| Store::open(&support().join("session.sqlite3")))
+            .unwrap_or_else(|error| {
+                omni_core::observability::error(
+                    "omni_pane::main",
+                    "session_storage_unavailable",
+                    format!("Session storage unavailable: {error}"),
+                    None,
+                );
+                Store::open(Path::new(":memory:")).unwrap()
+            });
+        let sessions = db.load().unwrap_or_else(|e| {
+            omni_core::observability::error(
+                "omni_pane::main",
+                "session_load_error",
+                format!("{e}"),
+                None,
+            );
+            vec![]
+        });
+        cx.set_global(Database(db));
         cx.set_global(Preferences(settings));
         let current = cx.global::<Preferences>().0.clone();
         settings_panel::apply(&current, cx);

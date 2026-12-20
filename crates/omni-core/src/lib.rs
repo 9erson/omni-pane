@@ -1070,7 +1070,12 @@ impl Store {
                 fallback,
             }),
             Err(e) if fallback.as_ref().is_some_and(|p| p.is_dir()) => {
-                eprintln!("Cannot open session database: {e}");
+                observability::error(
+                    "omni_core::store",
+                    "open_db_fallback",
+                    format!("Cannot open session database: {e}"),
+                    None,
+                );
                 Ok(Self { db: None, fallback })
             }
             Err(e) => Err(e),
@@ -1137,7 +1142,12 @@ impl Store {
                 Ok(())
             })();
             if let Err(e) = loaded {
-                eprintln!("Cannot read session database: {e}");
+                observability::error(
+                    "omni_core::store",
+                    "read_db_error",
+                    format!("Cannot read session database: {e}"),
+                    None,
+                );
             }
         }
         if let Some(dir) = &self.fallback {

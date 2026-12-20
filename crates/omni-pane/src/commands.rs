@@ -670,7 +670,12 @@ impl Workspace {
             Ok(())
         })();
         if let Err(error) = result {
-            eprintln!("Could not save settings: {error:#}");
+            omni_core::observability::error(
+                "omni_pane::commands",
+                "settings_save_error",
+                format!("Could not save settings: {error:#}"),
+                None,
+            );
             return;
         }
         cx.set_global(Preferences(settings));
