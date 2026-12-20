@@ -353,7 +353,6 @@ impl Session {
             .find(|p| p.tabs.contains(&tab))
             .map(|p| p.id);
         let pane_tabs = self.layout.pane(dest).tabs.clone();
-        let pane_tabs = self.layout.pane(dest).tabs.clone();
         let pinned_count = pane_tabs
             .iter()
             .filter(|t| self.tabs.get(*t).is_some_and(|t| t.pinned))

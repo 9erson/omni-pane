@@ -1,5 +1,5 @@
 use super::*;
-use crate::viewer_commands::{ViewerCommand, viewer_command_applies};
+use crate::viewer_commands::viewer_command_applies;
 use gpui_component::kbd::Kbd;
 use serde::Deserialize;
 
@@ -1609,11 +1609,7 @@ impl Workspace {
             .into_any_element()
     }
     fn palette_matches(&self, query: &str, cx: &App) -> Vec<(String, Command)> {
-        fn fuzzy(name: &str, query: &str) -> bool {
-            let lower = name.to_lowercase();
-            let mut chars = lower.chars();
-            query.to_lowercase().chars().all(|c| chars.any(|n| n == c))
-        }
+        use crate::palette::fuzzy_matches as fuzzy;
         if let Some(query) = query.strip_prefix("move to pane ") {
             return self
                 .state
@@ -1677,121 +1673,10 @@ impl Workspace {
 }
 
 fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
-    use crate::viewer_commands::{AudioCommand, ImageViewCommand, PdfCommand, SheetCommand};
-    use Command::*;
-    let commands = [
-        ("Move Tab to Pane", MoveTab),
-        ("New Tab", NewTab),
-        ("Next Tab", NextTab),
-        ("Previous Tab", PreviousTab),
-        ("New Window", NewWindow),
-        ("Quit", Quit),
-        ("Save As", SaveAs),
-        ("New Terminal", Terminal),
-        ("New Browser", Browser),
-        ("Split Right", SplitRight),
-        ("Split Down", SplitDown),
-        ("Close Tab", Close),
-        ("Pin Tab", Pin),
-        ("Maximize Pane", Maximize),
-        ("Toggle Explorer", Explorer),
-        ("Toggle Inspector", Inspector),
-        ("Settings", Settings),
-        ("Open File", OpenFile),
-        ("Find Workspace File", FindFile),
-        ("Find & Replace Across Roots", FindAcrossRoots),
-        ("Open Folder", OpenFolder),
-        ("Save", Save),
-        (
-            "Zoom In",
-            Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomIn)),
-        ),
-        (
-            "Zoom Out",
-            Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomOut)),
-        ),
-        (
-            "Zoom to Fit",
-            Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit)),
-        ),
-        (
-            "Actual Size (100%)",
-            Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomActual)),
-        ),
-        (
-            "Pan Image Up",
-            Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanUp)),
-        ),
-        (
-            "Pan Image Down",
-            Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanDown)),
-        ),
-        (
-            "Pan Image Left",
-            Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanLeft)),
-        ),
-        (
-            "Pan Image Right",
-            Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanRight)),
-        ),
-        (
-            "Next Page",
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage)),
-        ),
-        (
-            "Previous Page",
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::PreviousPage)),
-        ),
-        (
-            "Find in PDF",
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::OpenFind)),
-        ),
-        (
-            "Find Next Match",
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::FindNext)),
-        ),
-        (
-            "Find Previous Match",
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::FindPrevious)),
-        ),
-        (
-            "Copy Selection",
-            Command::Viewer(ViewerCommand::Sheet(SheetCommand::CopySelection)),
-        ),
-        (
-            "Play/Pause Audio",
-            Command::Viewer(ViewerCommand::Audio(AudioCommand::PlayPause)),
-        ),
-        (
-            "Seek Audio Backward",
-            Command::Viewer(ViewerCommand::Audio(AudioCommand::SeekBackward)),
-        ),
-        (
-            "Seek Audio Forward",
-            Command::Viewer(ViewerCommand::Audio(AudioCommand::SeekForward)),
-        ),
-        (
-            "Go to Audio Start",
-            Command::Viewer(ViewerCommand::Audio(AudioCommand::GoToStart)),
-        ),
-        (
-            "Go to Audio End",
-            Command::Viewer(ViewerCommand::Audio(AudioCommand::GoToEnd)),
-        ),
-        ("Format JSON", FormatJson),
-        ("Minify JSON", MinifyJson),
-        ("Validate JSON", ValidateJson),
-        ("Show JSON Tree", ShowJsonTree),
-        ("Edit Markdown Source", EditMarkdownSource),
-        ("Preview Markdown", PreviewMarkdown),
-    ];
-    let query = query.to_lowercase();
-    commands
+    use crate::palette::{fuzzy_matches, palette_table};
+    palette_table()
         .into_iter()
-        .filter(|(name, _)| {
-            let mut chars = name.to_lowercase().chars().collect::<Vec<_>>().into_iter();
-            query.chars().all(|c| chars.any(|n| n == c))
-        })
+        .filter(|(name, _)| fuzzy_matches(name, query))
         .collect()
 }
 
