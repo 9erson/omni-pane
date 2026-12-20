@@ -4,6 +4,7 @@ mod command_registry;
 mod commands;
 mod completions;
 mod docx;
+mod docx_edit;
 mod drag;
 mod editor;
 #[cfg(test)]
