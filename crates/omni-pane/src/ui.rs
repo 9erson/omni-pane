@@ -8,8 +8,8 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, KeyDownEvent, MouseButton, SharedString,
-    Window, WindowControlArea, div, ease_out_quint, px, relative,
+    Animation, AnimationExt, AnyElement, App, Context, Focusable as _, KeyDownEvent, MouseButton,
+    SharedString, Window, WindowControlArea, div, ease_out_quint, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName,
@@ -453,14 +453,22 @@ impl Render for Workspace {
                 this.route_editor_history(true, w, cx);
             }))
             .on_action(cx.listener(Self::on_run))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                 // Toasts sit at the bottom of the Esc order: they dismiss
-                // only when no overlay is open, and the completion popup /
-                // PDF find bar handle their own Esc in descendants first.
-                if event.keystroke.key == "escape" && this.overlay.is_none() {
-                    if this.toasts.dismiss_newest() {
-                        cx.notify();
-                    }
+                // only when no overlay is open and no editor input holds
+                // focus — an editor keeps Esc for its completion popup.
+                if event.keystroke.key != "escape" || this.overlay.is_some() {
+                    return;
+                }
+                let editor_focused = this.views.values().any(|view| match view {
+                    View::Editor(input) => input.read(cx).focus_handle(cx).is_focused(w),
+                    _ => false,
+                });
+                if editor_focused {
+                    return;
+                }
+                if this.toasts.dismiss_newest() {
+                    cx.notify();
                 }
             }))
             .on_mouse_up(

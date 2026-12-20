@@ -701,7 +701,7 @@ impl Workspace {
             Command::SwapPanes => {
                 // Whole sibling subtrees exchange; the pane keeps its
                 // active tab, so focus rides along. No sibling → silent.
-                // A maximized pane releases to show the swapped layout,
+                // Zen releases to show the swapped layout,
                 // mirroring how splitting behaves.
                 if self.state.layout.swap_sibling(self.state.active) {
                     self.exit_zen();

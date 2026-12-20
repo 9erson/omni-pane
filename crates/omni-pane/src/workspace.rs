@@ -833,7 +833,7 @@ impl Workspace {
     }
 
     /// Keyboard focus navigation: move to the pane adjacent in
-    /// `direction` via the model's directional neighbor lookup. A maximized
+    /// `direction` via the model's directional neighbor lookup. A Zen
     /// pane escapes to the restored layout when a neighbor exists; without
     /// one the command is a silent no-op.
     pub(super) fn focus_directional(
@@ -903,7 +903,6 @@ impl Workspace {
         }
         // Zen survives pane closes: the collapse retargets the window's
         // active pane at render time.
-        let _ = verdict.maximize_released;
         let _ = verdict.active_pane;
         let _ = verdict.active_tab;
     }
