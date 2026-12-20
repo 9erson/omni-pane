@@ -5,7 +5,7 @@ pub(crate) mod rename;
 mod view;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
-use listing::{Listing, Row};
+use listing::{FsDirSource, Listing, ListingCache, Row};
 use notify::{RecursiveMode, Watcher};
 use operations::{Operation, Undo, child};
 use std::{
@@ -107,6 +107,9 @@ pub struct Files {
     /// Bumped on every badge refresh request so an in-flight older run
     /// never clobbers a fresher one.
     git_epoch: u64,
+    /// Per-directory listing cache keeping expand/collapse and targeted watcher
+    /// refreshes proportional to the changed directories.
+    cache: Arc<std::sync::Mutex<ListingCache>>,
 }
 
 impl Files {
@@ -184,6 +187,7 @@ impl Files {
             width: px(0.),
             git_badges: HashMap::new(),
             git_epoch: 0,
+            cache: Arc::new(std::sync::Mutex::new(ListingCache::default())),
         };
         this.refresh(cx);
         this
@@ -285,8 +289,12 @@ impl Files {
         if path
             .components()
             .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+            && !self.hidden
         {
-            self.hidden = true
+            self.hidden = true;
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.clear();
+            }
         }
         self.selected = Some(path);
         self.refresh(cx)
@@ -294,7 +302,7 @@ impl Files {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_git_badges(cx);
         let roots = self.roots.clone();
-        let pins = self
+        let pins: Vec<PathBuf> = self
             .pins
             .iter()
             .filter(|p| !roots.contains(p))
@@ -302,8 +310,19 @@ impl Files {
             .collect();
         let (dir, expanded, hidden) = (self.dir.clone(), self.expanded.clone(), self.hidden);
         let roots_for_git: Vec<PathBuf> = self.dir.iter().chain(&self.roots).cloned().collect();
+        let cache = self.cache.clone();
         let load = cx.background_executor().spawn(async move {
-            let list = Listing::load(roots.clone(), pins, dir, expanded, hidden);
+            let list = match cache.lock() {
+                Ok(mut c) => c.load(
+                    &roots,
+                    &pins,
+                    dir.as_deref(),
+                    &expanded,
+                    hidden,
+                    &FsDirSource,
+                ),
+                Err(_) => Listing::load(roots.clone(), pins, dir, expanded, hidden),
+            };
             // Index and HEAD changes (staging, commits, checkouts, branch
             // switches) re-token badges even when no browsed file moved.
             let git_watch = git_status::watch_paths_for_roots(&roots_for_git);
