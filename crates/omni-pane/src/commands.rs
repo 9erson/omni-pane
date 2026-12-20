@@ -34,6 +34,8 @@ pub(super) enum Command {
     Browser,
     SplitRight,
     SplitDown,
+    SplitLeft,
+    SplitUp,
     FocusPaneLeft,
     FocusPaneRight,
     FocusPaneUp,
@@ -174,7 +176,7 @@ pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
     search.update(cx, |input, cx| input.focus(w, cx));
     overlay
 }
-pub(super) fn shortcut_defaults() -> [(&'static str, Command); 25] {
+pub(super) fn shortcut_defaults() -> [(&'static str, Command); 27] {
     [
         ("ctrl-tab", Command::NextTab),
         ("ctrl-shift-tab", Command::PreviousTab),
@@ -183,6 +185,8 @@ pub(super) fn shortcut_defaults() -> [(&'static str, Command); 25] {
         ("cmd-shift-s", Command::SaveAs),
         ("cmd-alt-shift-right", Command::SplitRight),
         ("cmd-alt-shift-down", Command::SplitDown),
+        ("cmd-alt-shift-left", Command::SplitLeft),
+        ("cmd-alt-shift-up", Command::SplitUp),
         ("cmd-alt-left", Command::FocusPaneLeft),
         ("cmd-alt-right", Command::FocusPaneRight),
         ("cmd-alt-up", Command::FocusPaneUp),
@@ -565,6 +569,8 @@ impl Workspace {
             Command::Browser => self.add(Resource::Browser(String::new()), false, w, cx),
             Command::SplitRight => self.split(true, false, None, w, cx),
             Command::SplitDown => self.split(false, false, None, w, cx),
+            Command::SplitLeft => self.split(true, true, None, w, cx),
+            Command::SplitUp => self.split(false, true, None, w, cx),
             Command::FocusPaneLeft => self.focus_directional(Direction::Left, w, cx),
             Command::FocusPaneRight => self.focus_directional(Direction::Right, w, cx),
             Command::FocusPaneUp => self.focus_directional(Direction::Up, w, cx),
@@ -2055,6 +2061,8 @@ mod tests {
             ("focuspanedown", Command::FocusPaneDown),
             ("focusnextpane", Command::FocusNextPane),
             ("focusprevious", Command::FocusPreviousPane),
+            ("splitleft", Command::SplitLeft),
+            ("splitup", Command::SplitUp),
         ] {
             assert!(
                 palette_matches(query)
@@ -2073,6 +2081,8 @@ mod tests {
         let expected = [
             ("cmd-alt-shift-right", Command::SplitRight),
             ("cmd-alt-shift-down", Command::SplitDown),
+            ("cmd-alt-shift-left", Command::SplitLeft),
+            ("cmd-alt-shift-up", Command::SplitUp),
             ("cmd-alt-left", Command::FocusPaneLeft),
             ("cmd-alt-right", Command::FocusPaneRight),
             ("cmd-alt-up", Command::FocusPaneUp),
