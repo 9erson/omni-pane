@@ -649,6 +649,17 @@ impl ImageView {
         (iw, ih, vw, vh)
     }
 
+    fn clamp_current_pan(&mut self) {
+        let Some((iw, ih)) = self.dimensions else {
+            return;
+        };
+        let vw = px_f64(self.viewport_bounds.size.width);
+        let vh = px_f64(self.viewport_bounds.size.height);
+        if vw > 0.0 && vh > 0.0 {
+            self.zoom.clamp_pan(iw as f64, ih as f64, vw, vh);
+        }
+    }
+
     fn current_effective_scale(&self) -> f64 {
         if self.dimensions.is_none() {
             return self.zoom.scale.unwrap_or(1.0);
@@ -725,6 +736,7 @@ impl ImageView {
                         this.is_large = false;
                         if let Some(dims) = dimensions {
                             this.dimensions = Some(dims);
+                            this.clamp_current_pan();
                         }
                         this.error = None;
                     }
@@ -735,6 +747,7 @@ impl ImageView {
                     }) => {
                         this.is_large = true;
                         this.dimensions = Some(dimensions);
+                        this.clamp_current_pan();
                         this.downscale_target = target;
                         if let Some(old) = this.large_image.replace(image) {
                             cx.drop_image(old, Some(window));
@@ -815,6 +828,7 @@ impl ImageView {
                         (raw.width.0.max(1) as u32, raw.height.0.max(1) as u32)
                     };
                     self.dimensions = Some((w, h));
+                    self.clamp_current_pan();
                 }
             }
             Some(Err(err)) => {
@@ -973,6 +987,7 @@ impl Render for ImageView {
                         let size_changed = this.viewport_bounds.size != bounds.size;
                         this.viewport_bounds = bounds;
                         if size_changed {
+                            this.clamp_current_pan();
                             this.schedule_large_rescale(window, cx);
                         }
                         cx.notify();

@@ -1510,6 +1510,38 @@ mod tests {
     }
 
     #[test]
+    fn restore_and_resize_reclamp_pan_against_new_viewport() {
+        // A pan offset valid under a larger viewport (1200x900) for a 2000x1500 image at 1x
+        // has max_x = 400, max_y = 300. When restored into an 800x600 viewport, max_x = 600, max_y = 450
+        // (stays valid). When restored into a 1600x1200 viewport, max_x = 200, max_y = 150 (clamps).
+        let (iw, ih) = (2000.0, 1500.0);
+        let mut restored = ZoomState {
+            scale: Some(1.0),
+            pan_x: 400.0,
+            pan_y: -300.0,
+        };
+        restored.clamp_pan(iw, ih, 800.0, 600.0);
+        assert_eq!((restored.pan_x, restored.pan_y), (400.0, -300.0));
+
+        // Restoring into a viewport wider/taller than the previous one shrinks overflow.
+        restored.clamp_pan(iw, ih, 1600.0, 1200.0);
+        assert_eq!((restored.pan_x, restored.pan_y), (200.0, -150.0));
+
+        // Restoring into a viewport larger than the image zeroes pan completely.
+        restored.clamp_pan(iw, ih, 2400.0, 1800.0);
+        assert_eq!((restored.pan_x, restored.pan_y), (0.0, 0.0));
+
+        // Zero-sized viewport (pre-layout default) leaves the restored offset untouched.
+        let mut pending = ZoomState {
+            scale: Some(1.0),
+            pan_x: 250.0,
+            pan_y: -150.0,
+        };
+        pending.clamp_pan(iw, ih, 0.0, 0.0);
+        assert_eq!((pending.pan_x, pending.pan_y), (250.0, -150.0));
+    }
+
+    #[test]
     fn zoom_factor_from_scroll_handles_lines_pixels_and_negligible_deltas() {
         assert_eq!(zoom_factor_from_scroll(true, 0.0), None);
         assert_eq!(zoom_factor_from_scroll(true, 1e-5), None);
