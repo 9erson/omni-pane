@@ -40,7 +40,7 @@ use files::{FileEvent, Files};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Root, Theme,
-    input::{Input, InputEvent, InputState, TabSize},
+    input::{Input, InputEvent, InputState},
 };
 use json_tree::JsonTreeView;
 use markdown::MarkdownView;

@@ -1,5 +1,10 @@
 mod watch;
-use super::*;
+// Targeted imports (replacing the crate-root glob).
+use super::{View, Workspace, home};
+use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window};
+use gpui_component::input::{InputEvent, InputState, TabSize};
+use omni_core::{Id, Resource, Tab};
+use std::path::{Path, PathBuf};
 
 pub(super) struct Buffer {
     text: String,
@@ -451,7 +456,7 @@ pub(super) fn apply_language(view: &Entity<InputState>, language: &str, cx: &mut
     view.update(cx, |input, cx| {
         input.set_highlighter(language.to_owned(), cx);
         input.lsp.completion_provider = if completions_enabled {
-            Some(completions::provider())
+            Some(crate::completions::provider())
         } else {
             None
         };
