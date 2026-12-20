@@ -38,13 +38,10 @@ use docx::DocxView;
 use editor::Buffer;
 use files::{FileEvent, Files};
 use gpui::{prelude::*, *};
-use gpui_component::{
-    ActiveTheme, Root, Theme,
-    input::{Input, InputEvent, InputState},
-};
+use gpui_component::{Root, Theme, input::InputState};
 use json_tree::JsonTreeView;
 use markdown::MarkdownView;
-use omni_core::{Document, Id, Layout, MediaState, Pane, Resource, Session, Settings, Store, Tab};
+use omni_core::{Id, MediaState, Resource, Session, Settings, Store, Tab};
 use pdf::PdfView;
 use std::{
     collections::HashMap,

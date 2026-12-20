@@ -1,11 +1,23 @@
-use super::*;
-use gpui_component::IconName;
+// Targeted imports (replacing the crate-root glob).
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+use super::Workspace;
+use gpui::prelude::{
+    FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _,
+};
+use gpui::{
+    AnyElement, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, EntityId, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, Stateful, Subscription,
+    Task, Timer, Window, canvas, div, point, px,
+};
+use gpui_component::{ActiveTheme, IconName};
+use omni_core::{Id, Layout};
 
 const DRAG_START_THRESHOLD: f64 = 4.0;
 pub(super) const TAB_GAP_SETTLE_MS: u64 = 160;

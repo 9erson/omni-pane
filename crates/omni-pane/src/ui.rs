@@ -1,9 +1,23 @@
-use super::*;
+// Targeted imports (replacing the crate-root glob).
+use std::{fs, time::Duration};
+
+use super::commands::Command;
+use super::{View, Workspace, commands, drag};
+use gpui::prelude::{
+    FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _,
+};
+use gpui::{
+    Animation, AnimationExt, AnyElement, App, Context, MouseButton, SharedString, Window,
+    WindowControlArea, div, ease_out_quint, px, relative,
+};
 use gpui_component::{
-    Icon, IconName,
+    ActiveTheme, Icon, IconName,
     button::Button,
+    input::Input,
     menu::{DropdownMenu, PopupMenuItem},
 };
+use omni_core::{Id, Layout, Pane, Resource};
 
 impl Workspace {
     /// Animated equalizer bars shown in a tab's label while its audio plays;
