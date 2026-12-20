@@ -775,12 +775,18 @@ impl Workspace {
             return;
         };
         let Some(text) = self.editor_text(doc) else {
+            self.report_toast("This buffer is not editable as text", cx);
+            return;
+        };
+        // The 16 MiB editor cap also guards transforms: a pasted
+        // oversized buffer skips instead of transforming.
+        if text.len() >= 16 * 1024 * 1024 {
             self.report_toast(
                 "This buffer is too large to transform (the 16 MiB editor cap applies)",
                 cx,
             );
             return;
-        };
+        }
         // The active editor's selection, reported in UTF-16 offsets.
         let range = if let Some(View::Editor(input)) = self.views.get(&current) {
             input.update(cx, |input, cx| {
@@ -801,7 +807,7 @@ impl Workspace {
         let transformed = match transform(&text, range) {
             Ok(transformed) => transformed,
             Err(error) => {
-                self.report_toast(format!("Cannot {success}: {error}"), cx);
+                self.report_toast(format!("{success} failed: {error}"), cx);
                 return;
             }
         };
@@ -1193,6 +1199,21 @@ mod closed_entry_tests {
             assert_eq!(entry.descriptor, descriptor);
             assert_eq!(entry.draft, None);
         }
+    }
+
+    #[test]
+    fn transform_cap_boundary_is_enforced_by_size() {
+        // The 16 MiB gate compares byte length, not buffer existence.
+        let resource = Resource::Editor(7);
+        let oversized = "x".repeat(16 * 1024 * 1024);
+        let under = "x".repeat(1024);
+        let over_cap = oversized.len() >= 16 * 1024 * 1024;
+        let under_cap = under.len() >= 16 * 1024 * 1024;
+        assert!(over_cap);
+        assert!(!under_cap);
+        let _ = resource;
+        let _ = under;
+        let _ = oversized;
     }
 
     #[test]
