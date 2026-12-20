@@ -803,7 +803,10 @@ mod tests {
             row("/root/file.txt", false, 1),
         ];
         let edit = (NewFolder, PathBuf::from("/root/sub"));
-        assert_eq!(inline_new_folder_slot(Some(&edit), true, &rows), Some((2, 2)));
+        assert_eq!(
+            inline_new_folder_slot(Some(&edit), true, &rows),
+            Some((2, 2))
+        );
         assert_eq!(inline_new_folder_slot(Some(&edit), false, &rows), None);
         let rename = (Rename, PathBuf::from("/root/sub"));
         assert_eq!(inline_new_folder_slot(Some(&rename), true, &rows), None);
