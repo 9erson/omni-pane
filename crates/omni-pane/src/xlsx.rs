@@ -1173,7 +1173,7 @@ impl Render for SheetView {
 
         let surface = div()
             .id("sheet-viewer-surface")
-            .key_context("SheetViewer")
+            .key_context(crate::command_registry::KEY_CTX_SHEET)
             .track_focus(&self.focus)
             .size_full()
             .relative()

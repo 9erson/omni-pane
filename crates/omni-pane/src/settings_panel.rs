@@ -637,11 +637,11 @@ pub(crate) fn render_overlay_settings(
         })
         .child("Shortcuts (restart required)")
         .children(
-            crate::commands::shortcut_defaults()
-                .into_iter()
+            crate::command_registry::GLOBAL_SHORTCUTS
+                .iter()
                 .zip(bindings.iter())
                 .enumerate()
-                .filter_map(|(index, ((_, command), input))| {
+                .filter_map(|(index, ((_, command, _), input))| {
                     let name = format!("{command:?}");
                     if !name.to_lowercase().contains(&query.replace(' ', "")) {
                         return None;

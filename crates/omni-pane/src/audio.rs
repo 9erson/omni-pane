@@ -1319,7 +1319,7 @@ impl Render for AudioView {
 
         let surface = div()
             .id("audio-viewer-surface")
-            .key_context("AudioViewer")
+            .key_context(crate::command_registry::KEY_CTX_AUDIO)
             .track_focus(&self.focus)
             .size_full()
             .relative()

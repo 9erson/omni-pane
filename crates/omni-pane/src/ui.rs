@@ -216,28 +216,29 @@ impl Workspace {
         let menu = move |mut menu: gpui_component::menu::PopupMenu,
                          w: &mut Window,
                          _: &mut Context<gpui_component::menu::PopupMenu>| {
-            let mut entries: Vec<(&str, Command)> = vec![
-                ("Split Right", Command::SplitRight),
-                ("Split Down", Command::SplitDown),
-                ("Split Left", Command::SplitLeft),
-                ("Split Up", Command::SplitUp),
-                ("New Terminal", Command::Terminal),
-                ("New Browser", Command::Browser),
-                ("Toggle Explorer", Command::Explorer),
-                ("Toggle Inspector", Command::Inspector),
-                ("Close Tab", Command::Close),
-                ("Reopen Closed Tab", Command::ReopenClosedTab),
-                ("Pin Tab", Command::Pin),
-                ("Swap Panes", Command::SwapPanes),
-                ("Equalize Splits", Command::EqualizeSplits),
+            let mut entries = vec![
+                Command::SplitRight,
+                Command::SplitDown,
+                Command::SplitLeft,
+                Command::SplitUp,
+                Command::Terminal,
+                Command::Browser,
+                Command::Explorer,
+                Command::Inspector,
+                Command::Close,
+                Command::ReopenClosedTab,
+                Command::Pin,
+                Command::SwapPanes,
+                Command::EqualizeSplits,
             ];
             if edit_source {
-                entries.push(("Edit Markdown Source", Command::EditMarkdownSource));
+                entries.push(Command::EditMarkdownSource);
             }
             if preview_md {
-                entries.push(("Preview Markdown", Command::PreviewMarkdown));
+                entries.push(Command::PreviewMarkdown);
             }
-            for (label, command) in entries {
+            for command in entries {
+                let label = crate::command_registry::palette_label(&command).unwrap_or("");
                 let weak = weak.clone();
                 menu = menu.item(
                     PopupMenuItem::new(commands::shortcut_label(label, command, w)).on_click(
