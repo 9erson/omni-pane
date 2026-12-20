@@ -205,6 +205,57 @@ impl Session {
         self.layout.pane(self.active).active
     }
 
+    /// Insert a tab record for `resource` and return its id.
+    pub fn insert_tab(&mut self, resource: Resource, preview: bool) -> Id {
+        let id = self.alloc();
+        self.tabs.insert(
+            id,
+            Tab {
+                resource,
+                pinned: false,
+                preview,
+            },
+        );
+        id
+    }
+
+    /// Activate a pane and tab together.
+    pub fn activate(&mut self, pane: Id, tab: Id) {
+        self.active = pane;
+        self.layout.pane_mut(pane).active = tab;
+    }
+
+    /// Append a tab to the active pane with preview semantics: an incoming
+    /// preview replaces the pane's existing preview (removed through the
+    /// same cascading removal as every other tab, verdict returned). The
+    /// appended tab becomes the pane's active tab. Returns the appended id
+    /// plus the replaced tab id and its removal verdict when a preview was
+    /// replaced.
+    pub fn append_to_active(
+        &mut self,
+        resource: Resource,
+        preview: bool,
+    ) -> (Id, Option<(Id, CloseVerdict)>) {
+        let id = self.insert_tab(resource, preview);
+        let replaced = if preview {
+            self.layout
+                .pane(self.active)
+                .tabs
+                .iter()
+                .copied()
+                .find(|&existing| {
+                    existing != id && self.tabs.get(&existing).is_some_and(|t| t.preview)
+                })
+        } else {
+            None
+        };
+        let replaced = replaced.map(|old| (old, self.close_tab(old)));
+        let pane = self.layout.pane_mut(self.active);
+        pane.tabs.push(id);
+        pane.active = id;
+        (id, replaced)
+    }
+
     /// Cascading removal of one tab: remove the tab record, orphan the
     /// document when this tab was its last view, collapse emptied split
     /// subtrees, reseed a fully collapsed root with a fresh numbered
@@ -868,5 +919,65 @@ mod close_tab_tests {
             panic!("reseeded tab is a scratch editor");
         };
         assert_eq!(s.docs[&doc].number, 2, "sequence continues from 1");
+    }
+}
+
+#[cfg(test)]
+mod tab_lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn appending_a_preview_replaces_the_existing_preview() {
+        let mut s = Session::default();
+        // Default single pane with tab 2 (scratch editor doc 3).
+        let (first_preview, replaced) = s.append_to_active(Resource::Editor(11), true);
+        let _ = first_preview;
+        // The first preview replaces the original non-preview tab 2 —
+        // no preview existed, so nothing is replaced.
+        assert!(replaced.is_none());
+        assert_eq!(
+            s.layout.pane(s.active).active,
+            first_preview,
+            "the appended tab becomes active"
+        );
+        let (second_preview, replaced) = s.append_to_active(Resource::Editor(12), true);
+        let _ = second_preview;
+        // The second preview replaces the first: removed, doc orphaned.
+        let (old_tab, verdict) = replaced.expect("replacing preview returns a verdict");
+        assert_eq!(old_tab, first_preview);
+        assert!(
+            !s.tabs.contains_key(&first_preview),
+            "the replaced preview tab is removed"
+        );
+        assert!(
+            !s.docs.contains_key(&11),
+            "the replaced preview's doc orphans when it was the last view"
+        );
+        assert!(
+            verdict.orphaned_docs.contains(&11),
+            "the verdict reports the orphan"
+        );
+        assert_eq!(s.layout.pane(s.active).active, second_preview);
+    }
+
+    #[test]
+    fn appending_without_preview_leaves_previews_in_place() {
+        let mut s = Session::default();
+        let (preview, replaced) = s.append_to_active(Resource::Editor(11), true);
+        let (plain, replaced2) = s.append_to_active(Resource::Editor(12), false);
+        assert!(replaced.is_none(), "plain appends replace nothing");
+        assert!(replaced2.is_none(), "no preview replacement for plain tabs");
+        assert!(s.tabs.contains_key(&preview), "the preview survives");
+        assert_eq!(s.layout.pane(s.active).active, plain);
+    }
+
+    #[test]
+    fn activation_selects_pane_and_tab_together() {
+        let mut s = Session::default();
+        let (preview, _) = s.append_to_active(Resource::Editor(11), true);
+        s.append_to_active(Resource::Editor(12), false);
+        s.activate(s.active, preview);
+        assert_eq!(s.active, s.layout.panes()[0].id);
+        assert_eq!(s.layout.pane(s.active).active, preview);
     }
 }

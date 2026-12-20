@@ -434,16 +434,7 @@ impl Workspace {
     }
 
     fn insert(&mut self, resource: Resource, preview: bool) -> Id {
-        let id = self.state.alloc();
-        self.state.tabs.insert(
-            id,
-            Tab {
-                resource,
-                pinned: false,
-                preview,
-            },
-        );
-        id
+        self.state.insert_tab(resource, preview)
     }
 
     pub(super) fn add(
@@ -453,18 +444,16 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = self.insert(resource, preview);
-        let p = self.state.layout.pane_mut(self.state.active);
-        let previous = if preview {
-            p.tabs.iter().copied().find(|i| self.state.tabs[i].preview)
-        } else {
-            None
-        };
-        p.tabs.push(id);
-        p.active = id;
-        if let Some(old) = previous {
-            self.remove(old)
+        // The model owns preview-replacement semantics; the shell applies
+        // the verdict by dropping the replaced tab's view.
+        let (id, replaced) = self.state.append_to_active(resource, preview);
+        if let Some((old_tab, verdict)) = replaced {
+            self.views.remove(&old_tab);
+            for doc in verdict.orphaned_docs {
+                self.buffers.remove(&doc);
+            }
         }
+        self.ensure_visible(w, cx);
         self.focus_current(w, cx);
     }
 
