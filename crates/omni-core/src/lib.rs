@@ -1,3 +1,4 @@
+pub mod audio_edit;
 pub mod buffers;
 pub mod csv;
 pub mod json;
