@@ -4,6 +4,7 @@ pub mod json;
 pub mod languages;
 mod layout;
 pub mod markdown;
+pub mod observability;
 pub mod python_completions;
 pub mod python_indent;
 pub mod transforms;
@@ -61,6 +62,9 @@ pub struct Settings {
     pub appearance: Appearance,
     pub light_theme: LightTheme,
     pub dark_theme: DarkTheme,
+    pub log_level: observability::LogLevel,
+    pub log_to_file: bool,
+    pub log_to_stderr: bool,
     pub shortcuts: BTreeMap<String, String>,
 }
 impl Default for Settings {
@@ -72,6 +76,9 @@ impl Default for Settings {
             appearance: Appearance::default(),
             light_theme: LightTheme::default(),
             dark_theme: DarkTheme::default(),
+            log_level: observability::LogLevel::default(),
+            log_to_file: true,
+            log_to_stderr: false,
             shortcuts: BTreeMap::new(),
         }
     }
@@ -1741,10 +1748,31 @@ font_size = 16
                 appearance: Appearance::System,
                 light_theme: LightTheme::GithubLight,
                 dark_theme: DarkTheme::TokyoNight,
+                log_level: observability::LogLevel::Info,
+                log_to_file: true,
+                log_to_stderr: false,
                 shortcuts: BTreeMap::new(),
             }
         );
         assert_eq!(Settings::parse("")?, Settings::default());
+        Ok(())
+    }
+    #[test]
+    fn settings_logging_defaults_and_roundtrip() -> Result<()> {
+        let legacy = Settings::parse("wrap = true\n")?;
+        assert_eq!(legacy.log_level, observability::LogLevel::Info);
+        assert!(legacy.log_to_file);
+        assert!(!legacy.log_to_stderr);
+
+        let custom = Settings {
+            log_level: observability::LogLevel::Debug,
+            log_to_file: false,
+            log_to_stderr: true,
+            ..Settings::default()
+        };
+        let encoded = toml::to_string(&custom)?;
+        assert!(encoded.contains("log_level = \"debug\""));
+        assert_eq!(Settings::parse(&encoded)?, custom);
         Ok(())
     }
     #[test]
@@ -1756,6 +1784,9 @@ font_size = 16
             appearance: Appearance::Dark,
             light_theme: LightTheme::CatppuccinLatte,
             dark_theme: DarkTheme::CatppuccinMocha,
+            log_level: observability::LogLevel::Info,
+            log_to_file: true,
+            log_to_stderr: false,
             shortcuts: BTreeMap::from([("save".into(), "cmd-s".into())]),
         };
         let encoded = toml::to_string(&settings)?;
