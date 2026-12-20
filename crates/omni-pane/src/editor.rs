@@ -370,11 +370,13 @@ impl Workspace {
                 }
             }
             Err(error) => {
-                self.message = Some(format!(
-                    "Cannot save {}: {error}. The file may have changed or already exist; choose a new name to preserve your changes.",
-                    path.display()
-                ));
-                cx.notify();
+                self.report_toast(
+                    format!(
+                        "Cannot save {}: {error}. The file may have changed or already exist; choose a new name to preserve your changes.",
+                        path.display()
+                    ),
+                    cx,
+                );
             }
         }
     }

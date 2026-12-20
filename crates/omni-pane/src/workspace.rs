@@ -48,7 +48,6 @@ impl Workspace {
             overlay: None,
             settings: cx.global::<Preferences>().0.clone(),
             pending: None,
-            message: None,
             pending_cursor: None,
             visible: vec![],
             drag_target: None,
@@ -210,8 +209,7 @@ impl Workspace {
             self.state.docs.get_mut(&id).unwrap().recovery = buffer.recovery();
         }
         if let Err(e) = cx.global::<Database>().0.save(self.id, &self.state) {
-            self.message = Some(format!("Recovery failed: {e}"));
-            cx.notify();
+            self.report_toast(format!("Recovery failed: {e}"), cx);
         }
     }
 
@@ -964,10 +962,10 @@ impl Workspace {
             match entry.descriptor {
                 ClosedTabDescriptor::File(path) => {
                     let Ok(disk) = omni_core::read_text(&path) else {
-                        self.message = Some(format!(
-                            "Cannot reopen {}: the file is gone",
-                            path.display()
-                        ));
+                        self.report_toast(
+                            format!("Cannot reopen {}: the file is gone", path.display()),
+                            cx,
+                        );
                         continue;
                     };
                     let recovery = entry.draft.map(|draft| (draft, disk));

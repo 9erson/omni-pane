@@ -147,10 +147,13 @@ impl Workspace {
                         Err(error) => {
                             // Read errors stay transport-side messaging,
                             // not a decision variant.
-                            this.message = Some(format!(
-                                "Cannot read {}: {error}. Your edits are preserved.",
-                                path.display()
-                            ));
+                            this.report_toast(
+                                format!(
+                                    "Cannot read {}: {error}. Your edits are preserved.",
+                                    path.display()
+                                ),
+                                cx,
+                            );
                             cx.notify();
                             return None;
                         }
