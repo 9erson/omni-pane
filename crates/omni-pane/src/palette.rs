@@ -99,7 +99,7 @@ pub(crate) fn palette_table() -> Vec<(&'static str, crate::commands::Command)> {
         ("Reopen Closed Tab", ReopenClosedTab),
         ("Close Tab", Close),
         ("Pin Tab", Pin),
-        ("Maximize Pane", Maximize),
+        ("Zen Mode", Zen),
         ("Toggle Explorer", Explorer),
         ("Toggle Inspector", Inspector),
         ("Settings", Settings),
