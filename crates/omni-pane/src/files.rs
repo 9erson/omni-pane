@@ -135,18 +135,36 @@ impl Files {
                     .map(|s| home().join(s))
                     .to_vec()
             });
-        let (tx, rx) = smol::channel::bounded(1);
+        let (tx, rx) = smol::channel::unbounded::<Vec<PathBuf>>();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if event.is_ok_and(|e| !e.kind.is_access()) {
-                let _ = tx.try_send(());
+            if let Ok(e) = event
+                && !e.kind.is_access()
+            {
+                let _ = tx.try_send(e.paths);
             }
         })
         .ok();
         cx.spawn(async move |weak, cx| {
-            while rx.recv().await.is_ok() {
+            while let Ok(first) = rx.recv().await {
                 Timer::after(std::time::Duration::from_millis(180)).await;
-                let _ = rx.try_recv();
-                if weak.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                let mut touched = first;
+                while let Ok(more) = rx.try_recv() {
+                    touched.extend(more);
+                }
+                if weak
+                    .update(cx, |this, cx| {
+                        if let Ok(mut cache) = this.cache.lock() {
+                            for path in &touched {
+                                cache.invalidate(path);
+                                if let Some(parent) = path.parent() {
+                                    cache.invalidate(parent);
+                                }
+                            }
+                        }
+                        this.refresh(cx)
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -429,6 +447,15 @@ impl Files {
                         }
                         match op {
                             Operation::Move(a, b) => {
+                                if let Ok(mut cache) = this.cache.lock() {
+                                    cache.invalidate_under(&a);
+                                    if let Some(parent) = a.parent() {
+                                        cache.invalidate(parent);
+                                    }
+                                    if let Some(parent) = b.parent() {
+                                        cache.invalidate(parent);
+                                    }
+                                }
                                 CLIP.with_borrow_mut(|c| {
                                     if c.as_ref() == Some(&(a.clone(), true)) {
                                         *c = None
@@ -451,12 +478,25 @@ impl Files {
                                 cx.emit(FileEvent::Renamed(a, b));
                             }
                             Operation::Create(p, _) | Operation::Copy(_, p) => {
+                                if let Ok(mut cache) = this.cache.lock()
+                                    && let Some(parent) = p.parent()
+                                {
+                                    cache.invalidate(parent);
+                                }
                                 if let Some(parent) = p.parent() {
                                     this.expanded.insert(parent.to_owned());
                                 }
                                 this.selected = Some(p)
                             }
-                            Operation::Trash(_) => this.selected = None,
+                            Operation::Trash(p) => {
+                                if let Ok(mut cache) = this.cache.lock() {
+                                    cache.invalidate_under(&p);
+                                    if let Some(parent) = p.parent() {
+                                        cache.invalidate(parent);
+                                    }
+                                }
+                                this.selected = None
+                            }
                         }
                         cx.emit(FileEvent::Changed);
                         this.refresh(cx)
