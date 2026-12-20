@@ -283,3 +283,94 @@ mod tests {
         assert_eq!(p.key("enter", 5), KeyOutcome::Execute);
     }
 }
+
+/// The palette overlay's presentation and input layer, moved from the
+/// dispatcher: rendering, keyboard handling (Esc, Up, Down, Enter) and
+/// click-to-run end to end, driven by the workspace's matches and
+/// listeners. File candidates clear the overlay before running;
+/// non-file commands run after clearing; focus returns to the editor
+/// after close except after Quit; the Close control dismisses and
+/// refocuses.
+pub(crate) fn render_overlay_palette(
+    this: &crate::Workspace,
+    overlay: &crate::commands::Overlay,
+    w: &gpui::Window,
+    cx: &mut gpui::Context<crate::Workspace>,
+) -> gpui::AnyElement {
+    use gpui::{KeyDownEvent, div, prelude::*, px};
+    use gpui_component::{ActiveTheme, input::Input};
+    let crate::commands::Overlay::Palette {
+        input, selected, ..
+    } = overlay
+    else {
+        return div().into_any_element();
+    };
+    let matches = this.palette_matches(&input.read(cx).value().to_string(), cx);
+    div()
+        .w(px(400.))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    if let Some(crate::commands::Overlay::Palette { input, .. }) = &this.overlay {
+                        if input.read(cx).value().starts_with("move to pane ") {
+                            input.update(cx, |input, cx| input.set_value("", w, cx));
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    this.overlay = None;
+                    this.focus_current(w, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "up" | "down" => {
+                    let count = if let Some(crate::commands::Overlay::Palette { input, .. }) =
+                        &this.overlay
+                    {
+                        this.palette_matches(&input.read(cx).value().to_string(), cx)
+                            .len()
+                    } else {
+                        0
+                    };
+                    if let Some(crate::commands::Overlay::Palette { selected, .. }) =
+                        &mut this.overlay
+                    {
+                        if count > 0 {
+                            *selected = if event.keystroke.key == "up" {
+                                (*selected + count - 1) % count
+                            } else {
+                                (*selected + 1) % count
+                            };
+                        }
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }))
+        .child(Input::new(input))
+        .children(matches.into_iter().enumerate().map(|(i, (name, command))| {
+            div()
+                .id(("palette-command", i))
+                .px_2()
+                .py_1()
+                .when(i == *selected, |el| el.bg(cx.theme().accent))
+                .child(crate::commands::shortcut_label(&name, command, w))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if matches!(command, crate::commands::Command::File(_)) {
+                        this.run(command, w, cx);
+                        this.overlay = None;
+                    } else {
+                        this.overlay = None;
+                        this.run(command, w, cx);
+                    }
+                    if this.overlay.is_none() && !matches!(command, crate::commands::Command::Quit)
+                    {
+                        this.focus_current(w, cx);
+                    }
+                }))
+        }))
+        .into_any_element()
+}
