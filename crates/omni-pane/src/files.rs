@@ -61,7 +61,6 @@ enum Command {
     Copy,
     Cut,
     Paste,
-    Trash,
     Undo,
     Terminal,
     Finder,

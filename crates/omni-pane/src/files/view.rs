@@ -94,7 +94,6 @@ impl Files {
                 Ok(to) => self.run(Operation::Copy(p, to), false, cx),
                 Err(e) => self.error = Some(e.to_string()),
             },
-            Trash => self.run(Operation::Trash(p), false, cx),
             Undo => {
                 if let Some(u) = self.undo.last() {
                     match u.checked() {
@@ -289,16 +288,14 @@ impl Files {
             ("Reveal in Finder", Finder),
             ("Terminal Here", Terminal),
         ]);
-        if !background {
-            items.push(("Move to Trash", Trash))
-        }
-        if !self.undo.is_empty() {
+        let has_undo = !self.undo.is_empty();
+        if has_undo {
             items.push(("Undo", Undo))
         }
         let weak = cx.weak_entity();
         move |mut menu, _, _| {
             for &(label, cmd) in &items {
-                if matches!(cmd, Open | Rename | CopyPath | Trash) {
+                if matches!(cmd, Open | Rename | CopyPath) {
                     menu = menu.separator()
                 }
                 let weak = weak.clone();
@@ -306,6 +303,26 @@ impl Files {
                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
                     let _ = weak.update(cx, |this, cx| this.command(cmd, p.clone(), w, cx));
                 }));
+            }
+            if !background {
+                let weak = weak.clone();
+                let target = p.clone();
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Move to Trash").on_click(move |_, w, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.selected = Some(target.clone());
+                                cx.notify();
+                            });
+                            w.dispatch_action(
+                                Box::new(crate::commands::Run {
+                                    command: crate::commands::Command::DeleteFile,
+                                }),
+                                cx,
+                            );
+                        }),
+                    );
             }
             menu
         }
