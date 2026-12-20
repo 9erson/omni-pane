@@ -574,31 +574,38 @@ impl AudioView {
         self.peaks_generation
     }
 
-    pub fn apply_command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+    /// The audio player's own command surface, matched exhaustively over
+    /// its sub-enum — no wildcard fallthrough over foreign viewer verbs.
+    pub fn apply_audio_command(
+        &mut self,
+        cmd: crate::viewer_commands::AudioCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::viewer_commands::AudioCommand;
         match cmd {
-            Command::AudioPlayPause => self.toggle_play(window, cx),
-            Command::AudioSeekBackward => {
+            AudioCommand::PlayPause => self.toggle_play(window, cx),
+            AudioCommand::SeekBackward => {
                 self.seek_to_ms(
                     step_position(self.position_ms, -(SEEK_STEP_MS as i64), self.duration_ms()),
                     window,
                     cx,
                 );
             }
-            Command::AudioSeekForward => {
+            AudioCommand::SeekForward => {
                 self.seek_to_ms(
                     step_position(self.position_ms, SEEK_STEP_MS as i64, self.duration_ms()),
                     window,
                     cx,
                 );
             }
-            Command::AudioSeekStart => self.seek_to_ms(0, window, cx),
-            Command::AudioSeekEnd => {
+            AudioCommand::GoToStart => self.seek_to_ms(0, window, cx),
+            AudioCommand::GoToEnd => {
                 let duration = self.duration_ms();
                 if duration > 0 {
                     self.seek_to_ms(duration, window, cx);
                 }
             }
-            _ => {}
         }
     }
 
@@ -1066,7 +1073,15 @@ impl AudioView {
                     .label(if playing { "⏸" } else { "▶" })
                     .on_click(move |_, w, cx| {
                         if let Some(run) = &run_play {
-                            run(Command::AudioPlayPause, w, cx);
+                            run(
+                                crate::commands::Command::Viewer(
+                                    crate::viewer_commands::ViewerCommand::Audio(
+                                        crate::viewer_commands::AudioCommand::PlayPause,
+                                    ),
+                                ),
+                                w,
+                                cx,
+                            );
                         }
                     }),
             )
@@ -1266,12 +1281,14 @@ impl Render for AudioView {
         let path_for_menu = self.path.clone();
         let context_menu =
             move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
+                use crate::viewer_commands::{AudioCommand, ViewerCommand};
+                let audio = |c| Command::Viewer(ViewerCommand::Audio(c));
                 for (label, cmd) in [
-                    ("Play/Pause Audio", Command::AudioPlayPause),
-                    ("Seek Audio Backward", Command::AudioSeekBackward),
-                    ("Seek Audio Forward", Command::AudioSeekForward),
-                    ("Go to Audio Start", Command::AudioSeekStart),
-                    ("Go to Audio End", Command::AudioSeekEnd),
+                    ("Play/Pause Audio", audio(AudioCommand::PlayPause)),
+                    ("Seek Audio Backward", audio(AudioCommand::SeekBackward)),
+                    ("Seek Audio Forward", audio(AudioCommand::SeekForward)),
+                    ("Go to Audio Start", audio(AudioCommand::GoToStart)),
+                    ("Go to Audio End", audio(AudioCommand::GoToEnd)),
                 ] {
                     let run_cb = run_cb.clone();
                     menu = menu.item(
