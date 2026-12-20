@@ -53,6 +53,7 @@ impl Workspace {
             visible: vec![],
             drag_target: None,
             command_mru: Default::default(),
+            toasts: Default::default(),
         };
         cx.observe_window_appearance(w, |_, w, cx| {
             crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
@@ -793,6 +794,22 @@ impl Workspace {
 
     /// Leave Zen, restoring the snapshotted sidebar visibility. A no-op
     /// when Zen is off.
+    /// Push a transient report onto the window's toast stack and arm its
+    /// lifetime timer.
+    pub(super) fn report_toast(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.toasts.push(text, crate::epoch_ms());
+        let lifetime = Duration::from_millis(omni_core::ToastStack::LIFETIME_MS);
+        cx.spawn(async move |weak, cx| {
+            Timer::after(lifetime).await;
+            let _ = weak.update(cx, |this, cx| {
+                this.toasts.expire(crate::epoch_ms());
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn exit_zen(&mut self) {
         if let Some((explorer, inspector)) = self.zen.exit() {
             self.state.explorer = explorer;

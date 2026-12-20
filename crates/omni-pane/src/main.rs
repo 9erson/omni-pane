@@ -111,6 +111,15 @@ struct Workspace {
     /// Per-window, in-memory most-recent-first record of executed palette
     /// rows feeding the palette's ranking. Never persisted.
     command_mru: palette::CommandMru,
+    /// Per-window floating toast pill stack (runtime-only).
+    toasts: omni_core::ToastStack,
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App) {

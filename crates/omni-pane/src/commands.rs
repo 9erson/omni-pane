@@ -93,12 +93,13 @@ impl Workspace {
         match transform(text) {
             Ok(rewritten) => {
                 self.rewrite_editor_buffer(doc, rewritten, w, cx);
-                self.message = Some(done.to_owned());
+                self.report_toast(done, cx);
             }
             Err((line, column)) => {
-                self.message = Some(format!(
-                    "Invalid JSON at line {line}, column {column}; buffer unchanged"
-                ));
+                self.report_toast(
+                    format!("Invalid JSON at line {line}, column {column}; buffer unchanged"),
+                    cx,
+                );
             }
         }
     }
