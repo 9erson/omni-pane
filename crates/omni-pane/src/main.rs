@@ -35,7 +35,6 @@ use audio::AudioView;
 use browser::Browser;
 use commands::{Command, Overlay};
 use docx::DocxView;
-use editor::Buffer;
 use files::{FileEvent, Files};
 use gpui::{prelude::*, *};
 use gpui_component::{Root, Theme, input::InputState};
@@ -95,7 +94,7 @@ struct Workspace {
     id: i64,
     state: Session,
     views: HashMap<Id, View>,
-    buffers: HashMap<Id, Buffer>,
+    buffers: omni_core::buffers::DocumentBuffers,
     explorer: Entity<Files>,
     focus: FocusHandle,
     zen: omni_core::ZenSidebar,

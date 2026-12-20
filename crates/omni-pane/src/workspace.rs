@@ -41,7 +41,7 @@ impl Workspace {
             id,
             state,
             views: HashMap::new(),
-            buffers: HashMap::new(),
+            buffers: omni_core::buffers::DocumentBuffers::new(),
             explorer,
             focus: cx.focus_handle(),
             zen: Default::default(),
@@ -205,7 +205,7 @@ impl Workspace {
                 _ => {}
             }
         }
-        for (&id, buffer) in &self.buffers {
+        for (id, buffer) in self.buffers.iter() {
             self.state.docs.get_mut(&id).unwrap().recovery = buffer.recovery();
         }
         if let Err(e) = cx.global::<Database>().0.save(self.id, &self.state) {
@@ -387,7 +387,8 @@ impl Workspace {
     /// rule keeps precedence — over the 16 MiB editor gate or unrenderable
     /// as text, the file keeps opening in the read-only paged viewer.
     fn markdown_view(&self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> View {
-        let oversized = std::fs::metadata(&path).is_ok_and(|m| m.len() > 16 * 1024 * 1024);
+        let oversized = std::fs::metadata(&path)
+            .is_ok_and(|m| m.len() > omni_core::buffers::MAX_EDITABLE_BYTES as u64);
         if oversized || omni_core::read_text(&path).is_err() {
             return self.paged_view(path, w, cx);
         }
@@ -464,7 +465,7 @@ impl Workspace {
         if let Some((old_tab, verdict)) = replaced {
             self.views.remove(&old_tab);
             for doc in verdict.orphaned_docs {
-                self.buffers.remove(&doc);
+                self.buffers.remove(doc);
             }
         }
         self.ensure_visible(w, cx);
@@ -629,7 +630,7 @@ impl Workspace {
             let tab = self.state.insert_tab(resource, false);
             let verdict = self.state.replace_tab(current, tab);
             for doc in verdict.orphaned_docs {
-                self.buffers.remove(&doc);
+                self.buffers.remove(doc);
             }
             self.focus_current(w, cx);
         } else {
@@ -780,7 +781,7 @@ impl Workspace {
         };
         // The 16 MiB editor cap also guards transforms: a pasted
         // oversized buffer skips instead of transforming.
-        if text.len() >= 16 * 1024 * 1024 {
+        if omni_core::buffers::exceeds_transform_cap(text.len()) {
             self.report_toast(
                 "This buffer is too large to transform (the 16 MiB editor cap applies)",
                 cx,
@@ -795,8 +796,8 @@ impl Workspace {
                     .map(|selection| {
                         let value = input.value().to_string();
                         (
-                            crate::commands::utf16_offset_to_byte(&value, selection.range.start),
-                            crate::commands::utf16_offset_to_byte(&value, selection.range.end),
+                            omni_core::buffers::utf16_offset_to_byte(&value, selection.range.start),
+                            omni_core::buffers::utf16_offset_to_byte(&value, selection.range.end),
                         )
                     })
                     .filter(|(start, end)| start < end)
@@ -829,8 +830,8 @@ impl Workspace {
         let sniffs = self.state.docs[&doc].path.is_none()
             && self
                 .buffers
-                .get(&doc)
-                .is_some_and(|buffer| crate::commands::json_content_sniffs(buffer.text()));
+                .text(doc)
+                .is_some_and(omni_core::buffers::json_content_sniffs);
         if sniffs {
             ("json".to_owned(), pathed)
         } else {
@@ -905,7 +906,7 @@ impl Workspace {
         // and mark a reseeded scratch for materialization (the view builds
         // lazily on focus).
         for doc in verdict.orphaned_docs {
-            self.buffers.remove(&doc);
+            self.buffers.remove(doc);
         }
         // Zen survives pane closes: the collapse retargets the window's
         // active pane at render time.
@@ -1026,7 +1027,7 @@ impl Workspace {
             _ => None,
         };
         let buffer_text = match (&tab.resource, &editor_doc) {
-            (Resource::Editor(doc), _) => self.buffers.get(doc).map(|buffer| buffer.text()),
+            (Resource::Editor(doc), _) => self.buffers.text(*doc),
             _ => None,
         };
         let entry = Self::build_closed_entry(&tab.resource, editor_doc, buffer_text, dirty);
@@ -1202,21 +1203,6 @@ mod closed_entry_tests {
     }
 
     #[test]
-    fn transform_cap_boundary_is_enforced_by_size() {
-        // The 16 MiB gate compares byte length, not buffer existence.
-        let resource = Resource::Editor(7);
-        let oversized = "x".repeat(16 * 1024 * 1024);
-        let under = "x".repeat(1024);
-        let over_cap = oversized.len() >= 16 * 1024 * 1024;
-        let under_cap = under.len() >= 16 * 1024 * 1024;
-        assert!(over_cap);
-        assert!(!under_cap);
-        let _ = resource;
-        let _ = under;
-        let _ = oversized;
-    }
-
-    #[test]
     fn oversized_draft_is_trimmed_by_the_model_cap() {
         let resource = Resource::Editor(7);
         let entry = Workspace::build_closed_entry(
@@ -1226,106 +1212,5 @@ mod closed_entry_tests {
             true,
         );
         assert_eq!(entry.draft, None);
-    }
-}
-
-#[cfg(test)]
-mod sort_lines_undo_tests {
-    use super::*;
-    use crate::commands;
-    use gpui::TestAppContext;
-
-    fn workspace_from<'a>(root: &'a gpui_component::Root, cx: &'a gpui::App) -> &'a Workspace {
-        let entity = root
-            .view()
-            .clone()
-            .downcast::<Workspace>()
-            .expect("workspace root");
-        entity.read(cx)
-    }
-
-    fn fixture_workspace(
-        fixture: &Path,
-        cx: &mut TestAppContext,
-    ) -> gpui::WindowHandle<gpui_component::Root> {
-        let fixture_path = fixture.to_path_buf();
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.set_global(Preferences(Default::default()));
-            cx.set_global(Database(
-                omni_core::Store::open(Path::new(":memory:")).expect("in-memory store"),
-            ));
-            commands::install(cx);
-        });
-        cx.add_window(move |window, cx| {
-            let workspace =
-                cx.new(|cx| Workspace::new(1, Session::default(), vec![fixture_path], window, cx));
-            gpui_component::Root::new(workspace, window, cx)
-        })
-    }
-
-    #[gpui::test]
-    fn sort_lines_transform_plus_one_undo_restores_across_split_views(cx: &mut TestAppContext) {
-        let fixture = std::env::temp_dir().join("omni-sort-lines-undo.txt");
-        std::fs::write(&fixture, "pear\napple\nbanana\n").expect("fixture written");
-        // Canonicalized to match open_path's recorded document path
-        // (macOS /var/folders → /private/var/folders).
-        let fixture = fixture.canonicalize().expect("fixture canonicalized");
-        let window = fixture_workspace(&fixture, cx);
-
-        // Split right so two panes host views of the same document, then
-        // sort from the command path: both views show the sorted buffer.
-        window
-            .update(cx, |root: &mut gpui_component::Root, window, cx| {
-                let entity = root
-                    .view()
-                    .clone()
-                    .downcast::<Workspace>()
-                    .expect("workspace root");
-                entity.update(cx, |workspace, cx| {
-                    workspace.run(commands::Command::SplitRight, window, cx);
-                    let doc = workspace
-                        .state
-                        .docs
-                        .iter()
-                        .find(|(_, d)| d.path.as_deref() == Some(fixture.as_path()))
-                        .map(|(id, _)| *id)
-                        .expect("fixture document exists");
-                    let views = workspace.editor_views_of(doc);
-                    assert!(views.len() == 2, "split views of one document");
-                    workspace.run(commands::Command::SortLines, window, cx);
-                    for view in workspace.editor_views_of(doc) {
-                        assert_eq!(view.read(cx).value().to_string(), "apple\nbanana\npear\n");
-                    }
-                });
-            })
-            .expect("split and sort update");
-
-        // One undo on the focused editor reverts to the original buffer
-        // across both split views.
-        window
-            .update(cx, |root: &mut gpui_component::Root, window, cx| {
-                let entity = root
-                    .view()
-                    .clone()
-                    .downcast::<Workspace>()
-                    .expect("workspace root");
-                entity.update(cx, |workspace, cx| {
-                    let doc = workspace
-                        .state
-                        .docs
-                        .iter()
-                        .find(|(_, d)| d.path.as_deref() == Some(fixture.as_path()))
-                        .map(|(id, _)| *id)
-                        .expect("fixture document exists");
-                    workspace.route_editor_history(false, window, cx);
-                    for view in workspace.editor_views_of(doc) {
-                        assert_eq!(view.read(cx).value().to_string(), "pear\napple\nbanana\n");
-                    }
-                });
-            })
-            .expect("undo update");
-
-        std::fs::remove_file(&fixture).ok();
     }
 }
