@@ -55,6 +55,7 @@ impl Workspace {
             drag_ui: Default::default(),
             command_mru: Default::default(),
             toasts: Default::default(),
+            inline_rename: None,
         };
         cx.observe_window_appearance(w, |_, w, cx| {
             crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
@@ -215,6 +216,68 @@ impl Workspace {
 
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.focus_current_inner(true, w, cx);
+    }
+
+    pub(super) fn start_inline_rename(
+        &mut self,
+        target: crate::RenameTarget,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::files::rename::{InlineEditEvent, InlineEditOutcome, inline_edit_transition};
+        if inline_edit_transition(InlineEditEvent::Open) != InlineEditOutcome::Editing {
+            return;
+        }
+        let current_name = name(&path);
+        let input = cx.new(|cx| gpui_component::input::InputState::new(w, cx));
+        input.update(cx, |input, cx| {
+            input.set_value(current_name, w, cx);
+            input.focus(w, cx);
+        });
+        let sub = cx.subscribe_in(&input, w, |this, _input, event, w, cx| match event {
+            gpui_component::input::InputEvent::PressEnter { .. } => {
+                this.finish_inline_rename(InlineEditEvent::CommitEnter, w, cx);
+            }
+            gpui_component::input::InputEvent::Blur => {
+                this.finish_inline_rename(InlineEditEvent::CommitBlur, w, cx);
+            }
+            _ => {}
+        });
+        self.inline_rename = Some(crate::InlineRename {
+            target,
+            path,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn finish_inline_rename(
+        &mut self,
+        event: crate::files::rename::InlineEditEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::files::rename::{InlineEditOutcome, inline_edit_transition};
+        let Some(rename) = self.inline_rename.take() else {
+            return;
+        };
+        match inline_edit_transition(event) {
+            InlineEditOutcome::Submit => {
+                let candidate = rename.input.read(cx).value().to_string();
+                let path = rename.path;
+                self.explorer
+                    .update(cx, |files, cx| files.rename_item(path, &candidate, cx));
+            }
+            InlineEditOutcome::CloseRevert | InlineEditOutcome::CloseRevertReport => {}
+            InlineEditOutcome::Editing => {
+                self.inline_rename = Some(rename);
+                return;
+            }
+        }
+        self.focus_current(w, cx);
+        cx.notify();
     }
 
     /// Pure verdict mapping for `confirm`: index `0` is the confirm button;
