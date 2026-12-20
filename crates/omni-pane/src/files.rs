@@ -4,6 +4,7 @@ mod listing;
 mod operations;
 pub(crate) mod rename;
 mod view;
+use folder_sizes::{FolderSizes, FsSizeSource, apply_folder_size};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use listing::{FsDirSource, Listing, ListingCache, Row};
@@ -111,6 +112,8 @@ pub struct Files {
     /// Per-directory listing cache keeping expand/collapse and targeted watcher
     /// refreshes proportional to the changed directories.
     cache: Arc<std::sync::Mutex<ListingCache>>,
+    /// In-memory bounded folder-size cache for directory-tab listings (#176).
+    folder_sizes: Arc<std::sync::Mutex<FolderSizes>>,
 }
 
 impl Files {
@@ -207,6 +210,7 @@ impl Files {
             git_badges: HashMap::new(),
             git_epoch: 0,
             cache: Arc::new(std::sync::Mutex::new(ListingCache::default())),
+            folder_sizes: Arc::new(std::sync::Mutex::new(FolderSizes::default())),
         };
         this.refresh(cx);
         this
@@ -318,6 +322,36 @@ impl Files {
         self.selected = Some(path);
         self.refresh(cx)
     }
+    /// Progressively populate directory-tab folder sizes on the background
+    /// executor so listings render immediately while sizes arrive per row.
+    fn fill_folder_sizes(&mut self, cx: &mut Context<Self>) {
+        let folders: Vec<PathBuf> = self
+            .rows
+            .iter()
+            .filter(|r| r.folder)
+            .map(|r| r.path.clone())
+            .collect();
+        for folder in folders {
+            let sizes = self.folder_sizes.clone();
+            let path = folder.clone();
+            let work = cx.background_executor().spawn(async move {
+                sizes
+                    .lock()
+                    .ok()
+                    .map(|mut cache| cache.get_or_compute(&path, &FsSizeSource))
+            });
+            cx.spawn(async move |weak, cx| {
+                let Some(size) = work.await else { return };
+                let _ = weak.update(cx, |this, cx| {
+                    if this.dir.is_some() && apply_folder_size(&mut this.rows, &folder, size) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_git_badges(cx);
         let roots = self.roots.clone();
@@ -369,6 +403,9 @@ impl Files {
                     this.error = list.error
                 }
                 this.rows = list.rows;
+                if this.dir.is_some() {
+                    this.fill_folder_sizes(cx);
+                }
                 if let Some(i) = this.index() {
                     this.scroll.scroll_to_item(i, ScrollStrategy::Center)
                 } else {
