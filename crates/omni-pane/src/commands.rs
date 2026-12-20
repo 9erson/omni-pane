@@ -497,8 +497,7 @@ impl Workspace {
                 if self.state.layout.panes().iter().any(|p| p.id == pane)
                     && pane != self.state.active
                 {
-                    self.state.layout.move_tab(self.state.current(), pane, None);
-                    self.state.active = pane;
+                    self.state.move_tab_to_pane(self.state.current(), pane);
                     self.sort_pins();
                     self.changed(cx);
                 }

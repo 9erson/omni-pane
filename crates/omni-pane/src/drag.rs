@@ -849,8 +849,7 @@ impl Workspace {
                     && source_idx.is_some_and(|src| insert_idx == src || insert_idx == src + 1);
                 if !noop {
                     let before = pane_tabs.get(insert_idx).copied();
-                    this.state.layout.move_tab(drag.tab, pane, before);
-                    this.state.active = pane;
+                    this.state.reorder_tab(drag.tab, pane, before);
                 }
                 this.promote(drag.tab, cx);
                 this.sort_pins();
@@ -945,8 +944,7 @@ impl Workspace {
                     cx.stop_propagation();
                     return;
                 }
-                this.state.layout.move_tab(drag.tab, pane, None);
-                this.state.active = pane;
+                this.state.move_tab_to_pane(drag.tab, pane);
                 this.promote(drag.tab, cx);
                 this.sort_pins();
                 this.clear_tab_drag(w, cx);

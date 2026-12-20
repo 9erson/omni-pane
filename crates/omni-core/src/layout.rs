@@ -138,6 +138,27 @@ impl Layout {
     }
 }
 
+impl Layout {
+    /// Move `tab` into `dest` at the pre-clamped insertion index. Same-pane
+    /// moves first strip the tab, then re-insert at the index (the index
+    /// shifts down by one when the strip is before the tab's old slot).
+    pub fn move_tab_clamped(&mut self, tab: Id, dest: Id, index: usize) {
+        let old_pos = self.pane(dest).tabs.iter().position(|t| *t == tab);
+        self.remove(tab);
+        let p = self.pane_mut(dest);
+        let mut i = index;
+        if let Some(old) = old_pos
+            && old < i
+        {
+            // The removed tab sat before the insertion slot in the same
+            // pane: the slot shifts down by one.
+            i = i.saturating_sub(1);
+        }
+        p.tabs.insert(i.min(p.tabs.len()), tab);
+        p.active = tab;
+    }
+}
+
 /// Clamp a raw tab insertion slot (`0..=tab_count`) so pinned tabs stay in
 /// `0..=pinned_count` and unpinned tabs stay in `pinned_count..=tab_count`.
 pub fn clamp_tab_insertion_index(
