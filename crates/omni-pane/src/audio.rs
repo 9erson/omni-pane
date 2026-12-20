@@ -464,6 +464,11 @@ pub struct AudioView {
 
     seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
 
+    editing: bool,
+    edit_buffer: Option<omni_core::audio_edit::AudioBuffer>,
+    edit_sel: (f32, f32),
+    edit_status: Option<String>,
+
     workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
 
@@ -499,6 +504,10 @@ impl AudioView {
             hud_fade_epoch: 0,
             hud_hide_task: None,
             seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
+            editing: false,
+            edit_buffer: None,
+            edit_sel: (0.0, 1.0),
+            edit_status: None,
             workspace_run: Some(on_command),
         };
         cx.on_release(|this, _| {
@@ -607,7 +616,235 @@ impl AudioView {
                     self.seek_to_ms(duration, window, cx);
                 }
             }
+            AudioCommand::ToggleEdit => self.toggle_edit(window, cx),
         }
+    }
+
+    fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing {
+            if self.playing {
+                self.toggle_play(window, cx);
+            }
+            if self.edit_buffer.is_none() {
+                match fs::read(&self.path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| omni_core::audio_edit::AudioBuffer::decode_wav_pcm16(&bytes))
+                {
+                    Ok(buf) => {
+                        self.edit_buffer = Some(buf);
+                        self.edit_sel = (0.0, 1.0);
+                        self.edit_status = Some("WAV loaded for editing".into());
+                    }
+                    Err(err) => {
+                        self.edit_status =
+                            Some(format!("Edit save supports 16-bit PCM WAV ({err})"));
+                    }
+                }
+            }
+        } else {
+            self.reload(window, cx);
+        }
+        self.editing = !self.editing;
+        cx.notify();
+    }
+
+    fn edit_frame_range(&self) -> (usize, usize) {
+        let Some(buf) = self.edit_buffer.as_ref() else {
+            return (0, 0);
+        };
+        let frames = buf.frame_count();
+        let a = ((self.edit_sel.0.clamp(0.0, 1.0)) * frames as f32).round() as usize;
+        let b = ((self.edit_sel.1.clamp(0.0, 1.0)) * frames as f32).round() as usize;
+        (a.min(b), a.max(b))
+    }
+
+    fn save_audio_edits(&mut self, cx: &mut Context<Self>) {
+        let Some(buf) = self.edit_buffer.as_mut() else {
+            self.edit_status = Some("Only 16-bit PCM WAV files can be overwritten in place".into());
+            cx.notify();
+            return;
+        };
+        let tmp = self.path.with_extension("wav.omni-tmp");
+        let bytes = buf.encode_wav_pcm16();
+        let result = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, &self.path));
+        match result {
+            Ok(()) => {
+                buf.clear_dirty();
+                self.edit_status = Some("Saved WAV".into());
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                omni_core::observability::error(
+                    "omni_pane::audio",
+                    "save_error",
+                    format!("Failed to save WAV: {err}"),
+                    Some(serde_json::json!({ "path": self.path.display().to_string() })),
+                );
+                self.edit_status = Some(format!("Save failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_edit_mode(&self, cx: &mut Context<Self>) -> AnyElement {
+        let peaks: Vec<f32> = self
+            .edit_buffer
+            .as_ref()
+            .map(|b| b.peaks(96))
+            .or_else(|| {
+                self.peaks
+                    .as_ref()
+                    .map(|p| p.iter().copied().take(96).collect())
+            })
+            .unwrap_or_default();
+        let status = self
+            .edit_status
+            .clone()
+            .unwrap_or_else(|| "Edit mode".into());
+        let (sel_start, sel_end) = (
+            self.edit_sel.0.min(self.edit_sel.1),
+            self.edit_sel.0.max(self.edit_sel.1),
+        );
+        let bar_count = peaks.len().max(1);
+        let waveform = div()
+            .w_full()
+            .h(px(120.))
+            .px_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .children(peaks.into_iter().enumerate().map(|(i, amp)| {
+                let frac = i as f32 / bar_count as f32;
+                let selected = frac >= sel_start && frac <= sel_end;
+                let h = (amp * 96.0).max(4.0);
+                div().flex_1().h(px(h)).rounded_sm().bg(if selected {
+                    cx.theme().accent
+                } else {
+                    cx.theme().muted_foreground.opacity(0.45)
+                })
+            }));
+
+        let btn = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_size(px(12.))
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .cursor_pointer()
+                .child(label)
+        };
+
+        div()
+            .size_full()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        btn("audio-cut", "Cut").on_click(cx.listener(|this, _, _, cx| {
+                            let (a, b) = this.edit_frame_range();
+                            if let Some(buf) = this.edit_buffer.as_mut()
+                                && buf.cut(a, b)
+                            {
+                                this.edit_status = Some("Cut selection".into());
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        btn("audio-copy", "Copy").on_click(cx.listener(|this, _, _, cx| {
+                            let (a, b) = this.edit_frame_range();
+                            if let Some(buf) = this.edit_buffer.as_mut()
+                                && buf.copy(a, b)
+                            {
+                                this.edit_status = Some("Copied selection".into());
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        btn("audio-paste", "Paste").on_click(cx.listener(|this, _, _, cx| {
+                            let (a, _) = this.edit_frame_range();
+                            if let Some(buf) = this.edit_buffer.as_mut()
+                                && buf.paste(a)
+                            {
+                                this.edit_status = Some("Pasted".into());
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        btn("audio-trim", "Trim").on_click(cx.listener(|this, _, _, cx| {
+                            let (a, b) = this.edit_frame_range();
+                            if let Some(buf) = this.edit_buffer.as_mut()
+                                && buf.trim(a, b)
+                            {
+                                this.edit_sel = (0.0, 1.0);
+                                this.edit_status = Some("Trimmed".into());
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(btn("audio-normalize", "Normalize").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let (a, b) = this.edit_frame_range();
+                            if let Some(buf) = this.edit_buffer.as_mut()
+                                && buf.normalize(a, b)
+                            {
+                                this.edit_status = Some("Normalized".into());
+                                cx.notify();
+                            }
+                        },
+                    )))
+                    .child(
+                        btn("audio-undo", "Undo").on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(buf) = this.edit_buffer.as_mut()
+                                && buf.undo()
+                            {
+                                this.edit_status = Some("Undid edit".into());
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        btn("audio-save", "Save WAV")
+                            .on_click(cx.listener(|this, _, _, cx| this.save_audio_edits(cx))),
+                    )
+                    .child(
+                        btn("audio-play-mode", "Play Mode")
+                            .on_click(cx.listener(|this, _, w, cx| this.toggle_edit(w, cx))),
+                    ),
+            )
+            .child(waveform)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "Selection: {}%–{}% · {}",
+                        (sel_start * 100.0).round() as i32,
+                        (sel_end * 100.0).round() as i32,
+                        status
+                    )),
+            )
+            .into_any_element()
     }
 
     /// Play/pause toggle. After natural track end, play re-opens the decoder
@@ -1302,6 +1539,7 @@ impl Render for AudioView {
                     ("Seek Audio Forward", audio(AudioCommand::SeekForward)),
                     ("Go to Audio Start", audio(AudioCommand::GoToStart)),
                     ("Go to Audio End", audio(AudioCommand::GoToEnd)),
+                    ("Edit / Play Audio", audio(AudioCommand::ToggleEdit)),
                 ] {
                     let run_cb = run_cb.clone();
                     menu = menu.item(
@@ -1322,7 +1560,9 @@ impl Render for AudioView {
                     )
             };
 
-        let content: AnyElement = if let Some(reason) = self.error.clone() {
+        let content: AnyElement = if self.editing {
+            self.render_edit_mode(cx)
+        } else if let Some(reason) = self.error.clone() {
             self.render_error_card(&reason, cx)
         } else if !self.probed {
             div().size_full().into_any_element()

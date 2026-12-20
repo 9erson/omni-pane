@@ -254,6 +254,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Audio),
     ),
     spec(
+        "Edit / Play Audio",
+        audio(AudioCommand::ToggleEdit),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
         "Seek Audio Backward",
         audio(AudioCommand::SeekBackward),
         CommandScope::Viewer(ViewerKind::Audio),

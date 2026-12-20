@@ -51,6 +51,7 @@ pub(crate) enum AudioCommand {
     SeekForward,
     GoToStart,
     GoToEnd,
+    ToggleEdit,
 }
 
 /// The wrapped viewer command: the payload names its owning viewer by type.
