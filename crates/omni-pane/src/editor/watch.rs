@@ -30,6 +30,25 @@ pub(crate) enum ReloadDecision {
 /// local snapshot, and whether the disk text differs from the baseline.
 /// The three-clause guard predicate is the composition point — the
 /// decision composes it rather than reimplementing it.
+/// The post-prompt staleness verdict: the disk text re-read after the
+/// dialog must still match what was offered, and the guard must still
+/// hold on refreshed inputs. True when the offered reload applies.
+fn post_prompt_applies(
+    current_disk: Option<&str>,
+    offered: &str,
+    current_path: Option<&PathBuf>,
+    path: &PathBuf,
+    saved: &str,
+    text: &str,
+    baseline: &str,
+    local: &str,
+) -> bool {
+    // The disk text must still match what was offered, and the guard must
+    // still hold on refreshed inputs.
+    current_disk == Some(offered)
+        && reload_allowed(current_path, path, saved, text, baseline, local)
+}
+
 fn reload_decision(
     current_path: Option<&PathBuf>,
     path: &PathBuf,
@@ -65,10 +84,7 @@ impl Workspace {
         let Some(buffer) = self.buffers.get_mut(&doc) else {
             return;
         };
-        buffer.saved = disk.clone();
-        buffer.text = disk.clone();
-        buffer.undo.clear();
-        buffer.redo.clear();
+        buffer.apply_reload(&disk);
         let views: Vec<_> = self
             .views
             .iter()
@@ -213,20 +229,18 @@ impl Workspace {
                         return false;
                     };
                     // Refreshed inputs: a document that changed while the
-                    // dialog was open resolves to Ignore instead of
-                    // applying a stale reload.
-                    let disk_differs = current_disk.as_ref().is_ok_and(|t| *t == disk);
-                    matches!(
-                        reload_decision(
-                            this.state.docs.get(&doc).and_then(|d| d.path.as_ref()),
-                            &path,
-                            &buffer.saved,
-                            &buffer.text,
-                            &baseline,
-                            &local,
-                            disk_differs,
-                        ),
-                        ReloadDecision::SilentReload
+                    // dialog was open declines instead of applying a stale
+                    // reload.
+                    let current_disk = current_disk.as_ref().ok().map(|t| t.as_str());
+                    post_prompt_applies(
+                        current_disk,
+                        &disk,
+                        this.state.docs.get(&doc).and_then(|d| d.path.as_ref()),
+                        &path,
+                        &buffer.saved,
+                        &buffer.text,
+                        &baseline,
+                        &local,
                     ) && {
                         this.apply_watched_reload(doc, disk, w, cx);
                         true
@@ -281,6 +295,76 @@ mod tests {
             reload_decision(cp, &path, "saved", "edited", "saved", "edited", false),
             ReloadDecision::Ignore
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn post_prompt_verdict_declines_stale_and_fresh_applies() {
+        let path = PathBuf::from("file");
+        let cp = Some(&path);
+        let offered = "offered content";
+        // Fresh disk text matching the offer and guards holding: applies.
+        assert!(post_prompt_applies(
+            Some(offered),
+            offered,
+            cp,
+            &path,
+            "saved",
+            "local",
+            "saved",
+            "local"
+        ));
+        // The disk changed again while the dialog was open: declines.
+        assert!(!post_prompt_applies(
+            Some("changed again"),
+            offered,
+            cp,
+            &path,
+            "saved",
+            "local",
+            "saved",
+            "local"
+        ));
+        // The disk went unreadable: declines.
+        assert!(!post_prompt_applies(
+            None, offered, cp, &path, "saved", "local", "saved", "local"
+        ));
+        // A guard clause no longer holds: declines.
+        assert!(!post_prompt_applies(
+            Some(offered),
+            offered,
+            None,
+            &path,
+            "saved",
+            "local",
+            "saved",
+            "local"
+        ));
+        assert!(!post_prompt_applies(
+            Some(offered),
+            offered,
+            cp,
+            &path,
+            "new saved",
+            "local",
+            "saved",
+            "local"
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn reload_buffer_transition_sets_content_and_clears_history() {
+        let mut b = Buffer {
+            text: "local".to_owned(),
+            saved: "saved".to_owned(),
+            scratch: false,
+            undo: vec!["u1".to_owned(), "u2".to_owned()],
+            redo: vec!["r1".to_owned()],
+        };
+        b.apply_reload("disk content");
+        assert_eq!(b.saved, "disk content");
+        assert_eq!(b.text, "disk content");
+        assert!(b.undo.is_empty());
+        assert!(b.redo.is_empty());
     }
 
     #[::core::prelude::v1::test]
