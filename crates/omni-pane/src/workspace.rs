@@ -35,7 +35,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let explorer = Self::files(state.roots.clone(), None, w, cx);
+        let explorer = Self::files(state.roots().to_vec(), None, w, cx);
         let mut this = Self {
             resize_origin: Default::default(),
             id,
@@ -94,7 +94,7 @@ impl Workspace {
                 .find(|(_, v)| matches!(v,View::Directory(d) if d==source))
             {
                 if let Some(path) = source.read(cx).directory() {
-                    this.state.tabs.get_mut(&id).unwrap().resource = Resource::Directory(path);
+                    this.state.set_tab_resource(id, Resource::Directory(path));
                 }
             }
             match event {
@@ -103,31 +103,7 @@ impl Workspace {
                 FileEvent::Navigated(p) => this.state.record_recent(p),
                 FileEvent::Terminal(p) => this.add(Resource::Terminal(p.clone()), false, w, cx),
                 FileEvent::Renamed(old, new) => {
-                    for doc in this.state.docs.values_mut() {
-                        if let Some(path) = &doc.path
-                            && let Ok(suffix) = path.strip_prefix(old)
-                        {
-                            doc.path = Some(if suffix.as_os_str().is_empty() {
-                                new.clone()
-                            } else {
-                                new.join(suffix)
-                            });
-                        }
-                    }
-                    let mut media_updates = Vec::new();
-                    for (&id, tab) in &mut this.state.tabs {
-                        if let Resource::Media { path, .. } = &mut tab.resource
-                            && let Ok(suffix) = path.strip_prefix(old)
-                        {
-                            let updated = if suffix.as_os_str().is_empty() {
-                                new.clone()
-                            } else {
-                                new.join(suffix)
-                            };
-                            *path = updated.clone();
-                            media_updates.push((id, updated));
-                        }
-                    }
+                    let media_updates = this.state.rename_path(old, new);
                     for (id, updated) in media_updates {
                         match this.views.get(&id) {
                             Some(View::Image(view)) => {
@@ -184,29 +160,32 @@ impl Workspace {
     }
 
     fn persist(&mut self, cx: &mut Context<Self>) {
-        self.state.roots = self.explorer.read(cx).roots();
-        for (&id, view) in &self.views {
-            let tab = self.state.tabs.get_mut(&id).unwrap();
-            match view {
-                View::Terminal(t) => tab.resource = Resource::Terminal(t.read(cx).cwd()),
-                View::Browser(b) => tab.resource = Resource::Browser(b.read(cx).url()),
-                View::Directory(f) => {
-                    if let Some(p) = f.read(cx).directory() {
-                        tab.resource = Resource::Directory(p)
-                    }
-                }
-                View::Image(v) => tab.resource = v.read(cx).resource(),
-                View::Pdf(v) => tab.resource = v.read(cx).resource(),
-                View::Sheet(v) => tab.resource = v.read(cx).resource(),
-                View::Audio(v) => tab.resource = v.read(cx).resource(),
-                View::Doc(v) => tab.resource = v.read(cx).resource(),
-                View::Markdown(v) => tab.resource = v.read(cx).resource(),
-                View::JsonTree(v) => tab.resource = v.read(cx).resource(),
-                _ => {}
-            }
+        self.state.set_roots(self.explorer.read(cx).roots());
+        let updates: Vec<(Id, Resource)> = self
+            .views
+            .iter()
+            .filter_map(|(&id, view)| {
+                let resource = match view {
+                    View::Terminal(t) => Resource::Terminal(t.read(cx).cwd()),
+                    View::Browser(b) => Resource::Browser(b.read(cx).url()),
+                    View::Directory(f) => Resource::Directory(f.read(cx).directory()?),
+                    View::Image(v) => v.read(cx).resource(),
+                    View::Pdf(v) => v.read(cx).resource(),
+                    View::Sheet(v) => v.read(cx).resource(),
+                    View::Audio(v) => v.read(cx).resource(),
+                    View::Doc(v) => v.read(cx).resource(),
+                    View::Markdown(v) => v.read(cx).resource(),
+                    View::JsonTree(v) => v.read(cx).resource(),
+                    _ => return None,
+                };
+                Some((id, resource))
+            })
+            .collect();
+        for (id, resource) in updates {
+            self.state.set_tab_resource(id, resource);
         }
         for (id, buffer) in self.buffers.iter() {
-            self.state.docs.get_mut(&id).unwrap().recovery = buffer.recovery();
+            self.state.set_doc_recovery(id, buffer.recovery());
         }
         if let Err(e) = cx.global::<Database>().0.save(self.id, &self.state) {
             self.report_toast(format!("Recovery failed: {e}"), cx);
@@ -216,25 +195,25 @@ impl Workspace {
     pub(super) fn ensure_visible(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let active: Vec<_> = self
             .state
-            .layout
+            .layout()
             .panes()
             .into_iter()
-            .filter(|p| !self.zen.is_on() || p.id == self.state.active)
+            .filter(|p| !self.zen.is_on() || p.id == self.state.active())
             .map(|p| p.active)
             .collect();
         for &id in &active {
             if self.views.contains_key(&id) {
                 continue;
             }
-            let view = match self.state.tabs[&id].resource.clone() {
+            let view = match self.state.tabs()[&id].resource.clone() {
                 Resource::Editor(d) => match self.editor(id, d, w, cx) {
                     View::Error(_)
-                        if self.state.docs[&d]
+                        if self.state.docs()[&d]
                             .path
                             .as_ref()
                             .is_some_and(|p| p.is_file()) =>
                     {
-                        self.paged_view(self.state.docs[&d].path.clone().unwrap(), w, cx)
+                        self.paged_view(self.state.docs()[&d].path.clone().unwrap(), w, cx)
                     }
                     view => view,
                 },
@@ -400,7 +379,7 @@ impl Workspace {
 
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ensure_visible(w, cx);
-        if self.state.explorer
+        if self.state.explorer()
             && let Some(path) = self.path(self.state.current()).cloned()
             && self
                 .explorer
@@ -433,13 +412,12 @@ impl Workspace {
     pub(super) fn activate(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self
             .state
-            .layout
+            .layout()
             .panes()
             .into_iter()
             .find(|p| p.tabs.contains(&id))
         {
-            self.state.active = p.id;
-            self.state.layout.pane_mut(self.state.active).active = id;
+            self.state.activate(p.id, id);
             self.focus_current(w, cx);
         }
     }
@@ -480,7 +458,7 @@ impl Workspace {
     ) {
         for path in paths {
             if path.is_dir() {
-                self.state.explorer = true;
+                self.state.set_explorer(true);
                 self.explorer.update(cx, |e, cx| {
                     e.add_root(path.canonicalize().unwrap_or_else(|_| path.clone()), cx)
                 });
@@ -503,17 +481,17 @@ impl Workspace {
             self.open_path(path, false, w, cx);
             return;
         }
-        let pane = self.state.active;
+        let pane = self.state.active();
         let reused = self
             .state
-            .layout
+            .layout()
             .pane(pane)
             .tabs
             .iter()
             .copied()
             .find(|&id| {
                 matches!(
-                    self.state.tabs.get(&id),
+                    self.state.tab(id),
                     Some(Tab {
                         resource: Resource::Directory(_),
                         ..
@@ -535,16 +513,17 @@ impl Workspace {
             }
             return;
         }
-        let active = self.state.layout.pane(pane).active;
+        let active = self.state.layout().pane(pane).active;
         // Both creation branches are user-initiated folder opens and
         // record.
         self.state.record_recent(&path);
         if self.scratch_tab(active) {
             let id = self.insert(Resource::Directory(path), false);
-            let pane = self.state.layout.pane_mut(self.state.active);
-            pane.tabs.push(id);
-            pane.active = id;
-            self.remove(active);
+            let verdict = self.state.replace_tab(active, id);
+            self.views.remove(&active);
+            for doc in verdict.orphaned_docs {
+                self.buffers.remove(doc);
+            }
             self.focus_current(w, cx);
         } else {
             self.add(Resource::Directory(path), false, w, cx);
@@ -553,14 +532,14 @@ impl Workspace {
 
     /// An empty, unmodified, unpinned scratch editor shown by exactly one tab.
     fn scratch_tab(&self, id: Id) -> bool {
-        matches!(&self.state.tabs[&id], Tab {
+        matches!(&self.state.tabs()[&id], Tab {
             resource: Resource::Editor(doc),
             pinned: false,
             ..
-        } if self.state.docs[doc].path.is_none()
-            && self.state.docs[doc].recovery.as_ref().is_none_or(|(text, _)| text.is_empty())
+        } if self.state.docs()[doc].path.is_none()
+            && self.state.docs()[doc].recovery.as_ref().is_none_or(|(text, _)| text.is_empty())
             && !self.dirty(id)
-            && self.state.tabs.values().filter(|tab| tab.resource == Resource::Editor(*doc)).count() == 1)
+            && self.state.tabs().values().filter(|tab| tab.resource == Resource::Editor(*doc)).count() == 1)
     }
 
     /// Turn a preview tab permanent so later edits, drags or pins keep it.
@@ -613,10 +592,8 @@ impl Workspace {
             // Document creation is model work; a discarded-dirty reopen
             // seeds the document with its recovery-protected draft.
             let doc = self.state.create_document(path.clone());
-            if let Some((text, saved)) = &recovery
-                && let Some(document) = self.state.docs.get_mut(&doc)
-            {
-                document.recovery = Some((text.clone(), saved.clone()));
+            if recovery.is_some() {
+                self.state.set_doc_recovery(doc, recovery);
             }
             Resource::Editor(doc)
         };
@@ -646,8 +623,7 @@ impl Workspace {
             .filter_map(|(&id, view)| {
                 if self
                     .state
-                    .tabs
-                    .get(&id)
+                    .tab(id)
                     .is_some_and(|tab| tab.resource == Resource::Editor(doc))
                 {
                     if let View::Editor(input) = view {
@@ -660,8 +636,8 @@ impl Workspace {
     }
 
     pub(super) fn path(&self, id: Id) -> Option<&PathBuf> {
-        match &self.state.tabs[&id].resource {
-            Resource::Editor(d) => self.state.docs[d].path.as_ref(),
+        match &self.state.tabs()[&id].resource {
+            Resource::Editor(d) => self.state.docs()[d].path.as_ref(),
             Resource::Directory(p) | Resource::File(p) | Resource::Media { path: p, .. } => Some(p),
             _ => None,
         }
@@ -691,8 +667,8 @@ impl Workspace {
         match self.views.get(&id) {
             Some(View::Terminal(t)) => t.read(cx).title(),
             Some(View::Browser(b)) => b.read(cx).title(),
-            _ => match &self.state.tabs[&id].resource {
-                Resource::Editor(d) => format!("Untitled {}", self.state.docs[d].number),
+            _ => match &self.state.tabs()[&id].resource {
+                Resource::Editor(d) => format!("Untitled {}", self.state.docs()[d].number),
                 Resource::Browser(s) => s.clone(),
                 _ => "Terminal".into(),
             },
@@ -711,7 +687,7 @@ impl Workspace {
             View::Doc(v) => v.read(cx).resource(),
             View::Markdown(v) => v.read(cx).resource(),
             View::JsonTree(v) => v.read(cx).resource(),
-            _ => self.state.tabs[&id].resource.clone(),
+            _ => self.state.tabs()[&id].resource.clone(),
         }
     }
 
@@ -723,7 +699,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dest = self.state.active;
+        let dest = self.state.active();
         // Duplicate decisions need live views (shell work); the layout
         // mutation, ids and activation are model work.
         let id = if let Some(id) = source {
@@ -748,11 +724,9 @@ impl Workspace {
     /// (the tab-id path is `activate`). Activates the pane's active tab
     /// through the model and focuses it like mouse activation.
     pub(super) fn activate_pane(&mut self, pane: Id, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.layout.panes().iter().any(|p| p.id == pane) {
+        if !self.state.focus_pane(pane) {
             return;
         }
-        let tab = self.state.layout.pane(pane).active;
-        self.state.activate(pane, tab);
         self.focus_current(w, cx);
     }
 
@@ -771,7 +745,7 @@ impl Workspace {
     ) {
         use gpui::EntityInputHandler;
         let current = self.state.current();
-        let Some(Resource::Editor(doc)) = self.state.tabs.get(&current).map(|t| t.resource.clone())
+        let Some(Resource::Editor(doc)) = self.state.tab(current).map(|t| t.resource.clone())
         else {
             return;
         };
@@ -827,7 +801,7 @@ impl Workspace {
     /// gates that must stay file-backed (Show JSON Tree).
     pub(super) fn json_gate_languages(&self, doc: Id) -> (String, String) {
         let pathed = self.editor_language(doc);
-        let sniffs = self.state.docs[&doc].path.is_none()
+        let sniffs = self.state.docs()[&doc].path.is_none()
             && self
                 .buffers
                 .text(doc)
@@ -849,8 +823,8 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane = self.state.active;
-        let Some(target) = self.state.layout.neighbor(pane, direction) else {
+        let pane = self.state.active();
+        let Some(target) = self.state.layout().neighbor(pane, direction) else {
             return;
         };
         self.exit_zen();
@@ -861,11 +835,11 @@ impl Workspace {
     /// ends; in a single-pane window the wrap lands on the same pane and
     /// the command is a silent no-op.
     pub(super) fn focus_cyclic(&mut self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.state.active;
+        let pane = self.state.active();
         let target = if forward {
-            self.state.layout.cyclic_next(pane)
+            self.state.layout().cyclic_next(pane)
         } else {
-            self.state.layout.cyclic_previous(pane)
+            self.state.layout().cyclic_previous(pane)
         };
         let Some(target) = target.filter(|target| *target != pane) else {
             return;
@@ -893,10 +867,7 @@ impl Workspace {
     }
 
     pub(super) fn exit_zen(&mut self) {
-        if let Some((explorer, inspector)) = self.zen.exit() {
-            self.state.explorer = explorer;
-            self.state.inspector = inspector;
-        }
+        self.state.exit_zen(&mut self.zen);
     }
 
     fn remove(&mut self, id: Id) {
@@ -917,9 +888,9 @@ impl Workspace {
     pub(super) fn close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         let last = self
             .state
-            .tabs
+            .tabs()
             .values()
-            .filter(|t| t.resource == self.state.tabs[&id].resource)
+            .filter(|t| t.resource == self.state.tabs()[&id].resource)
             .count()
             == 1;
         let dirty = last && self.dirty(id);
@@ -944,7 +915,7 @@ impl Workspace {
             cx.spawn_in(w, async move |weak, cx| {
                 let Ok(choice) = answer.await else { return };
                 let _ = weak.update_in(cx, |this, w, cx| {
-                    if !this.state.tabs.contains_key(&id) {
+                    if this.state.tab(id).is_none() {
                         return;
                     }
                     match choice {
@@ -978,50 +949,17 @@ impl Workspace {
         buffer_text: Option<&str>,
         dirty: bool,
     ) -> omni_core::ClosedTab {
-        use omni_core::ClosedTabDescriptor;
-        let (descriptor, draft) = match resource {
-            Resource::Editor(_) => {
-                // The draft rides the editor's document — buffers are keyed
-                // by document id — and only a dirty discarded editor keeps
-                // text.
-                let draft = if dirty {
-                    buffer_text.map(str::to_owned)
-                } else {
-                    None
-                };
-                let descriptor = match editor_doc {
-                    Some((Some(path), _)) => ClosedTabDescriptor::File(path.to_path_buf()),
-                    Some((None, number)) => ClosedTabDescriptor::Scratch { number: number },
-                    None => ClosedTabDescriptor::File(PathBuf::new()),
-                };
-                (descriptor, draft)
-            }
-            Resource::Media { path, state } => (
-                ClosedTabDescriptor::Media {
-                    path: path.clone(),
-                    state: state.clone(),
-                },
-                None,
-            ),
-            Resource::Directory(p) | Resource::File(p) => {
-                (ClosedTabDescriptor::File(p.clone()), None)
-            }
-            Resource::Browser(url) => (ClosedTabDescriptor::Browser(url.clone()), None),
-            Resource::Terminal(p) => (ClosedTabDescriptor::Terminal(p.clone()), None),
-        };
-        let mut entry = omni_core::ClosedTab { descriptor, draft };
-        entry.enforce_draft_cap();
-        entry
+        Session::closed_entry_for(resource, editor_doc, buffer_text, dirty)
     }
 
     fn capture_closed(&mut self, id: Id) {
-        let Some(tab) = self.state.tabs.get(&id) else {
+        let Some(tab) = self.state.tab(id) else {
             return;
         };
         let dirty = self.dirty(id);
         let editor_doc = match &tab.resource {
             Resource::Editor(doc) => {
-                let document = &self.state.docs[doc];
+                let document = &self.state.docs()[doc];
                 Some((document.path.as_deref(), document.number))
             }
             _ => None,
@@ -1091,7 +1029,7 @@ impl Workspace {
             .views
             .values()
             .any(|v| matches!(v,View::Terminal(t) if t.read(cx).busy()));
-        let dirty = self.state.tabs.keys().any(|&i| self.dirty(i));
+        let dirty = self.state.tabs().keys().any(|&i| self.dirty(i));
         if dirty || busy {
             let response = w.prompt(
                 PromptLevel::Warning,
@@ -1185,7 +1123,7 @@ mod closed_entry_tests {
         for (resource, descriptor) in [
             (
                 Resource::Directory(PathBuf::from("/tmp/dir")),
-                ClosedTabDescriptor::File(PathBuf::from("/tmp/dir")),
+                ClosedTabDescriptor::Directory(PathBuf::from("/tmp/dir")),
             ),
             (
                 Resource::Browser("https://x".into()),

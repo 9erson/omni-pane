@@ -328,18 +328,18 @@ impl Workspace {
                 let width: f32 = size.width.into();
                 let height: f32 = size.height.into();
                 let width = width
-                    - if self.state.explorer {
-                        self.state.left + 4.
+                    - if self.state.explorer() {
+                        self.state.left() + 4.
                     } else {
                         0.
                     }
-                    - if self.state.inspector {
-                        self.state.right + 4.
+                    - if self.state.inspector() {
+                        self.state.right() + 4.
                     } else {
                         0.
                     };
                 if let Some((vertical, extent)) = split_geometry(
-                    &self.state.layout,
+                    self.state.layout(),
                     id,
                     width.max(0.),
                     (height - 30.).max(0.),
@@ -351,26 +351,22 @@ impl Workspace {
                             position.y - drag.start.get().y
                         }
                         .into();
-                        self.state.layout.resize(id, drag.value + delta / extent);
+                        self.state.resize_split(id, drag.value + delta / extent);
                         self.changed(cx);
                     }
                 }
             }
             ResizeTarget::Sidebar(left) => {
                 let delta: f32 = (position.x - drag.start.get().x).into();
-                let value = (drag.value + if left { delta } else { -delta }).clamp(120., 600.);
-                if left {
-                    self.state.left = value;
-                } else {
-                    self.state.right = value;
-                }
+                self.state
+                    .set_sidebar_width(left, drag.value + if left { delta } else { -delta });
                 self.changed(cx);
             }
         }
     }
 
     pub(super) fn divider(&self, id: Id, vertical: bool, cx: &mut Context<Self>) -> AnyElement {
-        let ratio = ratio_for(&self.state.layout, id).unwrap_or(0.5);
+        let ratio = ratio_for(self.state.layout(), id).unwrap_or(0.5);
         let start = self.resize_origin.clone();
         let down_start = start.clone();
         let weak = cx.weak_entity();
@@ -410,9 +406,9 @@ impl Workspace {
 
     pub(super) fn sidebar_grip(&self, left: bool, cx: &mut Context<Self>) -> AnyElement {
         let value = if left {
-            self.state.left
+            self.state.left()
         } else {
-            self.state.right
+            self.state.right()
         };
         let start = self.resize_origin.clone();
         let down_start = start.clone();
@@ -492,7 +488,7 @@ impl Workspace {
         let entity_id = cx.entity_id();
         let pane_ids: Vec<Id> = self
             .state
-            .layout
+            .layout()
             .panes()
             .into_iter()
             .map(|p| p.id)
@@ -647,12 +643,12 @@ impl Workspace {
         cursor_x: Pixels,
         cx: &Context<Self>,
     ) -> usize {
-        let pane_tabs = &self.state.layout.pane(pane).tabs;
+        let pane_tabs = &self.state.layout().pane(pane).tabs;
         let pinned_count = pane_tabs
             .iter()
-            .filter(|id| self.state.tabs.get(id).is_some_and(|t| t.pinned))
+            .filter(|id| self.state.tab(**id).is_some_and(|t| t.pinned))
             .count();
-        let dragged_pinned = self.state.tabs.get(&dragged_tab).is_some_and(|t| t.pinned);
+        let dragged_pinned = self.state.tab(dragged_tab).is_some_and(|t| t.pinned);
         let midpoints = with_drag_state(cx.entity_id(), |state| {
             let Some(scroll) = state.tab_scrolls.get(&pane) else {
                 return Vec::new();
@@ -855,7 +851,7 @@ impl Workspace {
             .on_drop(cx.listener(move |this, drag: &TabDrag, w, cx| {
                 let insert_idx =
                     this.compute_tab_insert_index(pane, drag.tab, w.mouse_position().x, cx);
-                let pane_tabs = &this.state.layout.pane(pane).tabs;
+                let pane_tabs = &this.state.layout().pane(pane).tabs;
                 let source_idx = pane_tabs.iter().position(|&t| t == drag.tab);
                 let noop = drag.source_pane == pane
                     && source_idx.is_some_and(|src| insert_idx == src || insert_idx == src + 1);
@@ -909,7 +905,7 @@ impl Workspace {
                         bounds.size.width.into(),
                         bounds.size.height.into(),
                     );
-                    if pane == drag.source_pane && this.state.layout.pane(pane).tabs.len() <= 1 {
+                    if pane == drag.source_pane && this.state.layout().pane(pane).tabs.len() <= 1 {
                         edge = None;
                     }
                     let next_target = DropTarget::PaneContent { pane, split: edge };
@@ -935,14 +931,14 @@ impl Workspace {
                     _ => this.drag_target.and_then(|(_, e)| e),
                 });
                 if let Some((vertical, before)) = edge {
-                    if pane == drag.source_pane && this.state.layout.pane(pane).tabs.len() <= 1 {
+                    if pane == drag.source_pane && this.state.layout().pane(pane).tabs.len() <= 1 {
                         this.cancel_tab_drag(w, cx);
                         cx.stop_propagation();
                         return;
                     }
-                    this.state.active = pane;
+                    this.state.focus_pane(pane);
                     this.split(vertical, before, Some(drag.tab), w, cx);
-                    let new_pane = this.state.active;
+                    let new_pane = this.state.active();
                     with_drag_state(entity_id, |state| {
                         state.settling_pane = Some((new_pane, Instant::now()));
                     });

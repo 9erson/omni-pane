@@ -17,7 +17,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
 };
-use omni_core::{Direction, Document, Id, Layout, MediaState, Pane, Resource, Settings, Tab};
+use omni_core::{Direction, Id, MediaState, Pane, Resource, Settings, Tab};
 use serde::Deserialize;
 
 use crate::viewer_commands::viewer_command_applies;
@@ -590,8 +590,8 @@ impl Workspace {
                 }
             }
             Command::MoveTo(pane) => {
-                if self.state.layout.panes().iter().any(|p| p.id == pane)
-                    && pane != self.state.active
+                if self.state.layout().panes().iter().any(|p| p.id == pane)
+                    && pane != self.state.active()
                 {
                     self.state.move_tab_to_pane(self.state.current(), pane);
                     self.sort_pins();
@@ -608,17 +608,10 @@ impl Workspace {
                 self.add(resource, false, w, cx);
             }
             Command::NextTab | Command::PreviousTab => {
-                let pane = self.state.layout.pane(self.state.active);
-                if pane.tabs.len() > 1
-                    && let Some(index) = pane.tabs.iter().position(|&id| id == pane.active)
-                {
-                    let count = pane.tabs.len();
-                    let offset = if cmd == Command::NextTab {
-                        1
-                    } else {
-                        count - 1
-                    };
-                    self.activate(pane.tabs[(index + offset) % count], w, cx);
+                let forward = cmd == Command::NextTab;
+                if self.state.cycle_tab(forward).is_some() {
+                    self.focus_current(w, cx);
+                    self.changed(cx);
                 }
             }
             Command::Terminal => self.add(Resource::Terminal(self.cwd(cx)), false, w, cx),
@@ -634,15 +627,15 @@ impl Workspace {
             Command::FocusNextPane => self.focus_cyclic(true, w, cx),
             Command::FocusPreviousPane => self.focus_cyclic(false, w, cx),
             Command::JumpToTab(position) => {
-                let pane = self.state.layout.pane(self.state.active);
-                if let Some(tab) = tab_at_position(pane, position) {
-                    self.activate(tab, w, cx);
+                if self.state.jump_to_tab(position).is_some() {
+                    self.focus_current(w, cx);
+                    self.changed(cx);
                 }
             }
             Command::JumpToLastTab => {
-                let pane = self.state.layout.pane(self.state.active);
-                if let Some(tab) = pane.tabs.last() {
-                    self.activate(*tab, w, cx);
+                if self.state.jump_to_tab(9).is_some() {
+                    self.focus_current(w, cx);
+                    self.changed(cx);
                 }
             }
             Command::ReopenClosedTab => self.reopen_closed(w, cx),
@@ -696,7 +689,7 @@ impl Workspace {
                 // active tab, so focus rides along. No sibling → silent.
                 // Zen releases to show the swapped layout,
                 // mirroring how splitting behaves.
-                if self.state.layout.swap_sibling(self.state.active) {
+                if self.state.swap_active_sibling() {
                     self.exit_zen();
                     self.changed(cx);
                 }
@@ -705,13 +698,8 @@ impl Workspace {
                 // Leaf-count-weighted ratios; nothing to balance in a
                 // single-pane window. An already-tidy layout persists
                 // nothing.
-                if matches!(self.state.layout, Layout::Split { .. }) {
-                    let mut equalized = self.state.layout.clone();
-                    equalized.equalize();
-                    if equalized != self.state.layout {
-                        self.state.layout = equalized;
-                        self.changed(cx);
-                    }
+                if self.state.equalize_splits() {
+                    self.changed(cx);
                 }
             }
             Command::Close => self.close(self.state.current(), w, cx),
@@ -725,19 +713,17 @@ impl Workspace {
                 if self.zen.is_on() {
                     self.exit_zen();
                 } else {
-                    self.zen.enter(self.state.explorer, self.state.inspector);
-                    self.state.explorer = false;
-                    self.state.inspector = false;
+                    self.state.enter_zen(&mut self.zen);
                 }
                 self.ensure_visible(w, cx);
                 self.changed(cx);
             }
             Command::Explorer => {
-                self.state.explorer = !self.state.explorer;
+                self.state.toggle_explorer();
                 self.changed(cx);
             }
             Command::Inspector => {
-                self.state.inspector = !self.state.inspector;
+                self.state.toggle_inspector();
                 self.changed(cx);
             }
             Command::CloseFindRoots => {
@@ -749,14 +735,14 @@ impl Workspace {
                 }
             }
             Command::EditMarkdownSource => {
-                let tab = self.state.tabs.get(&self.state.current());
+                let tab = self.state.tab(self.state.current());
                 if edit_markdown_applies(tab) {
                     self.convert_markdown_tab(false, w, cx);
                 }
             }
             Command::PreviewMarkdown => {
                 let id = self.state.current();
-                let tab = self.state.tabs.get(&id);
+                let tab = self.state.tab(id);
                 if preview_markdown_applies(tab, self.path(id).map(|p| p.as_path())) {
                     self.convert_markdown_tab(true, w, cx);
                 }
@@ -823,7 +809,7 @@ impl Workspace {
                                 // The walk merges in behind the recents
                                 // that already led since open.
                                 *current =
-                                    crate::palette::files_candidates(&this.state.recents, &files);
+                                    crate::palette::files_candidates(this.state.recents(), &files);
                                 cx.notify();
                             }
                         });
@@ -834,7 +820,7 @@ impl Workspace {
                         palette,
                         // Recents list immediately, before and independent
                         // of the Explorer-root walk.
-                        files: crate::palette::files_candidates(&self.state.recents, &[]),
+                        files: crate::palette::files_candidates(self.state.recents(), &[]),
                     }
                 } else {
                     let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search settings"));
@@ -882,7 +868,7 @@ impl Workspace {
             }
             Command::FormatJson | Command::MinifyJson | Command::ValidateJson => {
                 let tab = self.state.current();
-                let Some(active) = self.state.tabs.get(&tab) else {
+                let Some(active) = self.state.tab(tab) else {
                     return;
                 };
                 let doc = match active.resource {
@@ -929,7 +915,7 @@ impl Workspace {
             }
             Command::ShowJsonTree => {
                 let tab = self.state.current();
-                let Some(active) = self.state.tabs.get(&tab) else {
+                let Some(active) = self.state.tab(tab) else {
                     return;
                 };
                 let doc = match active.resource {
@@ -942,39 +928,27 @@ impl Workspace {
                 // The tree always shows the ON-DISK file: a dirty buffer reads
                 // as stale until saved. Opening a .json file still classifies
                 // as an editor; only this command opens the tree.
-                let Some(path) = self.state.docs[&doc].path.clone() else {
+                let Some(path) = self.state.docs()[&doc].path.clone() else {
                     return;
                 };
                 // An existing JSON tree tab for the same file is reactivated
                 // instead of stacked; otherwise open as a preview tab, which
                 // the next preview replaces until pinned.
-                if let Some(id) = self.state.tabs.keys().copied().find(|&i| {
-                    matches!(
-                        &self.state.tabs[&i].resource,
-                        Resource::Media { path: p, state: MediaState::Json {} }
-                            if *p == path
-                    )
-                }) {
-                    self.state.tabs.get_mut(&id).unwrap().preview = false;
-                    self.activate(id, w, cx);
-                } else {
-                    self.add(
-                        Resource::Media {
-                            path,
-                            state: MediaState::Json {},
-                        },
-                        true,
-                        w,
-                        cx,
-                    );
+                let (id, _reactivated, replaced) = self.state.open_json_tree(path);
+                if let Some((old_tab, verdict)) = replaced {
+                    self.views.remove(&old_tab);
+                    for doc in verdict.orphaned_docs {
+                        self.buffers.remove(doc);
+                    }
                 }
+                self.activate(id, w, cx);
                 cx.notify();
             }
             // Prefactor placeholder: migrate slices replace this with
             // owner-based dispatch; the contract slice deletes it.
             Command::Viewer(viewer_command) => {
                 let current = self.state.current();
-                let active = self.state.tabs.get(&current);
+                let active = self.state.tab(current);
                 if !viewer_command_applies(active, &viewer_command) {
                     return;
                 }
@@ -1047,7 +1021,7 @@ impl Workspace {
         let roots = self.explorer.read(cx).roots();
         let mut live = HashMap::new();
         for (id, buffer) in self.buffers.iter() {
-            if let Some(path) = self.state.docs.get(&id).and_then(|d| d.path.clone()) {
+            if let Some(path) = self.state.doc(id).and_then(|d| d.path.clone()) {
                 live.insert(path, buffer.text().to_string());
             }
         }
@@ -1187,12 +1161,7 @@ impl Workspace {
         let mut summary: Vec<(PathBuf, crate::find_roots::ReplaceDecision)> = Vec::new();
         let mut staged_any = false;
         for (path, scanned) in files {
-            let doc = self
-                .state
-                .docs
-                .iter()
-                .find(|(_, d)| d.path.as_deref() == Some(path.as_path()))
-                .map(|(id, _)| *id);
+            let doc = self.state.document_for_path(path.as_path());
             let decision = match doc {
                 Some(doc) if self.buffers.contains(doc) => {
                     // Buffer-backed: the scan searched this buffer's text.
@@ -1260,21 +1229,8 @@ impl Workspace {
                             if let crate::find_roots::ReplaceDecision::Replaced { text, .. } =
                                 &decision
                             {
-                                let doc = match other {
-                                    Some(doc) => doc,
-                                    None => {
-                                        let d = self.state.alloc();
-                                        self.state.docs.insert(
-                                            d,
-                                            Document {
-                                                path: Some(path.clone()),
-                                                number: 0,
-                                                recovery: None,
-                                            },
-                                        );
-                                        d
-                                    }
-                                };
+                                let doc = other
+                                    .unwrap_or_else(|| self.state.create_document(path.clone()));
                                 // The disk text is the staged buffer's saved
                                 // baseline, so it stays dirty until saved.
                                 self.stage_replacement(doc, text.clone(), current);
@@ -1315,47 +1271,17 @@ impl Workspace {
     fn convert_markdown_tab(&mut self, to_preview: bool, w: &mut Window, cx: &mut Context<Self>) {
         let id = self.state.current();
         if to_preview {
-            // Park the editor cursor so the round trip resumes where the
-            // reader left off; the view rebuild resets it otherwise.
-            if let Some(View::Editor(input)) = self.views.get(&id) {
+            // Park the editor cursor keyed by DOCUMENT id so the round trip
+            // restores accurately when toggling back to source.
+            if let (Some(Resource::Editor(doc)), Some(View::Editor(input))) =
+                (self.state.tab(id).map(|t| &t.resource), self.views.get(&id))
+            {
                 let position = input.read(cx).cursor_position();
-                self.pending_cursor = Some((id, position));
+                self.pending_cursor = Some((*doc, position));
             }
-            let Some(path) = self.path(id).cloned() else {
-                return;
-            };
-            let tab = self.state.tabs.get_mut(&id).unwrap();
-            tab.resource = Resource::Media {
-                path,
-                state: MediaState::Markdown {},
-            };
-        } else {
-            let path = match &self.state.tabs.get(&id).unwrap().resource {
-                Resource::Media { path, .. } => path.clone(),
-                _ => return,
-            };
-            // Reuse the document when one exists for this path (it holds
-            // the buffer with unsaved edits); else allocate one.
-            let doc = self
-                .state
-                .docs
-                .iter()
-                .find(|(_, d)| d.path.as_deref() == Some(path.as_path()))
-                .map(|(doc, _)| *doc)
-                .unwrap_or_else(|| {
-                    let doc = self.state.alloc();
-                    self.state.docs.insert(
-                        doc,
-                        Document {
-                            path: Some(path.clone()),
-                            number: 0,
-                            recovery: None,
-                        },
-                    );
-                    doc
-                });
-            let tab = self.state.tabs.get_mut(&id).unwrap();
-            tab.resource = Resource::Editor(doc);
+        }
+        if self.state.swap_markdown_tab(id, to_preview).is_none() {
+            return;
         }
         // The old view is stale: drop it so the tab re-materializes as the
         // converted kind.
@@ -1364,7 +1290,7 @@ impl Workspace {
         self.ensure_visible(w, cx);
         if let (Some((doc, position)), Some(View::Editor(input))) =
             (self.pending_cursor, self.views.get(&id))
-            && matches!(self.state.tabs[&id].resource, Resource::Editor(d) if d == doc)
+            && matches!(self.state.tab(id).map(|t| &t.resource), Some(Resource::Editor(d)) if *d == doc)
         {
             let input = input.clone();
             input.update(cx, |input, cx| {
@@ -1629,7 +1555,7 @@ impl Workspace {
         // The active tab's ownership gate, shared by every Commands-mode
         // path: viewer verbs defer to the owner-applicability function and
         // editor verbs to the tab-kind checks below.
-        let active = self.state.tabs.get(&self.state.current());
+        let active = self.state.tab(self.state.current());
         let (sniffed_json_language, pathed_json_language) = active
             .and_then(|tab| match &tab.resource {
                 Resource::Editor(doc) => Some(self.json_gate_languages(*doc)),
@@ -1650,11 +1576,11 @@ impl Workspace {
             return match palette.mode {
                 PaletteMode::MoveToPane => self
                     .state
-                    .layout
+                    .layout()
                     .panes()
                     .into_iter()
                     .enumerate()
-                    .filter(|(_, pane)| pane.id != self.state.active)
+                    .filter(|(_, pane)| pane.id != self.state.active())
                     .filter_map(|(index, pane)| {
                         let label = format!("Pane {} — {}", index + 1, self.title(pane.active, cx));
                         fuzzy(&label, query).then_some((label, Command::MoveTo(pane.id)))
@@ -1662,7 +1588,7 @@ impl Workspace {
                     .collect(),
                 PaletteMode::Tabs => self
                     .state
-                    .tabs
+                    .tabs()
                     .keys()
                     .filter_map(|&id| {
                         let title = self.title(id, cx);
@@ -1680,7 +1606,7 @@ impl Workspace {
                     // recent path leads an identically-matched walked one.
                     let recency = |name: &str| {
                         self.state
-                            .recents
+                            .recents()
                             .iter()
                             .position(|p| p.to_string_lossy() == name)
                     };

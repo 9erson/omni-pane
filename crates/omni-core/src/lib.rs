@@ -121,27 +121,27 @@ pub struct Document {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Session {
-    pub layout: Layout,
-    pub active: Id,
-    pub tabs: BTreeMap<Id, Tab>,
-    pub docs: BTreeMap<Id, Document>,
-    pub roots: Vec<PathBuf>,
-    pub explorer: bool,
-    pub inspector: bool,
-    pub left: f32,
-    pub right: f32,
-    pub next: Id,
-    pub scratch: Id,
+    layout: Layout,
+    active: Id,
+    tabs: BTreeMap<Id, Tab>,
+    docs: BTreeMap<Id, Document>,
+    roots: Vec<PathBuf>,
+    explorer: bool,
+    inspector: bool,
+    left: f32,
+    right: f32,
+    next: Id,
+    scratch: Id,
     /// Most-recent-first record of user-initiated opens, persisted with
     /// the session. `serde(default)` keeps records saved before the field
     /// existed loading unchanged.
     #[serde(default)]
-    pub recents: Vec<PathBuf>,
+    recents: Vec<PathBuf>,
     /// Most-recent-first stack of recently closed tabs, persisted with
     /// the session. `serde(default)` keeps records saved before the field
     /// existed loading unchanged.
     #[serde(default, deserialize_with = "deserialize_closed_stack")]
-    pub closed: Vec<ClosedTab>,
+    closed: Vec<ClosedTab>,
 }
 
 /// What a closed tab can be reopened as: every resource kind's descriptor.
@@ -514,7 +514,7 @@ impl Session {
                 path,
                 state: MediaState::Json {},
             },
-            false,
+            true,
         );
         (id, false, replaced)
     }

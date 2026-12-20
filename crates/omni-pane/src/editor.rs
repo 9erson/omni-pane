@@ -45,7 +45,7 @@ impl Workspace {
     }
 
     fn doc_path(&self, doc: Id) -> Option<&std::path::Path> {
-        self.state.docs.get(&doc).and_then(|d| d.path.as_deref())
+        self.state.doc(doc).and_then(|d| d.path.as_deref())
     }
 
     pub(super) fn editor(
@@ -56,7 +56,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> View {
         if !self.buffers.contains(doc) {
-            let document = &self.state.docs[&doc];
+            let document = &self.state.docs()[&doc];
             let (text, saved) = if let Some(recovery) = document.recovery.clone() {
                 recovery
             } else {
@@ -164,11 +164,11 @@ impl Workspace {
     }
 
     pub(super) fn editor_history(&mut self, redo: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let tab = self.state.layout.pane(self.state.active).active;
+        let tab = self.state.current();
         let Some(Tab {
             resource: Resource::Editor(doc),
             ..
-        }) = self.state.tabs.get(&tab)
+        }) = self.state.tab(tab)
         else {
             return;
         };
@@ -190,7 +190,7 @@ impl Workspace {
         let Some(Tab {
             resource: Resource::Editor(doc),
             ..
-        }) = self.state.tabs.get(&tab)
+        }) = self.state.tab(tab)
         else {
             return false;
         };
@@ -198,7 +198,7 @@ impl Workspace {
             .get(*doc)
             .map(Buffer::is_close_dirty)
             .unwrap_or_else(|| {
-                self.state.docs[doc]
+                self.state.docs()[doc]
                     .recovery
                     .as_ref()
                     .is_some_and(|(text, saved)| text != saved)
@@ -216,12 +216,12 @@ impl Workspace {
         let Some(Tab {
             resource: Resource::Editor(doc),
             ..
-        }) = self.state.tabs.get(&tab)
+        }) = self.state.tab(tab)
         else {
             return;
         };
         let doc = *doc;
-        let path = self.state.docs[&doc].path.clone();
+        let path = self.state.docs()[&doc].path.clone();
         if save_as || path.is_none() {
             let directory = path
                 .as_ref()
@@ -257,7 +257,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let same_path = self.state.docs[&doc].path.as_ref() == Some(&path);
+        let same_path = self.state.docs()[&doc].path.as_ref() == Some(&path);
         if save_as && !same_path {
             // Save As pointing the editor at a new path is a user-initiated
             // open and records — canonicalized so the entry matches walked
@@ -277,10 +277,7 @@ impl Workspace {
         match save_result {
             Ok(()) => {
                 self.buffers.mark_saved(doc);
-                if let Some(document) = self.state.docs.get_mut(&doc) {
-                    document.path = Some(path);
-                    document.recovery = None;
-                }
+                self.state.mark_doc_saved(doc, path);
                 // The document became a different file type: re-derive
                 // language-derived behavior on every open view in place, so
                 // Python gating (completions, Enter interception) follows the
@@ -290,7 +287,7 @@ impl Workspace {
                 for view in &views {
                     apply_language(view, &language, cx);
                 }
-                if close && self.state.tabs.contains_key(&tab) {
+                if close && self.state.tab(tab).is_some() {
                     self.finish_close(tab, w, cx);
                 } else {
                     self.changed(cx);
