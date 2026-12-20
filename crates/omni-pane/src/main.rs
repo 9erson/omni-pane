@@ -108,6 +108,9 @@ struct Workspace {
     pending_cursor: Option<(Id, gpui_component::input::Position)>,
     visible: Vec<Id>,
     drag_target: Option<(Id, Option<(bool, bool)>)>,
+    /// Per-window, in-memory most-recent-first record of executed palette
+    /// rows feeding the palette's ranking. Never persisted.
+    command_mru: palette::CommandMru,
 }
 
 fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App) {
