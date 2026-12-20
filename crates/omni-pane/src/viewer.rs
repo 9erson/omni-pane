@@ -591,25 +591,31 @@ impl ImageView {
         self.zoom.effective_scale(iw, ih, vw, vh)
     }
 
-    pub fn apply_command(&mut self, cmd: Command, cx: &mut Context<Self>) {
+    /// The image viewer's own command surface, matched exhaustively over
+    /// its sub-enum — no wildcard fallthrough over foreign viewer verbs.
+    pub fn apply_image_command(
+        &mut self,
+        cmd: crate::viewer_commands::ImageViewCommand,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::viewer_commands::ImageViewCommand;
         let (iw, ih, vw, vh) = self.image_and_view_size();
         let current = self.current_effective_scale();
         match cmd {
-            Command::ZoomIn => {
+            ImageViewCommand::ZoomIn => {
                 self.zoom.zoom_in(current);
                 self.zoom.clamp_pan(iw, ih, vw, vh);
             }
-            Command::ZoomOut => {
+            ImageViewCommand::ZoomOut => {
                 self.zoom.zoom_out(current);
                 self.zoom.clamp_pan(iw, ih, vw, vh);
             }
-            Command::ZoomFit => self.zoom.reset_fit(),
-            Command::ZoomActual => self.zoom.set_actual_size(),
-            Command::PanLeft => self.zoom.pan_by(PAN_STEP_PX, 0.0, iw, ih, vw, vh),
-            Command::PanRight => self.zoom.pan_by(-PAN_STEP_PX, 0.0, iw, ih, vw, vh),
-            Command::PanUp => self.zoom.pan_by(0.0, PAN_STEP_PX, iw, ih, vw, vh),
-            Command::PanDown => self.zoom.pan_by(0.0, -PAN_STEP_PX, iw, ih, vw, vh),
-            _ => return,
+            ImageViewCommand::ZoomFit => self.zoom.reset_fit(),
+            ImageViewCommand::ZoomActual => self.zoom.set_actual_size(),
+            ImageViewCommand::PanLeft => self.zoom.pan_by(PAN_STEP_PX, 0.0, iw, ih, vw, vh),
+            ImageViewCommand::PanRight => self.zoom.pan_by(-PAN_STEP_PX, 0.0, iw, ih, vw, vh),
+            ImageViewCommand::PanUp => self.zoom.pan_by(0.0, PAN_STEP_PX, iw, ih, vw, vh),
+            ImageViewCommand::PanDown => self.zoom.pan_by(0.0, -PAN_STEP_PX, iw, ih, vw, vh),
         }
         cx.notify();
     }

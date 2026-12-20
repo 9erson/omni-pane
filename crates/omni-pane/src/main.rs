@@ -25,6 +25,8 @@ mod terminal;
 mod ui;
 mod viewer;
 mod viewer_commands;
+#[cfg(test)]
+mod viewer_commands_test;
 mod workspace;
 mod xlsx;
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::viewer_commands::{ViewerCommand, viewer_command_applies};
 use gpui_component::kbd::Kbd;
 use serde::Deserialize;
 
@@ -33,14 +34,6 @@ pub(super) enum Command {
     File(usize),
     MoveTab,
     MoveTo(Id),
-    ZoomIn,
-    ZoomOut,
-    ZoomFit,
-    ZoomActual,
-    PanUp,
-    PanDown,
-    PanLeft,
-    PanRight,
     NextPage,
     PreviousPage,
     FindInPdf,
@@ -48,6 +41,10 @@ pub(super) enum Command {
     FindPrevious,
     CloseFind,
     CopySelection,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    ZoomActual,
     SheetMove(i32, i32),
     SheetExtend(i32, i32),
     SheetClearSelection,
@@ -223,17 +220,19 @@ pub(super) fn preview_markdown_applies(tab: Option<&Tab>, path: Option<&Path>) -
 }
 
 fn image_viewer_bindings() -> [(&'static str, Command); 10] {
+    use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+    let image = |c| Command::Viewer(ViewerCommand::Image(c));
     [
-        ("shift-=", Command::ZoomIn),
-        ("=", Command::ZoomIn),
-        ("+", Command::ZoomIn),
-        ("-", Command::ZoomOut),
-        ("cmd-0", Command::ZoomFit),
-        ("cmd-1", Command::ZoomActual),
-        ("up", Command::PanUp),
-        ("down", Command::PanDown),
-        ("left", Command::PanLeft),
-        ("right", Command::PanRight),
+        ("shift-=", image(ImageViewCommand::ZoomIn)),
+        ("=", image(ImageViewCommand::ZoomIn)),
+        ("+", image(ImageViewCommand::ZoomIn)),
+        ("-", image(ImageViewCommand::ZoomOut)),
+        ("cmd-0", image(ImageViewCommand::ZoomFit)),
+        ("cmd-1", image(ImageViewCommand::ZoomActual)),
+        ("up", image(ImageViewCommand::PanUp)),
+        ("down", image(ImageViewCommand::PanDown)),
+        ("left", image(ImageViewCommand::PanLeft)),
+        ("right", image(ImageViewCommand::PanRight)),
     ]
 }
 fn pdf_viewer_bindings() -> [(&'static str, Command, &'static str); 23] {
@@ -539,9 +538,6 @@ impl Workspace {
                     self.convert_markdown_tab(true, w, cx);
                 }
             }
-            // Prefactor placeholder: the migrate slices replace this with
-            // owner-based dispatch; the contract slice deletes it.
-            Command::Viewer(_) => {}
             Command::FindAcrossRoots => {
                 let overlay = find_roots_overlay(w, cx);
                 if let Overlay::FindRoots { search, .. } = &overlay {
@@ -730,14 +726,28 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            // Prefactor placeholder: migrate slices replace this with
+            // owner-based dispatch; the contract slice deletes it.
+            Command::Viewer(viewer_command) => {
+                let current = self.state.current();
+                let active = self.state.tabs.get(&current);
+                if !viewer_command_applies(active, &viewer_command) {
+                    return;
+                }
+                match viewer_command {
+                    crate::viewer_commands::ViewerCommand::Image(image) => {
+                        if let Some(View::Image(view)) = self.views.get(&current) {
+                            let view = view.clone();
+                            view.update(cx, |view, cx| view.apply_image_command(image, cx));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Command::ZoomIn
             | Command::ZoomOut
             | Command::ZoomFit
             | Command::ZoomActual
-            | Command::PanUp
-            | Command::PanDown
-            | Command::PanLeft
-            | Command::PanRight
             | Command::NextPage
             | Command::PreviousPage
             | Command::FindInPdf
@@ -753,10 +763,6 @@ impl Workspace {
             | Command::AudioSeekForward
             | Command::AudioSeekStart
             | Command::AudioSeekEnd => match self.views.get(&self.state.current()) {
-                Some(View::Image(view)) => {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_command(cmd, cx));
-                }
                 Some(View::Pdf(view)) => {
                     let view = view.clone();
                     view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
@@ -1639,11 +1645,21 @@ impl Workspace {
         palette_matches(query)
             .into_iter()
             .map(|(s, c)| (s.to_owned(), c))
+            // Viewer rows apply only while their owning viewer tab is
+            // active (Pan Image Up must not show over an editor).
+            .filter(|(_, c)| match c {
+                Command::Viewer(viewer_command) => {
+                    let active = self.state.tabs.get(&self.state.current());
+                    viewer_command_applies(active, viewer_command)
+                }
+                _ => true,
+            })
             .collect()
     }
 }
 
 fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
+    use crate::viewer_commands::ImageViewCommand;
     use Command::*;
     let commands = [
         ("Move Tab to Pane", MoveTab),
@@ -1668,14 +1684,38 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
         ("Find & Replace Across Roots", FindAcrossRoots),
         ("Open Folder", OpenFolder),
         ("Save", Save),
-        ("Zoom In", ZoomIn),
-        ("Zoom Out", ZoomOut),
-        ("Zoom to Fit", ZoomFit),
-        ("Actual Size (100%)", ZoomActual),
-        ("Pan Image Up", PanUp),
-        ("Pan Image Down", PanDown),
-        ("Pan Image Left", PanLeft),
-        ("Pan Image Right", PanRight),
+        (
+            "Zoom In",
+            Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomIn)),
+        ),
+        (
+            "Zoom Out",
+            Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomOut)),
+        ),
+        (
+            "Zoom to Fit",
+            Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit)),
+        ),
+        (
+            "Actual Size (100%)",
+            Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomActual)),
+        ),
+        (
+            "Pan Image Up",
+            Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanUp)),
+        ),
+        (
+            "Pan Image Down",
+            Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanDown)),
+        ),
+        (
+            "Pan Image Left",
+            Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanLeft)),
+        ),
+        (
+            "Pan Image Right",
+            Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanRight)),
+        ),
         ("Next Page", NextPage),
         ("Previous Page", PreviousPage),
         ("Find in PDF", FindInPdf),
@@ -1710,20 +1750,27 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn image_viewer_keybindings_and_palette_parse_cleanly() {
+        use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
         assert!(KeyContext::parse("ImageViewer").is_ok());
         for (key, command) in image_viewer_bindings() {
             assert!(valid_shortcut(key), "invalid viewer shortcut: {key}");
             let _ = KeyBinding::new(key, Run { command }, Some("ImageViewer"));
+            assert!(
+                matches!(command, Command::Viewer(ViewerCommand::Image(_))),
+                "image bindings must be wrapped entries"
+            );
         }
+        let zoom_fit = Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit));
         assert!(
             palette_matches("zoomfit")
                 .iter()
-                .any(|(_, cmd)| *cmd == Command::ZoomFit)
+                .any(|(_, cmd)| *cmd == zoom_fit)
         );
+        let zoom_actual = Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomActual));
         assert!(
             palette_matches("actual")
                 .iter()
-                .any(|(_, cmd)| *cmd == Command::ZoomActual)
+                .any(|(_, cmd)| *cmd == zoom_actual)
         );
     }
 
