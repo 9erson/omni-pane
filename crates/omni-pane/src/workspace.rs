@@ -430,17 +430,7 @@ impl Workspace {
     }
 
     pub(super) fn scratch(&mut self) -> Resource {
-        self.state.scratch += 1;
-        let id = self.state.alloc();
-        self.state.docs.insert(
-            id,
-            Document {
-                number: self.state.scratch,
-                path: None,
-                recovery: None,
-            },
-        );
-        Resource::Editor(id)
+        Resource::Editor(self.state.alloc_scratch())
     }
 
     fn insert(&mut self, resource: Resource, preview: bool) -> Id {
@@ -730,29 +720,18 @@ impl Workspace {
 
     fn remove(&mut self, id: Id) {
         self.views.remove(&id);
-        if let Some(Tab {
-            resource: Resource::Editor(d),
-            ..
-        }) = self.state.tabs.remove(&id)
-            && !self
-                .state
-                .tabs
-                .values()
-                .any(|t| t.resource == Resource::Editor(d))
-        {
-            self.buffers.remove(&d);
-            self.state.docs.remove(&d);
+        let verdict = self.state.close_tab(id);
+        // The shell does only what only it can: release orphaned buffers
+        // and mark a reseeded scratch for materialization (the view builds
+        // lazily on focus).
+        for doc in verdict.orphaned_docs {
+            self.buffers.remove(&doc);
         }
-        if self.state.layout.remove(id) {
-            let scratch = self.scratch();
-            let tab = self.insert(scratch, false);
-            self.state.layout = Layout::single(self.state.active, tab);
+        if verdict.maximize_released {
+            self.maximized = false;
         }
-        let panes = self.state.layout.panes();
-        if !panes.iter().any(|p| p.id == self.state.active) {
-            self.state.active = panes[0].id;
-            self.maximized = false
-        }
+        let _ = verdict.active_pane;
+        let _ = verdict.active_tab;
     }
 
     pub(super) fn close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {

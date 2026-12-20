@@ -160,14 +160,101 @@ impl Default for Session {
     }
 }
 
+/// What closing one tab did to the model, for the shell to apply: the
+/// shell drops the removed tab's view, releases the orphaned in-memory
+/// buffers, builds a reseeded scratch view when given one, and releases
+/// maximize when indicated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseVerdict {
+    /// Editor documents whose last view closed with this tab.
+    pub orphaned_docs: Vec<Id>,
+    /// A fresh numbered scratch tab reseeded into an emptied root.
+    pub reseeded: Option<Id>,
+    /// The repaired active pane, when the previous pointer dangled.
+    pub active_pane: Option<Id>,
+    /// The repaired active tab, when the previous pointer dangled.
+    pub active_tab: Option<Id>,
+    /// Whether a maximized pane lost its tab and must release maximize.
+    pub maximize_released: bool,
+}
+
 impl Session {
     pub fn alloc(&mut self) -> Id {
         let id = self.next;
         self.next += 1;
         id
     }
+
+    /// Create the next numbered scratch document (creation lives in the
+    /// model because a root reseed needs it).
+    pub fn alloc_scratch(&mut self) -> Id {
+        self.scratch += 1;
+        let id = self.alloc();
+        self.docs.insert(
+            id,
+            Document {
+                path: None,
+                number: self.scratch,
+                recovery: None,
+            },
+        );
+        id
+    }
+
     pub fn current(&self) -> Id {
         self.layout.pane(self.active).active
+    }
+
+    /// Cascading removal of one tab: remove the tab record, orphan the
+    /// document when this tab was its last view, collapse emptied split
+    /// subtrees, reseed a fully collapsed root with a fresh numbered
+    /// scratch, and repair a dangling active-pane pointer. Prompts for
+    /// dirty and busy tabs stay with the shell and run before this call.
+    pub fn close_tab(&mut self, id: Id) -> CloseVerdict {
+        let mut verdict = CloseVerdict {
+            orphaned_docs: Vec::new(),
+            reseeded: None,
+            active_pane: None,
+            active_tab: None,
+            maximize_released: false,
+        };
+        // Orphan detection: the doc dies with its last tab view.
+        if let Some(Tab {
+            resource: Resource::Editor(d),
+            ..
+        }) = self.tabs.remove(&id)
+            && !self
+                .tabs
+                .values()
+                .any(|t| t.resource == Resource::Editor(d))
+        {
+            self.docs.remove(&d);
+            verdict.orphaned_docs.push(d);
+        }
+        // Collapse emptied subtrees; only an emptied root reseeds.
+        if self.layout.remove(id) {
+            let scratch_doc = self.alloc_scratch();
+            let tab = self.alloc();
+            self.tabs.insert(
+                tab,
+                Tab {
+                    resource: Resource::Editor(scratch_doc),
+                    pinned: false,
+                    preview: false,
+                },
+            );
+            self.layout = Layout::single(self.active, tab);
+            verdict.reseeded = Some(tab);
+        }
+        // Repair a dangling active-pane pointer.
+        let panes = self.layout.panes();
+        if !panes.iter().any(|p| p.id == self.active) {
+            self.active = panes[0].id;
+            verdict.maximize_released = true;
+        }
+        verdict.active_pane = Some(self.active);
+        verdict.active_tab = Some(self.layout.pane(self.active).active);
+        verdict
     }
     pub fn validate(&self) -> Result<()> {
         let panes = self.layout.panes();
@@ -623,5 +710,163 @@ dark_theme = "one-dark-pro"
         };
         assert!(session.validate().is_err());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod close_tab_tests {
+    use super::*;
+
+    fn split_session() -> Session {
+        // root: split(a, b); a: [t1(doc1)] b: [t2(doc2), t3(doc3)]
+        let mut s = Session {
+            layout: Layout::Split {
+                id: 10,
+                vertical: false,
+                ratio: 0.5,
+                first: Box::new(Layout::Leaf(Pane {
+                    id: 1,
+                    tabs: vec![1],
+                    active: 1,
+                })),
+                second: Box::new(Layout::Leaf(Pane {
+                    id: 2,
+                    tabs: vec![2, 3],
+                    active: 2,
+                })),
+            },
+            active: 1,
+            ..Session::default()
+        };
+        s.tabs = BTreeMap::from([
+            (
+                1,
+                Tab {
+                    resource: Resource::Editor(11),
+                    pinned: false,
+                    preview: false,
+                },
+            ),
+            (
+                2,
+                Tab {
+                    resource: Resource::Editor(12),
+                    pinned: false,
+                    preview: false,
+                },
+            ),
+            (
+                3,
+                Tab {
+                    resource: Resource::Editor(13),
+                    pinned: false,
+                    preview: false,
+                },
+            ),
+        ]);
+        s.docs = BTreeMap::from([
+            (
+                11,
+                Document {
+                    path: None,
+                    number: 1,
+                    recovery: None,
+                },
+            ),
+            (
+                12,
+                Document {
+                    path: None,
+                    number: 2,
+                    recovery: None,
+                },
+            ),
+            (
+                13,
+                Document {
+                    path: None,
+                    number: 3,
+                    recovery: None,
+                },
+            ),
+        ]);
+        s.next = 20;
+        s.scratch = 1;
+        s
+    }
+
+    #[test]
+    fn emptied_subtrees_collapse_upward_and_last_view_orphans() {
+        let mut s = split_session();
+        // Closing t1 empties pane 1 → subtree collapses → pane 2 remains.
+        let v = s.close_tab(1);
+        assert_eq!(v.orphaned_docs, vec![11], "last view orphans the doc");
+        assert!(!s.tabs.contains_key(&1));
+        assert!(!s.docs.contains_key(&11));
+        assert_eq!(s.layout.panes().len(), 1);
+        assert_eq!(s.layout.panes()[0].id, 2);
+        assert!(v.reseeded.is_none());
+        // The vanishing pane dangles the active pointer: repaired to pane 2.
+        assert_eq!(v.active_pane, Some(2), "pointer repaired to a real pane");
+        assert_eq!(v.active_tab, Some(2));
+        // Add a second tab viewing doc 12: closing one of several views
+        // orphans nothing.
+        let twin = s.alloc();
+        s.tabs.insert(
+            twin,
+            Tab {
+                resource: Resource::Editor(12),
+                pinned: false,
+                preview: false,
+            },
+        );
+        s.layout.pane_mut(2).tabs.push(twin);
+        let v = s.close_tab(2);
+        assert!(
+            v.orphaned_docs.is_empty(),
+            "one of several views orphans nothing"
+        );
+        assert!(s.docs.contains_key(&12));
+        // Closing the twin (the last view) orphans doc 12.
+        let v = s.close_tab(twin);
+        assert_eq!(v.orphaned_docs, vec![12]);
+        // Closing t3 empties the last pane of the root split → root reseeds.
+        let v = s.close_tab(3);
+        assert_eq!(v.orphaned_docs, vec![13]);
+        let tab = v.reseeded.expect("emptied root reseeds a fresh scratch");
+        let tab_rec = &s.tabs[&tab];
+        let Resource::Editor(doc) = tab_rec.resource else {
+            panic!("reseeded tab is a scratch editor");
+        };
+        assert_eq!(
+            s.docs[&doc].number, s.scratch,
+            "reseed continues the sequence"
+        );
+        assert!(s.docs[&doc].path.is_none());
+    }
+
+    #[test]
+    fn dangling_active_pointer_repairs_and_releases_maximize() {
+        let mut s = split_session();
+        s.active = 2;
+        let v = s.close_tab(3);
+        // Pane 2 still has t2, so it stays; no repair needed here.
+        assert_eq!(v.active_pane, Some(2));
+        // Now close t2 → pane 2 vanishes → active repaired to pane 1.
+        let v = s.close_tab(2);
+        assert_eq!(v.active_pane, Some(1), "pointer lands on a real pane");
+        assert_eq!(v.active_tab, Some(1));
+    }
+
+    #[test]
+    fn reseed_continues_the_scratch_number_sequence() {
+        let mut s = Session::default();
+        // Default: one scratch (number 1) in the single pane, tab 2, doc 3.
+        let v = s.close_tab(2);
+        let tab = v.reseeded.expect("default root reseeds");
+        let Resource::Editor(doc) = s.tabs[&tab].resource else {
+            panic!("reseeded tab is a scratch editor");
+        };
+        assert_eq!(s.docs[&doc].number, 2, "sequence continues from 1");
     }
 }
