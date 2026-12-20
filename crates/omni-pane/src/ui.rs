@@ -494,12 +494,93 @@ impl Render for Workspace {
                     })
                     .child(div().flex_1().min_w_0().child(layout))
                     .when(self.state.inspector(), |d| {
+                        let current_id = self.state.current();
+                        let active_path =
+                            self.state.tab(current_id).and_then(|t| match &t.resource {
+                                Resource::Editor(doc_id) => {
+                                    self.state.doc(*doc_id).and_then(|d| d.path.as_deref())
+                                }
+                                Resource::File(p)
+                                | Resource::Directory(p)
+                                | Resource::Media { path: p, .. } => Some(p.as_path()),
+                                Resource::Terminal(_) | Resource::Browser(_) => None,
+                            });
+                        let preview = self
+                            .views
+                            .get(&current_id)
+                            .map(|view| view.inspector_preview(active_path, cx));
+                        let preview_el = preview.map(|p| match p {
+                            crate::tab_view::InspectorPreview::Image { path, subtitle } => div()
+                                .mt_2()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(120.))
+                                        .rounded_md()
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .bg(cx.theme().muted)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(gpui::StyledImage::object_fit(
+                                            gpui::img(path).w_full().h_full(),
+                                            gpui::ObjectFit::Contain,
+                                        )),
+                                )
+                                .when(!subtitle.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(subtitle),
+                                    )
+                                })
+                                .into_any_element(),
+                            crate::tab_view::InspectorPreview::Card {
+                                icon,
+                                badge,
+                                subtitle,
+                            } => div()
+                                .mt_2()
+                                .w_full()
+                                .h(px(88.))
+                                .p_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().muted)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap_1()
+                                .child(Icon::new(icon).size(px(22.)))
+                                .child(div().text_size(px(12.)).child(badge))
+                                .when(!subtitle.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .max_w_full()
+                                            .truncate()
+                                            .child(subtitle),
+                                    )
+                                })
+                                .into_any_element(),
+                        });
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
                                 .w(px(self.state.right()))
                                 .p_3()
                                 .child("Inspector")
-                                .child(div().mt_2().child(self.title(self.state.current(), cx)))
+                                .children(preview_el)
+                                .child(div().mt_2().child(self.title(current_id, cx)))
                                 .children(metadata.into_iter().map(|(label, value)| {
                                     div().mt_2().flex().flex_col().child(label).child(value)
                                 })),
