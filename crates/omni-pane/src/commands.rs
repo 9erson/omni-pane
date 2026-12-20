@@ -3,8 +3,6 @@ use crate::viewer_commands::viewer_command_applies;
 use gpui_component::kbd::Kbd;
 use serde::Deserialize;
 
-mod appearance;
-
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub(super) enum Command {
     NewTab,
@@ -149,7 +147,7 @@ pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
     search.update(cx, |input, cx| input.focus(w, cx));
     overlay
 }
-fn shortcut_defaults() -> [(&'static str, Command); 19] {
+pub(super) fn shortcut_defaults() -> [(&'static str, Command); 19] {
     [
         ("ctrl-tab", Command::NextTab),
         ("ctrl-shift-tab", Command::PreviousTab),
@@ -416,7 +414,7 @@ pub(super) fn install(cx: &mut App) {
     });
 }
 
-fn valid_shortcut(key: &str) -> bool {
+pub(super) fn valid_shortcut(key: &str) -> bool {
     !key.trim().is_empty()
         && key
             .split_whitespace()
@@ -791,13 +789,11 @@ impl Workspace {
                             view.update(cx, |view, cx| view.apply_audio_command(audio, w, cx));
                         }
                     }
-                    _ => {}
                 }
             }
-            _ => {}
         }
     }
-    fn update_preferences(&mut self, settings: Settings, cx: &mut Context<Self>) {
+    pub(crate) fn update_preferences(&mut self, settings: Settings, cx: &mut Context<Self>) {
         let result = (|| -> anyhow::Result<()> {
             let path = settings_file();
             if let Some(parent) = path.parent() {
@@ -1390,119 +1386,9 @@ impl Workspace {
                             })
                     })
                     .when(matches!(overlay, Overlay::Settings { .. }), |el| {
-                        let settings = &self.settings;
-                        let Overlay::Settings { search, bindings } = overlay else {
-                            unreachable!()
-                        };
-                        let query = search.read(cx).value().to_lowercase();
-                        el.w(px(500.))
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-                                if event.keystroke.key == "escape" {
-                                    this.overlay = None;
-                                    this.focus_current(w, cx);
-                                    cx.stop_propagation();
-                                }
-                            }))
-                            .child(Input::new(search))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .children(appearance::render_appearance_section(settings, &query, cx))
-                            .when("wrap".contains(&query), |el| {
-                                el.child(
-                                    div()
-                                        .id("settings-wrap")
-                                        .child(format!(
-                                            "Wrap: {}",
-                                            if settings.wrap { "On" } else { "Off" }
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let mut settings = this.settings.clone();
-                                            settings.wrap = !settings.wrap;
-                                            this.update_preferences(settings, cx);
-                                        })),
-                                )
-                            })
-                            .when("line numbers".contains(&query), |el| {
-                                el.child(
-                                    div()
-                                        .id("settings-lines")
-                                        .child(format!(
-                                            "Line numbers: {}",
-                                            if settings.line_numbers { "On" } else { "Off" }
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let mut settings = this.settings.clone();
-                                            settings.line_numbers = !settings.line_numbers;
-                                            this.update_preferences(settings, cx);
-                                        })),
-                                )
-                            })
-                            .when("font size".contains(&query), |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .child(div().id("font-smaller").child("−").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                let mut settings = this.settings.clone();
-                                                settings.font_size =
-                                                    settings.font_size.saturating_sub(1).max(9);
-                                                this.update_preferences(settings, cx);
-                                            }),
-                                        ))
-                                        .child(format!("Font size: {}", settings.font_size))
-                                        .child(div().id("font-larger").child("+").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                let mut settings = this.settings.clone();
-                                                settings.font_size =
-                                                    settings.font_size.saturating_add(1).min(36);
-                                                this.update_preferences(settings, cx);
-                                            }),
-                                        )),
-                                )
-                            })
-                            .child("Shortcuts (restart required)")
-                            .children(
-                                shortcut_defaults()
-                                    .into_iter()
-                                    .zip(bindings.iter())
-                                    .enumerate()
-                                    .filter_map(|(index, ((_, command), input))| {
-                                        let name = format!("{command:?}");
-                                        if !name.to_lowercase().contains(&query.replace(' ', "")) {
-                                            return None;
-                                        }
-                                        let value = input.read(cx).value().to_string();
-                                        let valid = valid_shortcut(&value);
-                                        Some(
-                                            div()
-                                                .id(("apply-shortcut", index))
-                                                .flex()
-                                                .gap_2()
-                                                .child(name.clone())
-                                                .child(Input::new(input))
-                                                .child(if valid {
-                                                    "Apply"
-                                                } else {
-                                                    "Invalid shortcut"
-                                                })
-                                                .when(valid, |el| {
-                                                    el.on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            let mut settings =
-                                                                this.settings.clone();
-                                                            settings.shortcuts.insert(
-                                                                name.clone(),
-                                                                value.clone(),
-                                                            );
-                                                            this.update_preferences(settings, cx);
-                                                        },
-                                                    ))
-                                                }),
-                                        )
-                                    }),
-                            )
+                        el.child(crate::settings_panel::render_overlay_settings(
+                            self, overlay, w, cx,
+                        ))
                     })
                     .when_some(
                         match overlay {

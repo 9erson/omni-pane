@@ -1,4 +1,3 @@
-mod appearance;
 mod audio;
 mod browser;
 mod commands;
@@ -20,6 +19,7 @@ mod large_file;
 mod markdown;
 mod palette;
 mod pdf;
+mod settings_panel;
 #[cfg(test)]
 mod tab_dispatch_test;
 mod terminal;
@@ -204,10 +204,10 @@ fn main() {
             .unwrap_or_default();
         cx.set_global(Preferences(settings));
         let current = cx.global::<Preferences>().0.clone();
-        appearance::apply(&current, cx);
+        settings_panel::apply(&current, cx);
         cx.observe_global::<Preferences>(|cx| {
             let settings = cx.global::<Preferences>().0.clone();
-            appearance::apply(&settings, cx);
+            settings_panel::apply(&settings, cx);
             for w in cx.windows() {
                 let _ = w.update(cx, |_, w, _| w.refresh());
             }
