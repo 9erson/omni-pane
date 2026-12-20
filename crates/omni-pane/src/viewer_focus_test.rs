@@ -175,3 +175,135 @@ fn explicit_navigation_always_focuses_activated_viewer_and_editor(cx: &mut TestA
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn reopen_closed_keeps_focus_for_media_and_focuses_editor(cx: &mut TestAppContext) {
+    use crate::commands::Command;
+    let (window, workspace, img, txt) = setup_workspace(cx);
+
+    // Close an editor and reopen while explorer holds focus -> editor gets focus.
+    window
+        .update(cx, |_, window, cx| {
+            let explorer_focus = workspace.read(cx).explorer_focus(cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_path(txt.clone(), false, window, cx);
+                ws.run(Command::Close, window, cx);
+            });
+            window.focus(&explorer_focus);
+            workspace.update(cx, |ws, cx| {
+                ws.run(Command::ReopenClosedTab, window, cx);
+            });
+            let editor_focus = workspace
+                .read(cx)
+                .active_view_focus(cx)
+                .expect("reopened editor focus handle");
+            assert!(
+                editor_focus.is_focused(window),
+                "reopening a closed editor must focus it"
+            );
+        })
+        .unwrap();
+
+    // Close a media tab and reopen while explorer holds focus -> explorer keeps focus.
+    window
+        .update(cx, |_, window, cx| {
+            let explorer_focus = workspace.read(cx).explorer_focus(cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_path(img.clone(), false, window, cx);
+                ws.run(Command::Close, window, cx);
+            });
+            window.focus(&explorer_focus);
+            workspace.update(cx, |ws, cx| {
+                ws.run(Command::ReopenClosedTab, window, cx);
+            });
+            assert!(
+                explorer_focus.is_focused(window),
+                "reopening a closed media tab must leave keyboard focus unchanged"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn session_restore_focuses_active_tab_for_media_and_editor(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "omni-restore-focus-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("pic.png");
+    std::fs::write(&img, PNG_1X1).unwrap();
+    let txt = dir.join("note.txt");
+    std::fs::write(&txt, "hello").unwrap();
+    let img = img.canonicalize().unwrap();
+    let txt = txt.canonicalize().unwrap();
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        cx.set_global(Database(db));
+        crate::commands::install(cx);
+    });
+
+    // Session with media active ends with the viewer handle focused (defined focus target).
+    let mut media_session = omni_core::Session::default();
+    let (_tab, _) = media_session.append_to_active(
+        omni_core::Resource::Media {
+            path: img.clone(),
+            state: omni_core::MediaState::for_kind(omni_core::ViewerKind::Image),
+        },
+        false,
+    );
+    let slot: WorkspaceSlot = Default::default();
+    let slot_w = slot.clone();
+    let media_win = cx.add_window(|window, cx| {
+        let ws = cx.new(|cx| Workspace::new(10, media_session, Vec::new(), window, cx));
+        *slot_w.borrow_mut() = Some(ws.clone());
+        gpui_component::Root::new(ws, window, cx)
+    });
+    let media_ws = slot.borrow_mut().take().unwrap();
+    cx.run_until_parked();
+    media_win
+        .update(cx, |_, window, cx| {
+            let focus = media_ws
+                .read(cx)
+                .active_view_focus(cx)
+                .expect("restored media focus handle");
+            assert!(
+                focus.is_focused(window),
+                "restoring a media-active session must leave a defined focus target"
+            );
+        })
+        .unwrap();
+
+    // Session with editor active focuses the editor.
+    let mut editor_session = omni_core::Session::default();
+    let doc = editor_session.create_document(txt.clone());
+    let (_tab, _) = editor_session.append_to_active(omni_core::Resource::Editor(doc), false);
+    let slot_e: WorkspaceSlot = Default::default();
+    let slot_ew = slot_e.clone();
+    let editor_win = cx.add_window(|window, cx| {
+        let ws = cx.new(|cx| Workspace::new(11, editor_session, Vec::new(), window, cx));
+        *slot_ew.borrow_mut() = Some(ws.clone());
+        gpui_component::Root::new(ws, window, cx)
+    });
+    let editor_ws = slot_e.borrow_mut().take().unwrap();
+    cx.run_until_parked();
+    editor_win
+        .update(cx, |_, window, cx| {
+            let focus = editor_ws
+                .read(cx)
+                .active_view_focus(cx)
+                .expect("restored editor focus handle");
+            assert!(
+                focus.is_focused(window),
+                "restoring an editor-active session must focus the editor"
+            );
+        })
+        .unwrap();
+}
