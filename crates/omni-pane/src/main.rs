@@ -16,6 +16,7 @@ mod files;
 mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;
+mod gestures;
 mod json_tree;
 mod large_file;
 mod markdown;

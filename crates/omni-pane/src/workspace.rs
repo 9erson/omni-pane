@@ -77,6 +77,7 @@ impl Workspace {
             false
         });
         this.init_drag(w, cx);
+        crate::gestures::register(w, cx);
         this.ensure_visible(w, cx);
         this.focus_current(w, cx);
         this.open_paths(paths, w, cx);
