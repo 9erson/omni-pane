@@ -114,7 +114,14 @@ impl ImageCache for BoundedTabImageCache {
         }
 
         let orientation = self.orientation;
-        let task = if orientation > 1
+        let task = if let gpui::Resource::Path(path) = source
+            && !matches!(detect_image_format(path.as_ref()), Some("SVG" | "GIF"))
+        {
+            let path = PathBuf::from(path.as_ref());
+            cx.background_executor()
+                .spawn(async move { load_oriented_render_image(&path, orientation) })
+                .shared()
+        } else if orientation > 1
             && let gpui::Resource::Path(path) = source
         {
             let path = PathBuf::from(path.as_ref());
@@ -231,7 +238,10 @@ fn load_oriented_render_image(
             return Ok(Arc::new(RenderImage::new(frames)));
         }
     }
-    let decoded = image::load_from_memory(&bytes)?;
+    let decoded = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|err| ImageCacheError::Io(Arc::new(err)))?
+        .decode()?;
     let oriented = apply_exif_orientation(decoded, orientation);
     Ok(rgba_to_render_image(oriented))
 }
@@ -1105,6 +1115,49 @@ mod tests {
             svg.result,
             Ok(ProbedImage::Standard { dimensions: None })
         ));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn jpeg_decodes_via_content_sniffing_regardless_of_extension_casing_or_mismatch() {
+        let dir = std::env::temp_dir().join(format!("omni-viewer-jpg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut img = RgbaImage::new(8, 6);
+        img.put_pixel(0, 0, image::Rgba([200, 100, 50, 255]));
+        let rgb = DynamicImage::ImageRgba8(img).to_rgb8();
+
+        // Standard lowercase .jpg
+        let lower_jpg = dir.join("sample.jpg");
+        DynamicImage::ImageRgb8(rgb.clone())
+            .save_with_format(&lower_jpg, ImageFormat::Jpeg)
+            .unwrap();
+        let lower = load_oriented_render_image(&lower_jpg, 1).unwrap();
+        assert_eq!(lower.size(0).width.0, 8);
+        assert_eq!(lower.size(0).height.0, 6);
+
+        // Uppercase .JPG extension (distinct stem for case-insensitive APFS)
+        let upper_jpg = dir.join("UPPER.JPG");
+        fs::copy(&lower_jpg, &upper_jpg).unwrap();
+        let upper = load_oriented_render_image(&upper_jpg, 1).unwrap();
+        assert_eq!(upper.size(0).width.0, 8);
+        assert_eq!(upper.size(0).height.0, 6);
+
+        // PNG bytes saved with .jpg extension (content mismatch)
+        let mismatched = dir.join("actually_png.jpg");
+        let png_img = RgbaImage::new(5, 4);
+        DynamicImage::ImageRgba8(png_img)
+            .save_with_format(&mismatched, ImageFormat::Png)
+            .unwrap();
+        let sniffed = load_oriented_render_image(&mismatched, 1).unwrap();
+        assert_eq!(sniffed.size(0).width.0, 5);
+        assert_eq!(sniffed.size(0).height.0, 4);
+
+        // Orientation 6 swaps dimensions (8x6 -> 6x8)
+        let rotated = load_oriented_render_image(&lower_jpg, 6).unwrap();
+        assert_eq!(rotated.size(0).width.0, 6);
+        assert_eq!(rotated.size(0).height.0, 8);
 
         fs::remove_dir_all(dir).unwrap();
     }
