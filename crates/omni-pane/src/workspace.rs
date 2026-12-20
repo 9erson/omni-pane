@@ -52,6 +52,7 @@ impl Workspace {
             pending_cursor: None,
             visible: vec![],
             drag_target: None,
+            command_mru: Default::default(),
         };
         cx.observe_window_appearance(w, |_, w, cx| {
             crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);

@@ -502,6 +502,12 @@ impl Workspace {
         self.run(action.command, w, cx);
     }
     pub(super) fn run(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
+        // The palette MRU records exactly the commands that are palette
+        // rows, at dispatch time, regardless of invocation source.
+        if let Some(name) = crate::palette::palette_row_name(&crate::palette::palette_table(), &cmd)
+        {
+            self.command_mru.record(name);
+        }
         match cmd {
             Command::Activate(id) => self.activate(id, w, cx),
             Command::Line(line) => {
@@ -1528,17 +1534,13 @@ impl Workspace {
                     })
                     .take(100)
                     .collect(),
-                PaletteMode::Commands => palette_matches(query)
-                    .into_iter()
-                    .map(|(s, c)| (s.to_owned(), c))
-                    .collect(),
+                PaletteMode::Commands => palette_matches(query, &self.command_mru),
             };
         }
-        palette_matches(query)
-            .into_iter()
-            .map(|(s, c)| (s.to_owned(), c))
+        palette_matches(query, &self.command_mru)
             // Viewer rows apply only while their owning viewer tab is
             // active (Pan Image Up must not show over an editor).
+            .into_iter()
             .filter(|(_, c)| match c {
                 Command::Viewer(viewer_command) => {
                     let active = self.state.tabs.get(&self.state.current());
@@ -1550,17 +1552,15 @@ impl Workspace {
     }
 }
 
-fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
-    use crate::palette::{fuzzy_matches, palette_table};
-    palette_table()
-        .into_iter()
-        .filter(|(name, _)| fuzzy_matches(name, query))
-        .collect()
+fn palette_matches(query: &str, mru: &crate::palette::CommandMru) -> Vec<(String, Command)> {
+    use crate::palette::{palette_table, rank_matched};
+    rank_matched(query, palette_table().into_iter(), mru)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::CommandMru;
     use gpui::Keymap;
 
     #[::core::prelude::v1::test]
@@ -1609,13 +1609,13 @@ mod tests {
         }
         let zoom_fit = Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit));
         assert!(
-            palette_matches("zoomfit")
+            palette_matches("zoomfit", &CommandMru::default())
                 .iter()
                 .any(|(_, cmd)| *cmd == zoom_fit)
         );
         let zoom_actual = Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomActual));
         assert!(
-            palette_matches("actual")
+            palette_matches("actual", &CommandMru::default())
                 .iter()
                 .any(|(_, cmd)| *cmd == zoom_actual)
         );
@@ -1698,12 +1698,12 @@ mod tests {
         let next_page = pdf(PdfCommand::NextPage);
         let open_find = pdf(PdfCommand::OpenFind);
         assert!(
-            palette_matches("nextpage")
+            palette_matches("nextpage", &CommandMru::default())
                 .iter()
                 .any(|(_, cmd)| *cmd == next_page)
         );
         assert!(
-            palette_matches("findpdf")
+            palette_matches("findpdf", &CommandMru::default())
                 .iter()
                 .any(|(_, cmd)| *cmd == open_find)
         );
@@ -1774,7 +1774,7 @@ mod tests {
 
         let copy_sel = sheet(SheetCommand::CopySelection);
         assert!(
-            palette_matches("copyselection")
+            palette_matches("copyselection", &CommandMru::default())
                 .iter()
                 .any(|(_, cmd)| *cmd == copy_sel)
         );
@@ -1850,7 +1850,7 @@ mod tests {
             ("audiostart", audio(AudioCommand::GoToStart)),
         ] {
             assert!(
-                palette_matches(query)
+                palette_matches(query, &CommandMru::default())
                     .iter()
                     .any(|(_, cmd)| *cmd == command),
                 "palette should match {query}"
@@ -1876,7 +1876,7 @@ mod tests {
             ("json tree", Command::ShowJsonTree),
         ] {
             assert!(
-                palette_matches(query)
+                palette_matches(query, &CommandMru::default())
                     .iter()
                     .any(|(_, cmd)| *cmd == command),
                 "palette should match {query}"
@@ -1965,7 +1965,7 @@ mod tests {
             ("previewmd", Command::PreviewMarkdown),
         ] {
             assert!(
-                palette_matches(query)
+                palette_matches(query, &CommandMru::default())
                     .iter()
                     .any(|(_, cmd)| *cmd == command),
                 "palette should match {query}"
@@ -2065,7 +2065,7 @@ mod tests {
             ("splitup", Command::SplitUp),
         ] {
             assert!(
-                palette_matches(query)
+                palette_matches(query, &CommandMru::default())
                     .iter()
                     .any(|(_, cmd)| *cmd == command),
                 "palette should match {query}"
@@ -2142,7 +2142,7 @@ mod tests {
             ("equalize", Command::EqualizeSplits),
         ] {
             assert!(
-                palette_matches(query)
+                palette_matches(query, &CommandMru::default())
                     .iter()
                     .any(|(_, cmd)| *cmd == command),
                 "palette should match {query}"
@@ -2179,12 +2179,12 @@ mod tests {
     fn find_across_roots_routes_and_binds_like_a_window_command() {
         // The ⌘K palette lists it, by full name and fuzzy fragments.
         assert!(
-            palette_matches("findroots")
+            palette_matches("findroots", &CommandMru::default())
                 .iter()
                 .any(|(_, cmd)| *cmd == Command::FindAcrossRoots)
         );
         assert!(
-            palette_matches("across")
+            palette_matches("across", &CommandMru::default())
                 .iter()
                 .any(|(_, cmd)| *cmd == Command::FindAcrossRoots)
         );

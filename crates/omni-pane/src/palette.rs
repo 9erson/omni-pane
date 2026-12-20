@@ -240,9 +240,280 @@ impl Palette {
     }
 }
 
+/// Per-window, in-memory most-recent-first record of executed palette
+/// commands. Front is the most recent; entries dedupe by moving to the
+/// front; bounded at fifty; never persisted — a fresh window or relaunch
+/// ranks from static order again.
+#[derive(Default)]
+pub struct CommandMru {
+    entries: Vec<String>,
+}
+
+impl CommandMru {
+    /// The bound on remembered commands.
+    const CAP: usize = 50;
+
+    /// Record an executed palette row: move-to-front dedupe, capped.
+    pub fn record(&mut self, name: &str) {
+        self.entries.retain(|entry| entry != name);
+        self.entries.insert(0, name.to_owned());
+        self.entries.truncate(Self::CAP);
+    }
+
+    /// Recency rank of a command name: 0 is most recent.
+    pub fn rank(&self, name: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| entry == name)
+    }
+
+    /// Current entry count (test and introspection surface).
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// The name of a command's palette row, when one exists — the MRU records
+/// exactly the commands that are palette rows.
+pub fn palette_row_name<T: PartialEq>(
+    table: &[(&'static str, T)],
+    command: &T,
+) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(_, candidate)| candidate == command)
+        .map(|(name, _)| *name)
+}
+
+/// The ranking tier of a matched name: 0 the query prefixes the whole
+/// name, 1 it prefixes a word inside the name. Recency and static order
+/// are applied by the caller as tie-breakers, not name properties.
+fn name_tier(name: &str, query: &str) -> u8 {
+    let name_lower = name.to_lowercase();
+    if name_lower.starts_with(query) {
+        return 0;
+    }
+    let word_prefixed = name_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.starts_with(query));
+    if word_prefixed { 1 } else { u8::MAX }
+}
+
+/// One scoring path for every mode that ranks display names: filter with
+/// the shared case-insensitive subsequence matcher (ranking never widens
+/// what matches), then order candidates in weighted tiers — prefix >
+/// word-boundary > recently used > static — each candidate ranking in its
+/// strongest tier. Within the prefix and word-boundary tiers ties break by
+/// recency then static order; the recency tier orders most-recent-first.
+/// An empty query prefixes every name, so all candidates land in the
+/// first tier and recently used commands lead.
+pub fn rank_matched<T: Copy>(
+    query: &str,
+    candidates: impl Iterator<Item = (&'static str, T)>,
+    mru: &CommandMru,
+) -> Vec<(String, T)> {
+    let query_lower = query.to_lowercase();
+    let mut scored: Vec<(u8, Option<usize>, usize, String, T)> = candidates
+        .enumerate()
+        .filter(|(_, (name, _))| fuzzy_matches(name, query))
+        .map(|(static_index, (name, payload))| {
+            let tier = name_tier(name, &query_lower);
+            (tier, mru.rank(name), static_index, name.to_owned(), payload)
+        })
+        .collect();
+    scored.sort_by_key(|(tier, rank, static_index, _, _)| {
+        (*tier, rank.unwrap_or(usize::MAX), *static_index)
+    });
+    scored
+        .into_iter()
+        .map(|(_, _, _, name, payload)| (name, payload))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mru_records_with_move_to_front_dedupe_and_cap() {
+        let mut mru = CommandMru::default();
+        assert!(mru.is_empty());
+        mru.record("Save");
+        mru.record("Quit");
+        mru.record("Save");
+        // "Save" moved to the front; "Quit" stays second, never duplicated.
+        assert_eq!(mru.rank("Save"), Some(0));
+        assert_eq!(mru.rank("Quit"), Some(1));
+        assert_eq!(mru.len(), 2);
+        for i in 0..(CommandMru::CAP + 10) {
+            mru.record(&format!("command {i}"));
+        }
+        assert_eq!(mru.len(), CommandMru::CAP);
+        // The oldest entries fell off the back; the newest leads.
+        assert_eq!(mru.rank("Quit"), None);
+        assert_eq!(mru.rank("command 9"), None);
+        assert_eq!(mru.rank("command 59"), Some(0));
+        assert_eq!(mru.rank("command 10"), Some(CommandMru::CAP - 1));
+    }
+
+    #[test]
+    fn ranking_orders_prefix_word_recency_then_static() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Payload(usize);
+        let candidates = [
+            ("Seek Audio Forward", Payload(0)),
+            ("Format JSON", Payload(1)),
+            ("Save", Payload(2)),
+            ("Save As", Payload(3)),
+        ];
+        // "sa": prefix tier — "Save" and "Save As" start with it; "Seek
+        // Audio Forward" matches only as a subsequence (static tail);
+        // "Format JSON" has no 's' at all.
+        let ranked = rank_matched(
+            "sa",
+            candidates.iter().map(|(n, p)| (*n, *p)),
+            &CommandMru::default(),
+        );
+        assert_eq!(
+            ranked,
+            vec![
+                ("Save".to_owned(), Payload(2)),
+                ("Save As".to_owned(), Payload(3)),
+                ("Seek Audio Forward".to_owned(), Payload(0)),
+            ]
+        );
+
+        // Word-boundary tier: "for" prefixes "Format JSON" (tier 0);
+        // "Seek Audio Forward" prefixes at the word "Forward" (tier 1) and
+        // lands behind despite being first in static order.
+        let ranked = rank_matched(
+            "for",
+            candidates.iter().map(|(n, p)| (*n, *p)),
+            &CommandMru::default(),
+        );
+        assert_eq!(ranked[0], ("Format JSON".to_owned(), Payload(1)));
+        assert_eq!(ranked[1], ("Seek Audio Forward".to_owned(), Payload(0)));
+
+        // Recency tier: "fo" with "Seek Audio Forward" just used — it stays
+        // in its word tier but... no: it still ranks in its STRONGEST tier
+        // (word-boundary), with recency only breaking ties. A candidate in
+        // no name tier but in the MRU ranks in the recency tier. "je" only
+        // matches "Format JSON" as a subsequence (j...e); recently used it
+        // leads over a merely-recency candidate is impossible here, so pin
+        // the recency tier with a fresh candidate set.
+        let mru = {
+            let mut mru = CommandMru::default();
+            mru.record("Seek Audio Forward");
+            mru
+        };
+        let ranked = rank_matched("fo", candidates.iter().map(|(n, p)| (*n, *p)), &mru);
+        assert_eq!(
+            ranked,
+            vec![
+                ("Format JSON".to_owned(), Payload(1)),
+                ("Seek Audio Forward".to_owned(), Payload(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn recency_tier_catches_subsequence_matches_recently_used() {
+        // "at" matches both candidates only as subsequences (never a
+        // prefix or word prefix). Without recency, static order rules;
+        // with "Format JSON" just used, it leads via the recency tier.
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Payload(usize);
+        let candidates = [
+            ("Validate a Long Thing", Payload(0)),
+            ("Format JSON", Payload(1)),
+        ];
+        let static_first = rank_matched(
+            "at",
+            candidates.iter().map(|(n, p)| (*n, *p)),
+            &CommandMru::default(),
+        );
+        assert_eq!(
+            static_first,
+            vec![
+                ("Validate a Long Thing".to_owned(), Payload(0)),
+                ("Format JSON".to_owned(), Payload(1)),
+            ]
+        );
+        let mut mru = CommandMru::default();
+        mru.record("Format JSON");
+        let ranked = rank_matched("at", candidates.iter().map(|(n, p)| (*n, *p)), &mru);
+        assert_eq!(
+            ranked,
+            vec![
+                ("Format JSON".to_owned(), Payload(1)),
+                ("Validate a Long Thing".to_owned(), Payload(0)),
+            ]
+        );
+        // "ao": both still subsequence-match; recency keeps the MRU entry
+        // first within the recency tier.
+        let ranked = rank_matched("ao", candidates.iter().map(|(n, p)| (*n, *p)), &mru);
+        assert_eq!(
+            ranked,
+            vec![
+                ("Format JSON".to_owned(), Payload(1)),
+                ("Validate a Long Thing".to_owned(), Payload(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_query_puts_everything_in_the_prefix_tier_by_recency_then_static() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Payload(usize);
+        let candidates = [
+            ("Alpha", Payload(0)),
+            ("Beta", Payload(1)),
+            ("Gamma", Payload(2)),
+        ];
+        let mut mru = CommandMru::default();
+        mru.record("Gamma");
+        let ranked = rank_matched("", candidates.iter().map(|(n, p)| (*n, *p)), &mru);
+        assert_eq!(
+            ranked,
+            vec![
+                ("Gamma".to_owned(), Payload(2)),
+                ("Alpha".to_owned(), Payload(0)),
+                ("Beta".to_owned(), Payload(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn ranking_is_case_insensitive_and_never_widens_matches() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        struct Payload(usize);
+        let candidates = [("Save As", Payload(0))];
+        // Uppercase query still hits the prefix tier.
+        let ranked = rank_matched(
+            "SA",
+            candidates.iter().map(|(n, p)| (*n, *p)),
+            &CommandMru::default(),
+        );
+        assert_eq!(ranked, vec![("Save As".to_owned(), Payload(0))]);
+        // A query matching nothing yields an empty list.
+        let ranked = rank_matched(
+            "zzz",
+            candidates.iter().map(|(n, p)| (*n, *p)),
+            &CommandMru::default(),
+        );
+        assert!(ranked.is_empty());
+    }
+
+    #[test]
+    fn palette_row_name_finds_the_display_name() {
+        let table = [("Save", 1), ("Quit", 2)];
+        assert_eq!(palette_row_name(&table, &2), Some("Quit"));
+        assert_eq!(palette_row_name(&table, &3), None);
+    }
 
     #[test]
     fn opens_in_each_mode() {
