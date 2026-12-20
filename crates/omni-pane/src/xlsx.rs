@@ -735,11 +735,11 @@ fn save_sheet_atomic(path: &Path, sheet_name: &str, rows: &[Vec<String>]) -> any
     let tmp = path.with_extension(format!("{ext}.omni-tmp"));
     let write_res: anyhow::Result<()> = match ext.as_str() {
         "csv" => {
-            let content = omni_core::sheet_edit::serialize_delimited(rows, ',');
+            let content = omni_core::csv::serialize_delimited(rows, ',');
             fs::write(&tmp, content).map_err(Into::into)
         }
         "tsv" => {
-            let content = omni_core::sheet_edit::serialize_delimited(rows, '\t');
+            let content = omni_core::csv::serialize_delimited(rows, '\t');
             fs::write(&tmp, content).map_err(Into::into)
         }
         _ => (|| {

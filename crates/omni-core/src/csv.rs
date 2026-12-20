@@ -93,27 +93,48 @@ pub fn parse(text: &str, max_cells: u64) -> CsvParse {
     let mut counting_only = false;
 
     let mut chars = text.chars().peekable();
+    let flush_delim =
+        |counting_only: bool, row: &mut Vec<String>, field: &mut String, cells: &mut u64| {
+            if !counting_only {
+                row.push(std::mem::take(field));
+            }
+            *cells += 1;
+        };
+    let flush_break = |c: char,
+                       chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+                       counting_only: bool,
+                       rows: &mut Vec<Vec<String>>,
+                       row: &mut Vec<String>,
+                       field: &mut String,
+                       cells: &mut u64| {
+        if !counting_only {
+            row.push(std::mem::take(field));
+            rows.push(std::mem::take(row));
+        }
+        *cells += 1;
+        // CRLF is one break: swallow the LF after a bare CR.
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+        }
+    };
     while let Some(c) = chars.next() {
         match st {
             St::FieldStart | St::Field => {
                 if c == '"' && st == St::FieldStart {
                     st = St::Quoted;
                 } else if is_delim(c) {
-                    if !counting_only {
-                        row.push(std::mem::take(&mut field));
-                    }
-                    cells += 1;
+                    flush_delim(counting_only, &mut row, &mut field, &mut cells);
                     st = St::FieldStart;
                 } else if is_record_break(c) {
-                    if !counting_only {
-                        row.push(std::mem::take(&mut field));
-                        rows.push(std::mem::take(&mut row));
-                    }
-                    cells += 1;
-                    // CRLF is one break: swallow the LF after a bare CR.
-                    if c == '\r' && chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
+                    flush_break(
+                        c,
+                        &mut chars,
+                        counting_only,
+                        &mut rows,
+                        &mut row,
+                        &mut field,
+                        &mut cells,
+                    );
                     st = St::FieldStart;
                 } else {
                     if !counting_only {
@@ -134,20 +155,18 @@ pub fn parse(text: &str, max_cells: u64) -> CsvParse {
                     field.push('"');
                     st = St::Quoted;
                 } else if is_delim(c) {
-                    if !counting_only {
-                        row.push(std::mem::take(&mut field));
-                    }
-                    cells += 1;
+                    flush_delim(counting_only, &mut row, &mut field, &mut cells);
                     st = St::FieldStart;
                 } else if is_record_break(c) {
-                    if !counting_only {
-                        row.push(std::mem::take(&mut field));
-                        rows.push(std::mem::take(&mut row));
-                    }
-                    cells += 1;
-                    if c == '\r' && chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
+                    flush_break(
+                        c,
+                        &mut chars,
+                        counting_only,
+                        &mut rows,
+                        &mut row,
+                        &mut field,
+                        &mut cells,
+                    );
                     st = St::FieldStart;
                 } else {
                     // Content after the closing quote joins the field.
@@ -192,9 +211,57 @@ pub fn parse(text: &str, max_cells: u64) -> CsvParse {
     })
 }
 
+/// Serialize a 2D sheet of strings as RFC 4180 delimited text (comma, semicolon, or tab).
+pub fn serialize_delimited(rows: &[Vec<String>], delimiter: char) -> String {
+    let mut out = String::new();
+    for (r_idx, row) in rows.iter().enumerate() {
+        if r_idx > 0 {
+            out.push('\n');
+        }
+        for (c_idx, cell) in row.iter().enumerate() {
+            if c_idx > 0 {
+                out.push(delimiter);
+            }
+            let needs_quotes = cell.contains(delimiter)
+                || cell.contains('"')
+                || cell.contains('\n')
+                || cell.contains('\r');
+            if needs_quotes {
+                out.push('"');
+                for ch in cell.chars() {
+                    if ch == '"' {
+                        out.push('"');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            } else {
+                out.push_str(cell);
+            }
+        }
+    }
+    if !rows.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serialize_delimited_handles_rfc4180_quoting() {
+        let rows = vec![
+            vec!["Name".into(), "Notes".into()],
+            vec!["Widget".into(), "a, \"b\"\nc".into()],
+        ];
+        let csv = serialize_delimited(&rows, ',');
+        assert_eq!(csv, "Name,Notes\nWidget,\"a, \"\"b\"\"\nc\"\n");
+
+        let tsv = serialize_delimited(&rows, '\t');
+        assert_eq!(tsv, "Name\tNotes\nWidget\t\"a, \"\"b\"\"\nc\"\n");
+    }
 
     fn table(text: &str) -> CsvTable {
         match parse(text, u64::MAX) {

@@ -1,5 +1,5 @@
 //! Pure, GPUI-free editable spreadsheet model with dirty tracking, undo,
-//! and RFC 4180 CSV/TSV serialization.
+//! and redo.
 
 use std::collections::BTreeMap;
 
@@ -170,41 +170,6 @@ impl SheetEdits {
     }
 }
 
-/// Serialize a 2D sheet of strings as RFC 4180 delimited text (comma, semicolon, or tab).
-pub fn serialize_delimited(rows: &[Vec<String>], delimiter: char) -> String {
-    let mut out = String::new();
-    for (r_idx, row) in rows.iter().enumerate() {
-        if r_idx > 0 {
-            out.push('\n');
-        }
-        for (c_idx, cell) in row.iter().enumerate() {
-            if c_idx > 0 {
-                out.push(delimiter);
-            }
-            let needs_quotes = cell.contains(delimiter)
-                || cell.contains('"')
-                || cell.contains('\n')
-                || cell.contains('\r');
-            if needs_quotes {
-                out.push('"');
-                for ch in cell.chars() {
-                    if ch == '"' {
-                        out.push('"');
-                    }
-                    out.push(ch);
-                }
-                out.push('"');
-            } else {
-                out.push_str(cell);
-            }
-        }
-    }
-    if !rows.is_empty() {
-        out.push('\n');
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,18 +266,5 @@ mod tests {
         assert!(edits.is_dirty());
         assert!(edits.undo().is_some());
         assert!(edits.is_dirty());
-    }
-
-    #[test]
-    fn serialize_delimited_handles_rfc4180_quoting() {
-        let rows = vec![
-            vec!["Name".into(), "Notes".into()],
-            vec!["Widget".into(), "a, \"b\"\nc".into()],
-        ];
-        let csv = serialize_delimited(&rows, ',');
-        assert_eq!(csv, "Name,Notes\nWidget,\"a, \"\"b\"\"\nc\"\n");
-
-        let tsv = serialize_delimited(&rows, '\t');
-        assert_eq!(tsv, "Name\tNotes\nWidget\t\"a, \"\"b\"\"\nc\"\n");
     }
 }

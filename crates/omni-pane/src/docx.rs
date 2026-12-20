@@ -157,9 +157,9 @@ impl Numbering {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct StyleDef {
-    name: Option<&'static str>,
+    name: Option<String>,
     outline: Option<u8>,
 }
 
@@ -175,8 +175,8 @@ fn resolve_heading(style_id: &str, styles: &HashMap<String, StyleDef>) -> Option
         }
     }
     // Resolve unknown style ids through styles.xml's name or outline level.
-    let def = *styles.get(style_id)?;
-    if let Some(name) = def.name {
+    let def = styles.get(style_id)?;
+    if let Some(name) = &def.name {
         let lower = name.to_ascii_lowercase();
         if lower == "title" {
             return Some(Heading::Title);
@@ -274,15 +274,10 @@ fn parse_styles(xml: &[u8]) -> HashMap<String, StyleDef> {
                 if end_local_name(end).as_ref() == b"style"
                     && let Some(id) = current.take()
                 {
-                    // Leak one short style name per parsed style so `StyleDef`
-                    // stays Copy; the set is bounded by the file's style count.
-                    let leaked = name
-                        .take()
-                        .map(|n| Box::leak(n.into_boxed_str()) as &'static str);
                     styles.insert(
                         id,
                         StyleDef {
-                            name: leaked,
+                            name: name.take(),
                             outline: outline.take(),
                         },
                     );
