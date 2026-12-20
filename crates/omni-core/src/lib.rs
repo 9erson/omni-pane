@@ -126,6 +126,11 @@ pub struct Session {
     pub right: f32,
     pub next: Id,
     pub scratch: Id,
+    /// Most-recent-first record of user-initiated opens, persisted with
+    /// the session. `serde(default)` keeps records saved before the field
+    /// existed loading unchanged.
+    #[serde(default)]
+    pub recents: Vec<PathBuf>,
 }
 
 impl Default for Session {
@@ -156,6 +161,7 @@ impl Default for Session {
             right: 230.,
             next: 4,
             scratch: 1,
+            recents: Vec::new(),
         }
     }
 }
@@ -223,6 +229,19 @@ impl Session {
     pub fn activate(&mut self, pane: Id, tab: Id) {
         self.active = pane;
         self.layout.pane_mut(pane).active = tab;
+    }
+
+    /// The recents bound: fifty entries, the oldest dropped.
+    pub const RECENTS_CAP: usize = 50;
+
+    /// Record a user-initiated open of `path`: move-to-front dedupe over
+    /// the stored list, capped at [`Session::RECENTS_CAP`] entries with
+    /// the oldest dropped. One audited session-model transition — every
+    /// user-initiated open funnels through here.
+    pub fn record_recent(&mut self, path: &Path) {
+        self.recents.retain(|recent| recent != path);
+        self.recents.insert(0, path.to_path_buf());
+        self.recents.truncate(Self::RECENTS_CAP);
     }
 
     /// Append a tab to the active pane with preview semantics: an incoming
@@ -762,6 +781,54 @@ pub fn save_text(path: &Path, expected: Option<&str>, text: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_recent_dedupes_moves_to_front_and_caps() {
+        let mut s = Session::default();
+        for i in 0..(Session::RECENTS_CAP + 5) as u32 {
+            s.record_recent(&PathBuf::from(format!("/tmp/file{i}.txt")));
+        }
+        assert_eq!(s.recents.len(), Session::RECENTS_CAP);
+        assert_eq!(s.recents[0], PathBuf::from("/tmp/file54.txt"));
+        assert_eq!(
+            s.recents[Session::RECENTS_CAP - 1],
+            PathBuf::from("/tmp/file5.txt")
+        );
+        // Re-recording a stored path moves it to the front.
+        s.record_recent(&PathBuf::from("/tmp/file30.txt"));
+        assert_eq!(s.recents[0], PathBuf::from("/tmp/file30.txt"));
+        assert_eq!(s.recents.len(), Session::RECENTS_CAP);
+    }
+
+    #[test]
+    fn recents_round_trip_through_the_store() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        let mut s = Session::default();
+        s.record_recent(&PathBuf::from("/tmp/one.md"));
+        s.record_recent(&PathBuf::from("/tmp/two.py"));
+        let id = db.insert(&s)?;
+        db.save(id, &s)?;
+        let loaded = db.load()?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].1.recents,
+            vec![PathBuf::from("/tmp/two.py"), PathBuf::from("/tmp/one.md")]
+        );
+        db.forget(id)?;
+        Ok(())
+    }
+
+    #[test]
+    fn session_saved_before_recents_loads_with_empty_recents() {
+        // A record saved by a build without the field: no `recents` key.
+        let mut s = Session::default();
+        s.record_recent(&PathBuf::from("/tmp/one.md"));
+        let mut value = serde_json::to_value(&s).unwrap();
+        value.as_object_mut().unwrap().remove("recents");
+        let loaded: Session = serde_json::from_value(value).unwrap();
+        assert!(loaded.recents.is_empty());
+    }
+
     #[test]
     fn recovery_round_trip() -> Result<()> {
         let db = Store::open(Path::new(":memory:"))?;

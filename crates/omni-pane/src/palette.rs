@@ -5,6 +5,8 @@
 //! dispatcher will adopt. Items are deliberately constructed ahead of
 //! wiring, so unused warnings are silenced at the module boundary.
 
+use std::path::PathBuf;
+
 /// The palette's mode. Prefix characters (`@`, `:`, `/`) switch modes at
 /// the parse seam; MoveToPane is seeded by the Move Tab command and Files
 /// by Find Workspace File.
@@ -310,19 +312,22 @@ fn name_tier(name: &str, query: &str) -> u8 {
 /// strongest tier. Within the prefix and word-boundary tiers ties break by
 /// recency then static order; the recency tier orders most-recent-first.
 /// An empty query prefixes every name, so all candidates land in the
-/// first tier and recently used commands lead.
+/// first tier and recently used commands lead. `recency` reports a
+/// candidate's recency rank (0 most recent) — the command MRU's ranks for
+/// Commands mode, the session recents position for Files mode.
 pub fn rank_matched<T: Copy>(
     query: &str,
-    candidates: impl Iterator<Item = (&'static str, T)>,
-    mru: &CommandMru,
+    candidates: impl Iterator<Item = (impl Into<String>, T)>,
+    recency: &impl Fn(&str) -> Option<usize>,
 ) -> Vec<(String, T)> {
     let query_lower = query.to_lowercase();
     let mut scored: Vec<(u8, Option<usize>, usize, String, T)> = candidates
         .enumerate()
-        .filter(|(_, (name, _))| fuzzy_matches(name, query))
-        .map(|(static_index, (name, payload))| {
-            let tier = name_tier(name, &query_lower);
-            (tier, mru.rank(name), static_index, name.to_owned(), payload)
+        .map(|(static_index, (name, payload))| (static_index, name.into(), payload))
+        .filter(|(_, name, _)| fuzzy_matches(name, query))
+        .map(|(static_index, name, payload)| {
+            let tier = name_tier(&name, &query_lower);
+            (tier, recency(&name), static_index, name, payload)
         })
         .collect();
     scored.sort_by_key(|(tier, rank, static_index, _, _)| {
@@ -332,6 +337,27 @@ pub fn rank_matched<T: Copy>(
         .into_iter()
         .map(|(_, _, _, name, payload)| (name, payload))
         .collect()
+}
+
+/// The find-file candidate assembly: session recents whose paths still
+/// exist lead in recency order, then walked workspace files not already
+/// present follow in their existing sorted order. Deleted recents are
+/// skipped here without mutating the stored list; folder entries are
+/// valid candidates. With no Explorer roots the walked list is empty and
+/// recents still lead — the fresh-window dead end is gone.
+pub fn files_candidates(recents: &[PathBuf], walked: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::with_capacity(recents.len() + walked.len());
+    for path in recents {
+        if path.exists() && !out.iter().any(|candidate| candidate == path) {
+            out.push(path.clone());
+        }
+    }
+    for path in walked {
+        if !out.iter().any(|candidate| candidate == path) {
+            out.push(path.clone());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -373,11 +399,7 @@ mod tests {
         // "sa": prefix tier — "Save" and "Save As" start with it; "Seek
         // Audio Forward" matches only as a subsequence (static tail);
         // "Format JSON" has no 's' at all.
-        let ranked = rank_matched(
-            "sa",
-            candidates.iter().map(|(n, p)| (*n, *p)),
-            &CommandMru::default(),
-        );
+        let ranked = rank_matched("sa", candidates.iter().map(|(n, p)| (*n, *p)), &(|_| None));
         assert_eq!(
             ranked,
             vec![
@@ -390,11 +412,7 @@ mod tests {
         // Word-boundary tier: "for" prefixes "Format JSON" (tier 0);
         // "Seek Audio Forward" prefixes at the word "Forward" (tier 1) and
         // lands behind despite being first in static order.
-        let ranked = rank_matched(
-            "for",
-            candidates.iter().map(|(n, p)| (*n, *p)),
-            &CommandMru::default(),
-        );
+        let ranked = rank_matched("for", candidates.iter().map(|(n, p)| (*n, *p)), &(|_| None));
         assert_eq!(ranked[0], ("Format JSON".to_owned(), Payload(1)));
         assert_eq!(ranked[1], ("Seek Audio Forward".to_owned(), Payload(0)));
 
@@ -410,7 +428,11 @@ mod tests {
             mru.record("Seek Audio Forward");
             mru
         };
-        let ranked = rank_matched("fo", candidates.iter().map(|(n, p)| (*n, *p)), &mru);
+        let ranked = rank_matched(
+            "fo",
+            candidates.iter().map(|(n, p)| (*n, *p)),
+            &|name: &str| mru.rank(name),
+        );
         assert_eq!(
             ranked,
             vec![
@@ -431,11 +453,8 @@ mod tests {
             ("Validate a Long Thing", Payload(0)),
             ("Format JSON", Payload(1)),
         ];
-        let static_first = rank_matched(
-            "at",
-            candidates.iter().map(|(n, p)| (*n, *p)),
-            &CommandMru::default(),
-        );
+        let static_first =
+            rank_matched("at", candidates.iter().map(|(n, p)| (*n, *p)), &(|_| None));
         assert_eq!(
             static_first,
             vec![
@@ -445,7 +464,11 @@ mod tests {
         );
         let mut mru = CommandMru::default();
         mru.record("Format JSON");
-        let ranked = rank_matched("at", candidates.iter().map(|(n, p)| (*n, *p)), &mru);
+        let ranked = rank_matched(
+            "at",
+            candidates.iter().map(|(n, p)| (*n, *p)),
+            &|name: &str| mru.rank(name),
+        );
         assert_eq!(
             ranked,
             vec![
@@ -455,7 +478,11 @@ mod tests {
         );
         // "ao": both still subsequence-match; recency keeps the MRU entry
         // first within the recency tier.
-        let ranked = rank_matched("ao", candidates.iter().map(|(n, p)| (*n, *p)), &mru);
+        let ranked = rank_matched(
+            "ao",
+            candidates.iter().map(|(n, p)| (*n, *p)),
+            &|name: &str| mru.rank(name),
+        );
         assert_eq!(
             ranked,
             vec![
@@ -476,7 +503,11 @@ mod tests {
         ];
         let mut mru = CommandMru::default();
         mru.record("Gamma");
-        let ranked = rank_matched("", candidates.iter().map(|(n, p)| (*n, *p)), &mru);
+        let ranked = rank_matched(
+            "",
+            candidates.iter().map(|(n, p)| (*n, *p)),
+            &|name: &str| mru.rank(name),
+        );
         assert_eq!(
             ranked,
             vec![
@@ -493,18 +524,10 @@ mod tests {
         struct Payload(usize);
         let candidates = [("Save As", Payload(0))];
         // Uppercase query still hits the prefix tier.
-        let ranked = rank_matched(
-            "SA",
-            candidates.iter().map(|(n, p)| (*n, *p)),
-            &CommandMru::default(),
-        );
+        let ranked = rank_matched("SA", candidates.iter().map(|(n, p)| (*n, *p)), &(|_| None));
         assert_eq!(ranked, vec![("Save As".to_owned(), Payload(0))]);
         // A query matching nothing yields an empty list.
-        let ranked = rank_matched(
-            "zzz",
-            candidates.iter().map(|(n, p)| (*n, *p)),
-            &CommandMru::default(),
-        );
+        let ranked = rank_matched("zzz", candidates.iter().map(|(n, p)| (*n, *p)), &(|_| None));
         assert!(ranked.is_empty());
     }
 
@@ -513,6 +536,40 @@ mod tests {
         let table = [("Save", 1), ("Quit", 2)];
         assert_eq!(palette_row_name(&table, &2), Some("Quit"));
         assert_eq!(palette_row_name(&table, &3), None);
+    }
+
+    #[test]
+    fn files_candidates_lead_with_live_recents_and_merge_walked_deduped() {
+        let dir = std::env::temp_dir().join("omni-palette-files-candidates");
+        std::fs::create_dir_all(&dir).unwrap();
+        let recent_file = dir.join("recent.md");
+        std::fs::write(&recent_file, "x").unwrap();
+        let folder = dir.join("a-folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let walked = vec![recent_file.clone(), dir.join("walked.rs"), folder.clone()];
+
+        // Recents lead (recency order), walked dedupes behind in its own
+        // order; the folder entry is a valid candidate.
+        let candidates = files_candidates(&[recent_file.clone(), folder.clone()], &walked);
+        assert_eq!(
+            candidates,
+            vec![recent_file.clone(), folder.clone(), dir.join("walked.rs")]
+        );
+
+        // Dead-end pin: with no walked files at all (no Explorer roots),
+        // live recents still list.
+        assert_eq!(
+            files_candidates(&[recent_file.clone()], &[]),
+            vec![recent_file.clone()]
+        );
+
+        // Deleted recents are skipped at candidate build time; the stored
+        // list is the caller's business and is never mutated here.
+        let missing = dir.join("deleted.md");
+        let candidates = files_candidates(&[missing, recent_file.clone()], &[]);
+        assert_eq!(candidates, vec![recent_file.clone()]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

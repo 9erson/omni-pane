@@ -339,6 +339,9 @@ impl Workspace {
         let expected = if !save_as || same_path {
             Some(buffer.saved.as_str())
         } else {
+            // Save As pointing the editor at a new path is a user-initiated
+            // open and records.
+            self.state.record_recent(&path);
             None
         };
         match omni_core::save_text(&path, expected, &buffer.text) {
