@@ -1,6 +1,6 @@
 // Targeted imports (replacing the crate-root glob).
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -889,38 +889,67 @@ impl Workspace {
     /// Build the closed-stack entry for a tab about to be removed by a
     /// user close: editors by path (or scratch number), with the buffer
     /// text kept as a draft only when the content was discarded dirty;
-    /// every other kind by its resource descriptor.
-    fn capture_closed(&mut self, id: Id) {
+    /// every other kind by its resource descriptor. Pure and GPUI-free so
+    /// the capture mapping is testable without a window.
+    fn build_closed_entry(
+        resource: &Resource,
+        editor_doc: Option<(Option<&Path>, u64)>,
+        buffer_text: Option<&str>,
+        dirty: bool,
+    ) -> omni_core::ClosedTab {
         use omni_core::ClosedTabDescriptor;
+        let (descriptor, draft) = match resource {
+            Resource::Editor(_) => {
+                // The draft rides the editor's document — buffers are keyed
+                // by document id — and only a dirty discarded editor keeps
+                // text.
+                let draft = if dirty {
+                    buffer_text.map(str::to_owned)
+                } else {
+                    None
+                };
+                let descriptor = match editor_doc {
+                    Some((Some(path), _)) => ClosedTabDescriptor::File(path.to_path_buf()),
+                    Some((None, number)) => ClosedTabDescriptor::Scratch { number: number },
+                    None => ClosedTabDescriptor::File(PathBuf::new()),
+                };
+                (descriptor, draft)
+            }
+            Resource::Media { path, state } => (
+                ClosedTabDescriptor::Media {
+                    path: path.clone(),
+                    state: state.clone(),
+                },
+                None,
+            ),
+            Resource::Directory(p) | Resource::File(p) => {
+                (ClosedTabDescriptor::File(p.clone()), None)
+            }
+            Resource::Browser(url) => (ClosedTabDescriptor::Browser(url.clone()), None),
+            Resource::Terminal(p) => (ClosedTabDescriptor::Terminal(p.clone()), None),
+        };
+        let mut entry = omni_core::ClosedTab { descriptor, draft };
+        entry.enforce_draft_cap();
+        entry
+    }
+
+    fn capture_closed(&mut self, id: Id) {
         let Some(tab) = self.state.tabs.get(&id) else {
             return;
         };
         let dirty = self.dirty(id);
-        let draft = if dirty {
-            self.buffers.get(&id).map(|buffer| buffer.text().to_owned())
-        } else {
-            None
+        let editor_doc = match &tab.resource {
+            Resource::Editor(doc) => {
+                let document = &self.state.docs[doc];
+                Some((document.path.as_deref(), document.number))
+            }
+            _ => None,
         };
-        let descriptor = match &tab.resource {
-            Resource::Editor(doc) => match &self.state.docs[doc].path {
-                Some(path) => ClosedTabDescriptor::File(path.clone()),
-                None => ClosedTabDescriptor::Scratch {
-                    number: self.state.docs[doc].number,
-                },
-            },
-            Resource::Media { path, state } => ClosedTabDescriptor::Media {
-                path: path.clone(),
-                state: state.clone(),
-            },
-            Resource::Directory(p) | Resource::File(p) => ClosedTabDescriptor::File(p.clone()),
-            Resource::Browser(url) => ClosedTabDescriptor::Browser(url.clone()),
-            Resource::Terminal(p) => ClosedTabDescriptor::Terminal(p.clone()),
+        let buffer_text = match (&tab.resource, &editor_doc) {
+            (Resource::Editor(doc), _) => self.buffers.get(doc).map(|buffer| buffer.text()),
+            _ => None,
         };
-        let mut entry = omni_core::ClosedTab {
-            descriptor,
-            draft: draft.or(None),
-        };
-        entry.enforce_draft_cap();
+        let entry = Self::build_closed_entry(&tab.resource, editor_doc, buffer_text, dirty);
         self.state.push_closed(entry);
     }
 
@@ -1003,5 +1032,104 @@ impl Workspace {
             let _ = cx.global::<Database>().0.forget(self.id);
             w.remove_window()
         }
+    }
+}
+
+#[cfg(test)]
+mod closed_entry_tests {
+    use super::*;
+    use omni_core::{ClosedTabDescriptor, MediaState, ZoomState};
+
+    #[test]
+    fn clean_file_editor_captures_by_path_without_draft() {
+        let resource = Resource::Editor(7);
+        let entry = Workspace::build_closed_entry(
+            &resource,
+            Some((Some(Path::new("/tmp/one.py")), 0)),
+            Some("ignored"),
+            false,
+        );
+        assert_eq!(
+            entry.descriptor,
+            ClosedTabDescriptor::File(PathBuf::from("/tmp/one.py"))
+        );
+        // A clean close keeps no draft even though buffer text exists.
+        assert_eq!(entry.draft, None);
+    }
+
+    #[test]
+    fn dirty_discarded_editor_captures_by_path_with_draft() {
+        let resource = Resource::Editor(7);
+        let entry = Workspace::build_closed_entry(
+            &resource,
+            Some((Some(Path::new("/tmp/one.py")), 0)),
+            Some("discarded text"),
+            true,
+        );
+        assert_eq!(
+            entry.descriptor,
+            ClosedTabDescriptor::File(PathBuf::from("/tmp/one.py"))
+        );
+        assert_eq!(entry.draft, Some("discarded text".to_owned()));
+    }
+
+    #[test]
+    fn dirty_scratch_captures_by_number_with_draft() {
+        let resource = Resource::Editor(7);
+        let entry =
+            Workspace::build_closed_entry(&resource, Some((None, 3)), Some("scratch text"), true);
+        assert_eq!(entry.descriptor, ClosedTabDescriptor::Scratch { number: 3 });
+        assert_eq!(entry.draft, Some("scratch text".to_owned()));
+    }
+
+    #[test]
+    fn media_captures_path_with_persisted_state_and_others_by_descriptor() {
+        let media = Resource::Media {
+            path: PathBuf::from("/tmp/pic.png"),
+            state: MediaState::Image {
+                zoom: ZoomState::default(),
+            },
+        };
+        let entry = Workspace::build_closed_entry(&media, None, None, true);
+        assert_eq!(
+            entry.descriptor,
+            ClosedTabDescriptor::Media {
+                path: PathBuf::from("/tmp/pic.png"),
+                state: MediaState::Image {
+                    zoom: ZoomState::default()
+                }
+            }
+        );
+        assert_eq!(entry.draft, None);
+        for (resource, descriptor) in [
+            (
+                Resource::Directory(PathBuf::from("/tmp/dir")),
+                ClosedTabDescriptor::File(PathBuf::from("/tmp/dir")),
+            ),
+            (
+                Resource::Browser("https://x".into()),
+                ClosedTabDescriptor::Browser("https://x".into()),
+            ),
+            (
+                Resource::Terminal(PathBuf::from("/tmp")),
+                ClosedTabDescriptor::Terminal(PathBuf::from("/tmp")),
+            ),
+        ] {
+            let entry = Workspace::build_closed_entry(&resource, None, None, false);
+            assert_eq!(entry.descriptor, descriptor);
+            assert_eq!(entry.draft, None);
+        }
+    }
+
+    #[test]
+    fn oversized_draft_is_trimmed_by_the_model_cap() {
+        let resource = Resource::Editor(7);
+        let entry = Workspace::build_closed_entry(
+            &resource,
+            Some((Some(Path::new("/tmp/big.py")), 0)),
+            Some(&"x".repeat(omni_core::ClosedTab::DRAFT_CAP + 1)),
+            true,
+        );
+        assert_eq!(entry.draft, None);
     }
 }
