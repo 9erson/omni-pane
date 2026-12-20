@@ -40,10 +40,6 @@ pub(super) enum Command {
     FindNext,
     FindPrevious,
     CloseFind,
-    CopySelection,
-    SheetMove(i32, i32),
-    SheetExtend(i32, i32),
-    SheetClearSelection,
     AudioPlayPause,
     AudioSeekBackward,
     AudioSeekForward,
@@ -273,36 +269,58 @@ fn pdf_viewer_bindings() -> [(&'static str, Command, &'static str); 23] {
     ]
 }
 fn sheet_viewer_bindings() -> [(&'static str, Command, &'static str); 10] {
+    use crate::viewer_commands::{SheetCommand, ViewerCommand};
+    let sheet = |c| Command::Viewer(ViewerCommand::Sheet(c));
     [
-        ("cmd-c", Command::CopySelection, "SheetViewer && !Input"),
+        (
+            "cmd-c",
+            sheet(SheetCommand::CopySelection),
+            "SheetViewer && !Input",
+        ),
         // Deltas are (row, col) matching the selection's absolute cell coords.
-        ("up", Command::SheetMove(-1, 0), "SheetViewer && !Input"),
-        ("down", Command::SheetMove(1, 0), "SheetViewer && !Input"),
-        ("left", Command::SheetMove(0, -1), "SheetViewer && !Input"),
-        ("right", Command::SheetMove(0, 1), "SheetViewer && !Input"),
+        (
+            "up",
+            sheet(SheetCommand::MoveSelection(-1, 0)),
+            "SheetViewer && !Input",
+        ),
+        (
+            "down",
+            sheet(SheetCommand::MoveSelection(1, 0)),
+            "SheetViewer && !Input",
+        ),
+        (
+            "left",
+            sheet(SheetCommand::MoveSelection(0, -1)),
+            "SheetViewer && !Input",
+        ),
+        (
+            "right",
+            sheet(SheetCommand::MoveSelection(0, 1)),
+            "SheetViewer && !Input",
+        ),
         (
             "shift-up",
-            Command::SheetExtend(-1, 0),
+            sheet(SheetCommand::ExtendSelection(-1, 0)),
             "SheetViewer && !Input",
         ),
         (
             "shift-down",
-            Command::SheetExtend(1, 0),
+            sheet(SheetCommand::ExtendSelection(1, 0)),
             "SheetViewer && !Input",
         ),
         (
             "shift-left",
-            Command::SheetExtend(0, -1),
+            sheet(SheetCommand::ExtendSelection(0, -1)),
             "SheetViewer && !Input",
         ),
         (
             "shift-right",
-            Command::SheetExtend(0, 1),
+            sheet(SheetCommand::ExtendSelection(0, 1)),
             "SheetViewer && !Input",
         ),
         (
             "escape",
-            Command::SheetClearSelection,
+            sheet(SheetCommand::ClearSelection),
             "SheetViewer && !Input",
         ),
     ]
@@ -757,6 +775,12 @@ impl Workspace {
                             view.update(cx, |view, cx| view.apply_pdf_command(pdf, w, cx));
                         }
                     }
+                    crate::viewer_commands::ViewerCommand::Sheet(sheet) => {
+                        if let Some(View::Sheet(view)) = self.views.get(&current) {
+                            let view = view.clone();
+                            view.update(cx, |view, cx| view.apply_sheet_command(sheet, cx));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -773,19 +797,11 @@ impl Workspace {
                     view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
                 }
             }
-            Command::CopySelection
-            | Command::SheetMove(_, _)
-            | Command::SheetExtend(_, _)
-            | Command::SheetClearSelection
-            | Command::AudioPlayPause
+            Command::AudioPlayPause
             | Command::AudioSeekBackward
             | Command::AudioSeekForward
             | Command::AudioSeekStart
             | Command::AudioSeekEnd => match self.views.get(&self.state.current()) {
-                Some(View::Sheet(view)) => {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
-                }
                 Some(View::Audio(view)) => {
                     let view = view.clone();
                     view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
@@ -1674,7 +1690,7 @@ impl Workspace {
 }
 
 fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
-    use crate::viewer_commands::{ImageViewCommand, PdfCommand};
+    use crate::viewer_commands::{ImageViewCommand, PdfCommand, SheetCommand};
     use Command::*;
     let commands = [
         ("Move Tab to Pane", MoveTab),
@@ -1751,7 +1767,10 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
             "Find Previous Match",
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::FindPrevious)),
         ),
-        ("Copy Selection", CopySelection),
+        (
+            "Copy Selection",
+            Command::Viewer(ViewerCommand::Sheet(SheetCommand::CopySelection)),
+        ),
         ("Play/Pause Audio", AudioPlayPause),
         ("Seek Audio Backward", AudioSeekBackward),
         ("Seek Audio Forward", AudioSeekForward),
@@ -1908,6 +1927,8 @@ mod tests {
             KeyBinding::new("escape", DummyInputAction("escape"), Some("Input")),
             KeyBinding::new("cmd-c", DummyInputAction("copy"), Some("Input")),
         ]);
+        use crate::viewer_commands::{SheetCommand, ViewerCommand};
+        let sheet = |c| Command::Viewer(ViewerCommand::Sheet(c));
         for (key, command, ctx) in sheet_viewer_bindings() {
             assert!(valid_shortcut(key), "invalid sheet shortcut: {key}");
             keymap.add_bindings([KeyBinding::new(key, Run { command }, Some(ctx))]);
@@ -1917,22 +1938,22 @@ mod tests {
         let sheet_ctx = vec![KeyContext::parse("SheetViewer").unwrap()];
         let (up_b, _) = keymap.bindings_for_input(&[Keystroke::parse("up").unwrap()], &sheet_ctx);
         assert!(up_b[0].action().partial_eq(&Run {
-            command: Command::SheetMove(-1, 0)
+            command: sheet(SheetCommand::MoveSelection(-1, 0))
         }));
         let (shift_b, _) =
             keymap.bindings_for_input(&[Keystroke::parse("shift-down").unwrap()], &sheet_ctx);
         assert!(shift_b[0].action().partial_eq(&Run {
-            command: Command::SheetExtend(1, 0)
+            command: sheet(SheetCommand::ExtendSelection(1, 0))
         }));
         let (copy_b, _) =
             keymap.bindings_for_input(&[Keystroke::parse("cmd-c").unwrap()], &sheet_ctx);
         assert!(copy_b[0].action().partial_eq(&Run {
-            command: Command::CopySelection
+            command: sheet(SheetCommand::CopySelection)
         }));
         let (esc_b, _) =
             keymap.bindings_for_input(&[Keystroke::parse("escape").unwrap()], &sheet_ctx);
         assert!(esc_b[0].action().partial_eq(&Run {
-            command: Command::SheetClearSelection
+            command: sheet(SheetCommand::ClearSelection)
         }));
 
         // Inside a text input layered on the sheet: everything stays with Input.
@@ -1953,10 +1974,11 @@ mod tests {
             );
         }
 
+        let copy_sel = sheet(SheetCommand::CopySelection);
         assert!(
             palette_matches("copyselection")
                 .iter()
-                .any(|(_, cmd)| *cmd == Command::CopySelection)
+                .any(|(_, cmd)| *cmd == copy_sel)
         );
     }
 

@@ -520,10 +520,18 @@ impl SheetView {
         rows
     }
 
-    pub fn apply_command(&mut self, cmd: Command, _window: &mut Window, cx: &mut Context<Self>) {
+    /// The spreadsheet viewer's own command surface, matched exhaustively
+    /// over its sub-enum — no wildcard fallthrough over foreign viewer
+    /// verbs.
+    pub fn apply_sheet_command(
+        &mut self,
+        cmd: crate::viewer_commands::SheetCommand,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::viewer_commands::SheetCommand;
         match cmd {
-            Command::CopySelection => self.copy_selection(cx),
-            Command::SheetMove(dr, dc) => {
+            SheetCommand::CopySelection => self.copy_selection(cx),
+            SheetCommand::MoveSelection(dr, dc) => {
                 let head = self
                     .selection
                     .map(|(_, head)| head)
@@ -535,7 +543,7 @@ impl SheetView {
                 self.reveal_cell(next);
                 cx.notify();
             }
-            Command::SheetExtend(dr, dc) => {
+            SheetCommand::ExtendSelection(dr, dc) => {
                 let head = self
                     .selection
                     .map(|(_, head)| head)
@@ -548,7 +556,7 @@ impl SheetView {
                 self.reveal_cell(next);
                 cx.notify();
             }
-            Command::SheetClearSelection => {
+            SheetCommand::ClearSelection => {
                 if self.selection.take().is_some() {
                     cx.notify();
                 }
@@ -1079,29 +1087,40 @@ impl Render for SheetView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.workspace_run.clone();
         let path_for_menu = self.path.clone();
-        let context_menu =
-            move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
-                let run_cb = run_cb.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(super::commands::shortcut_label(
-                        "Copy Selection",
-                        Command::CopySelection,
-                        w,
-                    ))
-                    .on_click(move |_, w, cx| {
-                        if let Some(run) = &run_cb {
-                            run(Command::CopySelection, w, cx);
-                        }
+        let context_menu = move |mut menu: PopupMenu,
+                                 w: &mut Window,
+                                 _: &mut Context<PopupMenu>| {
+            let run_cb = run_cb.clone();
+            menu = menu.item(
+                PopupMenuItem::new(super::commands::shortcut_label(
+                    "Copy Selection",
+                    crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(
+                        crate::viewer_commands::SheetCommand::CopySelection,
+                    )),
+                    w,
+                ))
+                .on_click(move |_, w, cx| {
+                    if let Some(run) = &run_cb {
+                        run(
+                            crate::commands::Command::Viewer(
+                                crate::viewer_commands::ViewerCommand::Sheet(
+                                    crate::viewer_commands::SheetCommand::CopySelection,
+                                ),
+                            ),
+                            w,
+                            cx,
+                        );
+                    }
+                }),
+            );
+            let reveal_path = path_for_menu.clone();
+            menu.separator()
+                .item(
+                    PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
+                        large_file::reveal_in_finder(&reveal_path);
                     }),
-                );
-                let reveal_path = path_for_menu.clone();
-                menu.separator()
-                    .item(
-                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
-                            large_file::reveal_in_finder(&reveal_path);
-                        }),
-                    )
-            };
+                )
+        };
 
         let content: AnyElement = if let Some(reason) = self.error.clone() {
             self.render_error_card(&reason, cx)
