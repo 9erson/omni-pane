@@ -962,6 +962,10 @@ pub struct DocxView {
     error: Option<String>,
     watch: crate::file_watch::FileWatch,
     file_size: u64,
+    editing: bool,
+    editor: gpui::Entity<gpui_component::input::InputState>,
+    edit_loaded: bool,
+    save_status: Option<String>,
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
 }
 
@@ -977,6 +981,8 @@ impl DocxView {
         cx: &mut Context<Self>,
     ) -> Self {
         let watch = crate::file_watch::FileWatch::for_path(path.clone());
+        let editor =
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).multi_line(true));
         let mut this = Self {
             path,
             focus: cx.focus_handle(),
@@ -986,6 +992,10 @@ impl DocxView {
             error: None,
             watch,
             file_size: 0,
+            editing: false,
+            editor,
+            edit_loaded: false,
+            save_status: None,
             open_url,
         };
         // Evict decoded inline-image textures from all windows on tab close.
@@ -1013,6 +1023,47 @@ impl DocxView {
             path: self.path.clone(),
             state: MediaState::Doc {},
         }
+    }
+
+    pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing && !self.edit_loaded {
+            match crate::docx_edit::extract_docx_text(&self.path) {
+                Ok(text) => {
+                    self.editor.update(cx, |input, cx| {
+                        input.set_value(text, window, cx);
+                    });
+                    self.edit_loaded = true;
+                    self.save_status = None;
+                }
+                Err(err) => {
+                    self.save_status = Some(format!("Load failed: {err}"));
+                }
+            }
+        }
+        self.editing = !self.editing;
+        if !self.editing {
+            self.reload(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn save_edits(&mut self, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).value().to_string();
+        match crate::docx_edit::save_docx_atomic(&self.path, &text) {
+            Ok(()) => {
+                self.save_status = Some("Saved".into());
+            }
+            Err(err) => {
+                omni_core::observability::error(
+                    "omni_pane::docx",
+                    "save_error",
+                    format!("Failed to save docx: {err}"),
+                    Some(serde_json::json!({ "path": self.path.display().to_string() })),
+                );
+                self.save_status = Some(format!("Save failed: {err}"));
+            }
+        }
+        cx.notify();
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
@@ -1369,7 +1420,71 @@ impl Focusable for DocxView {
 
 impl Render for DocxView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content: gpui::AnyElement = if let Some(reason) = self.error.clone() {
+        let content: gpui::AnyElement = if self.editing {
+            let status = self
+                .save_status
+                .clone()
+                .unwrap_or_else(|| "Edit mode".into());
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(34.))
+                        .flex_shrink_0()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(cx.theme().muted)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .id("docx-save-btn")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .text_size(px(12.))
+                                .bg(cx.theme().background)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .cursor_pointer()
+                                .child("Save")
+                                .on_click(cx.listener(|this, _, _, cx| this.save_edits(cx))),
+                        )
+                        .child(
+                            div()
+                                .id("docx-preview-btn")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .text_size(px(12.))
+                                .bg(cx.theme().background)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .cursor_pointer()
+                                .child("Preview")
+                                .on_click(cx.listener(|this, _, w, cx| this.toggle_edit(w, cx))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(status),
+                        ),
+                )
+                .child(
+                    div().flex_1().min_h_0().child(
+                        gpui_component::input::Input::new(&self.editor)
+                            .h_full()
+                            .appearance(false)
+                            .bordered(false),
+                    ),
+                )
+                .into_any_element()
+        } else if let Some(reason) = self.error.clone() {
             self.render_error_card(&reason, cx)
         } else if !self.probed {
             div().size_full().into_any_element()
@@ -1452,14 +1567,35 @@ impl Render for DocxView {
         };
 
         let path_for_menu = self.path.clone();
+        let weak_for_menu = cx.weak_entity();
+        let is_editing = self.editing;
         let context_menu =
             move |mut menu: PopupMenu, _w: &mut Window, _: &mut Context<PopupMenu>| {
                 let reveal_path = path_for_menu.clone();
-                menu = menu.item(PopupMenuItem::new("Reveal in Finder").on_click(
-                    move |_, _, _| {
-                        large_file::reveal_in_finder(&reveal_path);
-                    },
-                ));
+                let weak_toggle = weak_for_menu.clone();
+                let weak_save = weak_for_menu.clone();
+                let toggle_label = if is_editing {
+                    "Preview Document"
+                } else {
+                    "Edit Document"
+                };
+                menu = menu.item(PopupMenuItem::new(toggle_label).on_click(move |_, w, cx| {
+                    let _ = weak_toggle.update(cx, |this, cx| this.toggle_edit(w, cx));
+                }));
+                if is_editing {
+                    menu = menu.item(PopupMenuItem::new("Save Document").on_click(
+                        move |_, _, cx| {
+                            let _ = weak_save.update(cx, |this, cx| this.save_edits(cx));
+                        },
+                    ));
+                }
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
+                            large_file::reveal_in_finder(&reveal_path);
+                        }),
+                    );
                 menu
             };
 
