@@ -17,7 +17,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
 };
-use omni_core::{Direction, Document, Id, Layout, MediaState, Resource, Settings, Tab};
+use omni_core::{Direction, Document, Id, Layout, MediaState, Pane, Resource, Settings, Tab};
 use serde::Deserialize;
 
 use crate::viewer_commands::viewer_command_applies;
@@ -44,6 +44,11 @@ pub(super) enum Command {
     FocusPreviousPane,
     SwapPanes,
     EqualizeSplits,
+    /// Focus the tab at this 1-based position in the active pane's visual
+    /// strip order.
+    JumpToTab(usize),
+    /// Focus the last tab of the active pane whatever the count.
+    JumpToLastTab,
     Close,
     Pin,
     Maximize,
@@ -176,7 +181,7 @@ pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
     search.update(cx, |input, cx| input.focus(w, cx));
     overlay
 }
-pub(super) fn shortcut_defaults() -> [(&'static str, Command); 27] {
+pub(super) fn shortcut_defaults() -> [(&'static str, Command); 36] {
     [
         ("ctrl-tab", Command::NextTab),
         ("ctrl-shift-tab", Command::PreviousTab),
@@ -187,6 +192,15 @@ pub(super) fn shortcut_defaults() -> [(&'static str, Command); 27] {
         ("cmd-alt-shift-down", Command::SplitDown),
         ("cmd-alt-shift-left", Command::SplitLeft),
         ("cmd-alt-shift-up", Command::SplitUp),
+        ("ctrl-1", Command::JumpToTab(1)),
+        ("ctrl-2", Command::JumpToTab(2)),
+        ("ctrl-3", Command::JumpToTab(3)),
+        ("ctrl-4", Command::JumpToTab(4)),
+        ("ctrl-5", Command::JumpToTab(5)),
+        ("ctrl-6", Command::JumpToTab(6)),
+        ("ctrl-7", Command::JumpToTab(7)),
+        ("ctrl-8", Command::JumpToTab(8)),
+        ("ctrl-9", Command::JumpToLastTab),
         ("cmd-alt-left", Command::FocusPaneLeft),
         ("cmd-alt-right", Command::FocusPaneRight),
         ("cmd-alt-up", Command::FocusPaneUp),
@@ -594,6 +608,18 @@ impl Workspace {
             Command::FocusPaneDown => self.focus_directional(Direction::Down, w, cx),
             Command::FocusNextPane => self.focus_cyclic(true, w, cx),
             Command::FocusPreviousPane => self.focus_cyclic(false, w, cx),
+            Command::JumpToTab(position) => {
+                let pane = self.state.layout.pane(self.state.active);
+                if let Some(tab) = tab_at_position(pane, position) {
+                    self.activate(tab, w, cx);
+                }
+            }
+            Command::JumpToLastTab => {
+                let pane = self.state.layout.pane(self.state.active);
+                if let Some(tab) = pane.tabs.last() {
+                    self.activate(*tab, w, cx);
+                }
+            }
             Command::SwapPanes => {
                 // Whole sibling subtrees exchange; the pane keeps its
                 // active tab, so focus rides along. No sibling → silent.
@@ -1602,6 +1628,17 @@ fn palette_matches(query: &str, mru: &crate::palette::CommandMru) -> Vec<(String
     })
 }
 
+/// The tab a ctrl-number jump lands on: `position` is 1-based into the
+/// strip's visual order (pinned region first, exactly as displayed);
+/// position 9 means the last tab whatever the count; out of range → None.
+fn tab_at_position(pane: &Pane, position: usize) -> Option<Id> {
+    match position {
+        0 => None,
+        9 => pane.tabs.last().copied(),
+        n => pane.tabs.get(n - 1).copied(),
+    }
+}
+
 /// The palette's one ownership gate, answering whether a command can run
 /// against the active tab: viewer verbs defer to #21's owner-applicability
 /// function; Save / Save As need an editor tab; the JSON verbs reuse the
@@ -1941,6 +1978,116 @@ mod tests {
             pinned: false,
             preview: false,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn ctrl_number_jumps_resolve_visual_positions_and_no_op_out_of_range() {
+        // Visual strip order: pinned region first — what the user sees.
+        let pane = Pane {
+            id: 1,
+            tabs: vec![10, 11, 20, 21, 12],
+            active: 10,
+        };
+        assert_eq!(tab_at_position(&pane, 1), Some(10));
+        assert_eq!(tab_at_position(&pane, 2), Some(11));
+        assert_eq!(tab_at_position(&pane, 5), Some(12));
+        // Out of range: no-op.
+        assert_eq!(tab_at_position(&pane, 6), None);
+        assert_eq!(tab_at_position(&pane, 0), None);
+        // ⌃9 is the last tab whatever the count.
+        assert_eq!(tab_at_position(&pane, 9), Some(12));
+        let lone = Pane {
+            id: 2,
+            tabs: vec![30],
+            active: 30,
+        };
+        assert_eq!(tab_at_position(&lone, 9), Some(30));
+        assert_eq!(tab_at_position(&lone, 2), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn ctrl_number_defaults_bind_without_touching_cycle_or_zoom() {
+        // Palette: every jump variant is fuzzily findable.
+        for (query, command) in [
+            ("gototab1", Command::JumpToTab(1)),
+            ("go to tab 5", Command::JumpToTab(5)),
+            ("gototab8", Command::JumpToTab(8)),
+            ("gotolasttab", Command::JumpToLastTab),
+        ] {
+            assert!(
+                palette_matches(query, &CommandMru::default())
+                    .iter()
+                    .any(|(_, cmd)| *cmd == command),
+                "palette should match {query}"
+            );
+        }
+        // Keymap: ⌃1–⌃9 bind globally and resolve to their jumps; the
+        // Ctrl-Tab cycle is unchanged; the viewer zoom ⌘0/⌘1 bindings are
+        // untouched under their viewer context.
+        let mut keymap = Keymap::default();
+        for (key, command) in shortcut_defaults() {
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, None)]);
+        }
+        for (image_key, image_command) in image_viewer_bindings() {
+            keymap.add_bindings([KeyBinding::new(
+                image_key,
+                Run {
+                    command: image_command,
+                },
+                Some("ImageViewer"),
+            )]);
+        }
+        let no_ctx: Vec<KeyContext> = Vec::new();
+        for position in 1..=8 {
+            let key = format!("ctrl-{position}");
+            let (bindings, _) =
+                keymap.bindings_for_input(&[Keystroke::parse(&key).unwrap()], &no_ctx);
+            assert!(
+                bindings
+                    .iter()
+                    .any(|binding| binding.action().partial_eq(&Run {
+                        command: Command::JumpToTab(position)
+                    })),
+                "{key} must resolve to its jump"
+            );
+        }
+        let (nine, _) = keymap.bindings_for_input(&[Keystroke::parse("ctrl-9").unwrap()], &no_ctx);
+        assert!(nine.iter().any(|binding| binding.action().partial_eq(&Run {
+            command: Command::JumpToLastTab
+        })));
+        // The cycle is unchanged.
+        for (key, command) in [
+            ("ctrl-tab", Command::NextTab),
+            ("ctrl-shift-tab", Command::PreviousTab),
+        ] {
+            let (bindings, _) =
+                keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &no_ctx);
+            assert!(
+                bindings
+                    .iter()
+                    .any(|binding| binding.action().partial_eq(&Run { command })),
+                "{key} cycling must be unchanged"
+            );
+        }
+        // ⌘1 stays Actual Size under ImageViewer; ⌃1 is a different stroke
+        // and must not grab it.
+        let image_ctx = vec![KeyContext::parse("ImageViewer").unwrap()];
+        let (zoom, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("cmd-1").unwrap()], &image_ctx);
+        assert!(zoom.iter().any(|binding| {
+            binding.action().partial_eq(&Run {
+                command: image_viewer_bindings()
+                    .into_iter()
+                    .find(|(key, _)| *key == "cmd-1")
+                    .map(|(_, command)| command)
+                    .unwrap(),
+            })
+        }));
+        // The jump keys are Settings-editable: they are defaults.
+        assert!(
+            shortcut_defaults().iter().any(|(key, _)| *key == "ctrl-1")
+                && shortcut_defaults().iter().any(|(key, _)| *key == "ctrl-9")
+        );
     }
 
     #[::core::prelude::v1::test]
