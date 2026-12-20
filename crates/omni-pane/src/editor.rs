@@ -25,6 +25,15 @@ impl Buffer {
 }
 
 impl Buffer {
+    /// The reload buffer transition: saved snapshot and text set to the
+    /// disk content, undo and redo history cleared.
+    fn apply_reload(&mut self, disk: &str) {
+        self.saved = disk.to_owned();
+        self.text = disk.to_owned();
+        self.undo.clear();
+        self.redo.clear();
+    }
+
     /// Replace the buffer text, pushing the previous text as one undo entry
     /// and bounding the undo stack (entry count and total size).
     fn apply_edit(&mut self, text: String) {
