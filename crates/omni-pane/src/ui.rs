@@ -52,14 +52,14 @@ impl Workspace {
     fn tab_visual(&self, id: Id, cx: &App) -> (IconName, String, bool, bool) {
         let title = self.title(id, cx);
         let dirty = self.dirty(id);
-        let pinned = self.state.tabs[&id].pinned;
-        let icon = match &self.state.tabs[&id].resource {
+        let pinned = self.state.tabs()[&id].pinned;
+        let icon = match &self.state.tabs()[&id].resource {
             _ if matches!(self.views.get(&id), Some(View::Large(_))) => IconName::Frame,
             Resource::Media { .. } => IconName::Eye,
             Resource::Terminal(_) => IconName::SquareTerminal,
             Resource::Browser(_) => IconName::Globe,
             Resource::Directory(_) => IconName::Folder,
-            Resource::Editor(doc) if self.state.docs[doc].path.is_none() => IconName::BookOpen,
+            Resource::Editor(doc) if self.state.docs()[doc].path.is_none() => IconName::BookOpen,
             Resource::Editor(_) => IconName::File,
             Resource::File(_) => IconName::Frame,
         };
@@ -225,7 +225,7 @@ impl Workspace {
         // Markdown conversion entries gate on the active tab's kind: Edit
         // Source only on a Markdown preview, Preview only on an editor of
         // a Markdown file.
-        let active = self.state.tabs.get(&active_tab);
+        let active = self.state.tab(active_tab);
         let edit_source = active.is_some_and(|t| commands::edit_markdown_applies(Some(t)));
         let preview_md = active.is_some_and(|t| {
             commands::preview_markdown_applies(Some(t), self.path(active_tab).map(|p| p.as_path()))
@@ -363,12 +363,12 @@ impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
         let layout = if self.zen.is_on() {
-            self.render_pane(self.state.layout.pane(self.state.active), cx)
+            self.render_pane(self.state.active_pane(), cx)
         } else {
-            self.render_layout(&self.state.layout, cx)
+            self.render_layout(self.state.layout(), cx)
         };
         let current = self.state.current();
-        let mut metadata = if self.state.inspector {
+        let mut metadata = if self.state.inspector() {
             match self.views.get(&current) {
                 Some(View::Browser(view)) => view.read(cx).metadata(),
                 Some(View::Terminal(view)) => view.read(cx).metadata(),
@@ -385,12 +385,12 @@ impl Render for Workspace {
         } else {
             Vec::new()
         };
-        if self.state.inspector {
-            match &self.state.tabs[&current].resource {
+        if self.state.inspector() {
+            match &self.state.tabs()[&current].resource {
                 Resource::Editor(id)
                     if !matches!(self.views.get(&current), Some(View::Large(_))) =>
                 {
-                    let doc = &self.state.docs[id];
+                    let doc = &self.state.docs()[id];
                     metadata.push((
                         "Path".into(),
                         doc.path
@@ -486,15 +486,15 @@ impl Render for Workspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(self.state.explorer, |d| {
-                        d.child(div().w(px(self.state.left)).child(self.explorer.clone()))
+                    .when(self.state.explorer(), |d| {
+                        d.child(div().w(px(self.state.left())).child(self.explorer.clone()))
                             .child(self.sidebar_grip(true, cx))
                     })
                     .child(div().flex_1().min_w_0().child(layout))
-                    .when(self.state.inspector, |d| {
+                    .when(self.state.inspector(), |d| {
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
-                                .w(px(self.state.right))
+                                .w(px(self.state.right()))
                                 .p_3()
                                 .child("Inspector")
                                 .child(div().mt_2().child(self.title(self.state.current(), cx)))
@@ -592,9 +592,9 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Button {
         let open = if explorer {
-            self.state.explorer
+            self.state.explorer()
         } else {
-            self.state.inspector
+            self.state.inspector()
         };
         let icon = match (explorer, open) {
             (true, true) => IconName::PanelLeftClose,

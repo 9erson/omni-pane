@@ -15,7 +15,7 @@ impl Workspace {
         local: &'a str,
     ) -> ReloadContext<'a> {
         ReloadContext {
-            current_path: self.state.docs.get(&doc).and_then(|d| d.path.as_deref()),
+            current_path: self.state.doc(doc).and_then(|d| d.path.as_deref()),
             watched_path: watched_path.as_path(),
             saved: buffer.saved(),
             text: buffer.text(),
@@ -46,7 +46,7 @@ impl Workspace {
                 Timer::after(Duration::from_secs(1)).await;
                 let Ok(path) = weak.update(cx, |this, _| {
                     this.buffers.get(doc)?;
-                    Some(this.state.docs.get(&doc)?.path.clone())
+                    Some(this.state.doc(doc)?.path.clone())
                 }) else {
                     break;
                 };
@@ -68,7 +68,7 @@ impl Workspace {
                     continue;
                 }
                 let Ok(Some((baseline, local))) = weak.update(cx, |this, _| {
-                    if this.state.docs.get(&doc)?.path.as_ref() != Some(&path) {
+                    if this.state.doc(doc)?.path.as_ref() != Some(&path) {
                         return None;
                     }
                     let buffer = this.buffers.get(doc)?;
@@ -131,10 +131,10 @@ impl Workspace {
                 let Ok(choice) = answer.await else { continue };
                 if choice == 2 {
                     let _ = weak.update_in(cx, |this, w, cx| {
-                        if this.state.docs.get(&doc).and_then(|d| d.path.as_ref()) != Some(&path) {
+                        if this.state.doc(doc).and_then(|d| d.path.as_ref()) != Some(&path) {
                             return;
                         }
-                        if let Some(tab) = this.state.tabs.iter().find_map(|(&id, tab)| {
+                        if let Some(tab) = this.state.tabs().iter().find_map(|(&id, tab)| {
                             (tab.resource == Resource::Editor(doc)).then_some(id)
                         }) {
                             this.save(tab, true, false, w, cx);
