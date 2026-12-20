@@ -100,6 +100,7 @@ impl Workspace {
             match event {
                 FileEvent::Open(p, preview) => this.open_path(p.clone(), *preview, w, cx),
                 FileEvent::Navigate(p) => this.navigate_explorer(p.clone(), w, cx),
+                FileEvent::Navigated(p) => this.state.record_recent(p),
                 FileEvent::Terminal(p) => this.add(Resource::Terminal(p.clone()), false, w, cx),
                 FileEvent::Renamed(old, new) => {
                     for doc in this.state.docs.values_mut() {
@@ -491,7 +492,12 @@ impl Workspace {
     /// Explorer tree click: enter `path` in the active pane without touching
     /// other panes. Reuses the pane's directory tab, replaces an empty scratch
     /// editor, or opens a directory tab beside the document.
-    fn navigate_explorer(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn navigate_explorer(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let path = path.canonicalize().unwrap_or(path);
         if !path.is_dir() {
             self.open_path(path, false, w, cx);
@@ -518,18 +524,20 @@ impl Workspace {
             // Activating materializes the view if the tab was not visible yet.
             self.activate(id, w, cx);
             if let Some(View::Directory(files)) = self.views.get(&id) {
-                files.update(cx, |files, cx| {
-                    if files.directory().as_ref() != Some(&path) {
-                        files.navigate(path, cx)
-                    }
-                });
+                // Navigating a reused tab to a different folder is a new
+                // open of that folder; the tab's own drill-down path also
+                // records through Navigated, so this only fires for the
+                // tree-click navigation (where the tab has not moved yet).
+                if files.read(cx).directory().as_ref() != Some(&path) {
+                    self.state.record_recent(&path);
+                    files.update(cx, |files, cx| files.navigate(path, cx));
+                }
             }
             return;
         }
         let active = self.state.layout.pane(pane).active;
         // Both creation branches are user-initiated folder opens and
-        // record; the reused-tab branch above is an activation, not an
-        // open.
+        // record.
         self.state.record_recent(&path);
         if self.scratch_tab(active) {
             let id = self.insert(Resource::Directory(path), false);
