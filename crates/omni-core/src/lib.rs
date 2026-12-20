@@ -43,6 +43,18 @@ pub enum Resource {
     },
 }
 
+impl Resource {
+    /// True for interactive views that take keyboard focus on implicit open
+    /// (editors, directory tabs, terminals, browsers); false for read-only
+    /// viewers (all media kinds and legacy paged-file tabs).
+    pub fn needs_keyboard_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Editor(_) | Self::Directory(_) | Self::Terminal(_) | Self::Browser(_)
+        )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Tab {
     pub resource: Resource,
@@ -2155,5 +2167,33 @@ mod pin_promote_tests {
         // Closing dir_a leaves no directory tab to reuse.
         s.close_tab(dir_a);
         assert_eq!(s.directory_tab_to_reuse(), None);
+    }
+
+    #[test]
+    fn needs_keyboard_input_distinguishes_interactive_and_readonly_resources() {
+        assert!(Resource::Editor(1).needs_keyboard_input());
+        assert!(Resource::Directory(PathBuf::from("/tmp")).needs_keyboard_input());
+        assert!(Resource::Terminal(PathBuf::from("/tmp")).needs_keyboard_input());
+        assert!(Resource::Browser("https://example.com".into()).needs_keyboard_input());
+
+        assert!(!Resource::File(PathBuf::from("/tmp/old.bin")).needs_keyboard_input());
+        for kind in [
+            ViewerKind::Image,
+            ViewerKind::Pdf,
+            ViewerKind::Sheet,
+            ViewerKind::Audio,
+            ViewerKind::Doc,
+            ViewerKind::Markdown,
+            ViewerKind::Json,
+        ] {
+            let res = Resource::Media {
+                path: PathBuf::from("/tmp/item"),
+                state: MediaState::for_kind(kind),
+            };
+            assert!(
+                !res.needs_keyboard_input(),
+                "{kind:?} should not steal focus on implicit open"
+            );
+        }
     }
 }
