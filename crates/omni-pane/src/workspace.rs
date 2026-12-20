@@ -11,7 +11,7 @@ use super::{
 };
 use gpui::{App, AppContext as _, Context, Entity, Focusable as _, PromptLevel, Timer, Window};
 use gpui_component::input::InputState;
-use omni_core::{Id, MediaState, Resource, Session, Tab};
+use omni_core::{Direction, Id, MediaState, Resource, Session, Tab};
 
 impl Workspace {
     pub(super) fn route_editor_history(
@@ -704,6 +704,45 @@ impl Workspace {
 
     pub(super) fn sort_pins(&mut self) {
         self.state.sort_tabs_pin_aware();
+    }
+
+    /// Keyboard focus navigation: move to the pane adjacent in
+    /// `direction` via the model's directional neighbor lookup. A maximized
+    /// pane escapes to the restored layout when a neighbor exists; without
+    /// one the command is a silent no-op.
+    pub(super) fn focus_directional(
+        &mut self,
+        direction: Direction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.state.active;
+        let Some(target) = self.state.layout.neighbor(pane, direction) else {
+            return;
+        };
+        if self.maximized {
+            self.maximized = false;
+        }
+        self.activate(target, w, cx);
+    }
+
+    /// Cyclic focus navigation over the window's pane order. Wraps at both
+    /// ends; in a single-pane window the wrap lands on the same pane and
+    /// the command is a silent no-op.
+    pub(super) fn focus_cyclic(&mut self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.state.active;
+        let target = if forward {
+            self.state.layout.cyclic_next(pane)
+        } else {
+            self.state.layout.cyclic_previous(pane)
+        };
+        let Some(target) = target.filter(|target| *target != pane) else {
+            return;
+        };
+        if self.maximized {
+            self.maximized = false;
+        }
+        self.activate(target, w, cx);
     }
 
     fn remove(&mut self, id: Id) {
