@@ -17,7 +17,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
 };
-use omni_core::{Direction, Document, Id, MediaState, Resource, Settings, Tab};
+use omni_core::{Direction, Document, Id, Layout, MediaState, Resource, Settings, Tab};
 use serde::Deserialize;
 
 use crate::viewer_commands::viewer_command_applies;
@@ -40,6 +40,8 @@ pub(super) enum Command {
     FocusPaneDown,
     FocusNextPane,
     FocusPreviousPane,
+    SwapPanes,
+    EqualizeSplits,
     Close,
     Pin,
     Maximize,
@@ -569,6 +571,21 @@ impl Workspace {
             Command::FocusPaneDown => self.focus_directional(Direction::Down, w, cx),
             Command::FocusNextPane => self.focus_cyclic(true, w, cx),
             Command::FocusPreviousPane => self.focus_cyclic(false, w, cx),
+            Command::SwapPanes => {
+                // Whole sibling subtrees exchange; the pane keeps its
+                // active tab, so focus rides along. No sibling → silent.
+                if self.state.layout.swap_sibling(self.state.active) {
+                    self.changed(cx);
+                }
+            }
+            Command::EqualizeSplits => {
+                // Leaf-count-weighted ratios; nothing to balance in a
+                // single-pane window.
+                if matches!(self.state.layout, Layout::Split { .. }) {
+                    self.state.layout.equalize();
+                    self.changed(cx);
+                }
+            }
             Command::Close => self.close(self.state.current(), w, cx),
             Command::Save => self.save(self.state.current(), false, false, w, cx),
             Command::Pin => {
@@ -2102,6 +2119,49 @@ mod tests {
                         })),
                 "{key} must not split after the rebind"
             );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn swap_and_equalize_are_palette_only_arrangement_commands() {
+        // Palette: findable by full name and fragments.
+        for (query, command) in [
+            ("swappanes", Command::SwapPanes),
+            ("swap panes", Command::SwapPanes),
+            ("equalizesplits", Command::EqualizeSplits),
+            ("equalize", Command::EqualizeSplits),
+        ] {
+            assert!(
+                palette_matches(query)
+                    .iter()
+                    .any(|(_, cmd)| *cmd == command),
+                "palette should match {query}"
+            );
+        }
+
+        // Palette-only: no default binding anywhere resolves to them.
+        let arrangement = [Command::SwapPanes, Command::EqualizeSplits];
+        let mut keymap = Keymap::default();
+        for (key, command) in shortcut_defaults() {
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, None)]);
+            assert!(
+                !arrangement.contains(&command),
+                "arrangement commands take no keybinding"
+            );
+        }
+        let no_ctx: Vec<KeyContext> = Vec::new();
+        for (key, _) in shortcut_defaults() {
+            let (bindings, _) =
+                keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &no_ctx);
+            for binding in bindings {
+                let run_matches = arrangement
+                    .iter()
+                    .any(|cmd| binding.action().partial_eq(&Run { command: *cmd }));
+                assert!(
+                    !run_matches,
+                    "a default binding resolved an arrangement command"
+                );
+            }
         }
     }
 

@@ -241,6 +241,8 @@ impl Workspace {
                 ("Toggle Explorer", Command::Explorer),
                 ("Toggle Inspector", Command::Inspector),
                 ("Pin Tab", Command::Pin),
+                ("Swap Panes", Command::SwapPanes),
+                ("Equalize Splits", Command::EqualizeSplits),
             ];
             if edit_source {
                 entries.push(("Edit Markdown Source", Command::EditMarkdownSource));

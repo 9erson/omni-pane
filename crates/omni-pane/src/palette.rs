@@ -81,6 +81,8 @@ pub(crate) fn palette_table() -> Vec<(&'static str, crate::commands::Command)> {
         ("Focus Pane Down", FocusPaneDown),
         ("Focus Next Pane", FocusNextPane),
         ("Focus Previous Pane", FocusPreviousPane),
+        ("Swap Panes", SwapPanes),
+        ("Equalize Splits", EqualizeSplits),
         ("Close Tab", Close),
         ("Pin Tab", Pin),
         ("Maximize Pane", Maximize),
