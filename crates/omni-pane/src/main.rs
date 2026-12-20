@@ -22,6 +22,7 @@ mod pdf;
 mod settings_panel;
 #[cfg(test)]
 mod tab_dispatch_test;
+mod tab_view;
 mod terminal;
 mod ui;
 mod viewer;
