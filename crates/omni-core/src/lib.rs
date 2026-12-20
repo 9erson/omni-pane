@@ -406,6 +406,14 @@ impl Session {
         }
     }
 
+    pub fn toggle_zen(&mut self, zen: &mut ZenSidebar) {
+        if zen.is_on() {
+            self.exit_zen(zen);
+        } else {
+            self.enter_zen(zen);
+        }
+    }
+
     pub fn set_tab_resource(&mut self, id: Id, resource: Resource) {
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.resource = resource;
@@ -482,7 +490,10 @@ impl Session {
             }
         } else {
             let path = match current {
-                Resource::Media { path, .. } => path,
+                Resource::Media {
+                    path,
+                    state: MediaState::Markdown {},
+                } => path,
                 _ => return None,
             };
             let doc = self.ensure_document_for_path(path);
@@ -507,6 +518,14 @@ impl Session {
             .then_some(id)
         }) {
             self.clear_preview(id);
+            if let Some(pane) = self
+                .layout
+                .panes()
+                .into_iter()
+                .find(|p| p.tabs.contains(&id))
+            {
+                self.activate(pane.id, id);
+            }
             return (id, true, None);
         }
         let (id, replaced) = self.append_to_active(
@@ -1607,9 +1626,13 @@ mod tests {
         let json_path = PathBuf::from("/root/data.json");
         let (tree_id, reactivated, _) = session.open_json_tree(json_path.clone());
         assert!(!reactivated);
+        assert_eq!(session.current(), tree_id);
         let (tree_again, reactivated_again, _) = session.open_json_tree(json_path);
         assert!(reactivated_again);
         assert_eq!(tree_id, tree_again);
+        assert_eq!(session.current(), tree_id);
+        // Non-Markdown media cannot be swapped to Editor.
+        assert_eq!(session.swap_markdown_tab(img_tab, false), None);
 
         // Closed-tab bijection preserves Directory descriptor.
         let dir_entry = Session::closed_entry_for(
