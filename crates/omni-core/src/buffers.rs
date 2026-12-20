@@ -197,10 +197,6 @@ impl DocumentBuffers {
         self.entries.get(&doc)
     }
 
-    pub fn get_mut(&mut self, doc: Id) -> Option<&mut Buffer> {
-        self.entries.get_mut(&doc)
-    }
-
     pub fn contains(&self, doc: Id) -> bool {
         self.entries.contains_key(&doc)
     }

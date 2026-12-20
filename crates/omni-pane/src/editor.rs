@@ -257,25 +257,24 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((saved, text)) = self
-            .buffers
-            .get(doc)
-            .map(|b| (b.saved().to_owned(), b.text().to_owned()))
-        else {
-            return;
-        };
         let same_path = self.state.docs[&doc].path.as_ref() == Some(&path);
-        let expected = if !save_as || same_path {
-            Some(saved.as_str())
-        } else {
+        if save_as && !same_path {
             // Save As pointing the editor at a new path is a user-initiated
             // open and records — canonicalized so the entry matches walked
             // paths (macOS /tmp vs /private/tmp).
             self.state
                 .record_recent(&path.canonicalize().unwrap_or_else(|_| path.clone()));
+        }
+        let Some(buffer) = self.buffers.get(doc) else {
+            return;
+        };
+        let expected = if !save_as || same_path {
+            Some(buffer.saved())
+        } else {
             None
         };
-        match omni_core::save_text(&path, expected, &text) {
+        let save_result = omni_core::save_text(&path, expected, buffer.text());
+        match save_result {
             Ok(()) => {
                 self.buffers.mark_saved(doc);
                 if let Some(document) = self.state.docs.get_mut(&doc) {
