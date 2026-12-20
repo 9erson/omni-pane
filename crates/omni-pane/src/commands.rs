@@ -710,11 +710,7 @@ impl Workspace {
                 self.changed(cx);
             }
             Command::Zen => {
-                if self.zen.is_on() {
-                    self.exit_zen();
-                } else {
-                    self.state.enter_zen(&mut self.zen);
-                }
+                self.state.toggle_zen(&mut self.zen);
                 self.ensure_visible(w, cx);
                 self.changed(cx);
             }
@@ -1270,33 +1266,38 @@ impl Workspace {
     /// toggling back resumes the buffer exactly as it was.
     fn convert_markdown_tab(&mut self, to_preview: bool, w: &mut Window, cx: &mut Context<Self>) {
         let id = self.state.current();
-        if to_preview {
-            // Park the editor cursor keyed by DOCUMENT id so the round trip
-            // restores accurately when toggling back to source.
-            if let (Some(Resource::Editor(doc)), Some(View::Editor(input))) =
-                (self.state.tab(id).map(|t| &t.resource), self.views.get(&id))
-            {
-                let position = input.read(cx).cursor_position();
-                self.pending_cursor = Some((*doc, position));
+        let parked = if to_preview {
+            // Capture the editor cursor keyed by DOCUMENT id before swapping,
+            // committing it only after the swap succeeds.
+            match (self.state.tab(id).map(|t| &t.resource), self.views.get(&id)) {
+                (Some(Resource::Editor(doc)), Some(View::Editor(input))) => {
+                    Some((*doc, input.read(cx).cursor_position()))
+                }
+                _ => None,
             }
-        }
+        } else {
+            None
+        };
         if self.state.swap_markdown_tab(id, to_preview).is_none() {
             return;
+        }
+        if to_preview {
+            self.pending_cursor = parked;
         }
         // The old view is stale: drop it so the tab re-materializes as the
         // converted kind.
         self.views.remove(&id);
         self.changed(cx);
         self.ensure_visible(w, cx);
-        if let (Some((doc, position)), Some(View::Editor(input))) =
-            (self.pending_cursor, self.views.get(&id))
+        if !to_preview
+            && let Some((doc, position)) = self.pending_cursor.take()
+            && let Some(View::Editor(input)) = self.views.get(&id)
             && matches!(self.state.tab(id).map(|t| &t.resource), Some(Resource::Editor(d)) if *d == doc)
         {
             let input = input.clone();
             input.update(cx, |input, cx| {
                 input.set_cursor_position(position, w, cx);
             });
-            self.pending_cursor = None;
         }
     }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
