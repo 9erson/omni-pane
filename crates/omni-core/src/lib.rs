@@ -329,6 +329,36 @@ impl Session {
         verdict
     }
 
+    /// Split `pane` in a direction, placing a new pane on the chosen side
+    /// containing `tab`, and make the new pane active. Allocates the pane
+    /// and divider ids. For a move-split the tab is removed from its old
+    /// pane here; for a duplicate-split the shell allocates the tab record
+    /// first and this method places it. Moving the pane's only tab is a
+    /// no-op (None).
+    pub fn split_pane(
+        &mut self,
+        pane: Id,
+        tab: Id,
+        vertical: bool,
+        before: bool,
+    ) -> Option<(Id, Id)> {
+        if self.layout.pane(pane).tabs == [tab] {
+            return None;
+        }
+        self.layout.remove(tab);
+        let new_pane = self.alloc();
+        let divider = self.alloc();
+        self.layout.split(
+            pane,
+            divider,
+            Layout::single(new_pane, tab),
+            vertical,
+            before,
+        );
+        self.active = new_pane;
+        Some((new_pane, divider))
+    }
+
     /// Cascading removal of one tab: remove the tab record, orphan the
     /// document when this tab was its last view, collapse emptied split
     /// subtrees, reseed a fully collapsed root with a fresh numbered
@@ -1103,5 +1133,90 @@ mod open_flow_tests {
         let doc2 = s.create_document(PathBuf::from("/tmp/c.txt"));
         let tab2 = s.insert_tab(Resource::Editor(doc2), false);
         assert!(!s.is_replaceable_scratch(tab2));
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_split_places_and_activates_the_new_pane() {
+        let mut s = Session::default();
+        // Duplicate: shell allocates the tab record (id 4) before splitting.
+        let tab = s.insert_tab(Resource::Editor(3), false);
+        let outcome = s.split_pane(1, tab, false, false);
+        let (pane, divider) = outcome.expect("duplicate split splits");
+        assert_eq!(pane, 5, "pane id allocated from the sequence");
+        assert_eq!(divider, 6);
+        assert_eq!(s.active, pane, "the new pane becomes active");
+        assert_eq!(s.layout.panes().len(), 2);
+    }
+
+    #[test]
+    fn move_split_relocates_the_tab_and_collapses_in_nested_layouts() {
+        // Nested: split(1, a[1], b[2, 3]).
+        let mut s = Session::default();
+        s.tabs = BTreeMap::from([
+            (
+                1,
+                Tab {
+                    resource: Resource::Editor(11),
+                    pinned: false,
+                    preview: false,
+                },
+            ),
+            (
+                2,
+                Tab {
+                    resource: Resource::Editor(12),
+                    pinned: false,
+                    preview: false,
+                },
+            ),
+            (
+                3,
+                Tab {
+                    resource: Resource::Editor(13),
+                    pinned: false,
+                    preview: false,
+                },
+            ),
+        ]);
+        s.layout = Layout::Split {
+            id: 10,
+            vertical: false,
+            ratio: 0.5,
+            first: Box::new(Layout::single(1, 1)),
+            second: Box::new(Layout::Split {
+                id: 20,
+                vertical: true,
+                ratio: 0.5,
+                first: Box::new(Layout::single(2, 2)),
+                second: Box::new(Layout::single(3, 3)),
+            }),
+        };
+        // Move tab 3 out of pane 3 → pane 3 empties and collapses.
+        let outcome = s.split_pane(1, 3, true, false);
+        let (pane, _divider) = outcome.expect("move split succeeds");
+        assert_eq!(s.active, pane);
+        assert_eq!(
+            s.layout.panes().len(),
+            3,
+            "pane 3 collapsed; split adds the new pane"
+        );
+        assert!(
+            s.layout.panes().iter().all(|p| !p.tabs.is_empty()),
+            "no empty panes remain"
+        );
+    }
+
+    #[test]
+    fn moving_the_only_tab_is_a_no_op() {
+        let mut s = Session::default();
+        let outcome = s.split_pane(1, 2, false, false);
+        assert!(outcome.is_none(), "the pane's only tab cannot move out");
+        assert_eq!(s.layout.panes().len(), 1, "layout untouched");
+        assert_eq!(s.active, 1);
     }
 }
