@@ -108,6 +108,13 @@ impl Workspace {
 /// Whether a JSON buffer command applies: only when the active tab resolves to
 /// an editor whose document language is JSON. Oversized (paged read-only) and
 /// binary files never open as editors, so they never qualify either.
+/// Whether buffer content sniffs as JSON: the first non-whitespace
+/// character is `{` or `[`. The scratchpad admission path of the JSON
+/// gate — content alone, no path required.
+pub(crate) fn json_content_sniffs(content: &str) -> bool {
+    content.trim_start().starts_with(['{', '['])
+}
+
 fn json_command_applies(tab: Option<&Tab>, language: &str) -> bool {
     // The language arrives through the accessor; JSON qualifies because
     // its table entry says so — no string special case here.
@@ -834,7 +841,8 @@ impl Workspace {
                     Resource::Editor(doc) => doc,
                     _ => return,
                 };
-                if !json_command_applies(Some(active), &self.editor_language(doc)) {
+                let (gate_language, _) = self.json_gate_languages(doc);
+                if !json_command_applies(Some(active), &gate_language) {
                     return;
                 }
                 let Some(text) = self.editor_text(doc) else {
@@ -1574,14 +1582,17 @@ impl Workspace {
         // path: viewer verbs defer to the owner-applicability function and
         // editor verbs to the tab-kind checks below.
         let active = self.state.tabs.get(&self.state.current());
-        let active_json_language = active.and_then(|tab| match &tab.resource {
-            Resource::Editor(doc) => Some(self.editor_language(*doc)),
-            _ => None,
-        });
+        let (sniffed_json_language, pathed_json_language) = active
+            .and_then(|tab| match &tab.resource {
+                Resource::Editor(doc) => Some(self.json_gate_languages(*doc)),
+                _ => None,
+            })
+            .unwrap_or_default();
         let gate = |command: &Command| {
             palette_command_applies(
                 active,
-                active_json_language.as_deref(),
+                Some(sniffed_json_language.as_str()),
+                Some(pathed_json_language.as_str()),
                 self.path(self.state.current()).map(|p| p.as_path()),
                 command,
             )
@@ -1678,7 +1689,8 @@ fn tab_at_position(pane: &Pane, position: usize) -> Option<Id> {
 /// single source of ownership truth.
 fn palette_command_applies(
     active: Option<&Tab>,
-    active_json_language: Option<&str>,
+    sniffed_json_language: Option<&str>,
+    pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
     command: &Command,
 ) -> bool {
@@ -1693,11 +1705,13 @@ fn palette_command_applies(
                 })
             )
         }
-        Command::FormatJson
-        | Command::MinifyJson
-        | Command::ValidateJson
-        | Command::ShowJsonTree => {
-            json_command_applies(active, active_json_language.unwrap_or("text"))
+        // The rewrite verbs admit a JSON-sniffing scratchpad; Show JSON
+        // Tree stays file-backed — pathed language only, no sniff.
+        Command::FormatJson | Command::MinifyJson | Command::ValidateJson => {
+            json_command_applies(active, sniffed_json_language.unwrap_or("text"))
+        }
+        Command::ShowJsonTree => {
+            json_command_applies(active, pathed_json_language.unwrap_or("text"))
         }
         Command::EditMarkdownSource => edit_markdown_applies(active),
         Command::PreviewMarkdown => preview_markdown_applies(active, active_path),
@@ -2015,6 +2029,54 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn json_sniff_admits_only_json_shaped_scratchpads() {
+        // Sniff positives: `{` and `[` after leading whitespace.
+        assert!(json_content_sniffs("{\n  \"a\": 1\n}"));
+        assert!(json_content_sniffs("   \t [1, 2]"));
+        assert!(json_content_sniffs("[\n]"));
+        // Sniff negatives: not JSON-shaped at all.
+        assert!(!json_content_sniffs("print('hello')"));
+        assert!(!json_content_sniffs(""));
+        assert!(!json_content_sniffs("   "));
+        assert!(!json_content_sniffs("def f(): pass"));
+        // The gate composition: the sniffed language admits the rewrite
+        // verbs for a scratchpad; the pathed language (Show JSON Tree)
+        // does not.
+        let scratchpad = Tab {
+            resource: Resource::Editor(7),
+            pinned: false,
+            preview: false,
+        };
+        assert!(json_command_applies(Some(&scratchpad), "json"));
+        assert!(!json_command_applies(Some(&scratchpad), "text"));
+        // The sniffed language admits Format even while the pathed one
+        // (Show JSON Tree) stays out.
+        assert!(palette_command_applies(
+            Some(&scratchpad),
+            Some("json"),
+            Some("text"),
+            None,
+            &Command::FormatJson
+        ));
+        // (Show JSON Tree stays file-backed: pathed "text" keeps it out.)
+        assert!(!palette_command_applies(
+            Some(&scratchpad),
+            Some("json"),
+            Some("text"),
+            None,
+            &Command::ShowJsonTree
+        ));
+        // A sniffed scratchpad with the sniffed language shows Format.
+        assert!(palette_command_applies(
+            Some(&scratchpad),
+            Some("json"),
+            Some("json"),
+            None,
+            &Command::FormatJson
+        ));
+    }
+
+    #[::core::prelude::v1::test]
     fn zen_binds_to_cmd_alt_z_and_leaves_redo_alone() {
         #[derive(Clone, Debug, PartialEq, Action)]
         #[action(namespace = test_redo, no_json)]
@@ -2262,6 +2324,15 @@ mod tests {
             pinned: false,
             preview: false,
         };
+        let md_preview = Tab {
+            resource: Resource::Media {
+                path: PathBuf::from("/tmp/note.md"),
+                state: MediaState::Markdown {},
+            },
+            pinned: false,
+            preview: false,
+        };
+        let md_editor_path = Path::new("/tmp/note.md");
 
         // The required regression pin: Pan Image Up is absent while a
         // Python editor tab is active — through the same gate the palette
@@ -2280,28 +2351,37 @@ mod tests {
             Some(&python),
             None,
             None,
+            None,
             &pan_up()
         ));
-        // Viewer verbs present only under their owning kind.
-        assert!(palette_command_applies(Some(&image), None, None, &pan_up()));
+        assert!(palette_command_applies(
+            Some(&image),
+            None,
+            None,
+            None,
+            &pan_up()
+        ));
         for active in [&terminal, &directory, &browser, &editor, &python] {
             assert!(!palette_command_applies(
                 Some(active),
+                None,
                 None,
                 None,
                 &zoom_in()
             ));
         }
         // Editor-only verbs need an editor tab; JSON verbs additionally a
-        // JSON editor.
+        // JSON editor (pathed language here — no sniff in this gate).
         assert!(palette_command_applies(
             Some(&editor),
+            None,
             None,
             None,
             &Command::Save
         ));
         assert!(palette_command_applies(
             Some(&editor),
+            None,
             None,
             None,
             &Command::SaveAs
@@ -2311,17 +2391,20 @@ mod tests {
                 Some(active),
                 None,
                 None,
+                None,
                 &Command::Save
             ));
         }
         assert!(!palette_command_applies(
             Some(&python),
             Some("python"),
+            Some("python"),
             None,
             &Command::FormatJson
         ));
         assert!(palette_command_applies(
             Some(&json_editor),
+            Some("json"),
             Some("json"),
             None,
             &Command::FormatJson
@@ -2334,11 +2417,13 @@ mod tests {
             assert!(!palette_command_applies(
                 Some(&python),
                 Some("python"),
+                Some("python"),
                 None,
                 &verb
             ));
             assert!(palette_command_applies(
                 Some(&json_editor),
+                Some("json"),
                 Some("json"),
                 None,
                 &verb
@@ -2347,17 +2432,9 @@ mod tests {
         // Markdown toggles gate per their own tab-kind guards: Edit Source
         // only under a Markdown preview, Preview only under an editor of a
         // Markdown path.
-        let md_preview = Tab {
-            resource: Resource::Media {
-                path: PathBuf::from("/tmp/note.md"),
-                state: MediaState::Markdown {},
-            },
-            pinned: false,
-            preview: false,
-        };
-        let md_editor_path = Path::new("/tmp/note.md");
         assert!(palette_command_applies(
             Some(&md_preview),
+            None,
             None,
             None,
             &Command::EditMarkdownSource
@@ -2366,10 +2443,12 @@ mod tests {
             Some(&terminal),
             None,
             None,
+            None,
             &Command::EditMarkdownSource
         ));
         assert!(palette_command_applies(
             Some(&python),
+            Some("python"),
             Some("python"),
             Some(md_editor_path),
             &Command::PreviewMarkdown
@@ -2377,11 +2456,13 @@ mod tests {
         assert!(!palette_command_applies(
             Some(&python),
             Some("python"),
+            Some("python"),
             Some(Path::new("/tmp/note.py")),
             &Command::PreviewMarkdown
         ));
         assert!(!palette_command_applies(
             Some(&md_preview),
+            None,
             None,
             Some(md_editor_path),
             &Command::PreviewMarkdown
@@ -2402,14 +2483,26 @@ mod tests {
         for active in [&editor, &python, &image, &terminal, &directory, &browser] {
             for verb in &everywhere {
                 assert!(
-                    palette_command_applies(Some(active), None, None, verb),
+                    palette_command_applies(Some(active), None, None, None, verb),
                     "{verb:?} must apply on every tab kind"
                 );
             }
         }
         // No active tab at all: only the everywhere verbs apply.
-        assert!(palette_command_applies(None, None, None, &Command::NewTab));
-        assert!(!palette_command_applies(None, None, None, &Command::Save));
+        assert!(palette_command_applies(
+            None,
+            None,
+            None,
+            None,
+            &Command::NewTab
+        ));
+        assert!(!palette_command_applies(
+            None,
+            None,
+            None,
+            None,
+            &Command::Save
+        ));
     }
 
     #[::core::prelude::v1::test]

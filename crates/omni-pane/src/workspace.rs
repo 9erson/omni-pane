@@ -755,6 +755,25 @@ impl Workspace {
         self.focus_current(w, cx);
     }
 
+    /// The JSON gate languages for `doc`: the pathed derivation, except
+    /// that an untitled scratchpad whose buffer content sniffs as JSON
+    /// (first non-whitespace character `{` or `[`) counts as JSON on
+    /// content alone. The second value is the pathed-only derivation for
+    /// gates that must stay file-backed (Show JSON Tree).
+    pub(super) fn json_gate_languages(&self, doc: Id) -> (String, String) {
+        let pathed = self.editor_language(doc);
+        let sniffs = self.state.docs[&doc].path.is_none()
+            && self
+                .buffers
+                .get(&doc)
+                .is_some_and(|buffer| crate::commands::json_content_sniffs(buffer.text()));
+        if sniffs {
+            ("json".to_owned(), pathed)
+        } else {
+            (pathed.clone(), pathed)
+        }
+    }
+
     /// Keyboard focus navigation: move to the pane adjacent in
     /// `direction` via the model's directional neighbor lookup. A maximized
     /// pane escapes to the restored layout when a neighbor exists; without
