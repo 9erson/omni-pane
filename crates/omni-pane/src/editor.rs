@@ -340,8 +340,10 @@ impl Workspace {
             Some(buffer.saved.as_str())
         } else {
             // Save As pointing the editor at a new path is a user-initiated
-            // open and records.
-            self.state.record_recent(&path);
+            // open and records — canonicalized so the entry matches walked
+            // paths (macOS /tmp vs /private/tmp).
+            self.state
+                .record_recent(&path.canonicalize().unwrap_or_else(|_| path.clone()));
             None
         };
         match omni_core::save_text(&path, expected, &buffer.text) {

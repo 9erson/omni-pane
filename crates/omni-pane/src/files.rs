@@ -19,6 +19,9 @@ pub enum FileEvent {
     Open(PathBuf, bool),
     /// Tree view: enter this folder in the active pane's directory tab.
     Navigate(PathBuf),
+    /// A directory tab drilled into this subfolder — a user-initiated
+    /// open the shell records.
+    Navigated(PathBuf),
     Terminal(PathBuf),
     Renamed(PathBuf, PathBuf),
     Changed,
@@ -328,6 +331,11 @@ impl Files {
             self.back.push(prev);
             self.forward.clear()
         }
+        // Drilling into a subfolder inside this tab is a user-initiated
+        // open of the new folder; the shell records it. The tree-click
+        // path already records before calling navigate — the duplicate is
+        // a no-op under move-to-front dedupe.
+        cx.emit(FileEvent::Navigated(p.clone()));
         self.reset(cx)
     }
     fn reset(&mut self, cx: &mut Context<Self>) {

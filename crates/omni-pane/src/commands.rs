@@ -547,8 +547,18 @@ impl Workspace {
                 }
             }
             Command::File(index) => {
-                if let Some(Overlay::Palette { files, .. }) = &self.overlay {
-                    if let Some(path) = files.get(index).cloned() {
+                let picked = if let Some(Overlay::Palette { files, .. }) = &self.overlay {
+                    files.get(index).cloned()
+                } else {
+                    None
+                };
+                if let Some(path) = picked {
+                    // A folder pick opens the directory tab through the
+                    // explorer's folder-open semantics — it must not grow
+                    // the Explorer root list the way open_paths does.
+                    if path.is_dir() {
+                        self.navigate_explorer(path, w, cx);
+                    } else {
                         self.open_paths(vec![path], w, cx);
                     }
                 }
@@ -1554,7 +1564,12 @@ impl Workspace {
             _ => None,
         });
         let gate = |command: &Command| {
-            palette_command_applies(active, active_json_language.as_deref(), command)
+            palette_command_applies(
+                active,
+                active_json_language.as_deref(),
+                self.path(self.state.current()).map(|p| p.as_path()),
+                command,
+            )
         };
         if let Some(Overlay::Palette { palette, files, .. }) = &self.overlay {
             let query = palette.match_query();
@@ -1642,12 +1657,14 @@ fn tab_at_position(pane: &Pane, position: usize) -> Option<Id> {
 /// The palette's one ownership gate, answering whether a command can run
 /// against the active tab: viewer verbs defer to #21's owner-applicability
 /// function; Save / Save As need an editor tab; the JSON verbs reuse the
-/// active-JSON-editor gate on top; window, tab, split, sidebar and
-/// settings verbs apply on every tab kind. Shortcut labels and the palette
-/// share this single source of ownership truth.
+/// active-JSON-editor gate on top; the Markdown toggles apply per their
+/// own tab-kind guards; window, tab, split, sidebar and settings verbs
+/// apply on every tab kind. Shortcut labels and the palette share this
+/// single source of ownership truth.
 fn palette_command_applies(
     active: Option<&Tab>,
     active_json_language: Option<&str>,
+    active_path: Option<&Path>,
     command: &Command,
 ) -> bool {
     match command {
@@ -1667,6 +1684,8 @@ fn palette_command_applies(
         | Command::ShowJsonTree => {
             json_command_applies(active, active_json_language.unwrap_or("text"))
         }
+        Command::EditMarkdownSource => edit_markdown_applies(active),
+        Command::PreviewMarkdown => preview_markdown_applies(active, active_path),
         _ => true,
     }
 }
@@ -2136,49 +2155,64 @@ mod tests {
         // The required regression pin: Pan Image Up is absent while a
         // Python editor tab is active — through the same gate the palette
         // uses at query time.
+        let pan_up = || {
+            Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                crate::viewer_commands::ImageViewCommand::PanUp,
+            ))
+        };
+        let zoom_in = || {
+            Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                crate::viewer_commands::ImageViewCommand::ZoomIn,
+            ))
+        };
         assert!(!palette_command_applies(
             Some(&python),
             None,
-            &Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
-                crate::viewer_commands::ImageViewCommand::PanUp
-            ))
+            None,
+            &pan_up()
         ));
         // Viewer verbs present only under their owning kind.
-        assert!(palette_command_applies(
-            Some(&image),
-            None,
-            &Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
-                crate::viewer_commands::ImageViewCommand::PanUp
-            ))
-        ));
+        assert!(palette_command_applies(Some(&image), None, None, &pan_up()));
         for active in [&terminal, &directory, &browser, &editor, &python] {
             assert!(!palette_command_applies(
                 Some(active),
                 None,
-                &Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
-                    crate::viewer_commands::ImageViewCommand::ZoomIn
-                ))
+                None,
+                &zoom_in()
             ));
         }
         // Editor-only verbs need an editor tab; JSON verbs additionally a
         // JSON editor.
-        assert!(palette_command_applies(Some(&editor), None, &Command::Save));
         assert!(palette_command_applies(
             Some(&editor),
+            None,
+            None,
+            &Command::Save
+        ));
+        assert!(palette_command_applies(
+            Some(&editor),
+            None,
             None,
             &Command::SaveAs
         ));
         for active in [&image, &terminal, &directory, &browser] {
-            assert!(!palette_command_applies(Some(active), None, &Command::Save));
+            assert!(!palette_command_applies(
+                Some(active),
+                None,
+                None,
+                &Command::Save
+            ));
         }
         assert!(!palette_command_applies(
             Some(&python),
             Some("python"),
+            None,
             &Command::FormatJson
         ));
         assert!(palette_command_applies(
             Some(&json_editor),
             Some("json"),
+            None,
             &Command::FormatJson
         ));
         for verb in [
@@ -2189,14 +2223,58 @@ mod tests {
             assert!(!palette_command_applies(
                 Some(&python),
                 Some("python"),
+                None,
                 &verb
             ));
             assert!(palette_command_applies(
                 Some(&json_editor),
                 Some("json"),
+                None,
                 &verb
             ));
         }
+        // Markdown toggles gate per their own tab-kind guards: Edit Source
+        // only under a Markdown preview, Preview only under an editor of a
+        // Markdown path.
+        let md_preview = Tab {
+            resource: Resource::Media {
+                path: PathBuf::from("/tmp/note.md"),
+                state: MediaState::Markdown {},
+            },
+            pinned: false,
+            preview: false,
+        };
+        let md_editor_path = Path::new("/tmp/note.md");
+        assert!(palette_command_applies(
+            Some(&md_preview),
+            None,
+            None,
+            &Command::EditMarkdownSource
+        ));
+        assert!(!palette_command_applies(
+            Some(&terminal),
+            None,
+            None,
+            &Command::EditMarkdownSource
+        ));
+        assert!(palette_command_applies(
+            Some(&python),
+            Some("python"),
+            Some(md_editor_path),
+            &Command::PreviewMarkdown
+        ));
+        assert!(!palette_command_applies(
+            Some(&python),
+            Some("python"),
+            Some(Path::new("/tmp/note.py")),
+            &Command::PreviewMarkdown
+        ));
+        assert!(!palette_command_applies(
+            Some(&md_preview),
+            None,
+            Some(md_editor_path),
+            &Command::PreviewMarkdown
+        ));
         // Window, tab, split, sidebar and settings verbs apply everywhere.
         let everywhere = [
             Command::NewTab,
@@ -2213,14 +2291,14 @@ mod tests {
         for active in [&editor, &python, &image, &terminal, &directory, &browser] {
             for verb in &everywhere {
                 assert!(
-                    palette_command_applies(Some(active), None, verb),
+                    palette_command_applies(Some(active), None, None, verb),
                     "{verb:?} must apply on every tab kind"
                 );
             }
         }
         // No active tab at all: only the everywhere verbs apply.
-        assert!(palette_command_applies(None, None, &Command::NewTab));
-        assert!(!palette_command_applies(None, None, &Command::Save));
+        assert!(palette_command_applies(None, None, None, &Command::NewTab));
+        assert!(!palette_command_applies(None, None, None, &Command::Save));
     }
 
     #[::core::prelude::v1::test]
