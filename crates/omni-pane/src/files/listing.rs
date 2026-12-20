@@ -174,3 +174,49 @@ fn lazy_tree_and_natural_sort() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore = "synthetic ~10k-tree timing harness for #172 baseline/after profiling"]
+fn expand_profile_synthetic_10k_tree() {
+    let dir = std::env::temp_dir().join(format!(
+        "omni-list-prof-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 50 folders x 200 files = 10,000 entries.
+    let mut expanded = HashSet::from([dir.clone()]);
+    for i in 0..50usize {
+        let sub = dir.join(format!("dir-{i:03}"));
+        std::fs::create_dir(&sub).unwrap();
+        for j in 0..200usize {
+            std::fs::write(sub.join(format!("file-{j:03}.txt")), "").unwrap();
+        }
+        if i < 49 {
+            expanded.insert(sub);
+        }
+    }
+    let new_folder = dir.join("dir-049");
+
+    // Warm full listing (49 folders already expanded).
+    let t0 = std::time::Instant::now();
+    let baseline = Listing::load(vec![dir.clone()], vec![], None, expanded.clone(), false);
+    let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // Expand the 50th folder via full reload (before path).
+    expanded.insert(new_folder.clone());
+    let t1 = std::time::Instant::now();
+    let after_full = Listing::load(vec![dir.clone()], vec![], None, expanded.clone(), false);
+    let full_expand_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "PROFILE 10k tree: initial_rows={} ({baseline_ms:.2} ms), full_expand_rows={} ({full_expand_ms:.2} ms)",
+        baseline.rows.len(),
+        after_full.rows.len(),
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
