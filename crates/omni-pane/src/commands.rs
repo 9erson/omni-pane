@@ -429,30 +429,26 @@ fn valid_shortcut(key: &str) -> bool {
             .all(|part| Keystroke::parse(part).is_ok())
 }
 
+/// The key context a command's shortcut label resolves through: viewer
+/// commands select their OWN viewer's context (no foreign binding can be
+/// picked, and the probe cascade is gone); everything else resolves
+/// through the global-binding path.
+fn label_context(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Viewer(crate::viewer_commands::ViewerCommand::Image(_)) => Some("ImageViewer"),
+        Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(_)) => Some("PdfViewer"),
+        Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(_)) => Some("SheetViewer"),
+        Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(_)) => Some("AudioViewer"),
+        _ => None,
+    }
+}
+
 pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> String {
     let action = Run { command };
-    let Some(binding) = w
-        .highest_precedence_binding_for_action(&action)
-        .or_else(|| {
-            KeyContext::parse("ImageViewer")
-                .ok()
-                .and_then(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx))
-        })
-        .or_else(|| {
-            KeyContext::parse("PdfViewer")
-                .ok()
-                .and_then(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx))
-        })
-        .or_else(|| {
-            KeyContext::parse("SheetViewer")
-                .ok()
-                .and_then(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx))
-        })
-        .or_else(|| {
-            KeyContext::parse("AudioViewer")
-                .ok()
-                .and_then(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx))
-        })
+    let context = label_context(&command)
+        .and_then(|name| KeyContext::parse(name).ok())
+        .map(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx));
+    let Some(binding) = context.unwrap_or_else(|| w.highest_precedence_binding_for_action(&action))
     else {
         return label.to_owned();
     };
@@ -1824,6 +1820,38 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn label_context_resolves_only_the_owning_viewer_context() {
+        use crate::viewer_commands::{ImageViewCommand, PdfCommand, ViewerCommand};
+        // The zoom verbs exist in two viewers: each resolves to its own
+        // context, never the other's.
+        assert_eq!(
+            label_context(&Command::Viewer(ViewerCommand::Image(
+                ImageViewCommand::ZoomIn
+            ))),
+            Some("ImageViewer")
+        );
+        assert_eq!(
+            label_context(&Command::Viewer(ViewerCommand::Pdf(PdfCommand::ZoomIn))),
+            Some("PdfViewer")
+        );
+        assert_eq!(
+            label_context(&Command::Viewer(ViewerCommand::Audio(
+                crate::viewer_commands::AudioCommand::PlayPause
+            ))),
+            Some("AudioViewer")
+        );
+        assert_eq!(
+            label_context(&Command::Viewer(ViewerCommand::Sheet(
+                crate::viewer_commands::SheetCommand::CopySelection
+            ))),
+            Some("SheetViewer")
+        );
+        // Non-viewer commands take the global-binding path.
+        assert_eq!(label_context(&Command::Quit), None);
+        assert_eq!(label_context(&Command::Save), None);
+    }
 
     #[::core::prelude::v1::test]
     fn image_viewer_keybindings_and_palette_parse_cleanly() {
