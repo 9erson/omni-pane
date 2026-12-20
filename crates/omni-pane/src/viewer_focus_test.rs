@@ -1,6 +1,9 @@
 //! Windowed GPUI tests for read-only viewer focus rules (#177):
 //! - #181: implicit opens of media viewers keep explorer keyboard focus;
 //!   implicit opens of editors move focus to the editor.
+//! - #183: explicit navigation always focuses the activated view.
+//! - #184: reopen follows the conditional rule; session restore keeps a
+//!   defined focus target.
 
 use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::Store;
