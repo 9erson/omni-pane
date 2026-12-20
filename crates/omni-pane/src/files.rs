@@ -6,7 +6,7 @@ use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use listing::{Listing, Row};
 use notify::{RecursiveMode, Watcher};
-use operations::{Operation, Undo, child, duplicate};
+use operations::{Operation, Undo, child};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},

@@ -47,8 +47,6 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
 };
 use terminal::Terminal;
 use viewer::ImageView;
