@@ -7,6 +7,7 @@ pub mod markdown;
 pub mod observability;
 pub mod python_completions;
 pub mod python_indent;
+pub mod tab_footer;
 pub mod transforms;
 pub use transforms::{
     TransformError, base64_decode, base64_encode, convert_timestamp, deduplicate_lines, sort_lines,
