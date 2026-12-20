@@ -41,10 +41,6 @@ pub(super) enum Command {
     FindPrevious,
     CloseFind,
     CopySelection,
-    ZoomIn,
-    ZoomOut,
-    ZoomFit,
-    ZoomActual,
     SheetMove(i32, i32),
     SheetExtend(i32, i32),
     SheetClearSelection,
@@ -236,30 +232,44 @@ fn image_viewer_bindings() -> [(&'static str, Command); 10] {
     ]
 }
 fn pdf_viewer_bindings() -> [(&'static str, Command, &'static str); 23] {
+    use crate::viewer_commands::{PdfCommand, ViewerCommand};
+    let pdf = |c| Command::Viewer(ViewerCommand::Pdf(c));
     [
-        ("pageup", Command::PreviousPage, "PdfViewer && !Input"),
-        ("left", Command::PreviousPage, "PdfViewer && !Input"),
-        ("pagedown", Command::NextPage, "PdfViewer && !Input"),
-        ("right", Command::NextPage, "PdfViewer && !Input"),
-        ("cmd-shift-=", Command::ZoomIn, "PdfViewer"),
-        ("cmd-=", Command::ZoomIn, "PdfViewer"),
-        ("cmd-+", Command::ZoomIn, "PdfViewer"),
-        ("shift-=", Command::ZoomIn, "PdfViewer && !Input"),
-        ("=", Command::ZoomIn, "PdfViewer && !Input"),
-        ("+", Command::ZoomIn, "PdfViewer && !Input"),
-        ("cmd--", Command::ZoomOut, "PdfViewer"),
-        ("-", Command::ZoomOut, "PdfViewer && !Input"),
-        ("cmd-0", Command::ZoomFit, "PdfViewer"),
-        ("cmd-1", Command::ZoomActual, "PdfViewer"),
-        ("cmd-f", Command::FindInPdf, "PdfViewer"),
-        ("enter", Command::FindNext, "PdfViewer && !Input"),
-        ("cmd-g", Command::FindNext, "PdfViewer"),
-        ("shift-enter", Command::FindPrevious, "PdfViewer && !Input"),
-        ("cmd-shift-g", Command::FindPrevious, "PdfViewer"),
-        ("escape", Command::CloseFind, "PdfViewer"),
-        ("enter", Command::FindNext, "PdfSearch > Input"),
-        ("shift-enter", Command::FindPrevious, "PdfSearch > Input"),
-        ("escape", Command::CloseFind, "PdfSearch > Input"),
+        (
+            "pageup",
+            pdf(PdfCommand::PreviousPage),
+            "PdfViewer && !Input",
+        ),
+        ("left", pdf(PdfCommand::PreviousPage), "PdfViewer && !Input"),
+        ("pagedown", pdf(PdfCommand::NextPage), "PdfViewer && !Input"),
+        ("right", pdf(PdfCommand::NextPage), "PdfViewer && !Input"),
+        ("cmd-shift-=", pdf(PdfCommand::ZoomIn), "PdfViewer"),
+        ("cmd-=", pdf(PdfCommand::ZoomIn), "PdfViewer"),
+        ("cmd-+", pdf(PdfCommand::ZoomIn), "PdfViewer"),
+        ("shift-=", pdf(PdfCommand::ZoomIn), "PdfViewer && !Input"),
+        ("=", pdf(PdfCommand::ZoomIn), "PdfViewer && !Input"),
+        ("+", pdf(PdfCommand::ZoomIn), "PdfViewer && !Input"),
+        ("cmd--", pdf(PdfCommand::ZoomOut), "PdfViewer"),
+        ("-", pdf(PdfCommand::ZoomOut), "PdfViewer && !Input"),
+        ("cmd-0", pdf(PdfCommand::ZoomFit), "PdfViewer"),
+        ("cmd-1", pdf(PdfCommand::ZoomActual), "PdfViewer"),
+        ("cmd-f", pdf(PdfCommand::OpenFind), "PdfViewer"),
+        ("enter", pdf(PdfCommand::FindNext), "PdfViewer && !Input"),
+        ("cmd-g", pdf(PdfCommand::FindNext), "PdfViewer"),
+        (
+            "shift-enter",
+            pdf(PdfCommand::FindPrevious),
+            "PdfViewer && !Input",
+        ),
+        ("cmd-shift-g", pdf(PdfCommand::FindPrevious), "PdfViewer"),
+        ("escape", pdf(PdfCommand::CloseFind), "PdfViewer"),
+        ("enter", pdf(PdfCommand::FindNext), "PdfSearch > Input"),
+        (
+            "shift-enter",
+            pdf(PdfCommand::FindPrevious),
+            "PdfSearch > Input",
+        ),
+        ("escape", pdf(PdfCommand::CloseFind), "PdfSearch > Input"),
     ]
 }
 fn sheet_viewer_bindings() -> [(&'static str, Command, &'static str); 10] {
@@ -741,20 +751,29 @@ impl Workspace {
                             view.update(cx, |view, cx| view.apply_image_command(image, cx));
                         }
                     }
+                    crate::viewer_commands::ViewerCommand::Pdf(pdf) => {
+                        if let Some(View::Pdf(view)) = self.views.get(&current) {
+                            let view = view.clone();
+                            view.update(cx, |view, cx| view.apply_pdf_command(pdf, w, cx));
+                        }
+                    }
                     _ => {}
                 }
             }
-            Command::ZoomIn
-            | Command::ZoomOut
-            | Command::ZoomFit
-            | Command::ZoomActual
-            | Command::NextPage
+            // Temporary: the flat PDF verbs until the contract slice (#67)
+            // deletes them; keybindings and palette already use wrapped.
+            Command::NextPage
             | Command::PreviousPage
             | Command::FindInPdf
             | Command::FindNext
             | Command::FindPrevious
-            | Command::CloseFind
-            | Command::CopySelection
+            | Command::CloseFind => {
+                if let Some(View::Pdf(view)) = self.views.get(&self.state.current()) {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
+                }
+            }
+            Command::CopySelection
             | Command::SheetMove(_, _)
             | Command::SheetExtend(_, _)
             | Command::SheetClearSelection
@@ -763,10 +782,6 @@ impl Workspace {
             | Command::AudioSeekForward
             | Command::AudioSeekStart
             | Command::AudioSeekEnd => match self.views.get(&self.state.current()) {
-                Some(View::Pdf(view)) => {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
-                }
                 Some(View::Sheet(view)) => {
                     let view = view.clone();
                     view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
@@ -1659,7 +1674,7 @@ impl Workspace {
 }
 
 fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
-    use crate::viewer_commands::ImageViewCommand;
+    use crate::viewer_commands::{ImageViewCommand, PdfCommand};
     use Command::*;
     let commands = [
         ("Move Tab to Pane", MoveTab),
@@ -1716,11 +1731,26 @@ fn palette_matches(query: &str) -> Vec<(&'static str, Command)> {
             "Pan Image Right",
             Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanRight)),
         ),
-        ("Next Page", NextPage),
-        ("Previous Page", PreviousPage),
-        ("Find in PDF", FindInPdf),
-        ("Find Next Match", FindNext),
-        ("Find Previous Match", FindPrevious),
+        (
+            "Next Page",
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage)),
+        ),
+        (
+            "Previous Page",
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::PreviousPage)),
+        ),
+        (
+            "Find in PDF",
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::OpenFind)),
+        ),
+        (
+            "Find Next Match",
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::FindNext)),
+        ),
+        (
+            "Find Previous Match",
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::FindPrevious)),
+        ),
         ("Copy Selection", CopySelection),
         ("Play/Pause Audio", AudioPlayPause),
         ("Seek Audio Backward", AudioSeekBackward),
@@ -1793,20 +1823,22 @@ mod tests {
             keymap.add_bindings([KeyBinding::new(key, Run { command }, Some(ctx))]);
         }
 
+        use crate::viewer_commands::{PdfCommand, ViewerCommand};
+        let pdf = |c| Command::Viewer(ViewerCommand::Pdf(c));
         let pdf_ctx = vec![KeyContext::parse("PdfViewer").unwrap()];
         let (left_b, _) = keymap.bindings_for_input(&[Keystroke::parse("left").unwrap()], &pdf_ctx);
         assert!(left_b[0].action().partial_eq(&Run {
-            command: Command::PreviousPage
+            command: pdf(PdfCommand::PreviousPage)
         }));
         let (right_b, _) =
             keymap.bindings_for_input(&[Keystroke::parse("right").unwrap()], &pdf_ctx);
         assert!(right_b[0].action().partial_eq(&Run {
-            command: Command::NextPage
+            command: pdf(PdfCommand::NextPage)
         }));
         let (find_b, _) =
             keymap.bindings_for_input(&[Keystroke::parse("cmd-f").unwrap()], &pdf_ctx);
         assert!(find_b[0].action().partial_eq(&Run {
-            command: Command::FindInPdf
+            command: pdf(PdfCommand::OpenFind)
         }));
 
         // Inside the PDF search Input: +/- and left/right stay with Input, while Enter,
@@ -1831,30 +1863,32 @@ mod tests {
         let (enter_in_search, _) =
             keymap.bindings_for_input(&[Keystroke::parse("enter").unwrap()], &search_ctx);
         assert!(enter_in_search[0].action().partial_eq(&Run {
-            command: Command::FindNext
+            command: pdf(PdfCommand::FindNext)
         }));
 
         let (shift_enter_in_search, _) =
             keymap.bindings_for_input(&[Keystroke::parse("shift-enter").unwrap()], &search_ctx);
         assert!(shift_enter_in_search[0].action().partial_eq(&Run {
-            command: Command::FindPrevious
+            command: pdf(PdfCommand::FindPrevious)
         }));
 
         let (esc_in_search, _) =
             keymap.bindings_for_input(&[Keystroke::parse("escape").unwrap()], &search_ctx);
         assert!(esc_in_search[0].action().partial_eq(&Run {
-            command: Command::CloseFind
+            command: pdf(PdfCommand::CloseFind)
         }));
 
+        let next_page = pdf(PdfCommand::NextPage);
+        let open_find = pdf(PdfCommand::OpenFind);
         assert!(
             palette_matches("nextpage")
                 .iter()
-                .any(|(_, cmd)| *cmd == Command::NextPage)
+                .any(|(_, cmd)| *cmd == next_page)
         );
         assert!(
             palette_matches("findpdf")
                 .iter()
-                .any(|(_, cmd)| *cmd == Command::FindInPdf)
+                .any(|(_, cmd)| *cmd == open_find)
         );
     }
 
