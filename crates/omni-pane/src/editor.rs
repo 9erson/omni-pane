@@ -187,23 +187,12 @@ impl Workspace {
             }
             buffer.apply_edit(text.clone());
             this.state.promote_tab(tab);
+            // The typing view already carries the text: sync every other
+            // open view of the document.
             let others: Vec<_> = this
-                .views
-                .iter()
-                .filter_map(|(&id, view)| {
-                    if id != tab
-                        && this
-                            .state
-                            .tabs
-                            .get(&id)
-                            .is_some_and(|t| t.resource == Resource::Editor(doc))
-                    {
-                        if let View::Editor(input) = view {
-                            return Some(input.clone());
-                        }
-                    }
-                    None
-                })
+                .editor_views_of(doc)
+                .into_iter()
+                .filter(|view| view.entity_id() != source.entity_id())
                 .collect();
             set_editor_values(others, &text, w, cx);
             this.changed(cx);
@@ -234,23 +223,7 @@ impl Workspace {
         }
         buffer.apply_edit(text.clone());
         self.state.promote_document(doc);
-        let views: Vec<_> = self
-            .views
-            .iter()
-            .filter_map(|(&id, view)| {
-                if self
-                    .state
-                    .tabs
-                    .get(&id)
-                    .is_some_and(|t| t.resource == Resource::Editor(doc))
-                {
-                    if let View::Editor(input) = view {
-                        return Some(input.clone());
-                    }
-                }
-                None
-            })
-            .collect();
+        let views = self.editor_views_of(doc);
         set_editor_values(views, &text, w, cx);
         self.changed(cx);
         true
@@ -278,23 +251,7 @@ impl Workspace {
             return;
         };
         destination.push(std::mem::replace(&mut buffer.text, text.clone()));
-        let views: Vec<_> = self
-            .views
-            .iter()
-            .filter_map(|(id, view)| {
-                if self
-                    .state
-                    .tabs
-                    .get(id)
-                    .is_some_and(|tab| tab.resource == Resource::Editor(doc))
-                {
-                    if let View::Editor(input) = view {
-                        return Some(input.clone());
-                    }
-                }
-                None
-            })
-            .collect();
+        let views = self.editor_views_of(doc);
         set_editor_values(views, &text, w, cx);
         self.changed(cx);
     }
@@ -391,23 +348,7 @@ impl Workspace {
                 // language-derived behavior on every open view in place, so
                 // Python gating (completions, Enter interception) follows the
                 // new path immediately without closing or reopening the tab.
-                let views: Vec<_> = self
-                    .views
-                    .iter()
-                    .filter_map(|(id, view)| {
-                        if self
-                            .state
-                            .tabs
-                            .get(id)
-                            .is_some_and(|t| t.resource == Resource::Editor(doc))
-                        {
-                            if let View::Editor(input) = view {
-                                return Some(input.clone());
-                            }
-                        }
-                        None
-                    })
-                    .collect();
+                let views = self.editor_views_of(doc);
                 let language = self.editor_language(doc);
                 for view in &views {
                     apply_language(view, &language, cx);
