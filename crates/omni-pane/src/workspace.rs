@@ -539,12 +539,8 @@ impl Workspace {
 
     /// Turn a preview tab permanent so later edits, drags or pins keep it.
     pub(super) fn promote(&mut self, id: Id, cx: &mut Context<Self>) {
-        if let Some(tab) = self.state.tabs.get_mut(&id)
-            && tab.preview
-        {
-            tab.preview = false;
-            self.changed(cx);
-        }
+        self.state.promote_tab(id);
+        self.changed(cx);
     }
 
     pub(super) fn open_path(
@@ -673,25 +669,7 @@ impl Workspace {
     }
 
     pub(super) fn sort_pins(&mut self) {
-        for p in self
-            .state
-            .layout
-            .panes()
-            .iter()
-            .map(|p| p.id)
-            .collect::<Vec<_>>()
-        {
-            let pane = self.state.layout.pane_mut(p);
-            pane.tabs.sort_by_key(|id| !self.state.tabs[id].pinned);
-            let mut preview = false;
-            for id in &pane.tabs {
-                let tab = self.state.tabs.get_mut(id).unwrap();
-                if preview {
-                    tab.preview = false
-                }
-                preview |= tab.preview;
-            }
-        }
+        self.state.sort_tabs_pin_aware();
     }
 
     fn remove(&mut self, id: Id) {
