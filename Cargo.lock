@@ -5267,6 +5267,7 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "block2",
  "calamine",
  "chrono",
  "futures",
