@@ -1,4 +1,8 @@
-use super::*;
+use super::{Id, Resource, View, Workspace, set_editor_values};
+use gpui::{Context, PromptLevel, Timer, Window};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
 
 fn reload_allowed(
     current_path: Option<&PathBuf>,
@@ -257,7 +261,13 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Buffer, Id, Resource, View, Workspace, name, set_editor_values};
+    use anyhow::{Result, anyhow as _anyhow};
+    use gpui::{App, Context, Entity, PromptLevel, Timer, Window};
+    use gpui_component::input::InputState;
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use std::{fs, process};
 
     #[::core::prelude::v1::test]
     fn reload_decision_pins_the_full_mapping() {
