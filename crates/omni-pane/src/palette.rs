@@ -96,6 +96,7 @@ pub(crate) fn palette_table() -> Vec<(&'static str, crate::commands::Command)> {
         ("Go to Tab 7", JumpToTab(7)),
         ("Go to Tab 8", JumpToTab(8)),
         ("Go to Last Tab", JumpToLastTab),
+        ("Reopen Closed Tab", ReopenClosedTab),
         ("Close Tab", Close),
         ("Pin Tab", Pin),
         ("Maximize Pane", Maximize),

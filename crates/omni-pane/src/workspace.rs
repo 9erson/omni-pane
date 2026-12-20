@@ -576,6 +576,20 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_path_with_recovery(path, preview, None, w, cx);
+    }
+
+    /// `recovery` seeds the reopened editor's document with
+    /// recovery-protected draft content (discarded-dirty reopen): the view
+    /// builds from it instead of the disk text, and saving stays explicit.
+    fn open_path_with_recovery(
+        &mut self,
+        path: PathBuf,
+        preview: bool,
+        recovery: Option<(String, String)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let path = path.canonicalize().unwrap_or(path);
         // Already open: activate instead of duplicating; a non-preview open
         // clears the existing tab's preview flag (model work).
@@ -596,8 +610,15 @@ impl Workspace {
                 state: MediaState::for_kind(kind),
             }
         } else {
-            // Document creation is model work.
-            Resource::Editor(self.state.create_document(path))
+            // Document creation is model work; a discarded-dirty reopen
+            // seeds the document with its recovery-protected draft.
+            let doc = self.state.create_document(path.clone());
+            if let Some((text, saved)) = &recovery
+                && let Some(document) = self.state.docs.get_mut(&doc)
+            {
+                document.recovery = Some((text.clone(), saved.clone()));
+            }
+            Resource::Editor(doc)
         };
         let current = self.state.current();
         // The emptiness judgment (live buffer inspection) stays in the
@@ -836,9 +857,99 @@ impl Workspace {
     }
 
     pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        self.capture_closed(id);
         self.remove(id);
         self.focus_current(w, cx);
         self.persist(cx);
+    }
+
+    /// Build the closed-stack entry for a tab about to be removed by a
+    /// user close: editors by path (or scratch number), with the buffer
+    /// text kept as a draft only when the content was discarded dirty;
+    /// every other kind by its resource descriptor.
+    fn capture_closed(&mut self, id: Id) {
+        use omni_core::ClosedTabDescriptor;
+        let Some(tab) = self.state.tabs.get(&id) else {
+            return;
+        };
+        let dirty = self.dirty(id);
+        let draft = if dirty {
+            self.buffers.get(&id).map(|buffer| buffer.text().to_owned())
+        } else {
+            None
+        };
+        let descriptor = match &tab.resource {
+            Resource::Editor(doc) => match &self.state.docs[doc].path {
+                Some(path) => ClosedTabDescriptor::File(path.clone()),
+                None => ClosedTabDescriptor::Scratch {
+                    number: self.state.docs[doc].number as u32,
+                },
+            },
+            Resource::Media { path, state } => ClosedTabDescriptor::Media {
+                path: path.clone(),
+                state: state.clone(),
+            },
+            Resource::Directory(p) | Resource::File(p) => ClosedTabDescriptor::File(p.clone()),
+            Resource::Browser(url) => ClosedTabDescriptor::Browser(url.clone()),
+            Resource::Terminal(p) => ClosedTabDescriptor::Terminal(p.clone()),
+        };
+        let mut entry = omni_core::ClosedTab {
+            descriptor,
+            draft: draft.or(None),
+        };
+        entry.enforce_draft_cap();
+        self.state.push_closed(entry);
+    }
+
+    /// ⌘⇧T / Reopen Closed Tab: restore the most recent entry into the
+    /// active pane through the ordinary insertion path. Repeated presses
+    /// walk down the stack; an empty stack is a no-op; a file-backed entry
+    /// whose file is gone reports a transient message and is dropped so
+    /// the next reopen reaches older entries.
+    pub(super) fn reopen_closed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        while let Some(entry) = self.state.pop_closed() {
+            use omni_core::ClosedTabDescriptor;
+            match entry.descriptor {
+                ClosedTabDescriptor::File(path) => {
+                    let Ok(disk) = omni_core::read_text(&path) else {
+                        self.message = Some(format!(
+                            "Cannot reopen {}: the file is gone",
+                            path.display()
+                        ));
+                        continue;
+                    };
+                    let recovery = entry.draft.map(|draft| (draft, disk));
+                    self.open_path_with_recovery(path, false, recovery, w, cx);
+                    return;
+                }
+                ClosedTabDescriptor::Scratch { number: _ } => {
+                    let doc = self.state.alloc_scratch();
+                    if let Some(draft) = entry.draft
+                        && let Some(document) = self.state.docs.get_mut(&doc)
+                    {
+                        document.recovery = Some((draft, String::new()));
+                    }
+                    self.add(Resource::Editor(doc), false, w, cx);
+                    return;
+                }
+                ClosedTabDescriptor::Media { path, .. } => {
+                    self.open_path(path, false, w, cx);
+                    return;
+                }
+                ClosedTabDescriptor::Directory(path) => {
+                    self.open_path(path, false, w, cx);
+                    return;
+                }
+                ClosedTabDescriptor::Browser(url) => {
+                    self.add(Resource::Browser(url), false, w, cx);
+                    return;
+                }
+                ClosedTabDescriptor::Terminal(cwd) => {
+                    self.add(Resource::Terminal(cwd), false, w, cx);
+                    return;
+                }
+            }
+        }
     }
 
     pub(super) fn close_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
