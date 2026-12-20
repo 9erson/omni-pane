@@ -11,12 +11,10 @@
 //! polling, staleness handling and reset are this module's job. The stamp
 //! state machine and the formatters carry no GPUI types.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use gpui::Window;
-
-use super::*;
+use gpui::{Context, Timer, Window};
 
 /// The file stamp: modification time plus byte size. `None` time means the
 /// file's metadata has no readable modification time; a missing file reads
