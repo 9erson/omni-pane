@@ -32,25 +32,18 @@ mod viewer_commands_test;
 mod workspace;
 mod xlsx;
 
-use audio::AudioView;
 use browser::Browser;
 use commands::{Command, Overlay};
-use docx::DocxView;
 use files::{FileEvent, Files};
 use gpui::{prelude::*, *};
-use gpui_component::{Root, Theme, input::InputState};
-use json_tree::JsonTreeView;
-use markdown::MarkdownView;
+use gpui_component::{Root, Theme};
 use omni_core::{Id, MediaState, Resource, Session, Settings, Store, Tab};
-use pdf::PdfView;
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
 use terminal::Terminal;
-use viewer::ImageView;
-use xlsx::SheetView;
 
 struct Database(Store);
 impl Global for Database {}
@@ -73,28 +66,14 @@ fn name(path: &Path) -> String {
         .into_owned()
 }
 
-enum View {
-    Large(Entity<large_file::LargeFile>),
-    Image(Entity<ImageView>),
-    Pdf(Entity<PdfView>),
-    Sheet(Entity<SheetView>),
-    Audio(Entity<AudioView>),
-    Doc(Entity<DocxView>),
-    Markdown(Entity<MarkdownView>),
-    JsonTree(Entity<JsonTreeView>),
-    Editor(Entity<InputState>),
-    Directory(Entity<Files>),
-    Terminal(Entity<Terminal>),
-    Browser(Entity<Browser>),
-    Error(String),
-}
+use tab_view::TabView;
 
 struct Workspace {
     // GPUI rebuilds the handle between mouse-down and the drag threshold.
     resize_origin: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
     id: i64,
     state: Session,
-    views: HashMap<Id, View>,
+    views: HashMap<Id, TabView>,
     buffers: omni_core::buffers::DocumentBuffers,
     explorer: Entity<Files>,
     focus: FocusHandle,

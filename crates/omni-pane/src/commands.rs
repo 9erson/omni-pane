@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{Preferences, View, Workspace, open_window, settings_file};
+use super::{Preferences, Workspace, open_window, settings_file};
 use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
@@ -551,7 +551,11 @@ impl Workspace {
         match cmd {
             Command::Activate(id) => self.activate(id, w, cx),
             Command::Line(line) => {
-                if let Some(View::Editor(input)) = self.views.get(&self.state.current()) {
+                if let Some(input) = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_editor())
+                {
                     input.update(cx, |input, cx| {
                         input.set_cursor_position(
                             gpui_component::input::Position::new(line - 1, 0),
@@ -940,39 +944,14 @@ impl Workspace {
                 self.activate(id, w, cx);
                 cx.notify();
             }
-            // Prefactor placeholder: migrate slices replace this with
-            // owner-based dispatch; the contract slice deletes it.
             Command::Viewer(viewer_command) => {
                 let current = self.state.current();
                 let active = self.state.tab(current);
                 if !viewer_command_applies(active, &viewer_command) {
                     return;
                 }
-                match viewer_command {
-                    crate::viewer_commands::ViewerCommand::Image(image) => {
-                        if let Some(View::Image(view)) = self.views.get(&current) {
-                            let view = view.clone();
-                            view.update(cx, |view, cx| view.apply_image_command(image, cx));
-                        }
-                    }
-                    crate::viewer_commands::ViewerCommand::Pdf(pdf) => {
-                        if let Some(View::Pdf(view)) = self.views.get(&current) {
-                            let view = view.clone();
-                            view.update(cx, |view, cx| view.apply_pdf_command(pdf, w, cx));
-                        }
-                    }
-                    crate::viewer_commands::ViewerCommand::Sheet(sheet) => {
-                        if let Some(View::Sheet(view)) = self.views.get(&current) {
-                            let view = view.clone();
-                            view.update(cx, |view, cx| view.apply_sheet_command(sheet, cx));
-                        }
-                    }
-                    crate::viewer_commands::ViewerCommand::Audio(audio) => {
-                        if let Some(View::Audio(view)) = self.views.get(&current) {
-                            let view = view.clone();
-                            view.update(cx, |view, cx| view.apply_audio_command(audio, w, cx));
-                        }
-                    }
+                if let Some(view) = self.views.get(&current) {
+                    view.dispatch_viewer_command(viewer_command, w, cx);
                 }
             }
         }
@@ -1100,7 +1079,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_path(m.path.clone(), true, w, cx);
-        if let Some(View::Editor(input)) = self.views.get(&self.state.current()) {
+        if let Some(input) = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_editor())
+        {
             let input = input.clone();
             input.update(cx, |input, cx| {
                 input.set_cursor_position(
@@ -1269,8 +1252,11 @@ impl Workspace {
         let parked = if to_preview {
             // Capture the editor cursor keyed by DOCUMENT id before swapping,
             // committing it only after the swap succeeds.
-            match (self.state.tab(id).map(|t| &t.resource), self.views.get(&id)) {
-                (Some(Resource::Editor(doc)), Some(View::Editor(input))) => {
+            match (
+                self.state.tab(id).map(|t| &t.resource),
+                self.views.get(&id).and_then(|v| v.as_editor()),
+            ) {
+                (Some(Resource::Editor(doc)), Some(input)) => {
                     Some((*doc, input.read(cx).cursor_position()))
                 }
                 _ => None,
@@ -1291,7 +1277,7 @@ impl Workspace {
         self.ensure_visible(w, cx);
         if !to_preview
             && let Some((doc, position)) = self.pending_cursor.take()
-            && let Some(View::Editor(input)) = self.views.get(&id)
+            && let Some(input) = self.views.get(&id).and_then(|v| v.as_editor())
             && matches!(self.state.tab(id).map(|t| &t.resource), Some(Resource::Editor(d)) if *d == doc)
         {
             let input = input.clone();

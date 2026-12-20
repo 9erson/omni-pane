@@ -1,6 +1,6 @@
 mod watch;
 // Targeted imports (replacing the crate-root glob).
-use super::{View, Workspace, home};
+use super::{TabView, Workspace, home};
 use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window};
 use gpui_component::input::{InputEvent, InputState, TabSize};
 use omni_core::buffers::Buffer;
@@ -54,7 +54,7 @@ impl Workspace {
         doc: Id,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> View {
+    ) -> TabView {
         if !self.buffers.contains(doc) {
             let document = &self.state.docs()[&doc];
             let (text, saved) = if let Some(recovery) = document.recovery.clone() {
@@ -64,7 +64,10 @@ impl Workspace {
                     Some(path) => match omni_core::read_text(path) {
                         Ok(text) => text,
                         Err(error) => {
-                            return View::Error(format!("Cannot open {}: {error}", path.display()));
+                            return TabView::Error(format!(
+                                "Cannot open {}: {error}",
+                                path.display()
+                            ));
                         }
                     },
                     None => String::new(),
@@ -136,7 +139,7 @@ impl Workspace {
             this.changed(cx);
         })
         .detach();
-        View::Editor(input)
+        TabView::Editor(input)
     }
 
     /// Replace a document's buffer text as ONE logical edit: a single undo
@@ -307,7 +310,7 @@ impl Workspace {
 
     pub(super) fn apply_editor_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         for view in self.views.values() {
-            if let View::Editor(input) = view {
+            if let Some(input) = view.as_editor() {
                 input.update(cx, |input, cx| {
                     input.set_line_number(self.settings.line_numbers, w, cx);
                     input.set_soft_wrap(self.settings.wrap, w, cx);
