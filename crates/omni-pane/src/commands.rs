@@ -1506,94 +1506,13 @@ impl Workspace {
                     })
                     .when_some(
                         match overlay {
-                            Overlay::Palette {
-                                input, selected, ..
-                            } => Some((input, *selected)),
+                            Overlay::Palette { .. } => Some(()),
                             _ => None,
                         },
-                        |el, (input, selected)| {
-                            let matches =
-                                self.palette_matches(&input.read(cx).value().to_string(), cx);
-                            el.w(px(400.))
-                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-                                    match event.keystroke.key.as_str() {
-                                        "escape" => {
-                                            if let Some(Overlay::Palette { input, .. }) =
-                                                &this.overlay
-                                            {
-                                                if input
-                                                    .read(cx)
-                                                    .value()
-                                                    .starts_with("move to pane ")
-                                                {
-                                                    input.update(cx, |input, cx| {
-                                                        input.set_value("", w, cx)
-                                                    });
-                                                    cx.stop_propagation();
-                                                    cx.notify();
-                                                    return;
-                                                }
-                                            }
-                                            this.overlay = None;
-                                            this.focus_current(w, cx);
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        }
-                                        "up" | "down" => {
-                                            let count =
-                                                if let Some(Overlay::Palette { input, .. }) =
-                                                    &this.overlay
-                                                {
-                                                    this.palette_matches(
-                                                        &input.read(cx).value().to_string(),
-                                                        cx,
-                                                    )
-                                                    .len()
-                                                } else {
-                                                    0
-                                                };
-                                            if let Some(Overlay::Palette { selected, .. }) =
-                                                &mut this.overlay
-                                            {
-                                                if count > 0 {
-                                                    *selected = if event.keystroke.key == "up" {
-                                                        (*selected + count - 1) % count
-                                                    } else {
-                                                        (*selected + 1) % count
-                                                    };
-                                                }
-                                            }
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        }
-                                        _ => {}
-                                    }
-                                }))
-                                .child(Input::new(input))
-                                .children(matches.into_iter().enumerate().map(
-                                    |(i, (name, command))| {
-                                        div()
-                                            .id(("palette-command", i))
-                                            .px_2()
-                                            .py_1()
-                                            .when(i == selected, |el| el.bg(cx.theme().accent))
-                                            .child(shortcut_label(&name, command, w))
-                                            .on_click(cx.listener(move |this, _, w, cx| {
-                                                if matches!(command, Command::File(_)) {
-                                                    this.run(command, w, cx);
-                                                    this.overlay = None;
-                                                } else {
-                                                    this.overlay = None;
-                                                    this.run(command, w, cx);
-                                                }
-                                                if this.overlay.is_none()
-                                                    && !matches!(command, Command::Quit)
-                                                {
-                                                    this.focus_current(w, cx);
-                                                }
-                                            }))
-                                    },
-                                ))
+                        |el, ()| {
+                            el.child(crate::palette::render_overlay_palette(
+                                self, overlay, w, cx,
+                            ))
                         },
                     )
                     .child(
@@ -1608,7 +1527,7 @@ impl Workspace {
             )
             .into_any_element()
     }
-    fn palette_matches(&self, query: &str, cx: &App) -> Vec<(String, Command)> {
+    pub(super) fn palette_matches(&self, query: &str, cx: &App) -> Vec<(String, Command)> {
         use crate::palette::fuzzy_matches as fuzzy;
         if let Some(query) = query.strip_prefix("move to pane ") {
             return self
