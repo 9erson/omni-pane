@@ -717,7 +717,10 @@ impl Workspace {
                         let _ = weak.update(cx, |this, cx| {
                             if let Some(Overlay::Palette { files: current, .. }) = &mut this.overlay
                             {
-                                *current = files;
+                                // The walk merges in behind the recents
+                                // that already led since open.
+                                *current =
+                                    crate::palette::files_candidates(&this.state.recents, &files);
                                 cx.notify();
                             }
                         });
@@ -726,7 +729,9 @@ impl Workspace {
                     Overlay::Palette {
                         input,
                         palette,
-                        files: Vec::new(),
+                        // Recents list immediately, before and independent
+                        // of the Explorer-root walk.
+                        files: crate::palette::files_candidates(&self.state.recents, &[]),
                     }
                 } else {
                     let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search settings"));
@@ -1555,15 +1560,28 @@ impl Workspace {
                     .filter(|n| *n > 0)
                     .map(|n| vec![(format!("Go to line {n}"), Command::Line(n))])
                     .unwrap_or_default(),
-                PaletteMode::Files => files
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, path)| {
-                        let name = path.to_string_lossy().into_owned();
-                        fuzzy(&name, query).then_some((name, Command::File(i)))
-                    })
+                PaletteMode::Files => {
+                    // The session recents position is the recency tier: a
+                    // recent path leads an identically-matched walked one.
+                    let recency = |name: &str| {
+                        self.state
+                            .recents
+                            .iter()
+                            .position(|p| p.to_string_lossy() == name)
+                    };
+                    crate::palette::rank_matched(
+                        query,
+                        files.iter().enumerate().filter_map(|(i, path)| {
+                            let name = path.to_string_lossy().into_owned();
+                            fuzzy(&name, query).then_some((name, i))
+                        }),
+                        &recency,
+                    )
+                    .into_iter()
                     .take(100)
-                    .collect(),
+                    .map(|(name, i)| (name, Command::File(i)))
+                    .collect()
+                }
                 PaletteMode::Commands => palette_matches(query, &self.command_mru)
                     .into_iter()
                     .filter(|(_, c)| gate(c))
@@ -1579,7 +1597,9 @@ impl Workspace {
 
 fn palette_matches(query: &str, mru: &crate::palette::CommandMru) -> Vec<(String, Command)> {
     use crate::palette::{palette_table, rank_matched};
-    rank_matched(query, palette_table().into_iter(), mru)
+    rank_matched(query, palette_table().into_iter(), &|name: &str| {
+        mru.rank(name)
+    })
 }
 
 /// The palette's one ownership gate, answering whether a command can run

@@ -527,6 +527,10 @@ impl Workspace {
             return;
         }
         let active = self.state.layout.pane(pane).active;
+        // Both creation branches are user-initiated folder opens and
+        // record; the reused-tab branch above is an activation, not an
+        // open.
+        self.state.record_recent(&path);
         if self.scratch_tab(active) {
             let id = self.insert(Resource::Directory(path), false);
             let pane = self.state.layout.pane_mut(self.state.active);
@@ -574,6 +578,8 @@ impl Workspace {
             self.activate(id, w, cx);
             return;
         }
+        // A new open of any kind — editor, media or directory — records.
+        self.state.record_recent(&path);
         let resource = if path.is_dir() {
             Resource::Directory(path)
         } else if let Some(kind) = omni_core::viewer::detect_kind(&path) {
