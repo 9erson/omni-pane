@@ -971,8 +971,13 @@ mod closed_entry_tests {
 
     #[gpui::test]
     fn capture_closed_reads_live_directory_before_debounce_flushes(cx: &mut gpui::TestAppContext) {
-        let dir_a = std::env::temp_dir().join("omni-capture-live-a");
-        let dir_b = std::env::temp_dir().join("omni-capture-live-b");
+        let unique = format!(
+            "omni-capture-live-{}-{}",
+            std::process::id(),
+            crate::epoch_ms()
+        );
+        let dir_a = std::env::temp_dir().join(format!("{unique}-a"));
+        let dir_b = std::env::temp_dir().join(format!("{unique}-b"));
         let _ = std::fs::create_dir_all(&dir_a);
         let _ = std::fs::create_dir_all(&dir_b);
         let dir_a = dir_a.canonicalize().expect("dir_a");
@@ -1011,6 +1016,11 @@ mod closed_entry_tests {
                     .clone();
                 // Navigate live view directly without persisting tab.resource.
                 files.update(cx, |f, cx| f.navigate(target.clone(), cx));
+                assert_eq!(
+                    workspace.state.tab(id).map(|t| &t.resource),
+                    Some(&Resource::Directory(dir_a.clone())),
+                    "persisted tab.resource should still be stale before capture_closed"
+                );
                 workspace.capture_closed(id, cx);
                 assert_eq!(
                     workspace.state.closed().first().map(|e| &e.descriptor),

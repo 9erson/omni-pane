@@ -356,28 +356,52 @@ impl TabView {
         w: &mut Window,
         cx: &mut App,
     ) -> bool {
-        match (self, cmd) {
-            (Self::Image(view), ViewerCommand::Image(image)) => {
-                let view = view.clone();
-                view.update(cx, |view, cx| view.apply_image_command(image, cx));
-                true
+        match self {
+            Self::Image(view) => {
+                if let ViewerCommand::Image(image) = cmd {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_image_command(image, cx));
+                    true
+                } else {
+                    false
+                }
             }
-            (Self::Pdf(view), ViewerCommand::Pdf(pdf)) => {
-                let view = view.clone();
-                view.update(cx, |view, cx| view.apply_pdf_command(pdf, w, cx));
-                true
+            Self::Pdf(view) => {
+                if let ViewerCommand::Pdf(pdf) = cmd {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_pdf_command(pdf, w, cx));
+                    true
+                } else {
+                    false
+                }
             }
-            (Self::Sheet(view), ViewerCommand::Sheet(sheet)) => {
-                let view = view.clone();
-                view.update(cx, |view, cx| view.apply_sheet_command(sheet, cx));
-                true
+            Self::Sheet(view) => {
+                if let ViewerCommand::Sheet(sheet) = cmd {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_sheet_command(sheet, cx));
+                    true
+                } else {
+                    false
+                }
             }
-            (Self::Audio(view), ViewerCommand::Audio(audio)) => {
-                let view = view.clone();
-                view.update(cx, |view, cx| view.apply_audio_command(audio, w, cx));
-                true
+            Self::Audio(view) => {
+                if let ViewerCommand::Audio(audio) = cmd {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_audio_command(audio, w, cx));
+                    true
+                } else {
+                    false
+                }
             }
-            _ => false,
+            Self::Large(_)
+            | Self::Doc(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
+            | Self::Error(_) => false,
         }
     }
 
