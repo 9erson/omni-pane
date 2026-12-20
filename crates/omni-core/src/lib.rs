@@ -7,6 +7,7 @@ pub mod markdown;
 pub mod observability;
 pub mod python_completions;
 pub mod python_indent;
+pub mod sheet_edit;
 pub mod tab_footer;
 pub mod transforms;
 pub use transforms::{
