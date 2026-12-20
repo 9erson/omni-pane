@@ -159,6 +159,142 @@ impl Layout {
     }
 }
 
+/// A screen direction for pane-neighbor lookup. `Left`/`Right` cross a
+/// vertical split; `Up`/`Down` cross a horizontal one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Layout {
+    /// Every leaf of the tree, in reading order.
+    fn leaf_count(&self) -> usize {
+        match self {
+            Self::Leaf(_) => 1,
+            Self::Split { first, second, .. } => first.leaf_count() + second.leaf_count(),
+        }
+    }
+
+    fn has_pane(&self, pane: Id) -> bool {
+        self.panes().iter().any(|p| p.id == pane)
+    }
+
+    /// The first pane in reading order.
+    fn entry(&self) -> Option<Id> {
+        match self {
+            Self::Leaf(p) => Some(p.id),
+            Self::Split { first, .. } => first.entry(),
+        }
+    }
+
+    /// The pane adjacent to `pane` in `direction`: climb to the nearest
+    /// ancestor split oriented along the requested axis and take the
+    /// adjacent subtree's entry pane. `None` when no such ancestor exists
+    /// on that side — the layout's far edge — or the pane is unknown.
+    pub fn neighbor(&self, pane: Id, direction: Direction) -> Option<Id> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Split {
+                vertical,
+                first,
+                second,
+                ..
+            } => {
+                let axis_matches = match direction {
+                    Direction::Left | Direction::Right => *vertical,
+                    Direction::Up | Direction::Down => !*vertical,
+                };
+                let crosses_forward = matches!(direction, Direction::Right | Direction::Down);
+                if first.has_pane(pane) {
+                    first.neighbor(pane, direction).or_else(|| {
+                        if axis_matches && crosses_forward {
+                            second.entry()
+                        } else {
+                            None
+                        }
+                    })
+                } else if second.has_pane(pane) {
+                    second.neighbor(pane, direction).or_else(|| {
+                        if axis_matches && !crosses_forward {
+                            first.entry()
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// The next pane in reading order, wrapping past the last.
+    pub fn cyclic_next(&self, pane: Id) -> Option<Id> {
+        self.cyclic_step(pane, 1)
+    }
+
+    /// The previous pane in reading order, wrapping past the first.
+    pub fn cyclic_previous(&self, pane: Id) -> Option<Id> {
+        self.cyclic_step(pane, -1)
+    }
+
+    fn cyclic_step(&self, pane: Id, step: isize) -> Option<Id> {
+        let panes = self.panes();
+        let index = panes.iter().position(|p| p.id == pane)?;
+        let count = panes.len() as isize;
+        let next = ((index as isize + step).rem_euclid(count)) as usize;
+        Some(panes[next].id)
+    }
+
+    /// Exchange the two child subtrees of `pane`'s parent split wholesale:
+    /// each side keeps its internal splits, tabs, tab order and active tab.
+    /// `false` when the pane has no parent split (single-pane window, or an
+    /// unknown pane).
+    pub fn swap_sibling(&mut self, pane: Id) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Split { first, second, .. } => {
+                let pane_leaf =
+                    |layout: &Box<Layout>| matches!(**layout, Self::Leaf(ref p) if p.id == pane);
+                if pane_leaf(first) || pane_leaf(second) {
+                    std::mem::swap(first, second);
+                    return true;
+                }
+                if first.has_pane(pane) {
+                    first.swap_sibling(pane)
+                } else if second.has_pane(pane) {
+                    second.swap_sibling(pane)
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Set every split's ratio to the share implied by its sides' leaf
+    /// counts, so every pane ends with equal area. Idempotent.
+    pub fn equalize(&mut self) {
+        match self {
+            Self::Leaf(_) => {}
+            Self::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                let first_leaves = first.leaf_count() as f32;
+                let second_leaves = second.leaf_count() as f32;
+                *ratio = first_leaves / (first_leaves + second_leaves);
+                first.equalize();
+                second.equalize();
+            }
+        }
+    }
+}
+
 /// Clamp a raw tab insertion slot (`0..=tab_count`) so pinned tabs stay in
 /// `0..=pinned_count` and unpinned tabs stay in `pinned_count..=tab_count`.
 pub fn clamp_tab_insertion_index(
@@ -178,6 +314,135 @@ pub fn clamp_tab_insertion_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `(1, 2)` side by side, `2` split above `3`: reading order 1, 3, 2.
+    ///
+    /// ```text
+    /// root(v): first=(1)      second=h(3,2)
+    /// ```
+    fn nested() -> Layout {
+        let mut tree = Layout::single(1, 10);
+        tree.split(1, 100, Layout::single(2, 20), true, false);
+        tree.split(2, 101, Layout::single(3, 30), false, true);
+        tree
+    }
+
+    #[test]
+    fn directional_neighbor_crosses_both_orientations_at_the_nearest_ancestor() {
+        let tree = nested();
+        // Reading order [1, 3, 2]: pane 3 sits atop pane 2 in the right
+        // column, which sits right of pane 1.
+        // Right from 1 crosses the root vertical split into the column's
+        // entry pane (3, top of the right column).
+        assert_eq!(tree.neighbor(1, Direction::Right), Some(3));
+        // Left from 3 climbs past its own horizontal split (wrong axis) to
+        // the root vertical split and enters subtree 1.
+        assert_eq!(tree.neighbor(3, Direction::Left), Some(1));
+        // Left from 2 likewise reaches 1.
+        assert_eq!(tree.neighbor(2, Direction::Left), Some(1));
+        // Down from 3 crosses its own horizontal split; Up from 2 too.
+        assert_eq!(tree.neighbor(3, Direction::Down), Some(2));
+        assert_eq!(tree.neighbor(2, Direction::Up), Some(3));
+        // 3 is already the column's top, 2 its bottom, and the column is
+        // the rightmost subtree: those directions are far edges.
+        assert_eq!(tree.neighbor(3, Direction::Up), None);
+        assert_eq!(tree.neighbor(2, Direction::Down), None);
+        assert_eq!(tree.neighbor(1, Direction::Left), None);
+        assert_eq!(tree.neighbor(3, Direction::Right), None);
+        assert_eq!(tree.neighbor(2, Direction::Right), None);
+        // Single-pane layout: every direction is a far edge.
+        let single = Layout::single(7, 70);
+        assert_eq!(single.neighbor(7, Direction::Right), None);
+        assert_eq!(single.neighbor(7, Direction::Up), None);
+    }
+
+    #[test]
+    fn cyclic_order_wraps_both_ways_in_reading_order() {
+        let tree = nested();
+        assert_eq!(
+            tree.panes().iter().map(|p| p.id).collect::<Vec<_>>(),
+            [1, 3, 2]
+        );
+        assert_eq!(tree.cyclic_next(1), Some(3));
+        assert_eq!(tree.cyclic_next(3), Some(2));
+        assert_eq!(tree.cyclic_next(2), Some(1)); // wraps past the last
+        assert_eq!(tree.cyclic_previous(1), Some(2)); // wraps past the first
+        assert_eq!(tree.cyclic_previous(3), Some(1));
+        assert_eq!(tree.cyclic_previous(2), Some(3));
+        // A single pane cycles to itself.
+        let single = Layout::single(7, 70);
+        assert_eq!(single.cyclic_next(7), Some(7));
+        assert_eq!(single.cyclic_previous(7), Some(7));
+    }
+
+    #[test]
+    fn sibling_swap_exchanges_whole_subtrees_and_reports_no_sibling() {
+        // Root: [1 | column(3 over 2)]; swapping 3 exchanges 3 and 2 inside
+        // their own parent split, flipping the column to (2 over 3).
+        let mut tree = nested();
+        assert!(tree.swap_sibling(3));
+        assert_eq!(
+            tree.panes().iter().map(|p| p.id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        // Each side keeps its tabs and active tab.
+        assert_eq!(tree.pane(2).tabs, [20]);
+        assert_eq!(tree.pane(3).tabs, [30]);
+        assert_eq!(tree.pane(2).active, 20);
+
+        // Swapping 1 exchanges the leaf with the entire column at once —
+        // the root split is 1's parent split.
+        let mut tree = nested();
+        assert!(tree.swap_sibling(1));
+        assert_eq!(
+            tree.panes().iter().map(|p| p.id).collect::<Vec<_>>(),
+            [3, 2, 1]
+        );
+        // The column kept its internal shape through the swap.
+        assert_eq!(tree.neighbor(2, Direction::Up), Some(3));
+
+        // Single-pane and unknown panes have no sibling.
+        let mut single = Layout::single(7, 70);
+        assert!(!single.swap_sibling(7));
+        let mut tree = nested();
+        assert!(!tree.swap_sibling(99));
+    }
+
+    #[test]
+    fn equalize_weights_by_leaf_counts_and_is_idempotent() {
+        let mut tree = nested();
+        tree.resize(100, 0.8);
+        tree.resize(101, 0.7);
+        tree.equalize();
+        // Root: 1 leaf over 2 leaves -> one third.
+        let root_ratio = match &tree {
+            Layout::Split { id: 100, ratio, .. } => *ratio,
+            _ => panic!("root split missing"),
+        };
+        assert!((root_ratio - 1.0 / 3.0).abs() < 1e-6);
+        // The right column: 3 over 2 -> one half.
+        let Some(Layout::Split { ratio, .. }) = tree.node(101) else {
+            panic!("column split missing")
+        };
+        let column_ratio = *ratio;
+        assert!((column_ratio - 0.5).abs() < 1e-6);
+        // Idempotent: a second pass changes nothing.
+        let before = tree.clone();
+        tree.equalize();
+        assert_eq!(tree, before);
+
+        // A plain two-pane split lands at one half.
+        let mut two = Layout::single(1, 10);
+        two.split(1, 100, Layout::single(2, 20), true, false);
+        two.resize(100, 0.9);
+        two.equalize();
+        assert!(matches!(&two, Layout::Split { ratio, .. } if (ratio - 0.5).abs() < 1e-6));
+
+        // A single pane has nothing to equalize.
+        let mut single = Layout::single(7, 70);
+        single.equalize();
+        assert!(matches!(single, Layout::Leaf(_)));
+    }
 
     #[test]
     fn nested_reorder_and_collapse() {
