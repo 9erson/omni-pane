@@ -589,6 +589,27 @@ impl Workspace {
         }
     }
 
+    /// Every open editor view of this document, regardless of which pane
+    /// or split hosts it — the one document-view scan in the codebase.
+    pub(super) fn editor_views_of(&self, doc: Id) -> Vec<Entity<InputState>> {
+        self.views
+            .iter()
+            .filter_map(|(&id, view)| {
+                if self
+                    .state
+                    .tabs
+                    .get(&id)
+                    .is_some_and(|tab| tab.resource == Resource::Editor(doc))
+                {
+                    if let View::Editor(input) = view {
+                        return Some(input.clone());
+                    }
+                }
+                None
+            })
+            .collect()
+    }
+
     pub(super) fn path(&self, id: Id) -> Option<&PathBuf> {
         match &self.state.tabs[&id].resource {
             Resource::Editor(d) => self.state.docs[d].path.as_ref(),
