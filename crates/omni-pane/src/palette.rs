@@ -1,9 +1,5 @@
-//! Palette model: query state, mode enum, fuzzy matching and keyboard
-//! semantics as GPUI-free logic. Not wired into the app yet — the
-//! dispatcher's existing string-prefix implementation keeps running until
-//! the migrate slices land; this module is the expand step whose model the
-//! dispatcher will adopt. Items are deliberately constructed ahead of
-//! wiring, so unused warnings are silenced at the module boundary.
+//! Palette model and overlay: query state, mode enum, fuzzy matching,
+//! keyboard semantics (`set_query`/`handle_key`), and overlay rendering.
 
 use std::path::PathBuf;
 
@@ -679,7 +675,11 @@ pub(crate) fn render_overlay_palette(
         .w(px(400.))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
             let key = event.keystroke.key.as_str();
-            let count = this.palette_matches(cx).len();
+            let count = if matches!(key, "up" | "down") {
+                this.palette_matches(cx).len()
+            } else {
+                0
+            };
             let outcome = match &mut this.overlay {
                 Some(crate::commands::Overlay::Palette { palette, .. }) => {
                     palette.handle_key(key, count)

@@ -1,12 +1,12 @@
-//! GPUI-free scan engine behind "Find & Replace Across Roots".
+//! Scan/replace engine and `FindRootsPanel` overlay behind "Find & Replace Across Roots".
 //!
 //! Walks the workspace's explorer roots under the same constraints as the
 //! file finder (entry and file caps, `.git`/`node_modules`/`target` skip
 //! list), extracts text through [`omni_core::read_text`] so exactly the
 //! files the editor can open are searched, prefers live buffer text over
-//! disk text, and returns capped, path-ordered line matches. The later
-//! panel slice runs [`scan_roots`] on the background executor; this module
-//! holds no GPUI types.
+//! disk text, and returns capped, path-ordered line matches. The scan/replace
+//! engine functions are pure and GPUI-free; [`FindRootsPanel`] owns the
+//! overlay state, background scan dispatch, Replace All staging, and render.
 
 use std::collections::HashMap;
 use std::fs;
