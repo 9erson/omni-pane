@@ -177,9 +177,7 @@ impl Workspace {
                 return;
             }
             buffer.apply_edit(text.clone());
-            if let Some(tab) = this.state.tabs.get_mut(&tab) {
-                tab.preview = false;
-            }
+            this.state.promote_tab(tab);
             let others: Vec<_> = this
                 .views
                 .iter()
@@ -226,11 +224,7 @@ impl Workspace {
             return false;
         }
         buffer.apply_edit(text.clone());
-        for t in self.state.tabs.values_mut() {
-            if t.resource == Resource::Editor(doc) {
-                t.preview = false;
-            }
-        }
+        self.state.promote_document(doc);
         let views: Vec<_> = self
             .views
             .iter()

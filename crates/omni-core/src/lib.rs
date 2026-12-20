@@ -377,6 +377,49 @@ impl Session {
         true
     }
 
+    /// Pin-aware sorting within every pane: pinned tabs first (stable),
+    /// and at most one preview tab per pane — later previews demoted to
+    /// permanent.
+    pub fn sort_tabs_pin_aware(&mut self) {
+        let ids: Vec<Id> = self.layout.panes().iter().map(|p| p.id).collect();
+        for pane in ids {
+            let p = self.layout.pane_mut(pane);
+            p.tabs
+                .sort_by_key(|id| !self.tabs.get(id).is_some_and(|t| t.pinned));
+            let mut preview = false;
+            for id in &mut p.tabs {
+                let tab = self.tabs.get_mut(id).unwrap();
+                if preview && tab.preview {
+                    tab.preview = false;
+                }
+                preview |= tab.preview;
+            }
+        }
+    }
+
+    /// Promote a tab to permanent (clears the preview flag).
+    pub fn promote_tab(&mut self, id: Id) {
+        if let Some(tab) = self.tabs.get_mut(&id)
+            && tab.preview
+        {
+            tab.preview = false;
+        }
+    }
+
+    /// Promote every tab viewing `doc` at once (the editor's edit-time
+    /// promotion makes an edited document permanent in every pane showing
+    /// it). Returns the promoted tab ids.
+    pub fn promote_document(&mut self, doc: Id) -> Vec<Id> {
+        let mut promoted = Vec::new();
+        for (id, tab) in self.tabs.iter_mut() {
+            if tab.resource == Resource::Editor(doc) && tab.preview {
+                tab.preview = false;
+                promoted.push(*id);
+            }
+        }
+        promoted
+    }
+
     /// Split `pane` in a direction, placing a new pane on the chosen side
     /// containing `tab`, and make the new pane active. Allocates the pane
     /// and divider ids. For a move-split the tab is removed from its old
@@ -1348,5 +1391,75 @@ mod move_tests {
         let tabs = s.layout.pane(1).tabs.clone();
         assert_eq!(tabs, vec![tp, t2], "pinned stays ahead of unpinned");
         let _ = t2;
+    }
+}
+
+#[cfg(test)]
+mod pin_promote_tests {
+    use super::*;
+
+    fn pane_ids(s: &Session) -> Vec<Vec<Id>> {
+        s.layout.panes().iter().map(|p| p.tabs.clone()).collect()
+    }
+
+    #[test]
+    fn sorting_puts_pinned_first_and_demotes_extra_previews() {
+        let mut s = Session::default();
+        let mut order = Vec::new();
+        for (pinned, preview) in [(false, false), (true, false), (false, true), (true, true)] {
+            let doc = s.create_document(PathBuf::from("/tmp"));
+            let id = s.alloc();
+            s.tabs.insert(
+                id,
+                Tab {
+                    resource: Resource::Editor(doc),
+                    pinned,
+                    preview,
+                },
+            );
+            order.push(id);
+        }
+        s.layout.pane_mut(1).tabs = order.clone();
+        s.sort_tabs_pin_aware();
+        let tabs = pane_ids(&s)[0].clone();
+        // Pinned first (stable), and only the first preview survives.
+        let pinned_pos = tabs
+            .iter()
+            .position(|id| s.tabs[id].pinned)
+            .expect("pinned tabs exist");
+        assert!(
+            tabs[..pinned_pos].iter().all(|id| !s.tabs[id].pinned),
+            "pinned tabs lead the strip"
+        );
+        let previews = tabs.iter().filter(|id| s.tabs[id].preview).count();
+        assert_eq!(previews, 1, "at most one preview per pane");
+    }
+
+    #[test]
+    fn promote_tab_clears_the_preview_flag() {
+        let mut s = Session::default();
+        let (preview, _) = s.append_to_active(Resource::Editor(11), true);
+        assert!(s.tabs[&preview].preview);
+        s.promote_tab(preview);
+        assert!(!s.tabs[&preview].preview);
+    }
+
+    #[test]
+    fn editing_promotes_every_view_of_the_document_across_panes() {
+        let mut s = Session::default();
+        let doc = s.create_document(PathBuf::from("/tmp/shared.txt"));
+        let (t1, _) = s.append_to_active(Resource::Editor(doc), true);
+        s.split_pane(s.active, t1, false, false);
+        // The split moved t1 into the new pane; open a second view of the
+        // same doc in the first pane as a preview.
+        let t2 = s.insert_tab(Resource::Editor(doc), true);
+        s.layout.pane_mut(1).tabs.push(t2);
+        let promoted = s.promote_document(doc);
+        assert_eq!(promoted.len(), 2, "both views of the doc promote");
+        assert!(
+            s.tabs
+                .values()
+                .all(|t| t.resource != Resource::Editor(doc) || !t.preview)
+        );
     }
 }
