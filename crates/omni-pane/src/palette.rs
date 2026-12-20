@@ -1,0 +1,224 @@
+//! Palette model: query state, mode enum, fuzzy matching and keyboard
+//! semantics as GPUI-free logic. Not wired into the app yet — the
+//! dispatcher's existing string-prefix implementation keeps running until
+//! the migrate slices land; this module is the expand step whose model the
+//! dispatcher will adopt.
+
+/// The palette's mode. Prefix characters (`@`, `:`, `/`) switch modes at
+/// the parse seam; MoveToPane is seeded by the Move Tab command and Files
+/// by Find Workspace File.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PaletteMode {
+    #[default]
+    Commands,
+    MoveToPane,
+    Tabs,
+    Lines,
+    Files,
+}
+
+/// The keyboard outcome of one keystroke in the palette, decided by the
+/// model and applied by the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// Nothing to do.
+    None,
+    /// Move the selection up or down by the given signed step (wraps
+    /// modulo the visible match count).
+    Move(i32),
+    /// Execute the selected entry (Enter).
+    Execute,
+    /// In MoveToPane: clear the query and return to Commands mode.
+    ClearQuery,
+    /// Otherwise close the palette.
+    Close,
+}
+
+/// The palette model: query text, selection index and mode.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Palette {
+    pub query: String,
+    pub selected: usize,
+    pub mode: PaletteMode,
+}
+
+/// The single case-insensitive subsequence fuzzy matcher: every query
+/// character must appear in the name in order.
+pub fn fuzzy_matches(name: &str, query: &str) -> bool {
+    let lower = name.to_lowercase();
+    let mut chars = lower.chars();
+    query.to_lowercase().chars().all(|c| chars.any(|n| n == c))
+}
+
+impl Palette {
+    /// Open a fresh palette in the given mode; Commands is the default.
+    pub fn open(mode: PaletteMode) -> Self {
+        Self {
+            query: String::new(),
+            selected: 0,
+            mode,
+        }
+    }
+
+    /// Seed the query text (e.g. the "move to pane " prompt or the `/`
+    /// pre-seed of Find Workspace File) and reset to that mode's start.
+    pub fn seed(&mut self, mode: PaletteMode, query: &str) {
+        self.mode = mode;
+        self.query = query.to_owned();
+        self.selected = 0;
+    }
+
+    /// Parse one typed character at the seam: a mode prefix switches the
+    /// mode and clears the query; anything else (including further prefix
+    /// characters mid-query) extends the query text.
+    pub fn type_char(&mut self, c: char) {
+        if self.query.is_empty()
+            && self.mode == PaletteMode::Commands
+            && matches!(c, '@' | ':' | '/')
+        {
+            self.mode = match c {
+                '@' => PaletteMode::Tabs,
+                ':' => PaletteMode::Lines,
+                _ => PaletteMode::Files,
+            };
+            return;
+        }
+        self.query.push(c);
+    }
+
+    /// Backspace: pop the last query character; popping a mode prefix
+    /// returns to Commands mode with an empty query.
+    pub fn backspace(&mut self) {
+        if let Some(c) = self.query.pop() {
+            if self.query.is_empty()
+                && matches!(c, '@' | ':' | '/')
+                && self.mode != PaletteMode::Commands
+            {
+                self.mode = PaletteMode::Commands;
+            }
+        }
+        self.selected = 0;
+    }
+
+    /// The keyboard semantics for one keystroke key name.
+    pub fn key(&mut self, key: &str, match_count: usize) -> KeyOutcome {
+        match key {
+            "escape" => {
+                if self.mode == PaletteMode::MoveToPane && !self.query.is_empty() {
+                    self.query.clear();
+                    self.mode = PaletteMode::Commands;
+                    self.selected = 0;
+                    KeyOutcome::ClearQuery
+                } else {
+                    KeyOutcome::Close
+                }
+            }
+            "up" => {
+                if match_count > 0 {
+                    self.selected = (self.selected + match_count - 1) % match_count;
+                    KeyOutcome::Move(-1)
+                } else {
+                    KeyOutcome::None
+                }
+            }
+            "down" => {
+                if match_count > 0 {
+                    self.selected = (self.selected + 1) % match_count;
+                    KeyOutcome::Move(1)
+                } else {
+                    KeyOutcome::None
+                }
+            }
+            "enter" => KeyOutcome::Execute,
+            _ => KeyOutcome::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_in_each_mode() {
+        assert_eq!(
+            Palette::open(PaletteMode::Commands).mode,
+            PaletteMode::Commands
+        );
+        assert_eq!(Palette::open(PaletteMode::Files).mode, PaletteMode::Files);
+        let mut p = Palette::default();
+        p.seed(PaletteMode::MoveToPane, "move to pane ");
+        assert_eq!(p.mode, PaletteMode::MoveToPane);
+        assert_eq!(p.query, "move to pane ");
+        let mut p = Palette::default();
+        p.seed(PaletteMode::Files, "/");
+        assert_eq!(p.mode, PaletteMode::Files);
+        assert_eq!(p.query, "/");
+    }
+
+    #[test]
+    fn typing_a_mode_character_switches_modes() {
+        let mut p = Palette::open(PaletteMode::Commands);
+        p.type_char('@');
+        assert_eq!(p.mode, PaletteMode::Tabs);
+        assert_eq!(p.query, "");
+        p.type_char('a');
+        assert_eq!(p.mode, PaletteMode::Tabs);
+        assert_eq!(p.query, "a");
+        // A prefix character mid-query is an ordinary character.
+        p.type_char('@');
+        assert_eq!(p.mode, PaletteMode::Tabs);
+        assert_eq!(p.query, "a@");
+    }
+
+    #[test]
+    fn esc_in_move_to_pane_clears_query_and_returns_to_commands() {
+        let mut p = Palette::open(PaletteMode::Commands);
+        p.seed(PaletteMode::MoveToPane, "move to pane ");
+        p.query.push_str("pane 2");
+        assert_eq!(
+            p.key("escape", 3),
+            KeyOutcome::ClearQuery,
+            "Esc in MoveToPane clears the query"
+        );
+        assert_eq!(p.mode, PaletteMode::Commands);
+        assert_eq!(p.query, "");
+    }
+
+    #[test]
+    fn esc_otherwise_closes() {
+        let mut p = Palette::open(PaletteMode::Commands);
+        p.query.push_str("zoom");
+        assert_eq!(p.key("escape", 2), KeyOutcome::Close);
+    }
+
+    #[test]
+    fn fuzzy_matching_is_case_insensitive_subsequence() {
+        assert!(fuzzy_matches("Zoom to Fit", "zoomfit"));
+        assert!(fuzzy_matches("Zoom to Fit", "ZTF"));
+        assert!(fuzzy_matches("Find & Replace Across Roots", "findroots"));
+        assert!(!fuzzy_matches("Zoom to Fit", "fitz"), "order must hold");
+        assert!(!fuzzy_matches("Zoom to Fit", "qx"));
+        // Order preserved: subsequence, not substring.
+        assert!(fuzzy_matches("Pan Image Up", "piup"));
+    }
+
+    #[test]
+    fn up_and_down_wrap_modulo_the_match_count() {
+        let mut p = Palette::open(PaletteMode::Commands);
+        p.selected = 0;
+        assert_eq!(p.key("up", 3), KeyOutcome::Move(-1));
+        assert_eq!(p.selected, 2, "up from 0 wraps to the last row");
+        p.selected = 2;
+        assert_eq!(p.key("down", 3), KeyOutcome::Move(1));
+        assert_eq!(p.selected, 0, "down from the last row wraps to the first");
+        // Zero visible matches: no movement.
+        assert_eq!(p.key("down", 0), KeyOutcome::None);
+    }
+
+    #[test]
+    fn enter_executes() {
+        let mut p = Palette::open(PaletteMode::Commands);
+        assert_eq!(p.key("enter", 5), KeyOutcome::Execute);
+    }
+}
