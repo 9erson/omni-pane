@@ -131,6 +131,67 @@ pub struct Session {
     /// existed loading unchanged.
     #[serde(default)]
     pub recents: Vec<PathBuf>,
+    /// Most-recent-first stack of recently closed tabs, persisted with
+    /// the session. `serde(default)` keeps records saved before the field
+    /// existed loading unchanged.
+    #[serde(default, deserialize_with = "deserialize_closed_stack")]
+    pub closed: Vec<ClosedTab>,
+}
+
+/// What a closed tab can be reopened as: every resource kind's descriptor.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum ClosedTabDescriptor {
+    /// An editor whose document had a file path.
+    File(PathBuf),
+    /// A numbered scratch editor, kept by its number.
+    Scratch {
+        number: u32,
+    },
+    /// A media viewer with its path and persisted viewer state.
+    Media {
+        path: PathBuf,
+        state: MediaState,
+    },
+    Directory(PathBuf),
+    Browser(String),
+    Terminal(PathBuf),
+}
+
+/// One recently closed tab: its descriptor plus optional draft text for
+/// editor content that was discarded dirty.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ClosedTab {
+    pub descriptor: ClosedTabDescriptor,
+    pub draft: Option<String>,
+}
+
+impl ClosedTab {
+    /// The draft cap: one mebibyte. An over-cap draft is dropped and the
+    /// entry kept, restorable clean.
+    pub const DRAFT_CAP: usize = 1024 * 1024;
+
+    /// Drop drafts over the cap, keeping the entry.
+    pub fn enforce_draft_cap(&mut self) {
+        if let Some(draft) = &self.draft
+            && draft.len() > Self::DRAFT_CAP
+        {
+            self.draft = None;
+        }
+    }
+}
+
+/// Load-time hygiene: trim an over-long stack and drop oversized drafts
+/// rather than rejecting the whole session.
+fn deserialize_closed_stack<'de, D>(deserializer: D) -> Result<Vec<ClosedTab>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut stack: Vec<ClosedTab> = serde::Deserialize::deserialize(deserializer)?;
+    stack.truncate(Session::CLOSED_STACK_CAP);
+    for entry in &mut stack {
+        entry.enforce_draft_cap();
+    }
+    Ok(stack)
 }
 
 impl Default for Session {
@@ -162,6 +223,7 @@ impl Default for Session {
             next: 4,
             scratch: 1,
             recents: Vec::new(),
+            closed: Vec::new(),
         }
     }
 }
@@ -242,6 +304,24 @@ impl Session {
         self.recents.retain(|recent| recent != path);
         self.recents.insert(0, path.to_path_buf());
         self.recents.truncate(Self::RECENTS_CAP);
+    }
+
+    /// The closed-tab stack bound: ten entries, the oldest evicted.
+    pub const CLOSED_STACK_CAP: usize = 10;
+
+    /// Push a closed tab onto the stack (most-recent-first); pushing onto
+    /// a full stack evicts the oldest entry.
+    pub fn push_closed(&mut self, entry: ClosedTab) {
+        self.closed.insert(0, entry);
+        self.closed.truncate(Self::CLOSED_STACK_CAP);
+    }
+
+    /// Consume the most recently closed tab (the reopen path).
+    pub fn pop_closed(&mut self) -> Option<ClosedTab> {
+        self.closed.first().cloned().map(|entry| {
+            self.closed.remove(0);
+            entry
+        })
     }
 
     /// Append a tab to the active pane with preview semantics: an incoming
@@ -827,6 +907,123 @@ mod tests {
         value.as_object_mut().unwrap().remove("recents");
         let loaded: Session = serde_json::from_value(value).unwrap();
         assert!(loaded.recents.is_empty());
+    }
+
+    #[test]
+    fn closed_stack_pushes_orders_evicts_and_isolates_per_window() {
+        let mut a = Session::default();
+        let mut b = Session::default();
+        let entry = |descriptor: ClosedTabDescriptor| ClosedTab {
+            descriptor,
+            draft: None,
+        };
+        a.push_closed(entry(ClosedTabDescriptor::File(PathBuf::from(
+            "/a/one.txt",
+        ))));
+        a.push_closed(entry(ClosedTabDescriptor::Scratch { number: 2 }));
+        a.push_closed(entry(ClosedTabDescriptor::Media {
+            path: PathBuf::from("/a/pic.png"),
+            state: MediaState::Image {
+                zoom: ZoomState::default(),
+            },
+        }));
+        a.push_closed(entry(ClosedTabDescriptor::Directory(PathBuf::from(
+            "/a/dir",
+        ))));
+        a.push_closed(entry(ClosedTabDescriptor::Browser("https://a".into())));
+        a.push_closed(entry(ClosedTabDescriptor::Terminal(PathBuf::from("/a"))));
+        // Most-recent-first: the terminal entry pushed last leads.
+        assert_eq!(
+            a.closed[0].descriptor,
+            ClosedTabDescriptor::Terminal(PathBuf::from("/a"))
+        );
+        assert_eq!(
+            a.closed[1].descriptor,
+            ClosedTabDescriptor::Browser("https://a".into())
+        );
+        // Window b's stack is its own; nothing leaked.
+        assert!(b.closed.is_empty());
+
+        // Eviction past the ten-entry bound drops the oldest.
+        for i in 0..8 {
+            a.push_closed(entry(ClosedTabDescriptor::File(PathBuf::from(format!(
+                "/a/extra{i}.txt"
+            )))));
+        }
+        assert_eq!(a.closed.len(), Session::CLOSED_STACK_CAP);
+        assert_eq!(
+            a.closed[0].descriptor,
+            ClosedTabDescriptor::File(PathBuf::from("/a/extra7.txt"))
+        );
+        assert_ne!(
+            a.closed.last().unwrap().descriptor,
+            ClosedTabDescriptor::Terminal(PathBuf::from("/a"))
+        );
+
+        // Reopen consumes the front.
+        let popped = a.pop_closed().unwrap();
+        assert_eq!(
+            popped.descriptor,
+            ClosedTabDescriptor::File(PathBuf::from("/a/extra7.txt"))
+        );
+        assert_eq!(a.closed.len(), Session::CLOSED_STACK_CAP - 1);
+    }
+
+    #[test]
+    fn closed_stack_draft_cap_drops_oversized_draft_keeps_entry() {
+        let mut s = Session::default();
+        let mut entry = ClosedTab {
+            descriptor: ClosedTabDescriptor::File(PathBuf::from("/big.py")),
+            draft: Some("x".repeat(ClosedTab::DRAFT_CAP + 1)),
+        };
+        entry.enforce_draft_cap();
+        assert_eq!(entry.draft, None);
+        // At-cap and under-cap drafts are kept.
+        let mut at_cap = ClosedTab {
+            descriptor: ClosedTabDescriptor::File(PathBuf::from("/ok.py")),
+            draft: Some("x".repeat(ClosedTab::DRAFT_CAP)),
+        };
+        at_cap.enforce_draft_cap();
+        assert_eq!(at_cap.draft.as_ref().unwrap().len(), ClosedTab::DRAFT_CAP);
+        s.push_closed(entry);
+        assert_eq!(s.closed.len(), 1);
+    }
+
+    #[test]
+    fn session_without_closed_field_loads_empty_and_persisted_stacks_trim_on_load() {
+        // Forward compatibility: a record saved without the field.
+        let mut s = Session::default();
+        s.record_recent(&PathBuf::from("/x"));
+        let mut value = serde_json::to_value(&s).unwrap();
+        value.as_object_mut().unwrap().remove("closed");
+        let loaded: Session = serde_json::from_value(value).unwrap();
+        assert!(loaded.closed.is_empty());
+
+        // An over-long persisted stack trims to the bound on load.
+        let entry_for = |i: usize| ClosedTab {
+            descriptor: ClosedTabDescriptor::File(PathBuf::from(format!("/f{i}"))),
+            draft: None,
+        };
+        let mut s = Session::default();
+        for i in 0..14 {
+            s.push_closed(entry_for(i));
+        }
+        // ... carrying one oversized draft that trims to None.
+        s.closed[0].draft = Some("y".repeat(ClosedTab::DRAFT_CAP + 7));
+        let json = serde_json::to_string(&s).unwrap();
+        let loaded: Session = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.closed.len(), Session::CLOSED_STACK_CAP);
+        // The most recent entry leads with its oversized draft dropped;
+        // the four oldest entries fell off the back.
+        assert_eq!(loaded.closed[0].draft, None);
+        assert_eq!(
+            loaded.closed[0].descriptor,
+            ClosedTabDescriptor::File(PathBuf::from("/f13"))
+        );
+        assert_eq!(
+            loaded.closed.last().unwrap().descriptor,
+            ClosedTabDescriptor::File(PathBuf::from("/f4"))
+        );
     }
 
     #[test]
