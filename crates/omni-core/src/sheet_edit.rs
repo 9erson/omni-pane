@@ -19,12 +19,27 @@ struct UndoEntry {
 }
 
 /// Editable overlays stored on top of an immutable baseline sheet snapshot.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetEdits {
+    baselines: BTreeMap<(usize, CellCoord), String>,
     overrides: BTreeMap<(usize, CellCoord), String>,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
-    dirty: bool,
+    /// Signed edit distance from the last saved state (`Some(0)` = clean,
+    /// `None` = diverged after editing behind a saved state).
+    dirty_steps: Option<isize>,
+}
+
+impl Default for SheetEdits {
+    fn default() -> Self {
+        Self {
+            baselines: BTreeMap::new(),
+            overrides: BTreeMap::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            dirty_steps: Some(0),
+        }
+    }
 }
 
 impl SheetEdits {
@@ -33,18 +48,19 @@ impl SheetEdits {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty_steps != Some(0)
     }
 
     pub fn clear_dirty(&mut self) {
-        self.dirty = false;
+        self.dirty_steps = Some(0);
     }
 
     pub fn reset(&mut self) {
+        self.baselines.clear();
         self.overrides.clear();
         self.undo.clear();
         self.redo.clear();
-        self.dirty = false;
+        self.dirty_steps = Some(0);
     }
 
     /// Look up the effective cell value: edited override if present, otherwise `baseline`.
@@ -71,10 +87,14 @@ impl SheetEdits {
         new_value: String,
     ) -> bool {
         let coord = CellCoord { row, col };
+        let key = (sheet, coord);
         let current = self.cell_value(sheet, row, col, baseline).to_owned();
         if current == new_value {
             return false;
         }
+        self.baselines
+            .entry(key)
+            .or_insert_with(|| baseline.to_owned());
         self.undo.push(UndoEntry {
             sheet,
             coord,
@@ -82,11 +102,11 @@ impl SheetEdits {
         });
         self.redo.clear();
         if new_value == baseline {
-            self.overrides.remove(&(sheet, coord));
+            self.overrides.remove(&key);
         } else {
-            self.overrides.insert((sheet, coord), new_value);
+            self.overrides.insert(key, new_value);
         }
-        self.dirty = true;
+        self.dirty_steps = self.dirty_steps.filter(|&n| n >= 0).map(|n| n + 1);
         true
     }
 
@@ -98,18 +118,36 @@ impl SheetEdits {
         !self.redo.is_empty()
     }
 
+    fn apply_value(&mut self, key: (usize, CellCoord), value: String) -> String {
+        let baseline = self
+            .baselines
+            .get(&key)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let current = self
+            .overrides
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| baseline.to_owned());
+        if value == baseline {
+            self.overrides.remove(&key);
+        } else {
+            self.overrides.insert(key, value);
+        }
+        current
+    }
+
     /// Undo the most recent cell edit. Returns the reverted coordinate if any.
     pub fn undo(&mut self) -> Option<(usize, CellCoord, String)> {
         let entry = self.undo.pop()?;
         let key = (entry.sheet, entry.coord);
-        let current = self.overrides.get(&key).cloned().unwrap_or_default();
+        let current = self.apply_value(key, entry.previous.clone());
         self.redo.push(UndoEntry {
             sheet: entry.sheet,
             coord: entry.coord,
             previous: current,
         });
-        self.overrides.insert(key, entry.previous.clone());
-        self.dirty = true;
+        self.dirty_steps = self.dirty_steps.map(|n| n - 1);
         Some((entry.sheet, entry.coord, entry.previous))
     }
 
@@ -117,14 +155,13 @@ impl SheetEdits {
     pub fn redo(&mut self) -> Option<(usize, CellCoord, String)> {
         let entry = self.redo.pop()?;
         let key = (entry.sheet, entry.coord);
-        let current = self.overrides.get(&key).cloned().unwrap_or_default();
+        let current = self.apply_value(key, entry.previous.clone());
         self.undo.push(UndoEntry {
             sheet: entry.sheet,
             coord: entry.coord,
             previous: current,
         });
-        self.overrides.insert(key, entry.previous.clone());
-        self.dirty = true;
+        self.dirty_steps = self.dirty_steps.map(|n| n + 1);
         Some((entry.sheet, entry.coord, entry.previous))
     }
 
@@ -202,6 +239,68 @@ mod tests {
 
         edits.clear_dirty();
         assert!(!edits.is_dirty());
+    }
+
+    #[test]
+    fn undo_and_redo_preserve_baseline_after_manual_revert() {
+        let mut edits = SheetEdits::new();
+        assert!(edits.set_cell(0, 0, 0, "orig", "changed".into()));
+        assert_eq!(edits.override_count(), 1);
+        assert!(edits.is_dirty());
+
+        // Manually revert to baseline removes override.
+        assert!(edits.set_cell(0, 0, 0, "orig", "orig".into()));
+        assert_eq!(edits.override_count(), 0);
+
+        // Undo brings back "changed" and remembers "orig" (not "") for redo.
+        assert_eq!(
+            edits.undo(),
+            Some((0, CellCoord { row: 0, col: 0 }, "changed".into()))
+        );
+        assert_eq!(edits.cell_value(0, 0, 0, "orig"), "changed");
+        assert_eq!(edits.override_count(), 1);
+        assert!(edits.is_dirty());
+
+        // Second undo restores baseline cleanly and clears dirty + overrides.
+        assert_eq!(
+            edits.undo(),
+            Some((0, CellCoord { row: 0, col: 0 }, "orig".into()))
+        );
+        assert_eq!(edits.override_count(), 0);
+        assert!(!edits.is_dirty());
+
+        // Redo reapplies "changed", second redo restores baseline without override.
+        assert_eq!(
+            edits.redo(),
+            Some((0, CellCoord { row: 0, col: 0 }, "changed".into()))
+        );
+        assert_eq!(edits.override_count(), 1);
+        assert_eq!(
+            edits.redo(),
+            Some((0, CellCoord { row: 0, col: 0 }, "orig".into()))
+        );
+        assert_eq!(edits.override_count(), 0);
+        assert_eq!(edits.cell_value(0, 0, 0, "orig"), "orig");
+    }
+
+    #[test]
+    fn dirty_tracks_distance_across_save_and_undo() {
+        let mut edits = SheetEdits::new();
+        assert!(edits.set_cell(0, 0, 0, "a", "b".into()));
+        edits.clear_dirty();
+        assert!(!edits.is_dirty());
+
+        assert!(edits.undo().is_some());
+        assert!(edits.is_dirty());
+
+        assert!(edits.redo().is_some());
+        assert!(!edits.is_dirty());
+
+        assert!(edits.undo().is_some());
+        assert!(edits.set_cell(0, 0, 0, "a", "c".into()));
+        assert!(edits.is_dirty());
+        assert!(edits.undo().is_some());
+        assert!(edits.is_dirty());
     }
 
     #[test]

@@ -821,6 +821,16 @@ impl AudioView {
                         })),
                     )
                     .child(
+                        btn("audio-redo", "Redo").on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(buf) = this.edit_buffer.as_mut()
+                                && buf.redo()
+                            {
+                                this.edit_status = Some("Redid edit".into());
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
                         btn("audio-save", "Save WAV")
                             .on_click(cx.listener(|this, _, _, cx| this.save_audio_edits(cx))),
                     )

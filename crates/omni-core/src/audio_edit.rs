@@ -7,13 +7,15 @@ use anyhow::{Result, bail};
 /// Interleaved `f32` PCM samples normalized to `[-1.0, 1.0]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioBuffer {
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub samples: Vec<f32>,
+    sample_rate: u32,
+    channels: u16,
+    samples: Vec<f32>,
     clipboard: Vec<f32>,
     undo_stack: Vec<Vec<f32>>,
     redo_stack: Vec<Vec<f32>>,
-    dirty: bool,
+    /// Signed edit distance from the last saved state (`Some(0)` = clean,
+    /// `None` = diverged after editing behind a saved state).
+    dirty_steps: Option<isize>,
 }
 
 impl AudioBuffer {
@@ -25,16 +27,28 @@ impl AudioBuffer {
             clipboard: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            dirty: false,
+            dirty_steps: Some(0),
         }
     }
 
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty_steps != Some(0)
     }
 
     pub fn clear_dirty(&mut self) {
-        self.dirty = false;
+        self.dirty_steps = Some(0);
     }
 
     pub fn frame_count(&self) -> usize {
@@ -62,6 +76,7 @@ impl AudioBuffer {
     fn push_undo(&mut self) {
         self.undo_stack.push(self.samples.clone());
         self.redo_stack.clear();
+        self.dirty_steps = self.dirty_steps.filter(|&n| n >= 0).map(|n| n + 1);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -78,7 +93,7 @@ impl AudioBuffer {
         };
         self.redo_stack
             .push(std::mem::replace(&mut self.samples, prev));
-        self.dirty = true;
+        self.dirty_steps = self.dirty_steps.map(|n| n - 1);
         true
     }
 
@@ -88,7 +103,7 @@ impl AudioBuffer {
         };
         self.undo_stack
             .push(std::mem::replace(&mut self.samples, next));
-        self.dirty = true;
+        self.dirty_steps = self.dirty_steps.map(|n| n + 1);
         true
     }
 
@@ -111,7 +126,6 @@ impl AudioBuffer {
         self.push_undo();
         self.clipboard = self.samples[s..e].to_vec();
         self.samples.drain(s..e);
-        self.dirty = true;
         true
     }
 
@@ -125,7 +139,6 @@ impl AudioBuffer {
         self.push_undo();
         self.samples
             .splice(idx..idx, self.clipboard.iter().copied());
-        self.dirty = true;
         true
     }
 
@@ -137,7 +150,6 @@ impl AudioBuffer {
         }
         self.push_undo();
         self.samples = self.samples[s..e].to_vec();
-        self.dirty = true;
         true
     }
 
@@ -162,7 +174,6 @@ impl AudioBuffer {
         for sample in &mut self.samples[s..e] {
             *sample = (*sample * gain).clamp(-1.0, 1.0);
         }
-        self.dirty = true;
         true
     }
 
@@ -335,5 +346,34 @@ mod tests {
         for (a, b) in orig.samples.iter().zip(decoded.samples.iter()) {
             assert!((a - b).abs() < 1e-3, "sample mismatch: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn dirty_tracks_distance_across_save_undo_and_redo() {
+        let mut buf = AudioBuffer::new(4, 0, vec![0.1, 0.2]);
+        assert_eq!(buf.channels(), 1);
+        assert!(!buf.is_dirty());
+
+        assert!(buf.cut(0, 1));
+        assert!(buf.is_dirty());
+
+        assert!(buf.undo());
+        assert!(!buf.is_dirty());
+
+        assert!(buf.redo());
+        assert!(buf.is_dirty());
+
+        buf.clear_dirty();
+        assert!(!buf.is_dirty());
+        assert!(buf.undo());
+        assert!(buf.is_dirty());
+        assert!(buf.redo());
+        assert!(!buf.is_dirty());
+
+        assert!(buf.undo());
+        assert!(buf.normalize(0, 2));
+        assert!(buf.is_dirty());
+        assert!(buf.undo());
+        assert!(buf.is_dirty());
     }
 }

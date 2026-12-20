@@ -5,10 +5,6 @@ use std::path::Path;
 /// Maximum editable file size in bytes (16 MiB). Text loading admits files up
 /// to this size inclusive; transforms skip buffers at or above it.
 pub const MAX_EDITABLE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum retained undo snapshots per document buffer.
-pub const MAX_UNDO_ENTRIES: usize = 100;
-/// Maximum retained undo bytes per document buffer (always keeping at least one entry).
-pub const MAX_UNDO_BYTES: usize = 8 * 1024 * 1024;
 
 /// Whether a buffer of `len` bytes hits the transform cap and must be skipped.
 pub fn exceeds_transform_cap(len: usize) -> bool {
@@ -291,7 +287,7 @@ mod tests {
     #[test]
     fn undo_retains_unbounded_in_session_history_and_redo() {
         let mut buffer = Buffer::new("0".into(), "0".into(), false);
-        let total = MAX_UNDO_ENTRIES + 50;
+        let total = 150;
         for i in 1..=total {
             assert!(buffer.apply_edit(i.to_string()));
         }
@@ -309,7 +305,7 @@ mod tests {
         assert_eq!(redos, total);
         assert_eq!(buffer.text(), total.to_string());
 
-        let chunk = "x".repeat(MAX_UNDO_BYTES + 10);
+        let chunk = "x".repeat(8 * 1024 * 1024 + 10);
         let mut large = Buffer::new(chunk.clone(), chunk.clone(), false);
         assert!(large.apply_edit("after-1".into()));
         assert!(large.apply_edit("after-2".into()));
