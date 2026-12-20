@@ -842,12 +842,15 @@ impl Workspace {
                 };
                 match cmd {
                     Command::ValidateJson => {
-                        self.message = Some(match omni_core::json::validate(&text) {
-                            Ok(()) => "JSON valid".to_owned(),
-                            Err((line, column)) => {
-                                format!("Invalid JSON at line {line}, column {column}")
-                            }
-                        });
+                        self.report_toast(
+                            match omni_core::json::validate(&text) {
+                                Ok(()) => "JSON valid".to_owned(),
+                                Err((line, column)) => {
+                                    format!("Invalid JSON at line {line}, column {column}")
+                                }
+                            },
+                            cx,
+                        );
                     }
                     Command::FormatJson => self.rewrite_json(
                         doc,

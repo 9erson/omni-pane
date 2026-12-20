@@ -496,9 +496,6 @@ impl Render for Workspace {
                         )
                     }),
             )
-            .when_some(self.message.clone(), |d, message| {
-                d.child(div().p_2().child(message))
-            })
             .child(self.toast_pills(cx))
             .child(self.render_overlay(w, cx))
     }
