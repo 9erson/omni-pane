@@ -1,5 +1,5 @@
 // Targeted imports (replacing the crate-root glob).
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::{Preferences, Workspace, open_window, settings_file};
 use gpui::prelude::{
@@ -15,7 +15,7 @@ use gpui_component::{
     input::{InputEvent, InputState},
     kbd::Kbd,
 };
-use omni_core::{Direction, Id, Resource, Settings, Tab};
+use omni_core::{Direction, Id, Resource, Settings};
 use serde::Deserialize;
 
 use crate::command_registry::{

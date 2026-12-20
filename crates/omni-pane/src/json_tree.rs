@@ -75,6 +75,14 @@ impl JsonTreeView {
         }
     }
 
+    pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
+        omni_core::tab_footer::TabSummary::JsonTree {
+            truncated: self.tree.as_ref().map(|t| t.truncated),
+            file_size: self.file_size,
+            has_size: self.file_size > 0 || self.error.is_none(),
+        }
+    }
+
     pub fn metadata(&self) -> Vec<(String, String)> {
         let mut rows = vec![
             ("Name".into(), name(&self.path)),

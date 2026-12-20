@@ -200,24 +200,6 @@ pub fn poll_loop<V: Watched + 'static>(window: &mut Window, cx: &mut Context<V>)
     .detach();
 }
 
-/// Human-readable byte size: GB and MB with two decimals, KB with one,
-/// raw bytes below a kilobyte.
-pub fn format_file_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.2} GB ({bytes} bytes)", b / GB)
-    } else if b >= MB {
-        format!("{:.2} MB ({bytes} bytes)", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB ({bytes} bytes)", b / KB)
-    } else {
-        format!("{bytes} bytes")
-    }
-}
-
 /// The first line of a raw error with the common error prefixes stripped.
 /// `fallback` covers empty or line-free input.
 pub fn short_error(raw: &str, fallback: &str) -> String {
@@ -237,7 +219,7 @@ pub fn short_error(raw: &str, fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::file_watch::{FileWatch, Stamp, format_file_size, short_error};
+    use crate::file_watch::{FileWatch, Stamp, short_error};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
@@ -316,19 +298,6 @@ mod tests {
         let mut moved = watch.clone();
         moved.observe(stamp(11));
         assert!(!moved.applies(&PathBuf::from("/tmp/a.txt"), previous));
-    }
-
-    #[test]
-    fn file_sizes_format_like_the_viewer_copies() {
-        assert_eq!(format_file_size(512), "512 bytes");
-        assert_eq!(format_file_size(1024), "1.0 KB (1024 bytes)");
-        assert_eq!(format_file_size(1536), "1.5 KB (1536 bytes)");
-        assert_eq!(format_file_size(5 * 1024 * 1024), "5.00 MB (5242880 bytes)");
-        const GB_BYTES: u64 = 3 * 1024 * 1024 * 1024;
-        assert_eq!(
-            format_file_size(GB_BYTES),
-            format!("3.00 GB ({GB_BYTES} bytes)")
-        );
     }
 
     #[test]

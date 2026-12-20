@@ -122,10 +122,6 @@ fn px_f64(value: Pixels) -> f64 {
     f32::from(value) as f64
 }
 
-fn format_file_size(bytes: u64) -> String {
-    crate::file_watch::format_file_size(bytes)
-}
-
 fn short_error(raw: &str) -> String {
     crate::file_watch::short_error(raw, "Unable to open spreadsheet")
 }
@@ -529,6 +525,30 @@ impl SheetView {
         cx.notify();
     }
 
+    pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
+        let format = spreadsheet_format_from_extension(&self.path)
+            .unwrap_or("Sheet")
+            .to_owned();
+        let (active_sheet, rows, cols) = if let Some(loaded) = &self.loaded {
+            (
+                loaded.sheet_names.get(self.sheet as usize).cloned(),
+                Some(loaded.rows as usize),
+                Some(loaded.cols as usize),
+            )
+        } else {
+            (None, None, None)
+        };
+        omni_core::tab_footer::TabSummary::Sheet {
+            format,
+            active_sheet,
+            rows,
+            cols,
+            file_size: self.file_size,
+            has_size: (self.loaded.is_some() || !self.probed || self.error.is_some())
+                && (self.file_size > 0 || self.error.is_none()),
+        }
+    }
+
     pub fn metadata(&self) -> Vec<(String, String)> {
         let mut rows = vec![
             ("Name".into(), name(&self.path)),
@@ -561,7 +581,10 @@ impl SheetView {
             return rows;
         }
         if self.file_size > 0 || self.error.is_none() {
-            rows.push(("Size".into(), format_file_size(self.file_size)));
+            rows.push((
+                "Size".into(),
+                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+            ));
         }
         rows
     }

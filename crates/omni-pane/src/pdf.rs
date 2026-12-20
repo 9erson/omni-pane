@@ -673,10 +673,6 @@ fn px_f64(value: Pixels) -> f64 {
     f32::from(value) as f64
 }
 
-fn format_file_size(bytes: u64) -> String {
-    crate::file_watch::format_file_size(bytes)
-}
-
 struct VisibilityTracker {
     weak: WeakEntity<PdfView>,
 }
@@ -843,6 +839,28 @@ impl PdfView {
         }
     }
 
+    fn zoom_label(&self) -> String {
+        let scale = self.current_effective_scale();
+        let pct = (scale * 100.0).round() as i64;
+        if self.zoom.is_fit() {
+            format!("{pct}% (Fit Width)")
+        } else if (scale - 1.0).abs() < 0.005 {
+            "100% (1:1)".into()
+        } else {
+            format!("{pct}%")
+        }
+    }
+
+    pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
+        omni_core::tab_footer::TabSummary::Pdf {
+            pages: (self.probed && self.error.is_none()).then_some(self.page_sizes.len()),
+            title: self.title.clone(),
+            zoom_label: self.zoom_label(),
+            file_size: self.file_size,
+            has_size: self.file_size > 0 || self.error.is_none(),
+        }
+    }
+
     pub fn metadata(&self) -> Vec<(String, String)> {
         let mut rows = vec![
             ("Name".into(), name(&self.path)),
@@ -858,18 +876,12 @@ impl PdfView {
             rows.push(("Author".into(), author.clone()));
         }
         if self.file_size > 0 || self.error.is_none() {
-            rows.push(("Size".into(), format_file_size(self.file_size)));
+            rows.push((
+                "Size".into(),
+                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+            ));
         }
-        let scale = self.current_effective_scale();
-        let pct = (scale * 100.0).round() as i64;
-        let zoom_label = if self.zoom.is_fit() {
-            format!("{pct}% (Fit Width)")
-        } else if (scale - 1.0).abs() < 0.005 {
-            "100% (1:1)".into()
-        } else {
-            format!("{pct}%")
-        };
-        rows.push(("Zoom".into(), zoom_label));
+        rows.push(("Zoom".into(), self.zoom_label()));
         rows
     }
 

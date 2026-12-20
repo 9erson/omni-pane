@@ -38,10 +38,6 @@ fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
     crate::file_watch::Stamp::from_tuple(stamp)
 }
 
-fn format_file_size(bytes: u64) -> String {
-    crate::file_watch::format_file_size(bytes)
-}
-
 fn short_error(raw: &str) -> String {
     crate::file_watch::short_error(raw, "Unable to decode image")
 }
@@ -559,6 +555,28 @@ impl ImageView {
         }
     }
 
+    fn zoom_label(&self) -> String {
+        let scale = self.current_effective_scale();
+        let pct = (scale * 100.0).round() as i64;
+        if self.zoom.is_fit() {
+            format!("{pct}% (Fit)")
+        } else if (scale - 1.0).abs() < 0.005 {
+            "100% (1:1)".into()
+        } else {
+            format!("{pct}%")
+        }
+    }
+
+    pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
+        omni_core::tab_footer::TabSummary::Image {
+            format: self.format.clone(),
+            dimensions: self.dimensions,
+            zoom_label: self.zoom_label(),
+            file_size: self.file_size,
+            has_size: self.file_size > 0 || self.error.is_none(),
+        }
+    }
+
     pub fn metadata(&self) -> Vec<(String, String)> {
         let mut rows = vec![
             ("Name".into(), name(&self.path)),
@@ -568,18 +586,12 @@ impl ImageView {
             rows.push(("Dimensions".into(), format!("{w} × {h} px")));
         }
         if self.file_size > 0 || self.error.is_none() {
-            rows.push(("Size".into(), format_file_size(self.file_size)));
+            rows.push((
+                "Size".into(),
+                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+            ));
         }
-        let scale = self.current_effective_scale();
-        let pct = (scale * 100.0).round() as i64;
-        let zoom_label = if self.zoom.is_fit() {
-            format!("{pct}% (Fit)")
-        } else if (scale - 1.0).abs() < 0.005 {
-            "100% (1:1)".into()
-        } else {
-            format!("{pct}%")
-        };
-        rows.push(("Zoom".into(), zoom_label));
+        rows.push(("Zoom".into(), self.zoom_label()));
         rows.extend(self.exif.rows.iter().cloned());
         rows
     }

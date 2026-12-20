@@ -29,29 +29,155 @@ pub(super) enum InspectorPreview {
 }
 
 impl InspectorPreview {
-    /// Build a card preview from metadata rows without blocking the UI thread.
-    pub(super) fn from_metadata(
-        icon: IconName,
-        badge: impl Into<String>,
-        metadata: &[(String, String)],
-        preferred_keys: &[&str],
+    /// Build a card or thumbnail preview directly from a typed [`TabSummary`].
+    pub(super) fn from_summary(
+        path: Option<&std::path::Path>,
+        summary: &omni_core::tab_footer::TabSummary,
     ) -> Self {
-        let subtitle = preferred_keys
-            .iter()
-            .filter_map(|key| {
-                metadata
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                    .map(|(_, v)| v.as_str())
-                    .filter(|v| !v.is_empty())
-            })
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" · ");
-        Self::Card {
-            icon,
-            badge: badge.into(),
-            subtitle,
+        use omni_core::tab_footer::{TabSummary, format_bytes};
+        let join = |parts: Vec<String>| parts.join(" · ");
+        match summary {
+            TabSummary::Image { dimensions, .. } => {
+                let subtitle = dimensions
+                    .map(|(w, h)| format!("{w} × {h} px"))
+                    .unwrap_or_else(|| "Image".into());
+                if let Some(p) = path {
+                    Self::Image {
+                        path: p.to_path_buf(),
+                        subtitle,
+                    }
+                } else {
+                    Self::Card {
+                        icon: IconName::Frame,
+                        badge: "Image".into(),
+                        subtitle,
+                    }
+                }
+            }
+            TabSummary::Pdf { pages, title, .. } => {
+                let mut parts = Vec::new();
+                if let Some(p) = pages {
+                    parts.push(p.to_string());
+                }
+                if let Some(t) = title
+                    && !t.is_empty()
+                {
+                    parts.push(t.clone());
+                }
+                Self::Card {
+                    icon: IconName::File,
+                    badge: "PDF".into(),
+                    subtitle: join(parts),
+                }
+            }
+            TabSummary::Sheet {
+                active_sheet, rows, ..
+            } => {
+                let mut parts = Vec::new();
+                if let Some(s) = active_sheet {
+                    parts.push(s.clone());
+                }
+                if let Some(r) = rows {
+                    parts.push(format!("{r} rows"));
+                }
+                Self::Card {
+                    icon: IconName::File,
+                    badge: "Sheet".into(),
+                    subtitle: join(parts),
+                }
+            }
+            TabSummary::Audio {
+                format, duration, ..
+            } => {
+                let mut parts = vec![format.clone()];
+                if let Some(d) = duration {
+                    parts.push(d.clone());
+                }
+                Self::Card {
+                    icon: IconName::File,
+                    badge: "Audio".into(),
+                    subtitle: join(parts),
+                }
+            }
+            TabSummary::Doc {
+                paragraphs, images, ..
+            } => {
+                let mut parts = Vec::new();
+                if let Some(p) = paragraphs {
+                    parts.push(format!("{p} paragraphs"));
+                }
+                if let Some(i) = images {
+                    parts.push(format!("{i} images"));
+                }
+                Self::Card {
+                    icon: IconName::File,
+                    badge: "DOCX".into(),
+                    subtitle: join(parts),
+                }
+            }
+            TabSummary::Markdown {
+                blocks, truncated, ..
+            } => {
+                let mut parts = vec![format!("{blocks} blocks")];
+                if *truncated {
+                    parts.push("Truncated".into());
+                }
+                Self::Card {
+                    icon: IconName::File,
+                    badge: "Markdown".into(),
+                    subtitle: join(parts),
+                }
+            }
+            TabSummary::JsonTree {
+                file_size,
+                has_size,
+                ..
+            } => Self::Card {
+                icon: IconName::File,
+                badge: "JSON Tree".into(),
+                subtitle: if *has_size {
+                    format_bytes(*file_size)
+                } else {
+                    String::new()
+                },
+            },
+            TabSummary::LargeFile {
+                file_size,
+                file_type,
+            } => Self::Card {
+                icon: IconName::Frame,
+                badge: "Large File".into(),
+                subtitle: join(vec![format_bytes(*file_size), file_type.clone()]),
+            },
+            TabSummary::Editor { language, metrics } => Self::Card {
+                icon: IconName::File,
+                badge: if language.is_empty() {
+                    "Text".into()
+                } else {
+                    language.clone()
+                },
+                subtitle: format!("{} lines · {} words", metrics.lines, metrics.words),
+            },
+            TabSummary::Directory { name, .. } => Self::Card {
+                icon: IconName::Folder,
+                badge: "Directory".into(),
+                subtitle: name.clone(),
+            },
+            TabSummary::Terminal { cwd } => Self::Card {
+                icon: IconName::SquareTerminal,
+                badge: "Terminal".into(),
+                subtitle: cwd.clone(),
+            },
+            TabSummary::Browser { url } => Self::Card {
+                icon: IconName::Globe,
+                badge: "Browser".into(),
+                subtitle: url.clone(),
+            },
+            TabSummary::Error => Self::Card {
+                icon: IconName::File,
+                badge: "Error".into(),
+                subtitle: "Unavailable".into(),
+            },
         }
     }
 }
@@ -375,115 +501,56 @@ impl TabView {
         }
     }
 
+    pub(super) fn summary(
+        &self,
+        path: Option<&std::path::Path>,
+        cx: &App,
+    ) -> omni_core::tab_footer::TabSummary {
+        use omni_core::tab_footer::{TabSummary, TextMetrics};
+        match self {
+            Self::Editor(input) => {
+                let text = input.read(cx).value();
+                TabSummary::Editor {
+                    language: omni_core::languages::current_language(path).into_owned(),
+                    metrics: TextMetrics::from_text(text.as_ref()),
+                }
+            }
+            Self::Image(view) => view.read(cx).summary(),
+            Self::Pdf(view) => view.read(cx).summary(),
+            Self::Sheet(view) => view.read(cx).summary(),
+            Self::Audio(view) => view.read(cx).summary(),
+            Self::Doc(view) => view.read(cx).summary(),
+            Self::Markdown(view) => view.read(cx).summary(),
+            Self::JsonTree(view) => view.read(cx).summary(),
+            Self::Large(view) => view.read(cx).summary(),
+            Self::Directory(view) => {
+                let dir = view.read(cx).directory();
+                let name = path
+                    .or(dir.as_deref())
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                TabSummary::Directory {
+                    path: dir.map(|p| p.display().to_string()),
+                    name,
+                }
+            }
+            Self::Terminal(view) => TabSummary::Terminal {
+                cwd: view.read(cx).cwd().display().to_string(),
+            },
+            Self::Browser(view) => TabSummary::Browser {
+                url: view.read(cx).url(),
+            },
+            Self::Error(_) => TabSummary::Error,
+        }
+    }
+
     pub(super) fn inspector_preview(
         &self,
         path: Option<&std::path::Path>,
         cx: &App,
     ) -> InspectorPreview {
-        match self {
-            Self::Image(view) => {
-                let meta = view.read(cx).metadata();
-                let subtitle = meta
-                    .iter()
-                    .find(|(k, _)| k == "Dimensions")
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_else(|| "Image".into());
-                if let Some(p) = path {
-                    InspectorPreview::Image {
-                        path: p.to_path_buf(),
-                        subtitle,
-                    }
-                } else {
-                    InspectorPreview::Card {
-                        icon: IconName::Frame,
-                        badge: "Image".into(),
-                        subtitle,
-                    }
-                }
-            }
-            Self::Pdf(view) => InspectorPreview::from_metadata(
-                IconName::File,
-                "PDF",
-                &view.read(cx).metadata(),
-                &["Pages", "Title"],
-            ),
-            Self::Sheet(view) => InspectorPreview::from_metadata(
-                IconName::File,
-                "Sheet",
-                &view.read(cx).metadata(),
-                &["Sheet", "Rows"],
-            ),
-            Self::Audio(view) => InspectorPreview::from_metadata(
-                IconName::File,
-                "Audio",
-                &view.read(cx).metadata(),
-                &["Format", "Duration"],
-            ),
-            Self::Doc(view) => InspectorPreview::from_metadata(
-                IconName::File,
-                "DOCX",
-                &view.read(cx).metadata(),
-                &["Blocks", "Images"],
-            ),
-            Self::Markdown(view) => InspectorPreview::from_metadata(
-                IconName::File,
-                "Markdown",
-                &view.read(cx).metadata(),
-                &["Blocks", "Lines"],
-            ),
-            Self::JsonTree(view) => InspectorPreview::from_metadata(
-                IconName::File,
-                "JSON Tree",
-                &view.read(cx).metadata(),
-                &["Nodes", "Size"],
-            ),
-            Self::Large(view) => InspectorPreview::from_metadata(
-                IconName::Frame,
-                "Large File",
-                &view.read(cx).metadata(),
-                &["Size", "Lines"],
-            ),
-            Self::Editor(input) => {
-                let text = input.read(cx).value();
-                let m = omni_core::tab_footer::TextMetrics::from_text(text.as_ref());
-                let lang = omni_core::languages::current_language(path);
-                let badge = if lang.is_empty() {
-                    "Text".into()
-                } else {
-                    lang.to_string()
-                };
-                InspectorPreview::Card {
-                    icon: IconName::File,
-                    badge,
-                    subtitle: format!("{} lines · {} words", m.lines, m.words),
-                }
-            }
-            Self::Directory(_) => InspectorPreview::Card {
-                icon: IconName::Folder,
-                badge: "Directory".into(),
-                subtitle: path
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            },
-            Self::Terminal(view) => InspectorPreview::from_metadata(
-                IconName::SquareTerminal,
-                "Terminal",
-                &view.read(cx).metadata(),
-                &["Directory", "CWD"],
-            ),
-            Self::Browser(view) => InspectorPreview::from_metadata(
-                IconName::Globe,
-                "Browser",
-                &view.read(cx).metadata(),
-                &["URL"],
-            ),
-            Self::Error(_) => InspectorPreview::Card {
-                icon: IconName::File,
-                badge: "Error".into(),
-                subtitle: "Unavailable".into(),
-            },
-        }
+        InspectorPreview::from_summary(path, &self.summary(path, cx))
     }
 
     pub(super) fn footer_info(
@@ -491,47 +558,7 @@ impl TabView {
         path: Option<&std::path::Path>,
         cx: &App,
     ) -> omni_core::tab_footer::TabFooterInfo {
-        use omni_core::tab_footer::TabFooterInfo;
-        match self {
-            Self::Editor(input) => {
-                let text = input.read(cx).value();
-                let lang = omni_core::languages::current_language(path);
-                let lang_label = if lang.is_empty() {
-                    "Plain Text"
-                } else {
-                    lang.as_ref()
-                };
-                TabFooterInfo::for_text(lang_label, text.as_ref())
-            }
-            Self::Image(view) => TabFooterInfo::from_metadata("Image", &view.read(cx).metadata()),
-            Self::Pdf(view) => TabFooterInfo::from_metadata("PDF", &view.read(cx).metadata()),
-            Self::Sheet(view) => TabFooterInfo::from_metadata("Sheet", &view.read(cx).metadata()),
-            Self::Audio(view) => TabFooterInfo::from_metadata("Audio", &view.read(cx).metadata()),
-            Self::Doc(view) => TabFooterInfo::from_metadata("DOCX", &view.read(cx).metadata()),
-            Self::Markdown(view) => {
-                TabFooterInfo::from_metadata("Markdown", &view.read(cx).metadata())
-            }
-            Self::JsonTree(view) => {
-                TabFooterInfo::from_metadata("JSON Tree", &view.read(cx).metadata())
-            }
-            Self::Large(view) => {
-                TabFooterInfo::from_metadata("Large File", &view.read(cx).metadata())
-            }
-            Self::Directory(view) => {
-                let dir = view.read(cx).directory();
-                let rows = dir
-                    .map(|p| vec![("Path".into(), p.display().to_string())])
-                    .unwrap_or_default();
-                TabFooterInfo::from_metadata("Directory", &rows)
-            }
-            Self::Terminal(view) => {
-                TabFooterInfo::from_metadata("Terminal", &view.read(cx).metadata())
-            }
-            Self::Browser(view) => {
-                TabFooterInfo::from_metadata("Browser", &view.read(cx).metadata())
-            }
-            Self::Error(_) => TabFooterInfo::new("Error", "Unavailable"),
-        }
+        omni_core::tab_footer::TabFooterInfo::from_summary(&self.summary(path, cx))
     }
 
     pub(super) fn render(&self) -> AnyElement {
@@ -704,18 +731,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inspector_preview_from_metadata_picks_preferred_values_and_falls_back() {
-        let preview = InspectorPreview::from_metadata(
-            IconName::File,
-            "PDF",
-            &[
-                ("Name".into(), "report.pdf".into()),
-                ("Pages".into(), "12".into()),
-                ("Title".into(), "Annual Report".into()),
-            ],
-            &["Pages", "Title"],
-        );
-        match preview {
+    fn inspector_preview_from_summary_formats_typed_variants() {
+        let pdf = omni_core::tab_footer::TabSummary::Pdf {
+            pages: Some(12),
+            title: Some("Annual Report".into()),
+            zoom_label: "100% (1:1)".into(),
+            file_size: 2048,
+            has_size: true,
+        };
+        match InspectorPreview::from_summary(None, &pdf) {
             InspectorPreview::Card {
                 badge, subtitle, ..
             } => {
@@ -725,8 +749,14 @@ mod tests {
             InspectorPreview::Image { .. } => panic!("expected card preview"),
         }
 
-        let empty = InspectorPreview::from_metadata(IconName::File, "DOCX", &[], &["Blocks"]);
-        match empty {
+        let empty_doc = omni_core::tab_footer::TabSummary::Doc {
+            paragraphs: None,
+            tables: None,
+            images: None,
+            file_size: 0,
+            has_size: false,
+        };
+        match InspectorPreview::from_summary(None, &empty_doc) {
             InspectorPreview::Card {
                 badge, subtitle, ..
             } => {

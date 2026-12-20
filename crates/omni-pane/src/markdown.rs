@@ -116,6 +116,14 @@ impl MarkdownView {
         .detach();
     }
 
+    pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
+        omni_core::tab_footer::TabSummary::Markdown {
+            blocks: self.doc.blocks.len(),
+            truncated: self.doc.truncated,
+            file_size: self.file_size,
+        }
+    }
+
     pub fn metadata(&self) -> Vec<(String, String)> {
         vec![
             ("Name".into(), self.path.display().to_string()),

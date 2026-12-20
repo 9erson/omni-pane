@@ -92,6 +92,13 @@ impl LargeFile {
         result.load(0, window, cx);
         result
     }
+    pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
+        omni_core::tab_footer::TabSummary::LargeFile {
+            file_size: self.size,
+            file_type: self.error.clone().unwrap_or_else(|| "UTF-8 text".into()),
+        }
+    }
+
     pub fn metadata(&self) -> Vec<(String, String)> {
         vec![
             ("Path".into(), self.path.display().to_string()),

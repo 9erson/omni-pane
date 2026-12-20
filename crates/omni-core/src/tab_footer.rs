@@ -47,6 +47,75 @@ impl TextMetrics {
     }
 }
 
+/// Typed per-tab summary shared by the pane footer and inspector preview card.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TabSummary {
+    Editor {
+        language: String,
+        metrics: TextMetrics,
+    },
+    Image {
+        format: String,
+        dimensions: Option<(u32, u32)>,
+        zoom_label: String,
+        file_size: u64,
+        has_size: bool,
+    },
+    Pdf {
+        pages: Option<usize>,
+        title: Option<String>,
+        zoom_label: String,
+        file_size: u64,
+        has_size: bool,
+    },
+    Sheet {
+        format: String,
+        active_sheet: Option<String>,
+        rows: Option<usize>,
+        cols: Option<usize>,
+        file_size: u64,
+        has_size: bool,
+    },
+    Audio {
+        format: String,
+        duration: Option<String>,
+        speed_label: String,
+        sample_rate: Option<String>,
+    },
+    Doc {
+        paragraphs: Option<usize>,
+        tables: Option<usize>,
+        images: Option<usize>,
+        file_size: u64,
+        has_size: bool,
+    },
+    Markdown {
+        blocks: usize,
+        truncated: bool,
+        file_size: u64,
+    },
+    JsonTree {
+        truncated: Option<bool>,
+        file_size: u64,
+        has_size: bool,
+    },
+    LargeFile {
+        file_size: u64,
+        file_type: String,
+    },
+    Directory {
+        path: Option<String>,
+        name: String,
+    },
+    Terminal {
+        cwd: String,
+    },
+    Browser {
+        url: String,
+    },
+    Error,
+}
+
 /// Concise left/right summary strings rendered inside a tab's footer strip.
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct TabFooterInfo {
@@ -64,7 +133,10 @@ impl TabFooterInfo {
 
     /// Build a footer for a text/code/scratch editor buffer.
     pub fn for_text(language: &str, text: &str) -> Self {
-        let m = TextMetrics::from_text(text);
+        Self::for_metrics(language, TextMetrics::from_text(text))
+    }
+
+    fn for_metrics(language: &str, m: TextMetrics) -> Self {
         let lang = if language.trim().is_empty() {
             "Plain Text"
         } else {
@@ -78,135 +150,185 @@ impl TabFooterInfo {
         )
     }
 
-    /// Build a footer from existing viewer metadata key/value rows, picking
-    /// the most relevant concise pairs for the tab kind.
-    pub fn from_metadata(kind: &str, metadata: &[(String, String)]) -> Self {
-        let find = |key: &str| -> Option<&str> {
-            metadata
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| v.as_str())
-                .filter(|v| !v.is_empty())
-        };
-
+    /// Build a footer from a typed [`TabSummary`] without scraping display labels.
+    pub fn from_summary(summary: &TabSummary) -> Self {
         let mut left_parts: Vec<String> = Vec::new();
         let mut right_parts: Vec<String> = Vec::new();
 
-        match kind {
-            "Image" => {
-                if let Some(d) = find("Dimensions") {
-                    left_parts.push(d.to_owned());
+        match summary {
+            TabSummary::Editor { language, metrics } => {
+                return Self::for_metrics(language, *metrics);
+            }
+            TabSummary::Image {
+                format,
+                dimensions,
+                zoom_label,
+                file_size,
+                has_size,
+            } => {
+                if let Some((w, h)) = dimensions {
+                    left_parts.push(format!("{w} × {h} px"));
                 }
-                if let Some(z) = find("Zoom") {
-                    left_parts.push(z.to_owned());
+                left_parts.push(zoom_label.clone());
+                right_parts.push(format.clone());
+                if *has_size {
+                    right_parts.push(format_bytes(*file_size));
                 }
-                if let Some(f) = find("Format") {
-                    right_parts.push(f.to_owned());
-                }
-                if let Some(s) = find("Size") {
-                    right_parts.push(short_size(s));
+                if left_parts.is_empty() {
+                    left_parts.push("Image".to_owned());
                 }
             }
-            "PDF" => {
-                if let Some(p) = find("Page") {
-                    left_parts.push(format!("Page {p}"));
-                } else if let Some(p) = find("Pages") {
-                    left_parts.push(format!("{p} pages"));
+            TabSummary::Pdf {
+                pages,
+                zoom_label,
+                file_size,
+                has_size,
+                ..
+            } => {
+                if let Some(p) = pages {
+                    let label = if *p == 1 { "page" } else { "pages" };
+                    left_parts.push(format!("{p} {label}"));
                 }
-                if let Some(z) = find("Zoom") {
-                    left_parts.push(z.to_owned());
-                }
+                left_parts.push(zoom_label.clone());
                 right_parts.push("PDF".to_owned());
-                if let Some(s) = find("Size") {
-                    right_parts.push(short_size(s));
+                if *has_size {
+                    right_parts.push(format_bytes(*file_size));
                 }
             }
-            "Sheet" => {
-                if let Some(sh) = find("Sheet") {
-                    left_parts.push(sh.to_owned());
+            TabSummary::Sheet {
+                format,
+                active_sheet,
+                rows,
+                cols,
+                file_size,
+                has_size,
+            } => {
+                if let Some(sheet) = active_sheet {
+                    left_parts.push(sheet.clone());
                 }
-                if let Some(r) = find("Rows") {
+                if let Some(r) = rows {
                     left_parts.push(format!("{r} rows"));
                 }
-                if let Some(c) = find("Columns") {
+                if let Some(c) = cols {
                     left_parts.push(format!("{c} cols"));
                 }
-                if let Some(f) = find("Format") {
-                    right_parts.push(f.to_owned());
+                if left_parts.is_empty() {
+                    left_parts.push("Sheet".to_owned());
                 }
-                if let Some(s) = find("Size") {
-                    right_parts.push(short_size(s));
-                }
-            }
-            "Audio" => {
-                if let Some(d) = find("Duration") {
-                    left_parts.push(d.to_owned());
-                }
-                if let Some(sp) = find("Speed") {
-                    left_parts.push(sp.to_owned());
-                }
-                if let Some(f) = find("Format") {
-                    right_parts.push(f.to_owned());
-                }
-                if let Some(sr) = find("Sample Rate") {
-                    right_parts.push(sr.to_owned());
+                right_parts.push(format.clone());
+                if *has_size {
+                    right_parts.push(format_bytes(*file_size));
                 }
             }
-            "DOCX" | "Markdown" | "JSON Tree" => {
-                for key in ["Blocks", "Nodes", "Images", "Words", "Lines"] {
-                    if let Some(v) = find(key) {
-                        left_parts.push(format!("{v} {}", key.to_ascii_lowercase()));
-                    }
+            TabSummary::Audio {
+                format,
+                duration,
+                speed_label,
+                sample_rate,
+            } => {
+                if let Some(d) = duration {
+                    left_parts.push(d.clone());
                 }
-                if let Some(t) = find("Truncated") {
-                    left_parts.push(t.to_owned());
-                }
-                right_parts.push(kind.to_owned());
-                if let Some(s) = find("Size") {
-                    right_parts.push(short_size(s));
+                left_parts.push(speed_label.clone());
+                right_parts.push(format.clone());
+                if let Some(sr) = sample_rate {
+                    right_parts.push(sr.clone());
                 }
             }
-            "Directory" => {
-                if let Some(p) = find("Path") {
-                    left_parts.push(p.to_owned());
+            TabSummary::Doc {
+                paragraphs,
+                tables,
+                images,
+                file_size,
+                has_size,
+            } => {
+                if let Some(p) = paragraphs {
+                    left_parts.push(format!("{p} paragraphs"));
                 }
-                if let Some(i) = find("Items") {
-                    right_parts.push(format!("{i} items"));
+                if let Some(t) = tables
+                    && *t > 0
+                {
+                    left_parts.push(format!("{t} tables"));
+                }
+                if let Some(i) = images
+                    && *i > 0
+                {
+                    left_parts.push(format!("{i} images"));
+                }
+                if left_parts.is_empty() {
+                    left_parts.push("DOCX".to_owned());
+                }
+                right_parts.push("DOCX".to_owned());
+                if *has_size {
+                    right_parts.push(format_bytes(*file_size));
+                }
+            }
+            TabSummary::Markdown {
+                blocks,
+                truncated,
+                file_size,
+            } => {
+                left_parts.push(format!("{blocks} blocks"));
+                if *truncated {
+                    left_parts.push("Truncated".to_owned());
+                }
+                right_parts.push("Markdown".to_owned());
+                right_parts.push(format_bytes(*file_size));
+            }
+            TabSummary::JsonTree {
+                truncated,
+                file_size,
+                has_size,
+            } => {
+                if *truncated == Some(true) {
+                    left_parts.push("Truncated".to_owned());
+                } else {
+                    left_parts.push("JSON Tree".to_owned());
+                }
+                right_parts.push("JSON Tree".to_owned());
+                if *has_size {
+                    right_parts.push(format_bytes(*file_size));
+                }
+            }
+            TabSummary::LargeFile {
+                file_size,
+                file_type,
+            } => {
+                left_parts.push(format_bytes(*file_size));
+                left_parts.push(file_type.clone());
+                right_parts.push("Large File".to_owned());
+            }
+            TabSummary::Directory { path, .. } => {
+                if let Some(p) = path {
+                    left_parts.push(p.clone());
+                } else {
+                    left_parts.push("Directory".to_owned());
                 }
                 right_parts.push("Directory".to_owned());
             }
-            "Terminal" => {
-                if let Some(d) = find("Directory").or_else(|| find("CWD")) {
-                    left_parts.push(d.to_owned());
+            TabSummary::Terminal { cwd } => {
+                if cwd.is_empty() {
+                    left_parts.push("Terminal".to_owned());
+                } else {
+                    left_parts.push(cwd.clone());
                 }
                 right_parts.push("Terminal".to_owned());
             }
-            "Browser" => {
-                if let Some(u) = find("URL") {
-                    left_parts.push(u.to_owned());
+            TabSummary::Browser { url } => {
+                if url.is_empty() {
+                    left_parts.push("Browser".to_owned());
+                } else {
+                    left_parts.push(url.clone());
                 }
                 right_parts.push("Browser".to_owned());
             }
-            _ => {
-                if let Some(s) = find("Size") {
-                    left_parts.push(short_size(s));
-                }
-                if let Some(l) = find("Lines") {
-                    left_parts.push(format!("{l} lines"));
-                }
-                right_parts.push(kind.to_owned());
+            TabSummary::Error => {
+                return Self::new("Error", "Unavailable");
             }
         }
 
-        if left_parts.is_empty() {
-            left_parts.push(kind.to_owned());
-        }
         Self::new(left_parts.join(" · "), right_parts.join(" · "))
     }
-}
-
-fn short_size(raw: &str) -> String {
-    raw.split(" (").next().unwrap_or(raw).to_owned()
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -222,6 +344,23 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+/// Verbose human-readable byte size with exact byte count for inspector rows.
+pub fn format_bytes_verbose(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB ({bytes} bytes)", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB ({bytes} bytes)", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB ({bytes} bytes)", b / KB)
+    } else {
+        format!("{bytes} bytes")
     }
 }
 
@@ -276,21 +415,53 @@ mod tests {
     }
 
     #[test]
-    fn footer_from_metadata_covers_supported_kinds() {
-        let img = TabFooterInfo::from_metadata(
-            "Image",
-            &[
-                ("Format".into(), "JPEG".into()),
-                ("Dimensions".into(), "1920 × 1080 px".into()),
-                ("Zoom".into(), "50% (Fit)".into()),
-                ("Size".into(), "2.40 MB (2516582 bytes)".into()),
-            ],
-        );
+    fn footer_from_summary_covers_supported_kinds() {
+        let img = TabFooterInfo::from_summary(&TabSummary::Image {
+            format: "JPEG".into(),
+            dimensions: Some((1920, 1080)),
+            zoom_label: "50% (Fit)".into(),
+            file_size: 2_516_582,
+            has_size: true,
+        });
         assert_eq!(img.left, "1920 × 1080 px · 50% (Fit)");
         assert_eq!(img.right, "JPEG · 2.40 MB");
 
-        let fallback = TabFooterInfo::from_metadata("Custom", &[]);
-        assert_eq!(fallback.left, "Custom");
-        assert_eq!(fallback.right, "Custom");
+        let sheet = TabFooterInfo::from_summary(&TabSummary::Sheet {
+            format: "CSV".into(),
+            active_sheet: Some("sales".into()),
+            rows: Some(42),
+            cols: Some(5),
+            file_size: 1536,
+            has_size: true,
+        });
+        assert_eq!(sheet.left, "sales · 42 rows · 5 cols");
+        assert_eq!(sheet.right, "CSV · 1.5 KB");
+
+        let doc = TabFooterInfo::from_summary(&TabSummary::Doc {
+            paragraphs: Some(12),
+            tables: Some(2),
+            images: Some(0),
+            file_size: 4096,
+            has_size: true,
+        });
+        assert_eq!(doc.left, "12 paragraphs · 2 tables");
+        assert_eq!(doc.right, "DOCX · 4.0 KB");
+
+        let err = TabFooterInfo::from_summary(&TabSummary::Error);
+        assert_eq!(err.left, "Error");
+        assert_eq!(err.right, "Unavailable");
+    }
+
+    #[test]
+    fn format_bytes_verbose_matches_inspector_format() {
+        assert_eq!(format_bytes_verbose(512), "512 bytes");
+        assert_eq!(format_bytes_verbose(1024), "1.0 KB (1024 bytes)");
+        assert_eq!(format_bytes_verbose(1536), "1.5 KB (1536 bytes)");
+        assert_eq!(
+            format_bytes_verbose(5 * 1024 * 1024),
+            "5.00 MB (5242880 bytes)"
+        );
+        const GB_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+        assert_eq!(format_bytes_verbose(GB_BYTES), "3.00 GB (3221225472 bytes)");
     }
 }

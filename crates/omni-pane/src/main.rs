@@ -39,7 +39,7 @@ use commands::{Command, Overlay};
 use files::{FileEvent, Files};
 use gpui::{prelude::*, *};
 use gpui_component::{Root, Theme};
-use omni_core::{Id, MediaState, Resource, Session, Settings, Store, Tab};
+use omni_core::{Id, MediaState, Resource, Session, Settings, Store};
 use std::{
     collections::HashMap,
     fs,

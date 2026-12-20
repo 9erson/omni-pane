@@ -970,10 +970,6 @@ pub struct DocxView {
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
 }
 
-fn format_file_size(bytes: u64) -> String {
-    crate::file_watch::format_file_size(bytes)
-}
-
 impl DocxView {
     pub fn new(
         path: PathBuf,
@@ -1125,6 +1121,26 @@ impl DocxView {
         cx.notify();
     }
 
+    pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
+        let (paragraphs, tables, images) = if let Some(doc) = &self.doc {
+            (
+                Some(doc.paragraphs as usize),
+                Some(doc.tables as usize),
+                Some(doc.images_shown as usize),
+            )
+        } else {
+            (None, None, None)
+        };
+        omni_core::tab_footer::TabSummary::Doc {
+            paragraphs,
+            tables,
+            images,
+            file_size: self.file_size,
+            has_size: (self.doc.is_some() || !self.probed || self.error.is_some())
+                && (self.file_size > 0 || self.error.is_none()),
+        }
+    }
+
     pub fn metadata(&self) -> Vec<(String, String)> {
         let mut rows = vec![
             ("Name".into(), name(&self.path)),
@@ -1149,7 +1165,10 @@ impl DocxView {
             return rows;
         }
         if self.file_size > 0 || self.error.is_none() {
-            rows.push(("Size".into(), format_file_size(self.file_size)));
+            rows.push((
+                "Size".into(),
+                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+            ));
         }
         rows
     }

@@ -545,6 +545,20 @@ impl AudioView {
         self.playing
     }
 
+    pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
+        let duration = (self.probed && self.error.is_none() && self.meta.duration_ms > 0)
+            .then(|| format_audio_time(self.meta.duration_ms));
+        let sample_rate = (self.probed && self.error.is_none())
+            .then(|| sample_rate_label(self.meta.sample_rate))
+            .flatten();
+        omni_core::tab_footer::TabSummary::Audio {
+            format: self.format.clone(),
+            duration,
+            speed_label: speed_label(self.speed),
+            sample_rate,
+        }
+    }
+
     pub fn metadata(&self) -> Vec<(String, String)> {
         let mut rows = vec![
             ("Name".into(), name(&self.path)),
@@ -568,7 +582,10 @@ impl AudioView {
             }
         }
         if self.file_size > 0 || self.error.is_none() {
-            rows.push(("Size".into(), format_file_size(self.file_size)));
+            rows.push((
+                "Size".into(),
+                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+            ));
         }
         rows
     }
@@ -1507,10 +1524,6 @@ fn paint_seek_bar(
             if played { accent } else { muted },
         ));
     }
-}
-
-fn format_file_size(bytes: u64) -> String {
-    crate::file_watch::format_file_size(bytes)
 }
 
 fn px_f64(value: Pixels) -> f64 {
