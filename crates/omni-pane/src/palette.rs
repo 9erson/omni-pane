@@ -75,6 +75,8 @@ pub(crate) fn palette_table() -> Vec<(&'static str, crate::commands::Command)> {
         ("New Browser", Browser),
         ("Split Right", SplitRight),
         ("Split Down", SplitDown),
+        ("Split Left", SplitLeft),
+        ("Split Up", SplitUp),
         ("Focus Pane Left", FocusPaneLeft),
         ("Focus Pane Right", FocusPaneRight),
         ("Focus Pane Up", FocusPaneUp),

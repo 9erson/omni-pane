@@ -236,6 +236,8 @@ impl Workspace {
             let mut entries: Vec<(&str, Command)> = vec![
                 ("Split Right", Command::SplitRight),
                 ("Split Down", Command::SplitDown),
+                ("Split Left", Command::SplitLeft),
+                ("Split Up", Command::SplitUp),
                 ("New Terminal", Command::Terminal),
                 ("New Browser", Command::Browser),
                 ("Toggle Explorer", Command::Explorer),
