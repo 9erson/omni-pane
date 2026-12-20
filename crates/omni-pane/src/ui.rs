@@ -209,9 +209,23 @@ impl Workspace {
         // Source only on a Markdown preview, Preview only on an editor of
         // a Markdown file.
         let active = self.state.tab(active_tab);
-        let edit_source = active.is_some_and(|t| commands::edit_markdown_applies(Some(t)));
+        let edit_source = active.is_some_and(|t| {
+            crate::command_registry::command_applies(
+                Some(t),
+                None,
+                None,
+                None,
+                &Command::EditMarkdownSource,
+            )
+        });
         let preview_md = active.is_some_and(|t| {
-            commands::preview_markdown_applies(Some(t), self.path(active_tab).map(|p| p.as_path()))
+            crate::command_registry::command_applies(
+                Some(t),
+                None,
+                None,
+                self.path(active_tab).map(|p| p.as_path()),
+                &Command::PreviewMarkdown,
+            )
         });
         let menu = move |mut menu: gpui_component::menu::PopupMenu,
                          w: &mut Window,

@@ -115,21 +115,6 @@ impl Workspace {
     }
 }
 
-/// Whether a JSON command applies to the tab: only when the tab resolves to
-/// an editor whose gate language is JSON. Oversized (paged read-only) and
-/// binary files never open as editors, so they never qualify either.
-fn json_command_applies(tab: Option<&Tab>, language: &str) -> bool {
-    // The language arrives through the accessor; JSON qualifies because
-    // its table entry says so — no string special case here.
-    let json = omni_core::languages::language_by_id("json").map(|l| l.id);
-    matches!(
-        tab,
-        Some(Tab {
-            resource: Resource::Editor(_),
-            ..
-        })
-    ) && json.is_some_and(|id| id == language)
-}
 #[derive(Clone, Debug, Deserialize, PartialEq, Action)]
 #[action(namespace = omni, no_json)]
 pub(super) struct Run {
@@ -149,30 +134,6 @@ pub(super) enum Overlay {
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
-}
-/// Edit Source applies only to a Markdown preview tab: a media tab whose
-/// state is the Markdown reading view.
-pub(super) fn edit_markdown_applies(tab: Option<&Tab>) -> bool {
-    crate::command_registry::scope_applies(
-        tab,
-        crate::command_registry::CommandScope::MarkdownPreview,
-        None,
-        None,
-        None,
-    )
-}
-
-/// Preview applies only to an editor tab whose document path has a
-/// Markdown extension — classification and highlighting agree through the
-/// same extension vocabulary.
-pub(super) fn preview_markdown_applies(tab: Option<&Tab>, path: Option<&Path>) -> bool {
-    crate::command_registry::scope_applies(
-        tab,
-        crate::command_registry::CommandScope::MarkdownSource,
-        None,
-        None,
-        path,
-    )
 }
 
 pub(super) fn install(cx: &mut App) {
@@ -452,14 +413,20 @@ impl Workspace {
             }
             Command::EditMarkdownSource => {
                 let tab = self.state.tab(self.state.current());
-                if edit_markdown_applies(tab) {
+                if crate::command_registry::command_applies(tab, None, None, None, &cmd) {
                     self.convert_markdown_tab(false, w, cx);
                 }
             }
             Command::PreviewMarkdown => {
                 let id = self.state.current();
                 let tab = self.state.tab(id);
-                if preview_markdown_applies(tab, self.path(id).map(|p| p.as_path())) {
+                if crate::command_registry::command_applies(
+                    tab,
+                    None,
+                    None,
+                    self.path(id).map(|p| p.as_path()),
+                    &cmd,
+                ) {
                     self.convert_markdown_tab(true, w, cx);
                 }
             }
@@ -580,7 +547,13 @@ impl Workspace {
                     _ => return,
                 };
                 let (gate_language, _) = self.json_gate_languages(doc);
-                if !json_command_applies(Some(active), &gate_language) {
+                if !crate::command_registry::command_applies(
+                    Some(active),
+                    Some(&gate_language),
+                    None,
+                    None,
+                    &cmd,
+                ) {
                     return;
                 }
                 let Some(text) = self.editor_text(doc) else {
@@ -626,7 +599,13 @@ impl Workspace {
                     Resource::Editor(doc) => doc,
                     _ => return,
                 };
-                if !json_command_applies(Some(active), &self.editor_language(doc)) {
+                if !crate::command_registry::command_applies(
+                    Some(active),
+                    None,
+                    Some(&self.editor_language(doc)),
+                    None,
+                    &cmd,
+                ) {
                     return;
                 }
                 // The tree always shows the ON-DISK file: a dirty buffer reads
@@ -727,6 +706,23 @@ impl Workspace {
             });
         }
     }
+    pub(super) fn run_palette_command(
+        &mut self,
+        cmd: Command,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(cmd, Command::File(_)) {
+            self.run(cmd, w, cx);
+            self.overlay = None;
+        } else {
+            self.overlay = None;
+            self.run(cmd, w, cx);
+        }
+        if self.overlay.is_none() && !matches!(cmd, Command::Quit) {
+            self.focus_current(w, cx);
+        }
+    }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Overlay::Palette { palette, .. }) = &self.overlay else {
             return;
@@ -734,16 +730,7 @@ impl Workspace {
         let selected = palette.selected;
         let commands = self.palette_matches(cx);
         if let Some((_, cmd)) = commands.get(selected).cloned() {
-            if matches!(cmd, Command::File(_)) {
-                self.run(cmd, w, cx);
-                self.overlay = None;
-            } else {
-                self.overlay = None;
-                self.run(cmd, w, cx);
-            }
-            if self.overlay.is_none() && !matches!(cmd, Command::Quit) {
-                self.focus_current(w, cx);
-            }
+            self.run_palette_command(cmd, w, cx);
         }
     }
     pub(super) fn render_overlay(&self, w: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {

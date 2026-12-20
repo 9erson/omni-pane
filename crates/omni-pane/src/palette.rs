@@ -171,18 +171,6 @@ impl CommandMru {
     }
 }
 
-/// The name of a command's palette row, when one exists — the MRU records
-/// exactly the commands that are palette rows.
-pub fn palette_row_name<T: PartialEq>(
-    table: &[(&'static str, T)],
-    command: &T,
-) -> Option<&'static str> {
-    table
-        .iter()
-        .find(|(_, candidate)| candidate == command)
-        .map(|(name, _)| *name)
-}
-
 /// The ranking tier of a matched name: 0 the query prefixes the whole
 /// name, 1 it prefixes a word inside the name. Recency and static order
 /// are applied by the caller as tie-breakers, not name properties.
@@ -424,13 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn palette_row_name_finds_the_display_name() {
-        let table = [("Save", 1), ("Quit", 2)];
-        assert_eq!(palette_row_name(&table, &2), Some("Quit"));
-        assert_eq!(palette_row_name(&table, &3), None);
-    }
-
-    #[test]
     fn files_candidates_lead_with_live_recents_and_merge_walked_deduped() {
         let dir = std::env::temp_dir().join("omni-palette-files-candidates");
         std::fs::create_dir_all(&dir).unwrap();
@@ -628,17 +609,7 @@ pub(crate) fn render_overlay_palette(
                 .when(i == selected, |el| el.bg(cx.theme().accent))
                 .child(crate::commands::shortcut_label(&name, command, w))
                 .on_click(cx.listener(move |this, _, w, cx| {
-                    if matches!(command, crate::commands::Command::File(_)) {
-                        this.run(command, w, cx);
-                        this.overlay = None;
-                    } else {
-                        this.overlay = None;
-                        this.run(command, w, cx);
-                    }
-                    if this.overlay.is_none() && !matches!(command, crate::commands::Command::Quit)
-                    {
-                        this.focus_current(w, cx);
-                    }
+                    this.run_palette_command(command, w, cx);
                 }))
         }))
         .into_any_element()
