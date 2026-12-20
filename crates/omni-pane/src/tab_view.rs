@@ -327,6 +327,54 @@ impl TabView {
         }
     }
 
+    pub(super) fn footer_info(
+        &self,
+        path: Option<&std::path::Path>,
+        cx: &App,
+    ) -> omni_core::tab_footer::TabFooterInfo {
+        use omni_core::tab_footer::TabFooterInfo;
+        match self {
+            Self::Editor(input) => {
+                let text = input.read(cx).value();
+                let lang = omni_core::languages::current_language(path);
+                let lang_label = if lang.is_empty() {
+                    "Plain Text"
+                } else {
+                    lang.as_ref()
+                };
+                TabFooterInfo::for_text(lang_label, text.as_ref())
+            }
+            Self::Image(view) => TabFooterInfo::from_metadata("Image", &view.read(cx).metadata()),
+            Self::Pdf(view) => TabFooterInfo::from_metadata("PDF", &view.read(cx).metadata()),
+            Self::Sheet(view) => TabFooterInfo::from_metadata("Sheet", &view.read(cx).metadata()),
+            Self::Audio(view) => TabFooterInfo::from_metadata("Audio", &view.read(cx).metadata()),
+            Self::Doc(view) => TabFooterInfo::from_metadata("DOCX", &view.read(cx).metadata()),
+            Self::Markdown(view) => {
+                TabFooterInfo::from_metadata("Markdown", &view.read(cx).metadata())
+            }
+            Self::JsonTree(view) => {
+                TabFooterInfo::from_metadata("JSON Tree", &view.read(cx).metadata())
+            }
+            Self::Large(view) => {
+                TabFooterInfo::from_metadata("Large File", &view.read(cx).metadata())
+            }
+            Self::Directory(view) => {
+                let dir = view.read(cx).directory();
+                let rows = dir
+                    .map(|p| vec![("Path".into(), p.display().to_string())])
+                    .unwrap_or_default();
+                TabFooterInfo::from_metadata("Directory", &rows)
+            }
+            Self::Terminal(view) => {
+                TabFooterInfo::from_metadata("Terminal", &view.read(cx).metadata())
+            }
+            Self::Browser(view) => {
+                TabFooterInfo::from_metadata("Browser", &view.read(cx).metadata())
+            }
+            Self::Error(_) => TabFooterInfo::new("Error", "Unavailable"),
+        }
+    }
+
     pub(super) fn render(&self) -> AnyElement {
         match self {
             Self::Editor(input) => Input::new(input)
