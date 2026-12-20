@@ -164,7 +164,7 @@ impl Default for Session {
 /// shell drops the removed tab's view, releases the orphaned in-memory
 /// buffers, builds a reseeded scratch view when given one, and releases
 /// maximize when indicated.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CloseVerdict {
     /// Editor documents whose last view closed with this tab.
     pub orphaned_docs: Vec<Id>,
@@ -254,6 +254,79 @@ impl Session {
         pane.tabs.push(id);
         pane.active = id;
         (id, replaced)
+    }
+
+    /// The tab currently viewing `path`, if any (editors compare paths).
+    pub fn tab_for_path(&self, path: &Path) -> Option<Id> {
+        self.tabs
+            .iter()
+            .find(|(_, t)| {
+                matches!(&t.resource, Resource::Editor(d) if self.docs.get(d).and_then(|doc| doc.path.as_deref()) == Some(path))
+            })
+            .map(|(id, _)| *id)
+    }
+
+    /// Clear the preview flag on `id` (a non-preview open of an open file).
+    pub fn clear_preview(&mut self, id: Id) {
+        if let Some(t) = self.tabs.get_mut(&id) {
+            t.preview = false;
+        }
+    }
+
+    /// Create a document record for `path` and return its id.
+    pub fn create_document(&mut self, path: PathBuf) -> Id {
+        let doc = self.alloc();
+        self.docs.insert(
+            doc,
+            Document {
+                path: Some(path),
+                number: 0,
+                recovery: None,
+            },
+        );
+        doc
+    }
+
+    /// Whether `tab` is the pane's replaceable empty scratch: unpinned,
+    /// non-preview, path-less, and its buffer unmodified (the shell judges
+    /// modification; the model judges the record).
+    pub fn is_replaceable_scratch(&self, tab: Id) -> bool {
+        self.tabs.get(&tab).is_some_and(|t| match &t.resource {
+            Resource::Editor(doc) => {
+                !t.pinned && !t.preview && self.docs.get(doc).is_some_and(|d| d.path.is_none())
+            }
+            _ => false,
+        })
+    }
+
+    /// Swap `tab` in place within its pane: `new` takes the old tab's slot
+    /// first (so a root never empties and never reseeds), then the old tab
+    /// is removed through cascading removal. Returns the removal verdict.
+    pub fn replace_tab(&mut self, tab: Id, new: Id) -> CloseVerdict {
+        let pane_id = self
+            .layout
+            .panes()
+            .into_iter()
+            .find(|p| p.tabs.contains(&tab))
+            .map(|p| p.id);
+        let Some(pane_id) = pane_id else {
+            return CloseVerdict::default();
+        };
+        {
+            let pane = self.layout.pane_mut(pane_id);
+            let at = pane
+                .tabs
+                .iter()
+                .position(|t| *t == tab)
+                .map(|i| i + 1)
+                .unwrap_or(pane.tabs.len());
+            pane.tabs.insert(at, new);
+            if pane.active == tab {
+                pane.active = new;
+            }
+        }
+        let verdict = self.close_tab(tab);
+        verdict
     }
 
     /// Cascading removal of one tab: remove the tab record, orphan the
@@ -979,5 +1052,56 @@ mod tab_lifecycle_tests {
         s.activate(s.active, preview);
         assert_eq!(s.active, s.layout.panes()[0].id);
         assert_eq!(s.layout.pane(s.active).active, preview);
+    }
+}
+
+#[cfg(test)]
+mod open_flow_tests {
+    use super::*;
+
+    #[test]
+    fn tab_for_path_activates_instead_of_duplicating() {
+        let mut s = Session::default();
+        let doc = s.create_document(PathBuf::from("/tmp/a.txt"));
+        let tab = s.insert_tab(Resource::Editor(doc), false);
+        let found = s.tab_for_path(Path::new("/tmp/a.txt"));
+        assert_eq!(found, Some(tab), "the same path finds the same tab");
+        s.clear_preview(tab);
+        assert!(!s.tabs[&tab].preview);
+    }
+
+    #[test]
+    fn clear_preview_on_non_preview_open() {
+        let mut s = Session::default();
+        let doc = s.create_document(PathBuf::from("/tmp/b.txt"));
+        let tab = s.insert_tab(Resource::Editor(doc), false);
+        // Mark it previewed manually, then clear through a non-preview open.
+        s.tabs.get_mut(&tab).unwrap().preview = true;
+        let found = s.tab_for_path(Path::new("/tmp/b.txt")).unwrap();
+        s.clear_preview(found);
+        assert!(!s.tabs[&found].preview);
+    }
+
+    #[test]
+    fn empty_scratch_replacement_swaps_in_place() {
+        let mut s = Session::default();
+        // Default scratch tab 2 is replaceable.
+        assert!(s.is_replaceable_scratch(2));
+        let scratch = 2;
+        let doc = s.create_document(PathBuf::from("/tmp/real.txt"));
+        let tab = s.insert_tab(Resource::Editor(doc), false);
+        let verdict = s.replace_tab(scratch, tab);
+        // The scratch's document record orphans (no other tab views it).
+        assert_eq!(verdict.orphaned_docs, vec![3]);
+        assert!(!s.tabs.contains_key(&scratch), "old scratch removed");
+        // The new tab swapped into the pane slot.
+        let pane = s.layout.panes()[0];
+        assert!(pane.tabs.contains(&tab), "new tab takes the slot");
+        assert_eq!(&s.docs[&doc].path, &Some(PathBuf::from("/tmp/real.txt")));
+        // A tab whose document has a path is never a replaceable scratch —
+        // the shell judges modification on top of this record check.
+        let doc2 = s.create_document(PathBuf::from("/tmp/c.txt"));
+        let tab2 = s.insert_tab(Resource::Editor(doc2), false);
+        assert!(!s.is_replaceable_scratch(tab2));
     }
 }
