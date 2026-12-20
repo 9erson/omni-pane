@@ -11,7 +11,7 @@ use gpui_component::{ActiveTheme, Theme};
 use super::Terminal;
 
 pub(super) fn indexed(index: usize, theme: &Theme) -> Hsla {
-    let ansi = crate::appearance::terminal_ansi(theme);
+    let ansi = crate::settings_panel::terminal_ansi(theme);
     match index {
         0..16 => rgb(ansi[index]).into(),
         16..232 => {

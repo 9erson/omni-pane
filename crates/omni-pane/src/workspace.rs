@@ -41,7 +41,7 @@ impl Workspace {
             drag_target: None,
         };
         cx.observe_window_appearance(w, |_, w, cx| {
-            crate::appearance::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
+            crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
         })
         .detach();
         cx.observe_global_in::<Preferences>(w, |this, w, cx| {

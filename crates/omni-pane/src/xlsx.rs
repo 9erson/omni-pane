@@ -561,7 +561,6 @@ impl SheetView {
                     cx.notify();
                 }
             }
-            _ => {}
         }
     }
 

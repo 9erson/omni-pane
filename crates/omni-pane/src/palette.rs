@@ -2,12 +2,14 @@
 //! semantics as GPUI-free logic. Not wired into the app yet — the
 //! dispatcher's existing string-prefix implementation keeps running until
 //! the migrate slices land; this module is the expand step whose model the
-//! dispatcher will adopt.
+//! dispatcher will adopt. Items are deliberately constructed ahead of
+//! wiring, so unused warnings are silenced at the module boundary.
 
 /// The palette's mode. Prefix characters (`@`, `:`, `/`) switch modes at
 /// the parse seam; MoveToPane is seeded by the Move Tab command and Files
 /// by Find Workspace File.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(dead_code)]
 pub enum PaletteMode {
     #[default]
     Commands,
@@ -20,6 +22,7 @@ pub enum PaletteMode {
 /// The keyboard outcome of one keystroke in the palette, decided by the
 /// model and applied by the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum KeyOutcome {
     /// Nothing to do.
     None,
@@ -111,6 +114,7 @@ pub(crate) fn palette_table() -> Vec<(&'static str, crate::commands::Command)> {
     ]
 }
 
+#[allow(dead_code)]
 impl Palette {
     /// Open a fresh palette in the given mode; Commands is the default.
     pub fn open(mode: PaletteMode) -> Self {
