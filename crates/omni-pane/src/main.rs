@@ -1,5 +1,6 @@
 mod audio;
 mod browser;
+mod command_registry;
 mod commands;
 mod completions;
 mod docx;
