@@ -14,6 +14,48 @@ use gpui_component::{
 use omni_core::{MediaState, Resource, ZoomState};
 use std::{path::PathBuf, sync::Arc};
 
+/// Lightweight thumbnail/preview descriptor for the right-sidebar inspector.
+#[derive(Clone)]
+pub(super) enum InspectorPreview {
+    Image {
+        path: PathBuf,
+        subtitle: String,
+    },
+    Card {
+        icon: IconName,
+        badge: String,
+        subtitle: String,
+    },
+}
+
+impl InspectorPreview {
+    /// Build a card preview from metadata rows without blocking the UI thread.
+    pub(super) fn from_metadata(
+        icon: IconName,
+        badge: impl Into<String>,
+        metadata: &[(String, String)],
+        preferred_keys: &[&str],
+    ) -> Self {
+        let subtitle = preferred_keys
+            .iter()
+            .filter_map(|key| {
+                metadata
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v.as_str())
+                    .filter(|v| !v.is_empty())
+            })
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Self::Card {
+            icon,
+            badge: badge.into(),
+            subtitle,
+        }
+    }
+}
+
 /// Exhaustive closed enum owning every tab view kind, its construction helpers,
 /// live-resource projection, metadata, rendering, rename propagation, and
 /// viewer command dispatch.
@@ -327,6 +369,117 @@ impl TabView {
         }
     }
 
+    pub(super) fn inspector_preview(
+        &self,
+        path: Option<&std::path::Path>,
+        cx: &App,
+    ) -> InspectorPreview {
+        match self {
+            Self::Image(view) => {
+                let meta = view.read(cx).metadata();
+                let subtitle = meta
+                    .iter()
+                    .find(|(k, _)| k == "Dimensions")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| "Image".into());
+                if let Some(p) = path {
+                    InspectorPreview::Image {
+                        path: p.to_path_buf(),
+                        subtitle,
+                    }
+                } else {
+                    InspectorPreview::Card {
+                        icon: IconName::Frame,
+                        badge: "Image".into(),
+                        subtitle,
+                    }
+                }
+            }
+            Self::Pdf(view) => InspectorPreview::from_metadata(
+                IconName::File,
+                "PDF",
+                &view.read(cx).metadata(),
+                &["Pages", "Title"],
+            ),
+            Self::Sheet(view) => InspectorPreview::from_metadata(
+                IconName::File,
+                "Sheet",
+                &view.read(cx).metadata(),
+                &["Sheet", "Rows"],
+            ),
+            Self::Audio(view) => InspectorPreview::from_metadata(
+                IconName::File,
+                "Audio",
+                &view.read(cx).metadata(),
+                &["Format", "Duration"],
+            ),
+            Self::Doc(view) => InspectorPreview::from_metadata(
+                IconName::File,
+                "DOCX",
+                &view.read(cx).metadata(),
+                &["Blocks", "Images"],
+            ),
+            Self::Markdown(view) => InspectorPreview::from_metadata(
+                IconName::File,
+                "Markdown",
+                &view.read(cx).metadata(),
+                &["Blocks", "Lines"],
+            ),
+            Self::JsonTree(view) => InspectorPreview::from_metadata(
+                IconName::File,
+                "JSON Tree",
+                &view.read(cx).metadata(),
+                &["Nodes", "Size"],
+            ),
+            Self::Large(view) => InspectorPreview::from_metadata(
+                IconName::Frame,
+                "Large File",
+                &view.read(cx).metadata(),
+                &["Size", "Lines"],
+            ),
+            Self::Editor(input) => {
+                let text = input.read(cx).value();
+                let m = omni_core::tab_footer::TextMetrics::from_text(text.as_ref());
+                let lang = omni_core::languages::current_language(path);
+                let badge = if lang.is_empty() {
+                    "Text".into()
+                } else {
+                    lang.to_string()
+                };
+                InspectorPreview::Card {
+                    icon: IconName::File,
+                    badge,
+                    subtitle: format!("{} lines · {} words", m.lines, m.words),
+                }
+            }
+            Self::Directory(_) => InspectorPreview::Card {
+                icon: IconName::Folder,
+                badge: "Directory".into(),
+                subtitle: path
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            },
+            Self::Terminal(view) => InspectorPreview::from_metadata(
+                IconName::SquareTerminal,
+                "Terminal",
+                &view.read(cx).metadata(),
+                &["Directory", "CWD"],
+            ),
+            Self::Browser(view) => InspectorPreview::from_metadata(
+                IconName::Globe,
+                "Browser",
+                &view.read(cx).metadata(),
+                &["URL"],
+            ),
+            Self::Error(_) => InspectorPreview::Card {
+                icon: IconName::File,
+                badge: "Error".into(),
+                subtitle: "Unavailable".into(),
+            },
+        }
+    }
+
     pub(super) fn footer_info(
         &self,
         path: Option<&std::path::Path>,
@@ -529,5 +682,44 @@ impl TabView {
 
     pub(super) fn is_error(&self) -> bool {
         matches!(self, Self::Error(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspector_preview_from_metadata_picks_preferred_values_and_falls_back() {
+        let preview = InspectorPreview::from_metadata(
+            IconName::File,
+            "PDF",
+            &[
+                ("Name".into(), "report.pdf".into()),
+                ("Pages".into(), "12".into()),
+                ("Title".into(), "Annual Report".into()),
+            ],
+            &["Pages", "Title"],
+        );
+        match preview {
+            InspectorPreview::Card {
+                badge, subtitle, ..
+            } => {
+                assert_eq!(badge, "PDF");
+                assert_eq!(subtitle, "12 · Annual Report");
+            }
+            InspectorPreview::Image { .. } => panic!("expected card preview"),
+        }
+
+        let empty = InspectorPreview::from_metadata(IconName::File, "DOCX", &[], &["Blocks"]);
+        match empty {
+            InspectorPreview::Card {
+                badge, subtitle, ..
+            } => {
+                assert_eq!(badge, "DOCX");
+                assert_eq!(subtitle, "");
+            }
+            InspectorPreview::Image { .. } => panic!("expected card preview"),
+        }
     }
 }
