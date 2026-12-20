@@ -629,7 +629,12 @@ impl AudioView {
             let duration = self.duration_ms();
             if duration > 0 && self.position_ms >= duration {
                 if let Err(err) = player.try_seek(file_to_progress_ms(0, self.speed)) {
-                    eprintln!("Audio restart seek failed: {err}");
+                    omni_core::observability::warn(
+                        "omni_pane::audio",
+                        "restart_seek_failed",
+                        format!("Audio restart seek failed: {err}"),
+                        Some(serde_json::json!({ "path": self.path.display().to_string() })),
+                    );
                 }
                 self.position_ms = 0;
             }
@@ -686,7 +691,14 @@ impl AudioView {
             return;
         }
         if let Err(err) = player.try_seek(file_to_progress_ms(target, self.speed)) {
-            eprintln!("Audio seek failed: {err}");
+            omni_core::observability::warn(
+                "omni_pane::audio",
+                "seek_failed",
+                format!("Audio seek failed: {err}"),
+                Some(
+                    serde_json::json!({ "path": self.path.display().to_string(), "target_ms": target }),
+                ),
+            );
         }
         self.position_ms = target;
         self.reveal_hud(window, cx);
