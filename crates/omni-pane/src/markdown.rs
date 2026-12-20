@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    FocusHandle, Focusable, FontWeight, IntoElement, ParentElement, Render, Styled, Window, div,
-    prelude::*, px,
+    FocusHandle, Focusable, FontWeight, IntoElement, MouseButton, ParentElement, Render, Styled,
+    Window, div, prelude::*, px,
 };
 use gpui_component::ActiveTheme;
 
@@ -403,6 +403,11 @@ impl Render for MarkdownView {
         }
         div()
             .id("markdown-view")
+            .track_focus(&self.focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, _| w.focus(&this.focus)),
+            )
             .size_full()
             .bg(cx.theme().background)
             .overflow_y_scroll()
