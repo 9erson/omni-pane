@@ -1,0 +1,461 @@
+use crate::{
+    Workspace, audio::AudioView, browser::Browser, commands::Command, docx::DocxView, files::Files,
+    json_tree::JsonTreeView, large_file::LargeFile, markdown::MarkdownView, pdf::PdfView,
+    terminal::Terminal, viewer::ImageView, viewer_commands::ViewerCommand, xlsx::SheetView,
+};
+use gpui::{
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, Window, div,
+    prelude::*,
+};
+use gpui_component::{
+    IconName,
+    input::{Input, InputState},
+};
+use omni_core::{MediaState, Resource, ZoomState};
+use std::{path::PathBuf, sync::Arc};
+
+/// Exhaustive closed enum owning every tab view kind, its construction helpers,
+/// live-resource projection, metadata, rendering, rename propagation, and
+/// viewer command dispatch.
+pub(super) enum TabView {
+    Large(Entity<LargeFile>),
+    Image(Entity<ImageView>),
+    Pdf(Entity<PdfView>),
+    Sheet(Entity<SheetView>),
+    Audio(Entity<AudioView>),
+    Doc(Entity<DocxView>),
+    Markdown(Entity<MarkdownView>),
+    JsonTree(Entity<JsonTreeView>),
+    Editor(Entity<InputState>),
+    Directory(Entity<Files>),
+    Terminal(Entity<Terminal>),
+    Browser(Entity<Browser>),
+    Error(String),
+}
+
+fn command_callback(
+    weak: gpui::WeakEntity<Workspace>,
+) -> Arc<dyn Fn(Command, &mut Window, &mut App)> {
+    Arc::new(move |cmd, w, cx| {
+        let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
+    })
+}
+
+fn browser_opener(weak: gpui::WeakEntity<Workspace>) -> Arc<dyn Fn(&str, &mut Window, &mut App)> {
+    Arc::new(move |url, w, cx| {
+        let _ = weak.update(cx, |this, cx| {
+            this.add(Resource::Browser(url.to_owned()), false, w, cx)
+        });
+    })
+}
+
+fn observe_changed<T: 'static>(view: &Entity<T>, cx: &mut Context<Workspace>) {
+    cx.observe(view, |this, _, cx| this.changed(cx)).detach();
+}
+
+impl TabView {
+    // --- Construction factories (shared wiring across all viewer kinds) ---
+
+    pub(super) fn paged(path: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let view = cx.new(|cx| LargeFile::new(path, w, cx));
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        Self::Large(view)
+    }
+
+    pub(super) fn image(
+        path: PathBuf,
+        zoom: ZoomState,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let on_command = command_callback(cx.weak_entity());
+        let view = cx.new(|cx| ImageView::new(path, zoom, on_command, w, cx));
+        observe_changed(&view, cx);
+        Self::Image(view)
+    }
+
+    pub(super) fn pdf(
+        path: PathBuf,
+        zoom: ZoomState,
+        page: u32,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let on_command = command_callback(cx.weak_entity());
+        let view = cx.new(|cx| PdfView::new(path, zoom, page, on_command, w, cx));
+        observe_changed(&view, cx);
+        Self::Pdf(view)
+    }
+
+    pub(super) fn sheet(
+        path: PathBuf,
+        sheet: u32,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let on_command = command_callback(cx.weak_entity());
+        let view = cx.new(|cx| SheetView::new(path, sheet, on_command, w, cx));
+        observe_changed(&view, cx);
+        Self::Sheet(view)
+    }
+
+    pub(super) fn audio(
+        path: PathBuf,
+        position_ms: u64,
+        speed: f32,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let on_command = command_callback(cx.weak_entity());
+        let view = cx.new(|cx| AudioView::new(path, position_ms, speed, on_command, w, cx));
+        observe_changed(&view, cx);
+        Self::Audio(view)
+    }
+
+    pub(super) fn doc(path: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let open_url = browser_opener(cx.weak_entity());
+        let view = cx.new(|cx| DocxView::new(path, open_url, w, cx));
+        observe_changed(&view, cx);
+        Self::Doc(view)
+    }
+
+    pub(super) fn json_tree(path: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let view = cx.new(|cx| JsonTreeView::new(path, w, cx));
+        observe_changed(&view, cx);
+        Self::JsonTree(view)
+    }
+
+    /// Markdown preview falls back to the read-only paged viewer when the file
+    /// exceeds the editor size cap or cannot be read as UTF-8 text.
+    pub(super) fn markdown(path: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let oversized = std::fs::metadata(&path)
+            .is_ok_and(|m| m.len() > omni_core::buffers::MAX_EDITABLE_BYTES as u64);
+        if oversized || omni_core::read_text(&path).is_err() {
+            return Self::paged(path, w, cx);
+        }
+        let open_url = browser_opener(cx.weak_entity());
+        let view = cx.new(|cx| MarkdownView::new(path, open_url, w, cx));
+        Self::Markdown(view)
+    }
+
+    pub(super) fn media(
+        path: PathBuf,
+        state: MediaState,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        match state {
+            MediaState::Image { zoom } => Self::image(path, zoom, w, cx),
+            MediaState::Pdf { zoom, page } => Self::pdf(path, zoom, page, w, cx),
+            MediaState::Sheet { sheet } => Self::sheet(path, sheet, w, cx),
+            MediaState::Audio { position_ms, speed } => {
+                Self::audio(path, position_ms, speed, w, cx)
+            }
+            MediaState::Doc {} => Self::doc(path, w, cx),
+            MediaState::Markdown {} => Self::markdown(path, w, cx),
+            MediaState::Json {} => Self::json_tree(path, w, cx),
+        }
+    }
+
+    // --- Exhaustive operations across all 13 variants ---
+
+    /// Project the live view's current resource (unflushed terminal cwd,
+    /// browser url, directory path, or viewer zoom/page/sheet/audio state).
+    pub(super) fn live_resource(&self, cx: &App) -> Option<Resource> {
+        match self {
+            Self::Terminal(t) => Some(Resource::Terminal(t.read(cx).cwd())),
+            Self::Browser(b) => Some(Resource::Browser(b.read(cx).url())),
+            Self::Directory(f) => f.read(cx).directory().map(Resource::Directory),
+            Self::Image(v) => Some(v.read(cx).resource()),
+            Self::Pdf(v) => Some(v.read(cx).resource()),
+            Self::Sheet(v) => Some(v.read(cx).resource()),
+            Self::Audio(v) => Some(v.read(cx).resource()),
+            Self::Doc(v) => Some(v.read(cx).resource()),
+            Self::Markdown(v) => Some(v.read(cx).resource()),
+            Self::JsonTree(v) => Some(v.read(cx).resource()),
+            Self::Large(_) | Self::Editor(_) | Self::Error(_) => None,
+        }
+    }
+
+    /// Update the watched path after a rename inside the explorer.
+    pub(super) fn set_path(&self, updated: PathBuf, w: &mut Window, cx: &mut App) {
+        match self {
+            Self::Image(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+            }
+            Self::Pdf(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+            }
+            Self::Sheet(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+            }
+            Self::Audio(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+            }
+            Self::Doc(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+            }
+            Self::Markdown(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+            }
+            Self::JsonTree(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+            }
+            Self::Large(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
+            | Self::Error(_) => {}
+        }
+    }
+
+    pub(super) fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        match self {
+            Self::Large(v) => Some(v.focus_handle(cx)),
+            Self::Image(v) => Some(v.focus_handle(cx)),
+            Self::Pdf(v) => Some(v.focus_handle(cx)),
+            Self::Sheet(v) => Some(v.focus_handle(cx)),
+            Self::Audio(v) => Some(v.focus_handle(cx)),
+            Self::Doc(v) => Some(v.focus_handle(cx)),
+            Self::Markdown(v) => Some(v.focus_handle(cx)),
+            Self::JsonTree(v) => Some(v.focus_handle(cx)),
+            Self::Editor(v) => Some(v.focus_handle(cx)),
+            Self::Directory(v) => Some(v.focus_handle(cx)),
+            Self::Terminal(v) => Some(v.focus_handle(cx)),
+            Self::Browser(v) => Some(v.focus_handle(cx)),
+            Self::Error(_) => None,
+        }
+    }
+
+    pub(super) fn live_title(&self, cx: &App) -> Option<String> {
+        match self {
+            Self::Terminal(t) => Some(t.read(cx).title()),
+            Self::Browser(b) => Some(b.read(cx).title()),
+            Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Sheet(_)
+            | Self::Audio(_)
+            | Self::Doc(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Error(_) => None,
+        }
+    }
+
+    pub(super) fn is_busy(&self, cx: &App) -> bool {
+        match self {
+            Self::Terminal(t) => t.read(cx).busy(),
+            Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Sheet(_)
+            | Self::Audio(_)
+            | Self::Doc(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Browser(_)
+            | Self::Error(_) => false,
+        }
+    }
+
+    pub(super) fn is_playing(&self, cx: &App) -> bool {
+        match self {
+            Self::Audio(v) => v.read(cx).is_playing(),
+            Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Sheet(_)
+            | Self::Doc(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
+            | Self::Error(_) => false,
+        }
+    }
+
+    pub(super) fn is_large(&self) -> bool {
+        match self {
+            Self::Large(_) => true,
+            Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Sheet(_)
+            | Self::Audio(_)
+            | Self::Doc(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
+            | Self::Error(_) => false,
+        }
+    }
+
+    pub(super) fn tab_icon_override(&self) -> Option<IconName> {
+        self.is_large().then_some(IconName::Frame)
+    }
+
+    pub(super) fn inspector_metadata(&self, cx: &App) -> Vec<(String, String)> {
+        match self {
+            Self::Browser(view) => view.read(cx).metadata(),
+            Self::Terminal(view) => view.read(cx).metadata(),
+            Self::Image(view) => view.read(cx).metadata(),
+            Self::Pdf(view) => view.read(cx).metadata(),
+            Self::Sheet(view) => view.read(cx).metadata(),
+            Self::Audio(view) => view.read(cx).metadata(),
+            Self::Doc(view) => view.read(cx).metadata(),
+            Self::Markdown(view) => view.read(cx).metadata(),
+            Self::JsonTree(view) => view.read(cx).metadata(),
+            Self::Large(view) => view.read(cx).metadata(),
+            Self::Editor(_) | Self::Directory(_) | Self::Error(_) => Vec::new(),
+        }
+    }
+
+    pub(super) fn render(&self) -> AnyElement {
+        match self {
+            Self::Editor(input) => Input::new(input)
+                .h_full()
+                .appearance(false)
+                .bordered(false)
+                .into_any_element(),
+            Self::Directory(view) => view.clone().into_any_element(),
+            Self::Terminal(view) => view.clone().into_any_element(),
+            Self::Browser(view) => view.clone().into_any_element(),
+            Self::Image(view) => view.clone().into_any_element(),
+            Self::Pdf(view) => view.clone().into_any_element(),
+            Self::Sheet(view) => view.clone().into_any_element(),
+            Self::Audio(view) => view.clone().into_any_element(),
+            Self::Doc(view) => view.clone().into_any_element(),
+            Self::Markdown(view) => view.clone().into_any_element(),
+            Self::JsonTree(view) => view.clone().into_any_element(),
+            Self::Large(view) => view.clone().into_any_element(),
+            Self::Error(error) => div().p_4().child(error.clone()).into_any_element(),
+        }
+    }
+
+    /// Dispatch a viewer verb directly to the owning view entity.
+    pub(super) fn dispatch_viewer_command(
+        &self,
+        cmd: ViewerCommand,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        match (self, cmd) {
+            (Self::Image(view), ViewerCommand::Image(image)) => {
+                let view = view.clone();
+                view.update(cx, |view, cx| view.apply_image_command(image, cx));
+                true
+            }
+            (Self::Pdf(view), ViewerCommand::Pdf(pdf)) => {
+                let view = view.clone();
+                view.update(cx, |view, cx| view.apply_pdf_command(pdf, w, cx));
+                true
+            }
+            (Self::Sheet(view), ViewerCommand::Sheet(sheet)) => {
+                let view = view.clone();
+                view.update(cx, |view, cx| view.apply_sheet_command(sheet, cx));
+                true
+            }
+            (Self::Audio(view), ViewerCommand::Audio(audio)) => {
+                let view = view.clone();
+                view.update(cx, |view, cx| view.apply_audio_command(audio, w, cx));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // --- Minimal typed accessors for callers that legitimately need the entity ---
+
+    pub(super) fn as_editor(&self) -> Option<&Entity<InputState>> {
+        match self {
+            Self::Editor(input) => Some(input),
+            Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Sheet(_)
+            | Self::Audio(_)
+            | Self::Doc(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
+            | Self::Error(_) => None,
+        }
+    }
+
+    pub(super) fn as_directory(&self) -> Option<&Entity<Files>> {
+        match self {
+            Self::Directory(files) => Some(files),
+            Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Sheet(_)
+            | Self::Audio(_)
+            | Self::Doc(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
+            | Self::Error(_) => None,
+        }
+    }
+
+    pub(super) fn as_terminal(&self) -> Option<&Entity<Terminal>> {
+        match self {
+            Self::Terminal(terminal) => Some(terminal),
+            Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Sheet(_)
+            | Self::Audio(_)
+            | Self::Doc(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Browser(_)
+            | Self::Error(_) => None,
+        }
+    }
+
+    pub(super) fn as_browser(&self) -> Option<&Entity<Browser>> {
+        match self {
+            Self::Browser(browser) => Some(browser),
+            Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Sheet(_)
+            | Self::Audio(_)
+            | Self::Doc(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Error(_) => None,
+        }
+    }
+
+    pub(super) fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+}
