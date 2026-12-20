@@ -555,15 +555,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let path = path.canonicalize().unwrap_or(path);
-        if let Some(id) = self
-            .state
-            .tabs
-            .keys()
-            .copied()
-            .find(|&i| self.path(i) == Some(&path))
-        {
+        // Already open: activate instead of duplicating; a non-preview open
+        // clears the existing tab's preview flag (model work).
+        if let Some(id) = self.state.tab_for_path(&path) {
             if !preview {
-                self.state.tabs.get_mut(&id).unwrap().preview = false
+                self.state.clear_preview(id);
             }
             self.activate(id, w, cx);
             return;
@@ -576,25 +572,21 @@ impl Workspace {
                 state: MediaState::for_kind(kind),
             }
         } else {
-            let d = self.state.alloc();
-            self.state.docs.insert(
-                d,
-                Document {
-                    path: Some(path),
-                    number: 0,
-                    recovery: None,
-                },
-            );
-            Resource::Editor(d)
+            // Document creation is model work.
+            Resource::Editor(self.state.create_document(path))
         };
         let current = self.state.current();
+        // The emptiness judgment (live buffer inspection) stays in the
+        // shell; the replacement itself is shared model removal semantics.
         let replace = !preview && self.scratch_tab(current);
         if replace {
-            let id = self.insert(resource, false);
-            let pane = self.state.layout.pane_mut(self.state.active);
-            pane.tabs.push(id);
-            pane.active = id;
-            self.remove(current);
+            // Drop the replaced scratch's view alongside the model swap.
+            self.views.remove(&current);
+            let tab = self.state.insert_tab(resource, false);
+            let verdict = self.state.replace_tab(current, tab);
+            for doc in verdict.orphaned_docs {
+                self.buffers.remove(&doc);
+            }
             self.focus_current(w, cx);
         } else {
             self.add(resource, preview, w, cx)
