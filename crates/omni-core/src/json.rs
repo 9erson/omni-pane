@@ -7,32 +7,45 @@
 
 use serde_json::Value;
 
+/// 1-based line and column of a JSON parse or serialization failure.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct JsonError {
+    pub line: usize,
+    pub column: usize,
+}
+
+impl std::fmt::Display for JsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}, column {}", self.line, self.column)
+    }
+}
+
 /// Validate without transforming: `Ok(())` for valid JSON, otherwise the
 /// 1-based line and column of the first parse error.
-pub fn validate(text: &str) -> Result<(), (usize, usize)> {
+pub fn validate(text: &str) -> Result<(), JsonError> {
     position(&serde_json::from_str::<Value>(text))
 }
 
 /// Pretty-print with two-space indentation. Invalid input yields the same
 /// error position as [`validate`] and must leave the caller's buffer alone.
-pub fn format(text: &str) -> Result<String, (usize, usize)> {
+pub fn format(text: &str) -> Result<String, JsonError> {
     let value = serde_json::from_str::<Value>(text).map_err(|e| position(&Err(e)).unwrap_err())?;
-    serde_json::to_string_pretty(&value).map_err(|_| (1, 1))
+    serde_json::to_string_pretty(&value).map_err(|_| JsonError { line: 1, column: 1 })
 }
 
 /// Strip insignificant whitespace, keeping the document on one line.
-pub fn minify(text: &str) -> Result<String, (usize, usize)> {
+pub fn minify(text: &str) -> Result<String, JsonError> {
     let value = serde_json::from_str::<Value>(text).map_err(|e| position(&Err(e)).unwrap_err())?;
-    serde_json::to_string(&value).map_err(|_| (1, 1))
+    serde_json::to_string(&value).map_err(|_| JsonError { line: 1, column: 1 })
 }
 
-fn position(result: &Result<Value, serde_json::Error>) -> Result<(), (usize, usize)> {
+fn position(result: &Result<Value, serde_json::Error>) -> Result<(), JsonError> {
     // serde_json already reports 1-based columns; EOF on empty input reports
     // column 0, which clamps to 1 so the message always points somewhere.
-    result
-        .as_ref()
-        .map(|_| ())
-        .map_err(|e| (e.line().max(1), e.column().max(1)))
+    result.as_ref().map(|_| ()).map_err(|e| JsonError {
+        line: e.line().max(1),
+        column: e.column().max(1),
+    })
 }
 
 /// The default node budget for [`tree_model`].
@@ -198,23 +211,23 @@ mod tests {
         // serde_json's position is where the parser stopped; columns are
         // 1-based with 0 (line start / EOF) clamped to 1 for display.
         let broken = "{\n  \"a\": tru\n}";
-        assert_eq!(validate(broken), Err((3, 1)));
+        assert_eq!(validate(broken), Err(JsonError { line: 3, column: 1 }));
         let early = "[1,\n2]]";
-        assert_eq!(validate(early), Err((2, 3)));
+        assert_eq!(validate(early), Err(JsonError { line: 2, column: 3 }));
     }
 
     #[test]
     fn format_and_minify_report_the_same_error_position() {
         let broken = "{\n  \"a\": tru\n}";
-        assert_eq!(format(broken), Err((3, 1)));
-        assert_eq!(minify(broken), Err((3, 1)));
+        assert_eq!(format(broken), Err(JsonError { line: 3, column: 1 }));
+        assert_eq!(minify(broken), Err(JsonError { line: 3, column: 1 }));
     }
 
     #[test]
     fn empty_buffer_is_invalid_and_never_reaches_a_rewrite() {
-        assert_eq!(validate(""), Err((1, 1)));
-        assert_eq!(format(""), Err((1, 1)));
-        assert_eq!(minify(""), Err((1, 1)));
+        assert_eq!(validate(""), Err(JsonError { line: 1, column: 1 }));
+        assert_eq!(format(""), Err(JsonError { line: 1, column: 1 }));
+        assert_eq!(minify(""), Err(JsonError { line: 1, column: 1 }));
     }
 
     #[test]

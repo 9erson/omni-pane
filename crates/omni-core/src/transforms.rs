@@ -89,7 +89,10 @@ pub fn deduplicate_lines(text: &str, range: Option<(usize, usize)>) -> String {
         let mut seen = std::collections::BTreeSet::new();
         lines
             .iter()
-            .filter(|line| seen.insert((*line).to_string()))
+            .filter(|line| {
+                let normalized = line.strip_suffix('\r').unwrap_or(line);
+                seen.insert(normalized.to_owned())
+            })
             .map(|line| (*line).to_owned())
             .collect()
     });
@@ -110,6 +113,28 @@ pub fn trim_trailing_whitespace(text: &str, range: Option<(usize, usize)>) -> St
     format!("{head}{trimmed}{tail}")
 }
 
+fn span_bounds(text: &str, range: Option<(usize, usize)>) -> (usize, usize) {
+    match range {
+        Some((start, end)) if start < end => {
+            let start = start.min(text.len()).min(end);
+            let end = end.min(text.len());
+            (start, end)
+        }
+        _ => (0, text.len()),
+    }
+}
+
+/// Apply an infallible character transform to exactly the selected span.
+fn map_span(
+    text: &str,
+    range: Option<(usize, usize)>,
+    transform: impl Fn(&str) -> String,
+) -> String {
+    let (start, end) = span_bounds(text, range);
+    let transformed = transform(&text[start..end]);
+    format!("{}{transformed}{}", &text[..start], &text[end..])
+}
+
 /// Apply a character transform to exactly the selected span; an empty or
 /// omitted range means the whole buffer.
 fn apply_to_span(
@@ -117,14 +142,7 @@ fn apply_to_span(
     range: Option<(usize, usize)>,
     transform: impl Fn(&str) -> Result<String, TransformError>,
 ) -> Result<String, TransformError> {
-    let (start, end) = match range {
-        Some((start, end)) if start < end => {
-            let start = start.min(text.len()).min(end);
-            let end = end.min(text.len());
-            (start, end)
-        }
-        _ => (0, text.len()),
-    };
+    let (start, end) = span_bounds(text, range);
     let transformed = transform(&text[start..end])?;
     Ok(format!("{}{transformed}{}", &text[..start], &text[end..]))
 }
@@ -134,7 +152,7 @@ const BASE64_ALPHABET: &[u8; 64] =
 
 /// Base64 Encode: RFC 4648 standard alphabet with padding.
 pub fn base64_encode(text: &str, range: Option<(usize, usize)>) -> String {
-    apply_to_span(text, range, |input| {
+    map_span(text, range, |input| {
         let bytes = input.as_bytes();
         let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
         for chunk in bytes.chunks(3) {
@@ -155,9 +173,8 @@ pub fn base64_encode(text: &str, range: Option<(usize, usize)>) -> String {
                 out.push('=');
             }
         }
-        Ok(out)
+        out
     })
-    .unwrap_or_else(|_| String::new())
 }
 
 /// Base64 Decode: strict RFC 4648 — rejects embedded whitespace, any
@@ -210,7 +227,7 @@ pub fn base64_decode(text: &str, range: Option<(usize, usize)>) -> Result<String
 /// URL Encode: RFC 3986 — unreserved characters stay intact, every other
 /// byte percent-encoded as UTF-8, space becomes `%20` (never `+`).
 pub fn url_encode(text: &str, range: Option<(usize, usize)>) -> String {
-    apply_to_span(text, range, |input| {
+    map_span(text, range, |input| {
         let mut out = String::with_capacity(input.len());
         for c in input.chars() {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
@@ -221,9 +238,8 @@ pub fn url_encode(text: &str, range: Option<(usize, usize)>) -> String {
                 }
             }
         }
-        Ok(out)
+        out
     })
-    .unwrap_or_else(|_| String::new())
 }
 
 /// URL Decode: every `%` must be followed by two hex digits; the decoded

@@ -95,7 +95,7 @@ impl Workspace {
         &mut self,
         doc: Id,
         text: &str,
-        transform: fn(&str) -> Result<String, (usize, usize)>,
+        transform: fn(&str) -> Result<String, omni_core::json::JsonError>,
         done: &'static str,
         w: &mut Window,
         cx: &mut Context<Workspace>,
@@ -105,11 +105,8 @@ impl Workspace {
                 self.rewrite_editor_buffer(doc, rewritten, w, cx);
                 self.report_toast(done, cx);
             }
-            Err((line, column)) => {
-                self.report_toast(
-                    format!("Invalid JSON at line {line}, column {column}; buffer unchanged"),
-                    cx,
-                );
+            Err(err) => {
+                self.report_toast(format!("Invalid JSON at {err}; buffer unchanged"), cx);
             }
         }
     }
@@ -564,8 +561,8 @@ impl Workspace {
                         self.report_toast(
                             match omni_core::json::validate(&text) {
                                 Ok(()) => "JSON valid".to_owned(),
-                                Err((line, column)) => {
-                                    format!("Invalid JSON at line {line}, column {column}")
+                                Err(err) => {
+                                    format!("Invalid JSON at {err}")
                                 }
                             },
                             cx,

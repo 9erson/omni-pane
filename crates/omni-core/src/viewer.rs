@@ -410,6 +410,21 @@ fn format_from_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
+fn image_format_from_mime(mime: &str, ext_format: Option<&'static str>) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("PNG"),
+        "image/jpeg" => Some("JPEG"),
+        "image/webp" => Some("WebP"),
+        "image/gif" => Some("GIF"),
+        "image/bmp" => Some("BMP"),
+        "image/tiff" => Some("TIFF"),
+        // XML-prefixed SVGs match infer's `text/xml` rule; keep SVG only for `.svg`.
+        "text/xml" if ext_format == Some("SVG") => Some("SVG"),
+        // Known non-v1 types (HEIC, PDF, archives, executables, etc.) keep existing behavior.
+        _ => None,
+    }
+}
+
 /// Classify a v1 image format using extension first, then `infer` magic-byte
 /// sniffing as the deciding/correcting step.
 pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<&'static str> {
@@ -418,18 +433,7 @@ pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Optio
         return ext_format;
     };
     match infer::get(buf) {
-        Some(ty) => match ty.mime_type() {
-            "image/png" => Some("PNG"),
-            "image/jpeg" => Some("JPEG"),
-            "image/webp" => Some("WebP"),
-            "image/gif" => Some("GIF"),
-            "image/bmp" => Some("BMP"),
-            "image/tiff" => Some("TIFF"),
-            // XML-prefixed SVGs match infer's `text/xml` rule; keep SVG only for `.svg`.
-            "text/xml" if ext_format == Some("SVG") => Some("SVG"),
-            // Known non-v1 types (HEIC, PDF, archives, executables, etc.) keep existing behavior.
-            _ => None,
-        },
+        Some(ty) => image_format_from_mime(ty.mime_type(), ext_format),
         None => ext_format,
     }
 }
@@ -586,11 +590,11 @@ pub fn detect_image_format(path: &Path) -> Option<&'static str> {
 /// previews as Markdown whatever bytes it holds.
 pub fn markdown_format_from_extension(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
-        Some("Markdown")
-    } else {
-        None
-    }
+    let md = crate::languages::language_by_id("markdown")?;
+    md.extensions
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+        .then_some("Markdown")
 }
 
 pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<ViewerKind> {
@@ -627,7 +631,9 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
         Some(ty) if is_spreadsheet_mime(ty.mime_type()) => Some(ViewerKind::Sheet),
         Some(ty) if is_audio_mime(ty.mime_type()) => Some(ViewerKind::Audio),
         Some(ty) if is_doc_mime(ty.mime_type()) => Some(ViewerKind::Doc),
-        Some(_) if detect_image_format_from_bytes(path, Some(buf)).is_some() => {
+        Some(ty)
+            if image_format_from_mime(ty.mime_type(), format_from_extension(path)).is_some() =>
+        {
             Some(ViewerKind::Image)
         }
         // `infer`'s OOXML scan misses real docx archives whose large early
