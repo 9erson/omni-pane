@@ -242,6 +242,8 @@ impl Workspace {
                 ("New Browser", Command::Browser),
                 ("Toggle Explorer", Command::Explorer),
                 ("Toggle Inspector", Command::Inspector),
+                ("Close Tab", Command::Close),
+                ("Reopen Closed Tab", Command::ReopenClosedTab),
                 ("Pin Tab", Command::Pin),
                 ("Swap Panes", Command::SwapPanes),
                 ("Equalize Splits", Command::EqualizeSplits),

@@ -49,6 +49,7 @@ pub(super) enum Command {
     JumpToTab(usize),
     /// Focus the last tab of the active pane whatever the count.
     JumpToLastTab,
+    ReopenClosedTab,
     Close,
     Pin,
     Maximize,
@@ -181,7 +182,7 @@ pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
     search.update(cx, |input, cx| input.focus(w, cx));
     overlay
 }
-pub(super) fn shortcut_defaults() -> [(&'static str, Command); 36] {
+pub(super) fn shortcut_defaults() -> [(&'static str, Command); 37] {
     [
         ("ctrl-tab", Command::NextTab),
         ("ctrl-shift-tab", Command::PreviousTab),
@@ -201,6 +202,7 @@ pub(super) fn shortcut_defaults() -> [(&'static str, Command); 36] {
         ("ctrl-7", Command::JumpToTab(7)),
         ("ctrl-8", Command::JumpToTab(8)),
         ("ctrl-9", Command::JumpToLastTab),
+        ("cmd-shift-t", Command::ReopenClosedTab),
         ("cmd-alt-left", Command::FocusPaneLeft),
         ("cmd-alt-right", Command::FocusPaneRight),
         ("cmd-alt-up", Command::FocusPaneUp),
@@ -630,6 +632,7 @@ impl Workspace {
                     self.activate(*tab, w, cx);
                 }
             }
+            Command::ReopenClosedTab => self.reopen_closed(w, cx),
             Command::SwapPanes => {
                 // Whole sibling subtrees exchange; the pane keeps its
                 // active tab, so focus rides along. No sibling → silent.
@@ -1997,6 +2000,35 @@ mod tests {
             pinned: false,
             preview: false,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn reopen_closed_tab_binds_and_matches() {
+        for query in ["reopenclosedtab", "reopen", "reopen closed tab"] {
+            assert!(
+                palette_matches(query, &CommandMru::default())
+                    .iter()
+                    .any(|(_, cmd)| *cmd == Command::ReopenClosedTab),
+                "palette should match {query}"
+            );
+        }
+        // cmd-shift-t was verified free; it parses and binds globally.
+        assert!(valid_shortcut("cmd-shift-t"));
+        let mut keymap = Keymap::default();
+        for (key, command) in shortcut_defaults() {
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, None)]);
+        }
+        let no_ctx: Vec<KeyContext> = Vec::new();
+        let (bindings, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("cmd-shift-t").unwrap()], &no_ctx);
+        assert!(
+            bindings
+                .iter()
+                .any(|binding| binding.action().partial_eq(&Run {
+                    command: Command::ReopenClosedTab
+                })),
+            "cmd-shift-t must resolve to Reopen Closed Tab"
+        );
     }
 
     #[::core::prelude::v1::test]
