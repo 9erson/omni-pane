@@ -17,7 +17,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
 };
-use omni_core::{Document, Id, MediaState, Resource, Settings, Tab};
+use omni_core::{Direction, Document, Id, MediaState, Resource, Settings, Tab};
 use serde::Deserialize;
 
 use crate::viewer_commands::viewer_command_applies;
@@ -34,6 +34,12 @@ pub(super) enum Command {
     Browser,
     SplitRight,
     SplitDown,
+    FocusPaneLeft,
+    FocusPaneRight,
+    FocusPaneUp,
+    FocusPaneDown,
+    FocusNextPane,
+    FocusPreviousPane,
     Close,
     Pin,
     Maximize,
@@ -166,15 +172,21 @@ pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
     search.update(cx, |input, cx| input.focus(w, cx));
     overlay
 }
-pub(super) fn shortcut_defaults() -> [(&'static str, Command); 19] {
+pub(super) fn shortcut_defaults() -> [(&'static str, Command); 25] {
     [
         ("ctrl-tab", Command::NextTab),
         ("ctrl-shift-tab", Command::PreviousTab),
         ("cmd-n", Command::NewWindow),
         ("cmd-q", Command::Quit),
         ("cmd-shift-s", Command::SaveAs),
-        ("cmd-alt-right", Command::SplitRight),
-        ("cmd-alt-down", Command::SplitDown),
+        ("cmd-alt-shift-right", Command::SplitRight),
+        ("cmd-alt-shift-down", Command::SplitDown),
+        ("cmd-alt-left", Command::FocusPaneLeft),
+        ("cmd-alt-right", Command::FocusPaneRight),
+        ("cmd-alt-up", Command::FocusPaneUp),
+        ("cmd-alt-down", Command::FocusPaneDown),
+        ("ctrl-alt-right", Command::FocusNextPane),
+        ("ctrl-alt-left", Command::FocusPreviousPane),
         ("cmd-b", Command::Explorer),
         ("cmd-alt-b", Command::Inspector),
         ("cmd-j", Command::Terminal),
@@ -551,6 +563,12 @@ impl Workspace {
             Command::Browser => self.add(Resource::Browser(String::new()), false, w, cx),
             Command::SplitRight => self.split(true, false, None, w, cx),
             Command::SplitDown => self.split(false, false, None, w, cx),
+            Command::FocusPaneLeft => self.focus_directional(Direction::Left, w, cx),
+            Command::FocusPaneRight => self.focus_directional(Direction::Right, w, cx),
+            Command::FocusPaneUp => self.focus_directional(Direction::Up, w, cx),
+            Command::FocusPaneDown => self.focus_directional(Direction::Down, w, cx),
+            Command::FocusNextPane => self.focus_cyclic(true, w, cx),
+            Command::FocusPreviousPane => self.focus_cyclic(false, w, cx),
             Command::Close => self.close(self.state.current(), w, cx),
             Command::Save => self.save(self.state.current(), false, false, w, cx),
             Command::Pin => {
@@ -2007,6 +2025,83 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn focus_navigation_binds_and_splits_rebind_to_shift_arrows() {
+        // The six focus commands are palette rows, findable by fragments.
+        for (query, command) in [
+            ("focuspaneleft", Command::FocusPaneLeft),
+            ("focus pane right", Command::FocusPaneRight),
+            ("focuspaneup", Command::FocusPaneUp),
+            ("focuspanedown", Command::FocusPaneDown),
+            ("focusnextpane", Command::FocusNextPane),
+            ("focusprevious", Command::FocusPreviousPane),
+        ] {
+            assert!(
+                palette_matches(query)
+                    .iter()
+                    .any(|(_, cmd)| *cmd == command),
+                "palette should match {query}"
+            );
+        }
+
+        // Post-rebind defaults: splits moved to the ⇧ arrows, the plain
+        // arrows focus, ctrl-alt cycles.
+        let mut keymap = Keymap::default();
+        for (key, command) in shortcut_defaults() {
+            keymap.add_bindings([KeyBinding::new(key, Run { command }, None)]);
+        }
+        let expected = [
+            ("cmd-alt-shift-right", Command::SplitRight),
+            ("cmd-alt-shift-down", Command::SplitDown),
+            ("cmd-alt-left", Command::FocusPaneLeft),
+            ("cmd-alt-right", Command::FocusPaneRight),
+            ("cmd-alt-up", Command::FocusPaneUp),
+            ("cmd-alt-down", Command::FocusPaneDown),
+            ("ctrl-alt-right", Command::FocusNextPane),
+            ("ctrl-alt-left", Command::FocusPreviousPane),
+        ];
+        let no_ctx: Vec<KeyContext> = Vec::new();
+        for (key, command) in expected {
+            assert!(valid_shortcut(key), "invalid focus/split shortcut: {key}");
+            let stroke = Keystroke::parse(key).unwrap();
+            let (bindings, _) = keymap.bindings_for_input(&[stroke], &no_ctx);
+            assert!(
+                bindings
+                    .iter()
+                    .any(|binding| binding.action().partial_eq(&Run { command })),
+                "{key} must resolve to its focus/split command"
+            );
+        }
+        // The old split keys now resolve to the focus commands, never the
+        // splits.
+        for (key, command) in [
+            ("cmd-alt-right", Command::FocusPaneRight),
+            ("cmd-alt-down", Command::FocusPaneDown),
+        ] {
+            let (bindings, _) =
+                keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &no_ctx);
+            assert!(
+                bindings
+                    .iter()
+                    .any(|binding| binding.action().partial_eq(&Run { command })),
+                "{key} must resolve to the focus command after the rebind"
+            );
+            assert!(
+                !bindings
+                    .iter()
+                    .any(|binding| binding.action().partial_eq(&Run {
+                        command: Command::SplitRight
+                    }))
+                    && !bindings
+                        .iter()
+                        .any(|binding| binding.action().partial_eq(&Run {
+                            command: Command::SplitDown
+                        })),
+                "{key} must not split after the rebind"
+            );
         }
     }
 
