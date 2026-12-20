@@ -658,21 +658,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let dest = self.state.active;
+        // Duplicate decisions need live views (shell work); the layout
+        // mutation, ids and activation are model work.
         let id = if let Some(id) = source {
-            if self.state.layout.pane(dest).tabs == [id] {
-                return;
-            }
-            self.state.layout.remove(id);
             id
         } else {
             self.insert(self.duplicate(cx), false)
         };
-        let pane = self.state.alloc();
-        let divider = self.state.alloc();
-        self.state
-            .layout
-            .split(dest, divider, Layout::single(pane, id), vertical, before);
-        self.state.active = pane;
+        let Some((pane, _divider)) = self.state.split_pane(dest, id, vertical, before) else {
+            return;
+        };
         self.maximized = false;
         self.focus_current(w, cx);
     }
