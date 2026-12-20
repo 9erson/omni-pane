@@ -1495,6 +1495,17 @@ impl Workspace {
     }
     pub(super) fn palette_matches(&self, query: &str, cx: &App) -> Vec<(String, Command)> {
         use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
+        // The active tab's ownership gate, shared by every Commands-mode
+        // path: viewer verbs defer to the owner-applicability function and
+        // editor verbs to the tab-kind checks below.
+        let active = self.state.tabs.get(&self.state.current());
+        let active_json_language = active.and_then(|tab| match &tab.resource {
+            Resource::Editor(doc) => Some(self.editor_language(*doc)),
+            _ => None,
+        });
+        let gate = |command: &Command| {
+            palette_command_applies(active, active_json_language.as_deref(), command)
+        };
         if let Some(Overlay::Palette { palette, files, .. }) = &self.overlay {
             let query = palette.match_query();
             return match palette.mode {
@@ -1534,20 +1545,15 @@ impl Workspace {
                     })
                     .take(100)
                     .collect(),
-                PaletteMode::Commands => palette_matches(query, &self.command_mru),
+                PaletteMode::Commands => palette_matches(query, &self.command_mru)
+                    .into_iter()
+                    .filter(|(_, c)| gate(c))
+                    .collect(),
             };
         }
         palette_matches(query, &self.command_mru)
-            // Viewer rows apply only while their owning viewer tab is
-            // active (Pan Image Up must not show over an editor).
             .into_iter()
-            .filter(|(_, c)| match c {
-                Command::Viewer(viewer_command) => {
-                    let active = self.state.tabs.get(&self.state.current());
-                    viewer_command_applies(active, viewer_command)
-                }
-                _ => true,
-            })
+            .filter(|(_, c)| gate(c))
             .collect()
     }
 }
@@ -1555,6 +1561,38 @@ impl Workspace {
 fn palette_matches(query: &str, mru: &crate::palette::CommandMru) -> Vec<(String, Command)> {
     use crate::palette::{palette_table, rank_matched};
     rank_matched(query, palette_table().into_iter(), mru)
+}
+
+/// The palette's one ownership gate, answering whether a command can run
+/// against the active tab: viewer verbs defer to #21's owner-applicability
+/// function; Save / Save As need an editor tab; the JSON verbs reuse the
+/// active-JSON-editor gate on top; window, tab, split, sidebar and
+/// settings verbs apply on every tab kind. Shortcut labels and the palette
+/// share this single source of ownership truth.
+fn palette_command_applies(
+    active: Option<&Tab>,
+    active_json_language: Option<&str>,
+    command: &Command,
+) -> bool {
+    match command {
+        Command::Viewer(viewer_command) => viewer_command_applies(active, viewer_command),
+        Command::Save | Command::SaveAs => {
+            matches!(
+                active,
+                Some(Tab {
+                    resource: Resource::Editor(_),
+                    ..
+                })
+            )
+        }
+        Command::FormatJson
+        | Command::MinifyJson
+        | Command::ValidateJson
+        | Command::ShowJsonTree => {
+            json_command_applies(active, active_json_language.unwrap_or("text"))
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -1864,6 +1902,139 @@ mod tests {
             pinned: false,
             preview: false,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn palette_gate_admits_commands_by_active_tab_kind() {
+        let editor = Tab {
+            resource: Resource::Editor(7),
+            pinned: false,
+            preview: false,
+        };
+        let python = Tab {
+            resource: Resource::Editor(8),
+            pinned: false,
+            preview: false,
+        };
+        let json_editor = Tab {
+            resource: Resource::Editor(9),
+            pinned: false,
+            preview: false,
+        };
+        let image = Tab {
+            resource: Resource::Media {
+                path: PathBuf::from("x.png"),
+                state: MediaState::Image {
+                    zoom: omni_core::ZoomState::default(),
+                },
+            },
+            pinned: false,
+            preview: false,
+        };
+        let terminal = Tab {
+            resource: Resource::Terminal(PathBuf::from("/tmp")),
+            pinned: false,
+            preview: false,
+        };
+        let directory = Tab {
+            resource: Resource::Directory(PathBuf::from("/tmp")),
+            pinned: false,
+            preview: false,
+        };
+        let browser = Tab {
+            resource: Resource::Browser(String::new()),
+            pinned: false,
+            preview: false,
+        };
+
+        // The required regression pin: Pan Image Up is absent while a
+        // Python editor tab is active — through the same gate the palette
+        // uses at query time.
+        assert!(!palette_command_applies(
+            Some(&python),
+            None,
+            &Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                crate::viewer_commands::ImageViewCommand::PanUp
+            ))
+        ));
+        // Viewer verbs present only under their owning kind.
+        assert!(palette_command_applies(
+            Some(&image),
+            None,
+            &Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                crate::viewer_commands::ImageViewCommand::PanUp
+            ))
+        ));
+        for active in [&terminal, &directory, &browser, &editor, &python] {
+            assert!(!palette_command_applies(
+                Some(active),
+                None,
+                &Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                    crate::viewer_commands::ImageViewCommand::ZoomIn
+                ))
+            ));
+        }
+        // Editor-only verbs need an editor tab; JSON verbs additionally a
+        // JSON editor.
+        assert!(palette_command_applies(Some(&editor), None, &Command::Save));
+        assert!(palette_command_applies(
+            Some(&editor),
+            None,
+            &Command::SaveAs
+        ));
+        for active in [&image, &terminal, &directory, &browser] {
+            assert!(!palette_command_applies(Some(active), None, &Command::Save));
+        }
+        assert!(!palette_command_applies(
+            Some(&python),
+            Some("python"),
+            &Command::FormatJson
+        ));
+        assert!(palette_command_applies(
+            Some(&json_editor),
+            Some("json"),
+            &Command::FormatJson
+        ));
+        for verb in [
+            Command::ValidateJson,
+            Command::MinifyJson,
+            Command::ShowJsonTree,
+        ] {
+            assert!(!palette_command_applies(
+                Some(&python),
+                Some("python"),
+                &verb
+            ));
+            assert!(palette_command_applies(
+                Some(&json_editor),
+                Some("json"),
+                &verb
+            ));
+        }
+        // Window, tab, split, sidebar and settings verbs apply everywhere.
+        let everywhere = [
+            Command::NewTab,
+            Command::Close,
+            Command::SplitRight,
+            Command::SplitLeft,
+            Command::Explorer,
+            Command::Inspector,
+            Command::Settings,
+            Command::FindFile,
+            Command::SwapPanes,
+            Command::EqualizeSplits,
+        ];
+        for active in [&editor, &python, &image, &terminal, &directory, &browser] {
+            for verb in &everywhere {
+                assert!(
+                    palette_command_applies(Some(active), None, verb),
+                    "{verb:?} must apply on every tab kind"
+                );
+            }
+        }
+        // No active tab at all: only the everywhere verbs apply.
+        assert!(palette_command_applies(None, None, &Command::NewTab));
+        assert!(!palette_command_applies(None, None, &Command::Save));
     }
 
     #[::core::prelude::v1::test]
