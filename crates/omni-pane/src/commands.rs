@@ -34,12 +34,6 @@ pub(super) enum Command {
     File(usize),
     MoveTab,
     MoveTo(Id),
-    NextPage,
-    PreviousPage,
-    FindInPdf,
-    FindNext,
-    FindPrevious,
-    CloseFind,
     FormatJson,
     MinifyJson,
     ValidateJson,
@@ -801,19 +795,6 @@ impl Workspace {
                         }
                     }
                     _ => {}
-                }
-            }
-            // Temporary: the flat PDF verbs until the contract slice (#67)
-            // deletes them; keybindings and palette already use wrapped.
-            Command::NextPage
-            | Command::PreviousPage
-            | Command::FindInPdf
-            | Command::FindNext
-            | Command::FindPrevious
-            | Command::CloseFind => {
-                if let Some(View::Pdf(view)) = self.views.get(&self.state.current()) {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_command(cmd, w, cx));
                 }
             }
             _ => {}
