@@ -1023,7 +1023,12 @@ impl PdfView {
             PdfCommand::OpenFind => self.open_search(window, cx),
             PdfCommand::FindNext => self.cycle_search(true, cx),
             PdfCommand::FindPrevious => self.cycle_search(false, cx),
-            PdfCommand::CloseFind => self.close_search(window, cx),
+            PdfCommand::CloseFind => {
+                self.close_search(window, cx);
+                // The find bar owns Esc while open: stop the keystroke so
+                // lower-priority consumers (toast dismissal) never see it.
+                cx.stop_propagation();
+            }
         }
     }
 

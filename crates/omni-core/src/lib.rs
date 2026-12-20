@@ -6,6 +6,10 @@ pub mod markdown;
 pub mod python_completions;
 pub mod python_indent;
 pub mod transforms;
+pub use transforms::{
+    TransformError, base64_decode, base64_encode, convert_timestamp, deduplicate_lines, sort_lines,
+    trim_trailing_whitespace, url_decode, url_encode,
+};
 pub mod viewer;
 use anyhow::{Context, Result, bail, ensure};
 pub use layout::*;
@@ -270,8 +274,6 @@ pub struct CloseVerdict {
     pub active_pane: Option<Id>,
     /// The repaired active tab, when the previous pointer dangled.
     pub active_tab: Option<Id>,
-    /// Whether a maximized pane lost its tab and must release maximize.
-    pub maximize_released: bool,
 }
 
 impl Session {
@@ -618,7 +620,6 @@ impl Session {
             reseeded: None,
             active_pane: None,
             active_tab: None,
-            maximize_released: false,
         };
         // Orphan detection: the doc dies with its last tab view.
         if let Some(Tab {
@@ -652,7 +653,6 @@ impl Session {
         let panes = self.layout.panes();
         if !panes.iter().any(|p| p.id == self.active) {
             self.active = panes[0].id;
-            verdict.maximize_released = true;
         }
         verdict.active_pane = Some(self.active);
         verdict.active_tab = Some(self.layout.pane(self.active).active);
