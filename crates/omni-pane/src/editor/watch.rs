@@ -6,6 +6,24 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 impl Workspace {
+    fn reload_context<'a>(
+        &'a self,
+        doc: Id,
+        watched_path: &'a PathBuf,
+        buffer: &'a omni_core::buffers::Buffer,
+        baseline: &'a str,
+        local: &'a str,
+    ) -> ReloadContext<'a> {
+        ReloadContext {
+            current_path: self.state.docs.get(&doc).and_then(|d| d.path.as_deref()),
+            watched_path: watched_path.as_path(),
+            saved: buffer.saved(),
+            text: buffer.text(),
+            baseline,
+            local,
+        }
+    }
+
     fn apply_watched_reload(
         &mut self,
         doc: Id,
@@ -83,14 +101,7 @@ impl Workspace {
                             return None;
                         }
                     };
-                    let reload = ReloadContext {
-                        current_path: this.state.docs.get(&doc).and_then(|d| d.path.as_deref()),
-                        watched_path: &path,
-                        saved: buffer.saved(),
-                        text: buffer.text(),
-                        baseline: &baseline,
-                        local: &local,
-                    };
+                    let reload = this.reload_context(doc, &path, buffer, &baseline, &local);
                     match reload.decide(disk != baseline) {
                         ReloadDecision::Ignore => Some(None),
                         ReloadDecision::SilentReload => {
@@ -143,14 +154,7 @@ impl Workspace {
                     let Some(buffer) = this.buffers.get(doc) else {
                         return false;
                     };
-                    let reload = ReloadContext {
-                        current_path: this.state.docs.get(&doc).and_then(|d| d.path.as_deref()),
-                        watched_path: &path,
-                        saved: buffer.saved(),
-                        text: buffer.text(),
-                        baseline: &baseline,
-                        local: &local,
-                    };
+                    let reload = this.reload_context(doc, &path, buffer, &baseline, &local);
                     let current_disk = current_disk.as_ref().ok().map(String::as_str);
                     reload.post_prompt_applies(current_disk, &disk) && {
                         this.apply_watched_reload(doc, disk, w, cx);
