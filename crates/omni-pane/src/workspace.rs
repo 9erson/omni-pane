@@ -306,23 +306,7 @@ impl Workspace {
             return;
         }
         let pane = self.state.active();
-        let reused = self
-            .state
-            .layout()
-            .pane(pane)
-            .tabs
-            .iter()
-            .copied()
-            .find(|&id| {
-                matches!(
-                    self.state.tab(id),
-                    Some(Tab {
-                        resource: Resource::Directory(_),
-                        ..
-                    })
-                )
-            });
-        if let Some(id) = reused {
+        if let Some((_target_pane, id)) = self.state.directory_tab_to_reuse() {
             // Activating materializes the view if the tab was not visible yet.
             self.activate(id, w, cx);
             if let Some(files) = self.views.get(&id).and_then(|v| v.as_directory()) {
