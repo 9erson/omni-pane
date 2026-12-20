@@ -24,7 +24,7 @@ Press <kbd>⌘K</kbd> to find any command.
 | Shortcut | Action |
 | --- | --- |
 | <kbd>⌘K</kbd> | Search commands, or prefix a query with `@` for tabs, `/` for workspace files or `:` for a line number |
-| <kbd>⌘P</kbd> | Find a workspace file |
+| <kbd>⌘P</kbd> | Find a workspace file (recent opens listed first) |
 | <kbd>⇧⌘F</kbd> | Find & replace across all explorer roots |
 | <kbd>⇧⌥⌘→</kbd> / <kbd>⇧⌥⌘↓</kbd> / <kbd>⇧⌥⌘←</kbd> / <kbd>⇧⌥⌘↑</kbd> | Split right / down / left / up |
 | <kbd>⌥⌘←→↑↓</kbd> | Focus the pane left / right / above / below |
