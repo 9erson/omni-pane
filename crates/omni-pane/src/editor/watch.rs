@@ -11,6 +11,49 @@ fn reload_allowed(
     current_path == Some(path) && saved == baseline && text == local
 }
 
+/// What the watch loop should do after sampling a watched file. Keep,
+/// Reload and Save As are prompt outcomes the transport applies, not
+/// decision variants; read errors stay transport-side messaging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadDecision {
+    /// Apply the disk text without asking.
+    SilentReload,
+    /// Offer Keep / Reload / Save As.
+    Prompt,
+    /// Do nothing this cycle.
+    Ignore,
+}
+
+/// The watched-file reload policy as one pure decision over plain snapshot
+/// data: whether the document still resolves to the watched path, whether
+/// the saved snapshot equals the baseline, whether the text equals the
+/// local snapshot, and whether the disk text differs from the baseline.
+/// The three-clause guard predicate is the composition point — the
+/// decision composes it rather than reimplementing it.
+fn reload_decision(
+    current_path: Option<&PathBuf>,
+    path: &PathBuf,
+    saved: &str,
+    text: &str,
+    baseline: &str,
+    local: &str,
+    disk_differs: bool,
+) -> ReloadDecision {
+    // Any guard clause failing wins as Ignore.
+    if !reload_allowed(current_path, path, saved, text, baseline, local) {
+        return ReloadDecision::Ignore;
+    }
+    // Disk equal to baseline: nothing to reload.
+    if !disk_differs {
+        return ReloadDecision::Ignore;
+    }
+    // Local differing from baseline: ask before clobbering.
+    if local != baseline {
+        return ReloadDecision::Prompt;
+    }
+    ReloadDecision::SilentReload
+}
+
 impl Workspace {
     fn apply_watched_reload(
         &mut self,
@@ -95,19 +138,11 @@ impl Workspace {
                 observed = Some((path.clone(), stamp));
                 let result = weak.update_in(cx, |this, w, cx| {
                     let buffer = this.buffers.get(&doc)?;
-                    if !reload_allowed(
-                        this.state.docs.get(&doc).and_then(|d| d.path.as_ref()),
-                        &path,
-                        &buffer.saved,
-                        &buffer.text,
-                        &baseline,
-                        &local,
-                    ) {
-                        return Some(None);
-                    }
                     let disk = match text {
                         Ok(text) => text,
                         Err(error) => {
+                            // Read errors stay transport-side messaging,
+                            // not a decision variant.
                             this.message = Some(format!(
                                 "Cannot read {}: {error}. Your edits are preserved.",
                                 path.display()
@@ -116,21 +151,34 @@ impl Workspace {
                             return None;
                         }
                     };
-                    if disk == baseline {
-                        return None;
+                    let disk_differs = disk != baseline;
+                    match reload_decision(
+                        this.state.docs.get(&doc).and_then(|d| d.path.as_ref()),
+                        &path,
+                        &buffer.saved,
+                        &buffer.text,
+                        &baseline,
+                        &local,
+                        disk_differs,
+                    ) {
+                        ReloadDecision::Ignore => Some(None),
+                        ReloadDecision::SilentReload => {
+                            this.apply_watched_reload(doc, disk, w, cx);
+                            None
+                        }
+                        ReloadDecision::Prompt => {
+                            let answer = w.prompt(
+                                PromptLevel::Warning,
+                                "File changed on disk",
+                                Some(
+                                    "Keep your edits, reload the file, or save your edits elsewhere?",
+                                ),
+                                &["Keep", "Reload", "Save As"],
+                                cx,
+                            );
+                            Some(Some((disk, answer)))
+                        }
                     }
-                    if local != baseline {
-                        let answer = w.prompt(
-                            PromptLevel::Warning,
-                            "File changed on disk",
-                            Some("Keep your edits, reload the file, or save your edits elsewhere?"),
-                            &["Keep", "Reload", "Save As"],
-                            cx,
-                        );
-                        return Some(Some((disk, answer)));
-                    }
-                    this.apply_watched_reload(doc, disk, w, cx);
-                    None
                 });
                 let Ok(result) = result else { continue };
                 let Some(prompt) = result else { continue };
@@ -164,20 +212,25 @@ impl Workspace {
                     let Some(buffer) = this.buffers.get(&doc) else {
                         return false;
                     };
-                    if current_disk.as_ref().ok() != Some(&disk)
-                        || !reload_allowed(
+                    // Refreshed inputs: a document that changed while the
+                    // dialog was open resolves to Ignore instead of
+                    // applying a stale reload.
+                    let disk_differs = current_disk.as_ref().is_ok_and(|t| *t == disk);
+                    matches!(
+                        reload_decision(
                             this.state.docs.get(&doc).and_then(|d| d.path.as_ref()),
                             &path,
                             &buffer.saved,
                             &buffer.text,
                             &baseline,
                             &local,
-                        )
-                    {
-                        return false;
+                            disk_differs,
+                        ),
+                        ReloadDecision::SilentReload
+                    ) && {
+                        this.apply_watched_reload(doc, disk, w, cx);
+                        true
                     }
-                    this.apply_watched_reload(doc, disk, w, cx);
-                    true
                 });
                 if !matches!(applied, Ok(true)) {
                     observed = None;
@@ -191,6 +244,44 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn reload_decision_pins_the_full_mapping() {
+        let path = PathBuf::from("file");
+        let cp = Some(&path);
+        // Each guard clause failing alone: Ignore.
+        for (cp, saved, text) in [
+            (None, "saved", "local"),   // doc left the watched path
+            (cp, "new saved", "local"), // saved snapshot diverged
+            (cp, "saved", "new local"), // text diverged from local
+        ] {
+            assert_eq!(
+                reload_decision(cp, &path, saved, text, "saved", "local", true),
+                ReloadDecision::Ignore,
+                "a guard failure overrides every other condition"
+            );
+        }
+        // All clauses holding, disk equal to baseline: Ignore.
+        assert_eq!(
+            reload_decision(cp, &path, "saved", "local", "saved", "local", false),
+            ReloadDecision::Ignore
+        );
+        // Disk differing with local matching baseline: SilentReload.
+        assert_eq!(
+            reload_decision(cp, &path, "same", "same", "same", "same", true),
+            ReloadDecision::SilentReload
+        );
+        // Local differing from baseline: Prompt.
+        assert_eq!(
+            reload_decision(cp, &path, "saved", "edited", "saved", "edited", true),
+            ReloadDecision::Prompt
+        );
+        // Disk-equals-baseline overrides the local-differs prompt.
+        assert_eq!(
+            reload_decision(cp, &path, "saved", "edited", "saved", "edited", false),
+            ReloadDecision::Ignore
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn reload_requires_unchanged_document() {
