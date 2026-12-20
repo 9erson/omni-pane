@@ -14,7 +14,9 @@ use gpui::{
 };
 use gpui_component::ActiveTheme;
 
-use super::*;
+// Targeted imports (replacing the crate-root glob).
+use super::{MediaState, Resource};
+use gpui::{App, Context};
 
 /// Heading font sizes, scaling down by level; the base interface size is
 /// 13 px, so the smallest heading stays legible prose.
