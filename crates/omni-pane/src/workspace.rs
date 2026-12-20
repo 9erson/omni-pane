@@ -755,6 +755,51 @@ impl Workspace {
         self.focus_current(w, cx);
     }
 
+    /// Sort Lines: the whole buffer when nothing is selected, else the
+    /// selected lines expanded to whole-line bounds. The rewrite rides the
+    /// shared single-undo path; a transform equal to the input leaves the
+    /// buffer untouched; a missing buffer (oversized or unmaterialized) is
+    /// skipped with a transient note. Inert outside editors.
+    pub(super) fn sort_lines(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui::EntityInputHandler;
+        let current = self.state.current();
+        let Some(Resource::Editor(doc)) = self.state.tabs.get(&current).map(|t| t.resource.clone())
+        else {
+            return;
+        };
+        let Some(text) = self.editor_text(doc) else {
+            self.report_toast(
+                "This buffer is too large to transform (the 16 MiB editor cap applies)",
+                cx,
+            );
+            return;
+        };
+        // The active editor's selection, reported in UTF-16 offsets.
+        let range = if let Some(View::Editor(input)) = self.views.get(&current) {
+            input.update(cx, |input, cx| {
+                input
+                    .selected_text_range(true, w, cx)
+                    .map(|selection| {
+                        let value = input.value().to_string();
+                        (
+                            crate::commands::utf16_offset_to_byte(&value, selection.range.start),
+                            crate::commands::utf16_offset_to_byte(&value, selection.range.end),
+                        )
+                    })
+                    .filter(|(start, end)| start < end)
+            })
+        } else {
+            None
+        };
+        let transformed = omni_core::transforms::sort_lines(&text, range);
+        if transformed == text {
+            // No-op transform: no undo entry, no dirty state.
+            return;
+        }
+        self.rewrite_editor_buffer(doc, transformed, w, cx);
+        self.report_toast("Lines sorted", cx);
+    }
+
     /// The JSON gate languages for `doc`: the pathed derivation, except
     /// that an untitled scratchpad whose buffer content sniffs as JSON
     /// (first non-whitespace character `{` or `[`) counts as JSON on
@@ -1148,5 +1193,106 @@ mod closed_entry_tests {
             true,
         );
         assert_eq!(entry.draft, None);
+    }
+}
+
+#[cfg(test)]
+mod sort_lines_undo_tests {
+    use super::*;
+    use crate::commands;
+    use gpui::TestAppContext;
+
+    fn workspace_from<'a>(root: &'a gpui_component::Root, cx: &'a gpui::App) -> &'a Workspace {
+        let entity = root
+            .view()
+            .clone()
+            .downcast::<Workspace>()
+            .expect("workspace root");
+        entity.read(cx)
+    }
+
+    fn fixture_workspace(
+        fixture: &Path,
+        cx: &mut TestAppContext,
+    ) -> gpui::WindowHandle<gpui_component::Root> {
+        let fixture_path = fixture.to_path_buf();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Preferences(Default::default()));
+            cx.set_global(Database(
+                omni_core::Store::open(Path::new(":memory:")).expect("in-memory store"),
+            ));
+            commands::install(cx);
+        });
+        cx.add_window(move |window, cx| {
+            let workspace =
+                cx.new(|cx| Workspace::new(1, Session::default(), vec![fixture_path], window, cx));
+            gpui_component::Root::new(workspace, window, cx)
+        })
+    }
+
+    #[gpui::test]
+    fn sort_lines_transform_plus_one_undo_restores_across_split_views(cx: &mut TestAppContext) {
+        let fixture = std::env::temp_dir().join("omni-sort-lines-undo.txt");
+        std::fs::write(&fixture, "pear\napple\nbanana\n").expect("fixture written");
+        // Canonicalized to match open_path's recorded document path
+        // (macOS /var/folders → /private/var/folders).
+        let fixture = fixture.canonicalize().expect("fixture canonicalized");
+        let window = fixture_workspace(&fixture, cx);
+
+        // Split right so two panes host views of the same document, then
+        // sort from the command path: both views show the sorted buffer.
+        window
+            .update(cx, |root: &mut gpui_component::Root, window, cx| {
+                let entity = root
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .expect("workspace root");
+                entity.update(cx, |workspace, cx| {
+                    workspace.run(commands::Command::SplitRight, window, cx);
+                    let doc = workspace
+                        .state
+                        .docs
+                        .iter()
+                        .find(|(_, d)| d.path.as_deref() == Some(fixture.as_path()))
+                        .map(|(id, _)| *id)
+                        .expect("fixture document exists");
+                    let views = workspace.editor_views_of(doc);
+                    assert!(views.len() == 2, "split views of one document");
+                    workspace.run(commands::Command::SortLines, window, cx);
+                    for view in workspace.editor_views_of(doc) {
+                        assert_eq!(view.read(cx).value().to_string(), "apple\nbanana\npear\n");
+                    }
+                });
+            })
+            .expect("split and sort update");
+
+        // One undo on the focused editor reverts to the original buffer
+        // across both split views.
+        window
+            .update(cx, |root: &mut gpui_component::Root, window, cx| {
+                let entity = root
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .expect("workspace root");
+                entity.update(cx, |workspace, cx| {
+                    let doc = workspace
+                        .state
+                        .docs
+                        .iter()
+                        .find(|(_, d)| d.path.as_deref() == Some(fixture.as_path()))
+                        .map(|(id, _)| *id)
+                        .expect("fixture document exists");
+                    workspace.route_editor_history(false, window, cx);
+                    for view in workspace.editor_views_of(doc) {
+                        assert_eq!(view.read(cx).value().to_string(), "pear\napple\nbanana\n");
+                    }
+                });
+            })
+            .expect("undo update");
+
+        std::fs::remove_file(&fixture).ok();
     }
 }
