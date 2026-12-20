@@ -382,12 +382,15 @@ impl TabView {
                 let view = view.clone();
                 view.update(cx, |v, cx| v.set_path(updated, w, cx));
             }
-            Self::Large(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => {}
+            Self::Large(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+            }
+            Self::Directory(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.navigate(updated, cx));
+            }
+            Self::Editor(_) | Self::Terminal(_) | Self::Browser(_) | Self::Error(_) => {}
         }
     }
 
