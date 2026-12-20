@@ -47,6 +47,9 @@ impl Files {
                     Add => home().display().to_string(),
                     _ => String::new(),
                 };
+                if cmd == NewFolder && self.dir.is_none() && self.expanded.insert(folder.clone()) {
+                    self.refresh(cx);
+                }
                 self.edit = Some((
                     cmd,
                     if matches!(cmd, NewFile | NewFolder) {
@@ -333,7 +336,44 @@ impl Files {
     }
 }
 
+fn inline_new_folder_slot(
+    edit: Option<&(Command, PathBuf)>,
+    is_tree: bool,
+    rows: &[Row],
+) -> Option<(usize, usize)> {
+    if !is_tree {
+        return None;
+    }
+    let (cmd, parent) = edit?;
+    if *cmd != NewFolder {
+        return None;
+    }
+    let parent_idx = rows.iter().position(|r| r.folder && &r.path == parent)?;
+    Some((parent_idx + 1, rows[parent_idx].depth + 1))
+}
+
 impl Files {
+    fn inline_new_folder_row(&self, depth: usize, _cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("inline-new-folder")
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(24.))
+            .w_full()
+            .rounded_sm()
+            .pr_2()
+            .pl(px(7. + depth as f32 * 15.))
+            .child(div().w(px(10.)).flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.input).small()),
+            )
+            .into_any_element()
+    }
+
     fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let row = self.rows[i].clone();
         let p = row.path.clone();
@@ -655,7 +695,11 @@ impl Render for Files {
                 .h(px(0.)),
             )
             .child(self.toolbar(cx));
-        if let Some((cmd, _)) = &self.edit {
+        let inline_slot =
+            inline_new_folder_slot(self.edit.as_ref(), self.dir.is_none(), &self.rows);
+        if inline_slot.is_none()
+            && let Some((cmd, _)) = &self.edit
+        {
             let label = match cmd {
                 NewFile => "New file",
                 NewFolder => "New folder",
@@ -706,15 +750,24 @@ impl Render for Files {
             );
             root = root.child(header.context_menu(self.menu(dir, true, true, cx)));
         }
+        let total_rows = self.rows.len() + usize::from(inline_slot.is_some());
         let list = uniform_list(
             "files-list",
-            self.rows.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+            total_rows,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let slot =
+                    inline_new_folder_slot(this.edit.as_ref(), this.dir.is_none(), &this.rows);
                 range
-                    .filter(|i| *i < this.rows.len())
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|i| this.row(i, cx))
+                    .filter_map(|i| {
+                        if let Some((insert_at, depth)) = slot {
+                            if i == insert_at {
+                                return Some(this.inline_new_folder_row(depth, cx));
+                            }
+                            let row_idx = if i > insert_at { i - 1 } else { i };
+                            return (row_idx < this.rows.len()).then(|| this.row(row_idx, cx));
+                        }
+                        (i < this.rows.len()).then(|| this.row(i, cx))
+                    })
                     .collect()
             }),
         )
@@ -724,5 +777,35 @@ impl Render for Files {
         .w_full();
         root.child(list)
             .when(self.busy, |s| s.child(div().px_2().child("Working…")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(path: &str, folder: bool, depth: usize) -> Row {
+        Row {
+            path: PathBuf::from(path),
+            folder,
+            depth,
+            favorite: false,
+            size: String::new(),
+            date: String::new(),
+        }
+    }
+
+    #[test]
+    fn inline_new_folder_slot_places_row_directly_under_parent_in_tree_mode() {
+        let rows = vec![
+            row("/root", true, 0),
+            row("/root/sub", true, 1),
+            row("/root/file.txt", false, 1),
+        ];
+        let edit = (NewFolder, PathBuf::from("/root/sub"));
+        assert_eq!(inline_new_folder_slot(Some(&edit), true, &rows), Some((2, 2)));
+        assert_eq!(inline_new_folder_slot(Some(&edit), false, &rows), None);
+        let rename = (Rename, PathBuf::from("/root/sub"));
+        assert_eq!(inline_new_folder_slot(Some(&rename), true, &rows), None);
     }
 }
