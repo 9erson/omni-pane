@@ -33,6 +33,8 @@ pub(crate) enum CommandScope {
     JsonFile,
     MarkdownPreview,
     MarkdownSource,
+    /// Explorer commands gated on explorer visibility and a current selection.
+    ExplorerSelection,
     Viewer(ViewerKind),
 }
 
@@ -157,6 +159,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec("Pin Tab", Command::Pin, CommandScope::Always),
     spec("Zen Mode", Command::Zen, CommandScope::Always),
     spec("Toggle Explorer", Command::Explorer, CommandScope::Always),
+    spec(
+        "Delete File",
+        Command::DeleteFile,
+        CommandScope::ExplorerSelection,
+    ),
     spec("Toggle Inspector", Command::Inspector, CommandScope::Always),
     spec("Settings", Command::Settings, CommandScope::Always),
     spec("Open File", Command::OpenFile, CommandScope::Always),
@@ -565,6 +572,7 @@ pub(crate) fn scope_applies(
     sniffed_json_language: Option<&str>,
     pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
+    explorer_selection: bool,
 ) -> bool {
     let is_editor = matches!(
         tab,
@@ -599,6 +607,7 @@ pub(crate) fn scope_applies(
                 && active_path
                     .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
         }
+        CommandScope::ExplorerSelection => explorer_selection,
         CommandScope::Viewer(kind) => matches!(
             tab,
             Some(Tab {
@@ -615,6 +624,7 @@ pub(crate) fn command_applies(
     sniffed_json_language: Option<&str>,
     pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
+    explorer_selection: bool,
     command: &Command,
 ) -> bool {
     if let Command::Viewer(viewer) = command {
@@ -624,6 +634,7 @@ pub(crate) fn command_applies(
             sniffed_json_language,
             pathed_json_language,
             active_path,
+            explorer_selection,
         );
     }
     PALETTE_COMMANDS
@@ -636,6 +647,7 @@ pub(crate) fn command_applies(
                 sniffed_json_language,
                 pathed_json_language,
                 active_path,
+                explorer_selection,
             )
         })
 }
@@ -789,6 +801,7 @@ mod tests {
             Some("json"),
             None,
             None,
+            false,
             &Command::FormatJson
         ));
         assert!(!command_applies(
@@ -796,6 +809,7 @@ mod tests {
             Some("json"),
             Some("text"),
             None,
+            false,
             &Command::ShowJsonTree
         ));
         assert!(command_applies(
@@ -803,6 +817,7 @@ mod tests {
             Some("text"),
             Some("text"),
             Some(Path::new("/tmp/notes.md")),
+            false,
             &Command::PreviewMarkdown
         ));
         assert!(command_applies(
@@ -810,6 +825,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             &Command::EditMarkdownSource
         ));
         assert!(command_applies(
@@ -817,6 +833,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             &Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit))
         ));
         assert!(!command_applies(
@@ -824,6 +841,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             &Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage))
         ));
         assert!(!command_applies(
@@ -831,7 +849,25 @@ mod tests {
             None,
             None,
             None,
+            false,
             &Command::Save
+        ));
+        // ExplorerSelection gates DeleteFile strictly on explorer visibility + selection.
+        assert!(command_applies(
+            Some(&image),
+            None,
+            None,
+            None,
+            true,
+            &Command::DeleteFile
+        ));
+        assert!(!command_applies(
+            Some(&image),
+            None,
+            None,
+            None,
+            false,
+            &Command::DeleteFile
         ));
         let json_tree = Tab {
             resource: Resource::Media {
@@ -848,9 +884,23 @@ mod tests {
             Command::Viewer(ViewerCommand::Audio(AudioCommand::PlayPause)),
             Command::Viewer(ViewerCommand::Doc(DocCommand::ZoomIn)),
         ] {
-            assert!(!command_applies(Some(&md_preview), None, None, None, &cmd));
-            assert!(!command_applies(Some(&json_tree), None, None, None, &cmd));
-            assert!(!command_applies(None, None, None, None, &cmd));
+            assert!(!command_applies(
+                Some(&md_preview),
+                None,
+                None,
+                None,
+                false,
+                &cmd
+            ));
+            assert!(!command_applies(
+                Some(&json_tree),
+                None,
+                None,
+                None,
+                false,
+                &cmd
+            ));
+            assert!(!command_applies(None, None, None, None, false, &cmd));
         }
     }
 }

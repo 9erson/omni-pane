@@ -15,6 +15,10 @@ pub(super) enum Operation {
     Trash(PathBuf),
 }
 
+pub(super) fn resolve_trash(selected: Option<&Path>) -> Option<Operation> {
+    selected.map(|path| Operation::Trash(path.to_owned()))
+}
+
 pub(super) fn child(dir: &Path, name: &str) -> Result<PathBuf> {
     ensure!(
         !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
@@ -157,7 +161,12 @@ mod tests {
             .run()?
             .unwrap();
         undo.checked()?.run()?;
-        assert_eq!(fs::read_to_string(a)?, "source");
+        assert_eq!(fs::read_to_string(&a)?, "source");
+        assert!(resolve_trash(None).is_none());
+        assert!(matches!(
+            resolve_trash(Some(&a)),
+            Some(Operation::Trash(p)) if p == a
+        ));
         fs::remove_dir_all(dir)?;
         Ok(())
     }

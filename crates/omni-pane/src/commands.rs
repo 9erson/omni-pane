@@ -65,6 +65,7 @@ pub(super) enum Command {
     /// Window-scoped Zen focus toggle (render-time collapse).
     Zen,
     Explorer,
+    DeleteFile,
     Inspector,
     Palette,
     FindFile,
@@ -408,9 +409,37 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            Command::DeleteFile => {
+                if !self.state.explorer() {
+                    return;
+                }
+                let Some(path) = self
+                    .explorer
+                    .read(cx)
+                    .selected()
+                    .map(std::path::Path::to_owned)
+                else {
+                    return;
+                };
+                let name = crate::name(&path);
+                let title = format!("Are you sure you want to delete \"{name}\"?");
+                let body = "This will move the item to the Trash. You can restore it with Undo."
+                    .to_owned();
+                self.confirm(
+                    title,
+                    body,
+                    "Delete",
+                    "Cancel",
+                    move |this, _w, cx| {
+                        this.explorer.update(cx, |files, cx| files.trash(path, cx));
+                    },
+                    w,
+                    cx,
+                );
+            }
             Command::EditMarkdownSource => {
                 let tab = self.state.tab(self.state.current());
-                if crate::command_registry::command_applies(tab, None, None, None, &cmd) {
+                if crate::command_registry::command_applies(tab, None, None, None, false, &cmd) {
                     self.convert_markdown_tab(false, w, cx);
                 }
             }
@@ -422,6 +451,7 @@ impl Workspace {
                     None,
                     None,
                     self.path(id).map(|p| p.as_path()),
+                    false,
                     &cmd,
                 ) {
                     self.convert_markdown_tab(true, w, cx);
@@ -549,6 +579,7 @@ impl Workspace {
                     Some(&gate_language),
                     None,
                     None,
+                    false,
                     &cmd,
                 ) {
                     return;
@@ -601,6 +632,7 @@ impl Workspace {
                     None,
                     Some(&self.editor_language(doc)),
                     None,
+                    false,
                     &cmd,
                 ) {
                     return;
@@ -624,7 +656,14 @@ impl Workspace {
             Command::Viewer(viewer_command) => {
                 let current = self.state.current();
                 let active = self.state.tab(current);
-                if !command_applies(active, None, None, None, &Command::Viewer(viewer_command)) {
+                if !command_applies(
+                    active,
+                    None,
+                    None,
+                    None,
+                    false,
+                    &Command::Viewer(viewer_command),
+                ) {
                     return;
                 }
                 if let Some(view) = self.views.get(&current) {
@@ -802,12 +841,15 @@ impl Workspace {
                 _ => None,
             })
             .unwrap_or_default();
+        let explorer_selection =
+            self.state.explorer() && self.explorer.read(cx).selected().is_some();
         let gate = |command: &Command| {
             command_applies(
                 active,
                 Some(sniffed_json_language.as_str()),
                 Some(pathed_json_language.as_str()),
                 self.path(self.state.current()).map(|p| p.as_path()),
+                explorer_selection,
                 command,
             )
         };
