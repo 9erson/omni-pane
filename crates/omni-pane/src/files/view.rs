@@ -179,7 +179,6 @@ impl Files {
             (true, "c") => Some(if k.modifiers.alt { CopyPath } else { Copy }),
             (true, "x") => Some(Cut),
             (true, "d") => Some(Duplicate),
-            (true, "backspace") => Some(Trash),
             (false, "space") => Some(QuickLook),
             (false, "f2") => Some(Rename),
             _ => None,
@@ -662,6 +661,7 @@ impl Render for Files {
             .overflow_hidden()
             .flex()
             .flex_col()
+            .key_context(crate::command_registry::KEY_CTX_FILES)
             .track_focus(&self.focus)
             .text_size(px(13.))
             .line_height(px(20.))

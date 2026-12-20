@@ -16,11 +16,13 @@ pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
 pub(crate) const KEY_CTX_AUDIO: &str = "AudioViewer";
 pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
 pub(crate) const KEY_CTX_FIND_ROOTS: &str = "FindRoots";
+pub(crate) const KEY_CTX_FILES: &str = "Files";
 
 pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
 pub(crate) const KEY_CTX_PDF_SEARCH_INPUT: &str = "PdfSearch > Input";
 pub(crate) const KEY_CTX_SHEET_NON_INPUT: &str = "SheetViewer && !Input";
 pub(crate) const KEY_CTX_AUDIO_NON_INPUT: &str = "AudioViewer && !Input";
+pub(crate) const KEY_CTX_FILES_NON_INPUT: &str = "Files && !Input";
 
 /// Where a registered command is applicable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -528,6 +530,9 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         audio(AudioCommand::GoToEnd),
         KEY_CTX_AUDIO_NON_INPUT,
     ),
+    // File explorer & directory tabs (2)
+    ("backspace", Command::DeleteFile, KEY_CTX_FILES_NON_INPUT),
+    ("delete", Command::DeleteFile, KEY_CTX_FILES_NON_INPUT),
 ];
 
 /// Zero-allocation MRU label lookup for a dispatched command.
@@ -561,6 +566,7 @@ pub(crate) const fn viewer_context(kind: ViewerKind) -> Option<&'static str> {
 pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
     match command {
         Command::Viewer(viewer) => viewer_context(viewer.kind()),
+        Command::DeleteFile => Some(KEY_CTX_FILES),
         _ => None,
     }
 }
@@ -681,6 +687,7 @@ mod tests {
             KEY_CTX_AUDIO,
             KEY_CTX_DOC,
             KEY_CTX_FIND_ROOTS,
+            KEY_CTX_FILES,
         ] {
             assert!(KeyContext::parse(base).is_ok(), "invalid context {base}");
         }
@@ -730,6 +737,7 @@ mod tests {
             Some(KEY_CTX_AUDIO)
         );
         assert_eq!(label_context(&Command::Save), None);
+        assert_eq!(label_context(&Command::DeleteFile), Some(KEY_CTX_FILES));
 
         // No duplicate palette label within the same exact scope (including ViewerKind).
         let mut seen = HashSet::new();
@@ -771,6 +779,41 @@ mod tests {
             Some(Command::NewTab),
             "custom override must win over low-precedence default"
         );
+
+        // Files context resolves DeleteFile for Backspace/Delete, while a focused
+        // inline Input does not match Files && !Input.
+        let mut files_keymap = gpui::Keymap::default();
+        for &(key, command, ctx) in CONTEXT_BINDINGS {
+            if ctx == KEY_CTX_FILES_NON_INPUT {
+                files_keymap.add_bindings([gpui::KeyBinding::new(
+                    key,
+                    crate::commands::Run { command },
+                    Some(ctx),
+                )]);
+            }
+        }
+        let files_ctx = [KeyContext::parse(KEY_CTX_FILES).expect("files ctx")];
+        let input_ctx = [
+            KeyContext::parse(KEY_CTX_FILES).expect("files ctx"),
+            KeyContext::parse("Input").expect("input ctx"),
+        ];
+        for key in ["backspace", "delete"] {
+            let stroke = [gpui::Keystroke::parse(key).expect("stroke")];
+            let matched = files_keymap.bindings_for_input(&stroke, &files_ctx).0;
+            assert_eq!(
+                matched
+                    .first()
+                    .and_then(|b| b.action().as_any().downcast_ref::<crate::commands::Run>())
+                    .map(|r| r.command),
+                Some(Command::DeleteFile),
+                "{key} in Files context must resolve DeleteFile"
+            );
+            let in_input = files_keymap.bindings_for_input(&stroke, &input_ctx).0;
+            assert!(
+                in_input.is_empty(),
+                "{key} inside inline Input must not trigger DeleteFile"
+            );
+        }
     }
 
     #[test]
