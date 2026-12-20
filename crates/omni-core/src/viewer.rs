@@ -227,10 +227,8 @@ impl ZoomState {
         let scale = self.effective_scale(image_w, image_h, view_w, view_h);
         let dw = image_w * scale;
         let dh = image_h * scale;
-        let margin_x = view_w.min(dw).min(48.0);
-        let margin_y = view_h.min(dh).min(48.0);
-        let max_x = ((dw + view_w) * 0.5 - margin_x).max(0.0);
-        let max_y = ((dh + view_h) * 0.5 - margin_y).max(0.0);
+        let max_x = ((dw - view_w) * 0.5).max(0.0);
+        let max_y = ((dh - view_h) * 0.5).max(0.0);
         self.pan_x = self.pan_x.clamp(-max_x, max_x);
         self.pan_y = self.pan_y.clamp(-max_y, max_y);
     }
@@ -1443,6 +1441,72 @@ mod tests {
         // Reset fit clears scale and pan.
         z.reset_fit();
         assert_eq!(z, ZoomState::default());
+    }
+
+    #[test]
+    fn clamp_pan_stops_exactly_at_image_edges() {
+        // Fit mode: small image inside larger pane cannot pan at all.
+        let mut fit = ZoomState::default();
+        fit.pan_by(50.0, -40.0, 200.0, 100.0, 800.0, 600.0);
+        assert_eq!((fit.pan_x, fit.pan_y), (0.0, 0.0));
+
+        // Fit mode: oversized image shrunk to fit cannot pan at all.
+        let mut shrunk = ZoomState::default();
+        shrunk.pan_by(200.0, 200.0, 1600.0, 1200.0, 800.0, 600.0);
+        assert_eq!((shrunk.pan_x, shrunk.pan_y), (0.0, 0.0));
+
+        // Overflow on both axes: displayed_rect stops flush with viewport edges.
+        let (iw, ih, vw, vh) = (1200.0, 1000.0, 800.0, 600.0);
+        let mut overflow = ZoomState::default();
+        overflow.set_actual_size();
+        // Push past top-left (positive pan moves image right/down).
+        overflow.pan_by(999.0, 999.0, iw, ih, vw, vh);
+        assert_eq!((overflow.pan_x, overflow.pan_y), (200.0, 200.0));
+        let (x, y, w, h) = overflow.displayed_rect(iw, ih, vw, vh);
+        assert!((x - 0.0).abs() < 1e-9);
+        assert!((y - 0.0).abs() < 1e-9);
+        assert!((w - iw).abs() < 1e-9);
+        assert!((h - ih).abs() < 1e-9);
+
+        // Push past bottom-right with scroll-sized deltas.
+        let mut scroll_path = ZoomState::default();
+        scroll_path.set_actual_size();
+        for _ in 0..100 {
+            scroll_path.pan_by(-10.0, -10.0, iw, ih, vw, vh);
+        }
+        assert_eq!((scroll_path.pan_x, scroll_path.pan_y), (-200.0, -200.0));
+        let (x, y, w, h) = scroll_path.displayed_rect(iw, ih, vw, vh);
+        assert!(((x + w) - vw).abs() < 1e-9);
+        assert!(((y + h) - vh).abs() < 1e-9);
+
+        // Drag-path parity: a single large delta lands on the same bound.
+        let mut drag_path = ZoomState::default();
+        drag_path.set_actual_size();
+        drag_path.pan_by(-1000.0, -1000.0, iw, ih, vw, vh);
+        assert_eq!(
+            (drag_path.pan_x, drag_path.pan_y),
+            (scroll_path.pan_x, scroll_path.pan_y)
+        );
+
+        // Re-clamp after zoom-out until image fits returns pan to zero.
+        let mut zoomed = ZoomState::default();
+        zoomed.set_scale(2.0);
+        zoomed.pan_by(500.0, 500.0, 400.0, 300.0, 800.0, 600.0);
+        assert_eq!((zoomed.pan_x, zoomed.pan_y), (0.0, 0.0));
+        zoomed.set_scale(3.0);
+        zoomed.pan_by(500.0, 500.0, 400.0, 300.0, 800.0, 600.0);
+        assert_eq!((zoomed.pan_x, zoomed.pan_y), (200.0, 150.0));
+        zoomed.set_scale(1.0);
+        zoomed.clamp_pan(400.0, 300.0, 800.0, 600.0);
+        assert_eq!((zoomed.pan_x, zoomed.pan_y), (0.0, 0.0));
+
+        // Cursor-anchored zoom keeps image edges covering the viewport when overflowing.
+        let mut cursor_z = ZoomState::default();
+        cursor_z.set_actual_size();
+        cursor_z.zoom_around(2.0, 780.0, 580.0, iw, ih, vw, vh);
+        let (cx, cy, cw, ch) = cursor_z.displayed_rect(iw, ih, vw, vh);
+        assert!(cx <= 1e-9 && cx + cw >= vw - 1e-9);
+        assert!(cy <= 1e-9 && cy + ch >= vh - 1e-9);
     }
 
     #[test]
