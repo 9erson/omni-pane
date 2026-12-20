@@ -190,6 +190,17 @@ impl Files {
     pub fn roots(&self) -> Vec<PathBuf> {
         self.roots.clone()
     }
+    /// Current selected path in this explorer surface (tree or directory tab).
+    pub fn selected(&self) -> Option<&Path> {
+        self.selected.as_deref()
+    }
+    /// Move `path` to the Trash through the shared async operation runner
+    /// (busy guard, undo entry, `FileEvent::Changed`, refresh, selection clear).
+    pub fn trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(op) = operations::resolve_trash(Some(&path)) {
+            self.run(op, false, cx);
+        }
+    }
     pub fn directory(&self) -> Option<PathBuf> {
         self.dir.clone()
     }

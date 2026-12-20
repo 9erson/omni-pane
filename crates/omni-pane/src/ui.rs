@@ -215,6 +215,7 @@ impl Workspace {
                 None,
                 None,
                 None,
+                false,
                 &Command::EditMarkdownSource,
             )
         });
@@ -224,6 +225,7 @@ impl Workspace {
                 None,
                 None,
                 self.path(active_tab).map(|p| p.as_path()),
+                false,
                 &Command::PreviewMarkdown,
             )
         });

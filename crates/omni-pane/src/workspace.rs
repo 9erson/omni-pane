@@ -224,7 +224,6 @@ impl Workspace {
 
     /// Window-local native warning confirmation prompt: runs `on_confirm` only
     /// when the user picks `confirm_label` (choice 0).
-    #[allow(dead_code)] // First call site arrives in #195 (DeleteFile).
     pub(super) fn confirm(
         &mut self,
         title: String,
