@@ -91,7 +91,7 @@ pub(super) struct Run {
 pub(super) enum Overlay {
     Palette {
         input: Entity<InputState>,
-        selected: usize,
+        palette: crate::palette::Palette,
         files: Vec<PathBuf>,
     },
     Settings {
@@ -487,8 +487,13 @@ impl Workspace {
             }
             Command::MoveTab => {
                 self.run(Command::Palette, w, cx);
-                if let Some(Overlay::Palette { input, .. }) = &self.overlay {
+                if let Some(Overlay::Palette { input, palette, .. }) = &self.overlay {
                     input.update(cx, |input, cx| input.set_value("move to pane ", w, cx));
+                    let mut p = palette.clone();
+                    p.seed(crate::palette::PaletteMode::MoveToPane, "");
+                    if let Some(Overlay::Palette { palette, .. }) = &mut self.overlay {
+                        *palette = p;
+                    }
                 }
             }
             Command::MoveTo(pane) => {
@@ -592,12 +597,24 @@ impl Workspace {
                         }
                         field
                     });
+                    // FindFile pre-seeds Files mode with the visible "/" in
+                    // both the input and the palette model; Palette opens in
+                    // Commands.
+                    let mut palette =
+                        crate::palette::Palette::open(if matches!(cmd, Command::FindFile) {
+                            crate::palette::PaletteMode::Files
+                        } else {
+                            crate::palette::PaletteMode::Commands
+                        });
+                    if matches!(cmd, Command::FindFile) {
+                        palette.sync_from_input("/");
+                    }
                     cx.subscribe_in(&input, w, |this, _, event, w, cx| {
                         if matches!(event, InputEvent::PressEnter { .. }) {
                             this.execute_palette(w, cx);
                         } else {
-                            if let Some(Overlay::Palette { selected, .. }) = &mut this.overlay {
-                                *selected = 0;
+                            if let Some(Overlay::Palette { palette, .. }) = &mut this.overlay {
+                                palette.selected = 0;
                             }
                             cx.notify();
                         }
@@ -623,7 +640,7 @@ impl Workspace {
                     .detach();
                     Overlay::Palette {
                         input,
-                        selected: 0,
+                        palette,
                         files: Vec::new(),
                     }
                 } else {
@@ -1160,14 +1177,11 @@ impl Workspace {
         }
     }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Overlay::Palette {
-            input, selected, ..
-        }) = &self.overlay
-        else {
+        let Some(Overlay::Palette { input, palette, .. }) = &self.overlay else {
             return;
         };
         let commands = self.palette_matches(&input.read(cx).value().to_string(), cx);
-        if let Some((_, cmd)) = commands.get(*selected).cloned() {
+        if let Some((_, cmd)) = commands.get(palette.selected).cloned() {
             if matches!(cmd, Command::File(_)) {
                 self.run(cmd, w, cx);
                 self.overlay = None;
@@ -1414,43 +1428,38 @@ impl Workspace {
             .into_any_element()
     }
     pub(super) fn palette_matches(&self, query: &str, cx: &App) -> Vec<(String, Command)> {
-        use crate::palette::fuzzy_matches as fuzzy;
-        if let Some(query) = query.strip_prefix("move to pane ") {
-            return self
-                .state
-                .layout
-                .panes()
-                .into_iter()
-                .enumerate()
-                .filter(|(_, pane)| pane.id != self.state.active)
-                .filter_map(|(index, pane)| {
-                    let label = format!("Pane {} — {}", index + 1, self.title(pane.active, cx));
-                    fuzzy(&label, query).then_some((label, Command::MoveTo(pane.id)))
-                })
-                .collect();
-        }
-        if let Some(query) = query.strip_prefix('@') {
-            return self
-                .state
-                .tabs
-                .keys()
-                .filter_map(|&id| {
-                    let title = self.title(id, cx);
-                    fuzzy(&title, query).then_some((title, Command::Activate(id)))
-                })
-                .collect();
-        }
-        if let Some(query) = query.strip_prefix(':') {
-            return query
-                .parse::<u32>()
-                .ok()
-                .filter(|n| *n > 0)
-                .map(|n| vec![(format!("Go to line {n}"), Command::Line(n))])
-                .unwrap_or_default();
-        }
-        if let Some(query) = query.strip_prefix('/') {
-            if let Some(Overlay::Palette { files, .. }) = &self.overlay {
-                return files
+        use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
+        if let Some(Overlay::Palette { palette, files, .. }) = &self.overlay {
+            let query = palette.match_query();
+            return match palette.mode {
+                PaletteMode::MoveToPane => self
+                    .state
+                    .layout
+                    .panes()
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, pane)| pane.id != self.state.active)
+                    .filter_map(|(index, pane)| {
+                        let label = format!("Pane {} — {}", index + 1, self.title(pane.active, cx));
+                        fuzzy(&label, query).then_some((label, Command::MoveTo(pane.id)))
+                    })
+                    .collect(),
+                PaletteMode::Tabs => self
+                    .state
+                    .tabs
+                    .keys()
+                    .filter_map(|&id| {
+                        let title = self.title(id, cx);
+                        fuzzy(&title, query).then_some((title, Command::Activate(id)))
+                    })
+                    .collect(),
+                PaletteMode::Lines => query
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .map(|n| vec![(format!("Go to line {n}"), Command::Line(n))])
+                    .unwrap_or_default(),
+                PaletteMode::Files => files
                     .iter()
                     .enumerate()
                     .filter_map(|(i, path)| {
@@ -1458,8 +1467,12 @@ impl Workspace {
                         fuzzy(&name, query).then_some((name, Command::File(i)))
                     })
                     .take(100)
-                    .collect();
-            }
+                    .collect(),
+                PaletteMode::Commands => palette_matches(query)
+                    .into_iter()
+                    .map(|(s, c)| (s.to_owned(), c))
+                    .collect(),
+            };
         }
         palette_matches(query)
             .into_iter()

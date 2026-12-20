@@ -165,6 +165,36 @@ impl Palette {
         self.selected = 0;
     }
 
+    /// Parse the input value once at the seam: the leading mode prefix (or
+    /// the seeded MoveToPane prompt) selects the mode and the remaining
+    /// text becomes the match query. Everything downstream matches on the
+    /// mode, never on prefix strings.
+    pub fn sync_from_input(&mut self, value: &str) {
+        const MOVE_PROMPT: &str = "move to pane ";
+        if let Some(rest) = value.strip_prefix(MOVE_PROMPT) {
+            self.mode = PaletteMode::MoveToPane;
+            self.query = rest.to_owned();
+        } else if let Some(rest) = value.strip_prefix('@') {
+            self.mode = PaletteMode::Tabs;
+            self.query = rest.to_owned();
+        } else if let Some(rest) = value.strip_prefix(':') {
+            self.mode = PaletteMode::Lines;
+            self.query = rest.to_owned();
+        } else if let Some(rest) = value.strip_prefix('/') {
+            self.mode = PaletteMode::Files;
+            self.query = rest.to_owned();
+        } else {
+            self.mode = PaletteMode::Commands;
+            self.query = value.to_owned();
+        }
+        self.selected = 0;
+    }
+
+    /// The query text for candidate matching in the current mode.
+    pub fn match_query(&self) -> &str {
+        &self.query
+    }
+
     /// The keyboard semantics for one keystroke key name.
     pub fn key(&mut self, key: &str, match_count: usize) -> KeyOutcome {
         match key {
@@ -303,21 +333,30 @@ pub(crate) fn render_overlay_palette(
 ) -> gpui::AnyElement {
     use gpui::{KeyDownEvent, div, prelude::*, px};
     use gpui_component::{ActiveTheme, input::Input};
-    let crate::commands::Overlay::Palette {
-        input, selected, ..
-    } = overlay
-    else {
+    let crate::commands::Overlay::Palette { input, palette, .. } = overlay else {
         return div().into_any_element();
     };
+    let selected = palette.selected;
     let matches = this.palette_matches(&input.read(cx).value().to_string(), cx);
     div()
         .w(px(400.))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
             match event.keystroke.key.as_str() {
                 "escape" => {
-                    if let Some(crate::commands::Overlay::Palette { input, .. }) = &this.overlay {
-                        if input.read(cx).value().starts_with("move to pane ") {
+                    // In MoveToPane, Esc backs out to Commands without
+                    // closing; otherwise Esc closes the palette.
+                    if let Some(crate::commands::Overlay::Palette { palette, input, .. }) =
+                        &this.overlay
+                    {
+                        if palette.mode == crate::palette::PaletteMode::MoveToPane {
                             input.update(cx, |input, cx| input.set_value("", w, cx));
+                            let mut p = palette.clone();
+                            p.seed(crate::palette::PaletteMode::Commands, "");
+                            if let Some(crate::commands::Overlay::Palette { palette, .. }) =
+                                &mut this.overlay
+                            {
+                                *palette = p;
+                            }
                             cx.stop_propagation();
                             cx.notify();
                             return;
@@ -337,14 +376,14 @@ pub(crate) fn render_overlay_palette(
                     } else {
                         0
                     };
-                    if let Some(crate::commands::Overlay::Palette { selected, .. }) =
+                    if let Some(crate::commands::Overlay::Palette { palette, .. }) =
                         &mut this.overlay
                     {
                         if count > 0 {
-                            *selected = if event.keystroke.key == "up" {
-                                (*selected + count - 1) % count
+                            palette.selected = if event.keystroke.key == "up" {
+                                (palette.selected + count - 1) % count
                             } else {
-                                (*selected + 1) % count
+                                (palette.selected + 1) % count
                             };
                         }
                     }
@@ -360,7 +399,7 @@ pub(crate) fn render_overlay_palette(
                 .id(("palette-command", i))
                 .px_2()
                 .py_1()
-                .when(i == *selected, |el| el.bg(cx.theme().accent))
+                .when(i == selected, |el| el.bg(cx.theme().accent))
                 .child(crate::commands::shortcut_label(&name, command, w))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if matches!(command, crate::commands::Command::File(_)) {
