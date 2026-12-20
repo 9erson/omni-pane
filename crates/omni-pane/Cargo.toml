@@ -22,6 +22,7 @@ kamadak-exif.workspace = true
 # Word OOXML containers and XML parsing for the docx reading view; versions
 # match the calamine-pulled entries already in Cargo.lock.
 quick-xml = { version = "0.37", features = ["encoding"] }
+rust_xlsxwriter = { version = "0.106", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
@@ -60,6 +61,5 @@ symphonia = { version = "0.5", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-rust_xlsxwriter = { version = "0.106", default-features = false }
 # Windowed dispatch tests for editor key handling (tab indent/outdent).
 gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
