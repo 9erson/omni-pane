@@ -1440,6 +1440,17 @@ impl Render for SheetView {
                         })),
                 )
                 .child(
+                    Button::new("sheet-redo-cell")
+                        .label("Redo")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.edits.redo().is_some() {
+                                this.save_status = Some("Redid edit".into());
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
                     Button::new("sheet-save-file")
                         .label("Save")
                         .xsmall()
