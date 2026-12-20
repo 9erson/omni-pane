@@ -5,6 +5,7 @@ mod layout;
 pub mod markdown;
 pub mod python_completions;
 pub mod python_indent;
+pub mod transforms;
 pub mod viewer;
 use anyhow::{Context, Result, bail, ensure};
 pub use layout::*;
