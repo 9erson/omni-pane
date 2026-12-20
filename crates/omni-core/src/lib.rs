@@ -145,7 +145,7 @@ pub enum ClosedTabDescriptor {
     File(PathBuf),
     /// A numbered scratch editor, kept by its number.
     Scratch {
-        number: u32,
+        number: Id,
     },
     /// A media viewer with its path and persisted viewer state.
     Media {
@@ -266,6 +266,24 @@ impl Session {
                 recovery: None,
             },
         );
+        id
+    }
+
+    /// Restore a numbered scratch editor (closed-tab reopen): the document
+    /// keeps its "Untitled N" number and any discarded-dirty draft text as
+    /// recovery-protected content. The scratch counter moves past the
+    /// restored number so future scratches never collide with it.
+    pub fn restore_scratch(&mut self, number: Id, recovery: Option<(String, String)>) -> Id {
+        let id = self.alloc();
+        self.docs.insert(
+            id,
+            Document {
+                path: None,
+                number,
+                recovery,
+            },
+        );
+        self.scratch = self.scratch.max(number);
         id
     }
 
@@ -1024,6 +1042,24 @@ mod tests {
             loaded.closed.last().unwrap().descriptor,
             ClosedTabDescriptor::File(PathBuf::from("/f4"))
         );
+    }
+
+    #[test]
+    fn restore_scratch_keeps_number_and_draft_and_moves_the_counter() {
+        let mut s = Session::default();
+        let doc = s.restore_scratch(2, Some(("dirty draft".into(), String::new())));
+        let document = &s.docs[&doc];
+        assert_eq!(document.path, None);
+        assert_eq!(document.number, 2);
+        assert_eq!(
+            document.recovery,
+            Some(("dirty draft".into(), String::new()))
+        );
+        // The counter moves past the restored number: the next fresh
+        // scratch never collides with "Untitled 2".
+        let fresh = s.alloc_scratch();
+        assert!(s.docs[&fresh].number > 2);
+        assert_eq!(s.docs[&fresh].recovery, None);
     }
 
     #[test]
