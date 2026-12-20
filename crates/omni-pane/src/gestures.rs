@@ -13,6 +13,7 @@ use std::{cell::RefCell, ptr::NonNull};
 #[derive(Clone, Copy, Debug)]
 enum Gesture {
     Magnify(f64),
+    SmartMagnify,
 }
 
 struct MonitorState {
@@ -44,16 +45,20 @@ fn ensure_monitor() {
             let ptr = event.as_ptr();
             // Safety: AppKit passes a valid NSEvent pointer for the duration of the monitor block.
             let ev = unsafe { event.as_ref() };
-            if ev.r#type() == NSEventType::Magnify {
-                let delta = ev.magnification();
-                let factor = (1.0 + delta).max(0.01);
-                if factor.is_finite() && (factor - 1.0).abs() >= 1e-4 {
-                    broadcast(Gesture::Magnify(factor));
+            match ev.r#type() {
+                NSEventType::Magnify => {
+                    let delta = ev.magnification();
+                    let factor = (1.0 + delta).max(0.01);
+                    if factor.is_finite() && (factor - 1.0).abs() >= 1e-4 {
+                        broadcast(Gesture::Magnify(factor));
+                    }
                 }
+                NSEventType::SmartMagnify => broadcast(Gesture::SmartMagnify),
+                _ => {}
             }
             ptr
         });
-        let mask = NSEventMask::Magnify;
+        let mask = NSEventMask::Magnify | NSEventMask::SmartMagnify;
         // Safety: installed on the main thread; block lives inside the monitor token.
         let token = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
         if let Some(token) = token {
@@ -87,6 +92,12 @@ fn dispatch_gesture(
         }
         (Gesture::Magnify(factor), Some(ViewerKind::Pdf)) => {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ZoomBy(factor)))
+        }
+        (Gesture::SmartMagnify, Some(ViewerKind::Image)) => {
+            Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit))
+        }
+        (Gesture::SmartMagnify, Some(ViewerKind::Pdf)) => {
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ZoomFit))
         }
         _ => return,
     };
