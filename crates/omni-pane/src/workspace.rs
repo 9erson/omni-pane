@@ -213,6 +213,30 @@ impl Workspace {
     }
 
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.focus_current_inner(true, w, cx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn explorer_focus(&self, cx: &App) -> gpui::FocusHandle {
+        gpui::Focusable::focus_handle(self.explorer.read(cx), cx)
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_view_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        self.views
+            .get(&self.state.current())
+            .and_then(|v| v.focus_handle(cx))
+    }
+
+    pub(super) fn focus_current_if_interactive(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let should_focus = self
+            .state
+            .tab(self.state.current())
+            .is_some_and(|tab| tab.resource.needs_keyboard_input());
+        self.focus_current_inner(should_focus, w, cx);
+    }
+
+    fn focus_current_inner(&mut self, move_focus: bool, w: &mut Window, cx: &mut Context<Self>) {
         self.ensure_visible(w, cx);
         if self.state.explorer()
             && let Some(path) = self.path(self.state.current()).cloned()
@@ -225,16 +249,26 @@ impl Workspace {
         {
             self.explorer.update(cx, |e, cx| e.reveal(path, cx));
         }
-        let handle = self
-            .views
-            .get(&self.state.current())
-            .and_then(|v| v.focus_handle(cx))
-            .unwrap_or_else(|| self.focus.clone());
-        w.focus(&handle);
+        if move_focus {
+            let handle = self
+                .views
+                .get(&self.state.current())
+                .and_then(|v| v.focus_handle(cx))
+                .unwrap_or_else(|| self.focus.clone());
+            w.focus(&handle);
+        }
         self.changed(cx);
     }
 
     pub(super) fn activate(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_inner(id, false, w, cx);
+    }
+
+    fn activate_implicit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_inner(id, true, w, cx);
+    }
+
+    fn activate_inner(&mut self, id: Id, implicit: bool, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self
             .state
             .layout()
@@ -243,7 +277,11 @@ impl Workspace {
             .find(|p| p.tabs.contains(&id))
         {
             self.state.activate(p.id, id);
-            self.focus_current(w, cx);
+            if implicit {
+                self.focus_current_if_interactive(w, cx);
+            } else {
+                self.focus_current(w, cx);
+            }
         }
     }
 
@@ -338,7 +376,7 @@ impl Workspace {
             self.apply_removed_verdict(Some(old_tab), verdict);
         }
         self.ensure_visible(w, cx);
-        self.focus_current(w, cx);
+        self.focus_current_if_interactive(w, cx);
     }
 
     pub(super) fn open_paths(
@@ -396,7 +434,7 @@ impl Workspace {
             let id = self.insert(Resource::Directory(path), false);
             let verdict = self.state.replace_tab(active, id);
             self.apply_removed_verdict(Some(active), verdict);
-            self.focus_current(w, cx);
+            self.focus_current_if_interactive(w, cx);
         } else {
             self.add(Resource::Directory(path), false, w, cx);
         }
@@ -448,7 +486,7 @@ impl Workspace {
             if !preview {
                 self.state.clear_preview(id);
             }
-            self.activate(id, w, cx);
+            self.activate_implicit(id, w, cx);
             return;
         }
         // A new open of any kind — editor, media or directory — records.
@@ -478,7 +516,7 @@ impl Workspace {
             let tab = self.state.insert_tab(resource, false);
             let verdict = self.state.replace_tab(current, tab);
             self.apply_removed_verdict(Some(current), verdict);
-            self.focus_current(w, cx);
+            self.focus_current_if_interactive(w, cx);
         } else {
             self.add(resource, preview, w, cx)
         }
