@@ -771,6 +771,7 @@ impl PdfView {
         })
         .detach();
 
+        let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let mut this = Self {
             path,
             zoom,
@@ -790,7 +791,7 @@ impl PdfView {
             author: None,
             file_size: 0,
             probed: false,
-            watch: crate::file_watch::FileWatch::default(),
+            watch,
             error: None,
             page_cache: PageBitmapLru::new(PAGE_CACHE_BUDGET_BYTES),
             in_flight: HashSet::new(),

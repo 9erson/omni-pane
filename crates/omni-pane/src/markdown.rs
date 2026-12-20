@@ -56,12 +56,13 @@ impl MarkdownView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let mut this = Self {
             path,
             focus: cx.focus_handle(),
             doc: Arc::new(omni_core::markdown::Document::default()),
             file_size: 0,
-            watch: crate::file_watch::FileWatch::default(),
+            watch,
             open_url,
         };
         this.reload(window, cx);

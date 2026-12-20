@@ -72,6 +72,15 @@ pub struct FileWatch {
 }
 
 impl FileWatch {
+    /// Construct a watcher already armed for `path`, with no observed stamp yet.
+    pub fn for_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            observed: None,
+            generation: 0,
+        }
+    }
+
     /// Arm the lifecycle for a new file: no residue from the previous file
     /// survives — the path replaces, the observed stamp clears and the
     /// generation bumps so any superseded completion is stale.
@@ -122,10 +131,10 @@ impl FileWatch {
     }
 
     /// Whether a change completion for `path` with `previous` as the last
-    /// seen stamp still applies: the path must be unchanged and the seen
-    /// stamp must not have moved while the stat was in flight.
+    /// seen stamp still applies: the path must be non-empty and unchanged, and
+    /// the seen stamp must not have moved while the stat was in flight.
     pub fn applies(&self, path: &Path, previous: Stamp) -> bool {
-        self.path == path && self.observed == Some(previous)
+        !self.path.as_os_str().is_empty() && self.path == path && self.observed == Some(previous)
     }
 }
 
@@ -159,6 +168,9 @@ pub fn poll_loop<V: Watched + 'static>(window: &mut Window, cx: &mut Context<V>)
             let Some(previous) = previous else {
                 continue;
             };
+            if path.as_os_str().is_empty() {
+                continue;
+            }
             let watched_path = path.clone();
             let current = cx
                 .background_executor()
@@ -325,5 +337,24 @@ mod tests {
         );
         assert_eq!(short_error("", "fallback"), "fallback");
         assert_eq!(short_error("plain failure", "fallback"), "plain failure");
+    }
+
+    #[test]
+    fn for_path_arms_watcher_and_empty_path_never_applies() {
+        let mut unarmed = FileWatch::default();
+        let seen = stamp(42);
+        unarmed.observe(seen);
+        assert!(
+            !unarmed.applies(&PathBuf::new(), seen),
+            "empty path must never report an applicable change"
+        );
+
+        let path = PathBuf::from("/tmp/photo.jpg");
+        let mut armed = FileWatch::for_path(path.clone());
+        assert_eq!(armed.path(), path.as_path());
+        assert_eq!(armed.observed(), None);
+        assert_eq!(armed.generation(), 0);
+        armed.observe(seen);
+        assert!(armed.applies(&path, seen));
     }
 }
