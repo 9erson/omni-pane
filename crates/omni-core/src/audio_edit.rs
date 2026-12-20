@@ -12,6 +12,7 @@ pub struct AudioBuffer {
     pub samples: Vec<f32>,
     clipboard: Vec<f32>,
     undo_stack: Vec<Vec<f32>>,
+    redo_stack: Vec<Vec<f32>>,
     dirty: bool,
 }
 
@@ -23,6 +24,7 @@ impl AudioBuffer {
             samples,
             clipboard: Vec::new(),
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             dirty: false,
         }
     }
@@ -59,20 +61,33 @@ impl AudioBuffer {
 
     fn push_undo(&mut self) {
         self.undo_stack.push(self.samples.clone());
-        if self.undo_stack.len() > 20 {
-            self.undo_stack.remove(0);
-        }
+        self.redo_stack.clear();
     }
 
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
 
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        self.samples = prev;
+        self.redo_stack
+            .push(std::mem::replace(&mut self.samples, prev));
+        self.dirty = true;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack
+            .push(std::mem::replace(&mut self.samples, next));
         self.dirty = true;
         true
     }
@@ -286,6 +301,22 @@ mod tests {
 
         assert!(buf.undo());
         assert_eq!(buf.samples, vec![0.2, 0.3]);
+        assert!(buf.can_redo());
+        assert!(buf.redo());
+        let max_after_redo = buf.samples.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        assert!((max_after_redo - 0.99).abs() < 1e-4);
+
+        // Unbounded undo past 20 entries.
+        let mut long = AudioBuffer::new(4, 1, vec![0.1, 0.2]);
+        for _ in 0..30 {
+            assert!(long.copy(0, 1));
+            assert!(long.paste(0));
+        }
+        let mut undone = 0;
+        while long.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, 30);
     }
 
     #[test]

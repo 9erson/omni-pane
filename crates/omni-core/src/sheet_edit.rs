@@ -23,6 +23,7 @@ struct UndoEntry {
 pub struct SheetEdits {
     overrides: BTreeMap<(usize, CellCoord), String>,
     undo: Vec<UndoEntry>,
+    redo: Vec<UndoEntry>,
     dirty: bool,
 }
 
@@ -42,6 +43,7 @@ impl SheetEdits {
     pub fn reset(&mut self) {
         self.overrides.clear();
         self.undo.clear();
+        self.redo.clear();
         self.dirty = false;
     }
 
@@ -78,6 +80,7 @@ impl SheetEdits {
             coord,
             previous: current,
         });
+        self.redo.clear();
         if new_value == baseline {
             self.overrides.remove(&(sheet, coord));
         } else {
@@ -87,10 +90,39 @@ impl SheetEdits {
         true
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// Undo the most recent cell edit. Returns the reverted coordinate if any.
     pub fn undo(&mut self) -> Option<(usize, CellCoord, String)> {
         let entry = self.undo.pop()?;
         let key = (entry.sheet, entry.coord);
+        let current = self.overrides.get(&key).cloned().unwrap_or_default();
+        self.redo.push(UndoEntry {
+            sheet: entry.sheet,
+            coord: entry.coord,
+            previous: current,
+        });
+        self.overrides.insert(key, entry.previous.clone());
+        self.dirty = true;
+        Some((entry.sheet, entry.coord, entry.previous))
+    }
+
+    /// Redo the most recently undone cell edit. Returns the re-applied coordinate if any.
+    pub fn redo(&mut self) -> Option<(usize, CellCoord, String)> {
+        let entry = self.redo.pop()?;
+        let key = (entry.sheet, entry.coord);
+        let current = self.overrides.get(&key).cloned().unwrap_or_default();
+        self.undo.push(UndoEntry {
+            sheet: entry.sheet,
+            coord: entry.coord,
+            previous: current,
+        });
         self.overrides.insert(key, entry.previous.clone());
         self.dirty = true;
         Some((entry.sheet, entry.coord, entry.previous))
@@ -160,6 +192,13 @@ mod tests {
         let reverted = edits.undo().expect("undo entry");
         assert_eq!(reverted, (0, CellCoord { row: 1, col: 2 }, "old".into()));
         assert_eq!(edits.cell_value(0, 1, 2, "old"), "old");
+
+        // Redo re-applies the undone value.
+        assert!(edits.can_redo());
+        let reapplied = edits.redo().expect("redo entry");
+        assert_eq!(reapplied, (0, CellCoord { row: 1, col: 2 }, "new".into()));
+        assert_eq!(edits.cell_value(0, 1, 2, "old"), "new");
+        assert!(!edits.can_redo());
 
         edits.clear_dirty();
         assert!(!edits.is_dirty());

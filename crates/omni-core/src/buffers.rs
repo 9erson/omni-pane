@@ -87,20 +87,15 @@ impl Buffer {
         }
     }
 
-    /// Replace the buffer text as one undo entry, clearing redo and bounding
-    /// undo history. Returns `false` when `text` is unchanged.
+    /// Replace the buffer text as one undo entry, clearing redo. In-session
+    /// undo history is unbounded; external reloads clear it. Returns `false`
+    /// when `text` is unchanged.
     pub fn apply_edit(&mut self, text: String) -> bool {
         if self.text == text {
             return false;
         }
         self.undo.push(std::mem::replace(&mut self.text, text));
         self.redo.clear();
-        while self.undo.len() > 1
-            && (self.undo.len() > MAX_UNDO_ENTRIES
-                || self.undo.iter().map(String::len).sum::<usize>() > MAX_UNDO_BYTES)
-        {
-            self.undo.remove(0);
-        }
         true
     }
 
@@ -294,23 +289,32 @@ mod tests {
     }
 
     #[test]
-    fn undo_respects_entry_count_and_byte_budget_keeping_at_least_one() {
+    fn undo_retains_unbounded_in_session_history_and_redo() {
         let mut buffer = Buffer::new("0".into(), "0".into(), false);
-        for i in 1..=(MAX_UNDO_ENTRIES + 25) {
+        let total = MAX_UNDO_ENTRIES + 50;
+        for i in 1..=total {
             assert!(buffer.apply_edit(i.to_string()));
         }
         let mut steps = 0;
         while buffer.undo().is_some() {
             steps += 1;
         }
-        assert_eq!(steps, MAX_UNDO_ENTRIES);
+        assert_eq!(steps, total);
+        assert_eq!(buffer.text(), "0");
+
+        let mut redos = 0;
+        while buffer.redo().is_some() {
+            redos += 1;
+        }
+        assert_eq!(redos, total);
+        assert_eq!(buffer.text(), total.to_string());
 
         let chunk = "x".repeat(MAX_UNDO_BYTES + 10);
-        let mut large = Buffer::new(chunk.clone(), chunk, false);
+        let mut large = Buffer::new(chunk.clone(), chunk.clone(), false);
         assert!(large.apply_edit("after-1".into()));
         assert!(large.apply_edit("after-2".into()));
-        // Keeps the most recent single undo entry even when it exceeds the byte budget.
         assert_eq!(large.undo(), Some("after-1"));
+        assert_eq!(large.undo(), Some(chunk.as_str()));
         assert!(large.undo().is_none());
     }
 
