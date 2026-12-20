@@ -123,18 +123,11 @@ impl Layout {
         if before == Some(tab) {
             return;
         }
-        let p = self.pane_mut(dest);
-        if p.tabs.contains(&tab) {
-            p.tabs.retain(|id| *id != tab);
-        } else {
-            self.remove(tab);
-        }
-        let p = self.pane_mut(dest);
-        let i = before
-            .and_then(|id| p.tabs.iter().position(|t| *t == id))
-            .unwrap_or(p.tabs.len());
-        p.tabs.insert(i, tab);
-        p.active = tab;
+        let dest_tabs = &self.pane(dest).tabs;
+        let index = before
+            .and_then(|id| dest_tabs.iter().position(|t| *t == id))
+            .unwrap_or(dest_tabs.len());
+        self.move_tab_clamped(tab, dest, index);
     }
 }
 

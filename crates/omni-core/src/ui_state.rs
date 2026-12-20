@@ -1,0 +1,100 @@
+/// Runtime-only Zen sidebar snapshot: entering snapshots the explorer and
+/// inspector visibility; exiting hands the snapshot back for restoration and
+/// clears it, so entering again snapshots afresh.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ZenSidebar {
+    snapshot: Option<(bool, bool)>,
+}
+
+impl ZenSidebar {
+    /// Enter Zen: snapshot the current sidebar visibility.
+    pub fn enter(&mut self, explorer: bool, inspector: bool) {
+        self.snapshot = Some((explorer, inspector));
+    }
+
+    /// Exit Zen: the pre-Zen sidebar visibility to restore, if Zen was on.
+    pub fn exit(&mut self) -> Option<(bool, bool)> {
+        self.snapshot.take()
+    }
+
+    /// Whether Zen is currently on.
+    pub fn is_on(&self) -> bool {
+        self.snapshot.is_some()
+    }
+}
+
+/// One floating toast pill: an id the UI dismisses by, its report text,
+/// and the clock epoch (milliseconds) it appeared at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Toast {
+    pub id: u64,
+    pub text: String,
+    pub appeared: u64,
+}
+
+/// The toast pill stack: a pure model driving the window's floating
+/// transient reports. Newest appends last so the stack reads oldest to
+/// newest; a fourth pill drops the oldest; each pill expires
+/// [`ToastStack::LIFETIME_MS`] after it appeared; clicking removes the
+/// targeted pill; Esc removes the newest. Time is injected — callers pass
+/// the current clock epoch, so tests drive time without sleeps.
+#[derive(Default)]
+pub struct ToastStack {
+    toasts: Vec<Toast>,
+    next_id: u64,
+}
+
+impl ToastStack {
+    /// How long a pill stays on screen.
+    pub const LIFETIME_MS: u64 = 4_000;
+    /// How many pills the stack holds; the oldest drops beyond this.
+    pub const CAP: usize = 3;
+
+    /// Append a report newest-last; a fourth pill drops the oldest.
+    /// Returns the new pill's id.
+    pub fn push(&mut self, text: impl Into<String>, now: u64) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.toasts.push(Toast {
+            id,
+            text: text.into(),
+            appeared: now,
+        });
+        if self.toasts.len() > Self::CAP {
+            self.toasts.remove(0);
+        }
+        id
+    }
+
+    /// Remove exactly the pills whose lifetime has elapsed.
+    pub fn expire(&mut self, now: u64) {
+        self.toasts
+            .retain(|toast| now.saturating_sub(toast.appeared) < Self::LIFETIME_MS);
+    }
+
+    /// Click dismissal: remove the targeted pill.
+    pub fn dismiss(&mut self, id: u64) -> bool {
+        match self.toasts.iter().position(|toast| toast.id == id) {
+            Some(index) => {
+                self.toasts.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Esc dismissal: remove the newest pill.
+    pub fn dismiss_newest(&mut self) -> bool {
+        if self.toasts.is_empty() {
+            false
+        } else {
+            self.toasts.pop();
+            true
+        }
+    }
+
+    /// The live pills, oldest to newest.
+    pub fn toasts(&self) -> &[Toast] {
+        &self.toasts
+    }
+}

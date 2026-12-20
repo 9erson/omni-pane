@@ -316,10 +316,6 @@ impl Workspace {
         self.buffers.contains(doc)
     }
 
-    pub(super) fn current_tab_id(&self) -> Id {
-        self.state.current()
-    }
-
     pub(super) fn active_view(&self) -> Option<&TabView> {
         self.views.get(&self.state.current())
     }
@@ -603,7 +599,10 @@ impl Workspace {
     pub(super) fn apply_transform(
         &mut self,
         success: &'static str,
-        transform: impl Fn(&str, Option<(usize, usize)>) -> Result<String, omni_core::TransformError>,
+        transform: impl Fn(
+            &str,
+            Option<(usize, usize)>,
+        ) -> Result<String, omni_core::transforms::TransformError>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
