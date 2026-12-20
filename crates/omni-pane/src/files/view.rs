@@ -370,7 +370,12 @@ impl Files {
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if row.folder {
                     if tree {
-                        cx.emit(FileEvent::Navigate(target.clone()))
+                        if e.click_count() >= 2 {
+                            if this.expanded.insert(target.clone()) {
+                                this.refresh(cx);
+                            }
+                            cx.emit(FileEvent::Navigate(target.clone()));
+                        }
                     } else if e.click_count() >= 2 {
                         this.navigate(target.clone(), cx)
                     }
