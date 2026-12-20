@@ -625,13 +625,71 @@ impl Render for Workspace {
                                 })
                                 .into_any_element(),
                         });
+                        let inspector_path = self.path(current_id).cloned();
+                        let editing_inspector = self
+                            .inline_rename
+                            .as_ref()
+                            .filter(|r| r.target == crate::RenameTarget::Inspector(current_id))
+                            .map(|r| r.input.clone());
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
                                 .w(px(self.state.right()))
                                 .p_3()
                                 .child("Inspector")
                                 .children(preview_el)
-                                .child(div().mt_2().child(self.title(current_id, cx)))
+                                .child(if let Some(input) = editing_inspector {
+                                    div()
+                                        .mt_2()
+                                        .on_key_down(cx.listener(
+                                            |this, e: &gpui::KeyDownEvent, w, cx| {
+                                                if e.keystroke.key == "escape" {
+                                                    cx.stop_propagation();
+                                                    this.finish_inline_rename(
+                                                        crate::files::rename::InlineEditEvent::CancelEsc,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
+                                        .child(gpui_component::Sizable::xsmall(
+                                            gpui_component::input::Input::new(&input),
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .mt_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(self.title(current_id, cx)),
+                                        )
+                                        .when_some(inspector_path, |d, rename_path| {
+                                            d.child(
+                                                div()
+                                                    .id("rename-inspector")
+                                                    .px_1()
+                                                    .cursor_pointer()
+                                                    .child("✎")
+                                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                                        this.start_inline_rename(
+                                                            crate::RenameTarget::Inspector(
+                                                                current_id,
+                                                            ),
+                                                            rename_path.clone(),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        })
+                                        .into_any_element()
+                                })
                                 .children(metadata.into_iter().map(|(label, value)| {
                                     div().mt_2().flex().flex_col().child(label).child(value)
                                 })),
