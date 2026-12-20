@@ -1,3 +1,4 @@
+mod folder_sizes;
 mod git_status;
 mod listing;
 mod operations;
