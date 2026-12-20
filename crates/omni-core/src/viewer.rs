@@ -5,6 +5,26 @@ pub const MIN_ZOOM: f64 = 0.1;
 pub const MAX_ZOOM: f64 = 8.0;
 pub const ZOOM_STEP: f64 = 1.25;
 
+/// Convert a scroll-wheel delta (lines or pixels) into a multiplicative zoom
+/// factor for `Cmd`/`Ctrl` + wheel zoom, returning `None` for negligible or
+/// non-finite deltas.
+pub fn zoom_factor_from_scroll(is_lines: bool, dy: f64) -> Option<f64> {
+    if !dy.is_finite() {
+        return None;
+    }
+    if is_lines {
+        if dy.abs() < 1e-4 {
+            return None;
+        }
+        Some(1.15_f64.powf(dy))
+    } else {
+        if dy.abs() < 0.05 {
+            return None;
+        }
+        Some((dy * 0.01).exp())
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ViewerKind {
@@ -1388,5 +1408,25 @@ mod tests {
         // Reset fit clears scale and pan.
         z.reset_fit();
         assert_eq!(z, ZoomState::default());
+    }
+
+    #[test]
+    fn zoom_factor_from_scroll_handles_lines_pixels_and_negligible_deltas() {
+        assert_eq!(zoom_factor_from_scroll(true, 0.0), None);
+        assert_eq!(zoom_factor_from_scroll(true, 1e-5), None);
+        assert_eq!(zoom_factor_from_scroll(false, 0.0), None);
+        assert_eq!(zoom_factor_from_scroll(false, 0.01), None);
+        assert_eq!(zoom_factor_from_scroll(true, f64::NAN), None);
+        assert_eq!(zoom_factor_from_scroll(false, f64::INFINITY), None);
+
+        let line_up = zoom_factor_from_scroll(true, 1.0).expect("line up");
+        assert!((line_up - 1.15).abs() < 1e-9);
+        let line_down = zoom_factor_from_scroll(true, -1.0).expect("line down");
+        assert!(line_down < 1.0);
+
+        let px_up = zoom_factor_from_scroll(false, 10.0).expect("px up");
+        assert!((px_up - (0.1_f64).exp()).abs() < 1e-9);
+        let px_down = zoom_factor_from_scroll(false, -10.0).expect("px down");
+        assert!(px_down < 1.0);
     }
 }

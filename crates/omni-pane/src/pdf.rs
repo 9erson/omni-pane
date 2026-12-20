@@ -1480,19 +1480,14 @@ impl PdfView {
         }
         let factor = match event.delta {
             ScrollDelta::Lines(lines) => {
-                let dy = lines.y as f64;
-                if dy.abs() < 1e-4 {
-                    return;
-                }
-                1.15_f64.powf(dy)
+                omni_core::viewer::zoom_factor_from_scroll(true, lines.y as f64)
             }
             ScrollDelta::Pixels(pixels) => {
-                let dy = px_f64(pixels.y);
-                if dy.abs() < 0.05 {
-                    return;
-                }
-                (dy * 0.01).exp()
+                omni_core::viewer::zoom_factor_from_scroll(false, px_f64(pixels.y))
             }
+        };
+        let Some(factor) = factor else {
+            return;
         };
         let old_scale = self.current_effective_scale();
         self.zoom.set_scale(old_scale * factor);
