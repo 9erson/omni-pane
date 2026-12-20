@@ -447,6 +447,7 @@ impl SheetView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let mut this = Self {
             path,
             sheet,
@@ -457,7 +458,7 @@ impl SheetView {
             loaded: None,
             probed: false,
             error: None,
-            watch: crate::file_watch::FileWatch::default(),
+            watch,
             file_size: 0,
             selection: None,
             drag_last: None,

@@ -499,6 +499,7 @@ impl ImageView {
     ) -> Self {
         let cache = BoundedTabImageCache::new(cx);
         let format = detect_image_format(&path).unwrap_or("Image").to_owned();
+        let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let mut this = Self {
             path,
             zoom,
@@ -518,7 +519,7 @@ impl ImageView {
             large_image: None,
             downscale_target: (2048, 2048),
             resize_debounce: None,
-            watch: crate::file_watch::FileWatch::default(),
+            watch,
             error: None,
             workspace_run: Some(on_command),
         };

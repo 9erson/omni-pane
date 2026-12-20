@@ -477,6 +477,7 @@ impl AudioView {
         cx: &mut Context<Self>,
     ) -> Self {
         let format = detect_audio_format(&path).unwrap_or("Audio").to_owned();
+        let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let mut this = Self {
             path,
             format,
@@ -484,7 +485,7 @@ impl AudioView {
             file_size: 0,
             meta: AudioMeta::default(),
             probed: false,
-            watch: crate::file_watch::FileWatch::default(),
+            watch,
             error: None,
             player: None,
             position_ms,

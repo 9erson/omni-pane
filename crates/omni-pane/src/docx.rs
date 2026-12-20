@@ -976,6 +976,7 @@ impl DocxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let mut this = Self {
             path,
             focus: cx.focus_handle(),
@@ -983,7 +984,7 @@ impl DocxView {
             images: Vec::new(),
             probed: false,
             error: None,
-            watch: crate::file_watch::FileWatch::default(),
+            watch,
             file_size: 0,
             open_url,
         };
