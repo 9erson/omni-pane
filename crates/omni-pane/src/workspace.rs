@@ -882,7 +882,7 @@ impl Workspace {
             Resource::Editor(doc) => match &self.state.docs[doc].path {
                 Some(path) => ClosedTabDescriptor::File(path.clone()),
                 None => ClosedTabDescriptor::Scratch {
-                    number: self.state.docs[doc].number as u32,
+                    number: self.state.docs[doc].number,
                 },
             },
             Resource::Media { path, state } => ClosedTabDescriptor::Media {
@@ -922,18 +922,18 @@ impl Workspace {
                     self.open_path_with_recovery(path, false, recovery, w, cx);
                     return;
                 }
-                ClosedTabDescriptor::Scratch { number: _ } => {
-                    let doc = self.state.alloc_scratch();
-                    if let Some(draft) = entry.draft
-                        && let Some(document) = self.state.docs.get_mut(&doc)
-                    {
-                        document.recovery = Some((draft, String::new()));
-                    }
+                ClosedTabDescriptor::Scratch { number } => {
+                    let doc = self
+                        .state
+                        .restore_scratch(number, entry.draft.map(|draft| (draft, String::new())));
                     self.add(Resource::Editor(doc), false, w, cx);
                     return;
                 }
-                ClosedTabDescriptor::Media { path, .. } => {
-                    self.open_path(path, false, w, cx);
+                ClosedTabDescriptor::Media { path, state } => {
+                    // Rebuild with the persisted viewer state exactly as
+                    // session restore does — a vanished file shows the
+                    // viewer's inline error card with Retry.
+                    self.add(Resource::Media { path, state: state }, false, w, cx);
                     return;
                 }
                 ClosedTabDescriptor::Directory(path) => {
