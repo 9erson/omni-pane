@@ -1,4 +1,17 @@
-use super::*;
+// Targeted imports (replacing the crate-root glob).
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::{
+    AudioView, Browser, Command, Database, DocxView, FileEvent, Files, ImageView, JsonTreeView,
+    MarkdownView, PdfView, Preferences, SheetView, Terminal, View, Workspace, browser, home,
+    large_file, name,
+};
+use gpui::{App, AppContext as _, Context, Entity, Focusable as _, PromptLevel, Timer, Window};
+use gpui_component::input::InputState;
+use omni_core::{Id, MediaState, Resource, Session, Tab};
 
 impl Workspace {
     pub(super) fn route_editor_history(

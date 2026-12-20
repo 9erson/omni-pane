@@ -1,9 +1,24 @@
-use super::*;
-use Command::*;
+// Targeted imports (replacing the crate-root glob).
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use super::Command;
+use super::Command::*;
+use super::operations::{Operation, duplicate};
+use super::{CLIP, FileEvent, Files, containing, git_status, home, listing::Row, name};
+use gpui::prelude::{
+    FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _,
+};
+use gpui::{
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, ExternalPaths,
+    FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, Render, ScrollStrategy, Stateful,
+    Window, canvas, div, img, px, uniform_list,
+};
 use gpui_component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Sizable as _,
     input::Input,
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
 };
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::NSString;
