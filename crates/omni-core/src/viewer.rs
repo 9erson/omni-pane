@@ -172,6 +172,25 @@ impl ZoomState {
         self.pan_y *= ratio;
     }
 
+    /// Apply a continuous multiplicative zoom `factor` around the viewport
+    /// center, starting from `current_effective` so pinching from shrink-to-fit
+    /// never jumps. Non-finite, non-positive, and negligible factors are no-ops.
+    pub fn zoom_by_factor(&mut self, current_effective: f64, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() < 1e-4 {
+            return;
+        }
+        let base = if current_effective.is_finite() && current_effective > 0.0 {
+            current_effective
+        } else {
+            1.0
+        };
+        let next = Self::clamp_scale(base * factor);
+        let ratio = next / base;
+        self.scale = Some(next);
+        self.pan_x *= ratio;
+        self.pan_y *= ratio;
+    }
+
     /// Zoom by `factor` keeping the image point beneath `(cursor_x, cursor_y)`
     /// (in viewport-local coordinates) stationary.
     pub fn zoom_around(
@@ -1539,6 +1558,52 @@ mod tests {
         };
         pending.clamp_pan(iw, ih, 0.0, 0.0);
         assert_eq!((pending.pan_x, pending.pan_y), (250.0, -150.0));
+    }
+
+    #[test]
+    fn zoom_by_factor_starts_from_visible_fit_clamps_and_ignores_invalid() {
+        // Starts from visible shrink-to-fit scale (0.5 for 1600x1200 in 800x600).
+        let (iw, ih, vw, vh) = (1600.0, 1200.0, 800.0, 600.0);
+        let mut z = ZoomState::default();
+        let fit = z.effective_scale(iw, ih, vw, vh);
+        assert_eq!(fit, 0.5);
+        z.zoom_by_factor(fit, 1.2);
+        assert!((z.scale.unwrap() - 0.6).abs() < 1e-9);
+
+        // Cumulative factors compose multiplicatively.
+        z.zoom_by_factor(z.scale.unwrap(), 1.5);
+        assert!((z.scale.unwrap() - 0.9).abs() < 1e-9);
+
+        // Clamps at MAX_ZOOM and MIN_ZOOM.
+        z.zoom_by_factor(z.scale.unwrap(), 100.0);
+        assert_eq!(z.scale, Some(MAX_ZOOM));
+        z.zoom_by_factor(z.scale.unwrap(), 0.001);
+        assert_eq!(z.scale, Some(MIN_ZOOM));
+
+        // Non-finite, non-positive, and negligible factors are no-ops.
+        let snapshot = z;
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -2.0,
+            1.0,
+            1.00001,
+        ] {
+            z.zoom_by_factor(z.scale.unwrap(), bad);
+            assert_eq!(z, snapshot, "factor {bad} must be a no-op");
+        }
+
+        // Center-anchored zoom followed by clamp_pan keeps pan legal.
+        let mut panned = ZoomState {
+            scale: Some(2.0),
+            pan_x: 1200.0,
+            pan_y: 900.0,
+        };
+        panned.zoom_by_factor(2.0, 0.5);
+        panned.clamp_pan(iw, ih, vw, vh);
+        assert_eq!((panned.pan_x, panned.pan_y), (400.0, 300.0));
     }
 
     #[test]

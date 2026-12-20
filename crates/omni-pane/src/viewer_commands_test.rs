@@ -113,6 +113,21 @@ fn zoom_in_moves_the_zoom_label(cx: &mut TestAppContext) {
     assert_ne!(before, after, "ZoomIn must change the zoom label");
 }
 
+#[gpui::test]
+fn zoom_by_moves_the_zoom_label(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = image_workspace(cx);
+    cx.run_until_parked();
+    let before = zoom_label(cx, &window, &workspace);
+    let _ = window.update(cx, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.run(wrapped(ImageViewCommand::ZoomBy(1.5)), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let after = zoom_label(cx, &window, &workspace);
+    assert_ne!(before, after, "ZoomBy must change the zoom label");
+}
+
 /// The applicability guard makes wrapped commands no-ops outside their
 /// owning viewer: the editor tab's text is untouched by an image pan.
 #[gpui::test]
@@ -151,6 +166,7 @@ fn image_commands_are_noops_on_non_image_tabs(cx: &mut TestAppContext) {
         workspace.update(cx, |workspace, cx| {
             workspace.run(wrapped(ImageViewCommand::PanUp), window, cx);
             workspace.run(wrapped(ImageViewCommand::ZoomIn), window, cx);
+            workspace.run(wrapped(ImageViewCommand::ZoomBy(1.5)), window, cx);
         });
     });
     cx.run_until_parked();

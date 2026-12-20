@@ -3,10 +3,11 @@
 
 /// Image viewer verbs. Zoom verbs are owned copies — zoom never shares a
 /// variant across viewers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum ImageViewCommand {
     ZoomIn,
     ZoomOut,
+    ZoomBy(f64),
     ZoomFit,
     ZoomActual,
     PanUp,
@@ -16,10 +17,11 @@ pub(crate) enum ImageViewCommand {
 }
 
 /// PDF viewer verbs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum PdfCommand {
     ZoomIn,
     ZoomOut,
+    ZoomBy(f64),
     ZoomFit,
     ZoomActual,
     NextPage,
@@ -64,7 +66,7 @@ pub(crate) enum AudioCommand {
 }
 
 /// The wrapped viewer command: the payload names its owning viewer by type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum ViewerCommand {
     Image(ImageViewCommand),
     Pdf(PdfCommand),
