@@ -50,6 +50,67 @@ pub fn fuzzy_matches(name: &str, query: &str) -> bool {
     query.to_lowercase().chars().all(|c| chars.any(|n| n == c))
 }
 
+/// The static palette command table: display name to command.
+pub(crate) fn palette_table() -> Vec<(&'static str, crate::commands::Command)> {
+    use crate::commands::Command::{self as Command, *};
+    use crate::viewer_commands::{
+        AudioCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+    };
+    let image = |c| Command::Viewer(ViewerCommand::Image(c));
+    let pdf = |c| Command::Viewer(ViewerCommand::Pdf(c));
+    let sheet = |c| Command::Viewer(ViewerCommand::Sheet(c));
+    let audio = |c| Command::Viewer(ViewerCommand::Audio(c));
+    vec![
+        ("Move Tab to Pane", MoveTab),
+        ("New Tab", NewTab),
+        ("Next Tab", NextTab),
+        ("Previous Tab", PreviousTab),
+        ("New Window", NewWindow),
+        ("Quit", Quit),
+        ("Save As", SaveAs),
+        ("New Terminal", Terminal),
+        ("New Browser", Browser),
+        ("Split Right", SplitRight),
+        ("Split Down", SplitDown),
+        ("Close Tab", Close),
+        ("Pin Tab", Pin),
+        ("Maximize Pane", Maximize),
+        ("Toggle Explorer", Explorer),
+        ("Toggle Inspector", Inspector),
+        ("Settings", Settings),
+        ("Open File", OpenFile),
+        ("Find Workspace File", FindFile),
+        ("Find & Replace Across Roots", FindAcrossRoots),
+        ("Open Folder", OpenFolder),
+        ("Save", Save),
+        ("Zoom In", image(ImageViewCommand::ZoomIn)),
+        ("Zoom Out", image(ImageViewCommand::ZoomOut)),
+        ("Zoom to Fit", image(ImageViewCommand::ZoomFit)),
+        ("Actual Size (100%)", image(ImageViewCommand::ZoomActual)),
+        ("Pan Image Up", image(ImageViewCommand::PanUp)),
+        ("Pan Image Down", image(ImageViewCommand::PanDown)),
+        ("Pan Image Left", image(ImageViewCommand::PanLeft)),
+        ("Pan Image Right", image(ImageViewCommand::PanRight)),
+        ("Next Page", pdf(PdfCommand::NextPage)),
+        ("Previous Page", pdf(PdfCommand::PreviousPage)),
+        ("Find in PDF", pdf(PdfCommand::OpenFind)),
+        ("Find Next Match", pdf(PdfCommand::FindNext)),
+        ("Find Previous Match", pdf(PdfCommand::FindPrevious)),
+        ("Copy Selection", sheet(SheetCommand::CopySelection)),
+        ("Play/Pause Audio", audio(AudioCommand::PlayPause)),
+        ("Seek Audio Backward", audio(AudioCommand::SeekBackward)),
+        ("Seek Audio Forward", audio(AudioCommand::SeekForward)),
+        ("Go to Audio Start", audio(AudioCommand::GoToStart)),
+        ("Go to Audio End", audio(AudioCommand::GoToEnd)),
+        ("Format JSON", FormatJson),
+        ("Minify JSON", MinifyJson),
+        ("Validate JSON", ValidateJson),
+        ("Show JSON Tree", ShowJsonTree),
+        ("Edit Markdown Source", EditMarkdownSource),
+        ("Preview Markdown", PreviewMarkdown),
+    ]
+}
+
 impl Palette {
     /// Open a fresh palette in the given mode; Commands is the default.
     pub fn open(mode: PaletteMode) -> Self {

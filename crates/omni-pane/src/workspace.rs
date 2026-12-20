@@ -446,7 +446,7 @@ impl Workspace {
     ) {
         // The model owns preview-replacement semantics; the shell applies
         // the verdict by dropping the replaced tab's view.
-        let (id, replaced) = self.state.append_to_active(resource, preview);
+        let (_id, replaced) = self.state.append_to_active(resource, preview);
         if let Some((old_tab, verdict)) = replaced {
             self.views.remove(&old_tab);
             for doc in verdict.orphaned_docs {
@@ -661,7 +661,7 @@ impl Workspace {
         } else {
             self.insert(self.duplicate(cx), false)
         };
-        let Some((pane, _divider)) = self.state.split_pane(dest, id, vertical, before) else {
+        let Some((_pane, _divider)) = self.state.split_pane(dest, id, vertical, before) else {
             return;
         };
         self.maximized = false;
