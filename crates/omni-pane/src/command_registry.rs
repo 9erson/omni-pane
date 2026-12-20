@@ -239,6 +239,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Sheet),
     ),
     spec(
+        "Edit / View Spreadsheet",
+        sheet(SheetCommand::ToggleEdit),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Save Spreadsheet",
+        sheet(SheetCommand::SaveEdits),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
         "Play/Pause Audio",
         audio(AudioCommand::PlayPause),
         CommandScope::Viewer(ViewerKind::Audio),

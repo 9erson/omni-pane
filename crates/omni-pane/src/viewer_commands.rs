@@ -39,6 +39,8 @@ pub(crate) enum SheetCommand {
     MoveSelection(i32, i32),
     ExtendSelection(i32, i32),
     ClearSelection,
+    ToggleEdit,
+    SaveEdits,
 }
 
 /// Audio player verbs.
