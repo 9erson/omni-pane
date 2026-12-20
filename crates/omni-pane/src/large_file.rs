@@ -99,6 +99,11 @@ impl LargeFile {
         }
     }
 
+    pub(super) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.path = path;
+        self.load(self.offset, window, cx);
+    }
+
     pub fn metadata(&self) -> Vec<(String, String)> {
         vec![
             ("Path".into(), self.path.display().to_string()),

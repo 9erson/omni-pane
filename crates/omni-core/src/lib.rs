@@ -399,16 +399,19 @@ impl Session {
                 doc.path = Some(updated);
             }
         }
-        let mut media_updates = Vec::new();
+        let mut updates = Vec::new();
         for (&id, tab) in &mut self.tabs {
-            if let Resource::Media { path, .. } = &mut tab.resource
-                && let Some(updated) = remap(path)
-            {
-                *path = updated.clone();
-                media_updates.push((id, updated));
+            match &mut tab.resource {
+                Resource::Media { path, .. } | Resource::File(path) | Resource::Directory(path) => {
+                    if let Some(updated) = remap(path) {
+                        *path = updated.clone();
+                        updates.push((id, updated));
+                    }
+                }
+                _ => {}
             }
         }
-        media_updates
+        updates
     }
 
     /// Toggle a Markdown tab in place between editor and rendered preview,
@@ -1306,8 +1309,9 @@ mod tests {
         assert!(session.explorer());
         assert!(session.inspector());
 
-        // Rename updates both docs and media tabs under a directory prefix.
+        // Rename updates docs, media, legacy file and directory tabs under a directory prefix.
         let doc = session.create_document(PathBuf::from("/root/old/note.md"));
+        session.set_doc_recovery(doc, Some(("unsaved".into(), "disk".into())));
         let md_tab = session.insert_tab(Resource::Editor(doc), false);
         let img_tab = session.insert_tab(
             Resource::Media {
@@ -1316,12 +1320,34 @@ mod tests {
             },
             false,
         );
+        let file_tab =
+            session.insert_tab(Resource::File(PathBuf::from("/root/old/blob.bin")), false);
+        let dir_tab =
+            session.insert_tab(Resource::Directory(PathBuf::from("/root/old/sub")), false);
         let updates = session.rename_path(Path::new("/root/old"), Path::new("/root/new"));
         assert_eq!(
             session.doc(doc).and_then(|d| d.path.as_deref()),
             Some(Path::new("/root/new/note.md"))
         );
-        assert_eq!(updates, vec![(img_tab, PathBuf::from("/root/new/pic.png"))]);
+        // Document identity and unsaved recovery draft survive rename.
+        assert_eq!(
+            session
+                .doc(doc)
+                .and_then(|d| d.recovery.as_ref().map(|(r, _)| r.as_str())),
+            Some("unsaved")
+        );
+        assert_eq!(
+            session.tab(file_tab).map(|t| &t.resource),
+            Some(&Resource::File(PathBuf::from("/root/new/blob.bin")))
+        );
+        assert_eq!(
+            session.tab(dir_tab).map(|t| &t.resource),
+            Some(&Resource::Directory(PathBuf::from("/root/new/sub")))
+        );
+        assert_eq!(updates.len(), 3);
+        assert!(updates.contains(&(img_tab, PathBuf::from("/root/new/pic.png"))));
+        assert!(updates.contains(&(file_tab, PathBuf::from("/root/new/blob.bin"))));
+        assert!(updates.contains(&(dir_tab, PathBuf::from("/root/new/sub"))));
 
         // Markdown swap preserves tab identity and document ID round-trip.
         assert_eq!(
