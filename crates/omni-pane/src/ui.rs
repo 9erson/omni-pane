@@ -8,8 +8,8 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, MouseButton, SharedString, Window,
-    WindowControlArea, div, ease_out_quint, px, relative,
+    Animation, AnimationExt, AnyElement, App, Context, KeyDownEvent, MouseButton, SharedString,
+    Window, WindowControlArea, div, ease_out_quint, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName,
@@ -452,6 +452,16 @@ impl Render for Workspace {
                 this.route_editor_history(true, w, cx);
             }))
             .on_action(cx.listener(Self::on_run))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                // Toasts sit at the bottom of the Esc order: they dismiss
+                // only when no overlay is open, and the completion popup /
+                // PDF find bar handle their own Esc in descendants first.
+                if event.keystroke.key == "escape" && this.overlay.is_none() {
+                    if this.toasts.dismiss_newest() {
+                        cx.notify();
+                    }
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, w, cx| {
@@ -488,11 +498,61 @@ impl Render for Workspace {
             .when_some(self.message.clone(), |d, message| {
                 d.child(div().p_2().child(message))
             })
+            .child(self.toast_pills(cx))
             .child(self.render_overlay(w, cx))
     }
 }
 
 impl Workspace {
+    /// The floating toast pill stack at the bottom edge of the window:
+    /// oldest to newest, one calm pill style, clicking dismisses. Fades in
+    /// unless reduced motion is on.
+    fn toast_pills(&self, cx: &Context<Self>) -> AnyElement {
+        let reduce_motion = drag::reduce_motion();
+        let pills = self.toasts.toasts().iter().map(|toast| {
+            let id = toast.id;
+            let pill = div()
+                .id(("toast", id))
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .text_sm()
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_color(cx.theme().foreground)
+                .shadow_md()
+                .max_w(relative(0.7))
+                .truncate()
+                .child(toast.text.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toasts.dismiss(id);
+                    cx.notify();
+                }));
+            if reduce_motion {
+                pill.into_any_element()
+            } else {
+                pill.with_animation(
+                    SharedString::from(format!("toast-fade-{id}")),
+                    Animation::new(Duration::from_millis(200)),
+                    |pill, delta| pill.opacity(delta),
+                )
+                .into_any_element()
+            }
+        });
+        div()
+            .absolute()
+            .bottom_2()
+            .left_0()
+            .right_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .children(pills)
+            .into_any_element()
+    }
+
     /// Window-scope title strip: a drag region with a persistent Explorer
     /// toggle at the left edge (inset clear of the macOS traffic lights) and
     /// an Inspector toggle at the right edge. Buttons are children of the

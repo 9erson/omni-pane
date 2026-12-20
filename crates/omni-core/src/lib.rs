@@ -903,6 +903,142 @@ pub fn save_text(path: &Path, expected: Option<&str>, text: &str) -> Result<()> 
     result
 }
 
+/// One floating toast pill: an id the UI dismisses by, its report text,
+/// and the clock epoch (milliseconds) it appeared at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Toast {
+    pub id: u64,
+    pub text: String,
+    pub appeared: u64,
+}
+
+/// The toast pill stack: a pure model driving the window's floating
+/// transient reports. Newest appends last so the stack reads oldest to
+/// newest; a fourth pill drops the oldest; each pill expires
+/// [`ToastStack::LIFETIME_MS`] after it appeared; clicking removes the
+/// targeted pill; Esc removes the newest. Time is injected — callers pass
+/// the current clock epoch, so tests drive time without sleeps.
+#[derive(Default)]
+pub struct ToastStack {
+    toasts: Vec<Toast>,
+    next_id: u64,
+}
+
+impl ToastStack {
+    /// How long a pill stays on screen.
+    pub const LIFETIME_MS: u64 = 4_000;
+    /// How many pills the stack holds; the oldest drops beyond this.
+    pub const CAP: usize = 3;
+
+    /// Append a report newest-last; a fourth pill drops the oldest.
+    /// Returns the new pill's id.
+    pub fn push(&mut self, text: impl Into<String>, now: u64) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.toasts.push(Toast {
+            id,
+            text: text.into(),
+            appeared: now,
+        });
+        if self.toasts.len() > Self::CAP {
+            self.toasts.remove(0);
+        }
+        id
+    }
+
+    /// Remove exactly the pills whose lifetime has elapsed.
+    pub fn expire(&mut self, now: u64) {
+        self.toasts
+            .retain(|toast| now.saturating_sub(toast.appeared) < Self::LIFETIME_MS);
+    }
+
+    /// Click dismissal: remove the targeted pill.
+    pub fn dismiss(&mut self, id: u64) -> bool {
+        match self.toasts.iter().position(|toast| toast.id == id) {
+            Some(index) => {
+                self.toasts.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Esc dismissal: remove the newest pill.
+    pub fn dismiss_newest(&mut self) -> bool {
+        if self.toasts.is_empty() {
+            false
+        } else {
+            self.toasts.pop();
+            true
+        }
+    }
+
+    /// The live pills, oldest to newest.
+    pub fn toasts(&self) -> &[Toast] {
+        &self.toasts
+    }
+}
+
+#[cfg(test)]
+mod toast_tests {
+    use super::*;
+
+    #[test]
+    fn push_appends_newest_last_and_caps_three_dropping_the_oldest() {
+        let mut stack = ToastStack::default();
+        let a = stack.push("a", 0);
+        let b = stack.push("b", 1);
+        let c = stack.push("c", 2);
+        assert_eq!(
+            stack.toasts().iter().map(|t| t.id).collect::<Vec<_>>(),
+            [a, b, c]
+        );
+        let d = stack.push("d", 3);
+        assert_eq!(
+            stack.toasts().iter().map(|t| t.id).collect::<Vec<_>>(),
+            [b, c, d]
+        );
+        assert_eq!(stack.toasts()[0].text, "b");
+    }
+
+    #[test]
+    fn expiry_removes_exactly_the_expired_pills() {
+        let mut stack = ToastStack::default();
+        let a = stack.push("a", 0);
+        let b = stack.push("b", ToastStack::LIFETIME_MS - 1);
+        stack.expire(ToastStack::LIFETIME_MS - 1);
+        assert_eq!(stack.toasts().len(), 2);
+        // a's lifetime elapsed; b still has one millisecond.
+        stack.expire(ToastStack::LIFETIME_MS);
+        assert_eq!(stack.toasts().iter().map(|t| t.id).collect::<Vec<_>>(), [b]);
+        stack.expire(2 * ToastStack::LIFETIME_MS);
+        assert!(stack.toasts().is_empty());
+        let _ = a;
+    }
+
+    #[test]
+    fn click_dismisses_the_targeted_pill_and_esc_dismisses_the_newest() {
+        let mut stack = ToastStack::default();
+        let a = stack.push("a", 0);
+        let b = stack.push("b", 1);
+        let c = stack.push("c", 2);
+        // Click the middle pill; the others stay.
+        assert!(stack.dismiss(b));
+        assert_eq!(
+            stack.toasts().iter().map(|t| t.id).collect::<Vec<_>>(),
+            [a, c]
+        );
+        // Unknown ids report no dismissal.
+        assert!(!stack.dismiss(b));
+        // Esc removes the newest, then the oldest, then reports empty.
+        assert!(stack.dismiss_newest());
+        assert_eq!(stack.toasts().iter().map(|t| t.id).collect::<Vec<_>>(), [a]);
+        assert!(stack.dismiss_newest());
+        assert!(!stack.dismiss_newest());
+        assert!(stack.toasts().is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
