@@ -298,6 +298,33 @@ impl Workspace {
             );
         }
         pane_el = pane_el.child(body);
+        if !zen_single_tab && let Some(view) = self.views.get(&pane.active) {
+            let active_path = self.state.tab(pane.active).and_then(|t| match &t.resource {
+                Resource::Editor(doc_id) => self.state.doc(*doc_id).and_then(|d| d.path.as_deref()),
+                Resource::File(p) | Resource::Directory(p) | Resource::Media { path: p, .. } => {
+                    Some(p.as_path())
+                }
+                Resource::Terminal(_) | Resource::Browser(_) => None,
+            });
+            let info = view.footer_info(active_path, cx);
+            pane_el = pane_el.child(
+                div()
+                    .h(px(22.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .bg(cx.theme().muted)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(div().truncate().child(info.left))
+                    .child(div().flex_shrink_0().child(info.right)),
+            );
+        }
         if self.settling_pane(pane_id, cx) && !reduce_motion {
             pane_el
                 .with_animation(
