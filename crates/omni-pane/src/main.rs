@@ -18,6 +18,7 @@ mod find_roots_panel_test;
 mod json_tree;
 mod large_file;
 mod markdown;
+mod palette;
 mod pdf;
 #[cfg(test)]
 mod tab_dispatch_test;
