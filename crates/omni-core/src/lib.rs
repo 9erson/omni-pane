@@ -152,6 +152,10 @@ pub struct Session {
     /// existed loading unchanged.
     #[serde(default, deserialize_with = "deserialize_closed_stack")]
     closed: Vec<ClosedTab>,
+    /// Runtime-only tracker for the most recently active directory tab across
+    /// all panes, used to reuse an existing folder tab on explorer open.
+    #[serde(skip)]
+    last_active_dir_tab: Option<Id>,
 }
 
 /// What a closed tab can be reopened as: every resource kind's descriptor.
@@ -267,6 +271,7 @@ impl Default for Session {
             scratch: 1,
             recents: Vec::new(),
             closed: Vec::new(),
+            last_active_dir_tab: None,
         }
     }
 }
@@ -425,8 +430,14 @@ impl Session {
     }
 
     pub fn set_tab_resource(&mut self, id: Id, resource: Resource) {
+        let is_dir = matches!(resource, Resource::Directory(_));
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.resource = resource;
+            if is_dir {
+                self.last_active_dir_tab = Some(id);
+            } else if self.last_active_dir_tab == Some(id) {
+                self.last_active_dir_tab = None;
+            }
         }
     }
 
@@ -691,6 +702,62 @@ impl Session {
     pub fn activate(&mut self, pane: Id, tab: Id) {
         self.active = pane;
         self.layout.pane_mut(pane).active = tab;
+        if matches!(
+            self.tabs.get(&tab),
+            Some(Tab {
+                resource: Resource::Directory(_),
+                ..
+            })
+        ) {
+            self.last_active_dir_tab = Some(tab);
+        }
+    }
+
+    /// Return the most recently active directory tab id, if tracked.
+    pub fn last_active_directory_tab(&self) -> Option<Id> {
+        self.last_active_dir_tab
+    }
+
+    /// Resolve which directory tab to reuse when opening a folder from the
+    /// explorer. Prefers the last active open directory tab across all panes,
+    /// then any directory tab in the active pane, then any directory tab in
+    /// any pane.
+    pub fn directory_tab_to_reuse(&self) -> Option<(Id, Id)> {
+        let is_dir = |id: Id| {
+            matches!(
+                self.tabs.get(&id),
+                Some(Tab {
+                    resource: Resource::Directory(_),
+                    ..
+                })
+            )
+        };
+        if let Some(tracked) = self.last_active_dir_tab
+            && is_dir(tracked)
+            && let Some(pane) = self
+                .layout
+                .panes()
+                .into_iter()
+                .find(|p| p.tabs.contains(&tracked))
+        {
+            return Some((pane.id, tracked));
+        }
+        if let Some(id) = self
+            .layout
+            .pane(self.active)
+            .tabs
+            .iter()
+            .copied()
+            .find(|&id| is_dir(id))
+        {
+            return Some((self.active, id));
+        }
+        for pane in self.layout.panes() {
+            if let Some(id) = pane.tabs.iter().copied().find(|&id| is_dir(id)) {
+                return Some((pane.id, id));
+            }
+        }
+        None
     }
 
     /// The recents bound: fifty entries, the oldest dropped.
@@ -825,6 +892,15 @@ impl Session {
             }
         }
         let verdict = self.close_tab(tab);
+        if matches!(
+            self.tabs.get(&new),
+            Some(Tab {
+                resource: Resource::Directory(_),
+                ..
+            })
+        ) {
+            self.last_active_dir_tab = Some(new);
+        }
         verdict
     }
 
@@ -973,6 +1049,9 @@ impl Session {
             active_pane: None,
             active_tab: None,
         };
+        if self.last_active_dir_tab == Some(id) {
+            self.last_active_dir_tab = None;
+        }
         // Orphan detection: the doc dies with its last tab view.
         if let Some(Tab {
             resource: Resource::Editor(d),
@@ -2434,5 +2513,42 @@ mod pin_promote_tests {
                 .values()
                 .all(|t| t.resource != Resource::Editor(doc) || !t.preview)
         );
+    }
+
+    #[test]
+    fn directory_tab_to_reuse_tracks_last_active_across_splits_and_falls_back() {
+        let mut s = Session::default();
+        assert_eq!(s.directory_tab_to_reuse(), None);
+
+        let (dir_a, _) = s.append_to_active(Resource::Directory(PathBuf::from("/tmp/a")), false);
+        let (dir_b, _) = s.append_to_active(Resource::Directory(PathBuf::from("/tmp/b")), false);
+        let first_pane = s.active();
+        s.split_pane(first_pane, dir_b, false, false);
+        let second_pane = s.active();
+        assert_ne!(first_pane, second_pane);
+
+        // Activating dir_a in pane 1 tracks it even when focus later moves to pane 2.
+        s.activate(first_pane, dir_a);
+        assert_eq!(s.last_active_directory_tab(), Some(dir_a));
+        assert_eq!(s.directory_tab_to_reuse(), Some((first_pane, dir_a)));
+
+        // Switching to a non-directory tab in pane 2 keeps dir_a tracked.
+        let (other, _) = s.append_to_active(Resource::Editor(99), false);
+        s.activate(second_pane, other);
+        assert_eq!(s.directory_tab_to_reuse(), Some((first_pane, dir_a)));
+
+        // Activating dir_b updates the tracker to dir_b in pane 2.
+        s.activate(second_pane, dir_b);
+        assert_eq!(s.last_active_directory_tab(), Some(dir_b));
+        assert_eq!(s.directory_tab_to_reuse(), Some((second_pane, dir_b)));
+
+        // Closing dir_b clears the tracker and falls back to dir_a in pane 1.
+        s.close_tab(dir_b);
+        assert_eq!(s.last_active_directory_tab(), None);
+        assert_eq!(s.directory_tab_to_reuse(), Some((first_pane, dir_a)));
+
+        // Closing dir_a leaves no directory tab to reuse.
+        s.close_tab(dir_a);
+        assert_eq!(s.directory_tab_to_reuse(), None);
     }
 }
