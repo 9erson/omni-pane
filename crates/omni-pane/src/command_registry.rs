@@ -681,7 +681,7 @@ mod tests {
             let _ = gpui::KeyBinding::new(key, crate::commands::Run { command }, Some(ctx));
             assert!(seen.insert((ctx, key)), "duplicate binding ({ctx}, {key})");
         }
-        assert_eq!(CONTEXT_BINDINGS.len(), 48);
+        assert_eq!(CONTEXT_BINDINGS.len(), 58);
     }
 
     #[test]
