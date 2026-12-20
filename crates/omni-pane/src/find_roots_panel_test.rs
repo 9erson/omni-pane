@@ -24,22 +24,12 @@ fn find_across_roots_invocation_opens_the_overlay(cx: &mut TestAppContext) {
     });
     let window = cx.add_window(|_, _cx| Blank);
     let _ = window.update(cx, |_, w, cx| {
-        let overlay = commands::find_roots_overlay(w, cx);
-        let commands::Overlay::FindRoots {
-            search,
-            case_sensitive,
-            searching,
-            results,
-            ..
-        } = &overlay
-        else {
-            panic!("invocation must open the FindRoots overlay");
-        };
-        assert!(!*case_sensitive, "match case defaults off");
-        assert!(!*searching);
-        assert!(results.is_none());
+        let panel = crate::find_roots::FindRootsPanel::new(w, cx);
+        assert!(!panel.case_sensitive, "match case defaults off");
+        assert!(!panel.searching);
+        assert!(panel.results.is_none());
         assert!(
-            search.focus_handle(cx).is_focused(w),
+            panel.search.focus_handle(cx).is_focused(w),
             "focus lands in the search field"
         );
     });

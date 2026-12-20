@@ -1,6 +1,4 @@
 // Targeted imports (replacing the crate-root glob).
-use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{Preferences, Workspace, open_window, settings_file};
@@ -10,11 +8,11 @@ use gpui::prelude::{
 };
 use gpui::{
     Action, App, AppContext as _, AsKeystroke as _, Context, Entity, KeyBinding, KeyContext,
-    KeyDownEvent, Keystroke, PathPromptOptions, Window, div, px, relative,
+    Keystroke, PathPromptOptions, Window, div, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Root,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     kbd::Kbd,
 };
 use omni_core::{Direction, Id, MediaState, Pane, Resource, Settings, Tab};
@@ -145,54 +143,10 @@ pub(super) enum Overlay {
         search: Entity<InputState>,
         bindings: Vec<Entity<InputState>>,
     },
-    FindRoots {
-        search: Entity<InputState>,
-        replace: Entity<InputState>,
-        case_sensitive: bool,
-        searching: bool,
-        results: Option<crate::find_roots::ScanOutcome>,
-        /// The query the current results belong to; Enter re-scans when the
-        /// query has changed since, and jumps to the selected match when not.
-        results_for: Option<String>,
-        /// Index into the results' flat match list for keyboard activation.
-        selected: usize,
-        /// Per-file Replace All outcomes from the last staging run.
-        summary: Option<Vec<(PathBuf, crate::find_roots::ReplaceDecision)>>,
-    },
+    FindRoots(crate::find_roots::FindRootsPanel),
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
-}
-/// Build the Find & Replace Across Roots overlay: search and replace fields
-/// with the cursor (and focus) in the search field. Nothing about this
-/// panel persists into session restore — the overlay dies with the window.
-/// Group a flat match stream into consecutive per-file buckets, preserving
-/// order. Shared by the results render and Replace All's staging loop.
-fn group_matches<T: Clone>(matches: impl Iterator<Item = (PathBuf, T)>) -> Vec<(PathBuf, Vec<T>)> {
-    let mut groups: Vec<(PathBuf, Vec<T>)> = Vec::new();
-    for (path, item) in matches {
-        match groups.last_mut() {
-            Some((group_path, items)) if *group_path == path => items.push(item),
-            _ => groups.push((path, vec![item])),
-        }
-    }
-    groups
-}
-pub(super) fn find_roots_overlay(w: &mut Window, cx: &mut App) -> Overlay {
-    let search = cx.new(|cx| InputState::new(w, cx).placeholder("Find across all roots"));
-    let replace = cx.new(|cx| InputState::new(w, cx).placeholder("Replace with"));
-    let overlay = Overlay::FindRoots {
-        search: search.clone(),
-        replace,
-        case_sensitive: false,
-        searching: false,
-        results: None,
-        results_for: None,
-        selected: 0,
-        summary: None,
-    };
-    search.update(cx, |input, cx| input.focus(w, cx));
-    overlay
 }
 pub(super) fn shortcut_defaults() -> [(&'static str, Command); 38] {
     [
@@ -453,13 +407,7 @@ pub(super) fn install(cx: &mut App) {
     let audio_bindings = audio_viewer_bindings()
         .into_iter()
         .map(|(key, command, ctx)| KeyBinding::new(key, Run { command }, Some(ctx)));
-    let find_roots_bindings = [KeyBinding::new(
-        "escape",
-        Run {
-            command: Command::CloseFindRoots,
-        },
-        Some("FindRoots"),
-    )];
+    let find_roots_bindings = crate::find_roots::FindRootsPanel::key_bindings();
     cx.bind_keys(
         new_defaults
             .into_iter()
@@ -747,20 +695,7 @@ impl Workspace {
                     self.convert_markdown_tab(true, w, cx);
                 }
             }
-            Command::FindAcrossRoots => {
-                let overlay = find_roots_overlay(w, cx);
-                if let Overlay::FindRoots { search, .. } = &overlay {
-                    cx.subscribe_in(search, w, |this, _, event, w, cx| {
-                        if matches!(event, InputEvent::PressEnter { .. }) {
-                            this.enter_find_roots(w, cx);
-                        } else {
-                            cx.notify();
-                        }
-                    })
-                    .detach();
-                }
-                self.overlay = Some(overlay);
-            }
+            Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
             Command::Palette | Command::FindFile | Command::Settings => {
                 self.overlay = Some(if !matches!(cmd, Command::Settings) {
                     let input = cx.new(|cx| {
@@ -972,274 +907,6 @@ impl Workspace {
         cx.set_global(Preferences(settings));
         cx.notify();
     }
-    /// Launch the cross-root scan in the background from the panel's
-    /// current query and match-case toggle. Documents with live buffers are
-    /// searched by their buffer text rather than their disk text. An empty
-    /// query starts nothing; the interface never blocks.
-    fn start_find_roots_scan(&mut self, cx: &mut Context<Self>) {
-        let Some(Overlay::FindRoots {
-            search,
-            case_sensitive,
-            ..
-        }) = &self.overlay
-        else {
-            return;
-        };
-        let text = search.read(cx).value().to_string();
-        if text.is_empty() {
-            return;
-        }
-        let query = crate::find_roots::FindQuery {
-            text,
-            exact_case: *case_sensitive,
-        };
-        let roots = self.explorer.read(cx).roots();
-        let mut live = HashMap::new();
-        for (id, buffer) in self.buffers.iter() {
-            if let Some(path) = self.state.doc(id).and_then(|d| d.path.clone()) {
-                live.insert(path, buffer.text().to_string());
-            }
-        }
-        if let Some(Overlay::FindRoots {
-            searching,
-            results,
-            results_for,
-            selected,
-            ..
-        }) = &mut self.overlay
-        {
-            *searching = true;
-            *results = None;
-            *results_for = Some(query.text.clone());
-            *selected = 0;
-            // The per-file Replace All summary survives refreshes: the user
-            // should still see it after the list updates.
-        }
-        cx.notify();
-        let work = cx.background_executor().spawn(async move {
-            crate::find_roots::scan_roots(
-                &roots,
-                &live,
-                &query,
-                &crate::find_roots::ScanLimits::default(),
-            )
-        });
-        cx.spawn(async move |weak, cx| {
-            let outcome = work.await;
-            let _ = weak.update(cx, |this, cx| {
-                if let Some(Overlay::FindRoots {
-                    searching, results, ..
-                }) = &mut this.overlay
-                {
-                    *searching = false;
-                    *results = Some(outcome);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-    /// Enter in the panel's search field: jump to the selected match when
-    /// the results already answer the current query, otherwise launch a
-    /// fresh scan.
-    fn enter_find_roots(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Overlay::FindRoots {
-            search,
-            results,
-            results_for,
-            selected,
-            ..
-        }) = &self.overlay
-        else {
-            return;
-        };
-        let query = search.read(cx).value().to_string();
-        let answers_query = matches!(&results, Some(outcome) if !outcome.matches.is_empty())
-            && results_for.as_deref() == Some(query.as_str());
-        if !answers_query {
-            self.start_find_roots_scan(cx);
-            return;
-        }
-        let matches = results.as_ref().unwrap().matches.clone();
-        if let Some(m) = matches.get(*selected) {
-            let m = m.clone();
-            self.jump_to_find_match(&m, w, cx);
-        }
-    }
-    /// Open a result's document in the active pane with finder preview
-    /// semantics (consecutive jumps reuse one preview tab; pinned tabs
-    /// elsewhere stay put) and place the cursor on the match, scrolled
-    /// into view. gpui-component 0.5.1 exposes no public selection-range
-    /// setter, so the jump lands the collapsed cursor exactly on the match
-    /// instead of highlighting it.
-    fn jump_to_find_match(
-        &mut self,
-        m: &crate::find_roots::RootMatch,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_path(m.path.clone(), true, w, cx);
-        if let Some(input) = self
-            .views
-            .get(&self.state.current())
-            .and_then(|v| v.as_editor())
-        {
-            let input = input.clone();
-            input.update(cx, |input, cx| {
-                input.set_cursor_position(
-                    gpui_component::input::Position::new(m.line as u32 - 1, m.column as u32),
-                    w,
-                    cx,
-                );
-            });
-        }
-    }
-    /// Replace All over the current results, staged per file into editor
-    /// buffers and never written to disk: open clean buffers go through
-    /// the single-undo rewrite path, unopened files get a lazily created
-    /// buffer over the disk baseline (dirty until saved explicitly), dirty
-    /// buffers and drifted files are skipped and reported. Afterwards the
-    /// panel records the per-file summary and re-scans so replaced files
-    /// drop out of the list.
-    fn replace_all_across_roots(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Overlay::FindRoots {
-            search,
-            replace,
-            case_sensitive,
-            results,
-            ..
-        }) = &self.overlay
-        else {
-            return;
-        };
-        let Some(outcome) = results else {
-            return;
-        };
-        let query = crate::find_roots::FindQuery {
-            text: search.read(cx).value().to_string(),
-            exact_case: *case_sensitive,
-        };
-        if query.text.is_empty() {
-            return;
-        }
-        let replacement = replace.read(cx).value().to_string();
-        // Own the scan-time stamps so the overlay borrow ends before the
-        // staging loop mutates the workspace.
-        let stamps: Vec<(PathBuf, u64, Option<std::time::SystemTime>)> = outcome
-            .stamps
-            .iter()
-            .map(|s| (s.path.clone(), s.len, s.modified))
-            .collect();
-        // Group the flat match list by file, preserving order.
-        let files = group_matches(
-            outcome
-                .matches
-                .iter()
-                .map(|m| (m.path.clone(), (m.line, m.column))),
-        );
-        let mut summary: Vec<(PathBuf, crate::find_roots::ReplaceDecision)> = Vec::new();
-        let mut staged_any = false;
-        for (path, scanned) in files {
-            let doc = self.state.document_for_path(path.as_path());
-            let decision = match doc {
-                Some(doc) if self.buffers.contains(doc) => {
-                    // Buffer-backed: the scan searched this buffer's text.
-                    // Dirty edits skip; a clean buffer is its own snapshot.
-                    if self.buffer_is_dirty(doc) {
-                        crate::find_roots::ReplaceDecision::Skipped(
-                            crate::find_roots::SkipReason::Dirty,
-                        )
-                    } else {
-                        let text = self.buffers.text(doc).unwrap_or_default().to_string();
-                        let offsets = crate::find_roots::match_offsets(&text, &query);
-                        let decision = crate::find_roots::plan_replace(
-                            &text,
-                            &text,
-                            false,
-                            &offsets,
-                            query.text.len(),
-                            &replacement,
-                        );
-                        if let crate::find_roots::ReplaceDecision::Replaced { text, .. } = &decision
-                        {
-                            // One undo entry per file; every view syncs and
-                            // recovery captures through the change path.
-                            self.rewrite_editor_buffer(doc, text.clone(), w, cx);
-                        }
-                        staged_any |= matches!(
-                            decision,
-                            crate::find_roots::ReplaceDecision::Replaced { .. }
-                        );
-                        decision
-                    }
-                }
-                other => {
-                    // Disk-backed (unopened or staged-only): the file must
-                    // still carry its scan-time stamp, then re-check the
-                    // current text against the scanned matches.
-                    let decision = match omni_core::read_text(&path) {
-                        Ok(current) => {
-                            let unchanged = stamps
-                                .iter()
-                                .find(|(stamp_path, len, modified)| {
-                                    *stamp_path == path
-                                        && crate::find_roots::stamp_matches_len_modified(
-                                            *len,
-                                            *modified,
-                                            fs::metadata(&path)
-                                                .map(|meta| (meta.len(), meta.modified().ok()))
-                                                .ok(),
-                                        )
-                                })
-                                .is_some();
-                            let decision = if unchanged {
-                                crate::find_roots::plan_replace_matches(
-                                    &current,
-                                    &scanned,
-                                    &query,
-                                    query.text.len(),
-                                    &replacement,
-                                )
-                            } else {
-                                crate::find_roots::ReplaceDecision::Skipped(
-                                    crate::find_roots::SkipReason::Stale,
-                                )
-                            };
-                            if let crate::find_roots::ReplaceDecision::Replaced { text, .. } =
-                                &decision
-                            {
-                                let doc = other
-                                    .unwrap_or_else(|| self.state.create_document(path.clone()));
-                                // The disk text is the staged buffer's saved
-                                // baseline, so it stays dirty until saved.
-                                self.stage_replacement(doc, text.clone(), current);
-                            }
-                            staged_any |= matches!(
-                                decision,
-                                crate::find_roots::ReplaceDecision::Replaced { .. }
-                            );
-                            decision
-                        }
-                        Err(_) => crate::find_roots::ReplaceDecision::Skipped(
-                            crate::find_roots::SkipReason::Stale,
-                        ),
-                    };
-                    decision
-                }
-            };
-            summary.push((path, decision));
-        }
-        if let Some(Overlay::FindRoots { summary: slot, .. }) = &mut self.overlay {
-            *slot = Some(summary);
-        }
-        if staged_any {
-            // Capture staged recovery drafts on the debounced persist path.
-            self.changed(cx);
-        }
-        // Refresh from the same sources so replaced files drop out.
-        self.start_find_roots_scan(cx);
-        cx.notify();
-    }
     /// Convert the active tab in place between a Markdown reading preview
     /// and the ordinary shared editor, without closing or reopening
     /// anything. `to_preview` picks the direction; the other side must
@@ -1334,181 +1001,13 @@ impl Workspace {
                     .p_4()
                     .bg(cx.theme().background)
                     .child(label)
-                    .when(matches!(overlay, Overlay::FindRoots { .. }), |el| {
-                        let Overlay::FindRoots {
-                            search,
-                            replace,
-                            case_sensitive,
-                            searching,
-                            results,
-                            selected,
-                            summary,
-                            ..
-                        } = overlay
-                        else {
-                            unreachable!()
-                        };
-                        el.w(px(560.))
-                            .key_context("FindRoots")
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-                                match event.keystroke.key.as_str() {
-                                    "escape" => {
-                                        this.overlay = None;
-                                        this.focus_current(w, cx);
-                                        cx.stop_propagation();
-                                    }
-                                    "up" | "down" => {
-                                        let count = match &this.overlay {
-                                            Some(Overlay::FindRoots { results, .. }) => {
-                                                results.as_ref().map_or(0, |o| o.matches.len())
-                                            }
-                                            _ => 0,
-                                        };
-                                        if let Some(Overlay::FindRoots {
-                                            selected, ..
-                                        }) = &mut this.overlay
-                                            && count > 0
-                                        {
-                                            *selected = if event.keystroke.key == "up" {
-                                                (*selected + count - 1) % count
-                                            } else {
-                                                (*selected + 1) % count
-                                            };
-                                        }
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }
-                                    _ => {}
-                                }
-                            }))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(Input::new(search))
-                            .child(Input::new(replace))
-                            .child(
-                                div()
-                                    .id("find-roots-replace-all")
-                                    .when(*searching, |el| el.opacity(0.5))
-                                    .child("Replace All")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.replace_all_across_roots(w, cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("find-roots-case")
-                                    .child(format!(
-                                        "Match case: {}",
-                                        if *case_sensitive { "On" } else { "Off" }
-                                    ))
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        let search = if let Some(Overlay::FindRoots {
-                                            case_sensitive,
-                                            search,
-                                            ..
-                                        }) = &mut this.overlay
-                                        {
-                                            *case_sensitive = !*case_sensitive;
-                                            search.clone()
-                                        } else {
-                                            return;
-                                        };
-                                        search.update(cx, |input, cx| input.focus(w, cx));
-                                        this.start_find_roots_scan(cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(if *searching {
-                                div().child("Searching…").into_any_element()
-                            } else if let Some(outcome) = results {
-                                if outcome.matches.is_empty() {
-                                    div().child("No results").into_any_element()
-                                } else {
-                                    let groups = group_matches(
-                                        outcome.matches.iter().enumerate().map(|(index, m)| {
-                                            (m.path.clone(), (index, m))
-                                        }),
-                                    );
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .when(outcome.truncated, |el| {
-                                            el.child(format!(
-                                                "Showing the first {} matches",
-                                                crate::find_roots::ScanLimits::default().max_matches
-                                            ))
-                                        })
-                                        .when(outcome.walk_capped, |el| {
-                                            el.child(
-                                                "The walk stopped early at a cap; results may be incomplete",
-                                            )
-                                        })
-                                        .children(groups.into_iter().map(|(path, items)| {
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .child(
-                                                    div().child(path.to_string_lossy().into_owned()),
-                                                )
-                                                .children(items.into_iter().map(|(index, m)| {
-                                                    let m = m.clone();
-                                                    div()
-                                                        .id(("find-roots-match", index))
-                                                        .child(format!("{}  {}", m.line, m.preview))
-                                                        .when(index == *selected, |el| {
-                                                            el.bg(cx.theme().accent)
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, w, cx| {
-                                                                this.jump_to_find_match(&m, w, cx);
-                                                                if let Some(
-                                                                    Overlay::FindRoots {
-                                                                        selected, ..
-                                                                    },
-                                                                ) = &mut this.overlay
-                                                                {
-                                                                    *selected = index;
-                                                                }
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                }))
-                                        }))
-                                        .into_any_element()
-                                }
-                            } else {
-                                div()
-                                    .child("Type a query and press Enter to search")
-                                    .into_any_element()
-                            })
-                            .when_some(summary.as_ref(), |el, summary| {
-                                el.flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child("Replace All")
-                                    .children(summary.iter().map(|(path, decision)| {
-                                        div().child(format!(
-                                            "{}  {}",
-                                            path.to_string_lossy(),
-                                            match decision {
-                                                crate::find_roots::ReplaceDecision::Replaced {
-                                                    count,
-                                                    ..
-                                                } => format!("replaced {count}"),
-                                                crate::find_roots::ReplaceDecision::Skipped(
-                                                    crate::find_roots::SkipReason::Dirty,
-                                                ) => "skipped — unsaved edits".to_string(),
-                                                crate::find_roots::ReplaceDecision::Skipped(
-                                                    crate::find_roots::SkipReason::Stale,
-                                                ) => "skipped — changed since scan".to_string(),
-                                            }
-                                        ))
-                                    }))
-                            })
-                    })
+                    .when_some(
+                        match overlay {
+                            Overlay::FindRoots(panel) => Some(panel),
+                            _ => None,
+                        },
+                        |el, panel| panel.render(el, cx),
+                    )
                     .when(matches!(overlay, Overlay::Settings { .. }), |el| {
                         el.child(crate::settings_panel::render_overlay_settings(
                             self, overlay, w, cx,
@@ -1520,9 +1019,7 @@ impl Workspace {
                             _ => None,
                         },
                         |el, ()| {
-                            el.child(crate::palette::render_overlay_palette(
-                                self, overlay, w, cx,
-                            ))
+                            el.child(crate::palette::render_overlay_palette(self, overlay, w, cx))
                         },
                     )
                     .child(
