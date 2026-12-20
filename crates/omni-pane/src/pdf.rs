@@ -3,9 +3,9 @@ use futures::channel::oneshot;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable,
     ListHorizontalSizingBehavior, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage,
-    ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString, Task, Timer,
-    UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div, ease_out_quint, img,
-    point, prelude::*, px, uniform_list,
+    ScrollStrategy, ScrollWheelEvent, SharedString, Task, Timer, UniformListDecoration,
+    UniformListScrollHandle, WeakEntity, Window, div, ease_out_quint, img, point, prelude::*, px,
+    uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
@@ -669,9 +669,7 @@ fn quantize_scale_key(display_scale: f64, backing_scale: f64) -> u32 {
     ((display_scale * backing_scale * 1000.0).round().max(1.0)) as u32
 }
 
-fn px_f64(value: Pixels) -> f64 {
-    f32::from(value) as f64
-}
+use crate::viewer::px_f64;
 
 struct VisibilityTracker {
     weak: WeakEntity<PdfView>,
@@ -1483,22 +1481,10 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Leave bare scroll/trackpad pan to `uniform_list`; intercept Cmd/Ctrl + wheel for zoom.
-        if !event.modifiers.platform && !event.modifiers.control {
-            return;
-        }
         if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
             return;
         }
-        let factor = match event.delta {
-            ScrollDelta::Lines(lines) => {
-                omni_core::viewer::zoom_factor_from_scroll(true, lines.y as f64)
-            }
-            ScrollDelta::Pixels(pixels) => {
-                omni_core::viewer::zoom_factor_from_scroll(false, px_f64(pixels.y))
-            }
-        };
-        let Some(factor) = factor else {
+        let Some(factor) = crate::viewer::scroll_zoom_factor(event) else {
             return;
         };
         let old_scale = self.current_effective_scale();

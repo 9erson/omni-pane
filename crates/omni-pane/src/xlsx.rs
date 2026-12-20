@@ -118,9 +118,7 @@ struct LoadOutcome {
     result: Result<(u32, Arc<LoadedSheet>), LoadError>,
 }
 
-fn px_f64(value: Pixels) -> f64 {
-    f32::from(value) as f64
-}
+use crate::viewer::px_f64;
 
 fn short_error(raw: &str) -> String {
     crate::file_watch::short_error(raw, "Unable to open spreadsheet")
@@ -496,7 +494,7 @@ impl SheetView {
     }
 
     fn zoom_scale(&self) -> f64 {
-        self.zoom.scale.unwrap_or(1.0).clamp(0.5, 3.0)
+        crate::viewer::doc_zoom_scale(&self.zoom)
     }
 
     fn on_scroll_wheel(
@@ -505,24 +503,10 @@ impl SheetView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.modifiers.platform && !event.modifiers.control {
-            return;
+        if crate::viewer::apply_doc_scroll_zoom(&mut self.zoom, event) {
+            cx.stop_propagation();
+            cx.notify();
         }
-        let factor = match event.delta {
-            gpui::ScrollDelta::Lines(lines) => {
-                omni_core::viewer::zoom_factor_from_scroll(true, lines.y as f64)
-            }
-            gpui::ScrollDelta::Pixels(pixels) => {
-                omni_core::viewer::zoom_factor_from_scroll(false, f64::from(pixels.y))
-            }
-        };
-        let Some(factor) = factor else {
-            return;
-        };
-        let next = (self.zoom_scale() * factor).clamp(0.5, 3.0);
-        self.zoom.set_scale(next);
-        cx.stop_propagation();
-        cx.notify();
     }
 
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
@@ -639,15 +623,11 @@ impl SheetView {
                 self.save_edits(cx).detach();
             }
             SheetCommand::ZoomIn => {
-                let current = self.zoom_scale();
-                self.zoom.zoom_in(current);
-                self.zoom.set_scale(self.zoom_scale());
+                crate::viewer::step_doc_zoom(&mut self.zoom, true);
                 cx.notify();
             }
             SheetCommand::ZoomOut => {
-                let current = self.zoom_scale();
-                self.zoom.zoom_out(current);
-                self.zoom.set_scale(self.zoom_scale());
+                crate::viewer::step_doc_zoom(&mut self.zoom, false);
                 cx.notify();
             }
             SheetCommand::ZoomActual => {

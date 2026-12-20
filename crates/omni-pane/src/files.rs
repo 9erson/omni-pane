@@ -37,14 +37,9 @@ thread_local! {static CLIP:RefCell<Option<(PathBuf,bool)>>=const{RefCell::new(No
 fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
+use crate::name;
 fn pins_file() -> PathBuf {
     home().join("Library/Application Support/Omni Pane/favorites.json")
-}
-fn name(p: &Path) -> String {
-    p.file_name()
-        .unwrap_or(p.as_os_str())
-        .to_string_lossy()
-        .into_owned()
 }
 fn containing(p: &Path) -> PathBuf {
     if p.is_dir() {

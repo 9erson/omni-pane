@@ -1,7 +1,6 @@
 use super::{Id, Resource, Workspace, set_editor_values};
 use gpui::{Context, PromptLevel, Timer, Window};
 use omni_core::buffers::{ReloadContext, ReloadDecision};
-use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -41,7 +40,7 @@ impl Workspace {
 
     pub(super) fn watch_document(&self, doc: Id, w: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(w, async move |weak, cx| {
-            let mut observed: Option<(PathBuf, Option<(std::time::SystemTime, u64)>)> = None;
+            let mut observed: Option<(PathBuf, crate::file_watch::Stamp)> = None;
             loop {
                 Timer::after(Duration::from_secs(1)).await;
                 let Ok(path) = weak.update(cx, |this, _| {
@@ -58,11 +57,7 @@ impl Workspace {
                 let disk_path = path.clone();
                 let stamp = cx
                     .background_executor()
-                    .spawn(async move {
-                        fs::metadata(&disk_path)
-                            .ok()
-                            .and_then(|m| Some((m.modified().ok()?, m.len())))
-                    })
+                    .spawn(async move { crate::file_watch::Stamp::read(&disk_path) })
                     .await;
                 if observed.as_ref() == Some(&(path.clone(), stamp)) {
                     continue;

@@ -1034,7 +1034,7 @@ impl DocxView {
     }
 
     fn zoom_scale(&self) -> f64 {
-        self.zoom.scale.unwrap_or(1.0).clamp(0.5, 3.0)
+        crate::viewer::doc_zoom_scale(&self.zoom)
     }
 
     pub(crate) fn apply_doc_command(
@@ -1045,15 +1045,11 @@ impl DocxView {
         use crate::viewer_commands::DocCommand;
         match cmd {
             DocCommand::ZoomIn => {
-                let current = self.zoom_scale();
-                self.zoom.zoom_in(current);
-                self.zoom.set_scale(self.zoom_scale());
+                crate::viewer::step_doc_zoom(&mut self.zoom, true);
                 cx.notify();
             }
             DocCommand::ZoomOut => {
-                let current = self.zoom_scale();
-                self.zoom.zoom_out(current);
-                self.zoom.set_scale(self.zoom_scale());
+                crate::viewer::step_doc_zoom(&mut self.zoom, false);
                 cx.notify();
             }
             DocCommand::ZoomActual => {
@@ -1069,24 +1065,10 @@ impl DocxView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.modifiers.platform && !event.modifiers.control {
-            return;
+        if crate::viewer::apply_doc_scroll_zoom(&mut self.zoom, event) {
+            cx.stop_propagation();
+            cx.notify();
         }
-        let factor = match event.delta {
-            gpui::ScrollDelta::Lines(lines) => {
-                omni_core::viewer::zoom_factor_from_scroll(true, lines.y as f64)
-            }
-            gpui::ScrollDelta::Pixels(pixels) => {
-                omni_core::viewer::zoom_factor_from_scroll(false, f64::from(pixels.y))
-            }
-        };
-        let Some(factor) = factor else {
-            return;
-        };
-        let next = (self.zoom_scale() * factor).clamp(0.5, 3.0);
-        self.zoom.set_scale(next);
-        cx.stop_propagation();
-        cx.notify();
     }
 
     pub fn is_dirty(&self, cx: &App) -> bool {

@@ -337,8 +337,51 @@ fn read_exif(path: &Path) -> ExifMetadata {
     ExifMetadata { orientation, rows }
 }
 
-fn px_f64(value: Pixels) -> f64 {
+pub(crate) fn px_f64(value: Pixels) -> f64 {
     f32::from(value) as f64
+}
+
+pub(crate) const DOC_ZOOM_MIN: f64 = 0.5;
+pub(crate) const DOC_ZOOM_MAX: f64 = 3.0;
+
+pub(crate) fn scroll_zoom_factor(event: &ScrollWheelEvent) -> Option<f64> {
+    if !event.modifiers.platform && !event.modifiers.control {
+        return None;
+    }
+    match event.delta {
+        ScrollDelta::Lines(lines) => {
+            omni_core::viewer::zoom_factor_from_scroll(true, lines.y as f64)
+        }
+        ScrollDelta::Pixels(pixels) => {
+            omni_core::viewer::zoom_factor_from_scroll(false, px_f64(pixels.y))
+        }
+    }
+}
+
+pub(crate) fn doc_zoom_scale(zoom: &omni_core::ZoomState) -> f64 {
+    zoom.scale.unwrap_or(1.0).clamp(DOC_ZOOM_MIN, DOC_ZOOM_MAX)
+}
+
+pub(crate) fn step_doc_zoom(zoom: &mut omni_core::ZoomState, zoom_in: bool) {
+    let current = doc_zoom_scale(zoom);
+    if zoom_in {
+        zoom.zoom_in(current);
+    } else {
+        zoom.zoom_out(current);
+    }
+    zoom.set_scale(doc_zoom_scale(zoom));
+}
+
+pub(crate) fn apply_doc_scroll_zoom(
+    zoom: &mut omni_core::ZoomState,
+    event: &ScrollWheelEvent,
+) -> bool {
+    let Some(factor) = scroll_zoom_factor(event) else {
+        return false;
+    };
+    let next = (doc_zoom_scale(zoom) * factor).clamp(DOC_ZOOM_MIN, DOC_ZOOM_MAX);
+    zoom.set_scale(next);
+    true
 }
 
 fn downscale_target_for_bounds(bounds: Bounds<Pixels>) -> (u32, u32) {
@@ -787,24 +830,16 @@ impl ImageView {
             return;
         }
         let (iw, ih, vw, vh) = self.image_and_view_size();
-        if event.modifiers.platform || event.modifiers.control {
-            let factor = match event.delta {
-                ScrollDelta::Lines(lines) => {
-                    omni_core::viewer::zoom_factor_from_scroll(true, lines.y as f64)
-                }
-                ScrollDelta::Pixels(pixels) => {
-                    omni_core::viewer::zoom_factor_from_scroll(false, px_f64(pixels.y))
-                }
-            };
-            let Some(factor) = factor else {
-                return;
-            };
+        if let Some(factor) = scroll_zoom_factor(event) {
             let cursor_x = px_f64(event.position.x - self.viewport_bounds.origin.x);
             let cursor_y = px_f64(event.position.y - self.viewport_bounds.origin.y);
             self.zoom
                 .zoom_around(factor, cursor_x, cursor_y, iw, ih, vw, vh);
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        if event.modifiers.platform || event.modifiers.control {
             return;
         }
         // Bare two-finger scroll pans instead of zooming.

@@ -7,13 +7,19 @@ use omni_core::buffers::Buffer;
 use omni_core::{Id, Resource, Tab};
 use std::path::{Path, PathBuf};
 
+/// Single path-derived language accessor in `omni-pane`, wrapping
+/// `omni_core::languages::current_language`.
+pub(super) fn language_for_path(path: Option<&Path>) -> std::borrow::Cow<'static, str> {
+    omni_core::languages::current_language(path)
+}
+
 impl Workspace {
     /// The editor language id for the document's current path: the single
     /// path-derived derivation in the codebase, reading omni-core's
     /// accessor (path-less scratch documents resolve to plain text).
     pub(super) fn editor_language(&self, doc: Id) -> String {
         self.doc_path(doc)
-            .map(|p| omni_core::languages::current_language(Some(p)).into_owned())
+            .map(|p| language_for_path(Some(p)).into_owned())
             .unwrap_or_else(|| "text".to_owned())
     }
 

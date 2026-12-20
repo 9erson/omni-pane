@@ -64,28 +64,7 @@ pub struct ScanOutcome {
     /// Integrity stamps for every file that yielded matches, captured when
     /// the scan read it. Replace All re-checks them before staging so a
     /// file that changed on disk since the scan is skipped as stale.
-    pub stamps: Vec<FileStamp>,
-}
-
-/// A scanned file's length and modification time at scan time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileStamp {
-    pub path: PathBuf,
-    pub len: u64,
-    pub modified: Option<std::time::SystemTime>,
-}
-
-/// Whether a file still carries the scan-time stamp: the current
-/// `(len, modified)` metadata must equal the recorded values. `None`
-/// current metadata (unreadable file) never matches.
-pub fn stamp_matches_len_modified(
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    current: Option<(u64, Option<std::time::SystemTime>)>,
-) -> bool {
-    current.is_some_and(|(current_len, current_modified)| {
-        current_len == len && current_modified == modified
-    })
+    pub stamps: Vec<(PathBuf, crate::file_watch::Stamp)>,
 }
 
 /// Directories the walk never descends into.
@@ -223,12 +202,9 @@ pub fn scan_roots(
         if !file_matches.is_empty() {
             // Stamp matched files at read time so Replace All can skip a
             // file that changed on disk since the scan.
-            if let Ok(metadata) = fs::metadata(&path) {
-                outcome.stamps.push(FileStamp {
-                    path: path.clone(),
-                    len: metadata.len(),
-                    modified: metadata.modified().ok(),
-                });
+            let stamp = crate::file_watch::Stamp::read(&path);
+            if stamp.exists {
+                outcome.stamps.push((path.clone(), stamp));
             }
             outcome.matches.extend(file_matches);
         }
@@ -576,11 +552,7 @@ impl FindRootsPanel {
             return;
         }
         let replacement = panel.replace.read(cx).value().to_string();
-        let stamps: Vec<(PathBuf, u64, Option<std::time::SystemTime>)> = outcome
-            .stamps
-            .iter()
-            .map(|s| (s.path.clone(), s.len, s.modified))
-            .collect();
+        let stamps = outcome.stamps.clone();
         let files = group_matches(
             outcome
                 .matches
@@ -616,15 +588,11 @@ impl FindRootsPanel {
                 other => {
                     let decision = match omni_core::read_text(&path) {
                         Ok(current) => {
-                            let unchanged = stamps.iter().any(|(stamp_path, len, modified)| {
+                            let current_stamp = crate::file_watch::Stamp::read(&path);
+                            let unchanged = stamps.iter().any(|(stamp_path, stamp)| {
                                 *stamp_path == path
-                                    && stamp_matches_len_modified(
-                                        *len,
-                                        *modified,
-                                        fs::metadata(&path)
-                                            .map(|meta| (meta.len(), meta.modified().ok()))
-                                            .ok(),
-                                    )
+                                    && current_stamp.exists
+                                    && !current_stamp.changed_from(stamp)
                             });
                             let decision = if unchanged {
                                 plan_replace_matches(
@@ -1175,21 +1143,14 @@ mod tests {
             &ScanLimits::default(),
         );
         assert_eq!(outcome.stamps.len(), 1);
-        let stamp = &outcome.stamps[0];
-        assert_eq!(stamp.path, root.join("doc.txt"));
+        let (stamp_path, stamp) = &outcome.stamps[0];
+        assert_eq!(*stamp_path, root.join("doc.txt"));
         assert_eq!(stamp.len, "needle\n".len() as u64);
-        // Same metadata matches; a changed length never does.
-        assert!(stamp_matches_len_modified(
-            stamp.len,
-            stamp.modified,
-            Some((stamp.len, stamp.modified))
-        ));
-        assert!(!stamp_matches_len_modified(
-            stamp.len,
-            stamp.modified,
-            Some((stamp.len + 1, stamp.modified))
-        ));
-        assert!(!stamp_matches_len_modified(stamp.len, stamp.modified, None));
+        assert!(stamp.exists);
+        let mut altered = *stamp;
+        altered.len += 1;
+        assert!(altered.changed_from(stamp));
+        assert!(crate::file_watch::Stamp::default().changed_from(stamp));
         fs::remove_dir_all(&root).ok();
     }
 }

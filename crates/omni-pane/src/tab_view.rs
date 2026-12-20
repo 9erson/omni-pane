@@ -547,7 +547,7 @@ impl TabView {
             Self::Editor(input) => {
                 let text = input.read(cx).value();
                 TabSummary::Editor {
-                    language: omni_core::languages::current_language(path).into_owned(),
+                    language: crate::editor::language_for_path(path).into_owned(),
                     metrics: TextMetrics::from_text(text.as_ref()),
                 }
             }

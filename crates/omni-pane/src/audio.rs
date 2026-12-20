@@ -1558,9 +1558,7 @@ fn paint_seek_bar(
     }
 }
 
-fn px_f64(value: Pixels) -> f64 {
-    f32::from(value) as f64
-}
+use crate::viewer::px_f64;
 
 impl crate::file_watch::Watched for AudioView {
     fn watch(&self) -> &crate::file_watch::FileWatch {
