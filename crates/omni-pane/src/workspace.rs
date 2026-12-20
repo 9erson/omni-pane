@@ -112,6 +112,7 @@ impl Workspace {
                         }
                     }
                 }
+                FileEvent::Error(msg) => this.report_toast(msg.clone(), cx),
                 FileEvent::Changed => {}
             }
             this.changed(cx);
