@@ -1,6 +1,7 @@
 mod git_status;
 mod listing;
 mod operations;
+pub(crate) mod rename;
 mod view;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
@@ -24,6 +25,7 @@ pub enum FileEvent {
     Navigated(PathBuf),
     Terminal(PathBuf),
     Renamed(PathBuf, PathBuf),
+    Error(String),
     Changed,
 }
 impl EventEmitter<FileEvent> for Files {}
@@ -375,7 +377,13 @@ impl Files {
             let _ = weak.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Err(e) => this.error = Some(e.to_string()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        this.error = Some(msg.clone());
+                        if matches!(op, Operation::Move(_, _)) {
+                            cx.emit(FileEvent::Error(msg));
+                        }
+                    }
                     Ok(inverse) => {
                         if undo {
                             this.undo.pop();
@@ -456,11 +464,27 @@ impl Files {
                     false,
                     cx,
                 ),
-                Rename => self.run(
-                    Operation::Move(p.clone(), child(p.parent().unwrap_or(&p), &value)?),
-                    false,
-                    cx,
-                ),
+                Rename => {
+                    let current = name(&p);
+                    match rename::validate_rename(&current, &value) {
+                        rename::RenameValidation::Unchanged => {}
+                        rename::RenameValidation::Invalid(msg) => {
+                            cx.emit(FileEvent::Error(msg.to_owned()));
+                            anyhow::bail!("{msg}");
+                        }
+                        rename::RenameValidation::Valid(new_name) => {
+                            let parent = p.parent().unwrap_or(&p);
+                            let dest = match rename::check_collision(parent, &new_name) {
+                                Ok(dest) => dest,
+                                Err(msg) => {
+                                    cx.emit(FileEvent::Error(msg.clone()));
+                                    anyhow::bail!("{msg}");
+                                }
+                            };
+                            self.run(Operation::Move(p.clone(), dest), false, cx);
+                        }
+                    }
+                }
                 Move => {
                     anyhow::ensure!(
                         target.is_absolute() && target.is_dir(),
@@ -473,7 +497,11 @@ impl Files {
             Ok(())
         })();
         if let Err(e) = result {
-            self.error = Some(e.to_string())
+            self.error = Some(e.to_string());
+            if cmd == Rename {
+                self.edit = None;
+                window.focus(&self.focus);
+            }
         } else {
             self.edit = None;
             self.error = None;
