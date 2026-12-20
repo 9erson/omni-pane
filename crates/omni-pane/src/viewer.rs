@@ -774,33 +774,36 @@ impl ImageView {
         if self.error.is_some() || self.dimensions.is_none() {
             return;
         }
-        let factor = match event.delta {
-            ScrollDelta::Lines(lines) => {
-                let dy = lines.y as f64;
-                if dy.abs() < 1e-4 {
-                    return;
-                }
-                1.15_f64.powf(dy)
-            }
-            ScrollDelta::Pixels(pixels) => {
-                let dy = px_f64(pixels.y);
-                if dy.abs() < 0.05 {
-                    return;
-                }
-                // Trackpad pinch-as-scroll (cmd/ctrl) uses a steeper gain than bare two-finger scroll.
-                let gain = if event.modifiers.platform || event.modifiers.control {
-                    0.01
-                } else {
-                    0.0045
-                };
-                (dy * gain).exp()
-            }
-        };
-        let cursor_x = px_f64(event.position.x - self.viewport_bounds.origin.x);
-        let cursor_y = px_f64(event.position.y - self.viewport_bounds.origin.y);
         let (iw, ih, vw, vh) = self.image_and_view_size();
-        self.zoom
-            .zoom_around(factor, cursor_x, cursor_y, iw, ih, vw, vh);
+        if event.modifiers.platform || event.modifiers.control {
+            let factor = match event.delta {
+                ScrollDelta::Lines(lines) => {
+                    omni_core::viewer::zoom_factor_from_scroll(true, lines.y as f64)
+                }
+                ScrollDelta::Pixels(pixels) => {
+                    omni_core::viewer::zoom_factor_from_scroll(false, px_f64(pixels.y))
+                }
+            };
+            let Some(factor) = factor else {
+                return;
+            };
+            let cursor_x = px_f64(event.position.x - self.viewport_bounds.origin.x);
+            let cursor_y = px_f64(event.position.y - self.viewport_bounds.origin.y);
+            self.zoom
+                .zoom_around(factor, cursor_x, cursor_y, iw, ih, vw, vh);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // Bare two-finger scroll pans instead of zooming.
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Lines(lines) => (lines.x as f64 * 24.0, lines.y as f64 * 24.0),
+            ScrollDelta::Pixels(pixels) => (px_f64(pixels.x), px_f64(pixels.y)),
+        };
+        if dx.abs() < 0.05 && dy.abs() < 0.05 {
+            return;
+        }
+        self.zoom.pan_by(dx, dy, iw, ih, vw, vh);
         cx.stop_propagation();
         cx.notify();
     }
