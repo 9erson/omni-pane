@@ -707,6 +707,19 @@ impl Workspace {
         self.state.sort_tabs_pin_aware();
     }
 
+    /// Activate a pane by its own id — the intent-named pane-level path
+    /// for keyboard focus navigation, where the model hands back pane ids
+    /// (the tab-id path is `activate`). Activates the pane's active tab
+    /// through the model and focuses it like mouse activation.
+    pub(super) fn activate_pane(&mut self, pane: Id, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.layout.panes().iter().any(|p| p.id == pane) {
+            return;
+        }
+        let tab = self.state.layout.pane(pane).active;
+        self.state.activate(pane, tab);
+        self.focus_current(w, cx);
+    }
+
     /// Keyboard focus navigation: move to the pane adjacent in
     /// `direction` via the model's directional neighbor lookup. A maximized
     /// pane escapes to the restored layout when a neighbor exists; without
@@ -724,7 +737,7 @@ impl Workspace {
         if self.maximized {
             self.maximized = false;
         }
-        self.activate(target, w, cx);
+        self.activate_pane(target, w, cx);
     }
 
     /// Cyclic focus navigation over the window's pane order. Wraps at both
@@ -743,7 +756,7 @@ impl Workspace {
         if self.maximized {
             self.maximized = false;
         }
-        self.activate(target, w, cx);
+        self.activate_pane(target, w, cx);
     }
 
     fn remove(&mut self, id: Id) {

@@ -393,7 +393,18 @@ pub(super) fn install(cx: &mut App) {
         if custom.is_none()
             && matches!(
                 command,
-                Command::NextTab | Command::PreviousTab | Command::SplitRight | Command::SplitDown
+                Command::NextTab
+                    | Command::PreviousTab
+                    | Command::SplitRight
+                    | Command::SplitDown
+                    | Command::SplitLeft
+                    | Command::SplitUp
+                    | Command::FocusPaneLeft
+                    | Command::FocusPaneRight
+                    | Command::FocusPaneUp
+                    | Command::FocusPaneDown
+                    | Command::FocusNextPane
+                    | Command::FocusPreviousPane
             )
         {
             new_defaults.push(binding);
@@ -586,16 +597,24 @@ impl Workspace {
             Command::SwapPanes => {
                 // Whole sibling subtrees exchange; the pane keeps its
                 // active tab, so focus rides along. No sibling → silent.
+                // A maximized pane releases to show the swapped layout,
+                // mirroring how splitting behaves.
                 if self.state.layout.swap_sibling(self.state.active) {
+                    self.maximized = false;
                     self.changed(cx);
                 }
             }
             Command::EqualizeSplits => {
                 // Leaf-count-weighted ratios; nothing to balance in a
-                // single-pane window.
+                // single-pane window. An already-tidy layout persists
+                // nothing.
                 if matches!(self.state.layout, Layout::Split { .. }) {
-                    self.state.layout.equalize();
-                    self.changed(cx);
+                    let mut equalized = self.state.layout.clone();
+                    equalized.equalize();
+                    if equalized != self.state.layout {
+                        self.state.layout = equalized;
+                        self.changed(cx);
+                    }
                 }
             }
             Command::Close => self.close(self.state.current(), w, cx),
