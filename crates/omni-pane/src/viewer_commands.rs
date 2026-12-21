@@ -35,6 +35,9 @@ pub(crate) enum PdfCommand {
     ZoomOut,
     ZoomBy(f64),
     ZoomFit,
+    /// Fit Page: persisted zoom mode fitting the whole page inside the
+    /// viewport (width and height), re-fitting live on pane resize.
+    ZoomFitPage,
     ZoomActual,
     NextPage,
     PreviousPage,

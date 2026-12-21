@@ -43,6 +43,10 @@ pub struct ZoomState {
     /// `None` means shrink-to-fit (never upscaling past 100%).
     /// `Some(scale)` means an explicit zoom factor clamped to `MIN_ZOOM..=MAX_ZOOM`.
     pub scale: Option<f64>,
+    /// While `scale` is `None`, fit the whole page into the viewport (width and
+    /// height) instead of just the width. Absent in legacy persisted sessions,
+    /// where `#[serde(default)]` restores the previous Fit Width behavior.
+    pub fit_page: bool,
     pub pan_x: f64,
     pub pan_y: f64,
 }
@@ -51,6 +55,7 @@ impl Default for ZoomState {
     fn default() -> Self {
         Self {
             scale: None,
+            fit_page: false,
             pan_x: 0.0,
             pan_y: 0.0,
         }
@@ -67,6 +72,12 @@ impl ZoomState {
 
     pub fn is_fit(&self) -> bool {
         self.scale.is_none()
+    }
+
+    /// `true` while the Fit Page zoom mode is active: shrink-to-fit that fits
+    /// the whole page (width and height) inside the viewport.
+    pub fn is_fit_page(&self) -> bool {
+        self.scale.is_none() && self.fit_page
     }
 
     pub fn is_valid(&self) -> bool {
@@ -116,6 +127,38 @@ impl ZoomState {
         }
     }
 
+    /// Fit-page scale factor: fit the whole content box inside the viewport
+    /// (width and height), never upscaling past 1.0 (100%).
+    pub fn fit_page_scale(content_w: f64, content_h: f64, view_w: f64, view_h: f64) -> f64 {
+        if content_w <= 0.0
+            || content_h <= 0.0
+            || view_w <= 0.0
+            || view_h <= 0.0
+            || !content_w.is_finite()
+            || !content_h.is_finite()
+            || !view_w.is_finite()
+            || !view_h.is_finite()
+        {
+            return 1.0;
+        }
+        (view_w / content_w).min(view_h / content_h).min(1.0)
+    }
+
+    /// Effective scale for a fit-page viewport: explicit scale wins; otherwise
+    /// the whole content box is fitted inside `(view_w, view_h)`.
+    pub fn effective_page_scale(
+        &self,
+        content_w: f64,
+        content_h: f64,
+        view_w: f64,
+        view_h: f64,
+    ) -> f64 {
+        match self.scale {
+            Some(scale) => Self::clamp_scale(scale),
+            None => Self::fit_page_scale(content_w, content_h, view_w, view_h),
+        }
+    }
+
     /// Displayed `(x, y, width, height)` in viewport coordinates.
     pub fn displayed_rect(
         &self,
@@ -138,6 +181,14 @@ impl ZoomState {
 
     pub fn set_actual_size(&mut self) {
         self.scale = Some(1.0);
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+    }
+
+    /// Enter the persisted Fit Page zoom mode (clears any explicit scale).
+    pub fn set_fit_page(&mut self) {
+        self.scale = None;
+        self.fit_page = true;
         self.pan_x = 0.0;
         self.pan_y = 0.0;
     }
@@ -1011,6 +1062,91 @@ mod tests {
     }
 
     #[test]
+    fn fit_page_scale_fits_whole_page_and_never_upscales() {
+        // Exact fit at 100% when page equals viewport.
+        assert!((ZoomState::fit_page_scale(612.0, 792.0, 612.0, 792.0) - 1.0).abs() < 1e-9);
+        // Width-constrained: 1224-wide page in a 612-wide viewport.
+        assert!((ZoomState::fit_page_scale(1224.0, 792.0, 612.0, 1000.0) - 0.5).abs() < 1e-9);
+        // Height-constrained: 1584-tall page in a 792-tall viewport.
+        assert!((ZoomState::fit_page_scale(612.0, 1584.0, 1000.0, 792.0) - 0.5).abs() < 1e-9);
+        // Small page in a large viewport never upscales past 100%.
+        assert_eq!(ZoomState::fit_page_scale(612.0, 792.0, 5000.0, 6000.0), 1.0);
+        // Degenerate inputs fall back to 1.0.
+        assert_eq!(ZoomState::fit_page_scale(0.0, 792.0, 500.0, 600.0), 1.0);
+        assert_eq!(ZoomState::fit_page_scale(612.0, 792.0, -1.0, 600.0), 1.0);
+        assert_eq!(
+            ZoomState::fit_page_scale(612.0, f64::NAN, 500.0, 600.0),
+            1.0
+        );
+    }
+
+    #[test]
+    fn fit_page_mode_transitions_and_serde_back_compat() {
+        // Default is Fit Width, not Fit Page.
+        let mut z = ZoomState::default();
+        assert!(z.is_fit());
+        assert!(!z.is_fit_page());
+
+        // Entering Fit Page clears any explicit scale.
+        z.set_scale(2.5);
+        assert!(!z.is_fit());
+        z.set_fit_page();
+        assert!(z.is_fit());
+        assert!(z.is_fit_page());
+        assert_eq!(z.scale, None);
+
+        // Explicit zoom or reset drops Fit Page back to Fit Width.
+        z.set_actual_size();
+        assert!(!z.is_fit_page());
+        z.set_fit_page();
+        z.reset_fit();
+        assert!(z.is_fit());
+        assert!(!z.is_fit_page());
+
+        // Legacy payloads from before FitPage existed (no `fit_page` field)
+        // deserialize as Fit Width.
+        let legacy: ZoomState =
+            serde_json::from_str(r#"{"scale":null,"pan_x":0.0,"pan_y":0.0}"#).unwrap();
+        assert_eq!(legacy, ZoomState::default());
+        assert!(!legacy.is_fit_page());
+
+        // Fit Page round-trips through the persisted representation.
+        let fit_page = ZoomState {
+            scale: None,
+            fit_page: true,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        };
+        let roundtrip: ZoomState =
+            serde_json::from_str(&serde_json::to_string(&fit_page).unwrap()).unwrap();
+        assert_eq!(roundtrip, fit_page);
+        assert!(roundtrip.is_fit_page());
+
+        // Legacy persisted MediaState::Pdf payloads restore cleanly on existing databases.
+        let legacy_pdf: MediaState = serde_json::from_str(
+            r#"{"kind":"pdf","zoom":{"scale":null,"pan_x":0.0,"pan_y":0.0},"page":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_pdf,
+            MediaState::Pdf {
+                zoom: ZoomState::default(),
+                page: 2,
+            }
+        );
+        assert!(legacy_pdf.is_valid());
+
+        // A Fit Page MediaState::Pdf survives a save/load round-trip.
+        let fit_pdf = MediaState::Pdf {
+            zoom: fit_page,
+            page: 3,
+        };
+        let restored: MediaState =
+            serde_json::from_str(&serde_json::to_string(&fit_pdf).unwrap()).unwrap();
+        assert_eq!(restored, fit_pdf);
+    }
+
+    #[test]
     fn detects_all_v1_audio_formats() {
         // Hand-built format heads: magic sits at offset 0 for every v1 audio type.
         const WAV_HEAD: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt ";
@@ -1536,6 +1672,7 @@ mod tests {
         let (iw, ih) = (2000.0, 1500.0);
         let mut restored = ZoomState {
             scale: Some(1.0),
+            fit_page: false,
             pan_x: 400.0,
             pan_y: -300.0,
         };
@@ -1553,6 +1690,7 @@ mod tests {
         // Zero-sized viewport (pre-layout default) leaves the restored offset untouched.
         let mut pending = ZoomState {
             scale: Some(1.0),
+            fit_page: false,
             pan_x: 250.0,
             pan_y: -150.0,
         };
@@ -1598,6 +1736,7 @@ mod tests {
         // Center-anchored zoom followed by clamp_pan keeps pan legal.
         let mut panned = ZoomState {
             scale: Some(2.0),
+            fit_page: false,
             pan_x: 1200.0,
             pan_y: 900.0,
         };

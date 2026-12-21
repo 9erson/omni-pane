@@ -1635,6 +1635,7 @@ dark_theme = "one-dark-pro"
                     state: MediaState::Image {
                         zoom: ZoomState {
                             scale: Some(2.5),
+                            fit_page: false,
                             pan_x: -40.0,
                             pan_y: 18.0,
                         },
@@ -1672,6 +1673,7 @@ dark_theme = "one-dark-pro"
             state: MediaState::Image {
                 zoom: ZoomState {
                     scale: Some(99.0),
+                    fit_page: false,
                     pan_x: 0.0,
                     pan_y: 0.0,
                 },
@@ -1685,6 +1687,7 @@ dark_theme = "one-dark-pro"
             state: MediaState::Pdf {
                 zoom: ZoomState {
                     scale: Some(1.5),
+                    fit_page: false,
                     pan_x: 0.0,
                     pan_y: 0.0,
                 },
@@ -1714,6 +1717,7 @@ dark_theme = "one-dark-pro"
             state: MediaState::Pdf {
                 zoom: ZoomState {
                     scale: Some(0.01),
+                    fit_page: false,
                     pan_x: 0.0,
                     pan_y: 0.0,
                 },

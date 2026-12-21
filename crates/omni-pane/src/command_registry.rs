@@ -275,6 +275,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Fit Page",
+        pdf(PdfCommand::ZoomFitPage),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Find in PDF",
         pdf(PdfCommand::OpenFind),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -481,6 +486,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("-", pdf(PdfCommand::ZoomOut), KEY_CTX_PDF_NON_INPUT),
     ("cmd-0", pdf(PdfCommand::ZoomFit), KEY_CTX_PDF),
     ("cmd-1", pdf(PdfCommand::ZoomActual), KEY_CTX_PDF),
+    ("cmd-2", pdf(PdfCommand::ZoomFitPage), KEY_CTX_PDF),
     ("cmd-f", pdf(PdfCommand::OpenFind), KEY_CTX_PDF),
     ("enter", pdf(PdfCommand::FindNext), KEY_CTX_PDF_NON_INPUT),
     ("cmd-g", pdf(PdfCommand::FindNext), KEY_CTX_PDF),

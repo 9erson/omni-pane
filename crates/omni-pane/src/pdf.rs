@@ -902,7 +902,9 @@ impl PdfView {
     fn zoom_label(&self) -> String {
         let scale = self.current_effective_scale();
         let pct = (scale * 100.0).round() as i64;
-        if self.zoom.is_fit() {
+        if self.zoom.is_fit_page() {
+            format!("{pct}% (Fit Page)")
+        } else if self.zoom.is_fit() {
             format!("{pct}% (Fit Width)")
         } else if (scale - 1.0).abs() < 0.005 {
             "100% (1:1)".into()
@@ -956,6 +958,20 @@ impl PdfView {
         }
     }
 
+    /// Vertical extent available to a page: the viewport height itself for a
+    /// single-page document, or the height minus one inter-page gap so stacked
+    /// pages still fit per viewport in Fit Page mode.
+    fn fit_available_height(&self) -> f64 {
+        let vh = px_f64(self.viewport_bounds.size.height);
+        if vh <= 1.0 {
+            self.max_page_height
+        } else if self.page_sizes.len() > 1 && vh > PAGE_GAP_PX {
+            vh - PAGE_GAP_PX
+        } else {
+            vh
+        }
+    }
+
     fn current_effective_scale(&self) -> f64 {
         if !self.probed || self.page_sizes.is_empty() {
             return self.zoom.scale.unwrap_or(1.0);
@@ -963,12 +979,29 @@ impl PdfView {
         if px_f64(self.viewport_bounds.size.width) <= 1.0 && self.zoom.is_fit() {
             return 1.0;
         }
+        if self.zoom.is_fit_page() {
+            return self.zoom.effective_page_scale(
+                self.max_page_width,
+                self.max_page_height,
+                self.fit_available_width(),
+                self.fit_available_height(),
+            );
+        }
         self.zoom
             .effective_width_scale(self.max_page_width, self.fit_available_width())
     }
 
     fn slot_height_for_scale(&self, scale: f64) -> f64 {
-        (self.max_page_height * scale).round().max(24.0) + PAGE_GAP_PX
+        let content = (self.max_page_height * scale).round().max(24.0) + PAGE_GAP_PX;
+        // When the whole page track fits inside the viewport, give the slot the
+        // full viewport height so the list has no extra scroll extent and the
+        // page centers vertically inside non-scrollable dark margin.
+        let vh = px_f64(self.viewport_bounds.size.height);
+        if vh > 1.0 && content <= vh {
+            vh
+        } else {
+            content
+        }
     }
 
     fn adjust_scroll_for_scale_change(&self, old_scale: f64, new_scale: f64, anchor_y: f64) {
@@ -1079,6 +1112,7 @@ impl PdfView {
             | PdfCommand::ZoomOut
             | PdfCommand::ZoomBy(_)
             | PdfCommand::ZoomFit
+            | PdfCommand::ZoomFitPage
             | PdfCommand::ZoomActual => {
                 if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
                     return;
@@ -1089,6 +1123,7 @@ impl PdfView {
                     PdfCommand::ZoomOut => self.zoom.zoom_out(old_scale),
                     PdfCommand::ZoomBy(factor) => self.zoom.zoom_by_factor(old_scale, factor),
                     PdfCommand::ZoomFit => self.zoom.reset_fit(),
+                    PdfCommand::ZoomFitPage => self.zoom.set_fit_page(),
                     PdfCommand::ZoomActual => self.zoom.set_actual_size(),
                     _ => unreachable!(),
                 }
@@ -1472,6 +1507,9 @@ impl PdfView {
     ) {
         let width_changed =
             (px_f64(self.viewport_bounds.size.width) - px_f64(bounds.size.width)).abs() > 0.5;
+        // Fit Page re-fits on vertical resizes too; Fit Width only cares about width.
+        let height_changed =
+            (px_f64(self.viewport_bounds.size.height) - px_f64(bounds.size.height)).abs() > 0.5;
         let was_unsized = px_f64(self.viewport_bounds.size.width) <= 1.0;
         self.viewport_bounds = bounds;
         self.backing_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
@@ -1521,7 +1559,9 @@ impl PdfView {
         if self.settled_scale_key.is_none() || was_unsized {
             self.settled_display_scale = Some(current_scale);
             self.settled_scale_key = Some(current_key);
-        } else if width_changed && self.zoom.is_fit() && self.settled_scale_key != Some(current_key)
+        } else if (width_changed || height_changed)
+            && self.zoom.is_fit()
+            && self.settled_scale_key != Some(current_key)
         {
             self.schedule_zoom_reraster(window, cx);
         }
@@ -2009,7 +2049,8 @@ impl Render for PdfView {
                 for (label, cmd) in [
                     ("Zoom In", pdf(PdfCommand::ZoomIn)),
                     ("Zoom Out", pdf(PdfCommand::ZoomOut)),
-                    ("Zoom to Fit", pdf(PdfCommand::ZoomFit)),
+                    ("Fit Width", pdf(PdfCommand::ZoomFit)),
+                    ("Fit Page", pdf(PdfCommand::ZoomFitPage)),
                     ("Actual Size (100%)", pdf(PdfCommand::ZoomActual)),
                 ] {
                     let run_cb = run_cb.clone();
