@@ -168,6 +168,57 @@ fn batch_duplicate_moves_and_trash_are_one_undoable_operation(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn drag_multi_selection_moves_every_item_as_one_undoable_batch(cx: &mut TestAppContext) {
+    let dir = temp_tree("drag");
+    let (window, files) = files_window(vec![], Some(dir.clone()), cx);
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    let sub = dir.join("sub");
+    let deeper = sub.join("deeper");
+    std::fs::create_dir_all(&deeper).unwrap();
+    std::fs::write(deeper.join("c.txt"), b"c").unwrap();
+
+    // Drop a multi-selection payload onto the subfolder: both items move.
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |files, cx| {
+                files.drag_drop_for_test(vec![a.clone(), b.clone()], sub.clone(), w, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(sub.join("a.txt").exists() && sub.join("b.txt").exists());
+    assert!(!a.exists() && !b.exists());
+    // One Undo restores the whole batch.
+    dispatch(&window, &files, Command::Undo, sub.clone(), cx);
+    assert!(a.exists() && b.exists());
+    assert!(!sub.join("a.txt").exists() && !sub.join("b.txt").exists());
+
+    // A selected ancestor subsumes its selected descendants before the move.
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |files, cx| {
+                files.drag_drop_for_test(
+                    vec![sub.clone(), sub.join("deeper")],
+                    other.clone(),
+                    w,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        other.join("sub").is_dir() && other.join("sub").join("deeper").is_dir(),
+        "pruned batch moves the ancestor once"
+    );
+    assert!(!sub.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn protected_roots_stay_blocked(cx: &mut TestAppContext) {
     let dir = temp_tree("guard");
     let (window, _files) = files_window(vec![dir.clone()], None, cx);

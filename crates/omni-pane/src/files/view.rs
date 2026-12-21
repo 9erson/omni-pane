@@ -47,7 +47,17 @@ use omni_core::secondary_click::{
 /// star flag: a workspace row living inside an expanded favorited folder
 /// still drags as a workspace item and moves, never reorders.
 #[derive(Clone)]
-struct Drag(PathBuf, bool);
+struct Drag(Vec<PathBuf>, bool);
+
+/// #334: the ordered drag payload, pure — the whole selection in visual
+/// order when the dragged row belongs to it, else just that row.
+fn drag_payload(row: &Path, ordered_selection: &[PathBuf]) -> Vec<PathBuf> {
+    if ordered_selection.len() > 1 && ordered_selection.iter().any(|p| p == row) {
+        ordered_selection.to_vec()
+    } else {
+        vec![row.to_path_buf()]
+    }
+}
 impl Render for Drag {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut ghost = div()
@@ -1037,14 +1047,20 @@ impl Files {
                     cx.stop_propagation();
                 }),
             )
-            .on_drag(Drag(row.path.clone(), row.section.is_favorite()), {
-                // A fresh drag re-arms drops (Esc cancellation is per-drag).
-                let drag_state = cx.weak_entity();
-                move |d, _, _, cx| {
-                    let _ = drag_state.update(cx, |this, _| this.drag_cancelled = false);
-                    cx.new(|_| d.clone())
-                }
-            });
+            .on_drag(
+                Drag(
+                    drag_payload(&row.path, &self.selected_paths()),
+                    row.section.is_favorite(),
+                ),
+                {
+                    // A fresh drag re-arms drops (Esc cancellation is per-drag).
+                    let drag_state = cx.weak_entity();
+                    move |d, _, _, cx| {
+                        let _ = drag_state.update(cx, |this, _| this.drag_cancelled = false);
+                        cx.new(|_| d.clone())
+                    }
+                },
+            );
         // Drop targets: folders accept transfers (and favorite-to-favorite
         // reorders, #271); Favorites-section rows accept reorders even when
         // they are files, so a pin can drop onto any pin. Workspace rows
@@ -1718,14 +1734,15 @@ impl Files {
         }
         cancelled
     }
-    /// Drop point for an internal file drag (#295). Favorite-to-favorite is a
-    /// pure pin reorder; everything else validates before any filesystem work.
-    /// Drop point for an internal file drag (#295, #271). Favorite-to-favorite
-    /// is a pure pin reorder — valid only when both endpoints are
-    /// Favorites-section rows, so a workspace item dragged onto a favorite
-    /// folder still transfers into it. Everything else validates before any
-    /// filesystem work; a non-folder target (a favorited file hit by a
-    /// non-favorite drag) is a silent no-op.
+    /// Drop point for an internal file drag (#295, #271, #334). The payload
+    /// carries one path or the whole ordered selection: a single path keeps
+    /// the original semantics — favorite-to-favorite is a pure pin reorder,
+    /// everything else validates before any filesystem work, and a non-folder
+    /// target (a favorited file hit by a non-favorite drag) is a silent
+    /// no-op. A multi-selection dropped onto a folder transfers every item
+    /// through `transfer_many`, so descendant pruning applies and the move
+    /// lands as one compound undoable `Batch` operation (#333); ⌥ still
+    /// flips the drag into a copy batch.
     fn drag_drop(
         &mut self,
         source: PathBuf,
@@ -1746,15 +1763,19 @@ impl Files {
         if !target_is_folder {
             return;
         }
-        self.transfer(
-            source,
-            dest,
-            true,
-            source_is_favorite,
-            target_is_favorite,
-            alt,
-            cx,
-        )
+        self.transfer_many(sources, dest, !alt, cx)
+    }
+    /// #334 windowed-test seam: drop an internal drag payload exactly as the
+    /// row and background drop handlers do.
+    #[cfg(test)]
+    pub(crate) fn drag_drop_for_test(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_drop(sources, dest, false, false, true, false, cx)
     }
     fn finder_drop(&mut self, d: &ExternalPaths, to: Option<PathBuf>, cx: &mut Context<Self>) {
         if let Some(to) = to {
@@ -2652,6 +2673,24 @@ mod tests {
             (true, false, false, "i")
         );
         assert_eq!(info.files_command, None);
+    }
+
+    #[test]
+    fn drag_payload_carries_the_ordered_selection_only_for_selected_rows() {
+        // #334: a row inside the multi-selection drags the whole ordered slice.
+        let sel = vec![PathBuf::from("/d/a"), PathBuf::from("/d/b")];
+        assert_eq!(drag_payload(Path::new("/d/a"), &sel), sel);
+        // An unselected row drags only itself.
+        assert_eq!(
+            drag_payload(Path::new("/d/c"), &sel),
+            vec![PathBuf::from("/d/c")]
+        );
+        // A single-selection row drags only itself even when selected.
+        let one = vec![PathBuf::from("/d/a")];
+        assert_eq!(
+            drag_payload(Path::new("/d/a"), &one),
+            vec![PathBuf::from("/d/a")]
+        );
     }
 
     #[test]
