@@ -18,7 +18,7 @@ use gpui::{
 };
 use gpui_component::Root;
 
-use crate::files::{self, FileEvent, Files};
+use crate::files::{self, Command, FileEvent, Files};
 
 /// root/{a.txt, b.txt, sub/{deep.txt}}
 fn temp_tree(tag: &str) -> (PathBuf, PathBuf) {
@@ -215,4 +215,147 @@ fn keyboard_navigation_skips_section_headers(cx: &mut TestAppContext) {
             assert!(selectable.contains(p), "{p:?} is not a selectable row path");
         }
     }
+}
+
+// #279: the navigation arrows expose true disabled states. Back/Forward and
+// Up-at-root read their enable flags straight from the `DirHistory` model,
+// and a dispatch aimed at a disabled direction is completely inert — no
+// navigation, no event, and not even the error banner clear that `command`
+// normally performs.
+#[gpui::test]
+fn disabled_navigation_commands_are_completely_inert(cx: &mut TestAppContext) {
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files, root, sub) = files_window("disabled-inert", rec.clone(), cx);
+
+    // A fresh directory tab has an empty history: both directions disabled.
+    let (back, forward, up, error) = cx.update(|cx| files.read(cx).nav_state_for_test());
+    assert!(!back && !forward, "fresh history disables both arrows");
+    assert!(up, "the temp root has a parent, so Up starts enabled");
+
+    // Fire every disabled direction through the same seam the toolbar,
+    // menus and shortcuts share; `command` normally clears the error banner
+    // first, so an inert dispatch must leave it untouched (None).
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |f, cx| {
+                f.command_for_test(Command::Back, root.clone(), w, cx);
+                f.command_for_test(Command::Forward, root.clone(), w, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (_, _, _, error) = cx.update(|cx| files.read(cx).nav_state_for_test());
+    assert!(
+        error.is_none(),
+        "a disabled dispatch must not even clear or set the error banner"
+    );
+    assert!(
+        rec.borrow().navigated.is_empty(),
+        "no Navigated event from a disabled Back/Forward"
+    );
+
+    // After drilling into `sub`, Back becomes enabled and must work; Forward
+    // is still disabled and stays inert; Up navigates to the parent.
+    files.update(cx, |f, cx| f.navigate(sub.clone(), cx));
+    cx.run_until_parked();
+    let (back, forward, _, _) = cx.update(|cx| files.read(cx).nav_state_for_test());
+    assert!(back && !forward);
+
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |f, cx| {
+                f.command_for_test(Command::Back, sub.clone(), w, cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // The Back landing is whatever `directory()` reports (canonicalized
+    // forms may differ from the stored entry).
+    let landed = cx.update(|cx| files.read(cx).directory());
+    assert_eq!(
+        landed.unwrap().canonicalize().unwrap(),
+        root.canonicalize().unwrap(),
+        "enabled Back lands on the history's previous entry"
+    );
+    let (back, forward, _, _) = cx.update(|cx| files.read(cx).nav_state_for_test());
+    assert!(!back && forward, "flags flip with the history position");
+
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |f, cx| {
+                f.command_for_test(Command::Forward, root.clone(), w, cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // Forward re-enabled after the Back step; dispatching it must navigate
+    // forward to `sub` through the shared history model.
+    let forward_landed = cx.update(|cx| files.read(cx).directory());
+    assert_eq!(
+        forward_landed.unwrap().canonicalize().unwrap(),
+        sub.canonicalize().unwrap(),
+        "enabled Forward navigates through the shared history model"
+    );
+
+    // Now Forward is spent; a further dispatch is inert.
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |f, cx| {
+                f.command_for_test(Command::Forward, root.clone(), w, cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let still = cx.update(|cx| files.read(cx).directory());
+    assert_eq!(
+        still.unwrap().canonicalize().unwrap(),
+        sub.canonicalize().unwrap(),
+        "disabled Forward dispatch never navigates"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn up_at_the_filesystem_root_is_disabled_and_inert(cx: &mut TestAppContext) {
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    // Open the filesystem root itself: `/` has no parent, so Up is disabled.
+    let state_file = std::env::temp_dir().join(format!(
+        "omni-nav-state-{}-up-at-root-{:?}.json",
+        std::process::id(),
+        std::thread::current().id(),
+    ));
+    let _ = std::fs::remove_file(&state_file);
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        files::set_test_state_file(state_file);
+    });
+    let slot: Rc<RefCell<Option<Entity<Files>>>> = Rc::default();
+    let slot2 = slot.clone();
+    let directory = Some(PathBuf::from("/"));
+    let window = cx.add_window(move |window, cx| {
+        let files = cx.new(|cx| Files::new(vec![], directory, window, cx));
+        slot2.borrow_mut().replace(files.clone());
+        let host = cx.new(|_| Host {
+            files: files.clone(),
+        });
+        Root::new(host, window, cx)
+    });
+    cx.run_until_parked();
+    let files = slot.borrow().as_ref().unwrap().clone();
+
+    let (_, _, up, _) = cx.update(|cx| files.read(cx).nav_state_for_test());
+    assert!(!up, "Up is disabled at the filesystem root");
+
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |f, cx| {
+                f.command_for_test(Command::Up, PathBuf::from("/"), w, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        rec.borrow().navigated.is_empty(),
+        "disabled Up dispatch never navigates"
+    );
 }

@@ -151,7 +151,23 @@ impl Files {
     ) {
         self.command(cmd, p, w, cx)
     }
-    fn command(&mut self, cmd: Command, p: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn command(
+        &mut self,
+        cmd: Command,
+        p: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // #279: disabled navigation controls are fully inert. Whatever the
+        // dispatch path (a stray synthetic click, a shortcut, a menu), a
+        // direction with nothing to go to must not run — not even the
+        // `self.error = None` below, so the error banner never flickers.
+        match cmd {
+            Back if !self.history.can_go_back() => return,
+            Forward if !self.history.can_go_forward() => return,
+            Up if p.parent().is_none() => return,
+            _ => {}
+        }
         self.error = None;
         let folder = containing(&p);
         // #275: on a directory tab, the Focus Location shortcut opens the
@@ -1944,13 +1960,33 @@ impl Files {
                 ),
             ];
             for (i, (glyph, label, action, cmd, enabled)) in nav.into_iter().enumerate() {
-                bar = bar.child(
-                    button(i, glyph.into(), cmd, current.clone())
-                        .flex_shrink_0()
-                        .text_size(px(16.))
-                        .tooltip(tooltip(tip(label, action)))
-                        .when(!enabled, |s| s.opacity(0.35)),
-                );
+                let current = current.clone();
+                // #279: the arrows keep their slot in the bar whether enabled
+                // or not (no layout shift), but a disabled control renders
+                // dimmed with a default cursor, no hover highlight and —
+                // because no click handler is mounted at all — completely
+                // ignores left-clicks, right-clicks, Control-clicks and
+                // press-and-hold gestures. `command` re-checks the same
+                // model flags so stray dispatches stay inert too.
+                let control = div()
+                    .id(("file-control", i))
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded_sm()
+                    .truncate()
+                    .text_size(px(16.))
+                    .tooltip(tooltip(tip(label, action)));
+                bar = bar.child(if enabled {
+                    control
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .child(glyph)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.command(cmd, current.clone(), w, cx)
+                        }))
+                } else {
+                    control.cursor_default().opacity(0.35).child(glyph)
+                });
             }
             let mut crumbs = div()
                 .flex()

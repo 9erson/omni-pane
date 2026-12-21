@@ -588,6 +588,17 @@ impl Files {
     /// model enable flags and the error banner, so tests can assert that a
     /// disabled Back/Forward/Up dispatch is completely inert.
     #[cfg(test)]
+    pub(crate) fn nav_state_for_test(&self) -> (bool, bool, bool, Option<String>) {
+        (
+            self.history.can_go_back(),
+            self.history.can_go_forward(),
+            self.history
+                .current()
+                .map(|d| d.parent().is_some())
+                .unwrap_or(false),
+            self.error.clone(),
+        )
+    }
     #[cfg(test)]
     pub(crate) fn begin_path_edit_for_test(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.begin_path_edit(w, cx)
