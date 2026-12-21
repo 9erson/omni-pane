@@ -350,6 +350,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
+        "Edit / Preview Word Document",
+        doc(DocCommand::ToggleEdit),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Save Word Document",
+        doc(DocCommand::SaveEdits),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
         "Play/Pause Audio",
         audio(AudioCommand::PlayPause),
         CommandScope::Viewer(ViewerKind::Audio),
@@ -998,6 +1008,64 @@ mod tests {
             false,
             &Command::RunPythonScript
         ));
+    }
+
+    #[test]
+    fn word_edit_and_save_commands_apply_only_on_doc_tabs() {
+        let dir = std::env::temp_dir().join(format!("omni-word-cmds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("doc.docx");
+        std::fs::write(&docx_path, b"stub").unwrap();
+        let doc_tab = Tab {
+            resource: Resource::Media {
+                path: docx_path,
+                state: MediaState::for_kind(ViewerKind::Doc),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        let image_tab = Tab {
+            resource: Resource::Media {
+                path: Path::new("/tmp/a.png").to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        for cmd in [doc(DocCommand::ToggleEdit), doc(DocCommand::SaveEdits)] {
+            assert!(command_applies(
+                Some(&doc_tab),
+                None,
+                None,
+                None,
+                false,
+                &cmd
+            ));
+            assert!(!command_applies(
+                Some(&editor),
+                None,
+                None,
+                None,
+                false,
+                &cmd
+            ));
+            assert!(!command_applies(
+                Some(&image_tab),
+                None,
+                None,
+                None,
+                false,
+                &cmd
+            ));
+            assert!(!command_applies(None, None, None, None, false, &cmd));
+            assert_eq!(palette_label(&cmd).is_some(), true);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

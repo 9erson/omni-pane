@@ -669,7 +669,7 @@ impl TabView {
             Self::Doc(view) => {
                 if let ViewerCommand::Doc(doc) = cmd {
                     let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_doc_command(doc, cx));
+                    view.update(cx, |view, cx| view.apply_doc_command(doc, w, cx));
                     true
                 } else {
                     false
@@ -762,6 +762,68 @@ impl TabView {
 
     pub(super) fn is_error(&self) -> bool {
         matches!(self, Self::Error(_))
+    }
+
+    /// Contextual tab-toolbar inputs for a multi-view tab (issue #254):
+    /// `(kind, edit_mode, dirty)`. `None` for single-view/plain tabs — the
+    /// pane renders no toolbar for them. Markdown preview reports
+    /// `(Markdown, false, false)`; the markdown source mode is an Editor tab
+    /// and is classified by the pane layer, which owns the tab path.
+    pub(super) fn toolbar_state(
+        &self,
+        cx: &App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        use omni_core::tab_toolbar::ToolbarViewKind;
+        match self {
+            Self::Markdown(_) => Some((ToolbarViewKind::Markdown, false, false)),
+            Self::Doc(view) => {
+                let view = view.read(cx);
+                Some((ToolbarViewKind::Word, view.is_editing(), view.is_dirty(cx)))
+            }
+            Self::Sheet(view) => {
+                let view = view.read(cx);
+                Some((
+                    ToolbarViewKind::Spreadsheet,
+                    view.is_editing(),
+                    view.is_dirty(),
+                ))
+            }
+            Self::Audio(view) => {
+                let view = view.read(cx);
+                Some((ToolbarViewKind::Audio, view.is_editing(), view.is_dirty()))
+            }
+            Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
+            | Self::Error(_) => None,
+        }
+    }
+
+    /// The command a descriptor action resolves to for the unified runner.
+    /// Each descriptor action is produced by the builder for exactly one
+    /// kind, so the mapping needs no kind input.
+    pub(super) fn toolbar_command(action: omni_core::tab_toolbar::ToolbarAction) -> Command {
+        use crate::viewer_commands::{AudioCommand, DocCommand, SheetCommand, ViewerCommand};
+        use omni_core::tab_toolbar::ToolbarAction;
+        match action {
+            ToolbarAction::Save => Command::Save,
+            ToolbarAction::MarkdownPreview => Command::PreviewMarkdown,
+            ToolbarAction::MarkdownEdit => Command::EditMarkdownSource,
+            ToolbarAction::WordToggleEdit => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))
+            }
+            ToolbarAction::SpreadsheetToggleEdit => {
+                Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit))
+            }
+            ToolbarAction::AudioToggleEdit => {
+                Command::Viewer(ViewerCommand::Audio(AudioCommand::ToggleEdit))
+            }
+        }
     }
 }
 

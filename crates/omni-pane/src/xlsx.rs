@@ -685,6 +685,12 @@ impl SheetView {
         self.edits.is_dirty()
     }
 
+    /// True while the spreadsheet shows its editable grid (View|Edit toolbar
+    /// segment and Save button reflect this).
+    pub fn is_editing(&self) -> bool {
+        self.editing
+    }
+
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
         let Some(loaded) = self.loaded.as_ref() else {
             return gpui::Task::ready(Ok(()));

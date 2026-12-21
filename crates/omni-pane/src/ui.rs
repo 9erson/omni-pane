@@ -283,6 +283,17 @@ impl Workspace {
                 cx.listener(move |this, _, w, cx| this.activate(active_tab, w, cx)),
             );
         let body = self.pane_drop(pane_id, body, cx);
+        // Contextual 28px tab toolbar (issue #254): descriptor built from the
+        // active tab's multi-view state; left-aligned tool buttons and the
+        // right-aligned neutral segmented Views group dispatch through the
+        // unified runner with activation-before-dispatch (per-pane toolbars
+        // must activate their own pane's tab first). Hidden entirely for
+        // single-view/plain tabs and single-tab Zen, matching the strip rule.
+        let toolbar_el = if !self.toolbar_hidden_for_zen(pane.tabs.len()) {
+            self.render_tab_toolbar(pane.active, w, cx)
+        } else {
+            None
+        };
         let weak = cx.weak_entity();
         // The pane overflow menu renders from the shared GPUI-free
         // descriptor (`pane_menu`): one source of truth for order,
@@ -400,6 +411,9 @@ impl Workspace {
                             ),
                     ),
             );
+        }
+        if let Some(toolbar) = toolbar_el {
+            pane_el = pane_el.child(toolbar);
         }
         pane_el = pane_el.child(body);
         if !zen_single_tab && let Some(view) = self.views.get(&pane.active) {
@@ -818,6 +832,183 @@ impl Render for Workspace {
 }
 
 impl Workspace {
+    /// Whether the toolbar is hidden in Zen mode: only a pane holding
+    /// exactly one tab hides it (same rule as the tab strip), multi-tab
+    /// Zen keeps it.
+    pub(super) fn toolbar_hidden_for_zen(&self, tab_count: usize) -> bool {
+        self.zen.is_on() && tab_count == 1
+    }
+
+    /// The GPUI-free toolbar descriptor for a tab: `None` on single-view /
+    /// plain tabs. Markdown source mode is an Editor tab with markdown
+    /// identity, classified here from the tab path.
+    pub(super) fn tab_toolbar_descriptor(
+        &self,
+        tab: Id,
+        cx: &App,
+    ) -> Option<omni_core::tab_toolbar::TabToolbar> {
+        use omni_core::tab_toolbar::{ToolbarViewKind, build_tab_toolbar};
+        let (kind, edit_mode, dirty) =
+            match self.views.get(&tab).and_then(|view| view.toolbar_state(cx)) {
+                Some(state) => state,
+                None => {
+                    let markdown_source = matches!(
+                        self.state.tab(tab).map(|t| &t.resource),
+                        Some(Resource::Editor(_))
+                    ) && self.path(tab).is_some_and(|p| {
+                        omni_core::viewer::markdown_format_from_extension(p).is_some()
+                    });
+                    markdown_source
+                        .then(|| (ToolbarViewKind::Markdown, true, self.dirty(tab, cx)))?
+                }
+            };
+        let toolbar = build_tab_toolbar(kind, edit_mode, dirty);
+        (!toolbar.is_empty()).then_some(toolbar)
+    }
+
+    /// Contextual 28px tab toolbar for the pane's active tab (issue #254),
+    /// rendered below the tab strip when the GPUI-free descriptor
+    /// (`omni_core::tab_toolbar`) is non-empty — the four multi-view formats
+    /// only. Left tool buttons and the neutral segmented Views group
+    /// dispatch through the unified command runner with
+    /// activation-before-dispatch, so every click preserves unsaved-content
+    /// protection, undo history and Markdown tab/buffer identity.
+    fn render_tab_toolbar(
+        &self,
+        tab: Id,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use omni_core::tab_toolbar::ToolbarIcon;
+        let Some(toolbar) = self.tab_toolbar_descriptor(tab, cx) else {
+            return None;
+        };
+        let icon = |semantic| match semantic {
+            ToolbarIcon::Eye => Some(IconName::Eye),
+            // The bundled Lucide set has no pencil/play/table/save glyphs;
+            // those segments render label-only.
+            _ => None,
+        };
+        let left: Vec<AnyElement> = toolbar
+            .left_buttons()
+            .iter()
+            .map(|button| {
+                let button = *button;
+                let command = crate::tab_view::TabView::toolbar_command(button.action);
+                div()
+                    .id(SharedString::from(format!(
+                        "toolbar-left-{}-{tab}",
+                        button.label.to_lowercase()
+                    )))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_size(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when_some(icon(button.icon), |d, i| {
+                        d.child(Icon::new(i).size(px(13.)))
+                    })
+                    .child(button.label)
+                    .when(button.enabled, |d| {
+                        let text = commands::tooltip_text(button.tooltip, command, w);
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().background))
+                            .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    })
+                    .when(!button.enabled, |d| {
+                        d.text_color(cx.theme().muted_foreground).opacity(0.6)
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if !button.enabled {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        this.activate(tab, w, cx);
+                        this.run(command, w, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let views: Vec<AnyElement> = toolbar
+            .views()
+            .into_iter()
+            .flatten()
+            .map(|option| {
+                let option = *option;
+                let command = crate::tab_view::TabView::toolbar_command(option.action);
+                div()
+                    .id(SharedString::from(format!(
+                        "toolbar-view-{}-{tab}",
+                        option.label.to_lowercase()
+                    )))
+                    .px_2()
+                    .py_0p5()
+                    .text_size(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when_some(icon(option.icon), |d, i| {
+                        d.child(Icon::new(i).size(px(13.)))
+                    })
+                    .child(option.label)
+                    // Neutral emphasis: background + border on the active
+                    // segment — never the primary accent CTA.
+                    .when(option.active, |d| {
+                        d.bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded_sm()
+                    })
+                    .when(!option.active, |d| {
+                        d.cursor_pointer()
+                            .text_color(cx.theme().muted_foreground)
+                            .hover(|s| s.bg(cx.theme().background))
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if option.active {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        this.activate(tab, w, cx);
+                        this.run(command, w, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .id(("tab-toolbar", tab))
+                .h(px(28.))
+                .flex_shrink_0()
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_size(px(12.))
+                .bg(cx.theme().muted)
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .overflow_hidden()
+                .child(div().flex().items_center().gap_1().children(left))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p_0p5()
+                        .children(views),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// A collapsible Inspector section header: chevron plus label, clicking
     /// anywhere on it toggles the section. Collapse state lives on the
     /// window's Workspace (runtime-only) — it never reaches the session

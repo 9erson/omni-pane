@@ -79,6 +79,10 @@ pub(crate) enum DocCommand {
     /// Continuous multiplicative pinch zoom from the current effective scale.
     ZoomBy(f64),
     ZoomActual,
+    /// Toggle between the rendered preview and the plain-text edit surface.
+    ToggleEdit,
+    /// Save edit-buffer changes back to the .docx file atomically.
+    SaveEdits,
 }
 
 /// Audio player verbs.

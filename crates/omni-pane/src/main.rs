@@ -34,6 +34,8 @@ mod pdf;
 mod settings_panel;
 #[cfg(test)]
 mod tab_dispatch_test;
+#[cfg(test)]
+mod tab_toolbar_test;
 mod tab_view;
 mod terminal;
 #[cfg(test)]

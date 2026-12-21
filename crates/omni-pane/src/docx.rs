@@ -1035,6 +1035,7 @@ impl DocxView {
     pub(crate) fn apply_doc_command(
         &mut self,
         cmd: crate::viewer_commands::DocCommand,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::viewer_commands::DocCommand;
@@ -1056,6 +1057,8 @@ impl DocxView {
                 self.zoom.set_actual_size();
                 cx.notify();
             }
+            DocCommand::ToggleEdit => self.toggle_edit(window, cx),
+            DocCommand::SaveEdits => self.save_edits(cx).detach(),
         }
     }
 
@@ -1075,6 +1078,12 @@ impl DocxView {
         self.edit_baseline
             .as_deref()
             .is_some_and(|baseline| self.editor.read(cx).value().as_ref() != baseline)
+    }
+
+    /// True while the document shows its plain-text edit surface
+    /// (Preview|Edit toolbar segment and Save button reflect this).
+    pub fn is_editing(&self) -> bool {
+        self.editing
     }
 
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1534,6 +1543,9 @@ impl Focusable for DocxView {
 impl Render for DocxView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: gpui::AnyElement = if self.editing {
+            // Edit mode body only: Save and Preview live in the pane's
+            // contextual tab toolbar (issue #254). Save status stays visible
+            // as a slim footer so feedback is not lost with the old 34px bar.
             let status = self
                 .save_status
                 .clone()
@@ -1543,60 +1555,23 @@ impl Render for DocxView {
                 .flex()
                 .flex_col()
                 .child(
-                    div()
-                        .h(px(34.))
-                        .flex_shrink_0()
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .bg(cx.theme().muted)
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            div()
-                                .id("docx-save-btn")
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .text_size(px(12.))
-                                .bg(cx.theme().background)
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .cursor_pointer()
-                                .child("Save")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_edits(cx).detach();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("docx-preview-btn")
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .text_size(px(12.))
-                                .bg(cx.theme().background)
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .cursor_pointer()
-                                .child("Preview")
-                                .on_click(cx.listener(|this, _, w, cx| this.toggle_edit(w, cx))),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(status),
-                        ),
-                )
-                .child(
                     div().flex_1().min_h_0().child(
                         gpui_component::input::Input::new(&self.editor)
                             .h_full()
                             .appearance(false)
                             .bordered(false),
                     ),
+                )
+                .child(
+                    div()
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(status),
                 )
                 .into_any_element()
         } else if let Some(reason) = self.error.clone() {

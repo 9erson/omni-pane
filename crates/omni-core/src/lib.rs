@@ -24,6 +24,7 @@ pub mod settings;
 pub mod sheet_edit;
 pub mod store;
 pub mod tab_footer;
+pub mod tab_toolbar;
 pub mod transforms;
 pub mod ui_state;
 pub mod viewer;

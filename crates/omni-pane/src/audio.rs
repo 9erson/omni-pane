@@ -673,6 +673,12 @@ impl AudioView {
             .is_some_and(omni_core::audio_edit::AudioBuffer::is_dirty)
     }
 
+    /// True while the audio view shows its waveform edit controls
+    /// (Play|Edit toolbar segment and Save button reflect this).
+    pub fn is_editing(&self) -> bool {
+        self.editing
+    }
+
     fn edit_frame_range(&self) -> (usize, usize) {
         let Some(buf) = self.edit_buffer.as_ref() else {
             return (0, 0);
@@ -878,15 +884,11 @@ impl AudioView {
                             }
                         })),
                     )
-                    .child(
-                        btn("audio-save", "Save WAV").on_click(cx.listener(|this, _, _, cx| {
+                    .child(btn("audio-save", "Save WAV").on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.save_edits(cx).detach();
-                        })),
-                    )
-                    .child(
-                        btn("audio-play-mode", "Play Mode")
-                            .on_click(cx.listener(|this, _, w, cx| this.toggle_edit(w, cx))),
-                    ),
+                        },
+                    ))),
             )
             .child(waveform)
             .child(
