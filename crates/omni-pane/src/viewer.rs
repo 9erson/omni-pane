@@ -697,6 +697,11 @@ impl ImageView {
             ImageViewCommand::PanRight => self.zoom.pan_by(-PAN_STEP_PX, 0.0, iw, ih, vw, vh),
             ImageViewCommand::PanUp => self.zoom.pan_by(0.0, PAN_STEP_PX, iw, ih, vw, vh),
             ImageViewCommand::PanDown => self.zoom.pan_by(0.0, -PAN_STEP_PX, iw, ih, vw, vh),
+            // Convert presets run at the workspace level (background executor
+            // + toast pill); they never reach the viewer's zoom/pan surface.
+            ImageViewCommand::ConvertToPng
+            | ImageViewCommand::ConvertToJpeg
+            | ImageViewCommand::ConvertToWebP => {}
         }
         cx.notify();
     }

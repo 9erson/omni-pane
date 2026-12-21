@@ -225,6 +225,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Convert to PNG",
+        img(ImageViewCommand::ConvertToPng),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Convert to JPEG",
+        img(ImageViewCommand::ConvertToJpeg),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Convert to WebP",
+        img(ImageViewCommand::ConvertToWebP),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Next Page",
         pdf(PdfCommand::NextPage),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -649,14 +664,43 @@ pub(crate) fn command_applies(
     command: &Command,
 ) -> bool {
     if let Command::Viewer(viewer) = command {
-        return scope_applies(
+        if !scope_applies(
             tab,
             CommandScope::Viewer(viewer.kind()),
             sniffed_json_language,
             pathed_json_language,
             active_path,
             explorer_selection,
-        );
+        ) {
+            return false;
+        }
+        // Convert presets additionally require a static raster source that is
+        // not already in the target format; the tab's own path is the truth.
+        if let crate::viewer_commands::ViewerCommand::Image(
+            ImageViewCommand::ConvertToPng
+            | ImageViewCommand::ConvertToJpeg
+            | ImageViewCommand::ConvertToWebP,
+        ) = viewer
+        {
+            let preset = match viewer {
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ConvertToPng) => {
+                    omni_core::media_transforms::MediaPreset::ConvertToPng
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ConvertToJpeg) => {
+                    omni_core::media_transforms::MediaPreset::ConvertToJpeg
+                }
+                _ => omni_core::media_transforms::MediaPreset::ConvertToWebP,
+            };
+            let Some(Tab {
+                resource: Resource::Media { path, .. },
+                ..
+            }) = tab
+            else {
+                return false;
+            };
+            return omni_core::media_transforms::convert_preset_applies(path, preset);
+        }
+        return true;
     }
     PALETTE_COMMANDS
         .iter()
@@ -1022,4 +1066,123 @@ mod tests {
             assert!(!command_applies(None, None, None, None, false, &cmd));
         }
     }
+    #[test]
+    fn image_convert_commands_apply_only_on_image_tabs_and_exclude_self_format() {
+        let dir =
+            std::env::temp_dir().join(format!("omni-pane-convert-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+
+        let png_tab = Tab {
+            resource: Resource::Media {
+                path: png.clone(),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let convert = |target| {
+            use crate::viewer_commands::ImageViewCommand as I;
+            Command::Viewer(ViewerCommand::Image(match target {
+                "png" => I::ConvertToPng,
+                "jpeg" => I::ConvertToJpeg,
+                _ => I::ConvertToWebP,
+            }))
+        };
+        // PNG tab: convert-to-PNG absent, other presets offered.
+        assert!(!command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &convert("png")
+        ));
+        assert!(command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &convert("jpeg")
+        ));
+        assert!(command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &convert("webp")
+        ));
+
+        // Other viewer kinds never see any convert command.
+        let pdf_tab = Tab {
+            resource: Resource::Media {
+                path: png.clone(),
+                state: MediaState::for_kind(ViewerKind::Pdf),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        for target in ["png", "jpeg", "webp"] {
+            assert!(!command_applies(
+                Some(&pdf_tab),
+                None,
+                None,
+                None,
+                false,
+                &convert(target)
+            ));
+            assert!(!command_applies(
+                Some(&editor),
+                None,
+                None,
+                None,
+                false,
+                &convert(target)
+            ));
+            assert!(!command_applies(
+                None,
+                None,
+                None,
+                None,
+                false,
+                &convert(target)
+            ));
+        }
+
+        // Non-raster media (SVG bytes) never offers converts.
+        let svg = dir.join("shape.svg");
+        std::fs::write(&svg, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+        let svg_tab = Tab {
+            resource: Resource::Media {
+                path: svg,
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        for target in ["png", "jpeg", "webp"] {
+            assert!(!command_applies(
+                Some(&svg_tab),
+                None,
+                None,
+                None,
+                false,
+                &convert(target)
+            ));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
 }

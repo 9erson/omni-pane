@@ -694,6 +694,15 @@ impl Workspace {
                 self.activate(id, w, cx);
                 cx.notify();
             }
+            Command::Viewer(
+                viewer_command @ crate::viewer_commands::ViewerCommand::Image(
+                    crate::viewer_commands::ImageViewCommand::ConvertToPng
+                    | crate::viewer_commands::ImageViewCommand::ConvertToJpeg
+                    | crate::viewer_commands::ImageViewCommand::ConvertToWebP,
+                ),
+            ) => {
+                self.run_image_convert(viewer_command, w, cx);
+            }
             Command::Viewer(viewer_command) => {
                 let current = self.state.current();
                 let active = self.state.tab(current);
@@ -712,6 +721,66 @@ impl Workspace {
                 }
             }
         }
+    }
+    /// Run an image convert preset end to end: gate on the source format,
+    /// refuse over-cap sources with a clear pill, then decode/encode on the
+    /// background executor and report the sibling output path. The source
+    /// file is never modified; an occupied name picks the next numbered
+    /// sibling via `output_path`.
+    fn run_image_convert(
+        &mut self,
+        viewer_command: crate::viewer_commands::ViewerCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::media_transforms::{ImageFormat, MediaPreset};
+        let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command else {
+            return;
+        };
+        use crate::viewer_commands::ImageViewCommand;
+        let Some((preset, format)) = (match image_cmd {
+            ImageViewCommand::ConvertToPng => Some((MediaPreset::ConvertToPng, ImageFormat::Png)),
+            ImageViewCommand::ConvertToJpeg => {
+                Some((MediaPreset::ConvertToJpeg, ImageFormat::Jpeg))
+            }
+            ImageViewCommand::ConvertToWebP => {
+                Some((MediaPreset::ConvertToWebP, ImageFormat::WebP))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        let id = self.state.current();
+        let Some(path) = self.path(id) else {
+            return;
+        };
+        if !omni_core::media_transforms::convert_preset_applies(&path, preset) {
+            return;
+        }
+        if let Some((width, height)) = omni_core::media_transforms::source_dimensions(&path)
+            && omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height))
+        {
+            self.report_toast(
+                "Image exceeds the 50-megapixel convert limit; not converted",
+                cx,
+            );
+            return;
+        }
+        let Some(output) = omni_core::media_transforms::output_path(&path, preset) else {
+            return;
+        };
+        let source = path.clone();
+        let work = cx.background_executor().spawn(async move {
+            omni_core::media_transforms::convert_image(&source, &output, format).map(|()| output)
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(output) => this.report_toast(format!("Converted to {}", output.display()), cx),
+                Err(error) => this.report_toast(format!("Conversion failed: {error}"), cx),
+            });
+        })
+        .detach();
     }
     pub(crate) fn update_preferences(&mut self, settings: Settings, cx: &mut Context<Self>) {
         let result = (|| -> anyhow::Result<()> {

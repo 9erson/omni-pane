@@ -3,6 +3,7 @@
 //! later slices (command variants, executor, Inspector buttons) share one
 //! applicability and naming truth. No encoding or decoding happens here.
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 /// Raster target formats of the convert presets.
@@ -198,6 +199,117 @@ pub fn pdf_page_export_paths(pdf_path: &Path, page_count: usize) -> Vec<PathBuf>
         .collect()
 }
 
+pub fn source_format_for(path: &Path) -> Option<SourceImageFormat> {
+    let label = crate::viewer::detect_image_format(path)?;
+    match label {
+        "PNG" => Some(SourceImageFormat::Png),
+        "JPEG" => Some(SourceImageFormat::Jpeg),
+        "WebP" => Some(SourceImageFormat::WebP),
+        "BMP" => Some(SourceImageFormat::Bmp),
+        "TIFF" => Some(SourceImageFormat::Tiff),
+        _ => None,
+    }
+}
+
+/// Whether `preset` applies to the static raster at `path`: the file sniffs as
+/// a supported raster and its preset set (per [`presets_for`]) contains the
+/// preset, which excludes convert-to-self. Sniffing is content-first, so a
+/// misnamed file is judged by its bytes.
+pub fn convert_preset_applies(path: &Path, preset: MediaPreset) -> bool {
+    let Some(format) = source_format_for(path) else {
+        return false;
+    };
+    presets_for(&MediaSource::StaticRaster { format }).contains(&preset)
+}
+
+/// Cheap header-only `(width, height)` probe of a raster file, used for the
+/// pixel-cap refusal before any decode work is scheduled.
+pub fn source_dimensions(path: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+/// EXIF orientation of the image at `path` (1-8), defaulting to 1 (upright)
+/// when there is no readable EXIF.
+pub fn exif_orientation(path: &Path) -> u8 {
+    let Ok(file) = std::fs::File::open(path) else {
+        return 1;
+    };
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file))
+    else {
+        return 1;
+    };
+    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .filter(|&v| (1..=8).contains(&v))
+        .map(|v| v as u8)
+        .unwrap_or(1)
+}
+
+/// Bake an EXIF orientation into pixels: returns the upright RGBA buffer.
+pub fn oriented_rgba(image: image::DynamicImage, orientation: u8) -> image::RgbaImage {
+    use image::imageops;
+    let rgba = image.into_rgba8();
+    match orientation {
+        2 => imageops::flip_horizontal(&rgba),
+        3 => imageops::rotate180(&rgba),
+        4 => imageops::flip_vertical(&rgba),
+        5 => imageops::flip_horizontal(&imageops::rotate90(&rgba)),
+        6 => imageops::rotate90(&rgba),
+        7 => imageops::flip_vertical(&imageops::rotate90(&rgba)),
+        8 => imageops::rotate270(&rgba),
+        _ => rgba,
+    }
+}
+
+/// Convert the raster at `source` into `target` format at `output`, with EXIF
+/// orientation already applied by the caller. JPEG output flattens any alpha
+/// channel onto white. Never touches the source file.
+pub fn convert_image_ex(
+    source: &Path,
+    output: &Path,
+    target: ImageFormat,
+    orientation: u8,
+) -> Result<(), String> {
+    let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+    let decoded = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .decode()
+        .map_err(|e| e.to_string())?;
+    let oriented = oriented_rgba(decoded, orientation);
+    let out_format = match target {
+        ImageFormat::Png => image::ImageFormat::Png,
+        ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ImageFormat::WebP => image::ImageFormat::WebP,
+    };
+    if target == ImageFormat::Jpeg {
+        // Flatten alpha onto white so transparent regions do not render black.
+        let mut flattened = image::RgbaImage::from_pixel(
+            oriented.width(),
+            oriented.height(),
+            image::Rgba([255, 255, 255, 255]),
+        );
+        image::imageops::overlay(&mut flattened, &oriented, 0, 0);
+        image::DynamicImage::ImageRgba8(flattened)
+            .save_with_format(output, out_format)
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    image::DynamicImage::ImageRgba8(oriented)
+        .save_with_format(output, out_format)
+        .map_err(|e| e.to_string())
+}
+
+/// [`convert_image_ex`] with the EXIF orientation read from the source file.
+pub fn convert_image(source: &Path, output: &Path, target: ImageFormat) -> Result<(), String> {
+    convert_image_ex(source, output, target, exif_orientation(source))
+}
+
 fn existing_ext(file_name: &str) -> &str {
     Path::new(file_name)
         .extension()
@@ -365,5 +477,167 @@ mod tests {
         assert!(!exceeds_pixel_cap(5_000, 10_000));
         assert!(exceeds_pixel_cap(5_001, 10_000));
         assert!(exceeds_pixel_cap(u64::MAX, u64::MAX)); // no overflow panic
+    }
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+
+        let out = dir.join("photo.jpg");
+        convert_image(&source, &out, ImageFormat::Jpeg).unwrap();
+
+        let decoded = image::ImageReader::open(&out)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (4, 3));
+        assert_eq!(decoded.color(), image::ColorType::Rgb8);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_file_is_byte_identical_after_conversion() {
+        let dir = temp_dir("byte-id");
+        let source = dir.join("cat.png");
+        let mut img = image::RgbaImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgba([1, 2, 3, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+        let before = hash_bytes(&source);
+
+        convert_image(&source, &dir.join("cat.webp"), ImageFormat::WebP).unwrap();
+        convert_image(&source, &dir.join("cat.jpg"), ImageFormat::Jpeg).unwrap();
+
+        assert_eq!(hash_bytes(&source), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn jpeg_conversion_flattens_alpha_onto_white() {
+        let dir = temp_dir("alpha");
+        let source = dir.join("trans.png");
+        let mut img = image::RgbaImage::new(2, 1);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 0])); // fully transparent
+        img.put_pixel(1, 0, image::Rgba([0, 0, 255, 128])); // half alpha
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+
+        let out = dir.join("trans.jpg");
+        convert_image(&source, &out, ImageFormat::Jpeg).unwrap();
+        let decoded = image::ImageReader::open(&out)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap()
+            .into_rgb8();
+        // Transparent pixel becomes near-white (JPEG is lossy), never black.
+        let white = decoded.get_pixel(0, 0).0;
+        assert!(white.iter().all(|&c| c > 230), "near-white: {white:?}");
+        // Half-alpha blue blends toward white.
+        let blended = decoded.get_pixel(1, 0).0;
+        assert!(blended[2] > 200, "blue channel stays dominant: {blended:?}");
+        assert!(blended[0] > 60, "red channel lifted by white: {blended:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exif_orientation_is_baked_into_output_pixels() {
+        let dir = temp_dir("exif");
+        let source = dir.join("rot.png");
+        // 2x1 image: left red, right blue. Orientation 6 (90 CW) must yield a
+        // 1x2 output with red on top.
+        let mut img = image::RgbaImage::new(2, 1);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(1, 0, image::Rgba([0, 0, 255, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+
+        let out = dir.join("rot.jpg");
+        convert_image_ex(&source, &out, ImageFormat::Jpeg, 6).unwrap();
+        let decoded = image::ImageReader::open(&out)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (1, 2));
+        let near = |c: [u8; 3], want: [u8; 3]| {
+            assert!(
+                c.iter()
+                    .zip(want)
+                    .all(|(a, b)| (*a as i32 - b as i32).abs() <= 8),
+                "{c:?} vs {want:?}"
+            );
+        };
+        near(
+            decoded.get_pixel(0, 0).0[..3].try_into().unwrap(),
+            [255, 0, 0],
+        );
+        near(
+            decoded.get_pixel(0, 1).0[..3].try_into().unwrap(),
+            [0, 0, 255],
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preset_applies_to_path_excludes_convert_to_self_and_non_rasters() {
+        let dir = temp_dir("applies");
+        let png = dir.join("a.png");
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        assert!(!convert_preset_applies(&png, MediaPreset::ConvertToPng));
+        assert!(convert_preset_applies(&png, MediaPreset::ConvertToJpeg));
+        assert!(convert_preset_applies(&png, MediaPreset::ConvertToWebP));
+
+        let jpeg = dir.join("b.jpg");
+        image::Rgb32FImage::new(1, 1)
+            .save_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap_or_else(|_| {
+                image::DynamicImage::new_rgb8(1, 1)
+                    .save_with_format(&jpeg, image::ImageFormat::Jpeg)
+                    .unwrap()
+            });
+        assert!(convert_preset_applies(&jpeg, MediaPreset::ConvertToPng));
+        assert!(!convert_preset_applies(&jpeg, MediaPreset::ConvertToJpeg));
+
+        // Content sniffing wins over the extension: PNG bytes named .jpg.
+        let misnamed = dir.join("actually_png.jpg");
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&misnamed, image::ImageFormat::Png)
+            .unwrap();
+        assert!(!convert_preset_applies(
+            &misnamed,
+            MediaPreset::ConvertToPng
+        ));
+        assert!(convert_preset_applies(
+            &misnamed,
+            MediaPreset::ConvertToJpeg
+        ));
+
+        // Non-rasters never offer convert presets.
+        let svg = dir.join("c.svg");
+        std::fs::write(&svg, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+        assert!(!convert_preset_applies(&svg, MediaPreset::ConvertToPng));
+        let missing = dir.join("missing.png");
+        assert!(!convert_preset_applies(&missing, MediaPreset::ConvertToPng));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_dimensions_reports_header_dims() {
+        let dir = temp_dir("dims");
+        let png = dir.join("d.png");
+        image::RgbaImage::new(7, 5)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(source_dimensions(&png), Some((7, 5)));
+        assert_eq!(source_dimensions(&dir.join("missing.png")), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

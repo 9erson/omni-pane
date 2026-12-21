@@ -14,6 +14,12 @@ pub(crate) enum ImageViewCommand {
     PanDown,
     PanLeft,
     PanRight,
+    /// One-click convert presets. Each is refused (clear pill, nothing
+    /// written) when the source exceeds the 50-megapixel input cap, and a
+    /// source already in the target format never offers the command.
+    ConvertToPng,
+    ConvertToJpeg,
+    ConvertToWebP,
 }
 
 /// PDF viewer verbs.

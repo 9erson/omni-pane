@@ -5253,13 +5253,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "image",
  "infer",
- "url",
+ "kamadak-exif",
  "pulldown-cmark",
  "rusqlite",
  "serde",
  "serde_json",
  "toml 0.9.12+spec-1.1.0",
+ "url",
 ]
 
 [[package]]
