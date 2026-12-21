@@ -26,12 +26,14 @@ use omni_core::creation_menu::{
     CreationAction, CreationMenuHighlight, build_creation_menu, resolve_creation_target,
 };
 use omni_core::dir_history::DirHistory;
+use omni_core::dir_history_menu::{back_menu, forward_menu};
 use omni_core::directory_columns::DirectoryColumnLayout;
 use omni_core::explorer_state::{
     is_accessible_dir, load_explorer_state, record_visit, resolve_fallback_folder,
     resolve_initial_explorer_state, rewrite_moved_folder, save_explorer_state,
 };
 use omni_core::favorites::{Favorites, RowSection};
+use omni_core::nav_gesture::{NavArrow, NavGestureAction, NavGestureState};
 use operations::{Operation, Undo, child};
 use std::{
     cell::RefCell,
@@ -254,6 +256,12 @@ pub struct Files {
     ctrl_menu: Option<(Point<Pixels>, Entity<PopupMenu>)>,
     /// Dismissal subscription for [`Self::ctrl_menu`]; dropped on replace.
     ctrl_menu_dismiss: Option<Subscription>,
+    /// Press-and-hold / secondary-click gesture machine for the directory
+    /// tab back/forward arrows (#281, host wiring #283). Milliseconds come
+    /// from a monotonic counter bumped per gesture event.
+    nav_gesture: NavGestureState,
+    /// Monotonic clock feeding [`Self::nav_gesture`]; never rewinds.
+    nav_clock: u64,
     /// Empty-space marquee drag in a directory tab (#328): pending press or
     /// live drag state; `None` on the sidebar tree.
     marquee: Option<view::MarqueeState>,
@@ -434,6 +442,8 @@ impl Files {
             column_layout: DirectoryColumnLayout::default(),
             ctrl_menu: None,
             ctrl_menu_dismiss: None,
+            nav_gesture: NavGestureState::new(),
+            nav_clock: 0,
             marquee: None,
         };
         // A directory tab opened from the tree (or a session-restored tab
@@ -1482,6 +1492,160 @@ impl Files {
     /// button's active highlight styling.
     pub(crate) fn creation_menu_open(&self) -> bool {
         self.creation_menu.is_open()
+    }
+
+    /// A left press landed on an enabled back/forward arrow (#283): start a
+    /// hold in the #281 gesture machine and arm the 350 ms expiry timer. The
+    /// generation token guards the timer so a stale firing can't open a
+    /// menu for a replaced or cancelled hold.
+    pub(crate) fn nav_press(
+        &mut self,
+        arrow: NavArrow,
+        trigger: omni_core::pane_menu::TriggerRect,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.nav_clock += 1;
+        let now = self.nav_clock;
+        self.nav_gesture.press(arrow, true, now);
+        let generation = self.nav_gesture.active_generation();
+        cx.spawn_in(w, async move |weak, cx| {
+            Timer::after(std::time::Duration::from_millis(
+                omni_core::nav_gesture::HOLD_THRESHOLD_MS,
+            ))
+            .await;
+            let _ = cx.update(|w, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.nav_gesture.active_generation() != generation {
+                        return;
+                    }
+                    this.nav_clock = now + omni_core::nav_gesture::HOLD_THRESHOLD_MS;
+                    if let NavGestureAction::OpenHistoryMenu { arrow, .. } =
+                        this.nav_gesture.expire(this.nav_clock)
+                    {
+                        this.open_history_menu(arrow, trigger, w, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// The pressed left button came back up over the arrow (#283): an
+    /// unexpired hold is a single step through the ordinary Back/Forward
+    /// command; a menu-consumed hold is inert.
+    pub(crate) fn nav_release(&mut self, arrow: NavArrow, w: &mut Window, cx: &mut Context<Self>) {
+        self.nav_clock += 1;
+        if let NavGestureAction::Step { arrow, .. } = self.nav_gesture.release(self.nav_clock) {
+            let current = self
+                .history
+                .current()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(home);
+            let cmd = match arrow {
+                NavArrow::Back => Command::Back,
+                NavArrow::Forward => Command::Forward,
+            };
+            self.command(cmd, current, w, cx);
+        }
+    }
+
+    /// Open one arrow's history stack menu (#283): entries from the #280
+    /// pure builder, each jumping via the guarded multi-step jump. Opening
+    /// cancels the opposite arrow's pending hold; a dismissal (Escape,
+    /// outside click) leaves the folder and both stacks untouched because
+    /// the descriptor dispatches only on selection.
+    pub(crate) fn open_history_menu(
+        &mut self,
+        arrow: NavArrow,
+        trigger: omni_core::pane_menu::TriggerRect,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.nav_gesture.menu_opened(arrow);
+        let entries = match arrow {
+            NavArrow::Back => back_menu(&self.history),
+            NavArrow::Forward => forward_menu(&self.history),
+        };
+        if entries.is_empty() {
+            cx.notify();
+            return;
+        }
+        let descriptor = omni_core::pane_menu::MenuDescriptor::new(
+            entries
+                .into_iter()
+                .map(|entry| {
+                    omni_core::pane_menu::MenuEntry::Item(omni_core::pane_menu::MenuItem::pane(
+                        entry.label,
+                        None,
+                        (arrow, entry.offset),
+                    ))
+                })
+                .collect(),
+        );
+        #[cfg(target_os = "macos")]
+        {
+            cx.spawn_in(w, async move |weak, cx| {
+                // Yield once so the nested AppKit tracking loop never starts
+                // re-entrantly inside the press dispatch (same as #274).
+                Timer::after(std::time::Duration::from_millis(1)).await;
+                let _ = cx.update(|window, cx| {
+                    let Some(ns_view) = crate::ui::native_window_view(window) else {
+                        return;
+                    };
+                    let Some(window_ns) = ns_view.window() else {
+                        return;
+                    };
+                    let selected =
+                        crate::native_menu::show_native_menu(&descriptor, trigger, &window_ns);
+                    let jump = selected.and_then(|selection| match selection {
+                        crate::native_menu::MenuSelection::Item(ix) => {
+                            descriptor.items().nth(ix).map(|item| item.command)
+                        }
+                        crate::native_menu::MenuSelection::SubItem { .. } => None,
+                    });
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some((arrow, offset)) = jump {
+                            this.jump_history(arrow, offset, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Execute a history-menu jump (#283): the guarded multi-step jump in
+    /// the shared model shifts the current folder plus every skipped
+    /// intermediate onto the opposite stack in chronological order. Unlike
+    /// `reset`, the landed folder is deliberately *not* recorded as a
+    /// workspace visit — a history jump revisits, it doesn't discover.
+    /// Title, listing, breadcrumb and footer all refresh because the shell
+    /// observes `FileEvent::Changed` and the listing reloads.
+    pub(crate) fn jump_history(&mut self, arrow: NavArrow, offset: usize, cx: &mut Context<Self>) {
+        let step = match arrow {
+            NavArrow::Back => self
+                .history
+                .guarded_jump_back(offset, |p: &Path| p.is_dir()),
+            NavArrow::Forward => self
+                .history
+                .guarded_jump_forward(offset, |p: &Path| p.is_dir()),
+        };
+        match step {
+            omni_core::dir_history::GuardedStep::Moved(_) => {
+                self.error = None;
+                self.selected = None;
+                self.selection.clear();
+                self.marquee = None;
+                self.refresh_with(omni_core::scan_generation::ScrollIntent::Top, cx);
+                cx.emit(FileEvent::Changed);
+            }
+            omni_core::dir_history::GuardedStep::Stale(p) => {
+                self.error = Some(format!("Folder no longer exists: {}", p.display()));
+            }
+            omni_core::dir_history::GuardedStep::Empty => {}
+        }
+        cx.notify();
     }
 
     /// Dispatch a `+` creation-menu choice (#274) against the shared

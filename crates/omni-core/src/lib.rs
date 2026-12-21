@@ -22,6 +22,7 @@ mod layout;
 pub mod markdown;
 pub mod marquee;
 pub mod media_transforms;
+pub mod nav_gesture;
 pub mod observability;
 pub mod pane_menu;
 pub mod path_bar;

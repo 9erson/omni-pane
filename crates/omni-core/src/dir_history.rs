@@ -171,6 +171,83 @@ impl DirHistory {
         self.guarded_step(true, exists)
     }
 
+    /// Guarded multi-step jump back `offset` steps (#283, 0 = single step).
+    /// Stale entries met before the target are pruned so the jump always
+    /// lands on the `(offset + 1)`-th existing folder from the top; fewer
+    /// existing entries yields [`GuardedStep::Stale`] when anything was
+    /// pruned, else [`GuardedStep::Empty`].
+    pub fn guarded_jump_back(
+        &mut self,
+        offset: usize,
+        exists: impl Fn(&Path) -> bool,
+    ) -> GuardedStep {
+        self.guarded_jump(false, offset, exists)
+    }
+
+    /// Guarded multi-step jump forward, symmetric to
+    /// [`DirHistory::guarded_jump_back`].
+    pub fn guarded_jump_forward(
+        &mut self,
+        offset: usize,
+        exists: impl Fn(&Path) -> bool,
+    ) -> GuardedStep {
+        self.guarded_jump(true, offset, exists)
+    }
+
+    /// Shared guarded jump: walk the direction's stack from the top, prune
+    /// stale entries in the way, then jump to the target's post-prune depth
+    /// so [`DirHistory::jump_back`]/[`DirHistory::jump_forward`] handles the
+    /// current-plus-skipped chronological shift onto the opposite stack.
+    fn guarded_jump(
+        &mut self,
+        forward: bool,
+        offset: usize,
+        exists: impl Fn(&Path) -> bool,
+    ) -> GuardedStep {
+        let mut last_stale = None;
+        let mut existing = 0usize;
+        let mut depth = 0usize;
+        while depth < self.stack_len(forward) {
+            let path = self.stack_entry(forward, depth);
+            if exists(&path) {
+                existing += 1;
+                if existing == offset + 1 {
+                    let landed = if forward {
+                        self.jump_forward(depth)
+                    } else {
+                        self.jump_back(depth)
+                    };
+                    return landed.map_or(GuardedStep::Empty, GuardedStep::Moved);
+                }
+            } else {
+                self.prune(&path);
+                last_stale = Some(path);
+                // Pruning shifted the stack down: re-examine this depth.
+                continue;
+            }
+            depth += 1;
+        }
+        match last_stale {
+            Some(p) => GuardedStep::Stale(p),
+            None => GuardedStep::Empty,
+        }
+    }
+
+    fn stack_len(&self, forward: bool) -> usize {
+        if forward {
+            self.forward.len()
+        } else {
+            self.back.len()
+        }
+    }
+
+    /// The entry at `depth` from the top of the direction's stack (0 =
+    /// single-step target).
+    fn stack_entry(&self, forward: bool, depth: usize) -> PathBuf {
+        let stack = if forward { &self.forward } else { &self.back };
+        stack[stack.len() - 1 - depth].clone()
+    }
+
     fn guarded_step(&mut self, forward: bool, exists: impl Fn(&Path) -> bool) -> GuardedStep {
         let mut last_stale = None;
         loop {
@@ -245,6 +322,107 @@ mod tests {
             h.visit(PathBuf::from(v));
         }
         h
+    }
+
+    #[test]
+    fn guarded_jump_back_shifts_current_and_skipped_in_order() {
+        let mut h = hist(&["/a", "/b", "/c", "/d"]);
+        // Jump two steps back: current /d plus skipped /c land on forward in
+        // chronological order, and /a becomes current.
+        assert_eq!(
+            h.guarded_jump_back(1, |p: &Path| !p.ends_with("gone")),
+            GuardedStep::Moved(PathBuf::from("/b"))
+        );
+        assert_eq!(h.current().unwrap(), Path::new("/b"));
+        assert_eq!(h.back_entries(), vec![PathBuf::from("/a")]);
+        assert_eq!(
+            h.forward_entries(),
+            vec![PathBuf::from("/c"), PathBuf::from("/d")]
+        );
+    }
+
+    #[test]
+    fn guarded_jump_forward_is_symmetric() {
+        let mut h = hist(&["/a", "/b", "/c", "/d"]);
+        h.jump_back(1); // current /b, forward [/c, /d]
+        assert_eq!(
+            h.guarded_jump_forward(1, |p: &Path| !p.ends_with("gone")),
+            GuardedStep::Moved(PathBuf::from("/d"))
+        );
+        assert_eq!(h.current().unwrap(), Path::new("/d"));
+        assert_eq!(
+            h.back_entries(),
+            vec![
+                PathBuf::from("/c"),
+                PathBuf::from("/b"),
+                PathBuf::from("/a")
+            ]
+        );
+        assert!(h.forward_entries().is_empty());
+    }
+
+    #[test]
+    fn guarded_jump_offset_zero_matches_single_step() {
+        let mut h = hist(&["/a", "/b"]);
+        assert_eq!(
+            h.guarded_jump_back(0, |p: &Path| !p.ends_with("gone")),
+            GuardedStep::Moved(PathBuf::from("/a"))
+        );
+        assert_eq!(
+            h.guarded_jump_forward(0, |p: &Path| !p.ends_with("gone")),
+            GuardedStep::Moved(PathBuf::from("/b"))
+        );
+    }
+
+    #[test]
+    fn guarded_jump_prunes_stale_entries_in_the_way() {
+        let mut h = hist(&["/a", "/gone", "/b", "/c"]);
+        // /gone is stale: the two-step back jump skips it, prunes it, and
+        // lands on /a with current /c and skipped /b shifted forward.
+        assert_eq!(
+            h.guarded_jump_back(1, |p: &Path| !p.ends_with("gone")),
+            GuardedStep::Moved(PathBuf::from("/a"))
+        );
+        assert_eq!(h.current().unwrap(), Path::new("/a"));
+        assert_eq!(
+            h.forward_entries(),
+            vec![PathBuf::from("/b"), PathBuf::from("/c")]
+        );
+        assert!(!h.prune(Path::new("/gone")));
+    }
+
+    #[test]
+    fn guarded_jump_past_a_gone_target_lands_on_the_next_existing() {
+        let mut h = hist(&["/a", "/gone"]);
+        // /gone was the single-step target: it is pruned and the jump lands
+        // on the next existing entry behind it, exactly like a guarded step.
+        assert_eq!(
+            h.guarded_jump_back(0, |p: &Path| !p.ends_with("gone")),
+            GuardedStep::Moved(PathBuf::from("/a"))
+        );
+        assert_eq!(h.current().unwrap(), Path::new("/a"));
+    }
+
+    #[test]
+    fn guarded_jump_reports_stale_when_every_candidate_is_gone() {
+        let mut h = hist(&["/a", "/b"]);
+        // Nothing exists any more: every candidate is pruned and the last
+        // one is reported, current untouched.
+        assert_eq!(
+            h.guarded_jump_back(0, |_| false),
+            GuardedStep::Stale(PathBuf::from("/a"))
+        );
+        assert_eq!(h.current().unwrap(), Path::new("/b"));
+    }
+
+    #[test]
+    fn guarded_jump_past_the_existing_entries_is_inert() {
+        let mut h = hist(&["/a", "/b"]);
+        assert_eq!(
+            h.guarded_jump_back(5, |p: &Path| !p.ends_with("gone")),
+            GuardedStep::Empty
+        );
+        assert_eq!(h.current().unwrap(), Path::new("/b"));
     }
 
     #[test]

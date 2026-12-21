@@ -2127,13 +2127,121 @@ impl Files {
                     .text_size(px(16.))
                     .tooltip(tooltip(tip(label, action)));
                 bar = bar.child(if enabled {
-                    control
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .child(glyph)
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.command(cmd, current.clone(), w, cx)
-                        }))
+                    // #283: Back/Forward mount the history-menu triggers —
+                    // right-click, ⌃-click, and a 350 ms press-and-hold open
+                    // the native menu anchored beneath the arrow, a short
+                    // click still steps once. Up keeps the plain on_click.
+                    let history_arrow = match cmd {
+                        Back => Some(omni_core::nav_gesture::NavArrow::Back),
+                        Forward => Some(omni_core::nav_gesture::NavArrow::Forward),
+                        _ => None,
+                    };
+                    let control = control.cursor_pointer().hover(move |s| s.bg(hover));
+                    match history_arrow {
+                        Some(arrow) => {
+                            let arrow_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> =
+                                std::rc::Rc::new(std::cell::Cell::new(Bounds::new(
+                                    Point::default(),
+                                    Size::default(),
+                                )));
+                            let trigger =
+                                |bounds: Bounds<Pixels>| omni_core::pane_menu::TriggerRect {
+                                    x: bounds.origin.x.to_f64(),
+                                    y: bounds.origin.y.to_f64(),
+                                    width: bounds.size.width.to_f64(),
+                                    height: bounds.size.height.to_f64(),
+                                };
+                            let down_bounds = arrow_bounds.clone();
+                            let right_bounds = arrow_bounds.clone();
+                            let ctrl_bounds = arrow_bounds.clone();
+                            control
+                                .relative()
+                                .child(
+                                    canvas(
+                                        {
+                                            let arrow_bounds = arrow_bounds.clone();
+                                            move |bounds, _, _| arrow_bounds.set(bounds)
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .child(glyph)
+                                // #283: the hold starts on mouse-down, not
+                                // click, so the 350 ms timer runs while the
+                                // button is physically held.
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                                        let pointer_mods = PointerModifiers {
+                                            control: e.modifiers.control,
+                                            shift: e.modifiers.shift,
+                                            alt: e.modifiers.alt,
+                                            platform: e.modifiers.platform,
+                                        };
+                                        if classify_secondary_click(
+                                            PointerButton::Left,
+                                            pointer_mods,
+                                        ) == SecondaryClick::Yes
+                                        {
+                                            this.nav_gesture.secondary_click();
+                                            this.open_history_menu(
+                                                arrow,
+                                                trigger(ctrl_bounds.get()),
+                                                w,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                            return;
+                                        }
+                                        this.nav_press(arrow, trigger(down_bounds.get()), w, cx);
+                                    }),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.nav_release(arrow, w, cx)
+                                    }),
+                                )
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        // Released elsewhere: cancel rather
+                                        // than step; the #281 machine drops
+                                        // menu-consumed holds silently.
+                                        this.nav_gesture.cancel();
+                                    }),
+                                )
+                                // Right-click opens the history menu directly.
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.nav_gesture.secondary_click();
+                                        this.open_history_menu(
+                                            arrow,
+                                            trigger(right_bounds.get()),
+                                            w,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                // Pointer leaving cancels any in-flight hold.
+                                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                                    if !*over {
+                                        this.nav_gesture.cancel();
+                                    }
+                                }))
+                        }
+                        None => {
+                            control
+                                .child(glyph)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.command(cmd, current.clone(), w, cx)
+                                }))
+                        }
+                    }
                 } else {
                     control.cursor_default().opacity(0.35).child(glyph)
                 });
