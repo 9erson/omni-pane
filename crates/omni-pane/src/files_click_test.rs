@@ -83,11 +83,21 @@ fn files_window(
     directory: Option<PathBuf>,
     cx: &mut TestAppContext,
 ) -> (gpui::WindowHandle<Root>, Entity<files::Files>) {
-    let slot: Rc<RefCell<Option<Entity<files::Files>>>> = Rc::default();
-    let slot2 = slot.clone();
+    // Redirect both persisted stores (favorites + explorer state) to a
+    // throwaway file so tests never read or write real user data, and so
+    // the listing never grows with accumulated favorites across runs.
+    let state_file = std::env::temp_dir().join(format!(
+        "omni-rowclick-state-{}-{:?}.json",
+        std::process::id(),
+        std::thread::current().id(),
+    ));
+    let _ = std::fs::remove_file(&state_file);
     cx.update(|cx| {
         gpui_component::init(cx);
+        files::set_test_state_file(state_file);
     });
+    let slot: Rc<RefCell<Option<Entity<files::Files>>>> = Rc::default();
+    let slot2 = slot.clone();
     let window = cx.add_window(move |window, cx| {
         let files = cx.new(|cx| files::Files::new(roots, directory, window, cx));
         let rec = recorder.clone();
@@ -155,11 +165,12 @@ fn selected(files: &Entity<files::Files>, cx: &TestAppContext) -> Option<PathBuf
 }
 
 // Directory-tab geometry (probed): toolbar + column header put the first
-// content row (here `sub`) centered near y=68; rows are 24px tall, so the
+// content row (`sub`) centered near y=68; rows are 24px tall, so the
 // second row (`note.txt`) centers near y=92.
 const DIR_ROW_X: f32 = 30.0;
 const DIR_FOLDER_Y: f32 = 68.0;
 const DIR_FILE_Y: f32 = 92.0;
+
 // Sidebar tree geometry (probed): rows are 24px tall starting at y≈44.
 // #269: the tree leads with the Favorites group rows, so tree row Y is
 // resolved from the live listing instead of a fixed offset — the favorites
@@ -255,6 +266,7 @@ fn directory_tab_modifier_double_click_does_not_navigate(cx: &mut TestAppContext
         Some(root.clone()),
         cx,
     );
+    let sub = root.join("sub");
     click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 1, true);
     click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 2, true);
     assert_eq!(
@@ -306,6 +318,7 @@ fn directory_tab_file_double_click_opens_permanently_exactly_once(cx: &mut TestA
 #[gpui::test]
 fn directory_tab_modifier_double_click_does_not_open_file(cx: &mut TestAppContext) {
     let root = temp_tree("tab-file-mod");
+    let file = root.join("note.txt");
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files) = files_window(rec.clone(), vec![root.clone()], Some(root.clone()), cx);
     click(&window, cx, DIR_ROW_X, DIR_FILE_Y, 1, true);
@@ -445,17 +458,14 @@ fn sidebar_tree_double_click_already_expanded_folder_keeps_expanded_and_navigate
 }
 
 #[gpui::test]
-fn sidebar_tree_return_on_selected_folder_expands_and_navigates_like_double_click(
-    cx: &mut TestAppContext,
-) {
+fn sidebar_tree_return_on_selected_folder_toggles_expansion_only(cx: &mut TestAppContext) {
     let root = temp_tree("tree-return");
     let sub = root.join("sub");
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
-    // Expand the collapsed root, select the nested folder, then press Return.
-    let root_y = tree_row_y(&files, cx, &root);
-    double_click(&window, cx, TREE_ROW_X, root_y);
-    let y = tree_row_y(&files, cx, &sub);
+    // Select the collapsed root row, then press Return (#229): it toggles
+    // expansion without opening a tab.
+    let y = tree_row_y(&files, cx, &root);
     click(&window, cx, TREE_ROW_X, y, 1, false);
     let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
     vtc.simulate_event(gpui::KeyDownEvent {
@@ -463,13 +473,109 @@ fn sidebar_tree_return_on_selected_folder_expands_and_navigates_like_double_clic
         is_held: false,
     });
     cx.run_until_parked();
+    assert!(
+        visible(&files, cx, &sub),
+        "first Return must expand the selected tree folder"
+    );
+    assert!(
+        rec.borrow().navigates.is_empty() && rec.borrow().navigated.is_empty(),
+        "Return on a tree folder must not navigate or open a tab"
+    );
+    assert_eq!(rec.borrow().opens, vec![]);
+    vtc.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        is_held: false,
+    });
+    cx.run_until_parked();
+    assert!(
+        !visible(&files, cx, &sub),
+        "second Return must collapse the selected tree folder"
+    );
+    assert!(
+        rec.borrow().navigates.is_empty() && rec.borrow().navigated.is_empty(),
+        "toggling must never navigate or open a tab"
+    );
+    assert_eq!(rec.borrow().opens, vec![]);
+}
+
+#[gpui::test]
+fn sidebar_tree_modifier_double_click_selects_without_expanding_or_navigating(
+    cx: &mut TestAppContext,
+) {
+    let root = temp_tree("tree-mod-double");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    let y = tree_row_y(&files, cx, &root);
+    click(&window, cx, TREE_ROW_X, y, 1, true);
+    click(&window, cx, TREE_ROW_X, y, 2, true);
+    assert_eq!(
+        selected(&files, cx),
+        Some(root.clone()),
+        "a modifier double-click must still select the row"
+    );
+    assert!(
+        !visible(&files, cx, &sub),
+        "Command must suppress tree-folder expansion"
+    );
+    assert!(
+        rec.borrow().navigates.is_empty(),
+        "Command must suppress tree-folder navigation"
+    );
+    assert_eq!(rec.borrow().opens, vec![]);
+}
+
+#[gpui::test]
+fn favorites_folder_double_click_expands_and_navigates(cx: &mut TestAppContext) {
+    let root = temp_tree("tree-fav-double");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    // Favorite `sub` via the hover-reveal star, then collapse the root so
+    // the only visible `sub` row lives in the Favorites section.
+    let root_y = tree_row_y(&files, cx, &root);
+    click(&window, cx, TREE_CHEVRON_X, root_y, 1, false);
+    let sub_y = tree_row_y(&files, cx, &sub);
+    click(&window, cx, TREE_STAR_X, sub_y, 1, false);
+    assert!(cx.update(|cx| files.read(cx).is_favorite(&sub)));
+    click(&window, cx, TREE_CHEVRON_X, root_y, 1, false);
+    // Double-click the Favorites-section row: it must expand the tree
+    // entry and navigate exactly once, like any tree folder row.
+    let fav_y = tree_row_y(&files, cx, &sub);
+    double_click(&window, cx, TREE_ROW_X, fav_y);
     assert_eq!(
         rec.borrow().nav_count(&sub),
         1,
-        "Return on a selected tree folder must navigate exactly once"
+        "a Favorites-section folder double-click must navigate exactly once"
     );
-    assert!(visible(&files, cx, &sub), "the folder must stay expanded");
     assert_eq!(rec.borrow().opens, vec![]);
+}
+
+#[gpui::test]
+fn directory_tab_back_after_drill_in_returns_to_prior_folder(cx: &mut TestAppContext) {
+    let root = temp_tree("tab-back");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], Some(root.clone()), cx);
+    double_click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y);
+    assert_eq!(directory(&files, cx), Some(sub.clone()));
+    assert_eq!(
+        rec.borrow().navigated,
+        vec![sub.clone()],
+        "a drill-in must be recorded as a Navigated visit"
+    );
+    // ⌘[ goes back through the shared history model.
+    let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
+    vtc.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("cmd-[").unwrap(),
+        is_held: false,
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        directory(&files, cx),
+        Some(root.clone()),
+        "Back must return to the prior folder"
+    );
 }
 
 #[gpui::test]

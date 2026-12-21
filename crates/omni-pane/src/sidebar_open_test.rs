@@ -274,3 +274,41 @@ fn ordinary_open_still_reveals_and_focuses(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn sidebar_tree_folder_navigation_reuses_tab_and_records_recent(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    show_explorer(&f, cx);
+    // A folder inside the seeded sidebar root: the double-click ExpandNavigateTree
+    // outcome emits Navigate, which the workspace routes through navigate_explorer.
+    let sub = f.a.parent().unwrap().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let sub = sub.canonicalize().unwrap();
+
+    emit_sidebar(&f, FileEvent::Navigate(sub.clone()), cx);
+    assert_eq!(
+        open_tabs(&f, cx),
+        vec![(sub.clone(), false)],
+        "a tree folder navigation must open one directory tab (replacing the scratch)"
+    );
+    assert!(
+        f.window
+            .update(cx, |_, _, cx| f
+                .workspace
+                .read(cx)
+                .state
+                .recents()
+                .contains(&sub))
+            .unwrap(),
+        "the navigated folder must be recorded in recents"
+    );
+
+    // A second navigation to the same folder reuses the directory tab
+    // instead of duplicating it.
+    emit_sidebar(&f, FileEvent::Navigate(sub.clone()), cx);
+    assert_eq!(
+        open_tabs(&f, cx),
+        vec![(sub.clone(), false)],
+        "repeat navigation must reuse the directory tab"
+    );
+}

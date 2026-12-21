@@ -425,17 +425,11 @@ impl Files {
                 "enter" | "down" | "right" => {
                     if row.folder && self.history.current().is_some() {
                         self.navigate(row.path, cx)
-                    } else if row.folder
-                        && self.history.current().is_none()
-                        && !k.modifiers.platform
-                    {
-                        // #260: Return on a selected sidebar-tree folder
-                        // mirrors the double-click exactly — expand (refresh
-                        // only if newly expanded) then request navigation.
-                        if self.expanded.insert(row.path.clone()) {
-                            self.refresh(cx);
-                        }
-                        cx.emit(FileEvent::Navigate(row.path.clone()));
+                    } else if row.folder && self.history.current().is_none() {
+                        // #229/#260: Return on a selected sidebar-tree folder
+                        // toggles its expansion state only; it does not open a
+                        // tab (⌘Return via ⌘Down still navigates, above).
+                        self.toggle(row.path, cx)
                     } else if self.history.current().is_none() {
                         // #228: sidebar Enter opens permanently through the
                         // non-focus-stealing seam.

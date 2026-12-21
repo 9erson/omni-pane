@@ -222,7 +222,9 @@ mod tests {
             row_click_outcome(DirectoryTab, File, ClickComplete, 2, RowModifiers::none()),
             RowClickOutcome::None
         );
-        // Triple-click on a file also resolves to a single open.
+        // Triple-click on a file fires OpenPermanent on every mouse-down
+        // with count >= 2; the events converge to one tab because each open
+        // activates the already-open tab rather than duplicating it.
         assert_eq!(
             row_click_outcome(DirectoryTab, File, MouseDown, 3, RowModifiers::none()),
             RowClickOutcome::OpenPermanent

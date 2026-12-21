@@ -74,6 +74,12 @@ fn home() -> PathBuf {
 }
 use crate::name;
 fn pins_file() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_STATE_FILE.with(|slot| slot.borrow().clone()) {
+        // Tests redirect both persisted stores so they never read or write
+        // the real user favorites.
+        return p;
+    }
     home().join("Library/Application Support/Omni Pane/favorites.json")
 }
 /// Windowed tests redirect the store to a temp file so they never read or
