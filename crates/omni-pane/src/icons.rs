@@ -45,6 +45,57 @@ pub enum IconKey {
     Extension(String),
     /// Extensionless file; no empty-string key ever exists.
     GenericFile,
+    /// Extensionless regular file whose directory-tab row carries a specific
+    /// content-sniffed Kind label (#264); resolved by the canonical
+    /// [`sniffed_kind_uttype`] table. Sidebar-tree rows (which never sniff)
+    /// and "File"/"Folder" rows never land here.
+    SniffedKind(String),
+}
+
+/// Canonical sniffed Kind label → UTType identifier (pure, GPUI-free).
+/// Total: any unrecognized label falls back to `public.data`.
+pub fn sniffed_kind_uttype(kind: &str) -> &'static str {
+    match kind {
+        "PDF" => "com.adobe.pdf",
+        "DOCX" => "org.openxmlformats.wordprocessingml.document",
+        "XLSX" => "org.openxmlformats.spreadsheetml.sheet",
+        "XLS" => "com.microsoft.excel.xls",
+        "ZIP" => "public.zip-archive",
+        "GZIP" => "org.gnu.gnu-zip-archive",
+        "TAR" => "public.tar-archive",
+        "7Z" => "org.7z.7z-archive",
+        "RAR" => "com.rarlab.rar-archive",
+        "PNG" => "public.png",
+        "JPEG" => "public.jpeg",
+        "GIF" => "com.compuserve.gif",
+        "WebP" => "public.webp",
+        "BMP" => "com.microsoft.bmp",
+        "TIFF" => "public.tiff",
+        "Image" => "public.image",
+        "MP3" => "public.mp3",
+        "WAV" => "com.microsoft.waveform-audio",
+        "FLAC" => "org.xiph.flac",
+        "OGG" => "org.xiph.ogg",
+        "OPUS" => "org.xiph.opus",
+        "M4A" => "public.mpeg-4-audio",
+        "AAC" => "public.aac-audio",
+        "Audio" => "public.audio",
+        "Video" => "public.movie",
+        "Script" => "public.shell-script",
+        "Text" => "public.plain-text",
+        "Executable" => "public.unix-executable",
+        // No system UTType exists for WebAssembly yet; generic data is the
+        // honest fallback, same as unknown labels below.
+        // No system UTType exists for WebAssembly yet; generic data is the
+        // honest fallback, same as unknown labels below.
+        _ => "public.data",
+    }
+}
+
+/// True when `kind` is a specific sniffed label (anything non-empty other
+/// than the generic "File"/"Folder" placeholders).
+fn is_specific_kind(kind: &str) -> bool {
+    !kind.is_empty() && kind != "File" && kind != "Folder"
 }
 
 /// A compact RGBA8 bitmap ready for GPUI conversion.
@@ -76,10 +127,13 @@ pub fn home_dir() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Classify `path` into its typed icon key. `home` is the raw home dir;
-/// the canonicalized form is matched too so both spellings classify as
-/// the same special folder when they differ.
-pub fn icon_key(path: &Path, is_folder: bool, home: &Path) -> IconKey {
+/// Classify `path` into its typed icon key. `kind` is the row's Kind label:
+/// for extensionless regular files a specific sniffed label (#264) selects
+/// [`IconKey::SniffedKind`], while "File"/empty rows — and all sidebar-tree
+/// rows, which never sniff — stay [`IconKey::GenericFile`]. `home` is the raw
+/// home dir; the canonicalized form is matched too so both spellings classify
+/// as the same special folder when they differ.
+pub fn icon_key(path: &Path, is_folder: bool, kind: &str, home: &Path) -> IconKey {
     let name = path
         .extension()
         .and_then(|s| s.to_str())
@@ -95,6 +149,7 @@ pub fn icon_key(path: &Path, is_folder: bool, home: &Path) -> IconKey {
     }
     match name {
         Some(ext) if !ext.is_empty() => IconKey::Extension(ext),
+        _ if is_specific_kind(kind) => IconKey::SniffedKind(kind.to_owned()),
         _ => IconKey::GenericFile,
     }
 }
@@ -225,6 +280,18 @@ mod native {
                     let data = data_type()?;
                     workspace.iconForContentType(&data)
                 }
+                IconKey::SniffedKind(kind) => {
+                    let id = super::sniffed_kind_uttype(kind);
+                    match UTType::typeWithIdentifier(&NSString::from_str(id)) {
+                        Some(t) => workspace.iconForContentType(&t),
+                        // The table only emits system identifiers, but an
+                        // unknown future entry falls back to plain data.
+                        None => {
+                            let data = data_type()?;
+                            workspace.iconForContentType(&data)
+                        }
+                    }
+                }
             };
             rasterize(&icon)
         }
@@ -300,22 +367,22 @@ mod tests {
         for name in ["Desktop", "Documents", "Downloads", "Movies", "Public"] {
             let nested = PathBuf::from("/tmp/whatever").join(&h).join(name);
             assert_eq!(
-                icon_key(&nested, true, &h),
+                icon_key(&nested, true, "", &h),
                 IconKey::ExactPath(nested),
                 "{name}"
             );
         }
-        assert_eq!(icon_key(&h, true, &h), IconKey::ExactPath(h.clone()));
+        assert_eq!(icon_key(&h, true, "", &h), IconKey::ExactPath(h.clone()));
         assert_eq!(
-            icon_key(Path::new("/Applications"), true, &h),
+            icon_key(Path::new("/Applications"), true, "", &h),
             IconKey::ExactPath(PathBuf::from("/Applications"))
         );
         assert_eq!(
-            icon_key(Path::new("/Library"), true, &h),
+            icon_key(Path::new("/Library"), true, "", &h),
             IconKey::ExactPath(PathBuf::from("/Library"))
         );
         assert_eq!(
-            icon_key(Path::new("/"), true, &h),
+            icon_key(Path::new("/"), true, "", &h),
             IconKey::ExactPath(PathBuf::from("/"))
         );
     }
@@ -328,15 +395,15 @@ mod tests {
         let h = home();
         let canon = h.canonicalize().unwrap_or_else(|_| h.clone());
         assert_eq!(
-            icon_key(&canon.join("Desktop"), true, &h),
-            icon_key(&h.join("Desktop"), true, &h)
+            icon_key(&canon.join("Desktop"), true, "", &h),
+            icon_key(&h.join("Desktop"), true, "", &h)
         );
     }
 
     #[test]
     fn regular_folders_classify_as_generic() {
         assert_eq!(
-            icon_key(Path::new("/tmp/some/project"), true, &home()),
+            icon_key(Path::new("/tmp/some/project"), true, "", &home()),
             IconKey::GenericFolder
         );
     }
@@ -344,11 +411,11 @@ mod tests {
     #[test]
     fn app_bundles_classify_as_exact_path_case_insensitively() {
         assert_eq!(
-            icon_key(Path::new("/Applications/Safari.APP"), true, &home()),
+            icon_key(Path::new("/Applications/Safari.APP"), true, "", &home()),
             IconKey::ExactPath(PathBuf::from("/Applications/Safari.APP"))
         );
         assert_eq!(
-            icon_key(Path::new("/tmp/Tool.app"), false, &home()),
+            icon_key(Path::new("/tmp/Tool.app"), false, "", &home()),
             IconKey::ExactPath(PathBuf::from("/tmp/Tool.app"))
         );
     }
@@ -356,11 +423,11 @@ mod tests {
     #[test]
     fn extensions_normalize_case_and_share_one_key() {
         assert_eq!(
-            icon_key(Path::new("/tmp/a.PDF"), false, &home()),
-            icon_key(Path::new("/tmp/other.pdf"), false, &home())
+            icon_key(Path::new("/tmp/a.PDF"), false, "", &home()),
+            icon_key(Path::new("/tmp/other.pdf"), false, "", &home())
         );
         assert_eq!(
-            icon_key(Path::new("/tmp/a.PDF"), false, &home()),
+            icon_key(Path::new("/tmp/a.PDF"), false, "", &home()),
             IconKey::Extension("pdf".into())
         );
     }
@@ -368,9 +435,68 @@ mod tests {
     #[test]
     fn extensionless_files_classify_as_generic_file() {
         assert_eq!(
-            icon_key(Path::new("/tmp/Makefile"), false, &home()),
+            icon_key(Path::new("/tmp/Makefile"), false, "File", &home()),
             IconKey::GenericFile
         );
+    }
+
+    #[test]
+    fn sniffed_kinds_classify_per_table_and_fall_back_to_data() {
+        for kind in [
+            "PDF",
+            "DOCX",
+            "XLSX",
+            "XLS",
+            "ZIP",
+            "GZIP",
+            "TAR",
+            "7Z",
+            "RAR",
+            "PNG",
+            "JPEG",
+            "GIF",
+            "WebP",
+            "BMP",
+            "TIFF",
+            "Image",
+            "MP3",
+            "WAV",
+            "FLAC",
+            "OGG",
+            "OPUS",
+            "M4A",
+            "AAC",
+            "Audio",
+            "Video",
+            "Script",
+            "Text",
+            "Executable",
+            "WASM",
+        ] {
+            let key = icon_key(Path::new("/tmp/extensionless"), false, kind, &home());
+            assert_eq!(key, IconKey::SniffedKind(kind.into()), "{kind}");
+            assert!(!sniffed_kind_uttype(kind).is_empty(), "{kind} maps");
+        }
+        assert_eq!(sniffed_kind_uttype("PDF"), "com.adobe.pdf");
+        assert_eq!(sniffed_kind_uttype("ZIP"), "public.zip-archive");
+        assert_eq!(sniffed_kind_uttype("Script"), "public.shell-script");
+        assert_eq!(sniffed_kind_uttype("Video"), "public.movie");
+        // Unknown labels fall back to generic data.
+        assert_eq!(sniffed_kind_uttype("Mystery"), "public.data");
+    }
+
+    #[test]
+    fn generic_and_tree_rows_stay_generic_file() {
+        // "File" (unsniffed budget overflow), empty, and "Folder" labels
+        // never produce a SniffedKind key — including sidebar-tree rows,
+        // which only ever carry those two labels.
+        for kind in ["File", "", "Folder"] {
+            assert_eq!(
+                icon_key(Path::new("/tmp/extensionless"), false, kind, &home()),
+                IconKey::GenericFile,
+                "kind={kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -451,6 +577,7 @@ mod tests {
                 IconKey::Extension(_) => self.color + 1,
                 IconKey::GenericFile => self.color + 2,
                 IconKey::ExactPath(_) => self.color + 3,
+                IconKey::SniffedKind(_) => self.color + 4,
             };
             Some(IconBitmap {
                 width: n as u32,
@@ -521,6 +648,32 @@ mod tests {
                 // distinctness check cannot run; generic still must resolve.
                 (None, Some(_)) => {}
                 (other, _) => panic!("unexpected resolution results: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn smoke_sniffed_kinds_yield_32x32_bitmaps_and_differ() {
+            let source = NativeIconSource;
+            let generic = source.resolve(&IconKey::GenericFile).expect("generic file");
+            let mut kinds = [
+                ("PDF", None),
+                ("ZIP", None),
+                ("Script", None),
+                ("Video", None),
+            ];
+            for (kind, slot) in kinds.iter_mut() {
+                let key = IconKey::SniffedKind((*kind).into());
+                let bitmap = settled(source.resolve(&key), kind);
+                compact(&bitmap);
+                *slot = Some(bitmap);
+            }
+            distinct(kinds[0].1.as_ref().unwrap(), &generic, "PDF vs generic");
+            for w in kinds.windows(2) {
+                distinct(
+                    w[0].1.as_ref().unwrap(),
+                    w[1].1.as_ref().unwrap(),
+                    "sniffed kinds",
+                );
             }
         }
 
