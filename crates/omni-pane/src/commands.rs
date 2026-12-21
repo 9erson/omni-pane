@@ -63,6 +63,17 @@ pub(super) enum Command {
     ConvertTimestamp,
     Close,
     Pin,
+    /// #288 per-tab context menu: pin/unpin the baked-in target tab without
+    /// changing pane or tab selection.
+    PinTab(Id),
+    /// #288: open the inline rename editor on the baked-in target tab.
+    RenameTab(Id),
+    /// #288: close the baked-in target tab (context-menu Close).
+    CloseTab(Id),
+    /// #288: close every unpinned tab except the baked-in target tab.
+    CloseOthers(Id),
+    /// #288: close every unpinned tab to the right of the baked-in target.
+    CloseTabsToRight(Id),
     /// Window-scoped Zen focus toggle (render-time collapse).
     Zen,
     Explorer,
@@ -667,6 +678,50 @@ impl Workspace {
                 }
             }
             Command::Close => self.close(self.state.current(), w, cx),
+            // #288 per-tab context-menu payloads: act on the baked-in target
+            // tab, never on (and never changing) the pane's selection.
+            Command::PinTab(id) => {
+                if self.state.tab(id).is_some() {
+                    self.state.toggle_pin(id);
+                    self.sort_pins();
+                    self.changed(cx);
+                }
+            }
+            Command::RenameTab(id) => {
+                if let Some(path) = self.path(id).cloned() {
+                    self.start_inline_rename(crate::RenameTarget::Tab(id), path, w, cx);
+                }
+            }
+            Command::CloseTab(id) => self.close(id, w, cx),
+            Command::CloseOthers(clicked) | Command::CloseTabsToRight(clicked) => {
+                let pane_tabs: Vec<Id> = match self
+                    .state
+                    .layout()
+                    .panes()
+                    .iter()
+                    .find(|pane| pane.tabs.contains(&clicked))
+                {
+                    Some(pane) => pane.tabs.clone(),
+                    None => return,
+                };
+                let targets = match cmd {
+                    Command::CloseOthers(_) => {
+                        crate::tab_menu::close_others_targets(&pane_tabs, clicked, |id| {
+                            self.state.tabs()[&id].pinned
+                        })
+                    }
+                    _ => crate::tab_menu::close_right_targets(&pane_tabs, clicked, |id| {
+                        self.state.tabs()[&id].pinned
+                    }),
+                };
+                // Each close runs through the ordinary protected path, so
+                // dirty buffers and busy terminals prompt per tab.
+                for id in targets {
+                    if self.state.tab(id).is_some() {
+                        self.close(id, w, cx);
+                    }
+                }
+            }
             Command::Save => self.save(self.state.current(), false, false, w, cx),
             // OS-integrated Edit verbs: forward to the focused element so the
             // standard editor edit actions handle them exactly as their
@@ -870,18 +925,20 @@ impl Workspace {
                 }
             }
             Command::OpenWith => {
-                // #323: exactly one existing file target must resolve; it
-                // opens the native macOS application picker directly and
-                // launches the chosen bundle with the file. Canceling is
-                // a silent no-op that restores workspace focus; a failed
-                // launch reports a transient toast. Launching goes through
-                // the workspace multi-URL API (fallback `open -a`) and
-                // never alters default file associations.
+                // #323/#336: every resolved target must be an existing
+                // regular file (the #332 gate); all of them open together
+                // in the chosen application as one handoff. The command
+                // opens the native macOS application picker directly.
+                // Canceling is a silent no-op that restores workspace
+                // focus; a failed launch reports a transient toast.
+                // Launching goes through the workspace multi-URL API
+                // (fallback `open -a`) and never alters default file
+                // associations.
                 let targets = self.resolve_file_targets(w, cx);
                 if !crate::file_target::file_target_applies(&targets) {
                     return;
                 }
-                let files = vec![targets[0].path.clone()];
+                let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
                 #[cfg(target_os = "macos")]
                 {
                     match crate::open_with::pick_and_launch(&files) {
@@ -901,18 +958,19 @@ impl Workspace {
                 }
             }
             Command::OpenWithApp(index) => {
-                // #325: launch the single resolved file target with the
+                // #325/#336: launch every resolved target — each an
+                // existing regular file per the #332 gate — with the
                 // application chosen from the native File menu's Open With
-                // submenu. The file is re-resolved at dispatch (never the
-                // stale one captured at menu build) and the launch goes
-                // through the same workspace handoff as the picker, never
-                // altering default file associations. Failure is reported,
-                // never silent.
+                // submenu. The targets are re-resolved at dispatch (never
+                // the stale ones captured at menu build) and the launch
+                // goes through the same workspace multi-URL handoff as the
+                // picker, never altering default file associations.
+                // Failure is reported, never silent.
                 let targets = self.resolve_file_targets(w, cx);
                 if !crate::file_target::file_target_applies(&targets) {
                     return;
                 }
-                let files = vec![targets[0].path.clone()];
+                let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
                 #[cfg(target_os = "macos")]
                 {
                     // The bundle comes from the same cached rows the menu

@@ -15,7 +15,7 @@ use gpui::{
 use gpui_component::{ActiveTheme, Icon, IconName, button::Button, tooltip::Tooltip};
 use omni_core::pane_menu::{MenuDescriptor, TriggerRect};
 use omni_core::{Id, Layout, Pane, Resource};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// The GPUI window's underlying NSView, used to reach the host `NSWindow`
@@ -65,9 +65,9 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// spelled into the title (#253) — the pin affordance is a dedicated
-    /// right-edge button instead of a leading `● ` prefix.
     /// Tab label: the plain title. Dirty state is never spelled into the
+    /// title (#286) — it lives in the fixed right-edge close slot; pinned
+    /// state is likewise a dedicated button, not a `● ` prefix (#253).
     fn tab_label(title: &str) -> String {
         title.to_string()
     }
@@ -118,6 +118,11 @@ impl Workspace {
                 .into_any_element()
             }
         };
+        // #288: each tab's live bounds, captured at paint time so the
+        // right-click targeting rule resolves the tab under the pointer
+        // from fresh strip geometry even after scrolling or re-layout.
+        let tab_rect_cells: Rc<RefCell<Vec<(Id, Rc<Cell<Bounds<Pixels>>>)>>> =
+            Rc::new(RefCell::new(Vec::new()));
         let mut tabs = Vec::with_capacity(pane.tabs.len() + usize::from(gap_slot.is_some()));
         for (ix, &id) in pane.tabs.iter().enumerate() {
             if gap_slot == Some(ix) {
@@ -136,6 +141,14 @@ impl Workspace {
             let pin_label =
                 crate::pane_menu::lifecycle_label(&Command::Pin, Some(&self.state.tabs()[&id]))
                     .unwrap_or("Pin Tab");
+            // Paint-time bounds capture for this tab's targeting rect (#288).
+            let tab_bounds: Rc<Cell<Bounds<Pixels>>> =
+                Rc::new(Cell::new(Bounds::new(Point::default(), Size::default())));
+            tab_rect_cells.borrow_mut().push((id, tab_bounds.clone()));
+            let bounds_capture = {
+                let tab_bounds = tab_bounds.clone();
+                canvas(move |bounds, _, _| tab_bounds.set(bounds), |_, _, _, _| {})
+            };
             let tab = div()
                 .id(("tab", id))
                 .h(px(30.))
@@ -158,6 +171,9 @@ impl Workspace {
                         .border_color(cx.theme().border)
                 })
                 .when(is_source, |d| d.opacity(0.35))
+                // #288: paint-only overlay recording this tab's live bounds
+                // for the right-click targeting rule (never intercepts input).
+                .child(bounds_capture.absolute().inset_0())
                 .child(Icon::new(icon.clone()).size(px(14.)))
                 .child(if let Some(input) = editing_tab {
                     div()
@@ -266,7 +282,17 @@ impl Workspace {
                                     }),
                             )
                         })
-                        .child("×")
+                        .child(
+                            div()
+                                .absolute()
+                                .flex()
+                                .justify_center()
+                                .invisible()
+                                .when(dragging_tab.is_none(), |d| {
+                                    d.group_hover("tab", |d| d.visible())
+                                })
+                                .child("×"),
+                        )
                         .tooltip(move |window, cx| {
                             Tooltip::new(crate::tooltip::format_tooltip(
                                 "Close Tab",
@@ -1606,7 +1632,9 @@ impl Workspace {
 mod pin_button_tests {
     use super::Workspace;
 
-    /// dot survives. The pin affordance is the dedicated right-edge button.
+    /// Neither pinned state (#253) nor dirtiness (#286) is spelled into the
+    /// label: the title is clean text, and both affordances live in the
+    /// dedicated right-edge slot buttons.
     #[test]
     fn tab_label_is_clean_text_without_pinned_or_dirty_markers() {
         assert_eq!(Workspace::tab_label("Notes"), "Notes");
