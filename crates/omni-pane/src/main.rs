@@ -16,6 +16,8 @@ mod editor_token_test;
 mod explorer_focus_test;
 #[cfg(test)]
 mod favorites_expansion_test;
+#[cfg(test)]
+mod favorites_sync_test;
 mod file_target;
 mod file_watch;
 mod files;
@@ -61,6 +63,8 @@ mod sidebar_keyboard_test;
 mod sidebar_open_test;
 #[cfg(test)]
 mod tab_dispatch_test;
+#[cfg(test)]
+mod tab_gesture_test;
 mod tab_menu;
 #[cfg(test)]
 mod tab_toolbar_test;
