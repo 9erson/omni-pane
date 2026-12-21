@@ -29,6 +29,16 @@ use std::{
 #[derive(Clone, Debug)]
 pub enum FileEvent {
     Open(PathBuf, bool),
+    /// Sidebar tree preview (#228): open (or activate) as the single
+    /// preview tab without stealing Explorer keyboard focus and without
+    /// revealing the path in the tree. Distinct from a directory-tab
+    /// `Open`, which follows the ordinary open policies.
+    SidebarPreview(PathBuf),
+    /// Sidebar tree permanent open (#228): behaves like an ordinary
+    /// open (permanent tab) but keeps Explorer keyboard focus per its
+    /// focus policy and skips the reveal. Distinct from `Navigate`
+    /// (directory entry) and from a directory-tab `Open`.
+    SidebarOpen(PathBuf),
     /// Tree view: enter this folder in the active pane's directory tab.
     Navigate(PathBuf),
     /// A directory tab drilled into this subfolder — a user-initiated

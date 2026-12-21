@@ -35,6 +35,10 @@ struct Recorder {
     navigates: Vec<PathBuf>,
     /// Directory-tab drill-ins from `FileEvent::Navigated`.
     navigated: Vec<PathBuf>,
+    /// Sidebar-tree preview seam opens (#228).
+    sidebar_previews: Vec<PathBuf>,
+    /// Sidebar-tree permanent opens (#228).
+    sidebar_opens: Vec<PathBuf>,
 }
 
 impl Recorder {
@@ -43,6 +47,8 @@ impl Recorder {
             FileEvent::Open(p, preview) => self.opens.push((p.clone(), *preview)),
             FileEvent::Navigate(p) => self.navigates.push(p.clone()),
             FileEvent::Navigated(p) => self.navigated.push(p.clone()),
+            FileEvent::SidebarPreview(p) => self.sidebar_previews.push(p.clone()),
+            FileEvent::SidebarOpen(p) => self.sidebar_opens.push(p.clone()),
             _ => {}
         }
     }
@@ -355,11 +361,13 @@ fn sidebar_tree_file_single_click_previews_on_completion(cx: &mut TestAppContext
     let y = tree_row_y(&files, cx, &file);
     click(&window, cx, TREE_ROW_X, y, 1, false);
     assert_eq!(
-        rec.borrow().open_count(&file, true),
-        1,
+        rec.borrow().sidebar_previews,
+        vec![file.clone()],
         "tree file single click must preview exactly once on completion"
     );
+    assert_eq!(rec.borrow().open_count(&file, true), 0);
     assert_eq!(rec.borrow().open_count(&file, false), 0);
+    assert!(rec.borrow().sidebar_opens.is_empty());
     let _ = files;
 }
 

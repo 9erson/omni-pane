@@ -11,6 +11,32 @@ use gpui::{App, AppContext as _, Context, Entity, Focusable as _, PromptLevel, T
 use gpui_component::input::InputState;
 use omni_core::{Direction, Id, MediaState, Resource, Session, Tab};
 
+/// Focus policy for a path open (#228): what happens to keyboard focus
+/// once the opened tab becomes active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenFocusPolicy {
+    /// Leave keyboard focus where it is. Sidebar-originated opens (#228)
+    /// must not steal focus from the Explorer surface.
+    Unchanged,
+    /// Focus the opened tab only when its resource needs keyboard input
+    /// (the ordinary open policy).
+    Interactive,
+    /// Focus the opened tab unconditionally (explicit activation).
+    Always,
+}
+
+/// Reveal policy for a path open (#228): whether the Explorer sidebar
+/// reveals (expands ancestors of and selects) the opened path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenRevealPolicy {
+    /// Reveal the path in the sidebar tree when the Explorer is visible
+    /// and the path sits under one of its roots (ordinary opens).
+    Reveal,
+    /// Skip reveal and the accompanying refresh — sidebar-originated
+    /// opens (#228) leave the tree as the user arranged it.
+    Skip,
+}
+
 impl Workspace {
     pub(super) fn route_editor_history(
         &mut self,
@@ -128,6 +154,10 @@ impl Workspace {
             }
             match event {
                 FileEvent::Open(p, preview) => this.open_path(p.clone(), *preview, w, cx),
+                // #228: sidebar tree previews and permanent opens keep
+                // Explorer keyboard focus and skip the reveal/refresh.
+                FileEvent::SidebarPreview(p) => this.open_from_sidebar(p.clone(), true, w, cx),
+                FileEvent::SidebarOpen(p) => this.open_from_sidebar(p.clone(), false, w, cx),
                 FileEvent::Navigate(p) => this.navigate_explorer(p.clone(), w, cx),
                 FileEvent::Navigated(p) => this.state.record_recent(p),
                 FileEvent::Terminal(p) => this.add(Resource::Terminal(p.clone()), false, w, cx),
@@ -261,7 +291,7 @@ impl Workspace {
     }
 
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.focus_current_inner(true, w, cx);
+        self.focus_current_inner(OpenFocusPolicy::Always, OpenRevealPolicy::Reveal, w, cx);
     }
 
     pub(super) fn start_inline_rename(
@@ -370,16 +400,26 @@ impl Workspace {
     }
 
     pub(super) fn focus_current_if_interactive(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let should_focus = self
-            .state
-            .tab(self.state.current())
-            .is_some_and(|tab| tab.resource.needs_keyboard_input());
-        self.focus_current_inner(should_focus, w, cx);
+        self.focus_current_inner(
+            OpenFocusPolicy::Interactive,
+            OpenRevealPolicy::Reveal,
+            w,
+            cx,
+        );
     }
 
-    fn focus_current_inner(&mut self, move_focus: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn focus_current_inner(
+        &mut self,
+        focus: OpenFocusPolicy,
+        reveal: OpenRevealPolicy,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ensure_visible(w, cx);
-        if self.state.explorer()
+        // #228: sidebar-originated opens skip the reveal so the tree stays
+        // as the user arranged it (no refresh churn).
+        if reveal == OpenRevealPolicy::Reveal
+            && self.state.explorer()
             && let Some(path) = self.path(self.state.current()).cloned()
             && self
                 .explorer
@@ -390,7 +430,15 @@ impl Workspace {
         {
             self.explorer.update(cx, |e, cx| e.reveal(path, cx));
         }
-        if move_focus {
+        let should_focus = match focus {
+            OpenFocusPolicy::Unchanged => false,
+            OpenFocusPolicy::Interactive => self
+                .state
+                .tab(self.state.current())
+                .is_some_and(|tab| tab.resource.needs_keyboard_input()),
+            OpenFocusPolicy::Always => true,
+        };
+        if should_focus {
             let handle = self
                 .views
                 .get(&self.state.current())
@@ -402,14 +450,27 @@ impl Workspace {
     }
 
     pub(super) fn activate(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_inner(id, false, w, cx);
+        self.activate_with_policies(id, OpenFocusPolicy::Always, OpenRevealPolicy::Reveal, w, cx);
     }
 
     fn activate_implicit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_inner(id, true, w, cx);
+        self.activate_with_policies(
+            id,
+            OpenFocusPolicy::Interactive,
+            OpenRevealPolicy::Reveal,
+            w,
+            cx,
+        );
     }
 
-    fn activate_inner(&mut self, id: Id, implicit: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn activate_with_policies(
+        &mut self,
+        id: Id,
+        focus: OpenFocusPolicy,
+        reveal: OpenRevealPolicy,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // #309: activating another tab drops the ephemeral Get Info
         // override so the Inspector falls back to the now-active tab.
         self.inspected = None;
@@ -559,6 +620,27 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_with_policies(
+            resource,
+            preview,
+            OpenFocusPolicy::Interactive,
+            OpenRevealPolicy::Reveal,
+            w,
+            cx,
+        );
+    }
+
+    /// Tab insertion with the caller's focus and reveal policies (#228);
+    /// preview-replacement semantics stay in the model.
+    fn add_with_policies(
+        &mut self,
+        resource: Resource,
+        preview: bool,
+        focus: OpenFocusPolicy,
+        reveal: OpenRevealPolicy,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The model owns preview-replacement semantics; the shell applies
         // the verdict by dropping the replaced tab's view.
         let (_id, replaced) = self.state.append_to_active(resource, preview);
@@ -655,7 +737,38 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_path_with_recovery(path, preview, None, w, cx);
+        self.open_path_with_policies(
+            path,
+            preview,
+            OpenFocusPolicy::Interactive,
+            OpenRevealPolicy::Reveal,
+            None,
+            w,
+            cx,
+        );
+    }
+
+    /// Sidebar-originated open (#228): previews (preview tab replacement,
+    /// already-open activation) or opens permanently while keeping Explorer
+    /// keyboard focus unchanged and skipping the sidebar reveal/refresh.
+    /// Reuses the same canonicalization, already-open lookup, resource
+    /// classification and insertion path as an ordinary open.
+    pub(super) fn open_from_sidebar(
+        &mut self,
+        path: PathBuf,
+        preview: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_path_with_policies(
+            path,
+            preview,
+            OpenFocusPolicy::Unchanged,
+            OpenRevealPolicy::Skip,
+            None,
+            w,
+            cx,
+        );
     }
 
     /// `recovery` seeds the reopened editor's document with
@@ -665,6 +778,30 @@ impl Workspace {
         &mut self,
         path: PathBuf,
         preview: bool,
+        recovery: Option<(String, String)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_path_with_policies(
+            path,
+            preview,
+            OpenFocusPolicy::Interactive,
+            OpenRevealPolicy::Reveal,
+            recovery,
+            w,
+            cx,
+        );
+    }
+
+    /// The single path-open seam (#228): canonicalization, already-open
+    /// lookup, resource classification and insertion are shared; callers
+    /// pick the focus and reveal policies.
+    fn open_path_with_policies(
+        &mut self,
+        path: PathBuf,
+        preview: bool,
+        focus: OpenFocusPolicy,
+        reveal: OpenRevealPolicy,
         recovery: Option<(String, String)>,
         w: &mut Window,
         cx: &mut Context<Self>,

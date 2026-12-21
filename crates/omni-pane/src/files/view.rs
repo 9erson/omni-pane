@@ -97,7 +97,15 @@ impl Files {
                     input.focus(w, cx)
                 });
             }
-            Open => cx.emit(FileEvent::Open(p, false)),
+            // #228: a sidebar-originated open keeps Explorer focus and skips
+            // the reveal; directory tabs keep the ordinary open policies.
+            Open => {
+                if self.history.current().is_none() {
+                    cx.emit(FileEvent::SidebarOpen(p))
+                } else {
+                    cx.emit(FileEvent::Open(p, false))
+                }
+            }
             Terminal => cx.emit(FileEvent::Terminal(folder)),
             External | Finder | QuickLook => {
                 let mut command = std::process::Command::new(if cmd == QuickLook {
@@ -346,6 +354,7 @@ impl Files {
                     } else if self.history.current().is_none() {
                         // #228: sidebar Enter opens permanently through the
                         // non-focus-stealing seam.
+                        cx.emit(FileEvent::SidebarOpen(row.path.clone()))
                     } else {
                         cx.emit(FileEvent::Open(row.path, false))
                     }
@@ -694,7 +703,11 @@ impl Files {
                         // #228: sidebar double-clicks open permanently through
                         // the non-focus-stealing seam.
                         RowClickOutcome::OpenPermanent => {
-                            cx.emit(FileEvent::Open(target.clone(), false))
+                            if surface == RowSurface::SidebarTree {
+                                cx.emit(FileEvent::SidebarOpen(target.clone()))
+                            } else {
+                                cx.emit(FileEvent::Open(target.clone(), false))
+                            }
                         }
                         _ => {}
                     }
@@ -739,7 +752,13 @@ impl Files {
                     mods,
                 ) == RowClickOutcome::PreviewFile
                 {
-                    cx.emit(FileEvent::Open(completed.clone(), true))
+                    // #228: sidebar previews go through the non-focus-stealing
+                    // seam (single preview tab, focus kept, reveal skipped).
+                    if surface == RowSurface::SidebarTree {
+                        cx.emit(FileEvent::SidebarPreview(completed.clone()))
+                    } else {
+                        cx.emit(FileEvent::Open(completed.clone(), true))
+                    }
                 }
             }))
             // #304: right-click is a reliable secondary click: select + focus
@@ -1129,6 +1148,10 @@ impl Files {
                     } else {
                         self.navigate(p.to_owned(), cx)
                     }
+                } else if self.history.current().is_none() {
+                    // #228: sidebar menu Open goes through the
+                    // non-focus-stealing seam.
+                    cx.emit(FileEvent::SidebarOpen(p.to_owned()))
                 } else {
                     cx.emit(FileEvent::Open(p.to_owned(), false))
                 }

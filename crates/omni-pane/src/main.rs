@@ -42,6 +42,8 @@ mod pdf;
 mod settings_panel;
 mod shortcuts_sheet;
 #[cfg(test)]
+mod sidebar_open_test;
+#[cfg(test)]
 mod tab_dispatch_test;
 #[cfg(test)]
 mod tab_toolbar_test;
