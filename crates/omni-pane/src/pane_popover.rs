@@ -21,8 +21,12 @@ use crate::commands::Command;
 pub(crate) struct PaneMenuPopoverEntry {
     pub label: String,
     pub shortcut: Option<String>,
-    pub command: Command,
+    /// `None` for a non-dispatchable row (a separator divider).
+    pub command: Option<Command>,
     pub enabled: bool,
+    /// True for a descriptor separator row: rendered as a visual divider,
+    /// never clickable.
+    pub is_separator: bool,
 }
 
 impl PaneMenuPopoverEntry {
@@ -85,12 +89,26 @@ impl PaneMenuPopover {
         );
         Self {
             entries: descriptor
-                .items()
-                .map(|item| PaneMenuPopoverEntry {
-                    label: item.label.clone(),
-                    shortcut: item.shortcut.clone(),
-                    command: to_command(item.command),
-                    enabled: item.enabled,
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    omni_core::pane_menu::MenuEntry::Separator => Some(PaneMenuPopoverEntry {
+                        label: String::new(),
+                        shortcut: None,
+                        command: None,
+                        enabled: false,
+                        is_separator: true,
+                    }),
+                    omni_core::pane_menu::MenuEntry::Item(item) => Some(PaneMenuPopoverEntry {
+                        label: item.label.clone(),
+                        shortcut: item.shortcut.clone(),
+                        command: Some(to_command(item.command)),
+                        enabled: item.enabled,
+                        is_separator: false,
+                    }),
+                    // The popover presenter flattens submenus away (#324),
+                    // exactly as before; only separators are new.
+                    omni_core::pane_menu::MenuEntry::Submenu(_) => None,
                 })
                 .collect(),
             anchor: (anchor.x, anchor.y),
@@ -122,41 +140,55 @@ pub(crate) fn render_pane_menu_popover(
         .shadow_lg()
         .p_1()
         .occlude()
-        .children(popover.entries.iter().enumerate().map(|(ix, entry)| {
-            let command = entry.command;
-            div()
-                .id(("pane-menu-popover-item", ix))
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_size(px(12.))
-                // Disabled rows: greyed out, no hover affordance, no click
-                // handler — visible in their fixed position but unclickable.
-                .when(entry.interactable(), |d| {
-                    d.cursor_pointer().hover(|s| s.bg(theme.muted))
-                })
-                .when(!entry.interactable(), |d| d.opacity(0.4))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(entry.label.clone())
-                .when_some(entry.shortcut.clone(), |d, hint| {
-                    d.child(div().text_color(theme.muted_foreground).child(hint))
-                })
-                .when(entry.interactable(), |d| {
-                    d.on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _, w, cx| {
-                            this.pane_menu_popover = None;
-                            this.popover_closed(w, cx);
-                            if crate::pane_menu::pane_menu_activates(&command) {
-                                this.activate(this.state.current(), w, cx);
-                            }
-                            this.run(command, w, cx);
-                        }),
+        .children(
+            popover
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, entry)| {
+                    // Separator rows render as thin dividers; dispatchable rows keep
+                    // the shared label/shortcut/disabled presentation.
+                    if entry.is_separator {
+                        return Some(div().h(px(1.)).my_1().bg(theme.border).into_any_element());
+                    }
+                    let command = entry.command?;
+                    Some(
+                        div()
+                            .id(("pane-menu-popover-item", ix))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_size(px(12.))
+                            // Disabled rows: greyed out, no hover affordance, no click
+                            // handler — visible in their fixed position but unclickable.
+                            .when(entry.interactable(), |d| {
+                                d.cursor_pointer().hover(|s| s.bg(theme.muted))
+                            })
+                            .when(!entry.interactable(), |d| d.opacity(0.4))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(entry.label.clone())
+                            .when_some(entry.shortcut.clone(), |d, hint| {
+                                d.child(div().text_color(theme.muted_foreground).child(hint))
+                            })
+                            .when(entry.interactable(), |d| {
+                                d.on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.pane_menu_popover = None;
+                                        this.popover_closed(w, cx);
+                                        if crate::pane_menu::pane_menu_activates(&command) {
+                                            this.activate(this.state.current(), w, cx);
+                                        }
+                                        this.run(command, w, cx);
+                                    }),
+                                )
+                            })
+                            .into_any_element(),
                     )
-                })
-        }));
+                }),
+        );
     // Click-away backdrop: any mouse press outside the card dismisses the
     // popover, notifying the shell (dismissal lifecycle) through
     // `popover_closed`.
@@ -191,8 +223,9 @@ mod tests {
         PaneMenuPopoverEntry {
             label: "Close Tab".into(),
             shortcut: None,
-            command,
+            command: Some(command),
             enabled: true,
+            is_separator: false,
         }
     }
 
@@ -266,7 +299,7 @@ mod tests {
             (800.0, 600.0),
             |c| c,
         );
-        assert_eq!(popover.entries[0].command, Command::Close);
+        assert_eq!(popover.entries[0].command, Some(Command::Close));
         assert!(!popover.entries[0].enabled);
     }
 
@@ -287,6 +320,32 @@ mod tests {
         // GPUI renders top-left origin with the window as content rect, so
         // the pointer anchor is the point itself.
         assert_eq!(popover.anchor, (300.0, 450.0));
+    }
+
+    #[test]
+    fn separator_entries_snapshot_as_divider_rows() {
+        use omni_core::pane_menu::{MenuDescriptor, MenuEntry, MenuItem};
+        let descriptor = MenuDescriptor::new(vec![
+            MenuEntry::Item(MenuItem::pane("Pin Tab", None, Command::Close)),
+            MenuEntry::Separator,
+            MenuEntry::Item(MenuItem::pane("Close Tab", None, Command::Close)),
+        ]);
+        let popover = PaneMenuPopover::open(
+            &descriptor,
+            TriggerRect {
+                x: 0.,
+                y: 0.,
+                width: 1.,
+                height: 1.,
+            },
+            (800.0, 600.0),
+            |c| c,
+        );
+        assert_eq!(popover.entries.len(), 3);
+        assert!(popover.entries[1].is_separator);
+        assert!(popover.entries[1].command.is_none());
+        assert!(!popover.entries[0].is_separator);
+        assert!(!popover.entries[2].is_separator);
     }
 
     #[test]

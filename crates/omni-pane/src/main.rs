@@ -61,6 +61,7 @@ mod sidebar_keyboard_test;
 mod sidebar_open_test;
 #[cfg(test)]
 mod tab_dispatch_test;
+mod tab_menu;
 #[cfg(test)]
 mod tab_toolbar_test;
 mod tab_view;

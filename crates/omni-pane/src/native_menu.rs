@@ -186,7 +186,9 @@ pub fn show_native_menu_at<T>(
     let mut submenu_ix = 0usize;
     for entry in &descriptor.entries {
         match entry {
-            MenuEntry::Separator => {}
+            MenuEntry::Separator => {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+            }
             MenuEntry::Item(item) => {
                 let menu_item = make_item(&item.label, item.shortcut.as_deref(), item.enabled);
                 menu_item.setTag(item_ix as isize);

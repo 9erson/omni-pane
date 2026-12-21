@@ -44,8 +44,17 @@ pub fn new_tab_menu_commands() -> Vec<Command> {
 
 /// Every pane-header menu command is pane-scoped, so presenting a menu
 /// activates the triggering pane's active tab before dispatch.
-pub fn pane_menu_activates(_command: &Command) -> bool {
-    omni_core::pane_menu::activates_target(omni_core::pane_menu::MenuCommandScope::Pane)
+pub fn pane_menu_activates(command: &Command) -> bool {
+    // The #288 per-tab payload commands act on their baked-in target tab
+    // and must never change pane or tab selection.
+    !matches!(
+        command,
+        Command::PinTab(_)
+            | Command::RenameTab(_)
+            | Command::CloseTab(_)
+            | Command::CloseOthers(_)
+            | Command::CloseTabsToRight(_)
+    ) && omni_core::pane_menu::activates_target(omni_core::pane_menu::MenuCommandScope::Pane)
 }
 
 /// Label override for the dynamic Pin entry: pinned tabs offer Unpin.
