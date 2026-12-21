@@ -71,6 +71,8 @@ impl Workspace {
             toasts: Default::default(),
             inline_rename: None,
             inspector_sections: Default::default(),
+            open_popovers: Default::default(),
+            pane_menu_popover: None,
         };
         cx.observe_window_appearance(w, |_, w, cx| {
             crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
@@ -227,10 +229,14 @@ impl Workspace {
             };
             self.views.insert(id, view);
         }
-        let visible = if self.overlay.is_some() || self.drag_target.is_some() {
-            vec![]
-        } else {
+        let visible = if omni_core::browser_visibility::browser_visible(
+            self.overlay.is_some(),
+            self.drag_target.is_some(),
+            self.open_popovers.open_count(),
+        ) {
             active
+        } else {
+            vec![]
         };
         for (&id, view) in &self.views {
             if let Some(b) = view.as_browser() {
@@ -433,7 +439,51 @@ impl Workspace {
         self.overlay.is_some()
     }
 
+    /// Register a controlled popover opening (intent-named; callers never
+    /// touch the counter directly). Re-synchronizes browser visibility so the
+    /// popover cannot be covered by an embedded native view.
+    pub(super) fn popover_opened(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_popovers.open();
+        self.ensure_visible(w, cx);
+        cx.notify();
+    }
+
+    /// Register a controlled popover closing — via command dispatch, dismissal
+    /// or teardown (intent-named). The counter saturates at zero, so stray
+    /// closes cannot underflow and strand browsers hidden.
+    pub(super) fn popover_closed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_popovers.close();
+        self.ensure_visible(w, cx);
+        cx.notify();
+    }
+
+    /// Whether any controlled popover is currently registered open.
+    pub(super) fn has_open_popovers(&self) -> bool {
+        self.open_popovers.has_open()
+    }
+
+    /// Tear down the pane `⋯` popover if one is live, notifying the shell
+    /// through [`Self::popover_closed`]. Called when a full workspace overlay
+    /// opens or dismisses so the two never stack.
+    pub(super) fn teardown_pane_menu_popover(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_menu_popover.take().is_some() {
+            self.popover_closed(w, cx);
+        }
+    }
+
+    /// Drop any live pane `⋯` popover and rebalance the open-popover counter
+    /// (saturating) without the full visibility resync — used on overlay
+    /// open/dismiss, where a render pass follows anyway. Runtime-only state;
+    /// nothing here is persisted.
+    fn teardown_pane_menu_popover_plain(&mut self) {
+        self.pane_menu_popover = None;
+        while self.open_popovers.has_open() {
+            self.open_popovers.close();
+        }
+    }
+
     pub(super) fn dismiss_overlay(&mut self) {
+        self.teardown_pane_menu_popover_plain();
         self.overlay = None;
         self.palette_files_focus = None;
     }
@@ -447,6 +497,7 @@ impl Workspace {
     }
 
     pub(super) fn set_overlay(&mut self, overlay: crate::Overlay) {
+        self.teardown_pane_menu_popover_plain();
         self.overlay = Some(overlay);
     }
 

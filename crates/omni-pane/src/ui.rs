@@ -294,16 +294,20 @@ impl Workspace {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
         let weak = cx.weak_entity();
         // The pane overflow menu renders from the shared GPUI-free
         // descriptor (`pane_menu`): one source of truth for order,
         // conditional Markdown entries and the activation rule. The `⋯`
         // trigger captures its live window-relative bounds at paint time and
         // presents the shared descriptor through the native AppKit popup
-        // presenter, which layers above embedded browser/terminal child
-        // views. Every selection still dispatches asynchronously through the
-        // unified command runner with the shared activation-before-dispatch
-        // rule.
+        // presenter on macOS, which layers above embedded browser/terminal
+        // child views. On non-macOS platforms the same descriptor is
+        // presented as a GPU-rendered controlled popover (`pane_popover`)
+        // whose lifecycle notifies the workspace shell's open-popover guard,
+        // keeping browser views hidden beneath it. Every selection still
+        // dispatches through the unified command runner with the shared
+        // activation-before-dispatch rule.
         let active = self.state.tab(active_tab);
         let flags =
             crate::pane_menu::markdown_flags(active, self.path(active_tab).map(|p| p.as_path()));
@@ -323,31 +327,49 @@ impl Workspace {
                     crate::pane_menu::build_pane_menu_with_flags(flags, &mut |command, label| {
                         Some(commands::shortcut_label(label, *command, w))
                     });
-                let Some(ns_view) = native_window_view(w) else {
-                    return;
-                };
-                let Some(window_ns) = ns_view.window() else {
-                    return;
-                };
-                let selected =
-                    crate::native_menu::show_native_menu(&descriptor, trigger, &window_ns);
-                let Some(command) = selected
-                    .and_then(|ix| descriptor.items().nth(ix))
-                    .map(|item| item.command)
-                else {
-                    return;
-                };
-                // Forward asynchronously: Escape/outside-click dismissals are
-                // clean no-ops and the web page stays interactive underneath.
-                let weak = weak.clone();
-                w.defer(cx, move |w, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if crate::pane_menu::pane_menu_activates(&command) {
-                            this.activate(active_tab, w, cx);
-                        }
-                        this.run(command, w, cx);
+                #[cfg(target_os = "macos")]
+                {
+                    let Some(ns_view) = native_window_view(w) else {
+                        return;
+                    };
+                    let Some(window_ns) = ns_view.window() else {
+                        return;
+                    };
+                    let selected =
+                        crate::native_menu::show_native_menu(&descriptor, trigger, &window_ns);
+                    let Some(command) = selected
+                        .and_then(|ix| descriptor.items().nth(ix))
+                        .map(|item| item.command)
+                    else {
+                        return;
+                    };
+                    // Forward asynchronously: Escape/outside-click dismissals
+                    // are clean no-ops and the web page stays interactive
+                    // underneath.
+                    let weak = weak.clone();
+                    w.defer(cx, move |w, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if crate::pane_menu::pane_menu_activates(&command) {
+                                this.activate(active_tab, w, cx);
+                            }
+                            this.run(command, w, cx);
+                        });
                     });
-                });
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    // Open the controlled popover: the shell's open-popover
+                    // guard hides browser views for the popover's whole
+                    // lifecycle (open, close, dismissal, teardown).
+                    let size = w.viewport_size();
+                    this.pane_menu_popover = Some(crate::pane_popover::PaneMenuPopover::open(
+                        &descriptor,
+                        trigger,
+                        (size.width.to_f64(), size.height.to_f64()),
+                        |command| command,
+                    ));
+                    this.popover_opened(w, cx);
+                }
             }
         });
         let strip = self.tab_strip_drop(
@@ -828,6 +850,9 @@ impl Render for Workspace {
             )
             .child(self.toast_pills(cx))
             .child(self.render_overlay(w, cx))
+            // The controlled pane-menu popover (non-macOS) renders last, above
+            // every overlay sibling; its guard keeps browsers hidden beneath it.
+            .child(crate::pane_popover::render_if_open(self, cx))
     }
 }
 

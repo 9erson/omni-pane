@@ -30,6 +30,7 @@ mod markdown;
 mod native_menu;
 mod palette;
 mod pane_menu;
+mod pane_popover;
 mod pdf;
 mod settings_panel;
 mod shortcuts_sheet;
@@ -122,6 +123,15 @@ struct Workspace {
     /// Per-window Inspector section collapse state (Preview, Transforms,
     /// Metadata). Defaults expanded; runtime-only, never persisted.
     inspector_sections: inspector::InspectorSections,
+    /// Balanced count of workspace-registered controlled popovers currently
+    /// open. Ephemeral runtime-only state, never persisted; it feeds the
+    /// shared browser-visibility predicate so GPU-rendered popovers are never
+    /// covered by embedded native browser views.
+    open_popovers: omni_core::browser_visibility::PopoverCounter,
+    /// Live non-macOS pane `⋯` controlled popover (the GPUI-rendered
+    /// fallback for the native AppKit popup). Runtime-only, never persisted;
+    /// its lifecycle drives [`Self::open_popovers`].
+    pane_menu_popover: Option<crate::pane_popover::PaneMenuPopover>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,0 +1,238 @@
+//! Non-macOS controlled-popover presenter for the pane `⋯` menu. Where the
+//! native AppKit popup (`native_menu`) is unavailable, the shared GPUI-free
+//! [`MenuDescriptor`] (`pane_menu`) is presented inside a GPU-rendered
+//! controlled popover anchored beneath the trigger. Its lifecycle — open,
+//! close, outside-click dismissal, teardown — notifies the workspace shell
+//! through the intent-named popover methods so the open-popover guard keeps
+//! embedded browser views hidden for its whole duration. macOS never takes
+//! this path; it presents the same descriptor through `native_menu`.
+
+use gpui::{AnyElement, Context, div, prelude::*, px, relative};
+use gpui_component::ActiveTheme;
+
+use omni_core::pane_menu::{ContentRect, TriggerRect, popup_anchor};
+
+use crate::Workspace;
+use crate::commands::Command;
+
+/// One flattened, GPUI-free entry of the popover, captured from the shared
+/// descriptor when it opens so the live menu contents cannot shift under it.
+#[derive(Clone, Debug)]
+pub(crate) struct PaneMenuPopoverEntry {
+    pub label: String,
+    pub shortcut: Option<String>,
+    pub command: Command,
+    pub enabled: bool,
+}
+
+/// A live controlled popover: captured entries plus the window-relative
+/// anchor point beneath the `⋯` trigger. Runtime-only state.
+#[derive(Clone, Debug)]
+pub(crate) struct PaneMenuPopover {
+    pub entries: Vec<PaneMenuPopoverEntry>,
+    pub anchor: (f64, f64),
+}
+
+impl PaneMenuPopover {
+    /// Snapshot `descriptor` and anchor the popover beneath `trigger` in the
+    /// window's top-left-origin coordinate space. GPUI renders top-left
+    /// origin, so the content rect is the full window and the anchor is
+    /// flipped via the shared pure [`popup_anchor`] conversion.
+    pub(crate) fn open<T: Copy>(
+        descriptor: &omni_core::pane_menu::MenuDescriptor<T>,
+        trigger: TriggerRect,
+        window_size: (f64, f64),
+        to_command: impl Fn(T) -> Command,
+    ) -> Self {
+        let anchor = popup_anchor(
+            trigger,
+            ContentRect {
+                x: 0.0,
+                y: 0.0,
+                width: window_size.0,
+                height: window_size.1,
+            },
+            true,
+        );
+        Self {
+            entries: descriptor
+                .items()
+                .map(|item| PaneMenuPopoverEntry {
+                    label: item.label.clone(),
+                    shortcut: item.shortcut.clone(),
+                    command: to_command(item.command),
+                    enabled: item.enabled,
+                })
+                .collect(),
+            anchor: (anchor.x, anchor.y),
+        }
+    }
+}
+
+/// Render the live pane-menu popover as the topmost element of the workspace:
+/// a click-away backdrop (dismissal) plus the anchored card of command rows.
+pub(crate) fn render_pane_menu_popover(
+    popover: &PaneMenuPopover,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let card = div()
+        .id("pane-menu-popover")
+        .absolute()
+        .left(px(popover.anchor.0 as f32))
+        .top(px(popover.anchor.1 as f32))
+        .min_w(px(180.))
+        .max_h(relative(0.6))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .shadow_lg()
+        .p_1()
+        .occlude()
+        .children(popover.entries.iter().enumerate().map(|(ix, entry)| {
+            let command = entry.command;
+            div()
+                .id(("pane-menu-popover-item", ix))
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_size(px(12.))
+                .when(!entry.enabled, |d| d.opacity(0.4))
+                .when(entry.enabled, |d| d.cursor_pointer())
+                .hover(|s| s.bg(theme.muted))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(entry.label.clone())
+                .when_some(entry.shortcut.clone(), |d, hint| {
+                    d.child(div().text_color(theme.muted_foreground).child(hint))
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, w, cx| {
+                        this.pane_menu_popover = None;
+                        this.popover_closed(w, cx);
+                        if crate::pane_menu::pane_menu_activates(&command) {
+                            this.activate(this.state.current(), w, cx);
+                        }
+                        this.run(command, w, cx);
+                    }),
+                )
+        }));
+    // Click-away backdrop: any mouse press outside the card dismisses the
+    // popover, notifying the shell (dismissal lifecycle) through
+    // `popover_closed`.
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, w, cx| {
+                this.pane_menu_popover = None;
+                this.popover_closed(w, cx);
+            }),
+        )
+        .child(card)
+        .into_any_element()
+}
+
+/// Render the live popover when one is open, otherwise an empty element.
+pub(crate) fn render_if_open(this: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
+    match &this.pane_menu_popover {
+        Some(popover) => render_pane_menu_popover(popover, cx),
+        None => div().into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(command: Command) -> PaneMenuPopoverEntry {
+        PaneMenuPopoverEntry {
+            label: "Close Tab".into(),
+            shortcut: None,
+            command,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn popover_snapshot_flattens_descriptor_in_order() {
+        use omni_core::pane_menu::{MenuDescriptor, MenuEntry, MenuItem};
+        let descriptor = MenuDescriptor::new(vec![
+            MenuEntry::Item(MenuItem::pane("Close Tab", None, Command::Close)),
+            MenuEntry::Item(MenuItem::pane(
+                "New Tab",
+                Some("⌘T".into()),
+                Command::NewTab,
+            )),
+        ]);
+        let popover = PaneMenuPopover::open(
+            &descriptor,
+            TriggerRect {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            (800.0, 600.0),
+            |c| c,
+        );
+        let labels: Vec<_> = popover.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, vec!["Close Tab", "New Tab"]);
+        assert_eq!(popover.entries[1].shortcut.as_deref(), Some("⌘T"));
+    }
+
+    #[test]
+    fn popover_anchors_beneath_trigger() {
+        use omni_core::pane_menu::{MenuDescriptor, MenuEntry, MenuItem};
+        let descriptor = MenuDescriptor::new(vec![MenuEntry::Item(MenuItem::pane(
+            "Close Tab",
+            None,
+            Command::Close,
+        ))]);
+        let popover = PaneMenuPopover::open(
+            &descriptor,
+            TriggerRect {
+                x: 100.0,
+                y: 50.0,
+                width: 24.0,
+                height: 24.0,
+            },
+            (800.0, 600.0),
+            |c| c,
+        );
+        // The shared anchor conversion puts the popup directly beneath the
+        // trigger bottom edge (top-left origin, flipped, content at origin).
+        let (ax, ay) = popover.anchor;
+        assert_eq!(ax, 100.0);
+        assert_eq!(ay, 74.0);
+    }
+
+    #[test]
+    fn entries_map_to_commands_with_enabled_flag() {
+        use omni_core::pane_menu::{MenuDescriptor, MenuEntry, MenuItem};
+        let mut item = MenuItem::pane("Close Tab", None, Command::Close);
+        item.enabled = false;
+        let descriptor = MenuDescriptor::new(vec![MenuEntry::Item(item)]);
+        let popover = PaneMenuPopover::open(
+            &descriptor,
+            TriggerRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            (800.0, 600.0),
+            |c| c,
+        );
+        assert_eq!(popover.entries[0].command, Command::Close);
+        assert!(!popover.entries[0].enabled);
+    }
+}
