@@ -22,6 +22,7 @@ pub mod marquee;
 pub mod media_transforms;
 pub mod observability;
 pub mod pane_menu;
+pub mod path_bar;
 pub mod pdf_selection;
 pub mod python_completions;
 pub mod python_indent;

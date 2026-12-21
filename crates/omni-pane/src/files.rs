@@ -160,6 +160,15 @@ pub(crate) enum Command {
 pub struct Files {
     focus: FocusHandle,
     input: Entity<InputState>,
+    /// Dedicated input entity for the in-place path bar (#275); kept apart
+    /// from `input` so inline file operations never share path-bar state.
+    path_input: Entity<InputState>,
+    /// Ephemeral path-bar editing state (#275): draft text and inline
+    /// validation error. `None` renders the unfocused breadcrumb; never
+    /// persisted.
+    path_edit: Option<omni_core::path_bar::PathBarEdit>,
+    /// Dedicated input entity for the Add Folder dialog card (#273); kept
+    /// apart so dialog state never shares inline file-operation drafts.
     add_input: Entity<InputState>,
     /// Ephemeral Add Folder dialog state (#273): pre-filled value, inline
     /// error, and the initial full-selection flag. `None` renders no card;
@@ -247,6 +256,35 @@ impl Files {
             }
         })
         .detach();
+        // #275: the path bar owns a dedicated input entity so its draft,
+        // inline errors, and blur/escape transitions stay cleanly separated
+        // from the New File / New Folder / Rename / Move / Add inline inputs.
+        let path_input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(
+            &path_input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let value = input.read(cx).value().to_string();
+                    this.submit_path_bar(&value, window, cx);
+                }
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    if let Some(edit) = this.path_edit.as_mut() {
+                        edit.set_draft(value);
+                    }
+                }
+                // Clicking away restores the unfocused breadcrumb and clears the
+                // transient error without navigating.
+                InputEvent::Blur => this.cancel_path_edit(window, cx),
+                InputEvent::Focus => {}
+            },
+        )
+        .detach();
+        // #273: the Add Folder dialog card owns a dedicated input entity
+        // (with the descriptive placeholder) so its drafts, inline errors,
+        // and submit/escape transitions never touch inline file-operation
+        // state.
         let add_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(ADD_FOLDER_PLACEHOLDER));
         cx.subscribe_in(
@@ -497,6 +535,33 @@ impl Files {
     }
     pub fn directory(&self) -> Option<PathBuf> {
         self.history.current().map(Path::to_path_buf)
+    }
+    /// Windowed-test seam for the path bar (#275): editing visibility,
+    /// inline error, and draft text without reaching into private state.
+    #[cfg(test)]
+    pub(crate) fn path_bar_state_for_test(&self, cx: &App) -> (bool, Option<String>, String) {
+        (
+            self.path_edit.is_some(),
+            self.path_edit.as_ref().and_then(|e| e.error.clone()),
+            self.path_input.read(cx).value().to_string(),
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn path_input_for_test(&self) -> Entity<InputState> {
+        self.path_input.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn begin_path_edit_for_test(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.begin_path_edit(w, cx)
+    }
+    #[cfg(test)]
+    pub(crate) fn submit_path_bar_for_test(
+        &mut self,
+        value: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_path_bar(value, w, cx)
     }
     /// Whether hidden (dot-prefixed) files are currently shown.
     pub fn shows_hidden(&self) -> bool {
@@ -985,6 +1050,45 @@ impl Files {
         .detach();
         cx.notify()
     }
+    pub(super) fn begin_path_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.history.current().map(Path::to_path_buf) else {
+            return;
+        };
+        self.error = None;
+        self.path_edit = Some(omni_core::path_bar::PathBarEdit::new());
+        let value = dir.display().to_string();
+        self.path_input.update(cx, |input, cx| {
+            input.set_value(value, w, cx);
+            input.focus(w, cx);
+        });
+        // Pre-filled and fully selected: the input context owns ⌘A, deferred
+        // so the dispatch never draws re-entrantly.
+        if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+            w.defer(cx, move |w, cx| {
+                w.dispatch_keystroke(select_all, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Escape or blur: discard the draft and any inline error, restore the
+    /// unfocused breadcrumb, and hand keyboard focus back to the file list.
+    fn cancel_path_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.path_edit.take().is_some() {
+            self.path_input
+                .update(cx, |input, cx| input.unselect(w, cx));
+            w.focus(&self.focus);
+            cx.notify();
+        }
+    }
+
+    /// Open the Add Folder dialog card (#273): pre-fill the focused input
+    /// with the contextual folder (selected file's parent, selected folder,
+    /// first active root, or home), wholly selected so typing replaces the
+    /// initial value in one keystroke. Ephemeral; never persisted.
+    pub(crate) fn open_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        let selected = self.selected.as_ref().map(|p| (p.as_path(), p.is_dir()));
         let initial = resolve_add_folder_target(selected, &self.roots, &home());
         let initial = initial.display().to_string();
         // Set the text before the dialog state exists so the Change
@@ -1027,6 +1131,13 @@ impl Files {
         }
         let probe = |p: &Path| {
             if p.is_dir() {
+                Some(omni_core::path_bar::PathKind::Dir)
+            } else if p.exists() {
+                Some(omni_core::path_bar::PathKind::File)
+            } else {
+                None
+            }
+        };
         match submit_add_folder(value, &home(), &self.roots, probe) {
             AddFolderSubmit::Invalid(msg) => {
                 if let Some(dialog) = self.add_dialog.as_mut() {
@@ -1046,6 +1157,48 @@ impl Files {
     }
 
     /// Return on a path-bar submission (#275). Pure classification lives in
+    /// `omni_core::path_bar`; this only applies the outcome to the tab.
+    fn submit_path_bar(&mut self, value: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.path_edit.as_mut() else {
+            return;
+        };
+        let Some(current) = self.history.current().map(Path::to_path_buf) else {
+            return;
+        };
+        let home_dir = home();
+        let probe = |p: &Path| {
+            if p.is_dir() {
+                Some(omni_core::path_bar::PathKind::Dir)
+            } else if p.exists() {
+                Some(omni_core::path_bar::PathKind::File)
+            } else {
+                None
+            }
+        };
+        match omni_core::path_bar::submit_path_bar(value, &current, &home_dir, probe) {
+            omni_core::path_bar::PathSubmit::Invalid(msg) => {
+                // Keep the input open and focused; the draft stays untouched
+                // and the error shows inline in the theme's danger color.
+                edit.fail(msg);
+                cx.notify();
+            }
+            outcome => {
+                match outcome {
+                    omni_core::path_bar::PathSubmit::Navigate(target) => self.navigate(target, cx),
+                    omni_core::path_bar::PathSubmit::Open(file) => {
+                        cx.emit(FileEvent::Open(file, false))
+                    }
+                    // Same directory: exit cleanly, no duplicate history
+                    // entry and no redundant refresh.
+                    omni_core::path_bar::PathSubmit::Unchanged => {}
+                    omni_core::path_bar::PathSubmit::Invalid(_) => unreachable!(),
+                }
+                self.path_edit = None;
+                w.focus(&self.focus);
+                cx.notify();
+            }
+        }
+    }
     fn submit(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
         use Command::*;
         let Some((cmd, p)) = self.edit.clone() else {

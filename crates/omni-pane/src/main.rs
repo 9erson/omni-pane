@@ -23,6 +23,7 @@ mod files;
 mod files_add_folder_test;
 #[cfg(test)]
 mod files_click_test;
+mod files_path_bar_test;
 mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;

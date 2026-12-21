@@ -20,6 +20,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable as _,
+    button::{Button, ButtonVariants as _},
     input::Input,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
 };
@@ -70,6 +71,9 @@ impl Render for Drag {
 /// Directory-tab row height in px; the marquee geometry and the uniform
 /// list share it (#328).
 pub(crate) const ROW_HEIGHT_PX: f32 = 24.0;
+
+/// Longest untruncated breadcrumb segment name before `…` clipping (#275).
+const CRUMB_MAX_CHARS: usize = 24;
 
 /// Live empty-space marquee state in a directory tab (#328). `start_*` and
 /// `current_*` are viewport-relative px; `viewport_top` is the window y of
@@ -135,21 +139,36 @@ impl UniformListDecoration for MarqueeOverlay {
 }
 
 impl Files {
+    /// #333 windowed-test seam: dispatch an Explorer command exactly as the
+    /// shortcut table, menus and toolbar do.
+    #[cfg(test)]
+    pub(crate) fn command_for_test(
+        &mut self,
+        cmd: Command,
+        p: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command(cmd, p, w, cx)
+    }
     fn command(&mut self, cmd: Command, p: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         let folder = containing(&p);
+        // #275: on a directory tab, the Focus Location shortcut opens the
+        // unified in-place path bar instead of the old secondary input row.
+        // The sidebar tree keeps its reveal fallback below.
+        if cmd == Location && self.history.current().is_some() {
+            self.begin_path_edit(w, cx);
+            return;
+        }
         match cmd {
-            NewFile | NewFolder | Rename | Move | Location | Add => {
+            // #273: the Add Folder flow opens the dedicated dialog card in
+            // the header region instead of the old inline input strip.
+            Add => self.open_add_dialog(w, cx),
+            NewFile | NewFolder | Rename | Move | Location => {
                 let value = match cmd {
                     Rename => name(&p),
                     Location | Move => folder.display().to_string(),
-                    // Prefill via the shared fallback chain (#316): last
-                    // folder, then Downloads, then Home; Home if none are
-                    // accessible.
-                    Add => super::fallback_folder()
-                        .unwrap_or_else(home)
-                        .display()
-                        .to_string(),
                     _ => String::new(),
                 };
                 if cmd == NewFolder
@@ -199,13 +218,22 @@ impl Files {
                     })
                     .detach();
             }
-            Copy | Cut => CLIP.with_borrow_mut(|c| *c = Some((p, cmd == Cut))),
+            // #333: the internal clipboard holds the whole multi-selection
+            // (visual order) when the command targets a selected row, else
+            // the single row — ⌘C/⌘X transfer the entire selection.
+            Copy | Cut => {
+                let paths = if self.selection.contains(&p) && self.selection.len() > 1 {
+                    self.selected_paths()
+                } else {
+                    vec![p]
+                };
+                CLIP.with_borrow_mut(|c| *c = Some((paths, cmd == Cut)));
+            }
             Paste => {
                 if let Some((from, cut)) = CLIP.with_borrow(Clone::clone) {
                     self.transfer(from, folder, cut, false, false, false, cx)
                 }
             }
-            Duplicate => self.duplicate(p, cx),
             Undo => {
                 let id = self.undo.last().map(|(id, _)| *id);
                 let checked = self.undo.last().map(|(_, u)| u.checked());
@@ -277,6 +305,25 @@ impl Files {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
+        // #273: Escape during the Add Folder dialog closes the card without
+        // touching roots and returns keyboard focus to the Explorer.
+        if self.add_dialog.is_some() {
+            if k.key == "escape" {
+                self.cancel_add_dialog(w, cx);
+                cx.stop_propagation()
+            }
+            return;
+        }
+        // #275: Escape during path-bar editing discards the draft and any
+        // inline error, restores the unfocused breadcrumb, and returns
+        // keyboard focus to the file list.
+        if self.path_edit.is_some() {
+            if k.key == "escape" {
+                self.cancel_path_edit(w, cx);
+                cx.stop_propagation()
+            }
+            return;
+        }
         if self.edit.is_some() {
             if k.key == "escape" {
                 self.edit = None;
@@ -393,12 +440,10 @@ impl Files {
             let i = index.unwrap_or(0);
             let row = self.rows[i].clone();
             let next = match k.key.as_str() {
-                "down" if !k.modifiers.platform => {
-                    index.map_or(0, |i| (i + 1).min(self.rows.len() - 1))
-                }
-                "up" => i.saturating_sub(1),
-                "home" => 0,
-                "end" => self.rows.len() - 1,
+                "down" if !k.modifiers.platform => step(index, NavMove::Down),
+                "up" => step(index, NavMove::Up),
+                "home" => step(None, NavMove::First),
+                "end" => step(None, NavMove::Last),
                 "left" if self.history.current().is_none() => {
                     if self.expanded.remove(&row.path) {
                         if let Ok(mut cache) = self.cache.lock() {
@@ -1763,28 +1808,66 @@ impl Files {
                 .min_w_0()
                 .items_center()
                 .overflow_hidden();
-            let count = if self.width > px(550.) { 5 } else { 2 };
-            let paths = dir.ancestors().take(count).collect::<Vec<_>>();
-            for (i, p) in paths.into_iter().rev().enumerate() {
-                if i > 0 {
-                    crumbs = crumbs.child(div().text_color(cx.theme().muted_foreground).child("›"))
+            // #275: editing mode hides the breadcrumb in place and shows the
+            // `Path` label beside a dedicated input, pre-filled and fully
+            // selected — no Go button and no duplicate second row.
+            if self.path_edit.is_some() {
+                crumbs = crumbs.child("Path").child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.path_input).small()),
+                );
+            } else {
+                // #275: width-aware derivation — narrow panes show fewer
+                // segments and long names truncate gracefully.
+                let count = if self.width > px(550.) { 5 } else { 2 };
+                let line = omni_core::path_bar::derive_breadcrumbs(dir, count, CRUMB_MAX_CHARS);
+                if line.elided_leading {
+                    crumbs = crumbs.child(div().text_color(cx.theme().muted_foreground).child("…"));
                 }
-                let path = p.to_owned();
+                let leaf = line.segments.len().saturating_sub(1);
+                for (i, segment) in line.segments.iter().enumerate() {
+                    if i > 0 {
+                        crumbs =
+                            crumbs.child(div().text_color(cx.theme().muted_foreground).child("›"));
+                    }
+                    let path = segment.path.clone();
+                    crumbs = crumbs.child(
+                        div()
+                            .id(("crumb", i))
+                            .truncate()
+                            .px_1()
+                            .rounded_sm()
+                            .hover(move |s| s.bg(hover))
+                            .child(segment.name.clone())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if i == leaf {
+                                    // The active segment reveals the in-place
+                                    // path editor.
+                                    this.begin_path_edit(w, cx)
+                                } else {
+                                    this.navigate(path.clone(), cx)
+                                }
+                            })),
+                    );
+                }
+                // Trailing empty space in the bar also reveals the editor;
+                // stopping propagation keeps the surface's focus grab from
+                // swallowing the click.
                 crumbs = crumbs.child(
                     div()
-                        .id(("crumb", i))
-                        .truncate()
-                        .px_1()
-                        .rounded_sm()
-                        .hover(move |s| s.bg(hover))
-                        .child(name(p))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            if this.history.current() == Some(path.as_path()) {
-                                this.command(Location, path.clone(), w, cx)
-                            } else {
-                                this.navigate(path.clone(), cx)
-                            }
-                        })),
+                        .id("crumb-spacer")
+                        .flex_1()
+                        .h_full()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                this.begin_path_edit(w, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
                 );
             }
             bar = bar.child(crumbs);
@@ -1799,7 +1882,7 @@ impl Files {
                 )
                 .child(
                     button(3, "＋".into(), Add, current.clone())
-                        .tooltip(tooltip(tip("New Folder", ""))),
+                        .tooltip(tooltip(tip("New Folder", "New Folder"))),
                 );
         }
         // #302: the hidden-files tooltip is state-dependent — the click
@@ -1859,11 +1942,14 @@ impl Render for Files {
             .on_key_down(cx.listener(Self::key))
             // #227: clicking anywhere inside the Explorer surface — including
             // empty space beneath the rows — gives it keyboard focus, but
-            // never steals it from an active inline input field.
+            // never steals it from an active inline input field (#275
+            // includes the path bar).
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, w, cx| {
-                    if !this.input.focus_handle(cx).is_focused(w) {
+                    if !this.input.focus_handle(cx).is_focused(w)
+                        && !this.path_input.focus_handle(cx).is_focused(w)
+                    {
                         w.focus(&this.focus);
                     }
                 }),
@@ -1925,7 +2011,6 @@ impl Render for Files {
                 NewFolder => "New folder",
                 Rename => "Rename",
                 Move => "Move to",
-                Add => "Add folder",
                 _ => "Path",
             };
             root = root.child(
