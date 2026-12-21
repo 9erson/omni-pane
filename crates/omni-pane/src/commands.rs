@@ -721,10 +721,13 @@ impl Workspace {
                 viewer_command @ crate::viewer_commands::ViewerCommand::Image(
                     crate::viewer_commands::ImageViewCommand::ConvertToPng
                     | crate::viewer_commands::ImageViewCommand::ConvertToJpeg
-                    | crate::viewer_commands::ImageViewCommand::ConvertToWebP,
+                    | crate::viewer_commands::ImageViewCommand::ConvertToWebP
+                    | crate::viewer_commands::ImageViewCommand::Resize50
+                    | crate::viewer_commands::ImageViewCommand::Resize25
+                    | crate::viewer_commands::ImageViewCommand::Compress,
                 ),
             ) => {
-                self.run_image_convert(viewer_command, w, cx);
+                self.run_image_transform(viewer_command, w, cx);
             }
             Command::Viewer(viewer_command) => {
                 let current = self.state.current();
@@ -745,12 +748,12 @@ impl Workspace {
             }
         }
     }
-    /// Run an image convert preset end to end: gate on the source format,
+    /// Run an image transform preset end to end: gate on the source format,
     /// refuse over-cap sources with a clear pill, then decode/encode on the
     /// background executor and report the sibling output path. The source
     /// file is never modified; an occupied name picks the next numbered
     /// sibling via `output_path`.
-    fn run_image_convert(
+    fn run_image_transform(
         &mut self,
         viewer_command: crate::viewer_commands::ViewerCommand,
         w: &mut Window,
@@ -761,14 +764,25 @@ impl Workspace {
             return;
         };
         use crate::viewer_commands::ImageViewCommand;
-        let Some((preset, format)) = (match image_cmd {
-            ImageViewCommand::ConvertToPng => Some((MediaPreset::ConvertToPng, ImageFormat::Png)),
+        #[derive(Clone, Copy)]
+        enum Op {
+            Convert(ImageFormat),
+            Resize(f64),
+            Compress,
+        }
+        let Some((preset, op)) = (match image_cmd {
+            ImageViewCommand::ConvertToPng => {
+                Some((MediaPreset::ConvertToPng, Op::Convert(ImageFormat::Png)))
+            }
             ImageViewCommand::ConvertToJpeg => {
-                Some((MediaPreset::ConvertToJpeg, ImageFormat::Jpeg))
+                Some((MediaPreset::ConvertToJpeg, Op::Convert(ImageFormat::Jpeg)))
             }
             ImageViewCommand::ConvertToWebP => {
-                Some((MediaPreset::ConvertToWebP, ImageFormat::WebP))
+                Some((MediaPreset::ConvertToWebP, Op::Convert(ImageFormat::WebP)))
             }
+            ImageViewCommand::Resize50 => Some((MediaPreset::Resize50, Op::Resize(0.5))),
+            ImageViewCommand::Resize25 => Some((MediaPreset::Resize25, Op::Resize(0.25))),
+            ImageViewCommand::Compress => Some((MediaPreset::Compress, Op::Compress)),
             _ => None,
         }) else {
             return;
@@ -784,7 +798,7 @@ impl Workspace {
             && omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height))
         {
             self.report_toast(
-                "Image exceeds the 50-megapixel convert limit; not converted",
+                "Image exceeds the 50-megapixel transform limit; not transformed",
                 cx,
             );
             return;
@@ -794,13 +808,22 @@ impl Workspace {
         };
         let source = path.clone();
         let work = cx.background_executor().spawn(async move {
-            omni_core::media_transforms::convert_image(&source, &output, format).map(|()| output)
+            match op {
+                Op::Convert(format) => {
+                    omni_core::media_transforms::convert_image(&source, &output, format)
+                }
+                Op::Resize(scale) => {
+                    omni_core::media_transforms::resize_image(&source, &output, scale)
+                }
+                Op::Compress => omni_core::media_transforms::compress_image(&source, &output),
+            }
+            .map(|()| output)
         });
         cx.spawn_in(w, async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok(output) => this.report_toast(format!("Converted to {}", output.display()), cx),
-                Err(error) => this.report_toast(format!("Conversion failed: {error}"), cx),
+                Ok(output) => this.report_toast(format!("Wrote {}", output.display()), cx),
+                Err(error) => this.report_toast(format!("Transform failed: {error}"), cx),
             });
         })
         .detach();

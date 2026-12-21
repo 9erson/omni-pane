@@ -711,7 +711,10 @@ impl ImageView {
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng
             | ImageViewCommand::ConvertToJpeg
-            | ImageViewCommand::ConvertToWebP => {}
+            | ImageViewCommand::ConvertToWebP
+            | ImageViewCommand::Resize50
+            | ImageViewCommand::Resize25
+            | ImageViewCommand::Compress => {}
         }
         cx.notify();
     }

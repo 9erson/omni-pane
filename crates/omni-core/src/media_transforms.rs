@@ -354,6 +354,85 @@ pub fn convert_image_ex(
         .map_err(|e| e.to_string())
 }
 
+/// Fixed re-encode quality of the Compress preset for JPEG output.
+pub const COMPRESS_QUALITY: u8 = 75;
+
+/// High-quality resampling filter for the resize presets: deterministic
+/// Lanczos3.
+const RESIZE_FILTER: image::imageops::FilterType = image::imageops::FilterType::Lanczos3;
+
+/// Resize the raster at `source` to `scale` of its dimensions into `output`,
+/// keeping the source's format (sniffed from the bytes). Dimensions round to
+/// nearest and never collapse to zero. Never touches the source file.
+pub fn resize_image(source: &Path, output: &Path, scale: f64) -> Result<(), String> {
+    let format = source_format_for(source).ok_or("unsupported raster source")?;
+    let decoded = decode_raster(source)?;
+    let (width, height) = image::GenericImageView::dimensions(&decoded);
+    let new_width = ((f64::from(width)) * scale).round().max(1.0) as u32;
+    let new_height = ((f64::from(height)) * scale).round().max(1.0) as u32;
+    let resized = decoded.resize_exact(new_width, new_height, RESIZE_FILTER);
+    encode_raster(&resized.to_rgba8(), output, format)
+}
+
+/// Re-encode the JPEG or WebP image at `source` at fixed [`COMPRESS_QUALITY`]
+/// into `output` at unchanged dimensions. Lossless sources are refused. The
+/// `image` crate's WebP encoder is lossless-only, so WebP re-encodes without
+/// a quality parameter; JPEG uses [`COMPRESS_QUALITY`]. Never touches the
+/// source file.
+pub fn compress_image(source: &Path, output: &Path) -> Result<(), String> {
+    let format = source_format_for(source).ok_or("unsupported raster source")?;
+    if !COMPRESSIBLE.contains(&format) {
+        return Err(format!(
+            "Compress applies only to JPEG and WebP sources, not {format:?}"
+        ));
+    }
+    let decoded = decode_raster(source)?;
+    encode_raster(&decoded.into_rgba8(), output, format)
+}
+
+fn decode_raster(source: &Path) -> Result<image::DynamicImage, String> {
+    image::ImageReader::open(source)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .decode()
+        .map_err(|e| e.to_string())
+}
+
+/// Write an RGBA buffer in the source's own format. JPEG flattens alpha onto
+/// white and re-encodes at [`COMPRESS_QUALITY`]; PNG, BMP, TIFF and WebP
+/// write as-is.
+fn encode_raster(
+    rgba: &image::RgbaImage,
+    output: &Path,
+    format: SourceImageFormat,
+) -> Result<(), String> {
+    if format == SourceImageFormat::Jpeg {
+        let mut flattened = image::RgbaImage::from_pixel(
+            rgba.width(),
+            rgba.height(),
+            image::Rgba([255, 255, 255, 255]),
+        );
+        image::imageops::overlay(&mut flattened, rgba, 0, 0);
+        let file = std::fs::File::create(output).map_err(|e| e.to_string())?;
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(file, COMPRESS_QUALITY);
+        return encoder
+            .encode_image(&image::DynamicImage::ImageRgba8(flattened))
+            .map_err(|e| e.to_string());
+    }
+    let out_format = match format {
+        SourceImageFormat::Png => image::ImageFormat::Png,
+        SourceImageFormat::Jpeg => unreachable!("handled above"),
+        SourceImageFormat::WebP => image::ImageFormat::WebP,
+        SourceImageFormat::Bmp => image::ImageFormat::Bmp,
+        SourceImageFormat::Tiff => image::ImageFormat::Tiff,
+    };
+    image::DynamicImage::ImageRgba8(rgba.clone())
+        .save_with_format(output, out_format)
+        .map_err(|e| e.to_string())
+}
+
 /// [`convert_image_ex`] with the EXIF orientation read from the source file.
 pub fn convert_image(source: &Path, output: &Path, target: ImageFormat) -> Result<(), String> {
     convert_image_ex(source, output, target, exif_orientation(source))
@@ -747,6 +826,153 @@ mod tests {
         assert!(!convert_preset_applies(&svg, MediaPreset::ConvertToPng));
         let missing = dir.join("missing.png");
         assert!(!convert_preset_applies(&missing, MediaPreset::ConvertToPng));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resize_50_halves_dimensions_keeping_format() {
+        let dir = temp_dir("r50");
+        let source = dir.join("big.png");
+        image::RgbaImage::new(8, 6)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+        let out = dir.join("big-resized-50.png");
+        resize_image(&source, &out, 0.5).unwrap();
+        let decoded = image::ImageReader::open(&out)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (4, 3));
+        assert_eq!(source_format_for(&out), Some(SourceImageFormat::Png));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resize_25_quarters_dimensions() {
+        let dir = temp_dir("r25");
+        let source = dir.join("big.jpg");
+        image::DynamicImage::new_rgb8(8, 6)
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        let out = dir.join("big-resized-25.jpg");
+        resize_image(&source, &out, 0.25).unwrap();
+        let decoded = image::ImageReader::open(&out)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(source_format_for(&out), Some(SourceImageFormat::Jpeg));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resize_never_collapses_a_dimension_to_zero() {
+        let dir = temp_dir("r1");
+        let source = dir.join("dot.png");
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+        let out = dir.join("dot-resized-25.png");
+        resize_image(&source, &out, 0.25).unwrap();
+        let decoded = image::ImageReader::open(&out)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_is_byte_identical_after_resize_and_compress() {
+        let dir = temp_dir("rc-id");
+        let source = dir.join("cat.jpg");
+        image::DynamicImage::new_rgb8(8, 6)
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        let before = hash_bytes(&source);
+        resize_image(&source, &dir.join("cat-resized-50.jpg"), 0.5).unwrap();
+        compress_image(&source, &dir.join("cat-compressed.jpg")).unwrap();
+        assert_eq!(hash_bytes(&source), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compress_jpeg_reencodes_roughly_at_quality_75() {
+        let dir = temp_dir("cq75");
+        let source = dir.join("grad.jpg");
+        // A noisy gradient so the q75 encode is measurably smaller than q95.
+        let mut img = image::RgbaImage::new(64, 64);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let v = ((x * 3 + y * 5) % 256) as u8;
+            *p = image::Rgba([v, v.wrapping_add(7), 255 - v, 255]);
+        }
+        {
+            let file = std::fs::File::create(&source).unwrap();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(file, 95);
+            enc.encode_image(&image::DynamicImage::ImageRgba8(img))
+                .unwrap();
+        }
+        let out = dir.join("grad-compressed.jpg");
+        compress_image(&source, &out).unwrap();
+        assert_eq!(source_format_for(&out), Some(SourceImageFormat::Jpeg));
+        let decoded = image::ImageReader::open(&out)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (64, 64));
+        assert!(
+            std::fs::metadata(&out).unwrap().len() < std::fs::metadata(&source).unwrap().len(),
+            "q75 output should be smaller than the q95 source"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compress_webp_writes_a_valid_webp_sibling() {
+        let dir = temp_dir("cw");
+        let source = dir.join("pic.webp");
+        image::DynamicImage::new_rgb8(4, 4)
+            .save_with_format(&source, image::ImageFormat::WebP)
+            .unwrap();
+        let out = dir.join("pic-compressed.webp");
+        compress_image(&source, &out).unwrap();
+        let decoded = image::ImageReader::open(&out)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (4, 4));
+        assert_eq!(source_format_for(&out), Some(SourceImageFormat::WebP));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compress_refuses_lossless_sources() {
+        let dir = temp_dir("c-refuse");
+        let source = dir.join("x.png");
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+        assert!(compress_image(&source, &dir.join("x-compressed.png")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resize_and_compress_refuse_unknown_bytes() {
+        let dir = temp_dir("unknown");
+        let source = dir.join("blob.png");
+        std::fs::write(&source, b"not an image").unwrap();
+        assert!(resize_image(&source, &dir.join("b-50.png"), 0.5).is_err());
+        assert!(compress_image(&source, &dir.join("b-c.png")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -20,6 +20,12 @@ pub(crate) enum ImageViewCommand {
     ConvertToPng,
     ConvertToJpeg,
     ConvertToWebP,
+    /// Same-format sibling at half the original dimensions.
+    Resize50,
+    /// Same-format sibling at a quarter of the original dimensions.
+    Resize25,
+    /// Re-encode JPEG/WebP at fixed quality 75 into a `-compressed` sibling.
+    Compress,
 }
 
 /// PDF viewer verbs.

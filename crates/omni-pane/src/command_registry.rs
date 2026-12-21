@@ -250,6 +250,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Resize 50%",
+        img(ImageViewCommand::Resize50),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Resize 25%",
+        img(ImageViewCommand::Resize25),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Compress",
+        img(ImageViewCommand::Compress),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Next Page",
         pdf(PdfCommand::NextPage),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -704,12 +719,16 @@ pub(crate) fn command_applies(
         ) {
             return false;
         }
-        // Convert presets additionally require a static raster source that is
-        // not already in the target format; the tab's own path is the truth.
+        // Transform presets additionally require a static raster source for
+        // which the preset applies (convert-to-self and Compress on lossless
+        // sources are excluded); the tab's own path is the truth.
         if let crate::viewer_commands::ViewerCommand::Image(
             ImageViewCommand::ConvertToPng
             | ImageViewCommand::ConvertToJpeg
-            | ImageViewCommand::ConvertToWebP,
+            | ImageViewCommand::ConvertToWebP
+            | ImageViewCommand::Resize50
+            | ImageViewCommand::Resize25
+            | ImageViewCommand::Compress,
         ) = viewer
         {
             let preset = match viewer {
@@ -719,7 +738,16 @@ pub(crate) fn command_applies(
                 crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ConvertToJpeg) => {
                     omni_core::media_transforms::MediaPreset::ConvertToJpeg
                 }
-                _ => omni_core::media_transforms::MediaPreset::ConvertToWebP,
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ConvertToWebP) => {
+                    omni_core::media_transforms::MediaPreset::ConvertToWebP
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Resize50) => {
+                    omni_core::media_transforms::MediaPreset::Resize50
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Resize25) => {
+                    omni_core::media_transforms::MediaPreset::Resize25
+                }
+                _ => omni_core::media_transforms::MediaPreset::Compress,
             };
             let Some(Tab {
                 resource: Resource::Media { path, .. },
@@ -1239,6 +1267,146 @@ mod tests {
                 None,
                 false,
                 &convert(target)
+            ));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resize_and_compress_commands_apply_by_source_format() {
+        let dir =
+            std::env::temp_dir().join(format!("omni-pane-resize-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tab_for = |path: &std::path::Path| Tab {
+            resource: Resource::Media {
+                path: path.to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let resize_or_compress = |cmd| {
+            Command::Viewer(ViewerCommand::Image(match cmd {
+                "r50" => ImageViewCommand::Resize50,
+                "r25" => ImageViewCommand::Resize25,
+                _ => ImageViewCommand::Compress,
+            }))
+        };
+
+        // PNG: resizes offered, Compress absent.
+        let png = dir.join("p.png");
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        let png_tab = tab_for(&png);
+        assert!(command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &resize_or_compress("r50")
+        ));
+        assert!(command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &resize_or_compress("r25")
+        ));
+        assert!(!command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &resize_or_compress("compress")
+        ));
+
+        // JPEG: all three offered.
+        let jpeg = dir.join("p.jpg");
+        image::DynamicImage::new_rgb8(1, 1)
+            .save_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg_tab = tab_for(&jpeg);
+        for cmd in ["r50", "r25", "compress"] {
+            assert!(command_applies(
+                Some(&jpeg_tab),
+                None,
+                None,
+                None,
+                false,
+                &resize_or_compress(cmd)
+            ));
+        }
+
+        // BMP and TIFF: no Compress.
+        for (ext, fmt) in [
+            ("bmp", image::ImageFormat::Bmp),
+            ("tiff", image::ImageFormat::Tiff),
+        ] {
+            let path = dir.join(format!("p.{ext}"));
+            image::RgbaImage::new(1, 1)
+                .save_with_format(&path, fmt)
+                .unwrap();
+            let tab = tab_for(&path);
+            assert!(!command_applies(
+                Some(&tab),
+                None,
+                None,
+                None,
+                false,
+                &resize_or_compress("compress")
+            ));
+            assert!(command_applies(
+                Some(&tab),
+                None,
+                None,
+                None,
+                false,
+                &resize_or_compress("r50")
+            ));
+        }
+
+        // Non-Image viewer kinds and non-media tabs never see the commands.
+        let pdf_tab = Tab {
+            resource: Resource::Media {
+                path: png.clone(),
+                state: MediaState::for_kind(ViewerKind::Pdf),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        for cmd in ["r50", "r25", "compress"] {
+            assert!(!command_applies(
+                Some(&pdf_tab),
+                None,
+                None,
+                None,
+                false,
+                &resize_or_compress(cmd)
+            ));
+            assert!(!command_applies(
+                Some(&editor),
+                None,
+                None,
+                None,
+                false,
+                &resize_or_compress(cmd)
+            ));
+            assert!(!command_applies(
+                None,
+                None,
+                None,
+                None,
+                false,
+                &resize_or_compress(cmd)
             ));
         }
         std::fs::remove_dir_all(dir).unwrap();
