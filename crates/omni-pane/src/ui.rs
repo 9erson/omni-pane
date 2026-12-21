@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 /// The GPUI window's underlying NSView, used to reach the host `NSWindow`
 /// for native AppKit popup presentation.
-fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
+pub(crate) fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
     use raw_window_handle::RawWindowHandle;
     let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {

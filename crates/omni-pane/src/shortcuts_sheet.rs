@@ -232,15 +232,20 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
     // Copy Path is dispatched by the workspace ⌘⌥C global action, not
     // Files::key, so it carries no files command.
     es(true, false, true, "c", "Copy Path", None, true),
+    // #306: unified context-menu rows resolve Show in Finder (⌥⌘R) from
+    // this table; Files::key dispatches the same Finder command.
     es(
         true,
         false,
-        false,
-        "x",
-        "Cut",
-        Some(FilesCommand::Cut),
+        true,
+        "r",
+        "Show in Finder",
+        Some(FilesCommand::Finder),
         true,
     ),
+    // Get Info is a visible disabled menu placeholder until its slice
+    // (#308+) lands; the binding is display-only.
+    es(false, false, false, "i", "Get Info", None, true),
     es(
         true,
         false,

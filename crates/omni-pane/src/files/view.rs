@@ -25,7 +25,11 @@ use gpui_component::{
 use omni_core::directory_columns::{
     DirectoryColumn, DirectoryColumnLayout, HORIZONTAL_CHROME, ResolvedColumns,
 };
+use omni_core::explorer_menu::{
+    ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
+};
 use omni_core::favorites::RowSection;
+use omni_core::pane_menu::MenuEntry;
 use omni_core::row_click::{
     ClickPhase, RowClickOutcome, RowKind, RowModifiers, RowSurface, row_click_outcome,
 };
@@ -501,7 +505,6 @@ impl Files {
         let muted = cx.theme().muted_foreground;
         let hover = cx.theme().list_hover;
         let active = cx.theme().list_active;
-        let menu = self.menu(p.clone(), row.folder, false, cx);
         let target = p.clone();
         let completed = p.clone();
         let external = p.clone();
@@ -536,7 +539,7 @@ impl Files {
                     {
                         w.focus(&this.focus);
                         this.secondary_select(&p, secondary_section, cx);
-                        this.open_ctrl_menu(&p, row.folder, e.position, w, cx);
+                        this.open_row_menu(&p, row.folder, e.position, w, cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -624,13 +627,16 @@ impl Files {
                 }
             }))
             // #304: right-click is a reliable secondary click: select + focus
-            // the row (preserving an existing selection) before the
-            // context-menu trigger opens; no preview, navigation or drag.
+            // the row (preserving an existing selection) before the unified
+            // canonical menu (#306) opens at the pointer; no preview,
+            // navigation or drag.
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _: &MouseDownEvent, w, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
                     w.focus(&this.focus);
                     this.secondary_select(&secondary_target, secondary_section, cx);
+                    this.open_row_menu(&secondary_target, row.folder, e.position, w, cx);
+                    cx.stop_propagation();
                 }),
             )
             .on_drag(Drag(row.path.clone(), row.favorite), {
@@ -715,10 +721,7 @@ impl Files {
         if !tree {
             line = self.columns(line, row.date, row.size, row.kind, cx)
         }
-        div()
-            .id(("file-menu", i))
-            .child(line.context_menu(menu))
-            .into_any_element()
+        line.into_any_element()
     }
     fn columns(
         &self,
@@ -783,10 +786,12 @@ impl Files {
         cx.notify();
     }
 
-    /// #304: open the row menu at the press point for a Control-click — the
-    /// library context menu trigger only reacts to right-click, so the same
-    /// menu builder is rendered as an anchored overlay owned by Files.
-    fn open_ctrl_menu(
+    /// #306: present the unified canonical Explorer context menu at the
+    /// press point. Both surfaces (sidebar tree and directory tab) build
+    /// the descriptor from the same pure builder; on macOS it is presented
+    /// as a native AppKit popup anchored at the pointer (#305), elsewhere
+    /// as the GPUI popup overlay with disabled items kept visible.
+    fn open_row_menu(
         &mut self,
         p: &Path,
         folder: bool,
@@ -794,13 +799,121 @@ impl Files {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let builder = self.menu(p.to_owned(), folder, false, cx);
-        let menu = PopupMenu::build(w, cx, builder);
-        self.ctrl_menu_dismiss = Some(cx.subscribe(&menu, {
-            move |this, _, _: &DismissEvent, cx| {
-                this.ctrl_menu = None;
-                this.ctrl_menu_dismiss = None;
-                cx.notify();
+        let surface = if self.history.current().is_none() {
+            ExplorerSurface::Sidebar
+        } else {
+            ExplorerSurface::DirectoryTab
+        };
+        let target = ExplorerTarget::for_path(
+            p,
+            folder,
+            self.roots.contains(&p.to_owned()),
+            self.favorites.contains(p),
+        );
+        let flags = ExplorerMenuFlags {
+            clipboard_occupied: CLIP.with_borrow(|c| c.is_some()),
+            undo_available: !self.undo.is_empty(),
+            ..Default::default()
+        };
+        let descriptor = build_explorer_menu(surface, &target, flags, &mut |action, hint| {
+            explorer_menu_hint(action, hint, w)
+        });
+        #[cfg(target_os = "macos")]
+        {
+            let Some(ns_view) = crate::ui::native_window_view(w) else {
+                return;
+            };
+            let Some(window_ns) = ns_view.window() else {
+                return;
+            };
+            let origin =
+                omni_core::pane_menu::PopupOrigin::Pointer(omni_core::pane_menu::PointerPoint {
+                    x: at.x.to_f64(),
+                    y: at.y.to_f64(),
+                });
+            // Forward asynchronously after the nested AppKit tracking loop
+            // returns, mirroring the pane overflow menu's dismissal hygiene.
+            let selected = crate::native_menu::show_native_menu_at(&descriptor, origin, &window_ns);
+            let Some(action) = selected
+                .and_then(|ix| descriptor.items().nth(ix))
+                .map(|item| item.command)
+            else {
+                return;
+            };
+            let p = p.to_owned();
+            let weak = cx.weak_entity();
+            w.defer(cx, move |w, cx| {
+                let _ = weak.update(cx, |this, cx| this.run_menu_action(action, &p, w, cx));
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let weak = cx.weak_entity();
+            let target = p.to_owned();
+            let builder = move |mut menu: PopupMenu, _, _: &mut Context<PopupMenu>| -> PopupMenu {
+                for entry in &descriptor.entries {
+                    menu = match entry {
+                        MenuEntry::Separator => menu.separator(),
+                        MenuEntry::Item(item) => {
+                            let action = item.command;
+                            let enabled = item.enabled;
+                            let p = target.clone();
+                            let weak = weak.clone();
+                            menu.item(
+                                PopupMenuItem::new(item.label.clone())
+                                    .disabled(!enabled)
+                                    .on_click(move |_, w, cx| {
+                                        if !enabled {
+                                            return;
+                                        }
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.run_menu_action(action, &p, w, cx)
+                                        });
+                                    }),
+                            )
+                        }
+                    };
+                }
+                menu
+            };
+            let menu = PopupMenu::build(w, cx, builder);
+            self.ctrl_menu_dismiss = Some(cx.subscribe(&menu, {
+                move |this, _, _: &DismissEvent, cx| {
+                    this.ctrl_menu = None;
+                    this.ctrl_menu_dismiss = None;
+                    cx.notify();
+                }
+            }));
+            self.ctrl_menu = Some((at, menu));
+            cx.notify();
+        }
+    }
+    /// #306: dispatch a canonical menu action end to end. Placeholder
+    /// actions (Open With, Copy Name, Get Info) stay disabled in the
+    /// builder, so no dispatch path exists until their slices land.
+    fn run_menu_action(
+        &mut self,
+        action: ExplorerMenuAction,
+        p: &Path,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ExplorerMenuAction::Open => {
+                if p.is_dir() {
+                    if self.history.current().is_none() {
+                        // Sidebar folder: expand and enter like a
+                        // double-click (#304's ExpandNavigateTree path).
+                        if self.expanded.insert(p.to_owned()) {
+                            self.refresh(cx);
+                        }
+                        cx.emit(FileEvent::Navigate(p.to_owned()));
+                    } else {
+                        self.navigate(p.to_owned(), cx)
+                    }
+                } else {
+                    cx.emit(FileEvent::Open(p.to_owned(), false))
+                }
             }
         }));
         self.ctrl_menu = Some((at, menu));
@@ -1128,6 +1241,54 @@ impl Render for Files {
     }
 }
 
+/// #306: resolve a canonical menu action's shortcut hint live. Registered
+/// workspace commands come from the command registry/keymap; Explorer
+/// bindings come from the declarative Explorer shortcut table (#300).
+/// Falls back to the builder's canonical default hint.
+fn explorer_menu_hint(
+    action: ExplorerMenuAction,
+    default: Option<&str>,
+    w: &Window,
+) -> Option<String> {
+    use crate::commands::Command as WorkspaceCommand;
+    use crate::shortcuts_sheet::lookup_explorer_shortcut as lookup;
+    // Canonical glyph order matches `commands::shortcut_label` (⌘⇧⌥⌃).
+    let key_glyph = |key: &str| match key {
+        "space" => "Space".to_string(),
+        "backspace" => "⌫".to_string(),
+        other if other.chars().count() == 1 => other.to_uppercase(),
+        other => other.to_string(),
+    };
+    let display = |cmd: bool, alt: bool, key: &str| -> Option<String> {
+        lookup(cmd, false, alt, key)?;
+        let mut hint = String::new();
+        if cmd {
+            hint.push('⌘');
+        }
+        if alt {
+            hint.push('⌥');
+        }
+        hint.push_str(&key_glyph(key));
+        Some(hint)
+    };
+    match action {
+        ExplorerMenuAction::CopyPath => {
+            crate::commands::resolved_shortcut(WorkspaceCommand::CopyPath, w)
+                .or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::MoveToTrash => {
+            crate::commands::resolved_shortcut(WorkspaceCommand::DeleteFile, w)
+                .or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::ShowInFinder => {
+            display(true, true, "r").or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::GetInfo => {
+            display(false, false, "i").or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::Rename => {
+            display(false, false, "f2").or_else(|| default.map(str::to_string))
+        }
 /// #225: resolve the shared directory column layout for one pane width.
 /// Ephemeral per render; preferred widths stay in omni-core defaults and
 /// are never persisted or mutated by gating.
@@ -1186,6 +1347,29 @@ mod tests {
         );
         let r = resolved_columns(700.0);
         assert!(r.is_visible(DC::Size) && r.is_visible(DC::DateModified) && r.is_visible(DC::Kind));
+    }
+
+    #[test]
+    fn explorer_table_carries_the_new_menu_bindings() {
+        use crate::shortcuts_sheet::EXPLORER_SHORTCUTS;
+        let show = EXPLORER_SHORTCUTS
+            .iter()
+            .find(|e| e.action == "Show in Finder")
+            .expect("Show in Finder entry");
+        assert_eq!(
+            (show.cmd, show.shift, show.alt, show.key),
+            (true, false, true, "r")
+        );
+        assert_eq!(show.files_command, Some(Finder));
+        let info = EXPLORER_SHORTCUTS
+            .iter()
+            .find(|e| e.action == "Get Info")
+            .expect("Get Info entry");
+        assert_eq!(
+            (info.cmd, info.shift, info.alt, info.key),
+            (false, false, false, "i")
+        );
+        assert_eq!(info.files_command, None);
     }
 
     #[test]
