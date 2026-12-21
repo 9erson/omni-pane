@@ -11,9 +11,10 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Div, ExternalPaths, FontWeight, Image,
-    ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, Render, ScrollStrategy, Stateful,
-    Window, canvas, div, img, px, uniform_list,
+    AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, Div, ExternalPaths,
+    FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
+    Render, ScrollStrategy, Stateful, Window, anchored, canvas, deferred, div, img, px,
+    uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Sizable as _,
@@ -23,6 +24,10 @@ use gpui_component::{
 use omni_core::favorites::RowSection;
 use omni_core::row_click::{
     ClickPhase, RowClickOutcome, RowKind, RowModifiers, RowSurface, row_click_outcome,
+};
+use omni_core::secondary_click::{
+    PointerButton, PointerModifiers, SecondaryClick, SelectionTransition, classify_secondary_click,
+    selection_transition as secondary_selection_transition,
 };
 
 #[derive(Clone)]
@@ -468,6 +473,7 @@ impl Files {
         let target = p.clone();
         let completed = p.clone();
         let external = p.clone();
+        let secondary_target = p.clone();
         let secondary_section = row.section;
         let mut line = div()
             .id(("entry", i))
@@ -484,7 +490,24 @@ impl Files {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                    // #304: macOS Control-left-click is a secondary context
+                    // click, never a plain left-click: select + focus the
+                    // row and open its menu; no preview, navigation or drag.
+                    let pointer_mods = PointerModifiers {
+                        control: e.modifiers.control,
+                        shift: e.modifiers.shift,
+                        alt: e.modifiers.alt,
+                        platform: e.modifiers.platform,
+                    };
+                    if classify_secondary_click(PointerButton::Left, pointer_mods)
+                        == SecondaryClick::Yes
+                    {
+                        w.focus(&this.focus);
                         this.secondary_select(&p, secondary_section, cx);
+                        this.open_ctrl_menu(&p, row.folder, e.position, w, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     w.focus(&this.focus);
                     this.select(&p.clone(), row.section);
                     // #259: evaluate multi-click gestures on mouse-down so
@@ -531,6 +554,18 @@ impl Files {
             // every multi-click decision already ran on mouse-down above, so
             // its completion is a no-op and triple-clicks resolve cleanly.
             .on_click(cx.listener(move |_this, e: &ClickEvent, _, cx| {
+                // #304: a secondary click's completion must never preview.
+                let pointer_mods = PointerModifiers {
+                    control: e.modifiers().control,
+                    shift: e.modifiers().shift,
+                    alt: e.modifiers().alt,
+                    platform: e.modifiers().platform,
+                };
+                if classify_secondary_click(PointerButton::Left, pointer_mods)
+                    == SecondaryClick::Yes
+                {
+                    return;
+                }
                 let surface = if tree {
                     RowSurface::SidebarTree
                 } else {
@@ -556,6 +591,13 @@ impl Files {
                     cx.emit(FileEvent::Open(completed.clone(), true))
                 }
             }))
+            // #304: right-click is a reliable secondary click: select + focus
+            // the row (preserving an existing selection) before the
+            // context-menu trigger opens; no preview, navigation or drag.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, w, cx| {
+                    w.focus(&this.focus);
                     this.secondary_select(&secondary_target, secondary_section, cx);
                 }),
             )
@@ -671,18 +713,48 @@ impl Files {
     }
     /// Esc during an active file drag cancels it: the next drop is consumed
     /// with zero filesystem side effects (#295).
+    /// #304: apply the pure selection transition for a secondary click —
+    /// replace the selection with the clicked row unless it already holds it.
     fn secondary_select(&mut self, p: &Path, section: RowSection, cx: &mut Context<Self>) {
         let clicked = p.to_string_lossy().into_owned();
         let current = self
             .selected
             .as_deref()
             .map(|s| s.to_string_lossy().into_owned());
+        if secondary_selection_transition(current.as_deref(), &clicked)
+            == SelectionTransition::Preserve
+        {
+            return;
+        }
         self.select(p, section);
         cx.notify();
     }
 
     /// #304: open the row menu at the press point for a Control-click — the
     /// library context menu trigger only reacts to right-click, so the same
+    /// menu builder is rendered as an anchored overlay owned by Files.
+    fn open_ctrl_menu(
+        &mut self,
+        p: &Path,
+        folder: bool,
+        at: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let builder = self.menu(p.to_owned(), folder, false, cx);
+        let menu = PopupMenu::build(w, cx, builder);
+        self.ctrl_menu_dismiss = Some(cx.subscribe(&menu, {
+            move |this, _, _: &DismissEvent, cx| {
+                this.ctrl_menu = None;
+                this.ctrl_menu_dismiss = None;
+                cx.notify();
+            }
+        }));
+        self.ctrl_menu = Some((at, menu));
+        cx.notify();
+    }
+    /// Esc during an active file drag cancels it: the next drop is consumed
+    /// with zero filesystem side effects (#295).
     fn cancel_drag(&mut self, cx: &mut Context<Self>) -> bool {
         let cancelled = std::mem::take(&mut self.drag_cancelled);
         if cancelled {
@@ -973,8 +1045,22 @@ impl Render for Files {
         .flex_1()
         .min_h_0()
         .w_full();
-        root.child(list)
-            .when(self.busy, |s| s.child(div().px_2().child("Working…")))
+        root = root
+            .child(list)
+            .when(self.busy, |s| s.child(div().px_2().child("Working…")));
+        // #304: the Control-click row menu, anchored at the press point.
+        if let Some((at, menu)) = self.ctrl_menu.clone() {
+            root = root.child(
+                deferred(
+                    anchored()
+                        .position(at)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu),
+                )
+                .with_priority(usize::MAX - 1),
+            );
+        }
+        root
     }
 }
 

@@ -7,6 +7,7 @@ mod view;
 use folder_sizes::{FolderSizes, FsSizeSource, apply_folder_size};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::menu::PopupMenu;
 use listing::{FsDirSource, Listing, ListingCache, Row};
 use notify::{RecursiveMode, Watcher};
 use omni_core::dir_history::DirHistory;
@@ -138,6 +139,11 @@ pub struct Files {
     /// Esc was pressed during an active file drag: the next drop is a no-op
     /// with zero filesystem side effects (#295).
     drag_cancelled: bool,
+    /// Control-click (#304): the row menu the library context menu cannot
+    /// open (it only reacts to right-click), anchored at the press point.
+    ctrl_menu: Option<(Point<Pixels>, Entity<PopupMenu>)>,
+    /// Dismissal subscription for [`Self::ctrl_menu`]; dropped on replace.
+    ctrl_menu_dismiss: Option<Subscription>,
 }
 
 impl Files {
@@ -234,6 +240,8 @@ impl Files {
             cache: Arc::new(std::sync::Mutex::new(ListingCache::default())),
             folder_sizes: Arc::new(std::sync::Mutex::new(FolderSizes::default())),
             drag_cancelled: false,
+            ctrl_menu: None,
+            ctrl_menu_dismiss: None,
         };
         this.refresh(cx);
         this
