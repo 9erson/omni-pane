@@ -12,7 +12,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{NSEventModifierFlags, NSMenu, NSMenuItem, NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSString};
 
-use omni_core::pane_menu::{ContentRect, MenuDescriptor, TriggerRect, popup_anchor};
+use omni_core::pane_menu::{ContentRect, MenuDescriptor, PopupOrigin, TriggerRect, anchor_for};
 use std::cell::Cell;
 
 /// Ivars for the dispatch target: records which item was selected. The
@@ -95,9 +95,25 @@ pub fn show_native_menu<T>(
     trigger: TriggerRect,
     window: &NSWindow,
 ) -> Option<usize> {
+    show_native_menu_at(descriptor, PopupOrigin::Trigger(trigger), window)
+}
+
+/// Present `descriptor` as a native AppKit popup anchored at `origin`:
+/// either beneath a trigger's bounds or exactly at the pointer position
+/// (top-left-origin window coordinates). AppKit presents the popup above
+/// embedded browser views and clamps it on screen at scrolled or
+/// edge-adjacent locations, so no clipping occurs. Disabled entries are
+/// added with `setEnabled(false)`: AppKit greys them out in place and
+/// routes no clicks to their action. Returns the selected entry's index in
+/// `descriptor.items()` order, or `None` when the menu was dismissed.
+pub fn show_native_menu_at<T>(
+    descriptor: &MenuDescriptor<T>,
+    origin: PopupOrigin,
+    window: &NSWindow,
+) -> Option<usize> {
     let mtm = MainThreadMarker::new()?;
     let content = window.contentView()?;
-    let anchor = anchor_in_content_view(trigger, &content, window);
+    let anchor = anchor_in_content_view(origin, &content, window);
 
     let menu = NSMenu::new(mtm);
     let sink = MenuSelectionSink::new(mtm);
@@ -117,14 +133,18 @@ pub fn show_native_menu<T>(
         };
         let menu_item = NSMenuItem::new(mtm);
         menu_item.setTitle(&NSString::from_str(&title));
-        unsafe {
-            menu_item.setAction(Some(sel!(omniPaneMenuItemSelected:)));
-        }
         if let Some((flags, key)) = shortcut {
             menu_item.setKeyEquivalent(&NSString::from_str(&key));
             menu_item.setKeyEquivalentModifierMask(flags);
         }
-        menu_item.setEnabled(item.enabled);
+        // Shared disabled-entry rule: visible in position, greyed out,
+        // unclickable (AppKit routes no action for disabled items).
+        menu_item.setEnabled(omni_core::pane_menu::entry_is_interactable(item.enabled));
+        if menu_item.isEnabled() {
+            unsafe {
+                menu_item.setAction(Some(sel!(omniPaneMenuItemSelected:)));
+            }
+        }
         menu_item.setTag(ix as isize);
         let target = unsafe { Retained::cast_unchecked::<AnyObject>(sink.clone()) };
         unsafe {
@@ -141,10 +161,11 @@ pub fn show_native_menu<T>(
     sink.ivars().selected.get()
 }
 
-/// Map the trigger's top-left top-left-origin window bounds to the AppKit anchor in
-/// the content view's coordinates: query flippedness and bounds at click
-/// time, then delegate to the GPUI-free [`popup_anchor`] conversion.
-fn anchor_in_content_view(trigger: TriggerRect, content: &NSView, window: &NSWindow) -> NSPoint {
+/// Map the origin's top-left-origin window coordinates (trigger bounds or
+/// pointer point) to the AppKit anchor in the content view's coordinates:
+/// query flippedness and bounds at click time, then delegate to the GPUI-free
+/// shared conversion (`anchor_for`, single window-to-AppKit bridge).
+fn anchor_in_content_view(origin: PopupOrigin, content: &NSView, window: &NSWindow) -> NSPoint {
     let flipped = content.isFlipped();
     // Content view rect in AppKit window-base (bottom-left-origin) coords,
     // then converted to top-left-origin window coordinates.
@@ -156,7 +177,7 @@ fn anchor_in_content_view(trigger: TriggerRect, content: &NSView, window: &NSWin
         width: base.size.width,
         height: base.size.height,
     };
-    let anchor = popup_anchor(trigger, content_top_left, flipped);
+    let anchor = anchor_for(origin, content_top_left, flipped);
     NSPoint::new(anchor.x, anchor.y)
 }
 

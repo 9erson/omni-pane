@@ -51,6 +51,65 @@ pub struct AnchorPoint {
     pub y: f64,
 }
 
+/// A pointer position in top-left-origin *window* coordinates (logical
+/// points, e.g. a right-click location), used to anchor a popup at the
+/// pointer instead of at a trigger button's bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Where a popup originates: either a trigger button's window bounds
+/// (anchored beneath its bottom edge) or the raw pointer position (anchored
+/// at the point). Both convert through the same shared coordinate math, so
+/// there is exactly one window-to-AppKit conversion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PopupOrigin {
+    Trigger(TriggerRect),
+    Pointer(PointerPoint),
+}
+
+impl From<TriggerRect> for PopupOrigin {
+    fn from(trigger: TriggerRect) -> Self {
+        PopupOrigin::Trigger(trigger)
+    }
+}
+
+impl From<PointerPoint> for PopupOrigin {
+    fn from(pointer: PointerPoint) -> Self {
+        PopupOrigin::Pointer(pointer)
+    }
+}
+
+/// Pure origin-to-AppKit coordinate conversion for either popup origin:
+/// trigger bounds anchor directly beneath the button's bottom edge, a
+/// pointer position anchors exactly at the point. Both work for flipped and
+/// unflipped AppKit host views and arbitrary content rects.
+pub fn anchor_for(origin: PopupOrigin, content: ContentRect, flipped: bool) -> AnchorPoint {
+    match origin {
+        PopupOrigin::Trigger(trigger) => popup_anchor(trigger, content, flipped),
+        PopupOrigin::Pointer(point) => pointer_anchor(point, content, flipped),
+    }
+}
+
+/// Pure pointer-to-AppKit coordinate conversion: map a pointer's
+/// top-left-origin window position to the anchor point in the host content
+/// view's coordinates, at the point itself.
+///
+/// Works for flipped (`y` grows downward from the content view's top) and
+/// unflipped AppKit host views, non-zero content origins, and any window
+/// position — it is a pure function of the point and the content rect.
+pub fn pointer_anchor(point: PointerPoint, content: ContentRect, flipped: bool) -> AnchorPoint {
+    let x = point.x - content.x;
+    let y = if flipped {
+        point.y - content.y
+    } else {
+        content.height - (point.y - content.y)
+    };
+    AnchorPoint { x, y }
+}
+
 /// Pure trigger-to-AppKit coordinate conversion: map a trigger button's
 /// top-left-origin window bounds to the anchor point in the host content
 /// view's coordinates, directly beneath the button's bottom edge.
@@ -104,6 +163,15 @@ impl<T> MenuItem<T> {
             ..Self::pane(label, shortcut, command)
         }
     }
+}
+
+/// Shared disabled-entry presentation decision: a disabled entry stays
+/// visible in its fixed position but is greyed out and must not receive
+/// clicks or hover affordances. Both presenters (native `NSMenu` and the
+/// controlled popover) gate styling and pointer handling on this rule so
+/// the behavior cannot drift between platforms.
+pub fn entry_is_interactable(enabled: bool) -> bool {
+    enabled
 }
 
 /// A menu layer: actionable items and visual separators.
@@ -191,6 +259,27 @@ mod tests {
         let descriptor = MenuDescriptor::<Demo>::default();
         assert!(descriptor.entries.is_empty());
         assert_eq!(descriptor.items().count(), 0);
+    }
+
+    #[test]
+    fn disabled_entries_stay_in_position_but_are_not_interactable() {
+        let mut disabled = MenuItem::pane("Rename", Some("⏎".into()), Demo::Split);
+        disabled.enabled = false;
+        let descriptor = MenuDescriptor::new(vec![
+            MenuEntry::Item(MenuItem::pane("Open", None, Demo::Split)),
+            MenuEntry::Item(disabled),
+            MenuEntry::Item(MenuItem::pane("Delete", None, Demo::Split)),
+        ]);
+        // Disabled entries remain in their fixed display order.
+        let labels: Vec<_> = descriptor.items().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["Open", "Rename", "Delete"]);
+        // The shared presentation rule greys them out and makes them
+        // unclickable while enabled entries stay clickable.
+        assert!(entry_is_interactable(true));
+        assert!(!entry_is_interactable(false));
+        for item in descriptor.items() {
+            assert_eq!(entry_is_interactable(item.enabled), item.enabled);
+        }
     }
 }
 
@@ -310,5 +399,60 @@ mod anchor_tests {
         };
         let anchor = popup_anchor(TRIGGER, content, false);
         assert_eq!(anchor.y, 1600. - 44.);
+    }
+
+    /// A right-click inside the explorer list, full-window content view.
+    const POINTER: PointerPoint = PointerPoint { x: 300., y: 450. };
+
+    #[test]
+    fn flipped_pointer_anchor_is_at_the_point() {
+        let anchor = pointer_anchor(POINTER, CONTENT, true);
+        assert_eq!(anchor, AnchorPoint { x: 300., y: 450. });
+    }
+
+    #[test]
+    fn unflipped_pointer_anchor_mirrors_from_bottom() {
+        let anchor = pointer_anchor(POINTER, CONTENT, false);
+        // 800 - 450 = 350: same screen point in bottom-left-origin coords.
+        assert_eq!(anchor, AnchorPoint { x: 300., y: 350. });
+        // Flipped + unflipped describe the same screen point.
+        let flipped = pointer_anchor(POINTER, CONTENT, true);
+        assert_eq!(flipped.y + anchor.y, CONTENT.height);
+    }
+
+    #[test]
+    fn pointer_anchor_subtracts_split_pane_content_origin() {
+        let content = ContentRect {
+            x: 640.,
+            y: 28.,
+            width: 640.,
+            height: 772.,
+        };
+        let flipped = pointer_anchor(POINTER, content, true);
+        assert_eq!(flipped, AnchorPoint { x: -340., y: 422. });
+        let unflipped = pointer_anchor(POINTER, content, false);
+        assert_eq!(unflipped.y, 772. - 422.);
+    }
+
+    #[test]
+    fn edge_adjacent_pointer_stays_at_the_point_for_appkit_clamping() {
+        // Near the window's right/bottom edge AppKit clamps the popup on
+        // screen; the conversion must still hand AppKit the exact point.
+        let edge = PointerPoint { x: 1279., y: 799. };
+        assert_eq!(
+            pointer_anchor(edge, CONTENT, true),
+            AnchorPoint { x: 1279., y: 799. }
+        );
+    }
+
+    #[test]
+    fn anchor_for_dispatches_by_origin() {
+        let trigger_anchor = anchor_for(PopupOrigin::Trigger(TRIGGER), CONTENT, true);
+        assert_eq!(trigger_anchor, popup_anchor(TRIGGER, CONTENT, true));
+        let pointer_anchor_ = anchor_for(PopupOrigin::Pointer(POINTER), CONTENT, true);
+        assert_eq!(pointer_anchor_, pointer_anchor(POINTER, CONTENT, true));
+        // From impls keep call sites terse.
+        assert_eq!(PopupOrigin::from(TRIGGER), PopupOrigin::Trigger(TRIGGER));
+        assert_eq!(PopupOrigin::from(POINTER), PopupOrigin::Pointer(POINTER));
     }
 }

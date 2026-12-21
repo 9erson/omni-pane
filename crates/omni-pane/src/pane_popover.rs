@@ -10,7 +10,7 @@
 use gpui::{AnyElement, Context, div, prelude::*, px, relative};
 use gpui_component::ActiveTheme;
 
-use omni_core::pane_menu::{ContentRect, TriggerRect, popup_anchor};
+use omni_core::pane_menu::{ContentRect, PopupOrigin, TriggerRect, anchor_for};
 
 use crate::Workspace;
 use crate::commands::Command;
@@ -23,6 +23,15 @@ pub(crate) struct PaneMenuPopoverEntry {
     pub shortcut: Option<String>,
     pub command: Command,
     pub enabled: bool,
+}
+
+impl PaneMenuPopoverEntry {
+    /// Shared disabled-entry presentation decision: disabled rows stay
+    /// visible in their fixed position, render greyed out, and receive no
+    /// click or hover handling.
+    pub(crate) fn interactable(&self) -> bool {
+        omni_core::pane_menu::entry_is_interactable(self.enabled)
+    }
 }
 
 /// A live controlled popover: captured entries plus the window-relative
@@ -44,8 +53,28 @@ impl PaneMenuPopover {
         window_size: (f64, f64),
         to_command: impl Fn(T) -> Command,
     ) -> Self {
-        let anchor = popup_anchor(
-            trigger,
+        Self::open_at(
+            descriptor,
+            PopupOrigin::Trigger(trigger),
+            window_size,
+            to_command,
+        )
+    }
+
+    /// Snapshot `descriptor` anchored at `origin`: beneath a trigger's
+    /// bounds or exactly at the pointer position, in the window's
+    /// top-left-origin coordinate space, via the shared pure [`anchor_for`]
+    /// conversion. The popover's open/close lifecycle still notifies the
+    /// workspace shell's open-popover guard, so embedded browser views stay
+    /// hidden beneath it for the whole duration.
+    pub(crate) fn open_at<T: Copy>(
+        descriptor: &omni_core::pane_menu::MenuDescriptor<T>,
+        origin: PopupOrigin,
+        window_size: (f64, f64),
+        to_command: impl Fn(T) -> Command,
+    ) -> Self {
+        let anchor = anchor_for(
+            origin,
             ContentRect {
                 x: 0.0,
                 y: 0.0,
@@ -101,9 +130,12 @@ pub(crate) fn render_pane_menu_popover(
                 .py_1()
                 .rounded_sm()
                 .text_size(px(12.))
-                .when(!entry.enabled, |d| d.opacity(0.4))
-                .when(entry.enabled, |d| d.cursor_pointer())
-                .hover(|s| s.bg(theme.muted))
+                // Disabled rows: greyed out, no hover affordance, no click
+                // handler — visible in their fixed position but unclickable.
+                .when(entry.interactable(), |d| {
+                    d.cursor_pointer().hover(|s| s.bg(theme.muted))
+                })
+                .when(!entry.interactable(), |d| d.opacity(0.4))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -111,17 +143,19 @@ pub(crate) fn render_pane_menu_popover(
                 .when_some(entry.shortcut.clone(), |d, hint| {
                     d.child(div().text_color(theme.muted_foreground).child(hint))
                 })
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, w, cx| {
-                        this.pane_menu_popover = None;
-                        this.popover_closed(w, cx);
-                        if crate::pane_menu::pane_menu_activates(&command) {
-                            this.activate(this.state.current(), w, cx);
-                        }
-                        this.run(command, w, cx);
-                    }),
-                )
+                .when(entry.interactable(), |d| {
+                    d.on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, w, cx| {
+                            this.pane_menu_popover = None;
+                            this.popover_closed(w, cx);
+                            if crate::pane_menu::pane_menu_activates(&command) {
+                                this.activate(this.state.current(), w, cx);
+                            }
+                            this.run(command, w, cx);
+                        }),
+                    )
+                })
         }));
     // Click-away backdrop: any mouse press outside the card dismisses the
     // popover, notifying the shell (dismissal lifecycle) through
@@ -234,5 +268,35 @@ mod tests {
         );
         assert_eq!(popover.entries[0].command, Command::Close);
         assert!(!popover.entries[0].enabled);
+    }
+
+    #[test]
+    fn pointer_origin_anchors_popover_at_the_point() {
+        use omni_core::pane_menu::{MenuDescriptor, MenuEntry, MenuItem, PointerPoint};
+        let descriptor = MenuDescriptor::new(vec![MenuEntry::Item(MenuItem::pane(
+            "Close Tab",
+            None,
+            Command::Close,
+        ))]);
+        let popover = PaneMenuPopover::open_at(
+            &descriptor,
+            PopupOrigin::Pointer(PointerPoint { x: 300.0, y: 450.0 }),
+            (800.0, 600.0),
+            |c| c,
+        );
+        // GPUI renders top-left origin with the window as content rect, so
+        // the pointer anchor is the point itself.
+        assert_eq!(popover.anchor, (300.0, 450.0));
+    }
+
+    #[test]
+    fn disabled_entries_are_not_interactable() {
+        let mut entry = entry(Command::Close);
+        assert!(entry.interactable(), "enabled rows stay clickable");
+        entry.enabled = false;
+        assert!(
+            !entry.interactable(),
+            "disabled rows are greyed and unclickable"
+        );
     }
 }
