@@ -562,13 +562,13 @@ pub(crate) fn render_overlay_palette(
         return div().into_any_element();
     };
     let selected = palette.selected;
-    let matches = this.palette_matches(cx);
+    let matches = this.palette_matches(w, cx);
     div()
         .w(px(400.))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
             let key = event.keystroke.key.as_str();
             let count = if matches!(key, "up" | "down") {
-                this.palette_matches(cx).len()
+                this.palette_matches(w, cx).len()
             } else {
                 0
             };

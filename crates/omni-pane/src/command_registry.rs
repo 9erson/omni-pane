@@ -46,6 +46,12 @@ pub(crate) enum CommandScope {
     /// active tab exposes a filesystem path, or a visible Explorer holds a
     /// selection. Target resolution decides what actually copies.
     CopyPathTarget,
+    /// Unified external handoffs (#321): a resolved handoff target exists
+    /// on disk — file or folder. Evaluated from `resolve_file_targets`.
+    FileOrFolderTarget,
+    /// `Open With…` only: exactly one resolved target exists and is a
+    /// file, not a folder.
+    FileTarget,
     Viewer(ViewerKind),
 }
 
@@ -196,6 +202,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::CopyPosixPath,
         CommandScope::CopyPathTarget,
     ),
+    spec(
+        "Show in Finder",
+        Command::ShowInFinder,
+        CommandScope::FileOrFolderTarget,
+    ),
+    spec("Open With…", Command::OpenWith, CommandScope::FileTarget),
     spec("Toggle Inspector", Command::Inspector, CommandScope::Always),
     spec("Settings", Command::Settings, CommandScope::Always),
     spec(
@@ -479,6 +491,9 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("cmd-alt-c", Command::CopyPath, false),
     ("cmd-alt-shift-c", Command::CopyPosixPath, false),
     ("cmd-alt-b", Command::Inspector, false),
+    // #321: Show in Finder's single binding — global only, never in a
+    // context table or Explorer key handler; ⌘R (Refresh) stays untouched.
+    ("cmd-alt-r", Command::ShowInFinder, false),
     ("cmd-j", Command::Terminal, false),
     ("cmd-shift-b", Command::Browser, false),
     ("cmd-k", Command::Palette, false),
@@ -711,6 +726,7 @@ pub(crate) fn scope_applies(
     pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
     explorer_selection: bool,
+    file_targets: &[crate::file_target::FileTarget],
 ) -> bool {
     let is_editor = matches!(
         tab,
@@ -756,6 +772,10 @@ pub(crate) fn scope_applies(
         CommandScope::CopyPathTarget => {
             crate::copy_target::copy_target_applies(active_path, explorer_selection)
         }
+        CommandScope::FileOrFolderTarget => {
+            crate::file_target::file_or_folder_target_applies(file_targets)
+        }
+        CommandScope::FileTarget => crate::file_target::file_target_applies(file_targets),
         CommandScope::Viewer(kind) => matches!(
             tab,
             Some(Tab {
@@ -773,6 +793,7 @@ pub(crate) fn command_applies(
     pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
     explorer_selection: bool,
+    file_targets: &[crate::file_target::FileTarget],
     command: &Command,
 ) -> bool {
     if let Command::Viewer(viewer) = command {
@@ -783,6 +804,7 @@ pub(crate) fn command_applies(
             pathed_json_language,
             active_path,
             explorer_selection,
+            file_targets,
         ) {
             return false;
         }
@@ -838,6 +860,7 @@ pub(crate) fn command_applies(
                 pathed_json_language,
                 active_path,
                 explorer_selection,
+                file_targets,
             )
         })
 }
@@ -1025,6 +1048,7 @@ mod tests {
             None,
             Some(Path::new("/tmp/tools/main.py")),
             false,
+            &[],
             &Command::RunPythonScript
         ));
         // .pyi stub: no.
@@ -1034,6 +1058,7 @@ mod tests {
             None,
             Some(Path::new("/tmp/tools/main.pyi")),
             false,
+            &[],
             &Command::RunPythonScript
         ));
         // Unsaved scratchpad (no path): no until Save As gives it a .py name.
@@ -1043,6 +1068,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::RunPythonScript
         ));
         // Non-editor tabs and no tab at all: no.
@@ -1052,6 +1078,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::RunPythonScript
         ));
         assert!(!command_applies(
@@ -1060,6 +1087,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::RunPythonScript
         ));
     }
@@ -1098,6 +1126,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &cmd
             ));
             assert!(!command_applies(
@@ -1106,6 +1135,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &cmd
             ));
             assert!(!command_applies(
@@ -1114,9 +1144,10 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &cmd
             ));
-            assert!(!command_applies(None, None, None, None, false, &cmd));
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
             assert_eq!(palette_label(&cmd).is_some(), true);
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -1151,6 +1182,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::FormatJson
         ));
         assert!(!command_applies(
@@ -1159,6 +1191,7 @@ mod tests {
             Some("text"),
             None,
             false,
+            &[],
             &Command::ShowJsonTree
         ));
         assert!(command_applies(
@@ -1167,6 +1200,7 @@ mod tests {
             Some("text"),
             Some(Path::new("/tmp/notes.md")),
             false,
+            &[],
             &Command::PreviewMarkdown
         ));
         assert!(command_applies(
@@ -1175,6 +1209,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::EditMarkdownSource
         ));
         assert!(command_applies(
@@ -1183,6 +1218,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit))
         ));
         assert!(!command_applies(
@@ -1191,6 +1227,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage))
         ));
         // PDF page-export verbs are owned by the Pdf viewer kind alone.
@@ -1206,13 +1243,22 @@ mod tests {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportCurrentPageAsPng)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportAllPagesAsPng)),
         ] {
-            assert!(command_applies(Some(&pdf), None, None, None, false, &cmd));
+            assert!(command_applies(
+                Some(&pdf),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &cmd
+            ));
             assert!(!command_applies(
                 Some(&image),
                 None,
                 None,
                 None,
                 false,
+                &[],
                 &cmd
             ));
             assert!(!command_applies(
@@ -1221,6 +1267,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &cmd
             ));
         }
@@ -1230,6 +1277,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::Save
         ));
         // ExplorerSelection gates DeleteFile strictly on explorer visibility + selection.
@@ -1239,6 +1287,7 @@ mod tests {
             None,
             None,
             true,
+            &[],
             &Command::DeleteFile
         ));
         assert!(!command_applies(
@@ -1247,6 +1296,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::DeleteFile
         ));
         let json_tree = Tab {
@@ -1270,6 +1320,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &cmd
             ));
             assert!(!command_applies(
@@ -1278,9 +1329,10 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &cmd
             ));
-            assert!(!command_applies(None, None, None, None, false, &cmd));
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
         }
     }
     #[test]
@@ -1316,6 +1368,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &convert("png")
         ));
         assert!(command_applies(
@@ -1324,6 +1377,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &convert("jpeg")
         ));
         assert!(command_applies(
@@ -1332,6 +1386,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &convert("webp")
         ));
 
@@ -1356,6 +1411,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &convert(target)
             ));
             assert!(!command_applies(
@@ -1364,6 +1420,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &convert(target)
             ));
             assert!(!command_applies(
@@ -1372,6 +1429,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &convert(target)
             ));
         }
@@ -1394,6 +1452,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &convert(target)
             ));
         }
@@ -1433,6 +1492,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &resize_or_compress("r50")
         ));
         assert!(command_applies(
@@ -1441,6 +1501,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &resize_or_compress("r25")
         ));
         assert!(!command_applies(
@@ -1449,6 +1510,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &resize_or_compress("compress")
         ));
 
@@ -1465,6 +1527,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &resize_or_compress(cmd)
             ));
         }
@@ -1485,6 +1548,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &resize_or_compress("compress")
             ));
             assert!(command_applies(
@@ -1493,6 +1557,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &resize_or_compress("r50")
             ));
         }
@@ -1518,6 +1583,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &resize_or_compress(cmd)
             ));
             assert!(!command_applies(
@@ -1526,6 +1592,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &resize_or_compress(cmd)
             ));
             assert!(!command_applies(
@@ -1534,6 +1601,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &resize_or_compress(cmd)
             ));
         }
@@ -1597,6 +1665,7 @@ mod copy_path_tests {
                     None,
                     Some(Path::new("/tmp/x")),
                     false,
+                    &[],
                     &Command::CopyPath
                 ),
                 "{:?} must apply with a path",
@@ -1610,13 +1679,178 @@ mod copy_path_tests {
         let terminal = tab(Resource::Terminal(PathBuf::from("/tmp")));
         for t in [scratch, browser, terminal] {
             for cmd in [Command::CopyPath, Command::CopyPosixPath] {
-                assert!(!command_applies(Some(&t), None, None, None, false, &cmd));
-                assert!(command_applies(Some(&t), None, None, None, true, &cmd));
+                assert!(!command_applies(
+                    Some(&t),
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &cmd
+                ));
+                assert!(command_applies(Some(&t), None, None, None, true, &[], &cmd));
             }
         }
         // Media viewer with no path passed and no explorer selection: omitted.
         for cmd in [Command::CopyPath, Command::CopyPosixPath] {
-            assert!(!command_applies(None, None, None, None, false, &cmd));
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
         }
+    }
+}
+
+#[cfg(test)]
+mod file_target_tests {
+    use super::*;
+    use crate::commands::Command;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    fn tab(resource: Resource) -> Tab {
+        Tab {
+            resource,
+            pinned: false,
+            preview: false,
+        }
+    }
+
+    fn file_target(path: &str, folder: bool, exists: bool) -> crate::file_target::FileTarget {
+        crate::file_target::FileTarget {
+            path: PathBuf::from(path),
+            folder,
+            exists,
+        }
+    }
+
+    #[test]
+    fn show_in_finder_has_exactly_one_global_shortcut_cmd_alt_r() {
+        let globals: Vec<_> = GLOBAL_SHORTCUTS
+            .iter()
+            .filter(|(_, c, _)| *c == Command::ShowInFinder)
+            .collect();
+        assert_eq!(globals.len(), 1, "exactly one global shortcut");
+        assert_eq!(globals[0].0, "cmd-alt-r");
+        // Zero duplicates in any context table or Explorer key handler.
+        for &(key, command, _) in CONTEXT_BINDINGS {
+            assert!(
+                !(command == Command::ShowInFinder),
+                "ShowInFinder must not appear in CONTEXT_BINDINGS"
+            );
+            assert_ne!(key, "cmd-alt-r", "cmd-alt-r duplicated in a context table");
+        }
+        for entry in crate::shortcuts_sheet::EXPLORER_SHORTCUTS {
+            assert!(
+                entry.action != "Show in Finder",
+                "ShowInFinder must not be re-bound in the Explorer key handler"
+            );
+        }
+        // ⌘R (Refresh) stays untouched: no global or context binding is
+        // plain cmd-r or r-for-Refresh beyond the Files surface's own row.
+        assert!(!GLOBAL_SHORTCUTS.iter().any(|&(key, _, _)| key == "cmd-r"));
+    }
+
+    #[test]
+    fn open_with_has_no_default_shortcut() {
+        assert!(
+            !GLOBAL_SHORTCUTS
+                .iter()
+                .any(|(_, c, _)| matches!(c, Command::OpenWith)),
+            "Open With must carry no default shortcut"
+        );
+        assert!(
+            !CONTEXT_BINDINGS
+                .iter()
+                .any(|(_, c, _)| matches!(c, Command::OpenWith))
+        );
+    }
+
+    #[test]
+    fn palette_labels_are_unique_and_registered() {
+        assert_eq!(
+            palette_label(&Command::ShowInFinder),
+            Some("Show in Finder")
+        );
+        assert_eq!(palette_label(&Command::OpenWith), Some("Open With…"));
+        let mut seen = HashSet::new();
+        for spec in PALETTE_COMMANDS {
+            assert!(seen.insert((spec.label, spec.scope)));
+        }
+    }
+
+    #[test]
+    fn file_or_folder_scope_gates_on_an_existing_resolved_target() {
+        let directory = tab(Resource::Directory(PathBuf::from("/tmp/src")));
+        let existing_file = [file_target("/tmp/a.txt", false, true)];
+        let existing_folder = [file_target("/tmp/d", true, true)];
+        let missing = [file_target("/tmp/gone", false, false)];
+        for targets in [&existing_file, &existing_folder] {
+            assert!(command_applies(
+                Some(&directory),
+                None,
+                None,
+                None,
+                false,
+                targets,
+                &Command::ShowInFinder
+            ));
+        }
+        assert!(!command_applies(
+            Some(&directory),
+            None,
+            None,
+            None,
+            false,
+            &missing,
+            &Command::ShowInFinder
+        ));
+        // No resolvable target: omitted everywhere.
+        assert!(!command_applies(
+            Some(&directory),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &Command::ShowInFinder
+        ));
+    }
+
+    #[test]
+    fn file_scope_gates_on_a_single_existing_file_target() {
+        let single_file = [file_target("/tmp/a.txt", false, true)];
+        let single_folder = [file_target("/tmp/d", true, true)];
+        let multi = [
+            file_target("/tmp/a.txt", false, true),
+            file_target("/tmp/b.txt", false, true),
+        ];
+        let editor = tab(Resource::Editor(1));
+        assert!(command_applies(
+            Some(&editor),
+            None,
+            None,
+            None,
+            false,
+            &single_file,
+            &Command::OpenWith
+        ));
+        for targets in [&single_folder as &[_], &multi as &[_]] {
+            assert!(!command_applies(
+                Some(&editor),
+                None,
+                None,
+                None,
+                false,
+                targets,
+                &Command::OpenWith
+            ));
+        }
+        assert!(!command_applies(
+            Some(&editor),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &Command::OpenWith
+        ));
     }
 }

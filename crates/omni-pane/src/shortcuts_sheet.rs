@@ -232,17 +232,9 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
     // Copy Path is dispatched by the workspace ⌘⌥C global action, not
     // Files::key, so it carries no files command.
     es(true, false, true, "c", "Copy Path", None, true),
-    // #306: unified context-menu rows resolve Show in Finder (⌥⌘R) from
-    // this table; Files::key dispatches the same Finder command.
-    es(
-        true,
-        false,
-        true,
-        "r",
-        "Show in Finder",
-        Some(FilesCommand::Finder),
-        true,
-    ),
+    // #321: Show in Finder carries exactly one shortcut — the workspace
+    // ⌥⌘R global — so the Explorer table no longer re-binds it; the row
+    // comes from the registry section like Copy Path's ⌘⌥C.
     // Get Info (⌘I) is dispatched through the workspace unified registry
     // (cmd-i → GetInfo in the Files && !Input context, #309), mirroring
     // ⌘D, so it can never shadow text-editor shortcuts; no files command.

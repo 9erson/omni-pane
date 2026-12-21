@@ -84,6 +84,14 @@ pub(super) enum Command {
     CopyPath,
     /// Unified Copy POSIX Path: same resolution, POSIX single-quoted output.
     CopyPosixPath,
+    /// Unified external handoff (#321): reveal the resolved target in
+    /// Finder. Registered under `FileOrFolderTarget` with the single
+    /// global shortcut ⌥⌘R; the reveal itself lands in #322.
+    ShowInFinder,
+    /// Unified external handoff (#321): open the single resolved file
+    /// target with a chosen application. Registered under `FileTarget`
+    /// with no default shortcut; the picker lands in #322+.
+    OpenWith,
     /// Copy Name (#307): copy the resolved targets' final path components,
     /// newline-joined for a multi-selection, with a `Name copied` toast.
     /// Dispatched from the Explorer row menu.
@@ -471,6 +479,7 @@ impl Workspace {
                     None,
                     self.path(current).map(|p| p.as_path()),
                     false,
+                    &[],
                     &cmd,
                 ) {
                     return;
@@ -748,9 +757,28 @@ impl Workspace {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.report_toast(omni_core::copy_name::name_toast_message(), cx);
             }
+            Command::ShowInFinder => {
+                // #321: resolution and applicability only — at least one
+                // existing target must resolve. The Finder reveal itself
+                // lands in #322; until then dispatch is a quiet no-op.
+                let targets = self.resolve_file_targets(w, cx);
+                if !crate::file_target::file_or_folder_target_applies(&targets) {
+                    return;
+                }
+            }
+            Command::OpenWith => {
+                // #321: resolution and applicability only — exactly one
+                // existing file target must resolve. The Open With picker
+                // lands in #322; until then dispatch is a quiet no-op.
+                let targets = self.resolve_file_targets(w, cx);
+                if !crate::file_target::file_target_applies(&targets) {
+                    return;
+                }
+            }
             Command::EditMarkdownSource => {
                 let tab = self.state.tab(self.state.current());
-                if crate::command_registry::command_applies(tab, None, None, None, false, &cmd) {
+                if crate::command_registry::command_applies(tab, None, None, None, false, &[], &cmd)
+                {
                     self.convert_markdown_tab(false, w, cx);
                 }
             }
@@ -763,6 +791,7 @@ impl Workspace {
                     None,
                     self.path(id).map(|p| p.as_path()),
                     false,
+                    &[],
                     &cmd,
                 ) {
                     self.convert_markdown_tab(true, w, cx);
@@ -905,6 +934,7 @@ impl Workspace {
                     None,
                     None,
                     false,
+                    &[],
                     &cmd,
                 ) {
                     return;
@@ -958,6 +988,7 @@ impl Workspace {
                     Some(&self.editor_language(doc)),
                     None,
                     false,
+                    &[],
                     &cmd,
                 ) {
                     return;
@@ -999,6 +1030,7 @@ impl Workspace {
                     None,
                     None,
                     false,
+                    &[],
                     &Command::Viewer(viewer_command),
                 ) {
                     return;
@@ -1181,7 +1213,7 @@ impl Workspace {
             return;
         };
         let selected = palette.selected;
-        let commands = self.palette_matches(cx);
+        let commands = self.palette_matches(w, cx);
         if let Some((_, cmd)) = commands.get(selected).cloned() {
             self.run_palette_command(cmd, w, cx);
         }
@@ -1256,7 +1288,7 @@ impl Workspace {
             )
             .into_any_element()
     }
-    pub(super) fn palette_matches(&self, cx: &App) -> Vec<(String, Command)> {
+    pub(super) fn palette_matches(&self, w: &Window, cx: &App) -> Vec<(String, Command)> {
         use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
         // The active tab's ownership gate, shared by every Commands-mode
         // path: viewer verbs defer to the owner-applicability function and
@@ -1270,6 +1302,7 @@ impl Workspace {
             .unwrap_or_default();
         let explorer_selection =
             self.state.explorer() && self.explorer.read(cx).selected().is_some();
+        let file_targets = self.resolve_file_targets(w, cx);
         let gate = |command: &Command| {
             command_applies(
                 active,
@@ -1278,6 +1311,7 @@ impl Workspace {
                 self.copyable_active_path(self.state.current())
                     .map(|p| p.as_path()),
                 explorer_selection,
+                &file_targets,
                 command,
             )
         };

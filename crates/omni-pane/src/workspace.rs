@@ -799,6 +799,47 @@ impl Workspace {
         })
     }
 
+    /// Gather the live external-handoff inputs (#321) and run the GPUI-free
+    /// resolver: focused Explorer surface's selection, the active directory
+    /// tab's selection (falling back to its current folder), the active
+    /// tab's filesystem path, then a visible Explorer selection.
+    pub(super) fn resolve_file_targets(
+        &self,
+        w: &Window,
+        cx: &App,
+    ) -> Vec<crate::file_target::FileTarget> {
+        let focused = self
+            .focused_files(w, cx)
+            .or_else(|| self.palette_files_focus.clone());
+        let focused_selection = focused
+            .as_ref()
+            .and_then(|files| files.read(cx).selected().map(Path::to_owned));
+        let directory = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_directory())
+            .cloned();
+        let directory_selection: Vec<PathBuf> = directory
+            .as_ref()
+            .and_then(|dir| dir.read(cx).selected().map(Path::to_owned))
+            .into_iter()
+            .collect();
+        let directory_folder = directory.as_ref().and_then(|dir| dir.read(cx).directory());
+        let active_path = self.copyable_active_path(self.state.current()).cloned();
+        let explorer_selection = if self.state.explorer() {
+            self.explorer.read(cx).selected().map(Path::to_owned)
+        } else {
+            None
+        };
+        crate::file_target::resolve_file_targets(crate::file_target::FileTargetInput {
+            focused_selection: focused_selection.as_deref(),
+            directory_selection: &directory_selection,
+            directory_folder: directory_folder.as_deref(),
+            active_path: active_path.as_deref(),
+            explorer_selection: explorer_selection.as_deref(),
+        })
+    }
+
     pub(super) fn cwd(&self, cx: &App) -> PathBuf {
         let id = self.state.current();
         if let Some(t) = self.views.get(&id).and_then(|v| v.as_terminal()) {

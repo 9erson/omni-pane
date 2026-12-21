@@ -1464,7 +1464,8 @@ fn explorer_menu_hint(
                 .or_else(|| default.map(str::to_string))
         }
         ExplorerMenuAction::ShowInFinder => {
-            display(true, true, "r").or_else(|| default.map(str::to_string))
+            crate::commands::resolved_shortcut(WorkspaceCommand::ShowInFinder, w)
+                .or_else(|| default.map(str::to_string))
         }
         ExplorerMenuAction::GetInfo => {
             crate::commands::resolved_shortcut(WorkspaceCommand::GetInfo, w)

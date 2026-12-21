@@ -45,6 +45,7 @@ pub fn markdown_flags(tab: Option<&Tab>, active_path: Option<&Path>) -> (bool, b
             None,
             None,
             false,
+            &[],
             &Command::EditMarkdownSource,
         )
     });
@@ -55,6 +56,7 @@ pub fn markdown_flags(tab: Option<&Tab>, active_path: Option<&Path>) -> (bool, b
             None,
             active_path,
             false,
+            &[],
             &Command::PreviewMarkdown,
         )
     });

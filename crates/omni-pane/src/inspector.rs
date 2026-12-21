@@ -194,6 +194,7 @@ pub(crate) fn inspector_transforms(
                 pathed_json_language,
                 active_path,
                 false,
+                &[],
                 &spec.command,
             )
         })
