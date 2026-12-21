@@ -12,6 +12,8 @@ mod editor;
 mod editor_apply_test;
 #[cfg(test)]
 mod editor_token_test;
+#[cfg(test)]
+mod explorer_focus_test;
 mod file_watch;
 mod files;
 #[cfg(test)]

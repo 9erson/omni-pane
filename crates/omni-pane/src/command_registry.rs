@@ -169,6 +169,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec("Zen Mode", Command::Zen, CommandScope::Always),
     spec("Toggle Explorer", Command::Explorer, CommandScope::Always),
     spec(
+        "Focus Explorer",
+        Command::FocusExplorer,
+        CommandScope::Always,
+    ),
+    spec(
         "Delete File",
         Command::DeleteFile,
         CommandScope::ExplorerSelection,

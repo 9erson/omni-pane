@@ -65,6 +65,9 @@ pub(super) enum Command {
     /// Window-scoped Zen focus toggle (render-time collapse).
     Zen,
     Explorer,
+    /// Reveal (if hidden) and focus the Explorer sidebar without collapsing.
+    /// Always applicable; no default keybinding.
+    FocusExplorer,
     DeleteFile,
     /// Unified Copy Path: copy the resolved target's raw path and raise a
     /// toast. Dispatched from shortcuts, palette and the Explorer menu.
@@ -457,7 +460,23 @@ impl Workspace {
                 self.changed(cx);
             }
             Command::Explorer => {
+                // #227: toggling is a focus hand-off, from every entry point
+                // (shortcut, title-strip button, palette, pane context menu).
+                let opening = !self.state.explorer();
                 self.state.toggle_explorer();
+                if opening {
+                    w.focus(&self.explorer_focus(cx));
+                } else {
+                    self.focus_current(w, cx);
+                }
+                self.changed(cx);
+            }
+            Command::FocusExplorer => {
+                // #227: reveal when hidden, focus without collapsing when visible.
+                if !self.state.explorer() {
+                    self.state.set_explorer(true);
+                }
+                w.focus(&self.explorer_focus(cx));
                 self.changed(cx);
             }
             Command::Inspector => {

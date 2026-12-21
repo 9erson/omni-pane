@@ -347,7 +347,6 @@ impl Workspace {
         .detach();
     }
 
-    #[cfg(test)]
     pub(super) fn explorer_focus(&self, cx: &App) -> gpui::FocusHandle {
         gpui::Focusable::focus_handle(self.explorer.read(cx), cx)
     }

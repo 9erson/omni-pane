@@ -13,9 +13,9 @@ use gpui::prelude::{
 };
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, Div, ExternalPaths,
-    FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
-    Render, ScrollStrategy, Stateful, Window, anchored, canvas, deferred, div, img, px,
-    uniform_list,
+    Focusable as _, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent,
+    Pixels, Point, Render, ScrollStrategy, Stateful, Window, anchored, canvas, deferred, div, img,
+    px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Sizable as _,
@@ -989,6 +989,17 @@ impl Render for Files {
             .text_color(cx.theme().foreground)
             .bg(cx.theme().background)
             .on_key_down(cx.listener(Self::key))
+            // #227: clicking anywhere inside the Explorer surface — including
+            // empty space beneath the rows — gives it keyboard focus, but
+            // never steals it from an active inline input field.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, w, cx| {
+                    if !this.input.focus_handle(cx).is_focused(w) {
+                        w.focus(&this.focus);
+                    }
+                }),
+            )
             .on_drop(cx.listener(move |this, d: &ExternalPaths, _, cx| {
                 this.finder_drop(d, dir.clone(), cx);
                 cx.stop_propagation()
