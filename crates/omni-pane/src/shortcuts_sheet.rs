@@ -303,6 +303,27 @@ pub(crate) fn lookup_explorer_shortcut(
     })
 }
 
+/// Glyph string for a shared-table action (`Go Back` → `⌘[`), honoring the
+/// canonical display override. `None` when the action is not in the table.
+pub(crate) fn explorer_shortcut_glyph(action: &str) -> Option<String> {
+    EXPLORER_SHORTCUTS
+        .iter()
+        .find(|e| e.action == action)
+        .map(|e| {
+            e.display
+                .map(str::to_owned)
+                .unwrap_or_else(|| format_key(&e.spec()))
+        })
+}
+
+/// Toolbar tooltip for an Explorer control (#302): `"Action (glyph)"` via the
+/// #299 formatter, with the shortcut glyph derived from the shared #300 table
+/// so a tooltip and its cheatsheet row cannot drift. Controls without a
+/// binding (`More Actions`, `New Folder`) render the bare label.
+pub(crate) fn explorer_tooltip(label: &str, action: &str) -> String {
+    crate::tooltip::format_tooltip(label, explorer_shortcut_glyph(action).as_deref())
+}
+
 /// One action-and-shortcut cheatsheet row. `raw_keys` keeps the registry
 /// spelling so filtering can match both the formatted glyphs and the raw text.
 #[derive(Clone, Debug, PartialEq)]
@@ -969,5 +990,30 @@ mod tests {
             .map(|e| e.shortcut.clone())
             .collect();
         assert_eq!(deletes, vec!["⌫", "⌦"]);
+    }
+
+    #[test]
+    fn explorer_tooltip_glyphs_come_from_the_shared_table() {
+        // #302: toolbar tooltips reuse the cheatsheet table's specs so the
+        // two surfaces cannot drift.
+        assert_eq!(
+            explorer_tooltip("Back", "Go Back"),
+            format!("Back ({})", explorer_shortcut_glyph("Go Back").unwrap())
+        );
+        assert_eq!(explorer_tooltip("Back", "Go Back"), "Back (⌘[)");
+        assert_eq!(explorer_tooltip("Forward", "Go Forward"), "Forward (⌘])");
+        assert_eq!(
+            explorer_tooltip("Enclosing Folder", "Open Enclosing Folder"),
+            "Enclosing Folder (⌘↑)"
+        );
+        assert_eq!(
+            explorer_tooltip("Refresh", "Refresh"),
+            format!("Refresh ({})", explorer_shortcut_glyph("Refresh").unwrap())
+        );
+        assert_eq!(explorer_tooltip("Refresh", "Refresh"), "Refresh (⌘R)");
+        // Unbound controls render the bare label through the same formatter.
+        assert_eq!(explorer_tooltip("More Actions", ""), "More Actions");
+        assert_eq!(explorer_tooltip("New Folder", ""), "New Folder");
+        assert_eq!(explorer_shortcut_glyph("Not In Table"), None);
     }
 }

@@ -1143,6 +1143,16 @@ impl Files {
                 .child(label)
                 .on_click(cx.listener(move |this, _, w, cx| this.command(cmd, p.clone(), w, cx)))
         };
+        // #302: tooltip labels and their shortcut glyphs come from the shared
+        // Explorer shortcut table (#300) via the #299 formatter.
+        let tip = |label: &str, action: &str| {
+            crate::shortcuts_sheet::explorer_tooltip(label, action).to_owned()
+        };
+        let tooltip = |text: String| {
+            move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+            }
+        };
         if let Some(dir) = self.history.current() {
             let nav = [
                 ("‹", "Back", "Go Back", Back, self.history.can_go_back()),
@@ -1166,6 +1176,7 @@ impl Files {
                     button(i, glyph.into(), cmd, current.clone())
                         .flex_shrink_0()
                         .text_size(px(16.))
+                        .tooltip(tooltip(tip(label, action)))
                         .when(!enabled, |s| s.opacity(0.35)),
                 );
             }
@@ -1209,8 +1220,18 @@ impl Files {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Explorer"),
                 )
-                .child(button(3, "＋".into(), Add, current.clone()));
+                .child(
+                    button(3, "＋".into(), Add, current.clone())
+                        .tooltip(tooltip(tip("New Folder", ""))),
+                );
         }
+        // #302: the hidden-files tooltip is state-dependent — the click
+        // action it describes, not the current visibility.
+        let hidden_label = if self.hidden {
+            "Hide Hidden Files"
+        } else {
+            "Show Hidden Files"
+        };
         bar.child(
             button(
                 4,
@@ -1224,10 +1245,16 @@ impl Files {
                 current.clone(),
             )
             .text_size(px(11.))
-            .text_color(cx.theme().muted_foreground),
+            .text_color(cx.theme().muted_foreground)
+            .tooltip(tooltip(tip(hidden_label, "Toggle Hidden Files"))),
+        )
+        .child(
+            button(5, "↻".into(), Refresh, current.clone())
+                .tooltip(tooltip(tip("Refresh", "Refresh"))),
         )
         .child(
             button(6, "•••".into(), Location, current.clone())
+                .tooltip(tooltip(tip("More Actions", "")))
                 .context_menu(self.menu(current, true, true, cx)),
         )
     }

@@ -245,17 +245,24 @@ impl Render for Browser {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(Button::new("back").small().label("←").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if let Some(web) = &this.web {
-                                let _ = web.read(cx).raw().evaluate_script("history.back()");
-                            }
-                        },
-                    )))
+                    .child(
+                        // #302: browser toolbar tooltips through the shared
+                        // #299 formatter (no bound shortcuts, bare labels).
+                        Button::new("back")
+                            .small()
+                            .label("←")
+                            .tooltip(crate::tooltip::format_tooltip("Back", None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(web) = &this.web {
+                                    let _ = web.read(cx).raw().evaluate_script("history.back()");
+                                }
+                            })),
+                    )
                     .child(
                         Button::new("forward")
                             .small()
                             .label("→")
+                            .tooltip(crate::tooltip::format_tooltip("Forward", None))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(web) = &this.web {
                                     let _ = web.read(cx).raw().evaluate_script("history.forward()");
@@ -266,6 +273,7 @@ impl Render for Browser {
                         Button::new("reload")
                             .small()
                             .label("↻")
+                            .tooltip(crate::tooltip::format_tooltip("Reload", None))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(web) = &this.web {
                                     let _ = web.read(cx).raw().evaluate_script("location.reload()");
