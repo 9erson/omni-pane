@@ -1577,15 +1577,17 @@ impl Files {
         }
     }
 
-    /// Return on a path-bar submission (#275). Pure classification lives in
-    /// `omni_core::path_bar`; this only applies the outcome to the tab.
+    /// Return on a path-bar submission (#275, #277). Pure classification
+    /// lives in `omni_core::path_bar`; this applies the outcome to the tab,
+    /// or to the sidebar tree via `reveal` (which adds the containing
+    /// folder as a root when the target lies outside existing roots).
     fn submit_path_bar(&mut self, value: &str, w: &mut Window, cx: &mut Context<Self>) {
         let sidebar = self.history.current().is_none();
         let current = match self.history.current().map(Path::to_path_buf) {
             Some(dir) => dir,
             None => self.sidebar_active_root(),
         };
-        let Some(current) = self.history.current().map(Path::to_path_buf) else {
+        let Some(edit) = self.path_edit.as_mut() else {
             return;
         };
         let home_dir = home();
@@ -1607,9 +1609,22 @@ impl Files {
             }
             outcome => {
                 match outcome {
-                    omni_core::path_bar::PathSubmit::Navigate(target) => self.navigate(target, cx),
+                    omni_core::path_bar::PathSubmit::Navigate(target) => {
+                        if sidebar {
+                            self.reveal(target, cx)
+                        } else {
+                            self.navigate(target, cx)
+                        }
+                    }
                     omni_core::path_bar::PathSubmit::Open(file) => {
-                        cx.emit(FileEvent::Open(file, false))
+                        // #277: the sidebar reveals the item in the tree
+                        // (adding its containing folder as a root when it
+                        // lies outside existing roots) instead of opening.
+                        if sidebar {
+                            self.reveal(file, cx)
+                        } else {
+                            cx.emit(FileEvent::Open(file, false))
+                        }
                     }
                     // Same directory: exit cleanly, no duplicate history
                     // entry and no redundant refresh.
