@@ -9,6 +9,7 @@ use gpui::prelude::{
 use gpui::{
     Action, App, AppContext as _, AsKeystroke as _, ClipboardItem, Context, Entity, KeyBinding,
     KeyContext, Keystroke, Menu, MenuItem, OsAction, PathPromptOptions, PromptLevel,
+    SystemMenuType, Window, div, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Root,
@@ -84,6 +85,15 @@ pub(super) enum Command {
     OpenFile,
     OpenFolder,
     Save,
+    /// OS-integrated Edit menu verbs: forwarded to the focused input as the
+    /// shared editor edit actions (`gpui_component::input`), so behavior and
+    /// key equivalents match the native menu roles.
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
     Activate(Id),
     Line(u32),
     File(usize),
@@ -150,6 +160,7 @@ impl Workspace {
 
 /// What the dirty-run prompt's choice maps to. `None` (Cancel or a
 /// dismissed prompt) blocks the run.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum RunAction {
     SaveAndRun,
     RunSaved,
@@ -232,6 +243,11 @@ pub(super) fn install(cx: &mut App) {
             .chain(context_bindings)
             .chain(find_roots_bindings),
     );
+    // Install the native macOS menu bar immediately after the key bindings
+    // register: GPUI resolves each item's right-aligned key equivalent from
+    // the keymap at this moment, so a re-install (Settings refresh) re-syncs
+    // the displayed shortcuts with the live overrides.
+    cx.set_menus(build_menus());
     // A hidden Explorer can leave focus on a node absent from the current frame.
     // GPUI then dispatches from the root and reaches only the global Run listener.
     cx.on_action(|action: &Run, cx| {
@@ -251,6 +267,60 @@ pub(super) fn install(cx: &mut App) {
             });
         });
     });
+}
+
+/// Translate the GPUI-free [`crate::menu_bar`] descriptor into GPUI menus.
+/// Every item carries the shared `Run` action — the single dispatch path used
+/// by shortcuts, the palette and context menus — and GPUI fills each item's
+/// key equivalent from the live keymap. OS-integrated Edit verbs additionally
+/// map to their AppKit selectors (`cut:`, `copy:`, `paste:`, `selectAll:`).
+fn build_menus() -> Vec<Menu> {
+    crate::menu_bar::menu_bar()
+        .iter()
+        .map(|menu| Menu {
+            name: menu.label.into(),
+            items: render_menu_entries(menu.items),
+        })
+        .collect()
+}
+
+fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<MenuItem> {
+    use crate::menu_bar::{MenuEntry, OsEdit};
+    entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Item {
+                label,
+                command,
+                os_edit,
+            } => match os_edit {
+                Some(os_edit) => MenuItem::os_action(
+                    gpui::SharedString::from(*label),
+                    Run { command: *command },
+                    match os_edit {
+                        OsEdit::Undo => OsAction::Undo,
+                        OsEdit::Redo => OsAction::Redo,
+                        OsEdit::Cut => OsAction::Cut,
+                        OsEdit::Copy => OsAction::Copy,
+                        OsEdit::Paste => OsAction::Paste,
+                        OsEdit::SelectAll => OsAction::SelectAll,
+                    },
+                ),
+                None => {
+                    MenuItem::action(gpui::SharedString::from(*label), Run { command: *command })
+                }
+            },
+            MenuEntry::Separator => MenuItem::separator(),
+            MenuEntry::Services => MenuItem::os_submenu(
+                gpui::SharedString::from("Services"),
+                SystemMenuType::Services,
+            ),
+            MenuEntry::Submenu { label, items } => MenuItem::submenu(Menu {
+                name: (*label).into(),
+                items: render_menu_entries(items),
+            }),
+        })
+        .collect()
 }
 
 pub(super) fn valid_shortcut(key: &str) -> bool {
@@ -518,6 +588,15 @@ impl Workspace {
             }
             Command::Close => self.close(self.state.current(), w, cx),
             Command::Save => self.save(self.state.current(), false, false, w, cx),
+            // OS-integrated Edit verbs: forward to the focused element so the
+            // standard editor edit actions handle them exactly as their
+            // keyboard shortcuts do (no-op when nothing editable is focused).
+            Command::Undo => w.dispatch_action(Box::new(gpui_component::input::Undo), cx),
+            Command::Redo => w.dispatch_action(Box::new(gpui_component::input::Redo), cx),
+            Command::Cut => w.dispatch_action(Box::new(gpui_component::input::Cut), cx),
+            Command::Copy => w.dispatch_action(Box::new(gpui_component::input::Copy), cx),
+            Command::Paste => w.dispatch_action(Box::new(gpui_component::input::Paste), cx),
+            Command::SelectAll => w.dispatch_action(Box::new(gpui_component::input::SelectAll), cx),
             Command::Pin => {
                 self.state.toggle_pin(self.state.current());
                 self.sort_pins();

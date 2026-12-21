@@ -1,0 +1,377 @@
+//! GPUI-free native macOS menu bar descriptor. Declares the complete menu
+//! bar — Omni Pane, File, Edit, View, Window, Help — in standard HIG order as
+//! a static table of [`MenuEntry`] leaves that all carry a
+//! [`crate::commands::Command`]. Because every leaf routes through the single
+//! shared `Run` dispatch action, menu items execute the exact commands as
+//! their keyboard shortcuts (unsaved-draft protection and session behavior
+//! identical) and GPUI populates right-aligned key equivalents live from the
+//! keymap at install time, so Settings overrides are reflected automatically.
+//! The GPUI-typed translation lives beside the key-binding installer in
+//! [`crate::commands`]; this module stays render- and framework-free so the
+//! bar's structure is testable without GPUI.
+
+use crate::commands::Command;
+
+/// OS-integrated edit role for an item: AppKit routes Cut/Copy/Paste/
+/// SelectAll to the standard `cut:`/`copy:`/`paste:`/`selectAll:` selectors
+/// of the first responder, and the item participates in menu validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OsEdit {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// One menu bar entry. Every actionable leaf is a `Command`, guaranteeing the
+/// single shared dispatch path used by shortcuts, the palette and context
+/// menus. `Submenu` is reserved for future grouped entries (e.g. Open With /
+/// Show in Finder slots under File).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MenuEntry {
+    Item {
+        label: &'static str,
+        command: Command,
+        os_edit: Option<OsEdit>,
+    },
+    Separator,
+    /// The native AppKit Services submenu (lives inside the app menu).
+    Services,
+    Submenu {
+        label: &'static str,
+        items: &'static [MenuEntry],
+    },
+}
+
+/// One top-level menu of the bar.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MenuBarMenu {
+    pub(crate) label: &'static str,
+    pub(crate) items: &'static [MenuEntry],
+}
+
+const fn cmd(label: &'static str, command: Command) -> MenuEntry {
+    MenuEntry::Item {
+        label,
+        command,
+        os_edit: None,
+    }
+}
+
+const fn edit(label: &'static str, command: Command, os_edit: OsEdit) -> MenuEntry {
+    MenuEntry::Item {
+        label,
+        command,
+        os_edit: Some(os_edit),
+    }
+}
+
+const SEP: MenuEntry = MenuEntry::Separator;
+
+/// The complete menu bar in standard macOS order: app menu first, Help
+/// rightmost per HIG. Titles use plain text with `…` where the item opens a
+/// dialog/overlay; key equivalents are never baked into titles — GPUI reads
+/// them from the live keymap.
+pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
+    MenuBarMenu {
+        label: "Omni Pane",
+        items: &[
+            cmd("Settings…", Command::Settings),
+            MenuEntry::Services,
+            SEP,
+            cmd("Quit Omni Pane", Command::Quit),
+        ],
+    },
+    MenuBarMenu {
+        label: "File",
+        items: &[
+            cmd("New Tab", Command::NewTab),
+            cmd("New Window", Command::NewWindow),
+            SEP,
+            cmd("Open File…", Command::OpenFile),
+            cmd("Open Folder…", Command::OpenFolder),
+            SEP,
+            cmd("Save", Command::Save),
+            cmd("Save As…", Command::SaveAs),
+            SEP,
+            cmd("Close Tab", Command::Close),
+            cmd("Reopen Closed Tab", Command::ReopenClosedTab),
+        ],
+    },
+    MenuBarMenu {
+        label: "Edit",
+        items: &[
+            edit("Undo", Command::Undo, OsEdit::Undo),
+            edit("Redo", Command::Redo, OsEdit::Redo),
+            SEP,
+            edit("Cut", Command::Cut, OsEdit::Cut),
+            edit("Copy", Command::Copy, OsEdit::Copy),
+            edit("Paste", Command::Paste, OsEdit::Paste),
+            edit("Select All", Command::SelectAll, OsEdit::SelectAll),
+            SEP,
+            cmd("Find & Replace Across Roots…", Command::FindAcrossRoots),
+        ],
+    },
+    MenuBarMenu {
+        label: "View",
+        items: &[
+            cmd("Command Palette…", Command::Palette),
+            cmd("Find Workspace File…", Command::FindFile),
+            SEP,
+            cmd("Toggle Explorer", Command::Explorer),
+            cmd("Toggle Inspector", Command::Inspector),
+            SEP,
+            cmd("Zen Mode", Command::Zen),
+            SEP,
+            cmd("Split Right", Command::SplitRight),
+            cmd("Split Down", Command::SplitDown),
+            cmd("Split Left", Command::SplitLeft),
+            cmd("Split Up", Command::SplitUp),
+        ],
+    },
+    MenuBarMenu {
+        label: "Window",
+        items: &[
+            cmd("Next Tab", Command::NextTab),
+            cmd("Previous Tab", Command::PreviousTab),
+            cmd("Swap Panes", Command::SwapPanes),
+            cmd("Equalize Splits", Command::EqualizeSplits),
+        ],
+    },
+    MenuBarMenu {
+        label: "Help",
+        items: &[
+            cmd("Search…", Command::Palette),
+            cmd("Keyboard Shortcuts", Command::Shortcuts),
+        ],
+    },
+];
+
+/// The full bar in declared order.
+pub(crate) const fn menu_bar() -> &'static [MenuBarMenu] {
+    MENU_BAR
+}
+
+/// Iterate actionable items (including through submenus) in display order.
+pub(crate) fn items<'a>(entries: &'a [MenuEntry]) -> impl Iterator<Item = &'a MenuEntry> {
+    entries.iter().flat_map(|entry| match entry {
+        MenuEntry::Submenu { items: sub, .. } => {
+            Box::new(items(sub)) as Box<dyn Iterator<Item = _>>
+        }
+        _ => Box::new(std::iter::once(entry)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_registry::{GLOBAL_SHORTCUTS, palette_label};
+
+    fn menus() -> &'static [MenuBarMenu] {
+        menu_bar()
+    }
+
+    fn labels(menu: &MenuBarMenu) -> Vec<&'static str> {
+        menu.items
+            .iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Item { label, .. } => Some(*label),
+                MenuEntry::Submenu { label, .. } => Some(*label),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bar_declares_standard_menu_order_with_help_rightmost() {
+        let names: Vec<_> = menus().iter().map(|m| m.label).collect();
+        assert_eq!(
+            names,
+            vec!["Omni Pane", "File", "Edit", "View", "Window", "Help"]
+        );
+        assert_eq!(menus().last().expect("menus").label, "Help");
+    }
+
+    #[test]
+    fn app_menu_holds_settings_services_and_quit() {
+        let app = &menus()[0];
+        assert_eq!(labels(app), vec!["Settings…", "Quit Omni Pane"]);
+        assert!(app.items.contains(&MenuEntry::Services));
+        assert!(app.items.iter().any(|e| matches!(
+            e,
+            MenuEntry::Item {
+                command: Command::Quit,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn file_menu_matches_ticket_structure() {
+        let file = menus().iter().find(|m| m.label == "File").expect("File");
+        assert_eq!(
+            labels(file),
+            vec![
+                "New Tab",
+                "New Window",
+                "Open File…",
+                "Open Folder…",
+                "Save",
+                "Save As…",
+                "Close Tab",
+                "Reopen Closed Tab",
+            ]
+        );
+        // Separators group the flat entries so downstream Open With /
+        // Show in Finder slots can slot in later.
+        assert_eq!(
+            file.items
+                .iter()
+                .filter(|e| matches!(e, MenuEntry::Separator))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn edit_menu_lists_os_integrated_verbs_before_find_across_roots() {
+        let edit_menu = menus().iter().find(|m| m.label == "Edit").expect("Edit");
+        let expected = [
+            ("Undo", Command::Undo, OsEdit::Undo),
+            ("Redo", Command::Redo, OsEdit::Redo),
+            ("Cut", Command::Cut, OsEdit::Cut),
+            ("Copy", Command::Copy, OsEdit::Copy),
+            ("Paste", Command::Paste, OsEdit::Paste),
+            ("Select All", Command::SelectAll, OsEdit::SelectAll),
+        ];
+        let mut seen = edit_menu.items.iter().filter_map(|entry| match entry {
+            MenuEntry::Item {
+                label,
+                command,
+                os_edit,
+            } => Some((*label, *command, *os_edit)),
+            _ => None,
+        });
+        for (label, command, os) in expected {
+            assert_eq!(seen.next(), Some((label, command, Some(os))));
+        }
+        // Everything else in the Edit menu: a separator then the cross-root
+        // search entry, last.
+        assert!(matches!(
+            edit_menu.items.last(),
+            Some(MenuEntry::Item {
+                command: Command::FindAcrossRoots,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn view_and_window_menus_carry_the_declared_commands() {
+        let view = menus().iter().find(|m| m.label == "View").expect("View");
+        for command in [
+            Command::Palette,
+            Command::FindFile,
+            Command::Explorer,
+            Command::Inspector,
+            Command::Zen,
+            Command::SplitRight,
+            Command::SplitDown,
+            Command::SplitLeft,
+            Command::SplitUp,
+        ] {
+            assert!(
+                view.items
+                    .iter()
+                    .any(|e| matches!(e, MenuEntry::Item { command: c, .. } if *c == command))
+            );
+        }
+        let window = menus()
+            .iter()
+            .find(|m| m.label == "Window")
+            .expect("Window");
+        assert_eq!(
+            labels(window),
+            vec!["Next Tab", "Previous Tab", "Swap Panes", "Equalize Splits"]
+        );
+    }
+
+    #[test]
+    fn help_menu_is_rightmost_and_opens_palette_and_cheatsheet() {
+        let help = menus().last().expect("Help");
+        assert_eq!(labels(help), vec!["Search…", "Keyboard Shortcuts"]);
+        for (label, command) in [
+            ("Search…", Command::Palette),
+            ("Keyboard Shortcuts", Command::Shortcuts),
+        ] {
+            assert!(help.items.iter().any(
+                |e| matches!(e, MenuEntry::Item { command: c, .. } if *c == command)
+                    && matches!(e, MenuEntry::Item { label: l, .. } if *l == label)
+            ));
+        }
+    }
+
+    #[test]
+    fn every_item_routes_through_the_shared_command_registry() {
+        for menu in menus() {
+            for entry in items(&menu.items) {
+                let MenuEntry::Item {
+                    command, os_edit, ..
+                } = entry
+                else {
+                    continue;
+                };
+                // Non-edit commands must exist in the shared registry — the
+                // palette table (or the palette itself, which is its own
+                // command) or the shortcut table — so labels and
+                // applicability stay shared; the six OS edit verbs are the
+                // only direct dispatch additions.
+                if os_edit.is_none() {
+                    let in_palette = palette_label(command).is_some();
+                    let in_shortcuts = GLOBAL_SHORTCUTS.iter().any(|&(_, c, _)| c == *command);
+                    assert!(
+                        in_palette || in_shortcuts || *command == Command::Palette,
+                        "{command:?} must be a registered command"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn help_and_app_key_equivalents_come_from_live_keymap_defaults() {
+        // ⌘K opens the palette from Search…, ⌘/ opens the cheatsheet from
+        // Keyboard Shortcuts — verified against the default shortcut table
+        // the keymap installs; Settings overrides replace these at install.
+        for (key, command) in [("cmd-k", Command::Palette), ("cmd-/", Command::Shortcuts)] {
+            assert!(
+                GLOBAL_SHORTCUTS
+                    .iter()
+                    .any(|&(k, c, _)| k == key && c == command),
+                "{key} must back {command:?}"
+            );
+            assert!(crate::commands::valid_shortcut(key));
+        }
+    }
+
+    #[test]
+    fn edit_verbs_have_default_shortcuts_for_key_equivalents() {
+        for (key, command) in [
+            ("cmd-z", Command::Undo),
+            ("cmd-shift-z", Command::Redo),
+            ("cmd-x", Command::Cut),
+            ("cmd-c", Command::Copy),
+            ("cmd-v", Command::Paste),
+            ("cmd-a", Command::SelectAll),
+        ] {
+            assert!(
+                GLOBAL_SHORTCUTS
+                    .iter()
+                    .any(|&(k, c, _)| k == key && c == command),
+                "{key} must default-bind {command:?} so the Edit menu shows an equivalent"
+            );
+        }
+    }
+}

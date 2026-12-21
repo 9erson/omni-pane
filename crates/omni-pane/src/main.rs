@@ -29,6 +29,7 @@ mod inspector_dispatch_test;
 mod json_tree;
 mod large_file;
 mod markdown;
+mod menu_bar;
 mod native_menu;
 mod palette;
 mod pane_menu;

@@ -470,6 +470,15 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("cmd-t", Command::NewTab, false),
     ("cmd-w", Command::Close, false),
     ("cmd-s", Command::Save, false),
+    // OS-integrated Edit verbs: defaults so the native Edit menu shows key
+    // equivalents; the editor's own input-context bindings for the same keys
+    // still win while an input is focused.
+    ("cmd-z", Command::Undo, false),
+    ("cmd-shift-z", Command::Redo, false),
+    ("cmd-x", Command::Cut, false),
+    ("cmd-c", Command::Copy, false),
+    ("cmd-v", Command::Paste, false),
+    ("cmd-a", Command::SelectAll, false),
     ("cmd-o", Command::OpenFile, false),
     ("cmd-,", Command::Settings, false),
     ("cmd-/", Command::Shortcuts, false),
