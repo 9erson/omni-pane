@@ -18,7 +18,7 @@ use gpui::{
     deferred, div, img, px, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, Sizable as _,
+    ActiveTheme, Icon, IconName, Sizable as _,
     input::Input,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
 };
@@ -332,8 +332,20 @@ impl Files {
                 "enter" | "down" | "right" => {
                     if row.folder && self.history.current().is_some() {
                         self.navigate(row.path, cx)
-                    } else if row.folder && !k.modifiers.platform {
-                        self.toggle(row.path, cx)
+                    } else if row.folder
+                        && self.history.current().is_none()
+                        && !k.modifiers.platform
+                    {
+                        // #260: Return on a selected sidebar-tree folder
+                        // mirrors the double-click exactly — expand (refresh
+                        // only if newly expanded) then request navigation.
+                        if self.expanded.insert(row.path.clone()) {
+                            self.refresh(cx);
+                        }
+                        cx.emit(FileEvent::Navigate(row.path.clone()));
+                    } else if self.history.current().is_none() {
+                        // #228: sidebar Enter opens permanently through the
+                        // non-focus-stealing seam.
                     } else {
                         cx.emit(FileEvent::Open(row.path, false))
                     }
@@ -376,7 +388,7 @@ impl Files {
             } else if folder && self.history.current().is_none() {
                 items.push((
                     if self.favorites.contains(&p) {
-                        "Unpin"
+                        "Remove from Favorites"
                     } else {
                         "Pin to Favorites"
                     },
@@ -581,6 +593,9 @@ impl Files {
                     .resolve(f32::from(self.width), HORIZONTAL_CHROME),
             )
         };
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
         let mut line = div()
             .id(("entry", i))
             .flex()
@@ -595,6 +610,7 @@ impl Files {
                 px(8. + row.depth as f32 * 15.)
             })
             .when(tree, |s| s.gap_1())
+            .group("row")
             .hover(move |s| s.bg(hover))
             .when(selected, |s| s.bg(active))
             .on_mouse_down(
@@ -675,6 +691,8 @@ impl Files {
                             }
                             cx.emit(FileEvent::Navigate(target.clone()));
                         }
+                        // #228: sidebar double-clicks open permanently through
+                        // the non-focus-stealing seam.
                         RowClickOutcome::OpenPermanent => {
                             cx.emit(FileEvent::Open(target.clone(), false))
                         }
@@ -746,9 +764,9 @@ impl Files {
             });
         if row.folder {
             let dest = row.path.clone();
-            line = line
+            let target_folder = row.folder;
+            let mut drop_line = line
                 .drag_over::<Drag>(|s, _, _, cx| s.bg(cx.theme().drop_target))
-                .drag_over::<ExternalPaths>(|s, _, _, cx| s.bg(cx.theme().drop_target))
                 .on_drop(cx.listener(move |this, d: &Drag, w, cx| {
                     this.drag_drop(
                         d.0.clone(),
@@ -759,15 +777,22 @@ impl Files {
                         cx,
                     );
                     cx.stop_propagation()
-                }))
-                .on_drop(cx.listener(move |this, d: &ExternalPaths, _, cx| {
-                    this.finder_drop(d, Some(external.clone()), cx);
-                    cx.stop_propagation()
                 }));
+            if row.folder {
+                drop_line = drop_line
+                    .drag_over::<ExternalPaths>(|s, _, _, cx| s.bg(cx.theme().drop_target))
+                    .on_drop(cx.listener(move |this, d: &ExternalPaths, _, cx| {
+                        this.finder_drop(d, Some(external.clone()), cx);
+                        cx.stop_propagation()
+                    }));
+            }
+            line = drop_line;
         }
         if tree {
-            // The disclosure arrow toggles expansion only; its own click
-            // region stops propagation so the row's navigate click never fires.
+            // The disclosure arrow toggles expansion only. #260: it reacts on
+            // mouse-down and stops propagation there, so its press never
+            // reaches the row's gesture — a rapid chevron double-click toggles
+            // twice and never expands-navigates.
             let arrow = row.path.clone();
             let mut chevron = div()
                 .id(("disclose", i))
@@ -777,10 +802,13 @@ impl Files {
             chevron = if row.folder {
                 chevron
                     .child(if expanded { "⌄" } else { "›" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(arrow.clone(), cx);
-                        cx.stop_propagation();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle(arrow.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    )
             } else {
                 chevron.child("")
             };
@@ -1199,6 +1227,12 @@ impl Files {
     }
     /// Drop point for an internal file drag (#295). Favorite-to-favorite is a
     /// pure pin reorder; everything else validates before any filesystem work.
+    /// Drop point for an internal file drag (#295, #271). Favorite-to-favorite
+    /// is a pure pin reorder — valid only when both endpoints are
+    /// Favorites-section rows, so a workspace item dragged onto a favorite
+    /// folder still transfers into it. Everything else validates before any
+    /// filesystem work; a non-folder target (a favorited file hit by a
+    /// non-favorite drag) is a silent no-op.
     fn drag_drop(
         &mut self,
         source: PathBuf,
@@ -1428,7 +1462,7 @@ impl Render for Files {
             }))
             .on_drop(cx.listener(move |this, d: &Drag, w, cx| {
                 if let Some(p) = target.clone() {
-                    this.drag_drop(d.0.clone(), p, d.1, false, w.modifiers().alt, cx)
+                    this.drag_drop(d.0.clone(), p, d.1, false, true, w.modifiers().alt, cx)
                 }
             }))
             .child(

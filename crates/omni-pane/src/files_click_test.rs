@@ -165,6 +165,12 @@ fn tree_row_y(files: &Entity<files::Files>, cx: &TestAppContext, path: &Path) ->
     44.0 + 24.0 * index as f32 + 2.0
 }
 
+/// X of the disclosure arrow on a depth-0 tree row (#260): the row's 7px
+/// leading padding plus half of the 10px arrow slot.
+const TREE_CHEVRON_X: f32 = 12.0;
+/// X on the tree row body, clear of the 10px disclosure slot at every
+/// depth (a depth-1 chevron spans x 22–32, so 30 would hit it).
+const TREE_ROW_X: f32 = 60.0;
 #[gpui::test]
 fn directory_tab_single_click_selects_without_navigating(cx: &mut TestAppContext) {
     let root = temp_tree("tab-single");
@@ -305,9 +311,9 @@ fn sidebar_tree_double_click_folder_expands_and_requests_navigate_once(cx: &mut 
     let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
     // Roots start collapsed (#313): expand the root row before reaching `sub`.
     let root_y = tree_row_y(&files, cx, &root);
-    double_click(&window, cx, DIR_ROW_X, root_y);
+    double_click(&window, cx, TREE_ROW_X, root_y);
     let y = tree_row_y(&files, cx, &sub);
-    double_click(&window, cx, DIR_ROW_X, y);
+    double_click(&window, cx, TREE_ROW_X, y);
     assert_eq!(
         rec.borrow().nav_count(&sub),
         1,
@@ -325,9 +331,9 @@ fn sidebar_tree_single_click_folder_only_selects(cx: &mut TestAppContext) {
     let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
     // Roots start collapsed (#313): expand the root row before reaching `sub`.
     let root_y = tree_row_y(&files, cx, &root);
-    double_click(&window, cx, DIR_ROW_X, root_y);
+    double_click(&window, cx, TREE_ROW_X, root_y);
     let y = tree_row_y(&files, cx, &sub);
-    click(&window, cx, DIR_ROW_X, y, 1, false);
+    click(&window, cx, TREE_ROW_X, y, 1, false);
     assert_eq!(selected(&files, cx), Some(sub.clone()));
     assert_eq!(
         rec.borrow().nav_count(&sub),
@@ -345,9 +351,9 @@ fn sidebar_tree_file_single_click_previews_on_completion(cx: &mut TestAppContext
     let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
     // Roots start collapsed (#313): expand the root row before reaching the file.
     let root_y = tree_row_y(&files, cx, &root);
-    double_click(&window, cx, DIR_ROW_X, root_y);
+    double_click(&window, cx, TREE_ROW_X, root_y);
     let y = tree_row_y(&files, cx, &file);
-    click(&window, cx, DIR_ROW_X, y, 1, false);
+    click(&window, cx, TREE_ROW_X, y, 1, false);
     assert_eq!(
         rec.borrow().open_count(&file, true),
         1,
@@ -355,6 +361,98 @@ fn sidebar_tree_file_single_click_previews_on_completion(cx: &mut TestAppContext
     );
     assert_eq!(rec.borrow().open_count(&file, false), 0);
     let _ = files;
+}
+
+#[gpui::test]
+fn sidebar_tree_chevron_click_expands_without_navigating(cx: &mut TestAppContext) {
+    let root = temp_tree("tree-chevron-single");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    let y = tree_row_y(&files, cx, &root);
+    click(&window, cx, TREE_CHEVRON_X, y, 1, false);
+    assert!(
+        visible(&files, cx, &sub),
+        "a single chevron click must expand the folder"
+    );
+    assert!(
+        rec.borrow().navigates.is_empty(),
+        "a chevron click must never navigate"
+    );
+    assert_eq!(rec.borrow().opens, vec![]);
+}
+
+#[gpui::test]
+fn sidebar_tree_chevron_double_click_only_toggles_and_never_navigates(cx: &mut TestAppContext) {
+    let root = temp_tree("tree-chevron-double");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    let y = tree_row_y(&files, cx, &root);
+    // A rapid double-click on the arrow toggles twice (expand, collapse) and
+    // never reaches the row's expand-navigate gesture.
+    double_click(&window, cx, TREE_CHEVRON_X, y);
+    assert!(
+        !visible(&files, cx, &sub),
+        "two chevron clicks must toggle back to collapsed"
+    );
+    assert!(
+        rec.borrow().navigates.is_empty(),
+        "rapid chevron clicks must never navigate or open"
+    );
+    assert_eq!(rec.borrow().opens, vec![]);
+}
+
+#[gpui::test]
+fn sidebar_tree_double_click_already_expanded_folder_keeps_expanded_and_navigates_once(
+    cx: &mut TestAppContext,
+) {
+    let root = temp_tree("tree-double-expanded");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    // Expand via the chevron only, so the row gesture is untouched so far.
+    let y = tree_row_y(&files, cx, &root);
+    click(&window, cx, TREE_CHEVRON_X, y, 1, false);
+    double_click(&window, cx, TREE_ROW_X, y);
+    assert_eq!(
+        rec.borrow().nav_count(&root),
+        1,
+        "double-click on an already-expanded folder still navigates exactly once"
+    );
+    assert!(
+        visible(&files, cx, &sub),
+        "an already-expanded folder must stay expanded"
+    );
+    assert_eq!(rec.borrow().opens, vec![]);
+}
+
+#[gpui::test]
+fn sidebar_tree_return_on_selected_folder_expands_and_navigates_like_double_click(
+    cx: &mut TestAppContext,
+) {
+    let root = temp_tree("tree-return");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    // Expand the collapsed root, select the nested folder, then press Return.
+    let root_y = tree_row_y(&files, cx, &root);
+    double_click(&window, cx, TREE_ROW_X, root_y);
+    let y = tree_row_y(&files, cx, &sub);
+    click(&window, cx, TREE_ROW_X, y, 1, false);
+    let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
+    vtc.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        is_held: false,
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        rec.borrow().nav_count(&sub),
+        1,
+        "Return on a selected tree folder must navigate exactly once"
+    );
+    assert!(visible(&files, cx, &sub), "the folder must stay expanded");
+    assert_eq!(rec.borrow().opens, vec![]);
 }
 
 #[gpui::test]
@@ -378,3 +476,5 @@ fn return_on_selected_folder_navigates_identically_to_double_click(cx: &mut Test
         "Return must navigate exactly once"
     );
 }
+    double_click(&window, cx, TREE_ROW_X, root_y);
+    let y = tree_row_y(&files, cx, &sub);
