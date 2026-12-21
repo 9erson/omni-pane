@@ -8,6 +8,7 @@ use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_FILES, KEY_CTX_FILES_NON_INPUT, palette_label,
 };
 use crate::commands::Command;
+use crate::files::Command as FilesCommand;
 use crate::viewer_commands::{
     AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
 };
@@ -45,6 +46,261 @@ impl ShortcutCategory {
     ];
 }
 
+/// One declarative Explorer & directory-tab shortcut (#300): the key parts
+/// the Explorer key handler matches, the cheatsheet action label, and — when
+/// the binding routes through `Files::key` — the files command it dispatches.
+/// GPUI-free: modifier flags plus a `Keystroke`-named key; `spec()` renders
+/// the registry-style string the cheatsheet formats.
+pub(crate) struct ExplorerShortcut {
+    pub(crate) cmd: bool,
+    pub(crate) shift: bool,
+    pub(crate) alt: bool,
+    pub(crate) key: &'static str,
+    pub(crate) action: &'static str,
+    /// `None` when the handler consuming this binding lives elsewhere
+    /// (workspace action dispatch or the Files selection-navigation match).
+    pub(crate) files_command: Option<crate::files::Command>,
+    /// The Explorer handler only consumes the binding when a row is selected.
+    pub(crate) needs_selection: bool,
+    /// Canonical glyph override when `Kbd::format` can't distinguish the key
+    /// (it renders both `backspace` and `delete` as ⌫); `None` formats via
+    /// `format_key`.
+    pub(crate) display: Option<&'static str>,
+}
+
+impl ExplorerShortcut {
+    /// Registry-style keystroke spec ("shift-cmd-n") for glyph formatting
+    /// and raw-key filtering.
+    pub(crate) fn spec(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        if self.cmd {
+            parts.push("cmd");
+        }
+        parts.push(self.key);
+        parts.join("-")
+    }
+}
+
+const fn es(
+    cmd: bool,
+    shift: bool,
+    alt: bool,
+    key: &'static str,
+    action: &'static str,
+    files_command: Option<crate::files::Command>,
+    needs_selection: bool,
+) -> ExplorerShortcut {
+    ExplorerShortcut {
+        cmd,
+        shift,
+        alt,
+        key,
+        action,
+        files_command,
+        needs_selection,
+        display: None,
+    }
+}
+
+/// Same as `es` but with a canonical glyph override (⌦ for forward delete).
+const fn esd(
+    cmd: bool,
+    shift: bool,
+    alt: bool,
+    key: &'static str,
+    action: &'static str,
+    files_command: Option<crate::files::Command>,
+    needs_selection: bool,
+    display: &'static str,
+) -> ExplorerShortcut {
+    ExplorerShortcut {
+        cmd,
+        shift,
+        alt,
+        key,
+        action,
+        files_command,
+        needs_selection,
+        display: Some(display),
+    }
+}
+
+/// The shared Explorer & directory-tab shortcut table (#300): the single
+/// source for the cheatsheet's `Explorer & Files` section (and, in a later
+/// slice, Explorer toolbar tooltips). Entries whose `files_command` is
+/// `Some` are consumed directly by `Files::key` via `lookup_explorer_shortcut`
+/// so the table and the handlers cannot drift; the `None` entries are
+/// consumed by the workspace action registry (Copy Path, Delete) or the
+/// Files selection-navigation match (arrows, Enter).
+pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
+    es(
+        true,
+        false,
+        false,
+        "l",
+        "Focus Location",
+        Some(FilesCommand::Location),
+        false,
+    ),
+    es(
+        true,
+        false,
+        false,
+        "[",
+        "Go Back",
+        Some(FilesCommand::Back),
+        false,
+    ),
+    es(
+        true,
+        false,
+        false,
+        "]",
+        "Go Forward",
+        Some(FilesCommand::Forward),
+        false,
+    ),
+    es(
+        true,
+        false,
+        false,
+        "up",
+        "Open Enclosing Folder",
+        Some(FilesCommand::Up),
+        false,
+    ),
+    es(
+        true,
+        false,
+        false,
+        ".",
+        "Toggle Hidden Files",
+        Some(FilesCommand::Hidden),
+        false,
+    ),
+    es(
+        true,
+        false,
+        false,
+        "r",
+        "Refresh",
+        Some(FilesCommand::Refresh),
+        false,
+    ),
+    es(
+        true,
+        false,
+        false,
+        "z",
+        "Undo",
+        Some(FilesCommand::Undo),
+        false,
+    ),
+    es(
+        true,
+        false,
+        false,
+        "v",
+        "Paste",
+        Some(FilesCommand::Paste),
+        false,
+    ),
+    es(
+        true,
+        true,
+        false,
+        "n",
+        "New Folder",
+        Some(FilesCommand::NewFolder),
+        false,
+    ),
+    es(
+        true,
+        false,
+        false,
+        "c",
+        "Copy",
+        Some(FilesCommand::Copy),
+        true,
+    ),
+    // Copy Path is dispatched by the workspace ⌘⌥C global action, not
+    // Files::key, so it carries no files command.
+    es(true, false, true, "c", "Copy Path", None, true),
+    es(
+        true,
+        false,
+        false,
+        "x",
+        "Cut",
+        Some(FilesCommand::Cut),
+        true,
+    ),
+    es(
+        true,
+        false,
+        false,
+        "d",
+        "Duplicate",
+        Some(FilesCommand::Duplicate),
+        true,
+    ),
+    es(
+        false,
+        false,
+        false,
+        "space",
+        "Quick Look",
+        Some(FilesCommand::QuickLook),
+        true,
+    ),
+    es(
+        false,
+        false,
+        false,
+        "f2",
+        "Rename",
+        Some(FilesCommand::Rename),
+        true,
+    ),
+    // Delete is dispatched through the workspace context bindings
+    // (backspace / delete → DeleteFile in the Files && !Input context).
+    es(false, false, false, "backspace", "Delete", None, true),
+    // Kbd formats both delete keys as ⌫, so the forward-delete row carries
+    // a canonical ⌦ glyph override.
+    esd(false, false, false, "delete", "Delete", None, true, "⌦"),
+    // Selection navigation handled by Files::key's navigation match.
+    es(false, false, false, "down", "Select Next Row", None, true),
+    es(false, false, false, "up", "Select Previous Row", None, true),
+    es(false, false, false, "left", "Collapse Folder", None, true),
+    es(false, false, false, "right", "Expand Folder", None, true),
+    es(false, false, false, "enter", "Open Selected", None, true),
+];
+
+/// The Explorer key handler's dispatch lookup: the first table entry whose
+/// key parts match and that routes through `Files::key`. Modifier flags must
+/// match exactly, so ⌘⌥C (workspace Copy Path) never dispatches a files
+/// command. ⌘↑ still requires the caller's own history guard.
+pub(crate) fn lookup_explorer_shortcut(
+    cmd: bool,
+    shift: bool,
+    alt: bool,
+    key: &str,
+) -> Option<&'static ExplorerShortcut> {
+    EXPLORER_SHORTCUTS.iter().find(|s| {
+        s.files_command.is_some()
+            && s.cmd == cmd
+            && s.shift == shift
+            && s.alt == alt
+            && s.key == key
+    })
+}
+
 /// One action-and-shortcut cheatsheet row. `raw_keys` keeps the registry
 /// spelling so filtering can match both the formatted glyphs and the raw text.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,9 +331,8 @@ pub(crate) fn format_key(key: &str) -> String {
 }
 
 /// Every command lands in exactly one category. The Explorer & Files section
-/// intentionally stays empty in this slice: its file-operation rows arrive
-/// with the dedicated explorer slice (#300), so current explorer-side globals
-/// (Toggle Explorer, Copy Path) read under General & Menus.
+/// is populated separately from the declarative Explorer shortcut table
+/// (#300), not from the global command registry.
 pub(crate) const fn categorize(command: &Command) -> ShortcutCategory {
     match command {
         Command::Save | Command::SaveAs | Command::FindFile | Command::FindAcrossRoots => {
@@ -171,6 +426,41 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
             .map(str::to_owned)
             .unwrap_or_else(|| name.clone());
         push_entry(&mut sections, categorize(&command), action, key);
+    }
+    // Explorer & Files: the declarative Explorer shortcut table (#300).
+    // An entry whose (action, shortcut) row already appears in another
+    // section (e.g. Copy Path under General & Menus) is skipped to avoid
+    // noisy duplicates.
+    let existing: Vec<(String, String)> = sections
+        .iter()
+        .flat_map(|section| {
+            section
+                .entries
+                .iter()
+                .map(|entry| (entry.action.clone(), entry.shortcut.clone()))
+        })
+        .collect();
+    let explorer = sections
+        .iter_mut()
+        .find(|section| section.category == ShortcutCategory::ExplorerFiles)
+        .expect("explorer section exists");
+    for entry in EXPLORER_SHORTCUTS {
+        let spec = entry.spec();
+        let shortcut = entry
+            .display
+            .map(str::to_owned)
+            .unwrap_or_else(|| format_key(&spec));
+        if existing
+            .iter()
+            .any(|(action, seen)| action == entry.action && seen == &shortcut)
+        {
+            continue;
+        }
+        explorer.entries.push(ShortcutEntry {
+            action: entry.action.to_owned(),
+            shortcut,
+            raw_keys: vec![spec],
+        });
     }
     // Viewer context bindings: group by command, merging alias keys across
     // contexts (e.g. Find Next via ↩ and ⌘G). The Files context is the
@@ -403,9 +693,42 @@ mod tests {
             .find(|s| s.category == ShortcutCategory::ExplorerFiles)
             .expect("explorer section exists");
         assert!(
-            explorer.entries.is_empty(),
-            "Explorer & Files stays empty in this slice"
+            !explorer.entries.is_empty(),
+            "Explorer & Files populated from the declarative table"
         );
+        // Every Explorer table entry lands exactly once: same action label
+        // and shortcut glyph, except rows already shown in another section
+        // (Copy Path) which are skipped as noisy duplicates. No two rows in
+        // the section share the same (action, shortcut) pair.
+        let mut pairs: HashSet<(String, String)> = HashSet::new();
+        for entry in EXPLORER_SHORTCUTS {
+            let shortcut = entry
+                .display
+                .map(str::to_owned)
+                .unwrap_or_else(|| format_key(&entry.spec()));
+            let shown_elsewhere = sheet.iter().any(|section| {
+                section.category != ShortcutCategory::ExplorerFiles
+                    && section
+                        .entries
+                        .iter()
+                        .any(|e| e.action == entry.action && e.shortcut == shortcut)
+            });
+            let row = (entry.action.to_owned(), shortcut);
+            let hits = explorer
+                .entries
+                .iter()
+                .filter(|e| e.action == row.0 && e.shortcut == row.1)
+                .count();
+            if shown_elsewhere {
+                assert_eq!(hits, 0, "{} duplicated across sections", entry.action);
+            } else {
+                assert_eq!(hits, 1, "{} must appear exactly once", entry.action);
+            }
+            assert!(
+                pairs.insert(row),
+                "no noisy duplicate (action, shortcut) rows"
+            );
+        }
         // Every global entry maps into exactly one row: its palette label and
         // default key co-occur exactly once (viewer context rows reuse bare
         // keys in their own scopes, so the pair is the identity).
@@ -519,12 +842,122 @@ mod tests {
         );
         // No matches → no sections at all (render shows the empty state).
         assert!(filter_cheatsheet("zzz-nothing", &sheet).is_empty());
-        // Empty query keeps every non-empty section (Explorer & Files dropped).
+        // Empty query keeps every non-empty section, including Explorer & Files.
         let all = filter_cheatsheet("", &sheet);
         assert!(
-            !all.iter()
+            all.iter()
                 .any(|s| s.category == ShortcutCategory::ExplorerFiles)
         );
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 5);
+        // Filtering by an Explorer action finds the Explorer section.
+        let quick_look = filter_cheatsheet("quick look", &sheet);
+        assert!(
+            quick_look
+                .iter()
+                .any(|s| s.category == ShortcutCategory::ExplorerFiles)
+        );
+    }
+
+    #[test]
+    fn explorer_table_dispatch_lookup_matches_exactly_and_without_collisions() {
+        // Every handler-dispatched entry is found by the lookup with its own
+        // key parts, and its files command is unique across the table.
+        let mut seen: std::collections::HashSet<(bool, bool, bool, &str)> = HashSet::new();
+        for entry in EXPLORER_SHORTCUTS {
+            if entry.files_command.is_none() {
+                continue;
+            }
+            let found = lookup_explorer_shortcut(entry.cmd, entry.shift, entry.alt, entry.key)
+                .expect("handler entry must be discoverable");
+            assert_eq!(found.files_command, entry.files_command);
+            assert_eq!(
+                found.action, entry.action,
+                "table action label matches what the handler dispatches"
+            );
+            assert!(
+                seen.insert((entry.cmd, entry.shift, entry.alt, entry.key)),
+                "duplicate key parts for {}",
+                entry.action
+            );
+        }
+        // No cross-matching: flipped modifiers never dispatch a files command
+        // (⌘⌥C is the workspace Copy Path action, ⌘C the explorer Copy).
+        assert!(
+            lookup_explorer_shortcut(true, false, true, "c")
+                .and_then(|entry| entry.files_command)
+                .is_none()
+        );
+        assert_eq!(
+            lookup_explorer_shortcut(true, false, false, "c").and_then(|entry| entry.files_command),
+            Some(FilesCommand::Copy)
+        );
+        // Selection-required entries carry the flag; navigation commands do not.
+        let copy = lookup_explorer_shortcut(true, false, false, "c").unwrap();
+        assert!(copy.needs_selection);
+        let location = lookup_explorer_shortcut(true, false, false, "l").unwrap();
+        assert!(!location.needs_selection);
+    }
+
+    #[test]
+    fn explorer_entries_without_files_commands_are_consumed_by_their_declared_handlers() {
+        // Copy Path: dispatched by the workspace global ⌘⌥C action.
+        assert!(
+            GLOBAL_SHORTCUTS
+                .iter()
+                .any(|&(key, command, _)| key == "cmd-alt-c" && command == Command::CopyPath),
+            "⌘⌥C Copy Path must stay bound in the global table"
+        );
+        // Delete: dispatched through the Files && !Input context bindings.
+        for key in ["backspace", "delete"] {
+            assert!(
+                CONTEXT_BINDINGS.iter().any(|&(bound, command, ctx)| {
+                    bound == key && command == Command::DeleteFile && ctx == KEY_CTX_FILES_NON_INPUT
+                }),
+                "{key} must stay bound to DeleteFile in the Files context"
+            );
+        }
+        // Selection navigation (arrows, Enter) is handled by the Files
+        // navigation match, which these raw key names name directly.
+        for key in ["down", "up", "left", "right", "enter"] {
+            assert!(
+                EXPLORER_SHORTCUTS
+                    .iter()
+                    .any(|entry| entry.key == key && entry.files_command.is_none()),
+                "nav key {key} declared in the table"
+            );
+        }
+    }
+
+    #[test]
+    fn explorer_cheatsheet_glyphs_match_canonical_macos_symbols() {
+        let sheet = build_cheatsheet(&BTreeMap::new());
+        let explorer = sheet
+            .iter()
+            .find(|s| s.category == ShortcutCategory::ExplorerFiles)
+            .expect("explorer section");
+        let find = |action: &str| {
+            explorer
+                .entries
+                .iter()
+                .find(|e| e.action == action)
+                .unwrap_or_else(|| panic!("{action} row"))
+                .shortcut
+                .clone()
+        };
+        assert_eq!(find("Focus Location"), "⌘L");
+        assert_eq!(find("New Folder"), "⇧⌘N");
+        assert_eq!(find("Go Back"), "⌘[");
+        assert_eq!(find("Open Enclosing Folder"), "⌘↑");
+        assert_eq!(find("Toggle Hidden Files"), "⌘.");
+        assert_eq!(find("Quick Look"), "Space");
+        assert_eq!(find("Rename"), "F2");
+        // Delete rows: one per physical key, both formatted as glyphs.
+        let deletes: Vec<_> = explorer
+            .entries
+            .iter()
+            .filter(|e| e.action == "Delete")
+            .map(|e| e.shortcut.clone())
+            .collect();
+        assert_eq!(deletes, vec!["⌫", "⌦"]);
     }
 }

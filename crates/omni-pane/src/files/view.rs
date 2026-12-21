@@ -211,24 +211,21 @@ impl Files {
             .or_else(|| self.roots.first().cloned())
             .unwrap_or_else(home);
         let p = self.selected.clone().unwrap_or_else(|| current.clone());
-        let cmd = match (k.modifiers.platform, k.key.as_str()) {
-            (true, "l") => Some(Location),
-            (true, "[") => Some(Back),
-            (true, "]") => Some(Forward),
-            (true, "up") if self.history.current().is_some() => Some(Up),
-            (true, ".") => Some(Hidden),
-            (true, "r") => Some(Refresh),
-            (true, "z") => Some(Undo),
-            (true, "v") => Some(Paste),
-            (true, "n") if k.modifiers.shift => Some(NewFolder),
-            _ if self.selected.is_none() => None,
-            (true, "c") => Some(Copy),
-            (true, "x") => Some(Cut),
-            (true, "d") => Some(Duplicate),
-            (false, "space") => Some(QuickLook),
-            (false, "f2") => Some(Rename),
-            _ => None,
-        };
+        // Dispatch comes straight from the shared declarative Explorer
+        // shortcut table (#300), so the handler and the cheatsheet's
+        // Explorer & Files section cannot drift. ⌘↑ keeps its own history
+        // guard; with no history it falls through to selection movement.
+        let cmd = crate::shortcuts_sheet::lookup_explorer_shortcut(
+            k.modifiers.platform,
+            k.modifiers.shift,
+            k.modifiers.alt,
+            k.key.as_str(),
+        )
+        .filter(|entry| !entry.needs_selection || self.selected.is_some())
+        .filter(|entry| {
+            entry.files_command != Some(Command::Up) || self.history.current().is_some()
+        })
+        .and_then(|entry| entry.files_command);
         if let Some(cmd) = cmd {
             self.command(
                 cmd,
@@ -405,7 +402,7 @@ impl Files {
     /// misses render the reserved 16pt slot and fill in when the
     /// background task lands, so layout never shifts during load.
     fn icon(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
-        let key = icons::icon_key(&row.path, row.folder, &icons::home_dir());
+        let key = icons::icon_key(&row.path, row.folder, &row.kind, &icons::home_dir());
         if let Some(image) = self.icons.get(&key) {
             return Some(image.clone());
         }

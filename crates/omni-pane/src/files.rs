@@ -68,8 +68,8 @@ fn containing(p: &Path) -> PathBuf {
     .to_owned()
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Command {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Command {
     NewFile,
     NewFolder,
     Rename,
