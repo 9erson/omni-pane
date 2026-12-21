@@ -33,6 +33,9 @@ pub(crate) enum CommandScope {
     JsonEditor,
     /// File-backed JSON actions (Show JSON Tree): path-derived only.
     JsonFile,
+    /// Run Python Script: file-backed `.py` documents only (`.pyi` stubs
+    /// and unsaved scratchpads excluded).
+    PythonEditor,
     MarkdownPreview,
     MarkdownSource,
     /// Explorer commands gated on explorer visibility and a current selection.
@@ -343,6 +346,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::PreviewMarkdown,
         CommandScope::MarkdownSource,
     ),
+    spec(
+        "Run Python Script",
+        Command::RunPythonScript,
+        CommandScope::PythonEditor,
+    ),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
@@ -613,6 +621,13 @@ pub(crate) fn scope_applies(
                 && active_path
                     .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
         }
+        CommandScope::PythonEditor => {
+            is_editor
+                && active_path.is_some_and(|p| {
+                    p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+                })
+        }
         CommandScope::ExplorerSelection => explorer_selection,
         CommandScope::Viewer(kind) => matches!(
             tab,
@@ -814,6 +829,67 @@ mod tests {
                 "{key} inside inline Input must not trigger DeleteFile"
             );
         }
+    }
+
+    #[test]
+    fn run_python_script_scope_gates_on_file_backed_py_documents() {
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        let image = Tab {
+            resource: Resource::Media {
+                path: Path::new("/tmp/a.png").to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        // File-backed .py editor: yes.
+        assert!(command_applies(
+            Some(&editor),
+            None,
+            None,
+            Some(Path::new("/tmp/tools/main.py")),
+            false,
+            &Command::RunPythonScript
+        ));
+        // .pyi stub: no.
+        assert!(!command_applies(
+            Some(&editor),
+            None,
+            None,
+            Some(Path::new("/tmp/tools/main.pyi")),
+            false,
+            &Command::RunPythonScript
+        ));
+        // Unsaved scratchpad (no path): no until Save As gives it a .py name.
+        assert!(!command_applies(
+            Some(&editor),
+            None,
+            None,
+            None,
+            false,
+            &Command::RunPythonScript
+        ));
+        // Non-editor tabs and no tab at all: no.
+        assert!(!command_applies(
+            Some(&image),
+            None,
+            None,
+            None,
+            false,
+            &Command::RunPythonScript
+        ));
+        assert!(!command_applies(
+            None,
+            None,
+            None,
+            None,
+            false,
+            &Command::RunPythonScript
+        ));
     }
 
     #[test]

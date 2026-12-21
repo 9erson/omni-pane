@@ -85,6 +85,8 @@ pub(super) enum Command {
     ShowJsonTree,
     EditMarkdownSource,
     PreviewMarkdown,
+    /// Run the active file-backed `.py` document in a fresh terminal tab.
+    RunPythonScript,
     CloseFindRoots,
     Viewer(crate::viewer_commands::ViewerCommand),
 }
@@ -294,6 +296,41 @@ impl Workspace {
                 }
             }
             Command::Terminal => self.add(Resource::Terminal(self.cwd(cx)), false, w, cx),
+            Command::RunPythonScript => {
+                let current = self.state.current();
+                let tab = self.state.tab(current);
+                if !crate::command_registry::command_applies(
+                    tab,
+                    None,
+                    None,
+                    self.path(current).map(|p| p.as_path()),
+                    false,
+                    &cmd,
+                ) {
+                    return;
+                }
+                let Some(path) = self.path(current) else {
+                    return;
+                };
+                let resolved = omni_core::python_run::resolve_python(path);
+                let command = omni_core::python_run::build_python_command(
+                    &resolved.interpreter,
+                    &path.to_string_lossy(),
+                );
+                // Fresh tab per Run: cwd is the script's folder; the seed is
+                // runtime-only on the Terminal view and never persisted —
+                // session restore and reopen-closed return plain shells.
+                let dir = path
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                self.add(Resource::Terminal(dir), false, w, cx);
+                if let Some(crate::tab_view::TabView::Terminal(terminal)) =
+                    self.views.get(&self.state.current())
+                {
+                    terminal.update(cx, |terminal, cx| terminal.seed(command, cx));
+                }
+            }
             Command::Browser => self.add(Resource::Browser(String::new()), false, w, cx),
             Command::SplitRight => self.split(true, false, None, w, cx),
             Command::SplitDown => self.split(false, false, None, w, cx),

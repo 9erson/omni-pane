@@ -208,4 +208,50 @@ mod tests {
         assert!(cwd_changed);
         assert!(busy);
     }
+
+    /// Prior art for Run Python Script command delivery: the seed built by
+    /// `omni_core::python_run::build_python_command` is typed into the running
+    /// PTY as shell input and executes against the script in the tab's cwd.
+    #[test]
+    fn seeded_python_command_runs_through_the_pty() {
+        let root = std::env::temp_dir().join(format!("omni-pane-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp root");
+        let script = root.join("seed_check.py");
+        std::fs::write(&script, "print('OMNI_SEED_OK')\n").expect("script");
+
+        let resolved = omni_core::python_run::resolve_python(&script);
+        let command = omni_core::python_run::build_python_command(
+            &resolved.interpreter,
+            &script.to_string_lossy(),
+        );
+        assert!(command.ends_with('\n'));
+
+        let size = Size(WindowSize {
+            num_lines: 24,
+            num_cols: 80,
+            cell_width: 8,
+            cell_height: 18,
+        });
+        let (session, _events) = Session::start(&root, "/bin/sh", size).unwrap();
+        session.write(command);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = false;
+        while Instant::now() < deadline {
+            let grid = session.grid.lock();
+            let text: String = grid
+                .renderable_content()
+                .display_iter
+                .map(|item| item.c)
+                .collect();
+            if text.contains("OMNI_SEED_OK") {
+                seen = true;
+                break;
+            }
+            drop(grid);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen, "seeded command output never appeared");
+    }
 }
