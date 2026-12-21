@@ -31,7 +31,7 @@ use omni_core::explorer_menu::{
     ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
     build_explorer_menu_multi,
 };
-use omni_core::favorites::RowSection;
+use omni_core::favorites::{NavMove, RowSection, next_selectable_index};
 use omni_core::marquee::{marquee_drag_started, marquee_row_range};
 use omni_core::pane_menu::{MenuDescriptor, MenuEntry};
 use omni_core::row_click::{
@@ -452,6 +452,19 @@ impl Files {
             let index = self.index();
             let i = index.unwrap_or(0);
             let row = self.rows[i].clone();
+            // #239 fix: plain arrow/Home/End navigation steps over the
+            // selectable rows only, via the pure `next_selectable_index`
+            // helper — section headers are skipped and no empty header path
+            // can enter the selection.
+            let step = |from: Option<usize>, mv: NavMove| {
+                next_selectable_index(
+                    &|j: usize| !self.rows[j].section.is_header(),
+                    self.rows.len(),
+                    from,
+                    mv,
+                )
+                .unwrap_or(i)
+            };
             let next = match k.key.as_str() {
                 "down" if !k.modifiers.platform => step(index, NavMove::Down),
                 "up" => step(index, NavMove::Up),
@@ -712,15 +725,68 @@ impl Files {
             .into_any_element()
     }
 
+    /// #239 fix: section header rows are display-only — no selection,
+    /// preview, context menu or drag, and no empty-path payload. The
+    /// Favorites header carries a chevron wired to the group toggle; the
+    /// workspace divider renders its label above the roots.
+    fn header_row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let section = self.rows[i].section;
+        let muted = cx.theme().muted_foreground;
+        let mut line = div()
+            .id(("header", i))
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(24.))
+            .w_full()
+            .rounded_sm()
+            .pr_2()
+            .pl(px(7.))
+            .text_color(muted);
+        if section == RowSection::FavoritesHeader {
+            let chevron = if self.favorites_expanded {
+                "⌄"
+            } else {
+                "›"
+            };
+            line = line
+                .cursor_pointer()
+                .child(chevron)
+                .child(div().flex_1().min_w_0().truncate().child("Favorites"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_favorites_group(cx);
+                        cx.stop_propagation();
+                    }),
+                );
+        } else {
+            line = line
+                .mt_1()
+                .child(div().flex_1().min_w_0().truncate().child("Workspace"));
+        }
+        line.into_any_element()
+    }
+
     fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let row = self.rows[i].clone();
         let p = row.path.clone();
         let tree = self.history.current().is_none();
+        // #239 fix: section header rows are display-only — no selection,
+        // preview, context menu, drag or drop; the Favorites header carries
+        // the collapse/expand chevron instead.
+        if row.section.is_header() {
+            return self.header_row(i, cx);
+        }
         // #329: both surfaces highlight every selection-model member, so
         // ⌘/⇧ multi-selections light up in the sidebar tree too. Non-entry
         // rows never appear in the model's selectable set (headers are
-        // skipped by `selectable_paths`), so they never highlight.
-        let selected = self.selected.as_ref() == Some(&p) || self.selection.contains(&p);
+        // skipped by `selectable_paths`), so they never highlight. The
+        // legacy single-selection mirror additionally requires a section
+        // match, so a duplicate path highlighted in one band does not light
+        // the same path's row in the other band.
+        let selected = (self.selected.as_ref() == Some(&p) && row.section == self.selected_section)
+            || self.selection.contains(&p);
         let expanded = self.expanded.contains(&p);
         let icon = self.icon(&row, cx);
         let muted = cx.theme().muted_foreground;
@@ -802,6 +868,8 @@ impl Files {
             .group("row")
             .hover(move |s| s.bg(hover))
             .when(selected, |s| s.bg(active))
+            // #239 fix: missing-on-disk favorites render dimmed.
+            .when(row.missing, |s| s.opacity(0.45))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {

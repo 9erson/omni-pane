@@ -1,8 +1,15 @@
 use super::{HashSet, Path, PathBuf, name};
 use objc2_foundation::NSString;
-use omni_core::favorites::RowSection;
+use omni_core::favorites::{RowSection, canonicalize, same_target};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
+
+/// Favorite membership of one emitted path, judged against the favorites
+/// set itself — never propagated from a parent section or ancestor row.
+/// Canonical matching covers non-canonical spellings (symlink entries).
+fn in_favorites(pins: &[PathBuf], path: &Path) -> bool {
+    pins.iter().any(|p| same_target(p, path, &canonicalize))
+}
 
 /// Injectable filesystem listing seam (reused by #176 folder sizes).
 pub(super) trait DirSource: Send + Sync {
@@ -192,7 +199,7 @@ impl ListingCache {
                 &HashSet::new(),
                 hidden,
                 true,
-                pins.iter().any(|pin| pin == dir),
+                pins,
                 source,
                 &mut list,
             );
@@ -211,16 +218,18 @@ impl ListingCache {
                     list.rows
                         .push(Row::favorite_entry(p.clone(), folder, true, missing));
                     if folder && !missing && expanded.contains(p) {
-                        self.flatten_dir(p, 1, expanded, hidden, false, true, source, &mut list);
+                        self.flatten_dir(p, 1, expanded, hidden, false, pins, source, &mut list);
                     }
                 }
             }
             if !roots.is_empty() {
                 list.rows.push(Row::header(RowSection::WorkspaceDivider));
                 for p in roots {
-                    list.rows.push(Row::folder(p.clone(), false));
+                    let mut root = Row::folder(p.clone(), false);
+                    root.favorite = in_favorites(pins, p);
+                    list.rows.push(root);
                     if expanded.contains(p) {
-                        self.flatten_dir(p, 1, expanded, hidden, false, false, source, &mut list);
+                        self.flatten_dir(p, 1, expanded, hidden, false, pins, source, &mut list);
                     }
                 }
             }
@@ -236,7 +245,7 @@ impl ListingCache {
         expanded: &HashSet<PathBuf>,
         hidden: bool,
         details: bool,
-        favorite: bool,
+        pins: &[PathBuf],
         source: &dyn DirSource,
         list: &mut Listing,
     ) {
@@ -255,9 +264,11 @@ impl ListingCache {
         let children = self.entries[path].clone();
         for mut row in children {
             row.depth = depth;
-            // Favorite membership reflects on every visible row of the
-            // subtree (and on directory-tab rows inside a favorite).
-            row.favorite |= favorite;
+            // Favorite membership is per emitted path against the favorites
+            // set, never inherited from an ancestor: a child of a pinned
+            // directory tab or workspace root only carries the star when it
+            // is itself favorited.
+            row.favorite = in_favorites(pins, &row.path);
             let recurse = (row.folder && expanded.contains(&row.path)).then(|| row.path.clone());
             list.rows.push(row);
             if let Some(child) = recurse {
@@ -267,7 +278,7 @@ impl ListingCache {
                     expanded,
                     hidden,
                     false,
-                    favorite,
+                    pins,
                     source,
                     list,
                 );
@@ -368,7 +379,7 @@ impl Listing {
     ) -> Self {
         let mut list = Self::default();
         if let Some(dir) = dir {
-            list.read(&dir, 0, &HashSet::new(), hidden, true, pins.contains(&dir))
+            list.read(&dir, 0, &HashSet::new(), hidden, true, &pins)
         } else {
             list.rows.push(Row::header(RowSection::FavoritesHeader));
             if favorites_expanded {
@@ -378,16 +389,18 @@ impl Listing {
                     list.rows
                         .push(Row::favorite_entry(p.clone(), folder, true, missing));
                     if folder && !missing && expanded.contains(p) {
-                        list.read(p, 1, &expanded, hidden, false, true)
+                        list.read(p, 1, &expanded, hidden, false, &pins)
                     }
                 }
             }
             if !roots.is_empty() {
                 list.rows.push(Row::header(RowSection::WorkspaceDivider));
                 for p in &roots {
-                    list.rows.push(Row::folder(p.clone(), false));
+                    let mut root = Row::folder(p.clone(), false);
+                    root.favorite = in_favorites(&pins, p);
+                    list.rows.push(root);
                     if expanded.contains(p) {
-                        list.read(p, 1, &expanded, hidden, false, false)
+                        list.read(p, 1, &expanded, hidden, false, &pins)
                     }
                 }
             }
@@ -401,7 +414,7 @@ impl Listing {
         expanded: &HashSet<PathBuf>,
         hidden: bool,
         details: bool,
-        favorite: bool,
+        pins: &[PathBuf],
     ) {
         self.watched.insert(path.to_owned());
         let rows = match read_entries(path, hidden, details) {
@@ -413,10 +426,11 @@ impl Listing {
         };
         for (_, mut row) in rows {
             row.depth = depth;
+            row.favorite = in_favorites(pins, &row.path);
             let recurse = (row.folder && expanded.contains(&row.path)).then(|| row.path.clone());
             self.rows.push(row);
             if let Some(child) = recurse {
-                self.read(&child, depth + 1, expanded, hidden, false, favorite)
+                self.read(&child, depth + 1, expanded, hidden, false, pins)
             }
         }
     }
@@ -1121,7 +1135,9 @@ mod favorites_listing_tests {
         assert_eq!(hits[0].section, RowSection::Favorite);
         assert!(hits[0].favorite);
         assert_eq!(hits[1].section, RowSection::Entry);
-        assert!(!hits[1].favorite);
+        // Favorite membership is per-path against the favorites set: the
+        // workspace-root instance carries the filled star too.
+        assert!(hits[1].favorite);
     }
 
     /// Missing-on-disk favorites render dimmed (missing flag) and are never

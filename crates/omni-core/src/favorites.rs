@@ -123,10 +123,25 @@ impl Favorites {
     }
 
     /// Rewrite every stored path under `old` to live under `new` (a moved
-    /// or renamed favorite and its subtree stay favorites).
+    /// or renamed favorite and its subtree stay favorites). Descendance is
+    /// judged canonically, so a favorite stored under a non-canonical
+    /// spelling of `old` (e.g. a Location-bar symlink entry) is rewritten
+    /// onto its `new`-side equivalent.
     pub fn rename_prefix(&mut self, old: &Path, new: &Path) {
-        for path in &mut self.0 {
+        let canon_old = canonicalize(old);
+        let suffix_under = |path: &Path| -> Option<PathBuf> {
             if let Ok(suffix) = path.strip_prefix(old) {
+                return Some(suffix.to_path_buf());
+            }
+            if let (Some(c_old), Some(c_path)) = (canon_old.as_ref(), canonicalize(path)) {
+                if let Ok(suffix) = c_path.strip_prefix(c_old) {
+                    return Some(suffix.to_path_buf());
+                }
+            }
+            None
+        };
+        for path in &mut self.0 {
+            if let Some(suffix) = suffix_under(path) {
                 *path = if suffix.as_os_str().is_empty() {
                     new.to_path_buf()
                 } else {
@@ -359,6 +374,36 @@ mod tests {
             favorites.paths(),
             paths(&["/new", "/new/sub/note.md", "/keep"])
         );
+    }
+
+    #[test]
+    fn rename_prefix_matches_non_canonical_spellings_of_old() {
+        // A favorite entered via a symlink spelling of the renamed folder
+        // still follows the move (#239 fix pass): canonical descendance,
+        // not just the literal prefix.
+        let dir = temp_dir("rename-link");
+        let real = dir.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("note.md"), "").unwrap();
+        let link = dir.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut favorites =
+            Favorites::from_paths(vec![link.join("note.md"), PathBuf::from("/elsewhere")]);
+        let new_real = dir.join("renamed");
+        favorites.rename_prefix(&real, &new_real);
+        fs::rename(&real, &new_real).unwrap();
+        assert_eq!(
+            favorites.paths(),
+            vec![
+                // The symlink-spelled favorite rewrites onto the new-side
+                // equivalent, not a dangling old-spelling path.
+                new_real.join("note.md"),
+                PathBuf::from("/elsewhere"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -350,17 +350,18 @@ pub fn build_explorer_menu(
     entries.push(MenuEntry::Separator);
     item(&mut entries, ExplorerMenuAction::NewFile, true, None);
     item(&mut entries, ExplorerMenuAction::NewFolder, true, None);
-    // #270: the favorite toggle targets any entry that is not a workspace
-    // root, on both surfaces. Missing-on-disk favorites stay removable.
+    // #270: the favorite toggle targets any entry on both surfaces.
+    // Missing-on-disk favorites stay removable; a workspace root that is
+    // also favorited offers Unpin (Remove from Favorites) alongside
+    // Remove from Workspace.
     // #332: favorite and workspace-root entries act on one row; a batch
     // selection never offers them.
-    if single && !target.workspace_root && (target.exists || target.pinned) {
-        let action = if target.pinned {
-            ExplorerMenuAction::Unpin
-        } else {
-            ExplorerMenuAction::Pin
-        };
-        item(&mut entries, action, true, None);
+    if single && (target.exists || target.pinned) {
+        if target.pinned {
+            item(&mut entries, ExplorerMenuAction::Unpin, true, None);
+        } else if !target.workspace_root {
+            item(&mut entries, ExplorerMenuAction::Pin, true, None);
+        }
     }
     if single && target.workspace_root {
         item(
