@@ -10,7 +10,7 @@ use gpui::prelude::{
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, Focusable as _, KeyDownEvent,
     MouseButton, Pixels, Point, SharedString, Size, Window, WindowControlArea, canvas, div,
-    ease_out_quint, px, relative,
+    ease_out_quint, px, relative, svg,
 };
 use gpui_component::{ActiveTheme, Icon, IconName, button::Button, tooltip::Tooltip};
 use omni_core::pane_menu::{MenuDescriptor, TriggerRect};
@@ -63,6 +63,17 @@ impl Workspace {
                 },
             )
             .into_any_element()
+    }
+
+    /// Tab label: the title plus the dirty dot. Pinned state is no longer
+    /// spelled into the title (#253) — the pin affordance is a dedicated
+    /// right-edge button instead of a leading `● ` prefix.
+    fn tab_label(title: &str, dirty: bool) -> String {
+        let mut label = title.to_string();
+        if dirty {
+            label.push_str(" •");
+        }
+        label
     }
 
     fn tab_visual(&self, id: Id, cx: &App) -> (IconName, String, bool, bool) {
@@ -126,6 +137,9 @@ impl Workspace {
                 .as_ref()
                 .filter(|r| r.target == crate::RenameTarget::Tab(id))
                 .map(|r| r.input.clone());
+            let pin_label =
+                crate::pane_menu::lifecycle_label(&Command::Pin, Some(&self.state.tabs()[&id]))
+                    .unwrap_or("Pin Tab");
             let tab = div()
                 .id(("tab", id))
                 .h(px(30.))
@@ -169,12 +183,7 @@ impl Workspace {
                         .into_any_element()
                 } else {
                     div()
-                        .child(format!(
-                            "{}{}{}",
-                            if pinned { "● " } else { "" },
-                            title,
-                            if dirty { " •" } else { "" }
-                        ))
+                        .child(Self::tab_label(&title, dirty))
                         .into_any_element()
                 })
                 .when(audio_playing, |d| d.child(Self::render_playing_bars(cx)))
@@ -204,6 +213,36 @@ impl Workspace {
                             })),
                     )
                 })
+                .child(
+                    // Right-edge Lucide pin slot (#253): unpinned tabs reveal
+                    // the button on tab hover (suppressed during an active
+                    // drag, like ✎/×); pinned tabs keep it persistently
+                    // visible with subtle accent styling. Dispatch activates
+                    // the clicked tab before the unified Pin command so
+                    // `state.current()` targets that specific tab.
+                    div()
+                        .id(("pin", id))
+                        .px_1()
+                        .when(!pinned, |d| d.invisible())
+                        .when(pinned, |d| d.text_color(cx.theme().accent))
+                        .when(dragging_tab.is_none(), |d| {
+                            d.group_hover("tab", |d| d.visible())
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(svg().path("icons/pin.svg").size(px(12.)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(crate::tooltip::format_tooltip(
+                                pin_label,
+                                super::commands::resolved_shortcut(Command::Pin, window).as_deref(),
+                            ))
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.activate(id, w, cx);
+                            this.run(Command::Pin, w, cx);
+                        })),
+                )
                 .child(
                     div()
                         .id(("close", id))
@@ -1044,6 +1083,22 @@ impl Workspace {
                     if is_editor && !markdown_source {
                         return omni_core::tab_toolbar::python_editor_run_toolbar(
                             path.map(|p| p.as_path()),
+                        ) {
+                            return Some(toolbar);
+                        }
+                        // JSON editors (issue #256): a `.json` path is the
+                        // truth for file-backed tabs; an untitled scratchpad
+                        // qualifies when its buffer content sniffs as JSON.
+                        // Re-derived every render, so Save As to a `.json`
+                        // name (or retyping a scratchpad) updates live.
+                        let sniffs_json = path.is_none()
+                            && self.state.tab(tab).and_then(|t| match &t.resource {
+                                omni_core::Resource::Editor(doc) => self
+                                    .buffers
+                                    .text(*doc)
+                                    .map(omni_core::buffers::json_content_sniffs),
+                                _ => None,
+                            }) == Some(true);
                         );
                     }
                     markdown_source
@@ -1095,6 +1150,11 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .overflow_hidden()
+                    // Narrow-pane collapse (#256): the icon stays fixed and
+                    // the label shrinks/truncates first, so a tight split
+                    // pane degrades toward icon-only without clipping or
+                    // wrapping; the tooltip always carries the full label.
                     .when_some(icon(button.icon), |d, i| {
                         d.child(Icon::new(i).size(px(13.)))
                     })
@@ -1413,5 +1473,43 @@ impl Workspace {
                 cx.stop_propagation();
                 this.run(command, w, cx);
             }))
+    }
+}
+
+#[cfg(test)]
+mod pin_button_tests {
+    use super::Workspace;
+
+    /// Pinned state is never spelled into the label (#253); only the dirty
+    /// dot survives. The pin affordance is the dedicated right-edge button.
+    #[test]
+    fn tab_label_omits_pinned_prefix_and_keeps_dirty_dot() {
+        assert_eq!(Workspace::tab_label("Notes", false), "Notes");
+        assert_eq!(Workspace::tab_label("Notes", true), "Notes •");
+        assert!(!Workspace::tab_label("Notes", false).contains('●'));
+        assert!(!Workspace::tab_label("Notes", true).contains('●'));
+    }
+
+    /// The pin button's tooltip matches the `⋯` overflow's dynamic label:
+    /// pinned tabs offer Unpin Tab, unpinned tabs Pin Tab.
+    #[test]
+    fn lifecycle_label_tracks_pin_state() {
+        use crate::commands::Command;
+        use crate::pane_menu::lifecycle_label;
+        let tab = |pinned| omni_core::Tab {
+            resource: omni_core::Resource::Editor(1),
+            pinned,
+            preview: false,
+        };
+        let plain = tab(false);
+        assert_eq!(
+            lifecycle_label(&Command::Pin, Some(&plain)),
+            Some("Pin Tab")
+        );
+        let pinned = tab(true);
+        assert_eq!(
+            lifecycle_label(&Command::Pin, Some(&pinned)),
+            Some("Unpin Tab")
+        );
     }
 }

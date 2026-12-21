@@ -248,8 +248,28 @@ fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
     }
 }
 
+/// Application asset source: the embedded gpui-component assets plus this
+/// workspace's own icons. The component asset pack does not ship a Lucide
+/// `pin`, so the tab pin button (#253) resolves it here.
+struct AppAssets;
+
+impl gpui::AssetSource for AppAssets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if path == "icons/pin.svg" {
+            return Ok(Some(std::borrow::Cow::Borrowed(
+                include_bytes!("../../../assets/icons/pin.svg").as_slice(),
+            )));
+        }
+        gpui_component_assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<gpui::SharedString>> {
+        gpui_component_assets::Assets.list(path)
+    }
+}
+
 fn main() {
-    let application = Application::new().with_assets(gpui_component_assets::Assets);
+    let application = Application::new().with_assets(AppAssets);
     let (tx, rx) = smol::channel::unbounded();
     application.on_open_urls(move |urls| {
         let _ = tx.try_send(

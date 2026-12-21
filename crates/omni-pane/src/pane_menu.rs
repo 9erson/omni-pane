@@ -49,7 +49,8 @@ pub fn pane_menu_activates(_command: &Command) -> bool {
 }
 
 /// Label override for the dynamic Pin entry: pinned tabs offer Unpin.
-fn lifecycle_label(command: &Command, tab: Option<&Tab>) -> Option<&'static str> {
+/// Shared by the `⋯` overflow and the tab-strip pin button's tooltip (#253).
+pub(crate) fn lifecycle_label(command: &Command, tab: Option<&Tab>) -> Option<&'static str> {
     if *command == Command::Pin && tab.is_some_and(|tab| tab.pinned) {
         return Some("Unpin Tab");
     }
