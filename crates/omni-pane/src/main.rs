@@ -28,6 +28,8 @@ mod settings_panel;
 mod tab_dispatch_test;
 mod tab_view;
 mod terminal;
+#[cfg(test)]
+mod title_strip_test;
 mod ui;
 mod viewer;
 mod viewer_commands;

@@ -756,8 +756,15 @@ impl Workspace {
     /// an Inspector toggle at the right edge. Buttons are children of the
     /// drag-marked strip, so their hitboxes sit above the drag region and
     /// receive the click while the rest of the strip still drags the window.
+    ///
+    /// Double-clicking empty strip space routes through the GPUI-free
+    /// `window_chrome` helper: macOS performs the native titlebar
+    /// double-click action (honoring the user's System Settings preference),
+    /// other platforms toggle maximize, fullscreen windows ignore the
+    /// gesture.
     fn title_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
+            .id("title-strip")
             .h(px(30.))
             .flex_shrink_0()
             .flex()
@@ -767,10 +774,43 @@ impl Workspace {
             // their spacing in the default title-bar inset).
             .pl(px(78.))
             .pr(px(6.))
-            .child(self.sidebar_toggle_button("title-strip-explorer", true, cx))
+            .on_click(cx.listener(Self::on_title_strip_click))
+            // Buttons isolate their mouse-down from the drag-marked strip so
+            // pressing or double-clicking a toggle never drags, zooms or
+            // minimizes the window.
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.sidebar_toggle_button("title-strip-explorer", true, cx)),
+            )
             .child(div().flex_1())
-            .child(self.sidebar_toggle_button("title-strip-inspector", false, cx))
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.sidebar_toggle_button("title-strip-inspector", false, cx)),
+            )
             .into_any_element()
+    }
+
+    /// The title strip's own click handler: only double-clicks matter, and
+    /// the gesture decision lives in omni-core's `window_chrome` so it stays
+    /// testable without GPUI.
+    fn on_title_strip_click(
+        &mut self,
+        event: &gpui::ClickEvent,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        use omni_core::window_chrome::TitlebarDoubleClick;
+        match omni_core::window_chrome::titlebar_double_click(
+            event.click_count(),
+            w.is_fullscreen(),
+            cfg!(target_os = "macos"),
+        ) {
+            TitlebarDoubleClick::None => {}
+            TitlebarDoubleClick::NativeTitlebarAction => w.titlebar_double_click(),
+            TitlebarDoubleClick::ToggleMaximize => w.zoom_window(),
+        }
     }
 
     /// Icon button that dispatches the same command the keyboard shortcut,
@@ -803,6 +843,10 @@ impl Workspace {
             .compact()
             .icon(Icon::new(icon).size(px(14.)))
             .on_click(cx.listener(move |this, _, w, cx| {
+                // Isolate the toggle's click: without this, a double-click-speed
+                // toggle bubbles to the title strip's click handler and zooms
+                // or minimizes the window.
+                cx.stop_propagation();
                 this.run(command, w, cx);
             }))
     }
