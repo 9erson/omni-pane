@@ -270,6 +270,19 @@ impl Files {
             self.run(op, None, cx);
         }
     }
+    /// Duplicate `path` in place with copy-style naming (#294): the shared
+    /// async operation runner picks the next free `name copy N.ext`, selects
+    /// the duplicate when it lands, and pushes the Trash inverse so undo
+    /// removes the duplicate.
+    pub fn duplicate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match operations::duplicate(&path) {
+            Ok(to) => self.run(Operation::Copy(path, to), None, cx),
+            Err(e) => {
+                self.error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
     /// Undo the entry a Trash toast names (`undo_id`); a no-op when this
     /// surface has no matching entry.
     pub fn undo_by_id(&mut self, undo_id: u64, cx: &mut Context<Self>) {

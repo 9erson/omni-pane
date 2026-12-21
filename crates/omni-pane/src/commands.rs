@@ -70,6 +70,10 @@ pub(super) enum Command {
     /// Always applicable; no default keybinding.
     FocusExplorer,
     DeleteFile,
+    /// Unified Duplicate (⌘D): duplicate the Explorer/directory-tab selection
+    /// with copy-style naming through the shared Files operation runner.
+    /// Dispatched from shortcuts, palette and the Explorer row menu.
+    Duplicate,
     /// Unified Copy Path: copy the resolved target's raw path and raise a
     /// toast. Dispatched from shortcuts, palette and the Explorer menu.
     CopyPath,
@@ -659,6 +663,25 @@ impl Workspace {
                 // the Files surface emits `Trashed` and the shell pushes the
                 // clickable Undo pill.
                 files.update(cx, |files, cx| files.trash(path, cx));
+            }
+            Command::Duplicate => {
+                // Mirrors DeleteFile: a focused directory tab's Files view
+                // owns the command; otherwise the visible sidebar Explorer's
+                // selection duplicates (#294).
+                let target_files = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_directory())
+                    .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
+                    .cloned()
+                    .or_else(|| self.state.explorer().then(|| self.explorer.clone()));
+                let Some(files) = target_files else {
+                    return;
+                };
+                let Some(path) = files.read(cx).selected().map(std::path::Path::to_owned) else {
+                    return;
+                };
+                files.update(cx, |files, cx| files.duplicate(path, cx));
             }
             Command::CopyPath | Command::CopyPosixPath => {
                 let posix = cmd == Command::CopyPosixPath;

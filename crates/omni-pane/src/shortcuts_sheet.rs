@@ -250,11 +250,15 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         true,
         false,
         false,
-        "d",
-        "Duplicate",
-        Some(FilesCommand::Duplicate),
+        "x",
+        "Cut",
+        Some(FilesCommand::Cut),
         true,
     ),
+    // Duplicate (⌘D) is dispatched through the workspace unified registry
+    // (cmd-d → Duplicate in the Files && !Input context, #294), so it can
+    // never shadow text-editor shortcuts; no files command here.
+    es(true, false, false, "d", "Duplicate", None, true),
     es(
         false,
         false,
@@ -921,6 +925,14 @@ mod tests {
                 "{key} must stay bound to DeleteFile in the Files context"
             );
         }
+        // Duplicate: dispatched through the unified ⌘D context binding (#294),
+        // so ⌘D never shadows text-editor shortcuts outside the Files context.
+        assert!(
+            CONTEXT_BINDINGS.iter().any(|&(bound, command, ctx)| {
+                bound == "cmd-d" && command == Command::Duplicate && ctx == KEY_CTX_FILES_NON_INPUT
+            }),
+            "⌘D must stay bound to Duplicate in the Files context"
+        );
         // Selection navigation (arrows, Enter) is handled by the Files
         // navigation match, which these raw key names name directly.
         for key in ["down", "up", "left", "right", "enter"] {

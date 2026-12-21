@@ -73,20 +73,32 @@ pub(super) fn child(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(name))
 }
 
+/// Pure copy-name numbering (#294): the first copy appends ` copy`, later
+/// ones count up (`name copy 2.ext`). GPUI- and filesystem-free so the
+/// scheme is testable in isolation.
+pub(super) fn copy_name(
+    stem: &std::ffi::OsStr,
+    ext: Option<&std::ffi::OsStr>,
+    i: usize,
+) -> std::ffi::OsString {
+    let mut name = stem.to_owned();
+    if i == 1 {
+        name.push(" copy");
+    } else {
+        name.push(format!(" copy {i}").as_str());
+    }
+    if let Some(ext) = ext {
+        name.push(".");
+        name.push(ext);
+    }
+    name
+}
+
 pub(super) fn duplicate(path: &Path) -> Result<PathBuf> {
     let stem = path.file_stem().context("No file name")?;
+    let ext = path.extension();
     for i in 1..10000 {
-        let mut name = stem.to_owned();
-        name.push(if i == 1 {
-            " copy".into()
-        } else {
-            format!(" copy {i}")
-        });
-        if let Some(ext) = path.extension() {
-            name.push(".");
-            name.push(ext);
-        }
-        let candidate = path.with_file_name(name);
+        let candidate = path.with_file_name(copy_name(stem, ext, i));
         if !candidate.try_exists()? && !candidate.is_symlink() {
             return Ok(candidate);
         }
@@ -174,6 +186,28 @@ impl Operation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_name_numbering_is_pure_and_copy_style() {
+        use std::ffi::OsStr;
+        let name = |p: &str, i: usize| {
+            let path = Path::new(p);
+            copy_name(path.file_stem().unwrap(), path.extension(), i)
+        };
+        // First copy appends " copy" before the extension.
+        assert_eq!(name("report.txt", 1), OsStr::new("report copy.txt"));
+        // Subsequent copies count up.
+        assert_eq!(name("report.txt", 2), OsStr::new("report copy 2.txt"));
+        assert_eq!(name("report.txt", 10), OsStr::new("report copy 10.txt"));
+        // Extensionless files number without a dot.
+        assert_eq!(name("Makefile", 1), OsStr::new("Makefile copy"));
+        assert_eq!(name("Makefile", 3), OsStr::new("Makefile copy 3"));
+        // Multi-dot names treat the last suffix as the extension.
+        assert_eq!(name("archive.tar.gz", 1), OsStr::new("archive.tar copy.gz"));
+        // Numbering always appends to the full stem, so duplicating a copy
+        // nests rather than rebasing (shipped scheme).
+        assert_eq!(name("a copy", 2), OsStr::new("a copy copy 2"));
+    }
+
     #[test]
     fn drop_validation_rules() {
         let home = home_dir();

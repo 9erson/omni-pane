@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::Command;
 use super::Command::*;
-use super::operations::{Operation, duplicate};
+use super::operations::Operation;
 use super::{CLIP, FileEvent, Files, containing, git_status, home, listing::Row, name};
 use crate::icons;
 use gpui::prelude::{
@@ -117,10 +117,7 @@ impl Files {
                     self.transfer(from, folder, cut, false, false, false, cx)
                 }
             }
-            Duplicate => match duplicate(&p) {
-                Ok(to) => self.run(Operation::Copy(p, to), None, cx),
-                Err(e) => self.error = Some(e.to_string()),
-            },
+            Duplicate => self.duplicate(p, cx),
             Undo => {
                 let id = self.undo.last().map(|(id, _)| *id);
                 let checked = self.undo.last().map(|(_, u)| u.checked());
@@ -915,9 +912,52 @@ impl Files {
                     cx.emit(FileEvent::Open(p.to_owned(), false))
                 }
             }
-        }));
-        self.ctrl_menu = Some((at, menu));
-        cx.notify();
+            ExplorerMenuAction::ShowInFinder => self.command(Finder, p.to_owned(), w, cx),
+            ExplorerMenuAction::CopyPath => {
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::CopyPath,
+                    }),
+                    cx,
+                );
+                cx.notify()
+            }
+            ExplorerMenuAction::MoveToTrash => {
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::DeleteFile,
+                    }),
+                    cx,
+                );
+                cx.notify()
+            }
+            ExplorerMenuAction::Rename => self.command(Rename, p.to_owned(), w, cx),
+            ExplorerMenuAction::Duplicate => self.command(Duplicate, p.to_owned(), w, cx),
+            ExplorerMenuAction::QuickLook => self.command(QuickLook, p.to_owned(), w, cx),
+            ExplorerMenuAction::NewFile => self.command(NewFile, p.to_owned(), w, cx),
+            ExplorerMenuAction::NewFolder => self.command(NewFolder, p.to_owned(), w, cx),
+            ExplorerMenuAction::Pin | ExplorerMenuAction::Unpin => {
+                self.command(Pin, p.to_owned(), w, cx)
+            }
+            ExplorerMenuAction::RemoveFromWorkspace => self.command(Remove, p.to_owned(), w, cx),
+            ExplorerMenuAction::MoveToFolder => self.command(Move, p.to_owned(), w, cx),
+            ExplorerMenuAction::Copy => self.command(Copy, p.to_owned(), w, cx),
+            ExplorerMenuAction::Cut => self.command(Cut, p.to_owned(), w, cx),
+            ExplorerMenuAction::Paste => self.command(Paste, p.to_owned(), w, cx),
+            ExplorerMenuAction::TerminalHere => self.command(Terminal, p.to_owned(), w, cx),
+            ExplorerMenuAction::Undo => self.command(Undo, p.to_owned(), w, cx),
+            ExplorerMenuAction::OpenWith
+            | ExplorerMenuAction::CopyName
+            | ExplorerMenuAction::GetInfo => {
+                // Visible disabled placeholder; the builder never enables
+                // these in this slice.
+            }
+        }
+        cx.notify()
     }
     /// Esc during an active file drag cancels it: the next drop is consumed
     /// with zero filesystem side effects (#295).
@@ -1289,6 +1329,16 @@ fn explorer_menu_hint(
         ExplorerMenuAction::Rename => {
             display(false, false, "f2").or_else(|| default.map(str::to_string))
         }
+        ExplorerMenuAction::Duplicate => {
+            display(true, false, "d").or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::QuickLook => {
+            display(false, false, "space").or_else(|| default.map(str::to_string))
+        }
+        _ => default.map(str::to_string),
+    }
+}
+
 /// #225: resolve the shared directory column layout for one pane width.
 /// Ephemeral per render; preferred widths stay in omni-core defaults and
 /// are never persisted or mutated by gating.
