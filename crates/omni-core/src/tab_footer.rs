@@ -106,6 +106,13 @@ pub enum TabSummary {
     Directory {
         path: Option<String>,
         name: String,
+        /// Visible item count (files + subfolders, placeholders excluded).
+        items: usize,
+        /// Visible hidden (dot-prefixed) item count; meaningful only when
+        /// `show_hidden` is set.
+        hidden: usize,
+        /// Whether hidden files are currently shown in the listing.
+        show_hidden: bool,
     },
     Terminal {
         cwd: String,
@@ -298,13 +305,24 @@ impl TabFooterInfo {
                 left_parts.push(file_type.clone());
                 right_parts.push("Large File".to_owned());
             }
-            TabSummary::Directory { path, .. } => {
-                if let Some(p) = path {
-                    left_parts.push(p.clone());
-                } else {
-                    left_parts.push("Directory".to_owned());
+            TabSummary::Directory {
+                path,
+                items,
+                hidden,
+                show_hidden,
+                ..
+            } => {
+                let item_label = if *items == 1 { "item" } else { "items" };
+                let mut counts = format!("{items} {item_label}");
+                if *show_hidden {
+                    counts.push_str(&format!(", {hidden} hidden"));
                 }
-                right_parts.push("Directory".to_owned());
+                left_parts.push(counts);
+                if let Some(p) = path {
+                    right_parts.push(p.clone());
+                } else {
+                    right_parts.push("Directory".to_owned());
+                }
             }
             TabSummary::Terminal { cwd } => {
                 if cwd.is_empty() {
@@ -450,6 +468,65 @@ mod tests {
         let err = TabFooterInfo::from_summary(&TabSummary::Error);
         assert_eq!(err.left, "Error");
         assert_eq!(err.right, "Unavailable");
+    }
+
+    #[test]
+    fn footer_directory_counts_singular_plural_and_hidden() {
+        let summary = |items, hidden, show_hidden| TabSummary::Directory {
+            path: Some("/tmp/src".into()),
+            name: "src".into(),
+            items,
+            hidden,
+            show_hidden,
+        };
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(0, 0, false)).left,
+            "0 items"
+        );
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(1, 0, false)).left,
+            "1 item"
+        );
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(5, 0, false)).left,
+            "5 items"
+        );
+        // When hidden files are shown the count is always appended, even 0.
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(0, 0, true)).left,
+            "0 items, 0 hidden"
+        );
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(1, 1, true)).left,
+            "1 item, 1 hidden"
+        );
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(5, 0, true)).left,
+            "5 items, 0 hidden"
+        );
+    }
+
+    #[test]
+    fn footer_directory_path_on_right_with_directory_fallback() {
+        let with_path = TabFooterInfo::from_summary(&TabSummary::Directory {
+            path: Some("/tmp/src".into()),
+            name: "src".into(),
+            items: 12,
+            hidden: 3,
+            show_hidden: true,
+        });
+        assert_eq!(with_path.left, "12 items, 3 hidden");
+        assert_eq!(with_path.right, "/tmp/src");
+
+        let no_path = TabFooterInfo::from_summary(&TabSummary::Directory {
+            path: None,
+            name: String::new(),
+            items: 0,
+            hidden: 0,
+            show_hidden: false,
+        });
+        assert_eq!(no_path.left, "0 items");
+        assert_eq!(no_path.right, "Directory");
     }
 
     #[test]

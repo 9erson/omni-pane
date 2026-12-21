@@ -81,6 +81,26 @@ fn row_from_entry(
     row
 }
 
+/// Live directory-tab footer counts derived purely from the current visible
+/// rows (no filesystem reads): total items (files + subfolders, header or
+/// placeholder rows excluded) and how many of them are dot-prefixed hidden
+/// entries. Hidden rows only appear in `rows` when hidden files are shown,
+/// so the toggle state is already reflected in the input.
+pub(super) fn directory_counts(rows: &[Row]) -> (usize, usize) {
+    let mut items = 0usize;
+    let mut hidden = 0usize;
+    for row in rows {
+        if row.section.is_header() {
+            continue;
+        }
+        items += 1;
+        if name(&row.path).starts_with('.') {
+            hidden += 1;
+        }
+    }
+    (items, hidden)
+}
+
 /// One directory read shared by the cached directory-source and the fallback
 /// listing path: builds rows and natural-sorts them (folders first).
 fn read_entries(
@@ -548,6 +568,32 @@ mod sniff_tests {
         assert_eq!(rows["broken"], "File");
         std::fs::remove_dir_all(dir).unwrap();
     }
+fn directory_counts_derive_from_visible_rows_without_io() {
+    let row = |p: &str, section: RowSection, missing: bool| Row {
+        path: PathBuf::from(p),
+        depth: 0,
+        folder: false,
+        favorite: false,
+        section,
+        missing,
+        kind: String::new(),
+        size: String::new(),
+        date: String::new(),
+    };
+    // Headers/placeholders never count; dot-prefixed entries count toward
+    // both total and hidden when hidden files are shown.
+    let rows = vec![
+        row("/d", RowSection::FavoritesHeader, false),
+        row("/d", RowSection::WorkspaceDivider, false),
+        row("/d/a.txt", RowSection::Entry, false),
+        row("/d/sub", RowSection::Entry, false),
+        row("/d/.env", RowSection::Entry, false),
+        row("/d/.gitignore", RowSection::Entry, false),
+    ];
+    assert_eq!(directory_counts(&rows), (4, 2));
+    // Hidden files hidden: dot entries are absent from the visible rows.
+    assert_eq!(directory_counts(&rows[2..4]), (2, 0));
+    assert_eq!(directory_counts(&[]), (0, 0));
 }
 
 #[test]

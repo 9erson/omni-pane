@@ -563,15 +563,20 @@ impl TabView {
             Self::JsonTree(view) => view.read(cx).summary(),
             Self::Large(view) => view.read(cx).summary(),
             Self::Directory(view) => {
-                let dir = view.read(cx).directory();
+                let files = view.read(cx);
+                let dir = files.directory();
                 let name = path
                     .or(dir.as_deref())
                     .and_then(|p| p.file_name())
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let (items, hidden) = files.directory_counts();
                 TabSummary::Directory {
                     path: dir.map(|p| p.display().to_string()),
                     name,
+                    items,
+                    hidden,
+                    show_hidden: files.shows_hidden(),
                 }
             }
             Self::Terminal(view) => TabSummary::Terminal {

@@ -367,6 +367,16 @@ impl Files {
     pub fn directory(&self) -> Option<PathBuf> {
         self.history.current().map(Path::to_path_buf)
     }
+    /// Whether hidden (dot-prefixed) files are currently shown.
+    pub fn shows_hidden(&self) -> bool {
+        self.hidden
+    }
+    /// Live footer counts for the active directory: total visible items and
+    /// visible dot-prefixed hidden entries. Derived from the current rows
+    /// with zero extra filesystem reads.
+    pub fn directory_counts(&self) -> (usize, usize) {
+        listing::directory_counts(&self.rows)
+    }
     pub fn add_root(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !path.is_dir() {
             return;
