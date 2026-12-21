@@ -33,6 +33,9 @@ pub(super) enum Command {
     SaveAs,
     Terminal,
     Browser,
+    /// Unified browser navigation verbs (#218): bound in the Browser key
+    /// context only, dispatched through the active tab's Browser view.
+    BrowserNav(crate::browser::BrowserCommand),
     SplitRight,
     SplitDown,
     SplitLeft,
@@ -70,6 +73,10 @@ pub(super) enum Command {
     RenameTab(Id),
     /// #288: close the baked-in target tab (context-menu Close).
     CloseTab(Id),
+    /// #215 tab-strip gesture: promote the baked-in preview tab to a
+    /// permanent tab in place (double-click on a preview tab). A no-op on
+    /// permanent and pinned tabs.
+    PromoteTab(Id),
     /// #288: close every unpinned tab except the baked-in target tab.
     CloseOthers(Id),
     /// #288: close every unpinned tab to the right of the baked-in target.
@@ -693,6 +700,15 @@ impl Workspace {
                 }
             }
             Command::CloseTab(id) => self.close(id, w, cx),
+            // #215: promote a preview tab to permanent in place. The
+            // GPUI-free `promote_preview` seam no-ops on permanent and
+            // pinned tabs, so only a real promotion marks the session
+            // changed and persists.
+            Command::PromoteTab(id) => {
+                if self.state.promote_preview(id) {
+                    self.changed(cx);
+                }
+            }
             Command::CloseOthers(clicked) | Command::CloseTabsToRight(clicked) => {
                 let pane_tabs: Vec<Id> = match self
                     .state
@@ -1238,6 +1254,24 @@ impl Workspace {
                 ),
             ) => {
                 self.run_image_transform(viewer_command, w, cx);
+            }
+            Command::BrowserNav(nav) => {
+                let current = self.state.current();
+                let active = self.state.tab(current);
+                if !command_applies(
+                    active,
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &Command::BrowserNav(nav),
+                ) {
+                    return;
+                }
+                if let Some(crate::tab_view::TabView::Browser(browser)) = self.views.get(&current) {
+                    browser.update(cx, |browser, cx| browser.run_command(nav, w, cx));
+                }
             }
             Command::Viewer(viewer_command) => {
                 let current = self.state.current();

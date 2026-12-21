@@ -49,12 +49,23 @@ impl Render for TabDrag {
             .shadow_md()
             .opacity(0.88)
             .child(gpui_component::Icon::new(self.icon.clone()).size(px(14.)))
-            .child(format!(
-                "{}{}{}",
-                if self.pinned { "● " } else { "" },
-                self.title,
-                if self.dirty { " •" } else { "" }
-            ))
+            // #231: ghost parity with the strip — the same (already
+            // truncated) display title under the same 180 px pixel cap,
+            // with pinned/dirty as separate non-shrinking badge spans so
+            // they can never clip away on long titles.
+            .children(self.pinned.then(|| {
+                div()
+                    .flex_shrink_0()
+                    .text_color(cx.theme().accent)
+                    .child("● ")
+            }))
+            .child(
+                div()
+                    .max_w(px(omni_core::tab_title::TAB_TITLE_MAX_W_PX))
+                    .truncate()
+                    .child(self.title.clone()),
+            )
+            .children(self.dirty.then(|| div().flex_shrink_0().child(" •")))
     }
 }
 
@@ -359,13 +370,22 @@ impl Workspace {
         let start = self.resize_origin.clone();
         let down_start = start.clone();
         let weak = cx.weak_entity();
+        let click_weak = weak.clone();
         div()
             .id(("divider", id))
             .bg(cx.theme().border)
             .when(vertical, |d| d.w(px(4.)).h_full().cursor_col_resize())
             .when(!vertical, |d| d.h(px(4.)).w_full().cursor_row_resize())
-            .on_mouse_down(MouseButton::Left, move |event, _, _| {
-                down_start.set(event.position)
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                down_start.set(event.position);
+                // #216: double-click snaps only this divider to exact 50/50.
+                if event.click_count >= 2 {
+                    let _ = click_weak.update(cx, |this, cx| {
+                        if this.state.reset_split(id) {
+                            this.changed(cx);
+                        }
+                    });
+                }
             })
             .on_drag(
                 ResizeDrag {
@@ -402,14 +422,22 @@ impl Workspace {
         let start = self.resize_origin.clone();
         let down_start = start.clone();
         let weak = cx.weak_entity();
+        let click_weak = weak.clone();
         div()
             .id(if left { "left-grip" } else { "right-grip" })
             .w(px(4.))
             .h_full()
             .bg(cx.theme().border)
             .cursor_col_resize()
-            .on_mouse_down(MouseButton::Left, move |event, _, _| {
-                down_start.set(event.position)
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                down_start.set(event.position);
+                // #216: double-click restores the sidebar's default width.
+                if event.click_count >= 2 {
+                    let _ = click_weak.update(cx, |this, cx| {
+                        this.state.reset_sidebar_width(left);
+                        this.changed(cx);
+                    });
+                }
             })
             .on_drag(
                 ResizeDrag {

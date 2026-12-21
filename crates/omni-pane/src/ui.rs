@@ -130,6 +130,18 @@ impl Workspace {
             }
             let active = pane.active == id;
             let (icon, title, pinned, dirty) = self.tab_visual(id, cx);
+            // #230/#287: bounded two-layer truncation applies to every tab
+            // kind — the display label is derived, the underlying title
+            // stays authoritative for rename, Inspector and persistence.
+            let formatted_title = omni_core::tab_title::format_tab_title(&title);
+            let display_title = formatted_title.display;
+            let title_truncated = formatted_title.truncated;
+            let title_tooltip = omni_core::tab_title::tab_title_tooltip(&title).map(|t| {
+                let t = t.to_string();
+                move |window: &mut Window, cx: &mut App| {
+                    Tooltip::new(crate::tooltip::format_tooltip(&t, None)).build(window, cx)
+                }
+            });
             let is_source = dragging_tab == Some(id);
             let audio_playing = self.views.get(&id).is_some_and(|v| v.is_playing(cx));
             let tab_path = active.then(|| self.path(id).cloned()).flatten();
@@ -174,7 +186,20 @@ impl Workspace {
                 // #288: paint-only overlay recording this tab's live bounds
                 // for the right-click targeting rule (never intercepts input).
                 .child(bounds_capture.absolute().inset_0())
-                .child(Icon::new(icon.clone()).size(px(14.)))
+                // #287: the read-only preview Eye badge is an isolated
+                // non-shrinking span with its own tooltip.
+                .child(if matches!(icon, IconName::Eye) {
+                    div()
+                        .id(("eye-badge", id))
+                        .child(Icon::new(icon.clone()).size(px(14.)))
+                        .tooltip(|window, cx| {
+                            Tooltip::new(crate::tooltip::format_tooltip("Read-only preview", None))
+                                .build(window, cx)
+                        })
+                        .into_any_element()
+                } else {
+                    Icon::new(icon.clone()).size(px(14.)).into_any_element()
+                })
                 .child(if let Some(input) = editing_tab {
                     div()
                         .w(px(140.))
@@ -194,7 +219,23 @@ impl Workspace {
                         ))
                         .into_any_element()
                 } else {
-                    div().child(Self::tab_label(&title)).into_any_element()
+                    div()
+                        .id(("tab-label", id))
+                        // #230/#287: 180 px pixel-cap guard for every tab
+                        // kind — wide glyphs (CJK, capitals) and scaled
+                        // displays can exceed the 28-scalar budget; badges
+                        // and slots stay separate non-shrinking siblings.
+                        .max_w(px(omni_core::tab_title::TAB_TITLE_MAX_W_PX))
+                        .truncate()
+                        .when_some(
+                            // #231: eligibility is decided by the pure
+                            // seam (truncated or >16 scalars); suppressed
+                            // while the tab is in inline rename mode.
+                            title_tooltip.clone().filter(|_| editing_tab.is_none()),
+                            |d, f| d.tooltip(f),
+                        )
+                        .child(display_title.clone())
+                        .into_any_element()
                 })
                 .when(audio_playing, |d| d.child(Self::render_playing_bars(cx)))
                 .when_some(tab_path, |d, rename_path| {
@@ -351,8 +392,34 @@ impl Workspace {
                         }
                     }),
                 )
+                // #215: middle-click closes this exact tab through the
+                // unified close command — confirmation prompts for unsaved
+                // edits and busy terminals, closed-tab stack recording and
+                // cascading pane cleanup all live in that path. Isolated so
+                // the strip's empty-space handlers never see it.
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.activate(id, w, cx);
+                        this.run(Command::CloseTab(id), w, cx);
+                    }),
+                )
+                // #215: double-click promotes a preview tab to permanent in
+                // place (`promote_preview` no-ops on permanent and pinned
+                // tabs). Stopping propagation keeps the strip's
+                // double-click-new-tab gesture from also firing.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, w, cx| {
+                        if event.click_count >= 2 {
+                            cx.stop_propagation();
+                            this.run(Command::PromoteTab(id), w, cx);
+                        }
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, w, cx| this.activate(id, w, cx)));
-            tabs.push(self.tab_drag(id, pane.id, title, icon, pinned, dirty, tab, cx));
+            tabs.push(self.tab_drag(id, pane.id, display_title, icon, pinned, dirty, tab, cx));
         }
         if gap_slot == Some(pane.tabs.len()) {
             tabs.push(make_gap(pane.tabs.len()));
@@ -476,6 +543,30 @@ impl Workspace {
                 .flex_1()
                 .min_w_0()
                 .overflow_x_scroll()
+                // #215: double-clicking (or middle-clicking) empty tab-strip
+                // space activates this pane and opens a new tab, matching
+                // the `+` button and ⌘T. Tab items stop propagation on
+                // these gestures, so this fires only on genuinely empty
+                // strip space; drag-and-drop and horizontal scrolling are
+                // untouched (they never dispatch on these handlers).
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, w, cx| {
+                        if event.click_count >= 2 {
+                            cx.stop_propagation();
+                            this.activate(active_tab, w, cx);
+                            this.run(Command::NewTab, w, cx);
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.activate(active_tab, w, cx);
+                        this.run(Command::NewTab, w, cx);
+                    }),
+                )
                 .children(tabs),
             cx,
         );
