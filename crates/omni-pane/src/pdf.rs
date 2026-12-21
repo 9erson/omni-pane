@@ -727,6 +727,40 @@ fn quantize_scale_key(display_scale: f64, backing_scale: f64) -> u32 {
     ((display_scale * backing_scale * 1000.0).round().max(1.0)) as u32
 }
 
+/// Parse a HUD zoom-percentage field (`"150"`, `"150%"`, `" 150 % "`) into a
+/// scale clamped to the global zoom range. Non-positive or non-finite input
+/// yields `None` so the caller reverts the draft.
+fn parse_zoom_percent(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    let trimmed = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    let value: f64 = trimmed.parse().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Some(ZoomState::clamp_scale(value / 100.0))
+}
+
+/// Parse a HUD page-jump field (`"12"`, `"12 of 50"`) into a clamped zero-based
+/// page index. The leading integer wins; out-of-range pages clamp to the ends.
+fn parse_page_number(text: &str, total_pages: usize) -> Option<usize> {
+    if total_pages == 0 {
+        return None;
+    }
+    let token = text.trim().split_whitespace().next()?;
+    let page: u64 = token.parse().ok()?;
+    Some((page.max(1) as usize).min(total_pages) - 1)
+}
+
+/// Hand `path` to macOS Preview via `open -a Preview`. Fire-and-forget; any
+/// spawn failure (Preview removed, non-macOS dev build) is silently ignored.
+fn open_in_preview(path: &Path) {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg("Preview")
+        .arg(path)
+        .spawn();
+}
+
 use crate::viewer::px_f64;
 
 struct VisibilityTracker {
@@ -793,9 +827,18 @@ pub struct PdfView {
     hud_visible: bool,
     hud_fade_epoch: u64,
     hud_hide_task: Option<Task<()>>,
+    /// True while the pointer hovers the HUD pill: the fade timer freezes.
+    hud_hover: bool,
+    /// True while the zoom-percentage inline edit input is active.
+    zoom_editing: bool,
+    /// True while the page-jump inline edit input is active.
+    page_editing: bool,
     /// Transient pill message (e.g. PNG export completion), shown while the
     /// HUD is visible.
     hud_message: Option<String>,
+    /// Inline HUD edit inputs: click-to-edit zoom percentage and page number.
+    zoom_input: Entity<InputState>,
+    page_input: Entity<InputState>,
 
     search_open: bool,
     search_input: Entity<InputState>,
@@ -822,6 +865,25 @@ impl PdfView {
         cx.subscribe_in(&search_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.on_search_query_changed(window, cx);
+            }
+        })
+        .detach();
+
+        let zoom_input = cx.new(|cx| InputState::new(window, cx).placeholder("100"));
+        cx.subscribe_in(&zoom_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_zoom_edit(window, cx);
+            } else if matches!(event, InputEvent::Blur) {
+                this.cancel_zoom_edit(window, cx);
+            }
+        })
+        .detach();
+        let page_input = cx.new(|cx| InputState::new(window, cx).placeholder("1"));
+        cx.subscribe_in(&page_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_page_edit(window, cx);
+            } else if matches!(event, InputEvent::Blur) {
+                this.cancel_page_edit(window, cx);
             }
         })
         .detach();
@@ -858,7 +920,12 @@ impl PdfView {
             hud_visible: false,
             hud_fade_epoch: 0,
             hud_hide_task: None,
+            hud_hover: false,
+            zoom_editing: false,
+            page_editing: false,
             hud_message: None,
+            zoom_input,
+            page_input,
             search_open: false,
             search_input,
             searching: false,
@@ -1065,7 +1132,9 @@ impl PdfView {
     }
 
     /// Window-independent half of [`Self::reveal_hud`], usable from async
-    /// completion handlers that hold no window handle.
+    /// completion handlers that hold no window handle. The fade timer freezes
+    /// while the pointer hovers the pill or a HUD edit input is active; once
+    /// the freeze lifts, the pill hides after one more full delay.
     fn reveal_hud_in(&mut self, cx: &mut Context<Self>) {
         self.hud_fade_epoch += 1;
         let epoch = self.hud_fade_epoch;
@@ -1074,14 +1143,29 @@ impl PdfView {
             cx.notify();
         }
         self.hud_hide_task = Some(cx.spawn(async move |weak, cx| {
-            Timer::after(Duration::from_millis(HUD_FADE_DELAY_MS)).await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.hud_fade_epoch == epoch && !this.search_open {
-                    this.hud_visible = false;
-                    cx.notify();
+            loop {
+                Timer::after(Duration::from_millis(HUD_FADE_DELAY_MS)).await;
+                let done = weak
+                    .update(cx, |this, cx| {
+                        if this.hud_fade_epoch != epoch || this.search_open || this.hud_frozen() {
+                            return false;
+                        }
+                        this.hud_visible = false;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
                 }
-            });
+            }
         }));
+    }
+
+    /// True while the auto-hide fade must pause: pointer over the pill or a
+    /// HUD inline edit input active.
+    fn hud_frozen(&self) -> bool {
+        self.hud_hover || self.zoom_editing || self.page_editing
     }
 
     fn step_page(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
@@ -1096,6 +1180,128 @@ impl PdfView {
             .scroll_to_item_strict(next as usize, ScrollStrategy::Top);
         self.reveal_hud(window, cx);
         cx.notify();
+    }
+
+    /// Begin editing the zoom-percentage field: seed it with the current
+    /// percentage, close any page-jump edit, and freeze the HUD fade.
+    fn begin_zoom_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        if self.page_editing {
+            self.page_editing = false;
+        }
+        let pct = (self.current_effective_scale() * 100.0).round() as i64;
+        self.zoom_input.update(cx, |input, cx| {
+            input.set_value(&pct.to_string(), window, cx);
+            input.focus(window, cx);
+        });
+        self.zoom_editing = true;
+        cx.notify();
+    }
+
+    /// Commit the zoom-percentage edit: clamp and apply the scale, then return
+    /// focus to the PDF surface. Invalid drafts are discarded (revert).
+    fn commit_zoom_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.zoom_editing {
+            return;
+        }
+        self.zoom_editing = false;
+        let text = self.zoom_input.read(cx).value().to_string();
+        let scale = parse_zoom_percent(&text);
+        if let Some(scale) = scale
+            && self.probed
+            && self.error.is_none()
+            && !self.page_sizes.is_empty()
+        {
+            let old_scale = self.current_effective_scale();
+            self.zoom.set_scale(scale);
+            let new_scale = self.current_effective_scale();
+            let anchor_y = px_f64(self.viewport_bounds.size.height).max(1.0) * 0.5;
+            self.adjust_scroll_for_scale_change(old_scale, new_scale, anchor_y);
+            self.schedule_zoom_reraster(window, cx);
+        }
+        window.focus(&self.focus);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    /// Cancel the zoom-percentage edit (Esc or blur): revert and refocus.
+    fn cancel_zoom_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.zoom_editing {
+            return;
+        }
+        self.zoom_editing = false;
+        window.focus(&self.focus);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    /// Begin editing the page-jump field: seed it with the current page
+    /// number, close any zoom edit, and freeze the HUD fade.
+    fn begin_page_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        if self.zoom_editing {
+            self.zoom_editing = false;
+        }
+        let page_num = (self.current_page + 1).min(self.page_sizes.len() as u32);
+        self.page_input.update(cx, |input, cx| {
+            input.set_value(&page_num.to_string(), window, cx);
+            input.focus(window, cx);
+        });
+        self.page_editing = true;
+        cx.notify();
+    }
+
+    /// Commit the page-jump edit: clamp to `1..=N`, scroll there, and return
+    /// focus to the PDF surface. Invalid drafts are discarded (revert).
+    fn commit_page_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.page_editing {
+            return;
+        }
+        self.page_editing = false;
+        let text = self.page_input.read(cx).value().to_string();
+        if let Some(page_index) = parse_page_number(&text, self.page_sizes.len()) {
+            let page = page_index as u32;
+            if page != self.current_page {
+                self.current_page = page;
+                self.pinned_scroll_y = Some(None);
+                self.scroll
+                    .scroll_to_item_strict(page_index, ScrollStrategy::Top);
+            }
+        }
+        window.focus(&self.focus);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    /// Cancel the page-jump edit (Esc or blur): revert and refocus.
+    fn cancel_page_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.page_editing {
+            return;
+        }
+        self.page_editing = false;
+        window.focus(&self.focus);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    /// Cancel whichever HUD inline edit is active (Esc routed through
+    /// [`PdfCommand::CancelHudEdit`]); stop the keystroke so lower-priority
+    /// consumers never see it.
+    fn cancel_hud_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_editing = self.zoom_editing || self.page_editing;
+        if self.zoom_editing {
+            self.cancel_zoom_edit(window, cx);
+        }
+        if self.page_editing {
+            self.cancel_page_edit(window, cx);
+        }
+        if was_editing {
+            cx.stop_propagation();
+        }
     }
 
     /// The PDF viewer's own command surface, matched exhaustively over its
@@ -1149,6 +1355,13 @@ impl PdfView {
                 if was_open {
                     cx.stop_propagation();
                 }
+            }
+            PdfCommand::CancelHudEdit => self.cancel_hud_edit(window, cx),
+            PdfCommand::OpenInPreview => {
+                if self.probed && self.error.is_none() {
+                    open_in_preview(&self.path);
+                }
+                self.reveal_hud(window, cx);
             }
         }
     }
@@ -1782,16 +1995,34 @@ impl PdfView {
             return div().into_any_element();
         }
 
+        use crate::viewer_commands::PdfCommand;
+
         let total_pages = self.page_sizes.len();
         let page_num = (self.current_page as usize + 1).min(total_pages);
         let at_first = page_num <= 1;
         let at_last = page_num >= total_pages;
-        let run_prev = self.workspace_run.clone();
-        let run_next = self.workspace_run.clone();
+        let zoom_label = self.zoom_label();
+        let zoom_editing = self.zoom_editing;
+        let page_editing = self.page_editing;
+
+        let run = |cmd| {
+            let run_cb = self.workspace_run.clone();
+            move |_: &gpui::ClickEvent, w: &mut Window, cx: &mut App| {
+                if let Some(run) = &run_cb {
+                    run(cmd, w, cx);
+                }
+            }
+        };
+        let cmd = |c: crate::viewer_commands::PdfCommand| {
+            crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(c))
+        };
 
         let mut pill = div()
             .id("pdf-hud-pill")
             .occlude()
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                this.hud_hover = *hovered;
+            }))
             .flex()
             .items_center()
             .gap_2()
@@ -1808,43 +2039,79 @@ impl PdfView {
                     .xsmall()
                     .label("‹")
                     .disabled(at_first)
-                    .on_click(move |_, w, cx| {
-                        if let Some(run) = &run_prev {
-                            run(
-                                crate::commands::Command::Viewer(
-                                    crate::viewer_commands::ViewerCommand::Pdf(
-                                        crate::viewer_commands::PdfCommand::PreviousPage,
-                                    ),
-                                ),
-                                w,
-                                cx,
-                            );
-                        }
-                    }),
+                    .on_click(run(cmd(PdfCommand::PreviousPage))),
             )
-            .child(
+            .child(if page_editing {
                 div()
+                    .key_context(crate::command_registry::KEY_CTX_PDF_EDIT_INPUT)
+                    .w(px(56.))
+                    .child(Input::new(&self.page_input).xsmall())
+                    .into_any_element()
+            } else {
+                div()
+                    .id("pdf-page-label")
+                    .cursor_pointer()
+                    .min_w(px(64.))
                     .text_color(cx.theme().foreground)
-                    .child(format!("page {page_num} / {total_pages}")),
-            )
+                    .on_click(cx.listener(|this, _, w, cx| this.begin_page_edit(w, cx)))
+                    .child(format!("{page_num} of {total_pages}"))
+                    .into_any_element()
+            })
             .child(
                 Button::new("pdf-next-page")
                     .xsmall()
                     .label("›")
                     .disabled(at_last)
-                    .on_click(move |_, w, cx| {
-                        if let Some(run) = &run_next {
-                            run(
-                                crate::commands::Command::Viewer(
-                                    crate::viewer_commands::ViewerCommand::Pdf(
-                                        crate::viewer_commands::PdfCommand::NextPage,
-                                    ),
-                                ),
-                                w,
-                                cx,
-                            );
-                        }
-                    }),
+                    .on_click(run(cmd(PdfCommand::NextPage))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+            .child(
+                Button::new("pdf-zoom-out")
+                    .xsmall()
+                    .label("-")
+                    .on_click(run(cmd(PdfCommand::ZoomOut))),
+            )
+            .child(if zoom_editing {
+                div()
+                    .key_context(crate::command_registry::KEY_CTX_PDF_EDIT_INPUT)
+                    .w(px(64.))
+                    .child(Input::new(&self.zoom_input).xsmall())
+                    .into_any_element()
+            } else {
+                div()
+                    .id("pdf-zoom-label")
+                    .cursor_pointer()
+                    .min_w(px(64.))
+                    .text_color(cx.theme().foreground)
+                    .on_click(cx.listener(|this, _, w, cx| this.begin_zoom_edit(w, cx)))
+                    .child(zoom_label)
+                    .into_any_element()
+            })
+            .child(
+                Button::new("pdf-zoom-in")
+                    .xsmall()
+                    .label("+")
+                    .on_click(run(cmd(PdfCommand::ZoomIn))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+            .child(
+                Button::new("pdf-fit-width")
+                    .xsmall()
+                    .label("Fit Width")
+                    .on_click(run(cmd(PdfCommand::ZoomFit))),
+            )
+            .child(
+                Button::new("pdf-fit-page")
+                    .xsmall()
+                    .label("Fit Page")
+                    .on_click(run(cmd(PdfCommand::ZoomFitPage))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+            .child(
+                Button::new("pdf-open-preview")
+                    .xsmall()
+                    .label("Open in Preview")
+                    .on_click(run(cmd(PdfCommand::OpenInPreview))),
             );
 
         if let Some(message) = self.hud_message.clone() {
@@ -2078,6 +2345,16 @@ impl Render for PdfView {
                             }),
                     );
                 }
+                let run_open = run_cb.clone();
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Open in Preview").on_click(move |_, w, cx| {
+                            if let Some(run) = &run_open {
+                                run(pdf(PdfCommand::OpenInPreview), w, cx);
+                            }
+                        }),
+                    );
                 let reveal_path = path_for_menu.clone();
                 menu.separator()
                     .item(
@@ -2137,6 +2414,70 @@ impl Render for PdfView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn zoom_ladder_steps_and_clamps() {
+        // Stepping up from shrink-to-fit uses the effective scale as the base.
+        let mut z = ZoomState::default();
+        assert!(z.is_fit());
+        z.zoom_in(0.5);
+        assert_eq!(z.scale, Some(0.625)); // 0.5 * ZOOM_STEP (1.25)
+        z.zoom_in(0.625);
+        assert_eq!(z.scale, Some(0.78125));
+        // Zooming out reverses along the same ladder.
+        z.zoom_out(0.78125);
+        assert_eq!(z.scale, Some(0.625));
+
+        // The ladder clamps at MAX_ZOOM and never passes it.
+        let mut maxed = ZoomState::default();
+        maxed.zoom_in(omni_core::viewer::MAX_ZOOM);
+        assert_eq!(maxed.scale, Some(omni_core::viewer::MAX_ZOOM));
+        // ...and at MIN_ZOOM going down.
+        let mut mined = ZoomState {
+            scale: Some(omni_core::viewer::MIN_ZOOM),
+            ..ZoomState::default()
+        };
+        mined.zoom_out(omni_core::viewer::MIN_ZOOM);
+        assert_eq!(mined.scale, Some(omni_core::viewer::MIN_ZOOM));
+
+        // Entering an explicit percentage from fit mode fixes the scale.
+        let mut fit = ZoomState::default();
+        fit.set_scale(parse_zoom_percent("150").unwrap());
+        assert_eq!(fit.scale, Some(1.5));
+
+        // Percentage parse: suffix, whitespace, clamping, rejects.
+        assert_eq!(parse_zoom_percent("150%"), Some(1.5));
+        assert_eq!(parse_zoom_percent(" 150 % "), Some(1.5));
+        assert_eq!(
+            parse_zoom_percent("9999"),
+            Some(omni_core::viewer::MAX_ZOOM)
+        );
+        assert_eq!(parse_zoom_percent("1"), Some(omni_core::viewer::MIN_ZOOM));
+        assert_eq!(parse_zoom_percent(""), None);
+        assert_eq!(parse_zoom_percent("abc"), None);
+        assert_eq!(parse_zoom_percent("0"), None);
+        assert_eq!(parse_zoom_percent("-10"), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn page_jump_parses_and_clamps() {
+        // 1-based page numbers map to zero-based indices.
+        assert_eq!(parse_page_number("1", 50), Some(0));
+        assert_eq!(parse_page_number("25", 50), Some(24));
+        assert_eq!(parse_page_number("50", 50), Some(49));
+        // "N of M" form keeps the leading integer.
+        assert_eq!(parse_page_number("12 of 50", 50), Some(11));
+        assert_eq!(parse_page_number("  12  ", 50), Some(11));
+        // Out-of-range pages clamp to the ends.
+        assert_eq!(parse_page_number("0", 50), Some(0));
+        assert_eq!(parse_page_number("9999", 50), Some(49));
+        // Negative numbers are invalid input: revert, like garbage text.
+        assert_eq!(parse_page_number("-3", 50), None);
+        // Unparseable and empty documents revert.
+        assert_eq!(parse_page_number("", 50), None);
+        assert_eq!(parse_page_number("page 3", 50), None);
+        assert_eq!(parse_page_number("1", 0), None);
+    }
 
     #[::core::prelude::v1::test]
     fn lru_cache_tracks_bgra_bytes_promotes_recency_and_evicts_oldest() {

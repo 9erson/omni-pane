@@ -19,6 +19,8 @@ pub(crate) const KEY_CTX_FIND_ROOTS: &str = "FindRoots";
 pub(crate) const KEY_CTX_FILES: &str = "Files";
 
 pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
+/// Inline HUD-pill edit inputs (zoom % / page jump) inside the PDF viewer.
+pub(crate) const KEY_CTX_PDF_EDIT_INPUT: &str = "PdfHudEdit";
 pub(crate) const KEY_CTX_PDF_SEARCH_INPUT: &str = "PdfSearch > Input";
 pub(crate) const KEY_CTX_SHEET_NON_INPUT: &str = "SheetViewer && !Input";
 pub(crate) const KEY_CTX_AUDIO_NON_INPUT: &str = "AudioViewer && !Input";
@@ -315,6 +317,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Open in Preview",
+        pdf(PdfCommand::OpenInPreview),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Copy Selection",
         sheet(SheetCommand::CopySelection),
         CommandScope::Viewer(ViewerKind::Sheet),
@@ -537,6 +544,12 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         "escape",
         pdf(PdfCommand::CloseFind),
         KEY_CTX_PDF_SEARCH_INPUT,
+    ),
+    // HUD pill inline edit inputs: Esc cancels the draft and refocuses the PDF.
+    (
+        "escape",
+        pdf(PdfCommand::CancelHudEdit),
+        KEY_CTX_PDF_EDIT_INPUT,
     ),
     // Sheet viewer (10)
     (
@@ -836,6 +849,7 @@ mod tests {
             KEY_CTX_IMAGE,
             KEY_CTX_PDF,
             KEY_CTX_PDF_SEARCH,
+            KEY_CTX_PDF_EDIT_INPUT,
             KEY_CTX_SHEET,
             KEY_CTX_AUDIO,
             KEY_CTX_DOC,

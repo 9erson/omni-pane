@@ -50,6 +50,14 @@ pub(crate) enum PdfCommand {
     /// Rasterize every page to sibling PNGs at 2x page scale, capped at
     /// `omni_core::media_transforms::PDF_EXPORT_PAGE_CAP` pages.
     ExportAllPagesAsPng,
+    /// Hand the file to macOS Preview via `open -a Preview`. Surfaced from the
+    /// HUD pill, ⌘K palette, and the PDF context menu — never from a ⌘-click
+    /// on the canvas.
+    OpenInPreview,
+    /// Cancel the active HUD pill inline edit (zoom % or page jump): revert the
+    /// draft value and return focus to the PDF surface. Bound to Esc while an
+    /// edit input is focused.
+    CancelHudEdit,
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.
