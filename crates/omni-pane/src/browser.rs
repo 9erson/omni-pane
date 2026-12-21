@@ -8,6 +8,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     webview::WebView,
 };
+use omni_core::active_search::{BrowserTabNav, PageLoadOutcome};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 pub struct NewTab(pub String);
@@ -25,7 +26,7 @@ pub struct Browser {
     web: Option<Entity<WebView>>,
     _context: WebContext,
     _events: Task<()>,
-    url: String,
+    nav: BrowserTabNav,
     title: String,
     error: Option<String>,
     download: Option<String>,
@@ -67,9 +68,12 @@ impl Browser {
                 let _ = this.update_in(cx, |this, window, cx| {
                     match event {
                         Message::Url(url) => {
-                            this.url = url.clone();
+                            let display = match this.nav.page_loaded(url.clone()) {
+                                PageLoadOutcome::PreservedSearch => this.nav.display_url(),
+                                PageLoadOutcome::Synced => url.clone(),
+                            };
                             this.address
-                                .update(cx, |input, cx| input.set_value(url, window, cx));
+                                .update(cx, |input, cx| input.set_value(display, window, cx));
                         }
                         Message::Title(title) => this.title = title,
                         Message::NewTab(url) => cx.emit(NewTab(url)),
@@ -144,13 +148,15 @@ impl Browser {
             web,
             _context: context,
             _events: events,
-            url: String::new(),
+            nav: BrowserTabNav::new(),
             title: String::new(),
             error,
             download: None,
         };
         if !url.is_empty() {
-            this.navigate(&url, window, cx);
+            this.nav.navigate(url.clone());
+            let target = url.clone();
+            this.navigate(&target, Some(url), window, cx);
         } else {
             this.address.read(cx).focus_handle(cx).focus(window);
         }
@@ -163,13 +169,24 @@ impl Browser {
                 self.error = Some(omni_core::address_bar::REJECTED_ADDRESS_ERROR.into());
                 cx.notify();
             }
-            omni_core::address_bar::AddressBarInput::Navigate(url)
-            | omni_core::address_bar::AddressBarInput::Search(url) => {
-                self.navigate(&url, window, cx);
+            omni_core::address_bar::AddressBarInput::Navigate(url) => {
+                let target = url.clone();
+                self.nav.navigate(target.clone());
+                self.navigate(&target, Some(url), window, cx);
+            }
+            omni_core::address_bar::AddressBarInput::Search(url) => {
+                self.nav.begin_search(value, url.clone());
+                self.navigate(url.as_str(), Some(self.nav.display_url()), window, cx);
             }
         }
     }
-    fn navigate(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn navigate(
+        &mut self,
+        value: &str,
+        display: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !allowed_url(value) {
             self.error = Some(omni_core::address_bar::REJECTED_ADDRESS_ERROR.into());
             cx.notify();
@@ -181,29 +198,30 @@ impl Browser {
                 self.error = Some(err.to_string());
             } else {
                 self.error = None;
-                self.url = url.clone();
-                self.address
-                    .update(cx, |input, cx| input.set_value(url, window, cx));
+                if let Some(display) = display {
+                    self.address
+                        .update(cx, |input, cx| input.set_value(display, window, cx));
+                }
             }
         }
         cx.notify();
     }
     pub fn title(&self) -> String {
         if self.title.is_empty() {
-            if self.url.is_empty() {
+            if self.nav.persisted_url().is_empty() {
                 "Browser".into()
             } else {
-                self.url.clone()
+                self.nav.persisted_url().clone()
             }
         } else {
             self.title.clone()
         }
     }
     pub fn metadata(&self) -> Vec<(String, String)> {
-        vec![("URL".into(), self.url.clone())]
+        vec![("URL".into(), self.nav.persisted_url())]
     }
     pub fn url(&self) -> String {
-        self.url.clone()
+        self.nav.persisted_url()
     }
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if let Some(web) = &self.web {

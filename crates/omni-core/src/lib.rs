@@ -1,4 +1,5 @@
 pub mod address_bar;
+pub mod active_search;
 pub mod audio_edit;
 pub mod buffers;
 pub mod copy_path;
