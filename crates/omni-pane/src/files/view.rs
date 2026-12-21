@@ -30,10 +30,21 @@ use omni_core::row_click::{
 struct Drag(PathBuf, bool);
 impl Render for Drag {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut ghost = div()
             .bg(cx.theme().popover)
             .rounded_md()
             .px_2()
-            .child(name(&self.0))
+            .child(name(&self.0));
+        // ⌥-copy badge on the drag ghost (#295), shown live while Option is held.
+        if window.modifiers().alt {
+            ghost = ghost.child(
+                div()
+                    .ml_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("⧉ copy"),
+            );
+        }
+        ghost
     }
 }
 
@@ -91,7 +102,7 @@ impl Files {
             Copy | Cut => CLIP.with_borrow_mut(|c| *c = Some((p, cmd == Cut))),
             Paste => {
                 if let Some((from, cut)) = CLIP.with_borrow(Clone::clone) {
-                    self.transfer(from, folder, cut, cx)
+                    self.transfer(from, folder, cut, false, false, false, cx)
                 }
             }
             Duplicate => match duplicate(&p) {
@@ -183,6 +194,13 @@ impl Files {
                 cx.notify();
                 cx.stop_propagation()
             }
+            return;
+        }
+        // Esc during an active file drag cancels it with zero filesystem
+        // side effects; the next drop is consumed by `cancel_drag` (#295).
+        if k.key == "escape" {
+            self.drag_cancelled = true;
+            cx.stop_propagation();
             return;
         }
         let current = self
@@ -544,27 +562,28 @@ impl Files {
                     cx.emit(FileEvent::Open(completed.clone(), true))
                 }
             }))
-            .on_drag(Drag(row.path.clone(), row.favorite), |d, _, _, cx| {
-                cx.new(|_| d.clone())
+            .on_drag(Drag(row.path.clone(), row.favorite), {
+                // A fresh drag re-arms drops (Esc cancellation is per-drag).
+                let drag_state = cx.weak_entity();
+                move |d, _, _, cx| {
+                    let _ = drag_state.update(cx, |this, _| this.drag_cancelled = false);
+                    cx.new(|_| d.clone())
+                }
             });
         if row.folder {
             let dest = row.path.clone();
             line = line
                 .drag_over::<Drag>(|s, _, _, cx| s.bg(cx.theme().drop_target))
                 .drag_over::<ExternalPaths>(|s, _, _, cx| s.bg(cx.theme().drop_target))
-                .on_drop(cx.listener(move |this, d: &Drag, _, cx| {
-                    if d.1 && row.favorite {
-                        if let (Some(a), Some(b)) = (
-                            this.pins.iter().position(|p| p == &d.0),
-                            this.pins.iter().position(|p| p == &dest),
-                        ) {
-                            let pin = this.pins.remove(a);
-                            this.pins.insert(b, pin);
-                            this.save_pins(cx)
-                        }
-                    } else if !d.1 && d.0 != dest {
-                        this.transfer(d.0.clone(), dest.clone(), true, cx)
-                    }
+                .on_drop(cx.listener(move |this, d: &Drag, w, cx| {
+                    this.drag_drop(
+                        d.0.clone(),
+                        dest.clone(),
+                        d.1,
+                        row.favorite,
+                        w.modifiers().alt,
+                        cx,
+                    );
                     cx.stop_propagation()
                 }))
                 .on_drop(cx.listener(move |this, d: &ExternalPaths, _, cx| {
@@ -653,10 +672,54 @@ impl Files {
         }
         line
     }
+    /// Esc during an active file drag cancels it: the next drop is consumed
+    /// with zero filesystem side effects (#295).
+    fn cancel_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let cancelled = std::mem::take(&mut self.drag_cancelled);
+        if cancelled {
+            cx.notify()
+        }
+        cancelled
+    }
+    /// Drop point for an internal file drag (#295). Favorite-to-favorite is a
+    /// pure pin reorder; everything else validates before any filesystem work.
+    fn drag_drop(
+        &mut self,
+        source: PathBuf,
+        dest: PathBuf,
+        source_is_favorite: bool,
+        target_is_favorite: bool,
+        alt: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cancel_drag(cx) {
+            return;
+        }
+        if source_is_favorite && target_is_favorite {
+            if let (Some(a), Some(b)) = (
+                self.pins.iter().position(|p| p == &source),
+                self.pins.iter().position(|p| p == &dest),
+            ) {
+                let pin = self.pins.remove(a);
+                self.pins.insert(b, pin);
+                self.save_pins(cx);
+            }
+            return;
+        }
+        self.transfer(
+            source,
+            dest,
+            true,
+            source_is_favorite,
+            target_is_favorite,
+            alt,
+            cx,
+        )
+    }
     fn finder_drop(&mut self, d: &ExternalPaths, to: Option<PathBuf>, cx: &mut Context<Self>) {
         if let Some(to) = to {
             if let [p] = d.paths() {
-                self.transfer(p.clone(), to, false, cx)
+                self.transfer(p.clone(), to, false, false, false, false, cx)
             } else {
                 self.error = Some("Drop one item at a time".into());
                 cx.notify()
@@ -800,11 +863,9 @@ impl Render for Files {
                 this.finder_drop(d, dir.clone(), cx);
                 cx.stop_propagation()
             }))
-            .on_drop(cx.listener(move |this, d: &Drag, _, cx| {
-                if let Some(p) = target.clone()
-                    && !d.1
-                {
-                    this.transfer(d.0.clone(), p, true, cx)
+            .on_drop(cx.listener(move |this, d: &Drag, w, cx| {
+                if let Some(p) = target.clone() {
+                    this.drag_drop(d.0.clone(), p, d.1, false, w.modifiers().alt, cx)
                 }
             }))
             .child(

@@ -655,7 +655,7 @@ impl Files {
                         target.is_absolute() && target.is_dir(),
                         "Enter a destination folder"
                     );
-                    self.transfer(p, target, true, cx)
+                    self.transfer(p, target, true, false, false, false, cx)
                 }
                 _ => {}
             }
@@ -674,7 +674,36 @@ impl Files {
         }
         cx.notify()
     }
-    fn transfer(&mut self, p: PathBuf, folder: PathBuf, cut: bool, cx: &mut Context<Self>) {
+    /// Move or copy `p` into `folder` after pure drop validation (#295).
+    /// Favorite flags and `alt` feed the copy-vs-move and reorder decisions;
+    /// rejects surface as error toasts without touching the filesystem.
+    fn transfer(
+        &mut self,
+        p: PathBuf,
+        folder: PathBuf,
+        mut cut: bool,
+        source_is_favorite: bool,
+        target_is_favorite: bool,
+        alt: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match operations::validate_drop(
+            &p,
+            &folder,
+            &self.roots,
+            source_is_favorite,
+            target_is_favorite,
+            alt,
+        ) {
+            operations::DropDecision::Reject(reason) => {
+                self.error = Some(reason.to_string());
+                cx.notify();
+                return;
+            }
+            operations::DropDecision::Reorder => return,
+            operations::DropDecision::Copy => cut = false,
+            operations::DropDecision::Move => {}
+        }
         let Some(file) = p.file_name() else { return };
         let to = folder.join(file);
         if cut && p == to {

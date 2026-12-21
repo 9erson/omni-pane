@@ -7,6 +7,52 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Outcome of validating a file drag-and-drop before touching the filesystem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DropDecision {
+    Reject(&'static str),
+    Move,
+    Copy,
+    /// Favorite-to-favorite: reorder pins only, never touch the filesystem.
+    Reorder,
+}
+
+/// Pure drop-validation seam (#295). Blocks destructive moves before any
+/// filesystem work happens: `$HOME`, any registered Explorer root, or a
+/// folder dropped into itself or one of its descendants.
+pub(super) fn validate_drop(
+    source: &Path,
+    target: &Path,
+    roots: &[PathBuf],
+    source_is_favorite: bool,
+    target_is_favorite: bool,
+    alt: bool,
+) -> DropDecision {
+    if source_is_favorite && target_is_favorite {
+        return DropDecision::Reorder;
+    }
+    if source == home_dir() {
+        return DropDecision::Reject("Can't move the home folder");
+    }
+    if roots.iter().any(|r| r == source) {
+        return DropDecision::Reject("Can't move a registered root folder");
+    }
+    if target.starts_with(source) {
+        return DropDecision::Reject("Can't move a folder into itself");
+    }
+    if alt {
+        DropDecision::Copy
+    } else {
+        DropDecision::Move
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/"))
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum Operation {
     Create(PathBuf, bool),
@@ -128,6 +174,60 @@ impl Operation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drop_validation_rules() {
+        let home = home_dir();
+        let root = Path::new("/Users/tester/Projects");
+        let roots = vec![root.to_path_buf(), PathBuf::from("/tmp/notes")];
+        let folder = root.join("site");
+        let nested = folder.join("assets");
+        let file = root.join("site/report.txt");
+        let target_is_favorite = |d: DropDecision| d == DropDecision::Reorder;
+
+        // $HOME is never movable.
+        assert_eq!(
+            validate_drop(&home, root, &roots, false, false, false),
+            DropDecision::Reject("Can't move the home folder")
+        );
+        // Registered roots are never movable, favorite or not.
+        assert_eq!(
+            validate_drop(root, &nested, &roots, false, false, false),
+            DropDecision::Reject("Can't move a registered root folder")
+        );
+        // A folder into itself or any descendant is rejected.
+        assert_eq!(
+            validate_drop(&folder, &folder, &roots, false, false, false),
+            DropDecision::Reject("Can't move a folder into itself")
+        );
+        assert_eq!(
+            validate_drop(&folder, &nested, &roots, false, false, false),
+            DropDecision::Reject("Can't move a folder into itself")
+        );
+        // Normal files and folders move, and ⌥ copies instead.
+        assert_eq!(
+            validate_drop(&file, &nested, &roots, false, false, false),
+            DropDecision::Move
+        );
+        assert_eq!(
+            validate_drop(&file, &nested, &roots, false, false, true),
+            DropDecision::Copy
+        );
+        assert_eq!(
+            validate_drop(&folder, root, &roots, false, false, false),
+            DropDecision::Move
+        );
+        // Favorite-to-favorite is a pure ordering decision.
+        assert!(target_is_favorite(validate_drop(
+            &home, &nested, &roots, true, true, false
+        )));
+        // A favorite source moving into a non-favorite folder still gets
+        // validated and can move.
+        assert_eq!(
+            validate_drop(root, &nested, &roots, true, false, false),
+            DropDecision::Reject("Can't move a registered root folder")
+        );
+    }
+
     #[test]
     fn exclusive_operations() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
