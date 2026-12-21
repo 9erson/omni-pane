@@ -2,10 +2,10 @@ use super::{Command, large_file, name};
 use futures::channel::oneshot;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable,
-    ListHorizontalSizingBehavior, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage,
-    ScrollStrategy, ScrollWheelEvent, SharedString, Task, Timer, UniformListDecoration,
-    UniformListScrollHandle, WeakEntity, Window, div, ease_out_quint, img, point, prelude::*, px,
-    uniform_list,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Pixels, Point, Render, RenderImage, ScrollStrategy, ScrollWheelEvent, SharedString,
+    Task, Timer, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div,
+    ease_out_quint, img, point, prelude::*, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
@@ -42,6 +42,43 @@ const ENGINE_NOT_FOUND_REASON: &str = "PDF engine not found";
 const ENCRYPTED_REASON: &str = "Encrypted PDFs are not supported yet";
 
 type FileStamp = Option<(SystemTime, u64)>;
+
+/// Map a content-space pointer position to a page-relative normalized point
+/// inside the page card for page row `row`. Pure layout math shared by the
+/// selection hit-test path and unit tests, mirroring `render_page_row`'s
+/// card centering. When `clamp_to_card` is set, a point in the card's row but
+/// outside the card snaps to the nearest card edge (drag confinement);
+/// otherwise out-of-card points yield `None` (plain press hits nothing).
+#[allow(clippy::too_many_arguments)]
+fn page_point_in_card(
+    dw: f64,
+    dh: f64,
+    row_w: f64,
+    slot_h: f64,
+    scroll_left: f64,
+    scroll_top: f64,
+    x: f64,
+    y: f64,
+    row: usize,
+    clamp_to_card: bool,
+) -> Option<(f32, f32)> {
+    if dw <= 0.0 || dh <= 0.0 || slot_h <= 0.0 {
+        return None;
+    }
+    let content_x = x + scroll_left;
+    let content_y = y + scroll_top;
+    let card_x = ((row_w - dw) / 2.0).max(0.0);
+    let card_y = ((slot_h - dh) / 2.0).max(0.0);
+    let mut rx = (content_x - card_x) / dw;
+    let mut ry = (content_y - row as f64 * slot_h - card_y) / dh;
+    if clamp_to_card {
+        rx = rx.clamp(0.0, 1.0);
+        ry = ry.clamp(0.0, 1.0);
+    } else if !(0.0..=1.0).contains(&rx) || !(0.0..=1.0).contains(&ry) {
+        return None;
+    }
+    Some((rx as f32, ry as f32))
+}
 
 fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
     crate::file_watch::Stamp::from_tuple(stamp)
@@ -941,6 +978,15 @@ pub struct PdfView {
     matches_by_page: HashMap<u32, Vec<(usize, NormalizedRect)>>,
     active_match: Option<usize>,
 
+    /// Drag text selection (#349): the page holding the selection (index-based,
+    /// so it survives zoom, scroll, resize and page navigation), the selection
+    /// state machine over that page's text layout, and the page an active
+    /// press-drag started on (drags stay confined to it). Cleared only on
+    /// document reload; never persisted.
+    selection_page: Option<u32>,
+    selection_model: omni_core::pdf_selection::SelectionModel,
+    selection_drag: Option<u32>,
+
     workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
 
@@ -1028,6 +1074,9 @@ impl PdfView {
             search_matches: Vec::new(),
             matches_by_page: HashMap::new(),
             active_match: None,
+            selection_page: None,
+            selection_model: omni_core::pdf_selection::SelectionModel::default(),
+            selection_drag: None,
             workspace_run: Some(on_command),
         };
         cx.on_release(|this, cx| {
@@ -1704,6 +1753,10 @@ impl PdfView {
         self.search_matches.clear();
         self.matches_by_page.clear();
         self.active_match = None;
+
+        // Clear the drag text selection on reload per design (#349).
+        self.clear_selection();
+
         if self.search_open {
             self.search_open = false;
             self.search_input
@@ -2047,6 +2100,154 @@ impl PdfView {
         .detach();
     }
 
+    /// Cached text layout for a page, if its text layer has been extracted.
+    fn selection_layout(&mut self, page: u32) -> Option<&omni_core::pdf_selection::PageTextLayout> {
+        self.text_cache.get((page, 0))
+    }
+
+    /// Map a window position to the page row it lands on and the
+    /// page-relative normalized point inside that page's card. `None` when
+    /// the point falls outside every page card.
+    fn pdf_page_point(
+        &self,
+        position: Point<Pixels>,
+        clamp_to_card: bool,
+    ) -> Option<(usize, f32, f32)> {
+        if self.page_sizes.is_empty() {
+            return None;
+        }
+        let scale = self.current_effective_scale();
+        let slot_h = self.slot_height_for_scale(scale);
+        let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
+        let row_w = vw.max((self.max_page_width * scale).round() + PAGE_SIDE_PAD_PX);
+        let offset = self.scroll.0.borrow().base_handle.offset();
+        let scroll_left = (-px_f64(offset.x)).max(0.0);
+        let scroll_top = (-px_f64(offset.y)).max(0.0);
+        let x = px_f64(position.x - self.viewport_bounds.origin.x);
+        let y = px_f64(position.y - self.viewport_bounds.origin.y);
+        let content_y = y + scroll_top;
+        if content_y < 0.0 {
+            if !clamp_to_card {
+                return None;
+            }
+            // Above the first page: clamped drags snap to its top edge.
+            let (pw, ph) = self.page_sizes[0];
+            let dw = (pw * scale).round().max(1.0);
+            let dh = (ph * scale).round().max(1.0);
+            return page_point_in_card(
+                dw,
+                dh,
+                row_w,
+                slot_h,
+                scroll_left,
+                scroll_top,
+                x,
+                y,
+                0,
+                clamp_to_card,
+            )
+            .map(|(rx, ry)| (0, rx, ry));
+        }
+        let row = (content_y / slot_h).floor() as usize;
+        let (pw, ph) = *self.page_sizes.get(row)?;
+        let dw = (pw * scale).round().max(1.0);
+        let dh = (ph * scale).round().max(1.0);
+        let (rx, ry) = page_point_in_card(
+            dw,
+            dh,
+            row_w,
+            slot_h,
+            scroll_left,
+            scroll_top,
+            x,
+            y,
+            row,
+            clamp_to_card,
+        )?;
+        Some((row, rx, ry))
+    }
+
+    /// Left-press on the page surface: plain press collapses the selection to
+    /// the character under the pointer (no drag threshold); shift-press
+    /// extends from the existing anchor. Pages without a text layer quietly
+    /// do nothing. State half of the GPUI mouse handler, testable without GPUI.
+    fn selection_press(&mut self, position: Point<Pixels>, extend_from_anchor: bool) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        let Some((page, x, y)) = self.pdf_page_point(position, false) else {
+            return;
+        };
+        let page = page as u32;
+        // Pages without a text layer (or whose layout has not been extracted
+        // yet) quietly do nothing.
+        let Some(layout) = self.text_cache.get((page, 0)) else {
+            return;
+        };
+        if layout.chars.is_empty() {
+            return;
+        }
+        if extend_from_anchor && self.selection_page == Some(page) {
+            // Shift-press extends from the existing anchor on this page.
+            self.selection_model.extend(layout, x, y);
+        } else {
+            // Plain press on a character collapses the selection to it.
+            self.selection_page = Some(page);
+            self.selection_model.begin(layout, x, y);
+        }
+        self.selection_drag = Some(page);
+    }
+
+    /// Press-drag move: extends the selection head, confined to the page the
+    /// drag started on; points outside the page card clamp to its edges so
+    /// line-end selection works. State half of the GPUI mouse-move handler.
+    fn selection_drag_to(&mut self, position: Point<Pixels>, dragging: bool) {
+        let Some(drag_page) = self.selection_drag else {
+            return;
+        };
+        if !dragging {
+            self.selection_drag = None;
+            return;
+        }
+        let Some((page, x, y)) = self.pdf_page_point(position, true) else {
+            return;
+        };
+        if page as u32 != drag_page {
+            return;
+        }
+        let Some(layout) = self.text_cache.get((drag_page, 0)) else {
+            return;
+        };
+        if layout.chars.is_empty() {
+            return;
+        }
+        self.selection_model.extend(layout, x, y);
+    }
+
+    /// Release ends the drag but keeps the selection.
+    fn selection_release(&mut self) {
+        self.selection_drag = None;
+    }
+
+    /// Clear the selection (document reload per design).
+    fn clear_selection(&mut self) {
+        self.selection_page = None;
+        self.selection_model.clear();
+        self.selection_drag = None;
+    }
+
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        self.selection_press(event.position, event.modifiers.shift);
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.selection_release();
+    }
+
     fn on_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
@@ -2070,7 +2271,13 @@ impl PdfView {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection_drag_to(event.position, event.dragging());
         if self.probed && self.error.is_none() && !self.page_sizes.is_empty() {
             self.reveal_hud(window, cx);
         }
@@ -2148,6 +2355,33 @@ impl PdfView {
                         .bg(fill)
                         .border_1()
                         .border_color(stroke),
+                );
+            }
+        }
+
+        // Drag text selection (#349): drawn after the search-match overlays so
+        // the newest action wins. Index-based selection rendered through the
+        // pure model's per-line rects tracks glyphs at any zoom because the
+        // rects are normalized page-relative.
+        if self.selection_page == Some(page_u32)
+            && let Some(sel) = self.selection_model.selection()
+            && sel.start < sel.end
+            && let Some(layout) = self.selection_layout(page_u32)
+        {
+            for r in omni_core::pdf_selection::selection_rects(layout, sel) {
+                let rx = (r.rect.x as f64 * dw) as f32;
+                let ry = (r.rect.y as f64 * dh) as f32;
+                let rw = (r.rect.w as f64 * dw).max(2.0) as f32;
+                let rh = (r.rect.h as f64 * dh).max(2.0) as f32;
+                card = card.child(
+                    div()
+                        .absolute()
+                        .left(px(rx))
+                        .top(px(ry))
+                        .w(px(rw))
+                        .h(px(rh))
+                        .rounded(px(1.))
+                        .bg(gpui::rgba(0x3b82f680)),
                 );
             }
         }
@@ -2596,7 +2830,10 @@ impl Render for PdfView {
             .overflow_hidden()
             .bg(cx.theme().muted)
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(content)
             .child(self.render_hud_overlay(window, cx));
 
@@ -3067,6 +3304,223 @@ mod tests {
         );
 
         worker.tx.send(WorkerReq::Close { doc_id: 9200 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn page_point_in_card_maps_and_rejects_out_of_card_points() {
+        // Layout matching a single rendered page row: row_w 800, slot_h 808,
+        // card 612x792 centered -> card origin (94, 8), scroll at top.
+        let (dw, dh, row_w, slot_h) = (612.0, 792.0, 800.0, 808.0);
+        let (sl, st, x, y, row) = (0.0, 0.0, 100.0, 12.0, 0usize);
+
+        // In-card point maps to the page-relative fraction.
+        let (rx, ry) = page_point_in_card(dw, dh, row_w, slot_h, sl, st, x, y, row, false).unwrap();
+        assert!((rx - 6.0 / 612.0).abs() < 1e-9);
+        assert!((ry - 4.0 / 792.0).abs() < 1e-9);
+
+        // Out-of-card points are rejected for plain presses...
+        assert!(
+            page_point_in_card(dw, dh, row_w, slot_h, sl, st, 10.0, 12.0, row, false).is_none()
+        );
+        assert!(
+            page_point_in_card(dw, dh, row_w, slot_h, sl, st, 100.0, 900.0, row, false).is_none()
+        );
+
+        // ...and clamped to the card edges for confined drags.
+        let (rx, ry) =
+            page_point_in_card(dw, dh, row_w, slot_h, sl, st, 10.0, 12.0, row, true).unwrap();
+        assert_eq!(rx, 0.0);
+        let (rx, ry) =
+            page_point_in_card(dw, dh, row_w, slot_h, sl, st, 100.0, 900.0, row, true).unwrap();
+        assert_eq!(ry, 1.0);
+
+        // Scroll shifts the mapping in content space.
+        let (rx, ry) =
+            page_point_in_card(dw, dh, row_w, slot_h, 0.0, 808.0, x, y, 1, false).unwrap();
+        assert!((rx - 6.0 / 612.0).abs() < 1e-9);
+        assert!((ry - 4.0 / 792.0).abs() < 1e-9);
+    }
+
+    #[::core::prelude::v1::test]
+    fn selection_indices_survive_zoom_via_normalized_mapping() {
+        // The same viewport-relative point maps to the same normalized page
+        // point (hence the same character index) at any zoom level, because
+        // page_point_in_card works purely in normalized page space.
+        let layout = omni_core::pdf_selection::PageTextLayout {
+            text: "abcdef".into(),
+            chars: (0..6)
+                .map(|i| omni_core::pdf_selection::CharBox {
+                    index: i,
+                    rect: omni_core::pdf_selection::SelectionRect::new(
+                        i as f32 * 0.1,
+                        0.0,
+                        0.1,
+                        0.05,
+                    ),
+                    line: 0,
+                })
+                .collect(),
+        };
+
+        // One page centered in an 800-wide row at scales 1.0 and 2.0.
+        for (scale, dw, dh) in [(1.0f64, 612.0, 792.0), (2.0, 1224.0, 1584.0)] {
+            let row_w = (800.0f64).max(dw + 24.0);
+            let slot_h = (792.0 * scale).round().max(24.0) + 16.0;
+            let card_x = (row_w - dw) / 2.0;
+            let card_y = (slot_h - dh) / 2.0;
+            let x = card_x + 0.25 * dw; // over char index 2
+            let y = card_y + 0.02 * dh;
+            let (rx, ry) =
+                page_point_in_card(dw, dh, row_w, slot_h, 0.0, 0.0, x, y, 0, false).unwrap();
+            assert!(
+                (rx - 0.25).abs() < 1e-9 && (ry - 0.02).abs() < 1e-9,
+                "scale {scale}"
+            );
+            assert_eq!(omni_core::pdf_selection::hit_test(&layout, rx, ry), 2);
+        }
+    }
+
+    #[gpui::test]
+    fn drag_selection_press_drag_shift_extend_and_reload_clear(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("omni-pdf-sel-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("sel.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4 placeholder").unwrap();
+
+        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> = Arc::new(|_, _, _| {});
+        cx.update(|cx| gpui_component::init(cx));
+        let window = cx.add_window(|window, cx| {
+            PdfView::new(
+                pdf_path.clone(),
+                ZoomState::default(),
+                0,
+                on_command,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        fn text_layout_of(lines: &[&str]) -> omni_core::pdf_selection::PageTextLayout {
+            let mut layout = omni_core::pdf_selection::PageTextLayout::default();
+            for (line_no, line) in lines.iter().enumerate() {
+                for (i, ch) in line.chars().enumerate() {
+                    let index = layout.text.len();
+                    layout.text.push(ch);
+                    layout.chars.push(omni_core::pdf_selection::CharBox {
+                        index,
+                        rect: omni_core::pdf_selection::SelectionRect::new(
+                            i as f32 * 0.1,
+                            line_no as f32 * 0.1,
+                            0.1,
+                            0.05,
+                        ),
+                        line: line_no,
+                    });
+                }
+            }
+            layout
+        }
+
+        // Screen point for a normalized page point at the given scale, given
+        // the layout constants used below (viewport 800 wide, 600 tall).
+        let screen_point = |scale: f64, rx: f64, ry: f64| -> gpui::Point<Pixels> {
+            let dw = (612.0 * scale).round();
+            let dh = (792.0 * scale).round();
+            let row_w = 800.0f64.max((612.0 * scale).round() + PAGE_SIDE_PAD_PX);
+            let slot_h = dh.round().max(24.0) + PAGE_GAP_PX;
+            point(
+                px(((row_w - dw) / 2.0 + rx * dw) as f32),
+                px(((slot_h - dh) / 2.0 + ry * dh) as f32),
+            )
+        };
+
+        window
+            .update(cx, |this, _window, _cx| {
+                // Deterministic viewer state without touching the pdfium worker:
+                // one fixed scale, a single page, sized viewport, known layout.
+                this.zoom.set_scale(1.0);
+                this.probed = true;
+                this.page_sizes = vec![(612.0, 792.0), (612.0, 792.0)];
+                this.viewport_bounds = Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: gpui::size(px(800.), px(600.)),
+                };
+                let layout = text_layout_of(&["abc", "def"]);
+                this.text_cache
+                    .insert((0, 0), (layout.text.len() as u32).max(1), 1, layout);
+                this.scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(px(0.), px(0.)));
+
+                // Plain press on char 'a' collapses the selection (no threshold).
+                this.selection_press(screen_point(1.0, 0.01, 0.02), false);
+                assert_eq!(this.selection_page, Some(0));
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 0 })
+                );
+
+                // Press-drag across to char 'f' on line 1 selects a..f.
+                this.selection_drag_to(screen_point(1.0, 0.25, 0.02), true);
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 3 })
+                );
+                this.selection_drag_to(screen_point(1.0, 0.55, 0.15), true);
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 6 })
+                );
+
+                // Drag confined to the page where it started: row 1 is ignored.
+                this.selection_drag_to(screen_point(1.0, 0.5, 1.05), true);
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 6 })
+                );
+
+                // Zoom: indices are stable, mapping stays normalized.
+                this.zoom.set_scale(2.0);
+                this.selection_drag_to(screen_point(2.0, 0.55, 0.15), true);
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 6 })
+                );
+
+                // Release ends the drag but keeps the selection.
+                this.selection_release();
+                assert_eq!(this.selection_drag, None);
+                assert!(this.selection_model.selection().is_some());
+
+                // Shift-click extends from the anchor toward char 'c', still
+                // at the zoomed scale.
+                this.selection_press(screen_point(2.0, 0.25, 0.02), true);
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 3 })
+                );
+
+                // Highlight overlay: rects computed through the pure model.
+                let sel = this.selection_model.selection().unwrap();
+                let rects = {
+                    let layout = this.text_cache.get((0, 0)).unwrap();
+                    omni_core::pdf_selection::selection_rects(layout, sel)
+                };
+                assert_eq!(rects.len(), 1);
+                assert!((rects[0].rect.x - 0.0).abs() < 1e-9);
+                assert!((rects[0].rect.w - 0.3).abs() < 1e-9);
+
+                // Reload clears the selection (per design).
+                this.clear_selection();
+                assert_eq!(this.selection_page, None);
+                assert_eq!(this.selection_model.selection(), None);
+                assert_eq!(this.selection_drag, None);
+            })
+            .unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
