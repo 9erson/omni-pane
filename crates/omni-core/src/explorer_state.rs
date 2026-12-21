@@ -279,6 +279,49 @@ mod tests {
     }
 
     #[test]
+    fn fallback_chain_prefers_last_then_downloads_then_home() {
+        let h = home();
+        let last = mkdirs(&h, &["last"]).remove(0);
+        let downloads = h.join("Downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        assert_eq!(
+            resolve_fallback_folder(Some(&last), &h, &ok_accessible),
+            Some(last)
+        );
+        // No remembered folder: Downloads first.
+        assert_eq!(
+            resolve_fallback_folder(None, &h, &ok_accessible),
+            Some(downloads.clone())
+        );
+        // Deleted last folder: Downloads.
+        assert_eq!(
+            resolve_fallback_folder(Some(&h.join("gone")), &h, &ok_accessible),
+            Some(downloads)
+        );
+    }
+
+    #[test]
+    fn fallback_chain_falls_to_home_when_downloads_missing() {
+        let h = home();
+        // No Downloads created under this throwaway home.
+        assert_eq!(
+            resolve_fallback_folder(Some(&h.join("gone")), &h, &ok_accessible),
+            Some(h.clone())
+        );
+        assert_eq!(resolve_fallback_folder(None, &h, &ok_accessible), Some(h));
+    }
+
+    #[test]
+    fn fallback_chain_none_when_all_inaccessible() {
+        let h = home();
+        assert_eq!(resolve_fallback_folder(None, &h, &|_| false), None);
+        assert_eq!(
+            resolve_fallback_folder(Some(&h.join("x")), &h, &|_| false),
+            None
+        );
+    }
+
+    #[test]
     fn resolver_downloads_first_when_no_roots_no_last_folder() {
         let h = home();
         let downloads = h.join("Downloads");

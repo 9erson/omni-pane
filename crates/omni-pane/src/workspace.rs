@@ -813,6 +813,9 @@ impl Workspace {
                 }
             })
             .or_else(|| self.explorer.read(cx).roots().first().cloned())
+            // Default working directory rides the shared fallback chain
+            // (#316): remembered last folder, then Downloads, then Home.
+            .or_else(crate::files::fallback_folder)
             .unwrap_or_else(home)
     }
 

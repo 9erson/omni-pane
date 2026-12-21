@@ -14,8 +14,8 @@ use notify::{RecursiveMode, Watcher};
 use omni_core::dir_history::DirHistory;
 use omni_core::directory_columns::DirectoryColumnLayout;
 use omni_core::explorer_state::{
-    is_accessible_dir, load_explorer_state, record_visit, resolve_initial_explorer_state,
-    rewrite_moved_folder, save_explorer_state,
+    is_accessible_dir, load_explorer_state, record_visit, resolve_fallback_folder,
+    resolve_initial_explorer_state, rewrite_moved_folder, save_explorer_state,
 };
 use omni_core::favorites::{Favorites, RowSection};
 use operations::{Operation, Undo, child};
@@ -66,6 +66,16 @@ fn pins_file() -> PathBuf {
 }
 fn explorer_state_file() -> PathBuf {
     home().join("Library/Application Support/Omni Pane/explorer-state.json")
+}
+/// The shared last-folder → Downloads → Home fallback chain (#316), resolved
+/// against persisted explorer state. `None` when no candidate is accessible —
+/// callers degrade to their own last resort without erroring.
+pub(crate) fn fallback_folder() -> Option<PathBuf> {
+    resolve_fallback_folder(
+        persisted.last_folder.as_deref(),
+        &home(),
+        &is_accessible_dir,
+    )
 }
 fn containing(p: &Path) -> PathBuf {
     if p.is_dir() {
