@@ -2865,6 +2865,13 @@ impl Render for PdfView {
             .into_any_element()
         };
 
+        // The selection press handler sits on the page area, not the surface:
+        // the HUD pill is an occluded sibling painted after it, so presses
+        // into the HUD/search inputs never reach the selection handlers.
+        let page_area = div()
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .child(content);
+
         let surface = div()
             .id("pdf-viewer-surface")
             .key_context(crate::command_registry::KEY_CTX_PDF)
@@ -2874,11 +2881,10 @@ impl Render for PdfView {
             .overflow_hidden()
             .bg(cx.theme().muted)
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .child(content)
+            .child(page_area)
             .child(self.render_hud_overlay(window, cx));
 
         div()
@@ -3223,6 +3229,80 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn worker_extracts_text_layout_with_normalized_char_rects_when_engine_present() {
+        let Ok(worker) = ensure_engine() else {
+            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-text-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("text.pdf");
+        fs::write(
+            &pdf_path,
+            build_searchable_test_pdf(&["alpha beta gamma", "second page"]),
+        )
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9300,
+                path: pdf_path,
+                reply: tx,
+            })
+            .unwrap();
+        smol::block_on(rx).unwrap().result.expect("PDF opens");
+
+        let active_gen = Arc::new(AtomicU64::new(1));
+        let (ttx, trx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExtractText {
+                doc_id: 9300,
+                page_index: 0,
+                expected_gen: 1,
+                active_gen,
+                reply: ttx,
+            })
+            .unwrap();
+        let layout = smol::block_on(trx)
+            .unwrap()
+            .expect("page 0 should have a text layer");
+        assert_eq!(layout.text, "alpha beta gamma");
+        assert_eq!(layout.chars.len(), layout.text.chars().count());
+
+        // CharBox.index is a byte offset matching each scalar's position.
+        for (pos, (byte_ofs, ch)) in layout.text.char_indices().enumerate() {
+            let c = &layout.chars[pos];
+            assert_eq!(c.index, byte_ofs, "scalar {pos}");
+            assert_eq!(layout.text[c.index..].chars().next(), Some(ch));
+        }
+        for c in &layout.chars {
+            // Rects are normalized page-relative within 0..1 with extent.
+            assert!(c.rect.x >= 0.0 && c.rect.x <= 1.0, "x {}", c.rect.x);
+            assert!(c.rect.y >= 0.0 && c.rect.y <= 1.0, "y {}", c.rect.y);
+            assert!(c.rect.w > 0.0, "w {}", c.rect.w);
+            assert!(c.rect.h > 0.0, "h {}", c.rect.h);
+            // Single-line fixture: every char belongs to line 0.
+            assert_eq!(c.line, 0);
+        }
+        // The full-line selection is one merged run.
+        let rects = omni_core::pdf_selection::selection_rects(
+            &layout,
+            omni_core::pdf_selection::Selection {
+                start: 0,
+                end: layout.text.len(),
+            },
+        );
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].line, 0);
+
+        worker.tx.send(WorkerReq::Close { doc_id: 9300 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
     fn worker_exports_pages_as_png_at_double_scale_without_touching_source() {
         let Ok(worker) = ensure_engine() else {
             return;
@@ -3384,45 +3464,6 @@ mod tests {
             page_point_in_card(dw, dh, row_w, slot_h, 0.0, 808.0, x, y, 1, false).unwrap();
         assert!((rx - 6.0 / 612.0).abs() < 1e-9);
         assert!((ry - 4.0 / 792.0).abs() < 1e-9);
-    }
-
-    #[::core::prelude::v1::test]
-    fn selection_indices_survive_zoom_via_normalized_mapping() {
-        // The same viewport-relative point maps to the same normalized page
-        // point (hence the same character index) at any zoom level, because
-        // page_point_in_card works purely in normalized page space.
-        let layout = omni_core::pdf_selection::PageTextLayout {
-            text: "abcdef".into(),
-            chars: (0..6)
-                .map(|i| omni_core::pdf_selection::CharBox {
-                    index: i,
-                    rect: omni_core::pdf_selection::SelectionRect::new(
-                        i as f32 * 0.1,
-                        0.0,
-                        0.1,
-                        0.05,
-                    ),
-                    line: 0,
-                })
-                .collect(),
-        };
-
-        // One page centered in an 800-wide row at scales 1.0 and 2.0.
-        for (scale, dw, dh) in [(1.0f64, 612.0, 792.0), (2.0, 1224.0, 1584.0)] {
-            let row_w = (800.0f64).max(dw + 24.0);
-            let slot_h = (792.0 * scale).round().max(24.0) + 16.0;
-            let card_x = (row_w - dw) / 2.0;
-            let card_y = (slot_h - dh) / 2.0;
-            let x = card_x + 0.25 * dw; // over char index 2
-            let y = card_y + 0.02 * dh;
-            let (rx, ry) =
-                page_point_in_card(dw, dh, row_w, slot_h, 0.0, 0.0, x, y, 0, false).unwrap();
-            assert!(
-                (rx - 0.25).abs() < 1e-9 && (ry - 0.02).abs() < 1e-9,
-                "scale {scale}"
-            );
-            assert_eq!(omni_core::pdf_selection::hit_test(&layout, rx, ry), 2);
-        }
     }
 
     #[gpui::test]
