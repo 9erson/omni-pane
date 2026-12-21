@@ -92,6 +92,12 @@ pub(super) enum Command {
     /// target with a chosen application. Registered under `FileTarget`
     /// with no default shortcut; the picker lands in #322+.
     OpenWith,
+    /// #325: launch the single resolved file target with the application
+    /// chosen from the native File menu's `Open With` submenu. The argument
+    /// indexes the cached discovery rows (`crate::menu_refresh`), mirroring
+    /// the Explorer menu's index-based app routing; the file itself is
+    /// re-resolved at dispatch so selection rules stay shared.
+    OpenWithApp(usize),
     /// Copy Name (#307): copy the resolved targets' final path components,
     /// newline-joined for a multi-selection, with a `Name copied` toast.
     /// Dispatched from the Explorer row menu.
@@ -268,7 +274,7 @@ pub(super) fn install(cx: &mut App) {
     // register: GPUI resolves each item's right-aligned key equivalent from
     // the keymap at this moment, so a re-install (Settings refresh) re-syncs
     // the displayed shortcuts with the live overrides.
-    cx.set_menus(build_menus());
+    refresh_native_menus(cx);
     // A hidden Explorer can leave focus on a node absent from the current frame.
     // GPUI then dispatches from the root and reaches only the global Run listener.
     cx.on_action(|action: &Run, cx| {
@@ -340,8 +346,60 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
                 name: (*label).into(),
                 items: render_menu_entries(items),
             }),
+            MenuEntry::OpenWithMenu => open_with_menu_item(),
         })
         .collect()
+}
+
+/// #325: the native File menu's dynamic `Open With` entry. On macOS a
+/// submenu expanded from [`crate::menu_refresh`]'s cached discovery rows —
+/// every row carries the shared `Run` dispatch path (`OpenWithApp` for a
+/// chosen bundle, `OpenWith` for the `Other…` picker) — and empty cached
+/// rows leave AppKit to gray the submenu out when no applicable target
+/// resolves. Elsewhere it is a direct picker item backed by the default
+/// application handoff.
+fn open_with_menu_item() -> MenuItem {
+    #[cfg(target_os = "macos")]
+    {
+        MenuItem::submenu(Menu {
+            name: "Open With".into(),
+            items: crate::menu_refresh::cached_rows()
+                .into_iter()
+                .enumerate()
+                .map(|(index, row)| match row {
+                    crate::open_with::SubmenuItem::App { label, .. } => MenuItem::action(
+                        gpui::SharedString::from(label),
+                        Run {
+                            command: Command::OpenWithApp(index),
+                        },
+                    ),
+                    crate::open_with::SubmenuItem::Separator => MenuItem::separator(),
+                    crate::open_with::SubmenuItem::Other => MenuItem::action(
+                        gpui::SharedString::from(crate::open_with::OTHER_LABEL),
+                        Run {
+                            command: Command::OpenWith,
+                        },
+                    ),
+                })
+                .collect(),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    MenuItem::action(
+        "Open With…",
+        Run {
+            command: Command::OpenWith,
+        },
+    )
+}
+
+/// Re-install the native menu bar: the only way the `Open With` section
+/// reflects a newly resolved target. Called from the render loop only when
+/// [`crate::menu_refresh::refresh`] reports the target changed, and from
+/// [`install`] so Settings keymap overrides re-sync the displayed
+/// equivalents.
+pub(super) fn refresh_native_menus(cx: &App) {
+    cx.set_menus(build_menus());
 }
 
 pub(super) fn valid_shortcut(key: &str) -> bool {
@@ -717,13 +775,20 @@ impl Workspace {
                 let Some(files) = target_files else {
                     return;
                 };
-                let Some(path) = files.read(cx).selected().map(std::path::Path::to_owned) else {
-                    return;
-                };
+                let paths = files.read(cx).selected_paths();
                 if !self.state.inspector() {
                     self.state.set_inspector(true);
                 }
-                self.inspected = Some(path);
+                // #331: a multi-selection binds the whole set through the
+                // multi-item summary override; a single item keeps the
+                // #309 path override.
+                if paths.len() >= 2 {
+                    self.inspected = None;
+                    self.inspected_multi = Some(paths);
+                } else {
+                    self.inspected_multi = None;
+                    self.inspected = paths.first().map(|p| p.to_path_buf());
+                }
                 self.changed(cx);
             }
             Command::CopyPath | Command::CopyPosixPath => {
@@ -772,21 +837,76 @@ impl Workspace {
                 }
             }
             Command::OpenWith => {
-                // #308: exactly one existing file target must resolve; it
-                // launches in its default external application via the
-                // `open` utility seam in omni-core. #247 replaces this
-                // default launch with its registered-application picker.
+                // #323: exactly one existing file target must resolve; it
+                // opens the native macOS application picker directly and
+                // launches the chosen bundle with the file. Canceling is
+                // a silent no-op that restores workspace focus; a failed
+                // launch reports a transient toast. Launching goes through
+                // the workspace multi-URL API (fallback `open -a`) and
+                // never alters default file associations.
                 let targets = self.resolve_file_targets(w, cx);
                 if !crate::file_target::file_target_applies(&targets) {
                     return;
                 }
-                let path = &targets[0].path;
-                if let Err(err) = omni_core::external_open::open_with_default(path) {
+                let files = vec![targets[0].path.clone()];
+                #[cfg(target_os = "macos")]
+                {
+                    match crate::open_with::pick_and_launch(&files) {
+                        crate::open_with::PickerOutcome::Canceled
+                        | crate::open_with::PickerOutcome::Launched => {}
+                        crate::open_with::PickerOutcome::Failed => {
+                            self.report_toast(
+                                format!("Open With failed for {}", files[0].display()),
+                                cx,
+                            );
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                if let Err(err) = omni_core::external_open::open_with_default(&files[0]) {
                     self.report_toast(
-                        format!("Open With failed for {}: {err}", path.display()),
+                        format!("Open With failed for {}: {err}", files[0].display()),
                         cx,
                     );
                 }
+            }
+            Command::OpenWithApp(index) => {
+                // #325: launch the single resolved file target with the
+                // application chosen from the native File menu's Open With
+                // submenu. The file is re-resolved at dispatch (never the
+                // stale one captured at menu build) and the launch goes
+                // through the same workspace handoff as the picker, never
+                // altering default file associations. Failure is reported,
+                // never silent.
+                let targets = self.resolve_file_targets(w, cx);
+                if !crate::file_target::file_target_applies(&targets) {
+                    return;
+                }
+                let files = vec![targets[0].path.clone()];
+                #[cfg(target_os = "macos")]
+                {
+                    // The bundle comes from the same cached rows the menu
+                    // rendered, so the item the user clicked is the app that
+                    // launches; a stale index (rebuilt rows) is a quiet no-op.
+                    let app = crate::menu_refresh::cached_rows()
+                        .into_iter()
+                        .enumerate()
+                        .find_map(|(i, row)| match row {
+                            crate::open_with::SubmenuItem::App { app, .. } if i == index => {
+                                Some(app.bundle_path)
+                            }
+                            _ => None,
+                        });
+                    let Some(app) = app else { return };
+                    if !crate::open_with::launch_with_app(&app, &files) {
+                        self.report_toast(
+                            format!("Open With failed for {}", files[0].display()),
+                            cx,
+                        );
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = index;
             }
             Command::EditMarkdownSource => {
                 let tab = self.state.tab(self.state.current());

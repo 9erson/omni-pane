@@ -34,7 +34,9 @@ mod json_tree;
 mod large_file;
 mod markdown;
 mod menu_bar;
+mod menu_refresh;
 mod native_menu;
+mod open_with;
 mod palette;
 mod pane_menu;
 mod pane_popover;
@@ -59,6 +61,8 @@ mod viewer_commands;
 mod viewer_commands_test;
 #[cfg(test)]
 mod viewer_focus_test;
+#[cfg(test)]
+mod viewer_tooltip_test;
 mod workspace;
 mod xlsx;
 
@@ -138,6 +142,10 @@ struct Workspace {
     /// activates or the Explorer selection changes; runtime-only, never
     /// persisted.
     inspected: Option<std::path::PathBuf>,
+    /// #331: ephemeral Get Info multi-selection override, set when ⌘I runs
+    /// on two or more selected items. Cleared alongside `inspected`;
+    /// runtime-only, never persisted.
+    inspected_multi: Option<Vec<std::path::PathBuf>>,
     /// Balanced count of workspace-registered controlled popovers currently
     /// open. Ephemeral runtime-only state, never persisted; it feeds the
     /// shared browser-visibility predicate so GPU-rendered popovers are never
