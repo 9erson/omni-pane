@@ -8,16 +8,18 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, Focusable as _, KeyDownEvent, MouseButton,
-    SharedString, Window, WindowControlArea, div, ease_out_quint, px, relative,
-};
-use gpui_component::{
-    ActiveTheme, Icon, IconName,
-    button::Button,
-    menu::{DropdownMenu, PopupMenuItem},
+    Animation, AnimationExt, AnyElement, App, Bounds, Context, Focusable as _, KeyDownEvent,
+    MouseButton, Pixels, Point, SharedString, Size, Window, WindowControlArea, canvas, div,
+    ease_out_quint, px, relative,
 };
 use gpui_component::{ActiveTheme, Icon, IconName, button::Button, tooltip::Tooltip};
+use omni_core::pane_menu::TriggerRect;
 use omni_core::{Id, Layout, Pane, Resource};
+use std::cell::Cell;
+use std::rc::Rc;
+
+/// The GPUI window's underlying NSView, used to reach the host `NSWindow`
+/// for native AppKit popup presentation.
 fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
     use raw_window_handle::RawWindowHandle;
     let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
@@ -26,6 +28,12 @@ fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
             app_kit
                 .ns_view
                 .as_ptr()
+                .cast::<objc2_app_kit::NSView>()
+                .as_ref()
+        },
+        _ => None,
+    }
+}
 
 impl Workspace {
     /// Animated equalizer bars shown in a tab's label while its audio plays;
@@ -278,39 +286,59 @@ impl Workspace {
         let weak = cx.weak_entity();
         // The pane overflow menu renders from the shared GPUI-free
         // descriptor (`pane_menu`): one source of truth for order,
-        // conditional Markdown entries and the activation rule, so both the
-        // native popup and the popover fallback consume the same list. Every
-        // item still dispatches through the unified command runner.
+        // conditional Markdown entries and the activation rule. The `⋯`
+        // trigger captures its live window-relative bounds at paint time and
+        // presents the shared descriptor through the native AppKit popup
+        // presenter, which layers above embedded browser/terminal child
+        // views. Every selection still dispatches asynchronously through the
+        // unified command runner with the shared activation-before-dispatch
+        // rule.
         let active = self.state.tab(active_tab);
         let flags =
             crate::pane_menu::markdown_flags(active, self.path(active_tab).map(|p| p.as_path()));
-        let menu = move |mut menu: gpui_component::menu::PopupMenu,
-                         w: &mut Window,
-                         _: &mut Context<gpui_component::menu::PopupMenu>| {
-            let descriptor =
-                crate::pane_menu::build_pane_menu_with_flags(flags, &mut |command, label| {
-                    Some(commands::shortcut_label(label, *command, w))
-                });
-            for item in descriptor.items() {
-                let command = item.command;
+        let trigger_bounds: Rc<Cell<Bounds<Pixels>>> =
+            Rc::new(Cell::new(Bounds::new(Point::default(), Size::default())));
+        let show_overflow = cx.listener({
+            let trigger_bounds = trigger_bounds.clone();
+            move |this, _, w, cx| {
+                let bounds = trigger_bounds.get();
+                let trigger = TriggerRect {
+                    x: bounds.origin.x.to_f64(),
+                    y: bounds.origin.y.to_f64(),
+                    width: bounds.size.width.to_f64(),
+                    height: bounds.size.height.to_f64(),
+                };
+                let descriptor =
+                    crate::pane_menu::build_pane_menu_with_flags(flags, &mut |command, label| {
+                        Some(commands::shortcut_label(label, *command, w))
+                    });
+                let Some(ns_view) = native_window_view(w) else {
+                    return;
+                };
+                let Some(window_ns) = ns_view.window() else {
+                    return;
+                };
+                let selected =
+                    crate::native_menu::show_native_menu(&descriptor, trigger, &window_ns);
+                let Some(command) = selected
+                    .and_then(|ix| descriptor.items().nth(ix))
+                    .map(|item| item.command)
+                else {
+                    return;
+                };
+                // Forward asynchronously: Escape/outside-click dismissals are
+                // clean no-ops and the web page stays interactive underneath.
                 let weak = weak.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(match &item.shortcut {
-                        Some(text) => SharedString::from(text.clone()),
-                        None => SharedString::from(item.label.clone()),
-                    })
-                    .on_click(move |_, w, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            if crate::pane_menu::pane_menu_activates(&command) {
-                                this.activate(active_tab, w, cx);
-                            }
-                            this.run(command, w, cx);
-                        });
-                    }),
-                );
+                w.defer(cx, move |w, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if crate::pane_menu::pane_menu_activates(&command) {
+                            this.activate(active_tab, w, cx);
+                        }
+                        this.run(command, w, cx);
+                    });
+                });
             }
-            menu
-        };
+        });
         let strip = self.tab_strip_drop(
             pane.id,
             scroll,
@@ -346,9 +374,27 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        Button::new(("more", pane.id))
-                            .label("⋯")
-                            .dropdown_menu(menu),
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(
+                                // Capture the trigger button's live
+                                // window-relative bounds at paint time so the
+                                // native popup anchors beneath it even after
+                                // window resizes or moves.
+                                canvas(
+                                    {
+                                        let trigger_bounds = trigger_bounds.clone();
+                                        move |bounds, _, _| trigger_bounds.set(bounds)
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(
+                                Button::new(("more", pane.id))
+                                    .label("⋯")
                                     .tooltip(crate::tooltip::format_tooltip("Pane Actions", None))
                                     .on_click(show_overflow),
                             ),
@@ -698,6 +744,20 @@ impl Render for Workspace {
                                             )
                                         })
                                         .into_any_element()
+                                                        .bg(cx.theme().popover)
+                                                        .text_size(px(12.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(cx.theme().muted))
+                                                        .child(label)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, w, cx| {
+                                                                this.run(command, w, cx);
+                                                            },
+                                                        ))
+                                                },
+                                            ))
+                                        },
+                                    )
                                 })
                                 .children(metadata.into_iter().map(|(label, value)| {
                                     div().mt_2().flex().flex_col().child(label).child(value)

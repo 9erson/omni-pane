@@ -23,6 +23,7 @@ mod gestures;
 mod json_tree;
 mod large_file;
 mod markdown;
+mod native_menu;
 mod palette;
 mod pane_menu;
 mod pdf;

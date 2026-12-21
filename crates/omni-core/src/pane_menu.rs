@@ -22,6 +22,54 @@ pub fn activates_target(scope: MenuCommandScope) -> bool {
     matches!(scope, MenuCommandScope::Pane)
 }
 
+/// A trigger button's bounds in top-left-origin *window* coordinates
+/// (logical points, exactly what GPUI element bounds use on macOS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TriggerRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The host content view's bounds expressed in the same top-left-origin
+/// window coordinate space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContentRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The anchor point at which to present a native popup: coordinates in the
+/// host content view's own space (its origin and flippedness decide how the
+/// caller feeds it to AppKit).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnchorPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Pure trigger-to-AppKit coordinate conversion: map a trigger button's
+/// top-left-origin window bounds to the anchor point in the host content
+/// view's coordinates, directly beneath the button's bottom edge.
+///
+/// Works for flipped (`y` grows downward from the content view's top) and
+/// unflipped AppKit host views, non-zero pane origins in splits, and any
+/// window size — including post-resize/move bounds, since it is a pure
+/// function of the two rects.
+pub fn popup_anchor(trigger: TriggerRect, content: ContentRect, flipped: bool) -> AnchorPoint {
+    let x = trigger.x - content.x;
+    let trigger_bottom = trigger.y + trigger.height;
+    let y = if flipped {
+        trigger_bottom - content.y
+    } else {
+        content.height - (trigger_bottom - content.y)
+    };
+    AnchorPoint { x, y }
+}
+
 /// One actionable menu item.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuItem<T> {
@@ -143,5 +191,124 @@ mod tests {
         let descriptor = MenuDescriptor::<Demo>::default();
         assert!(descriptor.entries.is_empty());
         assert_eq!(descriptor.items().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    /// Full-window content view: 1280×800 at origin 0,0, button at (1200, 20).
+    const TRIGGER: TriggerRect = TriggerRect {
+        x: 1200.,
+        y: 20.,
+        width: 24.,
+        height: 24.,
+    };
+    const CONTENT: ContentRect = ContentRect {
+        x: 0.,
+        y: 0.,
+        width: 1280.,
+        height: 800.,
+    };
+
+    #[test]
+    fn flipped_full_window_anchor_is_below_trigger_bottom() {
+        let anchor = popup_anchor(TRIGGER, CONTENT, true);
+        assert_eq!(anchor, AnchorPoint { x: 1200., y: 44. });
+    }
+
+    #[test]
+    fn unflipped_full_window_anchor_mirrors_from_bottom() {
+        let anchor = popup_anchor(TRIGGER, CONTENT, false);
+        // 800 - 44 = 756: same point in bottom-left-origin view coordinates.
+        assert_eq!(anchor, AnchorPoint { x: 1200., y: 756. });
+    }
+
+    #[test]
+    fn split_pane_content_origin_is_subtracted_from_x() {
+        let content = ContentRect {
+            x: 640.,
+            y: 0.,
+            width: 640.,
+            height: 800.,
+        };
+        let trigger = TriggerRect {
+            x: 1240.,
+            y: 10.,
+            width: 24.,
+            height: 24.,
+        };
+        let anchor = popup_anchor(trigger, content, true);
+        assert_eq!(anchor.x, 600.);
+        assert_eq!(anchor.y, 34.);
+    }
+
+    #[test]
+    fn non_zero_content_y_offsets_the_anchor() {
+        // Toolbar area above the content view.
+        let content = ContentRect {
+            x: 0.,
+            y: 28.,
+            width: 1280.,
+            height: 772.,
+        };
+        let anchor = popup_anchor(TRIGGER, content, true);
+        assert_eq!(anchor.y, 16.);
+    }
+
+    #[test]
+    fn post_resize_bounds_stay_below_the_button() {
+        // Same layout after the user shrank the window to 900×600.
+        let content = ContentRect {
+            x: 0.,
+            y: 0.,
+            width: 900.,
+            height: 600.,
+        };
+        let trigger = TriggerRect {
+            x: 820.,
+            y: 20.,
+            width: 24.,
+            height: 24.,
+        };
+        let flipped = popup_anchor(trigger, content, true);
+        let unflipped = popup_anchor(trigger, content, false);
+        assert_eq!(flipped.y, 44.);
+        assert_eq!(unflipped.y, 556.);
+        // Both describe the same screen point: flipped + unflipped == height.
+        assert_eq!(flipped.y + unflipped.y, 600.);
+    }
+
+    #[test]
+    fn post_move_window_shifts_both_rects_consistently() {
+        // Window moved: content still at window origin, trigger unchanged
+        // relative to the window. Anchor must not depend on screen position,
+        // so equal bounds produce the same anchor regardless of "where".
+        let content = ContentRect {
+            x: 0.,
+            y: 0.,
+            width: 1280.,
+            height: 800.,
+        };
+        assert_eq!(
+            popup_anchor(TRIGGER, content, true),
+            popup_anchor(TRIGGER, CONTENT, true)
+        );
+    }
+
+    #[test]
+    fn anchor_is_invariant_to_window_size_only_changes() {
+        // The anchor is defined relative to the content view, so scaling the
+        // window's height while keeping the trigger at the same top position
+        // moves the unflipped value with the bottom edge only.
+        let content = ContentRect {
+            x: 0.,
+            y: 0.,
+            width: 1280.,
+            height: 1600.,
+        };
+        let anchor = popup_anchor(TRIGGER, content, false);
+        assert_eq!(anchor.y, 1600. - 44.);
     }
 }

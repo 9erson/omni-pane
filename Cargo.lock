@@ -5289,6 +5289,7 @@ dependencies = [
  "omni-core",
  "pdfium-render",
  "quick-xml 0.37.5",
+ "raw-window-handle",
  "rodio",
  "ropey",
  "rust_xlsxwriter",
