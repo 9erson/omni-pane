@@ -255,70 +255,37 @@ impl Workspace {
             );
         let body = self.pane_drop(pane_id, body, cx);
         let weak = cx.weak_entity();
-        // Markdown conversion entries gate on the active tab's kind: Edit
-        // Source only on a Markdown preview, Preview only on an editor of
-        // a Markdown file.
+        // The pane overflow menu renders from the shared GPUI-free
+        // descriptor (`pane_menu`): one source of truth for order,
+        // conditional Markdown entries and the activation rule, so both the
+        // native popup and the popover fallback consume the same list. Every
+        // item still dispatches through the unified command runner.
         let active = self.state.tab(active_tab);
-        let edit_source = active.is_some_and(|t| {
-            crate::command_registry::command_applies(
-                Some(t),
-                None,
-                None,
-                None,
-                false,
-                &Command::EditMarkdownSource,
-            )
-        });
-        let preview_md = active.is_some_and(|t| {
-            crate::command_registry::command_applies(
-                Some(t),
-                None,
-                None,
-                self.path(active_tab).map(|p| p.as_path()),
-                false,
-                &Command::PreviewMarkdown,
-            )
-        });
+        let flags =
+            crate::pane_menu::markdown_flags(active, self.path(active_tab).map(|p| p.as_path()));
         let menu = move |mut menu: gpui_component::menu::PopupMenu,
                          w: &mut Window,
                          _: &mut Context<gpui_component::menu::PopupMenu>| {
-            let mut entries = vec![
-                Command::SplitRight,
-                Command::SplitDown,
-                Command::SplitLeft,
-                Command::SplitUp,
-                Command::Terminal,
-                Command::Browser,
-                Command::Explorer,
-                Command::Inspector,
-                Command::Close,
-                Command::ReopenClosedTab,
-                Command::Pin,
-                Command::SwapPanes,
-                Command::EqualizeSplits,
-            ];
-            if edit_source {
-                entries.push(Command::EditMarkdownSource);
-            }
-            if preview_md {
-                entries.push(Command::PreviewMarkdown);
-            }
-            for command in entries {
-                let Some(label) = crate::command_registry::palette_label(&command) else {
-                    continue;
-                };
+            let descriptor =
+                crate::pane_menu::build_pane_menu_with_flags(flags, &mut |command, label| {
+                    Some(commands::shortcut_label(label, *command, w))
+                });
+            for item in descriptor.items() {
+                let command = item.command;
                 let weak = weak.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(commands::shortcut_label(label, command, w)).on_click(
-                        move |_, w, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                if !matches!(command, Command::Explorer | Command::Inspector) {
-                                    this.activate(active_tab, w, cx);
-                                }
-                                this.run(command, w, cx);
-                            });
-                        },
-                    ),
+                    PopupMenuItem::new(match &item.shortcut {
+                        Some(text) => SharedString::from(text.clone()),
+                        None => SharedString::from(item.label.clone()),
+                    })
+                    .on_click(move |_, w, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if crate::pane_menu::pane_menu_activates(&command) {
+                                this.activate(active_tab, w, cx);
+                            }
+                            this.run(command, w, cx);
+                        });
+                    }),
                 );
             }
             menu

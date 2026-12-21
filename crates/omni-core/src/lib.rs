@@ -10,6 +10,7 @@ mod layout;
 pub mod markdown;
 pub mod media_transforms;
 pub mod observability;
+pub mod pane_menu;
 pub mod python_completions;
 pub mod python_indent;
 pub mod python_run;

@@ -22,6 +22,7 @@ mod json_tree;
 mod large_file;
 mod markdown;
 mod palette;
+mod pane_menu;
 mod pdf;
 mod settings_panel;
 #[cfg(test)]
