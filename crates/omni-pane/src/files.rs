@@ -1050,69 +1050,19 @@ impl Files {
                             this.undo_next += 1;
                             this.undo.push((this.undo_next, u));
                         }
-                        match op {
-                            Operation::Move(a, b) => {
-                                if let Ok(mut cache) = this.cache.lock() {
-                                    cache.invalidate_under(&a);
-                                    if let Some(parent) = a.parent() {
-                                        cache.invalidate(parent);
-                                    }
-                                    if let Some(parent) = b.parent() {
-                                        cache.invalidate(parent);
-                                    }
-                                }
-                                CLIP.with_borrow_mut(|c| {
-                                    if c.as_ref() == Some(&(a.clone(), true)) {
-                                        *c = None
-                                    }
-                                });
-                                // Rewrite favorited paths across the internal
-                                // rename or move (#271) and persist atomically,
-                                // so internal operations never leave stale pins.
-                                this.rewrite_favorites_move(&a, &b, cx);
-                                for p in this.roots.iter_mut() {
-                                    if let Ok(suffix) = p.strip_prefix(&a) {
-                                        *p = b.join(suffix)
-                                    }
-                                }
-                                // Rewrite navigation history so back/forward
-                                // and current keep pointing at real paths.
-                                this.history.rename_prefix(&a, &b);
-                                // Keep the persisted last folder pointing at
-                                // a real path across internal moves (#314).
-                                this.rewrite_visited_move(&a, &b, cx);
-                                if this.expanded.remove(&a) {
-                                    this.expanded.insert(b.clone());
-                                }
-                                this.selected = Some(b.clone());
-                                cx.emit(FileEvent::Renamed(a, b));
-                            }
-                            Operation::Create(p, _) | Operation::Copy(_, p) => {
-                                if let Ok(mut cache) = this.cache.lock()
-                                    && let Some(parent) = p.parent()
-                                {
-                                    cache.invalidate(parent);
-                                }
-                                if let Some(parent) = p.parent() {
-                                    this.expanded.insert(parent.to_owned());
-                                }
-                                this.selected = Some(p)
-                            }
-                            Operation::Trash(p) => {
-                                if let Ok(mut cache) = this.cache.lock() {
-                                    cache.invalidate_under(&p);
-                                    if let Some(parent) = p.parent() {
-                                        cache.invalidate(parent);
-                                    }
-                                }
-                                let name = p
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                let undo_id = this.undo.last().map(|(id, _)| *id).unwrap_or(0);
-                                cx.emit(FileEvent::Trashed { name, undo_id });
-                                this.selected = None
-                            }
+                        let (selection, trashed) = this.apply_op_effects(&op, cx);
+                        if let Operation::Trash(p) = &op {
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let undo_id = this.undo.last().map(|(id, _)| *id).unwrap_or(0);
+                            cx.emit(FileEvent::Trashed { name, undo_id });
+                        }
+                        match selection {
+                            Some(sel) => this.selected = Some(sel),
+                            None if trashed => this.selected = None,
+                            None => {}
                         }
                         cx.emit(FileEvent::Changed);
                         this.refresh(cx)
@@ -1124,6 +1074,241 @@ impl Files {
         .detach();
         cx.notify()
     }
+    /// Post-success state effects shared by single operations (`run`) and
+    /// batch runs (`run_batch`) (#333): invalidate the touched ListingCache
+    /// entries, clear a consumed Cut clipboard entry, rewrite pins, roots,
+    /// navigation history and the expansion set across moves. Returns the
+    /// selection candidate (a move or copy target) and whether the
+    /// operation trashed an item; event emission stays with the callers.
+    fn apply_op_effects(
+        &mut self,
+        op: &Operation,
+        cx: &mut Context<Self>,
+    ) -> (Option<PathBuf>, bool) {
+        match op {
+            Operation::Move(a, b) => {
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.invalidate_under(a);
+                    if let Some(parent) = a.parent() {
+                        cache.invalidate(parent);
+                    }
+                    if let Some(parent) = b.parent() {
+                        cache.invalidate(parent);
+                    }
+                }
+                CLIP.with_borrow_mut(|c| {
+                    if let Some((paths, true)) = c.as_mut()
+                        && let Some(pos) = paths.iter().position(|p| p == a)
+                    {
+                        paths.remove(pos);
+                        if paths.is_empty() {
+                            *c = None;
+                        }
+                    }
+                });
+                // Rewrite favorited paths across the internal rename or move
+                // (#271) and persist atomically, so internal operations never
+                // leave stale pins.
+                self.rewrite_favorites_move(a, b, cx);
+                // Keep the multi-selection pointed at the moved path so a
+                // rename of the selected item never drops the footer's
+                // selection details (the refresh's retain_present would
+                // otherwise prune the old path).
+                self.selection.rename_prefix(a, b);
+                self.selected = self.selection.primary().map(Path::to_path_buf);
+                for p in self.roots.iter_mut() {
+                    if let Ok(suffix) = p.strip_prefix(a) {
+                        *p = b.join(suffix)
+                    }
+                }
+                // Rewrite navigation history so back/forward and current
+                // keep pointing at real paths.
+                self.history.rename_prefix(a, b);
+                // Keep the persisted last folder pointing at a real path
+                // across internal moves (#314).
+                self.rewrite_visited_move(a, b, cx);
+                if self.expanded.remove(a) {
+                    self.expanded.insert(b.clone());
+                }
+                cx.emit(FileEvent::Renamed(a.clone(), b.clone()));
+                (Some(b.clone()), false)
+            }
+            Operation::Create(p, _) | Operation::Copy(_, p) => {
+                if let Ok(mut cache) = self.cache.lock()
+                    && let Some(parent) = p.parent()
+                {
+                    cache.invalidate(parent);
+                }
+                if let Some(parent) = p.parent() {
+                    self.expanded.insert(parent.to_owned());
+                }
+                (Some(p.clone()), false)
+            }
+            Operation::Trash(p) => {
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.invalidate_under(p);
+                    if let Some(parent) = p.parent() {
+                        cache.invalidate(parent);
+                    }
+                }
+                (None, true)
+            }
+            Operation::Batch(_) => (None, false),
+        }
+    }
+    /// #333: execute per-item operations in order as one compound undoable
+    /// Explorer operation on the background executor. Successful inverses
+    /// collect in reverse into a single Undo entry; ListingCache entries for
+    /// every touched path invalidate; roots, pins, history and expansion
+    /// update on moves; partial failures surface in one error without
+    /// losing undoability for the completed steps.
+    fn run_batch(&mut self, ops: Vec<Operation>, cx: &mut Context<Self>) {
+        if ops.is_empty() {
+            return;
+        }
+        if self.busy {
+            self.error = Some("Another file operation is in progress".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        let total = ops.len();
+        let work = cx
+            .background_executor()
+            .spawn(async move { operations::run_batch(ops) });
+        cx.spawn(async move |weak, cx| {
+            let mut outcome = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy = false;
+                if outcome.succeeded.is_empty() {
+                    if let Some((_, e)) = outcome.failures.first() {
+                        this.error = Some(e.to_string());
+                    }
+                    cx.notify();
+                    return;
+                }
+                if !outcome.inverses.is_empty() {
+                    this.undo_next += 1;
+                    let entry = (
+                        this.undo_next,
+                        operations::Undo::compound(std::mem::take(&mut outcome.inverses)),
+                    );
+                    this.undo.push(entry);
+                }
+                let mut selection = None;
+                let mut trashed = 0usize;
+                let mut trashed_name = None;
+                for op in &outcome.succeeded {
+                    let (sel, was_trash) = this.apply_op_effects(op, cx);
+                    if was_trash {
+                        trashed += 1;
+                        if let Operation::Trash(p) = op {
+                            trashed_name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                        }
+                    }
+                    selection = sel.or(selection);
+                }
+                if trashed > 0 {
+                    let name = if trashed == 1 {
+                        trashed_name.unwrap_or_default()
+                    } else {
+                        format!("{trashed} items")
+                    };
+                    let undo_id = this.undo.last().map(|(id, _)| *id).unwrap_or(0);
+                    cx.emit(FileEvent::Trashed { name, undo_id });
+                    this.selected = None;
+                } else if let Some(sel) = selection {
+                    this.selected = Some(sel);
+                }
+                if !outcome.failures.is_empty() {
+                    this.error = Some(format!(
+                        "{} of {} items failed",
+                        outcome.failures.len(),
+                        total
+                    ));
+                }
+                cx.emit(FileEvent::Changed);
+                this.refresh(cx);
+                cx.notify()
+            });
+        })
+        .detach();
+        cx.notify()
+    }
+    /// #333: Duplicate every selected item in visual order as one undoable
+    /// operation. A selected ancestor folder subsumes its selected
+    /// descendants first; same-stem items get distinct copy names.
+    pub fn duplicate_many(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let paths = operations::prune_descendants(&paths);
+        match operations::duplicate_batch(&paths) {
+            Ok(ops) => self.run_batch(ops, cx),
+            Err(e) => {
+                self.error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+    /// #333: transfer the whole selection into `folder` as one undoable
+    /// operation (Cut/Paste move, Copy/Paste duplicates). Every source goes
+    /// through the pure drop seam (#295) before any filesystem work; any
+    /// rejection aborts the whole batch with an error toast.
+    pub fn transfer_many(
+        &mut self,
+        sources: Vec<PathBuf>,
+        folder: PathBuf,
+        cut: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let sources = operations::prune_descendants(&sources);
+        let mut ops = Vec::new();
+        for source in sources {
+            let mut cut = cut;
+            match operations::validate_drop(&source, &folder, &self.roots, false, false, false) {
+                operations::DropDecision::Reject(reason) => {
+                    self.error = Some(reason.to_string());
+                    cx.notify();
+                    return;
+                }
+                operations::DropDecision::Reorder | operations::DropDecision::Copy => cut = false,
+                operations::DropDecision::Move => {}
+            }
+            let Some(file) = source.file_name() else {
+                continue;
+            };
+            let to = folder.join(file);
+            if cut && source == to {
+                continue;
+            }
+            ops.push(if cut {
+                Operation::Move(source, to)
+            } else {
+                Operation::Copy(source, to)
+            });
+        }
+        self.run_batch(ops, cx)
+    }
+    /// #333: Move to Trash across the whole selection as one undoable
+    /// operation; a selected ancestor folder subsumes its selected
+    /// descendants. Protected roots (registered workspace roots and $HOME)
+    /// stay blocked: a batch naming one surfaces the rejection without
+    /// trashing anything.
+    pub fn trash_many(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let protected: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| self.roots.contains(p) || **p == home())
+            .cloned()
+            .collect();
+        if !protected.is_empty() {
+            self.error = Some("Can't move a registered root folder".into());
+            cx.notify();
+            return;
+        }
+        let paths = operations::prune_descendants(&paths);
+        let ops = paths.into_iter().map(Operation::Trash).collect();
+        self.run_batch(ops, cx)
+    }
+    /// Reveal the in-place path bar (#275): pre-fill and fully select the
+    /// current directory path. Only meaningful on a directory tab.
     pub(super) fn begin_path_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(dir) = self.history.current().map(Path::to_path_buf) else {
             return;

@@ -338,8 +338,11 @@ impl TabFooterInfo {
                 selected_count,
                 selected_item,
             } => {
+                // A blank or missing sole-selected name is invalid: fall
+                // through to the counts form instead of an empty segment.
                 if *selected_count == 1
                     && let Some(item) = selected_item
+                    && !item.name.trim().is_empty()
                 {
                     let mut segments = vec![item.name.trim().to_owned()];
                     if let Some(size) = SelectedItemSummary::segment(&item.size) {
@@ -349,12 +352,15 @@ impl TabFooterInfo {
                         segments.push(kind.to_owned());
                     }
                     left_parts.push(segments.join(" · "));
-                } else if *selected_count > 1 {
+                } else if *selected_count > 0 {
+                    // Hidden is a listing-level count and comes before the
+                    // selected count per the spec's fixed order.
                     let item_label = if *items == 1 { "item" } else { "items" };
-                    let mut counts = format!("{items} {item_label}, {selected_count} selected");
+                    let mut counts = format!("{items} {item_label}");
                     if *show_hidden {
                         counts.push_str(&format!(", {hidden} hidden"));
                     }
+                    counts.push_str(&format!(", {selected_count} selected"));
                     left_parts.push(counts);
                 } else {
                     let item_label = if *items == 1 { "item" } else { "items" };
@@ -731,6 +737,40 @@ mod tests {
         assert_eq!(footer(1, 0, false), "1 item");
         assert_eq!(footer(48, 0, false), "48 items");
         assert_eq!(footer(48, 5, true), "48 items, 5 hidden");
+    }
+
+    #[test]
+    fn footer_directory_single_selection_with_blank_or_missing_name_falls_back_to_counts() {
+        // (a) count 1 with no item details at all.
+        let missing = TabFooterInfo::from_summary(&TabSummary::Directory {
+            path: Some("/tmp/src".into()),
+            name: "src".into(),
+            items: 12,
+            hidden: 2,
+            show_hidden: true,
+            selected_count: 1,
+            selected_item: None,
+        });
+        assert_eq!(missing.left, "12 items, 2 hidden, 1 selected");
+        // (b) a blank name yields the counts form, never an empty segment.
+        let footer = |name: &str| {
+            TabFooterInfo::from_summary(&TabSummary::Directory {
+                path: None,
+                name: "src".into(),
+                items: 8,
+                hidden: 0,
+                show_hidden: false,
+                selected_count: 1,
+                selected_item: Some(SelectedItemSummary {
+                    name: name.into(),
+                    size: Some("828.8 KB".into()),
+                    kind: Some("JS".into()),
+                }),
+            })
+            .left
+        };
+        assert_eq!(footer(""), "8 items, 1 selected");
+        assert_eq!(footer("   "), "8 items, 1 selected");
     }
 
     #[test]

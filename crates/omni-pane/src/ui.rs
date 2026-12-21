@@ -495,6 +495,7 @@ impl Workspace {
                     // instead of pushing the directory path to zero width,
                     // while the path side keeps shrinking first so the
                     // selection details win the space they need.
+                    .child(div().min_w_0().truncate().child(info.left))
                     .child(div().min_w_0().truncate().child(info.right)),
             );
         }
@@ -1169,7 +1170,7 @@ impl Workspace {
                     .when_some(icon(button.icon), |d, i| {
                         d.child(Icon::new(i).size(px(13.)).flex_shrink_0())
                     })
-                    .child(button.label)
+                    .child(div().min_w_0().truncate().child(button.label))
                     .when(button.enabled, |d| {
                         let text = commands::tooltip_text(button.tooltip, command, w);
                         d.cursor_pointer()
