@@ -1,5 +1,6 @@
 pub mod audio_edit;
 pub mod buffers;
+pub mod copy_path;
 pub mod csv;
 pub mod json;
 pub mod languages;
