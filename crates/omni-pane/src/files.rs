@@ -12,7 +12,9 @@ use gpui_component::menu::PopupMenu;
 use listing::{FsDirSource, Listing, ListingCache, Row};
 use notify::{RecursiveMode, Watcher};
 use omni_core::dir_history::DirHistory;
-use omni_core::explorer_state::{load_explorer_state, save_explorer_state};
+use omni_core::explorer_state::{
+    is_accessible_dir, load_explorer_state, resolve_initial_explorer_state, save_explorer_state,
+};
 use omni_core::favorites::{Favorites, RowSection};
 use operations::{Operation, Undo, child};
 use std::{
@@ -170,7 +172,8 @@ impl Files {
         })
         .detach();
         let favorites = Favorites::load(&pins_file(), &home());
-        let favorites_expanded = load_explorer_state(&explorer_state_file()).favorites_expanded;
+        let persisted = load_explorer_state(&explorer_state_file());
+        let favorites_expanded = persisted.favorites_expanded;
         let (tx, rx) = smol::channel::unbounded::<Vec<PathBuf>>();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(e) = event
@@ -220,11 +223,22 @@ impl Files {
                 .collect(),
         );
         let directory = directory.map(|d| d.canonicalize().unwrap_or(d));
+        // Startup resolution (#313): the sidebar explorer derives its roots
+        // through the shared resolver chain — accessible session roots in
+        // order, else remembered last folder, else Downloads, else Home —
+        // while directory tabs keep their caller-supplied (empty) roots.
+        // The expansion set starts empty in every case, so construction
+        // never reads a directory's contents.
+        let roots = if directory.is_none() {
+            resolve_initial_explorer_state(&roots, &persisted, &home(), &is_accessible_dir).roots
+        } else {
+            roots
+        };
         let mut this = Self {
             focus: cx.focus_handle(),
             input,
             edit: None,
-            expanded: roots.iter().cloned().collect(),
+            expanded: HashSet::new(),
             roots,
             favorites,
             favorites_expanded,

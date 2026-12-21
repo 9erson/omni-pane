@@ -303,6 +303,9 @@ fn sidebar_tree_double_click_folder_expands_and_requests_navigate_once(cx: &mut 
     let sub = root.join("sub");
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    // Roots start collapsed (#313): expand the root row before reaching `sub`.
+    let root_y = tree_row_y(&files, cx, &root);
+    double_click(&window, cx, DIR_ROW_X, root_y);
     let y = tree_row_y(&files, cx, &sub);
     double_click(&window, cx, DIR_ROW_X, y);
     assert_eq!(
@@ -320,6 +323,9 @@ fn sidebar_tree_single_click_folder_only_selects(cx: &mut TestAppContext) {
     let sub = root.join("sub");
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    // Roots start collapsed (#313): expand the root row before reaching `sub`.
+    let root_y = tree_row_y(&files, cx, &root);
+    double_click(&window, cx, DIR_ROW_X, root_y);
     let y = tree_row_y(&files, cx, &sub);
     click(&window, cx, DIR_ROW_X, y, 1, false);
     assert_eq!(selected(&files, cx), Some(sub.clone()));
@@ -337,6 +343,9 @@ fn sidebar_tree_file_single_click_previews_on_completion(cx: &mut TestAppContext
     let file = root.join("note.txt");
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    // Roots start collapsed (#313): expand the root row before reaching the file.
+    let root_y = tree_row_y(&files, cx, &root);
+    double_click(&window, cx, DIR_ROW_X, root_y);
     let y = tree_row_y(&files, cx, &file);
     click(&window, cx, DIR_ROW_X, y, 1, false);
     assert_eq!(
