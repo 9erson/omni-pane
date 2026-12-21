@@ -116,9 +116,11 @@ impl DirectoryColumnLayout {
     ///
     /// Name is always visible and takes the remainder after the trailing
     /// columns, floored at [`NAME_MIN_WIDTH`]. Trailing columns appear in
-    /// priority order (Size, then Date Modified, then Kind) as space allows.
-    /// Zero or ultra-narrow widths produce a Name-only layout with no
-    /// negative widths or panics.
+    /// strict priority order (Size, then Date Modified, then Kind): gating
+    /// stops at the first trailing column that does not fit, so the hide
+    /// order on narrowing is monotonic — Kind first, then Date Modified,
+    /// then Size. Zero or ultra-narrow widths produce a Name-only layout
+    /// with no negative widths or panics.
     pub fn resolve(&self, available_width: f32, chrome: f32) -> ResolvedColumns {
         let usable = (available_width - chrome).max(0.0);
         let mut visible = Vec::new();
@@ -137,6 +139,11 @@ impl DirectoryColumnLayout {
                     alignment: column.alignment(),
                 });
                 trailing_width += width;
+            } else {
+                // Strict priority: once one trailing column does not fit,
+                // no later column is shown either — this keeps the hide
+                // order monotonic on narrowing.
+                break;
             }
         }
         let name_width = (usable - trailing_width).max(NAME_MIN_WIDTH);
@@ -388,6 +395,20 @@ mod tests {
         // Name takes the remainder at or above its floor.
         assert!(resolved.name_width >= NAME_MIN_WIDTH);
         assert_eq!(resolved.name_width, 700.0 - CHROME - 148.0 - 88.0 - 84.0);
+    }
+
+    #[test]
+    fn gating_stops_at_first_non_fitting_trailing_column() {
+        // A Size too wide to fit hides Date Modified and Kind too, even
+        // though each would fit alone — the hide order stays monotonic.
+        let mut layout = DirectoryColumnLayout::default();
+        layout.set_size(180.0);
+        // 120 + 180 + 16 = 316 fits nothing beyond Size; Date (needs 316 +
+        // 148) and Kind would each fit in a wider pane but are gated.
+        let resolved = layout.resolve(330.0, CHROME);
+        assert!(resolved.is_visible(DirectoryColumn::Size));
+        assert!(!resolved.is_visible(DirectoryColumn::DateModified));
+        assert!(!resolved.is_visible(DirectoryColumn::Kind));
     }
 
     #[test]

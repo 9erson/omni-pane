@@ -211,6 +211,56 @@ impl Files {
             cx.stop_propagation();
             return;
         }
+        // #327: directory-tab multi-select keyboard. ⇧Up/⇧Down/⇧Home/⇧End
+        // extend or contract from the fixed anchor, scrolling the moving edge
+        // into view; ⌘A selects every visible selectable entry. Both stop
+        // before the shortcut table so previews and navigation never fire.
+        if self.history.current().is_some() && !self.rows.is_empty() {
+            let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+            let extended = if k.modifiers.shift && !k.modifiers.platform {
+                match k.key.as_str() {
+                    "up" => {
+                        self.selection.extend_step(-1, &selectable);
+                        true
+                    }
+                    "down" => {
+                        self.selection.extend_step(1, &selectable);
+                        true
+                    }
+                    "home" => {
+                        if let Some(first) = selectable.first() {
+                            self.selection.extend_to(first, &selectable);
+                        }
+                        true
+                    }
+                    "end" => {
+                        if let Some(last) = selectable.last() {
+                            self.selection.extend_to(last, &selectable);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if extended {
+                self.selected = self.selection.primary().map(Path::to_path_buf);
+                if let Some(i) = self.index() {
+                    self.scroll.scroll_to_item(i, ScrollStrategy::Center);
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if k.modifiers.platform && k.key == "a" {
+                self.selection.select_all(&selectable);
+                self.selected = self.selection.primary().map(Path::to_path_buf);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
         let current = self
             .history
             .current()
@@ -520,16 +570,31 @@ impl Files {
         let external = p.clone();
         let secondary_target = p.clone();
         let secondary_section = row.section;
+        // #210: resolve the column layout once per row; directory-tab rows
+        // drop the flex gap so metadata cells line up with the header, and
+        // the Name group gets a bounded container matching the header cell.
+        let resolved = if tree {
+            None
+        } else {
+            Some(
+                self.column_layout
+                    .resolve(f32::from(self.width), HORIZONTAL_CHROME),
+            )
+        };
         let mut line = div()
             .id(("entry", i))
             .flex()
             .items_center()
-            .gap_1()
             .h(px(24.))
             .w_full()
             .rounded_sm()
             .pr_2()
-            .pl(px(7. + row.depth as f32 * 15.))
+            .pl(if tree {
+                px(7. + row.depth as f32 * 15.)
+            } else {
+                px(8. + row.depth as f32 * 15.)
+            })
+            .when(tree, |s| s.gap_1())
             .hover(move |s| s.bg(hover))
             .when(selected, |s| s.bg(active))
             .on_mouse_down(
@@ -554,6 +619,29 @@ impl Files {
                         return;
                     }
                     w.focus(&this.focus);
+                    // #327: directory tabs route ⌘- and ⇧-clicks through the
+                    // pure selection model; neither previews, opens or
+                    // navigates. Plain clicks keep the row-click outcomes.
+                    if !tree {
+                        let selectable: Vec<PathBuf> =
+                            this.rows.iter().map(|r| r.path.clone()).collect();
+                        if e.modifiers.platform {
+                            this.selection.toggle(&p, &selectable);
+                            this.selected = this.selection.primary().map(Path::to_path_buf);
+                            cx.emit(FileEvent::Selected);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        if e.modifiers.shift {
+                            this.selection.extend_to(&p, &selectable);
+                            this.selected = this.selection.primary().map(Path::to_path_buf);
+                            cx.emit(FileEvent::Selected);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
                     this.select(&p.clone(), row.section, cx);
                     // #259: evaluate multi-click gestures on mouse-down so
                     // pointer movement, drag tracking or re-layout cannot
@@ -713,17 +801,41 @@ impl Files {
                 git_status::Badge::Modified => cx.theme().warning,
                 git_status::Badge::Untracked => cx.theme().link,
             };
-            line = line.child(
-                div()
-                    .w(px(6.))
-                    .h(px(6.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(color),
-            )
-        }
-        if row.favorite {
-            line = line.child(div().text_color(muted).child("★"))
+            div()
+                .w(px(6.))
+                .h(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(color)
+        });
+        if tree {
+            line = line.child(icon_slot).child(name_text);
+            if let Some(dot) = git_dot {
+                line = line.child(dot);
+            }
+            if row.favorite {
+                line = line.child(div().text_color(muted).child("★"))
+            }
+        } else {
+            // #210: the Name group lives inside a container sized to the
+            // resolved Name width, so the Name cell's outer bounds match
+            // the Name header cell exactly.
+            let r = resolved.as_ref().expect("directory tab resolves columns");
+            let mut name_cell = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .w(px(r.name_width))
+                .flex_shrink_0()
+                .child(icon_slot)
+                .child(name_text);
+            if let Some(dot) = git_dot {
+                name_cell = name_cell.child(dot);
+            }
+            if row.favorite {
+                name_cell = name_cell.child(div().text_color(muted).child("★"));
+            }
+            line = line.child(name_cell);
         }
         if !tree {
             line = self.columns(
@@ -788,6 +900,7 @@ impl Files {
             .h_full()
             .flex_shrink_0()
             .ml(px(-3.))
+            .mr(px(-3.))
             .flex()
             .justify_center()
             .cursor_col_resize()
@@ -802,6 +915,7 @@ impl Files {
             )
             .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| {
                 *start.lock().unwrap() = e.position.x;
+                cx.stop_propagation();
             })
             .on_drag(
                 ColumnResizeDrag {
@@ -834,6 +948,7 @@ impl Files {
                     this.column_layout.reset_columns();
                     cx.notify();
                 }
+                cx.stop_propagation();
             }))
     }
     /// Esc during an active file drag cancels it: the next drop is consumed
@@ -1541,7 +1656,7 @@ fn directory_cell(col: &ResolvedColumn, text: String, cx: &App) -> Div {
     let cell = div()
         .w(px(col.width))
         .flex_shrink_0()
-        .px_1()
+        .px_2()
         .truncate()
         .text_size(px(12.))
         .text_color(cx.theme().muted_foreground)
