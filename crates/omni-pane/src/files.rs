@@ -9,6 +9,7 @@ use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use listing::{FsDirSource, Listing, ListingCache, Row};
 use notify::{RecursiveMode, Watcher};
+use omni_core::dir_history::DirHistory;
 use operations::{Operation, Undo, child};
 use std::{
     cell::RefCell,
@@ -70,7 +71,6 @@ enum Command {
     Finder,
     External,
     QuickLook,
-    CopyPath,
     Pin,
     Remove,
     Open,
@@ -88,9 +88,9 @@ pub struct Files {
     edit: Option<(Command, PathBuf)>,
     roots: Vec<PathBuf>,
     pins: Vec<PathBuf>,
-    dir: Option<PathBuf>,
-    back: Vec<PathBuf>,
-    forward: Vec<PathBuf>,
+    /// Unified navigation state for the directory tab (#278): the active
+    /// directory plus the back/forward stacks every entry point shares.
+    history: DirHistory,
     expanded: HashSet<PathBuf>,
     hidden: bool,
     rows: Vec<Row>,
@@ -192,9 +192,7 @@ impl Files {
             expanded: roots.iter().cloned().collect(),
             roots,
             pins,
-            dir: directory,
-            back: vec![],
-            forward: vec![],
+            history: DirHistory::new(directory),
             hidden: false,
             rows: vec![],
             selected: None,
@@ -248,7 +246,7 @@ impl Files {
         }
     }
     pub fn directory(&self) -> Option<PathBuf> {
-        self.dir.clone()
+        self.history.current().map(Path::to_path_buf)
     }
     pub fn add_root(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !path.is_dir() {
@@ -271,7 +269,13 @@ impl Files {
         let epoch = self.git_epoch;
         // A directory tab browses one directory and holds no roots; the
         // browsed directory resolves the same badges so both surfaces agree.
-        let roots: Vec<PathBuf> = self.dir.iter().chain(&self.roots).cloned().collect();
+        let roots: Vec<PathBuf> = self
+            .history
+            .current()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .chain(self.roots.iter().cloned())
+            .collect();
         let work = cx
             .background_executor()
             .spawn(async move { git_status::badges_for_roots(&roots) });
@@ -295,7 +299,7 @@ impl Files {
         .detach();
     }
     pub fn reveal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.dir.is_some() {
+        if self.history.current().is_some() {
             self.navigate(containing(&path), cx)
         } else if let Some(root) = self
             .roots
@@ -343,7 +347,9 @@ impl Files {
             cx.spawn(async move |weak, cx| {
                 let Some(size) = work.await else { return };
                 let _ = weak.update(cx, |this, cx| {
-                    if this.dir.is_some() && apply_folder_size(&mut this.rows, &folder, size) {
+                    if this.history.current().is_some()
+                        && apply_folder_size(&mut this.rows, &folder, size)
+                    {
                         cx.notify();
                     }
                 });
@@ -361,8 +367,18 @@ impl Files {
             .filter(|p| !roots.contains(p))
             .cloned()
             .collect();
-        let (dir, expanded, hidden) = (self.dir.clone(), self.expanded.clone(), self.hidden);
-        let roots_for_git: Vec<PathBuf> = self.dir.iter().chain(&self.roots).cloned().collect();
+        let (dir, expanded, hidden) = (
+            self.history.current().map(Path::to_path_buf),
+            self.expanded.clone(),
+            self.hidden,
+        );
+        let roots_for_git: Vec<PathBuf> = self
+            .history
+            .current()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .chain(self.roots.iter().cloned())
+            .collect();
         let cache = self.cache.clone();
         let load = cx.background_executor().spawn(async move {
             let list = match cache.lock() {
@@ -403,7 +419,7 @@ impl Files {
                     this.error = list.error
                 }
                 this.rows = list.rows;
-                if this.dir.is_some() {
+                if this.history.current().is_some() {
                     this.fill_folder_sizes(cx);
                 }
                 if let Some(i) = this.index() {
@@ -425,12 +441,8 @@ impl Files {
             cx.emit(FileEvent::Open(p, false));
             return;
         }
-        if let Some(prev) = self.dir.replace(p.clone())
-            && prev != p
-        {
-            self.back.push(prev);
-            self.forward.clear()
-        }
+        // Same-path navigation is a no-op in the history model (#278).
+        self.history.visit(p.clone());
         // Drilling into a subfolder inside this tab is a user-initiated
         // open of the new folder; the shell records it. The tree-click
         // path already records before calling navigate — the duplicate is
@@ -499,16 +511,14 @@ impl Files {
                                         *c = None
                                     }
                                 });
-                                for p in this
-                                    .roots
-                                    .iter_mut()
-                                    .chain(&mut this.pins)
-                                    .chain(&mut this.dir)
-                                {
+                                for p in this.roots.iter_mut().chain(&mut this.pins) {
                                     if let Ok(suffix) = p.strip_prefix(&a) {
                                         *p = b.join(suffix)
                                     }
                                 }
+                                // Rewrite navigation history so back/forward
+                                // and current keep pointing at real paths.
+                                this.history.rename_prefix(&a, &b);
                                 if this.expanded.remove(&a) {
                                     this.expanded.insert(b.clone());
                                 }
@@ -568,7 +578,7 @@ impl Files {
                     if cmd == Add {
                         anyhow::ensure!(target.is_dir(), "Choose a folder");
                         self.add_root(target, cx)
-                    } else if self.dir.is_some() {
+                    } else if self.history.current().is_some() {
                         self.navigate(target, cx)
                     } else {
                         self.reveal(target, cx)

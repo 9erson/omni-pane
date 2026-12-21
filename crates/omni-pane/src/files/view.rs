@@ -1,5 +1,5 @@
 // Targeted imports (replacing the crate-root glob).
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::Command;
@@ -11,9 +11,9 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, ExternalPaths,
-    FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, Render, ScrollStrategy, Stateful,
-    Window, canvas, div, img, px, uniform_list,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, ExternalPaths, FontWeight, Image,
+    ImageFormat, KeyDownEvent, MouseButton, Render, ScrollStrategy, Stateful, Window, canvas, div,
+    img, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Sizable as _,
@@ -47,7 +47,10 @@ impl Files {
                     Add => home().display().to_string(),
                     _ => String::new(),
                 };
-                if cmd == NewFolder && self.dir.is_none() && self.expanded.insert(folder.clone()) {
+                if cmd == NewFolder
+                    && self.history.current().is_none()
+                    && self.expanded.insert(folder.clone())
+                {
                     self.refresh(cx);
                 }
                 self.edit = Some((
@@ -83,7 +86,6 @@ impl Files {
                     })
                     .detach();
             }
-            CopyPath => cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string())),
             Copy | Cut => CLIP.with_borrow_mut(|c| *c = Some((p, cmd == Cut))),
             Paste => {
                 if let Some((from, cut)) = CLIP.with_borrow(Clone::clone) {
@@ -129,16 +131,28 @@ impl Files {
                 self.refresh(cx)
             }
             Back | Forward => {
-                let (src, dst) = if cmd == Back {
-                    (&mut self.back, &mut self.forward)
-                } else {
-                    (&mut self.forward, &mut self.back)
-                };
-                if let Some(next) = src.pop() {
-                    if let Some(prev) = self.dir.replace(next) {
-                        dst.push(prev)
+                // Single-step traversal through the shared history model;
+                // stale entries that no longer exist are pruned and skipped.
+                let forward = cmd == Forward;
+                loop {
+                    let next = if forward {
+                        self.history.peek_forward()
+                    } else {
+                        self.history.peek_back()
                     }
-                    self.reset(cx)
+                    .map(Path::to_path_buf);
+                    let Some(next) = next else { break };
+                    if !next.is_dir() {
+                        self.history.prune(&next);
+                        continue;
+                    }
+                    if forward {
+                        self.history.go_forward();
+                    } else {
+                        self.history.go_back();
+                    }
+                    self.reset(cx);
+                    break;
                 }
             }
             Up => {
@@ -169,8 +183,9 @@ impl Files {
             return;
         }
         let current = self
-            .dir
-            .clone()
+            .history
+            .current()
+            .map(Path::to_path_buf)
             .or_else(|| self.roots.first().cloned())
             .unwrap_or_else(home);
         let p = self.selected.clone().unwrap_or_else(|| current.clone());
@@ -178,14 +193,14 @@ impl Files {
             (true, "l") => Some(Location),
             (true, "[") => Some(Back),
             (true, "]") => Some(Forward),
-            (true, "up") if self.dir.is_some() => Some(Up),
+            (true, "up") if self.history.current().is_some() => Some(Up),
             (true, ".") => Some(Hidden),
             (true, "r") => Some(Refresh),
             (true, "z") => Some(Undo),
             (true, "v") => Some(Paste),
             (true, "n") if k.modifiers.shift => Some(NewFolder),
             _ if self.selected.is_none() => None,
-            (true, "c") => Some(if k.modifiers.alt { CopyPath } else { Copy }),
+            (true, "c") => Some(Copy),
             (true, "x") => Some(Cut),
             (true, "d") => Some(Duplicate),
             (false, "space") => Some(QuickLook),
@@ -214,7 +229,7 @@ impl Files {
                 "up" => i.saturating_sub(1),
                 "home" => 0,
                 "end" => self.rows.len() - 1,
-                "left" if self.dir.is_none() => {
+                "left" if self.history.current().is_none() => {
                     if self.expanded.remove(&row.path) {
                         if let Ok(mut cache) = self.cache.lock() {
                             cache.remove(&row.path);
@@ -228,7 +243,7 @@ impl Files {
                             .unwrap_or(i)
                     }
                 }
-                "right" if row.folder && self.dir.is_none() => {
+                "right" if row.folder && self.history.current().is_none() => {
                     if self.expanded.insert(row.path) {
                         self.refresh(cx);
                         i
@@ -239,7 +254,7 @@ impl Files {
                     }
                 }
                 "enter" | "down" | "right" => {
-                    if row.folder && self.dir.is_some() {
+                    if row.folder && self.history.current().is_some() {
                         self.navigate(row.path, cx)
                     } else if row.folder && !k.modifiers.platform {
                         self.toggle(row.path, cx)
@@ -275,7 +290,7 @@ impl Files {
             ]);
             if self.roots.contains(&p) {
                 items.push(("Remove from Workspace", Remove))
-            } else if folder && self.dir.is_none() {
+            } else if folder && self.history.current().is_none() {
                 items.push((
                     if self.pins.contains(&p) {
                         "Unpin"
@@ -296,20 +311,42 @@ impl Files {
         if CLIP.with_borrow(|c| c.is_some()) {
             items.push(("Paste", Paste))
         }
-        items.extend([
-            ("Copy Path", CopyPath),
-            ("Reveal in Finder", Finder),
-            ("Terminal Here", Terminal),
-        ]);
+        items.extend([("Reveal in Finder", Finder), ("Terminal Here", Terminal)]);
         let has_undo = !self.undo.is_empty();
         if has_undo {
             items.push(("Undo", Undo))
         }
         let weak = cx.weak_entity();
         move |mut menu, _, _| {
+            // Copy Path routes through the unified workspace command (#319):
+            // focus this surface and select the explicit target so target
+            // resolution picks it, then dispatch like the shortcuts and
+            // palette do.
+            let mut copy_path_menu = |mut menu: PopupMenu,
+                                      weak: gpui::WeakEntity<Files>,
+                                      menu_target: PathBuf|
+             -> PopupMenu {
+                menu.item(PopupMenuItem::new("Copy Path").on_click(move |_, w, cx| {
+                    let target = menu_target.clone();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.selected = Some(target);
+                        w.focus(&this.focus);
+                        cx.notify();
+                    });
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: crate::commands::Command::CopyPath,
+                        }),
+                        cx,
+                    );
+                }))
+            };
             for &(label, cmd) in &items {
-                if matches!(cmd, Open | Rename | CopyPath) {
+                if matches!(cmd, Open | Rename | Finder) {
                     menu = menu.separator()
+                }
+                if cmd == Finder {
+                    menu = copy_path_menu(menu, weak.clone(), p.clone());
                 }
                 let weak = weak.clone();
                 let p = p.clone();
@@ -342,7 +379,7 @@ impl Files {
         }
     }
     fn icon(&mut self, row: &Row) -> Option<Arc<Image>> {
-        let key = if row.depth == 0 && self.dir.is_none()
+        let key = if row.depth == 0 && self.history.current().is_none()
             || row.path.extension().is_some_and(|s| s == "app")
         {
             row.path.clone()
@@ -408,7 +445,7 @@ impl Files {
         let row = self.rows[i].clone();
         let p = row.path.clone();
         let selected = self.selected.as_ref() == Some(&p);
-        let tree = self.dir.is_none();
+        let tree = self.history.current().is_none();
         let expanded = self.expanded.contains(&p);
         let icon = self.icon(&row);
         let muted = cx.theme().muted_foreground;
@@ -590,8 +627,9 @@ impl Files {
             .flex_shrink_0()
             .overflow_hidden();
         let current = self
-            .dir
-            .clone()
+            .history
+            .current()
+            .map(Path::to_path_buf)
             .or_else(|| self.roots.first().cloned())
             .unwrap_or_else(home);
         let hover = cx.theme().list_hover;
@@ -606,10 +644,10 @@ impl Files {
                 .child(label)
                 .on_click(cx.listener(move |this, _, w, cx| this.command(cmd, p.clone(), w, cx)))
         };
-        if let Some(dir) = &self.dir {
+        if let Some(dir) = self.history.current() {
             for (i, label, cmd, enabled) in [
-                (0, "‹", Back, !self.back.is_empty()),
-                (1, "›", Forward, !self.forward.is_empty()),
+                (0, "‹", Back, self.history.can_go_back()),
+                (1, "›", Forward, self.history.can_go_forward()),
                 (2, "↑", Up, dir.parent().is_some()),
             ] {
                 bar = bar.child(
@@ -641,7 +679,7 @@ impl Files {
                         .hover(move |s| s.bg(hover))
                         .child(name(p))
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            if this.dir.as_ref() == Some(&path) {
+                            if this.history.current() == Some(path.as_path()) {
                                 this.command(Location, path.clone(), w, cx)
                             } else {
                                 this.navigate(path.clone(), cx)
@@ -687,7 +725,7 @@ impl Files {
 impl Render for Files {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
-        let dir = self.dir.clone();
+        let dir = self.history.current().map(Path::to_path_buf);
         let target = dir.clone();
         let mut root = div()
             .id("files")
@@ -731,8 +769,11 @@ impl Render for Files {
                 .h(px(0.)),
             )
             .child(self.toolbar(cx));
-        let inline_slot =
-            inline_new_folder_slot(self.edit.as_ref(), self.dir.is_none(), &self.rows);
+        let inline_slot = inline_new_folder_slot(
+            self.edit.as_ref(),
+            self.history.current().is_none(),
+            &self.rows,
+        );
         if inline_slot.is_none()
             && let Some((cmd, _)) = &self.edit
         {
@@ -767,7 +808,7 @@ impl Render for Files {
                     })),
             )
         }
-        if let Some(dir) = self.dir.clone() {
+        if let Some(dir) = self.history.current().map(Path::to_path_buf) {
             let header = self.columns(
                 div()
                     .id("columns")
@@ -792,8 +833,11 @@ impl Render for Files {
             "files-list",
             total_rows,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                let slot =
-                    inline_new_folder_slot(this.edit.as_ref(), this.dir.is_none(), &this.rows);
+                let slot = inline_new_folder_slot(
+                    this.edit.as_ref(),
+                    this.history.current().is_none(),
+                    &this.rows,
+                );
                 range
                     .filter_map(|i| {
                         if let Some((insert_at, depth)) = slot {
