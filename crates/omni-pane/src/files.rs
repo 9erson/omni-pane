@@ -213,6 +213,9 @@ pub struct Files {
     watcher: Option<notify::RecommendedWatcher>,
     watched: HashSet<PathBuf>,
     scan: Option<Task<()>>,
+    /// #276: monotonic scan generations with a pending navigation scroll
+    /// reset; superseded completions are discarded without touching rows.
+    scan_coord: omni_core::scan_generation::ScanCoordinator,
     width: Pixels,
     /// In-memory git status dots for the current roots; never persisted.
     git_badges: HashMap<PathBuf, git_status::Badge>,
@@ -405,6 +408,7 @@ impl Files {
             watcher,
             watched: HashSet::new(),
             scan: None,
+            scan_coord: omni_core::scan_generation::ScanCoordinator::new(),
             width: px(0.),
             git_badges: HashMap::new(),
             git_epoch: 0,
@@ -651,7 +655,12 @@ impl Files {
             }
         }
         self.selected = Some(path);
-        self.refresh(cx)
+        // #276: a reveal centers on the revealed selection instead of the
+        // navigation scroll-to-top reset `navigate` marked.
+        self.refresh_with(
+            omni_core::scan_generation::ScrollIntent::CenterSelection,
+            cx,
+        )
     }
     /// Progressively populate directory-tab folder sizes on the background
     /// executor so listings render immediately while sizes arrive per row.
@@ -686,6 +695,22 @@ impl Files {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        // #276: ordinary refreshes (watcher, operations, toggles) leave any
+        // pending navigation scroll reset alone.
+        self.refresh_with(omni_core::scan_generation::ScrollIntent::Keep, cx)
+    }
+
+    /// #276: stamp a monotonic scan generation for this refresh and keep the
+    /// currently displayed rows visible while the listing loads in the
+    /// background. A superseded completion is discarded without mutating
+    /// rows, selection, or scroll state; the latest generation swaps rows
+    /// atomically and consumes the pending scroll intent exactly once.
+    fn refresh_with(
+        &mut self,
+        intent: omni_core::scan_generation::ScrollIntent,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::scan_generation::{ScanDecision, ScrollIntent as Intent};
         self.refresh_git_badges(cx);
         let roots = self.roots.clone();
         let favorites_expanded = self.favorites_expanded;
@@ -730,9 +755,16 @@ impl Files {
             let git_watch = git_status::watch_paths_for_roots(&roots_for_git);
             (list, git_watch)
         });
+        let generation = self.scan_coord.begin(intent);
         self.scan = Some(cx.spawn(async move |weak, cx| {
             let (list, git_watch) = load.await;
             let _ = weak.update(cx, |this, cx| {
+                // #276: an out-of-order completion from an older generation
+                // is silently discarded — rows, selection and scroll stay.
+                let intent = match this.scan_coord.complete(generation) {
+                    ScanDecision::Discard => return,
+                    ScanDecision::Apply(applied) => applied,
+                };
                 if let Some(w) = &mut this.watcher {
                     for p in this.watched.difference(&list.watched) {
                         let _ = w.unwatch(p);
@@ -933,8 +965,7 @@ impl Files {
         self.selection.clear();
         self.rows.clear();
         self.marquee = None;
-        self.scroll = UniformListScrollHandle::new();
-        self.refresh(cx);
+        self.refresh_with(omni_core::scan_generation::ScrollIntent::Top, cx);
         cx.emit(FileEvent::Changed)
     }
     fn save_favorites(&mut self, cx: &mut Context<Self>) {

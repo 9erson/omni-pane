@@ -28,6 +28,7 @@ pub mod python_completions;
 pub mod python_indent;
 pub mod python_run;
 pub mod row_click;
+pub mod scan_generation;
 pub mod secondary_click;
 pub mod selection_model;
 pub mod settings;
