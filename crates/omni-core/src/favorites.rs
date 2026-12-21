@@ -155,6 +155,15 @@ impl RowSection {
     pub fn is_header(self) -> bool {
         matches!(self, Self::FavoritesHeader | Self::WorkspaceDivider)
     }
+
+    /// Whether a row of this section can take part in favorites drag-to-reorder
+    /// (#271). Only rows emitted inside the Favorites group qualify; a
+    /// workspace row that merely carries the star (inside an expanded
+    /// favorited folder) does not, so dragging it onto a favorite folder
+    /// still transfers into the folder rather than reordering.
+    pub fn is_favorite(self) -> bool {
+        matches!(self, Self::Favorite)
+    }
 }
 
 /// Keyboard navigation steps over the selectable rows only.
@@ -333,6 +342,16 @@ mod tests {
     }
 
     #[test]
+    fn reorder_onto_itself_or_unknown_dest_is_noop() {
+        // #271: invalid reorders leave the list unchanged without error.
+        let mut favorites = Favorites::from_paths(paths(&["/a", "/b", "/c"]));
+        favorites.reorder(Path::new("/b"), Path::new("/b"));
+        assert_eq!(favorites.paths(), paths(&["/a", "/b", "/c"]));
+        favorites.reorder(Path::new("/b"), Path::new("/missing"));
+        assert_eq!(favorites.paths(), paths(&["/a", "/b", "/c"]));
+    }
+
+    #[test]
     fn rename_prefix_rewrites_subtree_and_keeps_others() {
         let mut favorites = Favorites::from_paths(paths(&["/old", "/old/sub/note.md", "/keep"]));
         favorites.rename_prefix(Path::new("/old"), Path::new("/new"));
@@ -361,6 +380,15 @@ mod tests {
         assert!(RowSection::WorkspaceDivider.is_header());
         assert!(!RowSection::Favorite.is_header());
         assert!(!RowSection::Entry.is_header());
+    }
+
+    #[test]
+    fn only_favorite_section_rows_reorder() {
+        // #271: drag-to-reorder origin/target eligibility is section-aware.
+        assert!(RowSection::Favorite.is_favorite());
+        assert!(!RowSection::Entry.is_favorite());
+        assert!(!RowSection::FavoritesHeader.is_favorite());
+        assert!(!RowSection::WorkspaceDivider.is_favorite());
     }
 
     fn selectable_rows() -> Vec<bool> {

@@ -737,7 +737,6 @@ impl Files {
                     cx.stop_propagation();
                 }),
             )
-            .on_drag(Drag(row.path.clone(), row.favorite), {
                 // A fresh drag re-arms drops (Esc cancellation is per-drag).
                 let drag_state = cx.weak_entity();
                 move |d, _, _, cx| {
@@ -1206,6 +1205,7 @@ impl Files {
         dest: PathBuf,
         source_is_favorite: bool,
         target_is_favorite: bool,
+        target_is_folder: bool,
         alt: bool,
         cx: &mut Context<Self>,
     ) {
@@ -1214,6 +1214,9 @@ impl Files {
         }
         if source_is_favorite && target_is_favorite {
             self.reorder_favorites(&source, &dest, cx);
+            return;
+        }
+        if !target_is_folder {
             return;
         }
         self.transfer(

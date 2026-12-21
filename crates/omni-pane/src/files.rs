@@ -332,6 +332,10 @@ impl Files {
         self.favorites_expanded
     }
     #[cfg(test)]
+    pub(crate) fn is_favorite(&self, path: &Path) -> bool {
+        self.favorites.contains(path)
+    }
+    #[cfg(test)]
     pub(crate) fn expanded_dirs(&self) -> &HashSet<PathBuf> {
         &self.expanded
     }
@@ -683,6 +687,17 @@ impl Files {
         self.favorites.reorder(source, dest);
         self.save_favorites(cx)
     }
+    /// Rewrite every favorite under `from` to live under `to` after an
+    /// internal rename or move (#271) — a renamed favorite, or any favorite
+    /// inside a moved ancestor, keeps pointing at the real path. Persists
+    /// atomically in one write; a rewrite that changed nothing saves nothing.
+    fn rewrite_favorites_move(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        let before = self.favorites.paths().to_vec();
+        self.favorites.rename_prefix(from, to);
+        if self.favorites.paths() != before.as_slice() {
+            self.save_favorites(cx);
+        }
+    }
     pub(super) fn navigate(&mut self, p: PathBuf, cx: &mut Context<Self>) {
         if !p.is_dir() {
             cx.emit(FileEvent::Open(p, false));
@@ -765,7 +780,10 @@ impl Files {
                                         *c = None
                                     }
                                 });
-                                this.favorites.rename_prefix(&a, &b);
+                                // Rewrite favorited paths across the internal
+                                // rename or move (#271) and persist atomically,
+                                // so internal operations never leave stale pins.
+                                this.rewrite_favorites_move(&a, &b, cx);
                                 for p in this.roots.iter_mut() {
                                     if let Ok(suffix) = p.strip_prefix(&a) {
                                         *p = b.join(suffix)
