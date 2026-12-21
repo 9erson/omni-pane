@@ -273,6 +273,20 @@ enum WorkerReq {
     Close {
         doc_id: u64,
     },
+    ExportPages {
+        doc_id: u64,
+        jobs: Vec<ExportJob>,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
+}
+
+/// One page raster job of a PNG page export: rasterize `page_index` at
+/// `pixel_w` x `pixel_h` and write it to `path`.
+struct ExportJob {
+    page_index: u32,
+    pixel_w: u32,
+    pixel_h: u32,
+    path: PathBuf,
 }
 
 #[derive(Clone)]
@@ -412,6 +426,17 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             }
             WorkerReq::Close { doc_id } => {
                 docs.remove(&doc_id);
+            }
+            WorkerReq::ExportPages {
+                doc_id,
+                jobs,
+                reply,
+            } => {
+                let result = match docs.get(&doc_id) {
+                    Some(doc) => export_pages_in_worker(doc, &jobs),
+                    None => Err("PDF document closed".to_owned()),
+                };
+                let _ = reply.send(result);
             }
         }
     }
@@ -557,6 +582,39 @@ fn raster_page_in_worker(
         height,
         bgra,
     })
+}
+
+/// Rasterize each export job's page at its fixed pixel size and write it as a
+/// sibling PNG, stopping at the first failure. Returns the number of pages
+/// written when every job succeeded.
+fn export_pages_in_worker(doc: &PdfDocument<'_>, jobs: &[ExportJob]) -> Result<usize, String> {
+    for job in jobs {
+        let idx =
+            u16::try_from(job.page_index).map_err(|_| "Page index out of bounds".to_owned())?;
+        let page = doc
+            .pages()
+            .get(idx)
+            .map_err(|_| format!("Unable to load page {}", job.page_index + 1))?;
+        let config = PdfRenderConfig::new()
+            .set_fixed_size(job.pixel_w.max(1) as i32, job.pixel_h.max(1) as i32)
+            .set_format(PdfBitmapFormat::BGRA)
+            .set_reverse_byte_order(false);
+        let bitmap = page
+            .render_with_config(&config)
+            .map_err(|_| format!("Unable to render page {}", job.page_index + 1))?;
+        let width = bitmap.width().max(1) as u32;
+        let height = bitmap.height().max(1) as u32;
+        // The raster is BGRA for GPUI; PNG wants RGBA, so swap R and B.
+        let mut rgba = bitmap.as_raw_bytes().to_vec();
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        let img = RgbaImage::from_raw(width, height, rgba)
+            .ok_or_else(|| "Invalid raster buffer".to_owned())?;
+        img.save(&job.path)
+            .map_err(|err| format!("Unable to write PNG: {err}"))?;
+    }
+    Ok(jobs.len())
 }
 
 fn normalize_segment_rect(
@@ -735,6 +793,9 @@ pub struct PdfView {
     hud_visible: bool,
     hud_fade_epoch: u64,
     hud_hide_task: Option<Task<()>>,
+    /// Transient pill message (e.g. PNG export completion), shown while the
+    /// HUD is visible.
+    hud_message: Option<String>,
 
     search_open: bool,
     search_input: Entity<InputState>,
@@ -797,6 +858,7 @@ impl PdfView {
             hud_visible: false,
             hud_fade_epoch: 0,
             hud_hide_task: None,
+            hud_message: None,
             search_open: false,
             search_input,
             searching: false,
@@ -965,14 +1027,20 @@ impl PdfView {
         }));
     }
 
-    fn reveal_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reveal_hud(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_hud_in(cx);
+    }
+
+    /// Window-independent half of [`Self::reveal_hud`], usable from async
+    /// completion handlers that hold no window handle.
+    fn reveal_hud_in(&mut self, cx: &mut Context<Self>) {
         self.hud_fade_epoch += 1;
         let epoch = self.hud_fade_epoch;
         if !self.hud_visible {
             self.hud_visible = true;
             cx.notify();
         }
-        self.hud_hide_task = Some(cx.spawn_in(window, async move |weak, cx| {
+        self.hud_hide_task = Some(cx.spawn(async move |weak, cx| {
             Timer::after(Duration::from_millis(HUD_FADE_DELAY_MS)).await;
             let _ = weak.update(cx, |this, cx| {
                 if this.hud_fade_epoch == epoch && !this.search_open {
@@ -1033,6 +1101,8 @@ impl PdfView {
             }
             PdfCommand::NextPage => self.step_page(1, window, cx),
             PdfCommand::PreviousPage => self.step_page(-1, window, cx),
+            PdfCommand::ExportCurrentPageAsPng => self.export_pages(false, cx),
+            PdfCommand::ExportAllPagesAsPng => self.export_pages(true, cx),
             PdfCommand::OpenFind => self.open_search(window, cx),
             PdfCommand::FindNext => self.cycle_search(true, cx),
             PdfCommand::FindPrevious => self.cycle_search(false, cx),
@@ -1046,6 +1116,76 @@ impl PdfView {
                 }
             }
         }
+    }
+
+    /// Export pages as sibling PNGs on the pdfium worker thread. `all` false
+    /// rasterizes only the page being viewed; true rasterizes the whole
+    /// document capped at [`omni_core::media_transforms::PDF_EXPORT_PAGE_CAP`]
+    /// pages. The completion (or failure) is reported in the HUD pill.
+    fn export_pages(&mut self, all: bool, cx: &mut Context<Self>) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
+            return;
+        };
+        let plan = omni_core::media_transforms::pdf_export_plan(
+            self.page_sizes.len(),
+            (!all).then_some(self.current_page),
+        );
+        let paths =
+            omni_core::media_transforms::pdf_page_export_paths(&self.path, plan.page_indices.len());
+        // 2x page scale: page points rounded to whole pixels, doubled.
+        let jobs: Vec<ExportJob> = plan
+            .page_indices
+            .iter()
+            .zip(paths)
+            .map(|(&page_index, path)| {
+                let (page_w, page_h) = self.page_sizes[page_index as usize];
+                ExportJob {
+                    page_index,
+                    pixel_w: (page_w * 2.0).round().max(1.0) as u32,
+                    pixel_h: (page_h * 2.0).round().max(1.0) as u32,
+                    path,
+                }
+            })
+            .collect();
+        let truncated = plan.truncated;
+        let doc_id = doc.id;
+        let out_dir = self
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+
+        let work = cx.background_executor().spawn(async move {
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::ExportPages {
+                    doc_id,
+                    jobs,
+                    reply: tx,
+                })
+                .err()?;
+            rx.await.ok()
+        });
+
+        cx.spawn(async move |weak, cx| {
+            let outcome = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.hud_message = Some(match outcome {
+                    Some(Ok(written)) => omni_core::media_transforms::pdf_export_summary(
+                        &out_dir, written, truncated,
+                    ),
+                    Some(Err(reason)) => format!("PNG export failed: {reason}"),
+                    None => "PNG export failed: PDF engine unavailable".to_owned(),
+                });
+                this.reveal_hud_in(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1666,6 +1806,12 @@ impl PdfView {
                         }
                     }),
             );
+
+        if let Some(message) = self.hud_message.clone() {
+            pill = pill
+                .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+                .child(div().text_color(cx.theme().muted_foreground).child(message));
+        }
 
         if self.search_open {
             let query_empty = self.search_input.read(cx).value().is_empty();

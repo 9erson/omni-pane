@@ -20,6 +20,7 @@ pub mod tab_footer;
 pub mod transforms;
 pub mod ui_state;
 pub mod viewer;
+pub mod window_chrome;
 use anyhow::{Result, ensure};
 pub use layout::*;
 use serde::{Deserialize, Serialize};

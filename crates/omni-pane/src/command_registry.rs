@@ -275,6 +275,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Export Current Page as PNG",
+        pdf(PdfCommand::ExportCurrentPageAsPng),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Export All Pages as PNG",
+        pdf(PdfCommand::ExportAllPagesAsPng),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Copy Selection",
         sheet(SheetCommand::CopySelection),
         CommandScope::Viewer(ViewerKind::Sheet),
@@ -1022,6 +1032,37 @@ mod tests {
             false,
             &Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage))
         ));
+        // PDF page-export verbs are owned by the Pdf viewer kind alone.
+        let pdf = Tab {
+            resource: Resource::Media {
+                path: Path::new("/tmp/a.pdf").to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Pdf),
+            },
+            pinned: false,
+            preview: false,
+        };
+        for cmd in [
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportCurrentPageAsPng)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportAllPagesAsPng)),
+        ] {
+            assert!(command_applies(Some(&pdf), None, None, None, false, &cmd));
+            assert!(!command_applies(
+                Some(&image),
+                None,
+                None,
+                None,
+                false,
+                &cmd
+            ));
+            assert!(!command_applies(
+                Some(&editor),
+                None,
+                None,
+                None,
+                false,
+                &cmd
+            ));
+        }
         assert!(!command_applies(
             Some(&image),
             None,
@@ -1197,6 +1238,9 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[cfg(test)]
 mod copy_path_tests {
     use super::*;
     use crate::commands::Command;
@@ -1274,7 +1318,4 @@ mod copy_path_tests {
             assert!(!command_applies(None, None, None, None, false, &cmd));
         }
     }
-}
-
-#[cfg(test)]
 }

@@ -199,6 +199,55 @@ pub fn pdf_page_export_paths(pdf_path: &Path, page_count: usize) -> Vec<PathBuf>
         .collect()
 }
 
+/// Maximum number of pages one all-pages PDF export writes.
+pub const PDF_EXPORT_PAGE_CAP: usize = 100;
+
+/// A planned PDF page export: the zero-based page indices to rasterize and
+/// whether the document exceeded the export cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfExportPlan {
+    /// Zero-based indices of the pages to export, in document order.
+    pub page_indices: Vec<u32>,
+    /// True when the document has more pages than [`PDF_EXPORT_PAGE_CAP`]
+    /// and only the capped pages were planned.
+    pub truncated: bool,
+}
+
+/// Plan the page export for a PDF with `page_count` pages. `Some(current)`
+/// exports only that zero-based page; `None` exports every page, capped at
+/// [`PDF_EXPORT_PAGE_CAP`] with [`PdfExportPlan::truncated`] set.
+pub fn pdf_export_plan(page_count: usize, selected: Option<u32>) -> PdfExportPlan {
+    match selected {
+        Some(page) => PdfExportPlan {
+            page_indices: vec![page],
+            truncated: false,
+        },
+        None => {
+            let capped = page_count.min(PDF_EXPORT_PAGE_CAP);
+            PdfExportPlan {
+                page_indices: (0..capped as u32).collect(),
+                truncated: page_count > PDF_EXPORT_PAGE_CAP,
+            }
+        }
+    }
+}
+
+/// Completion pill text for a finished PDF page export: where the outputs
+/// landed, how many pages were written, and the truncation note when the
+/// document exceeded the cap.
+pub fn pdf_export_summary(out_dir: &Path, written: usize, truncated: bool) -> String {
+    let pages = if written == 1 { "page" } else { "pages" };
+    let mut text = format!("Exported {written} {pages} as PNG to {}", out_dir.display());
+    if truncated {
+        text.push_str(&format!(
+            " (document exceeds {PDF_EXPORT_PAGE_CAP}-page export cap)"
+        ));
+    }
+    text
+}
+
+/// Map a media file's sniffed image-format label to a static raster source
+/// format, or `None` for non-raster media (SVG, GIF, PDF, unknown).
 pub fn source_format_for(path: &Path) -> Option<SourceImageFormat> {
     let label = crate::viewer::detect_image_format(path)?;
     match label {
@@ -478,6 +527,78 @@ mod tests {
         assert!(exceeds_pixel_cap(5_001, 10_000));
         assert!(exceeds_pixel_cap(u64::MAX, u64::MAX)); // no overflow panic
     }
+
+    #[test]
+    fn export_plan_current_page_is_single_and_never_truncated() {
+        let plan = pdf_export_plan(5, Some(2));
+        assert_eq!(plan.page_indices, vec![2]);
+        assert!(!plan.truncated);
+    }
+
+    #[test]
+    fn export_plan_all_pages_under_cap_writes_every_page() {
+        let plan = pdf_export_plan(3, None);
+        assert_eq!(plan.page_indices, vec![0, 1, 2]);
+        assert!(!plan.truncated);
+    }
+
+    #[test]
+    fn export_plan_all_pages_over_cap_writes_exactly_the_cap() {
+        let plan = pdf_export_plan(150, None);
+        assert_eq!(plan.page_indices.len(), PDF_EXPORT_PAGE_CAP);
+        assert_eq!(
+            plan.page_indices,
+            (0..PDF_EXPORT_PAGE_CAP as u32).collect::<Vec<_>>()
+        );
+        assert!(plan.truncated);
+        // At the boundary the export is complete, not truncated.
+        let exact = pdf_export_plan(PDF_EXPORT_PAGE_CAP, None);
+        assert_eq!(exact.page_indices.len(), PDF_EXPORT_PAGE_CAP);
+        assert!(!exact.truncated);
+    }
+
+    #[test]
+    fn export_summary_reports_destination_count_and_truncation() {
+        let summary = pdf_export_summary(Path::new("/tmp"), 1, false);
+        assert_eq!(summary, "Exported 1 page as PNG to /tmp");
+        let summary = pdf_export_summary(Path::new("/tmp/docs"), 3, false);
+        assert_eq!(summary, "Exported 3 pages as PNG to /tmp/docs");
+        let summary = pdf_export_summary(Path::new("/tmp/docs"), 100, true);
+        assert_eq!(
+            summary,
+            "Exported 100 pages as PNG to /tmp/docs (document exceeds 100-page export cap)"
+        );
+    }
+
+    use image::GenericImageView;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "omni-core-convert-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn hash_bytes(path: &Path) -> u64 {
+        let bytes = std::fs::read(path).unwrap();
+        bytes.iter().fold(0xCBF5u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100000001B3)
+        })
+    }
+
+    #[test]
+    fn convert_png_to_jpeg_writes_sibling_format_and_dims() {
+        let dir = temp_dir("png2jpg");
+        let source = dir.join("photo.png");
+        let mut img = image::RgbaImage::new(4, 3);
+        img.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
+        image::DynamicImage::ImageRgba8(img)
             .save_with_format(&source, image::ImageFormat::Png)
             .unwrap();
 

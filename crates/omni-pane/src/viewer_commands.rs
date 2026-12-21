@@ -36,6 +36,11 @@ pub(crate) enum PdfCommand {
     FindNext,
     FindPrevious,
     CloseFind,
+    /// Rasterize the page being viewed to a sibling PNG at 2x page scale.
+    ExportCurrentPageAsPng,
+    /// Rasterize every page to sibling PNGs at 2x page scale, capped at
+    /// `omni_core::media_transforms::PDF_EXPORT_PAGE_CAP` pages.
+    ExportAllPagesAsPng,
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.
