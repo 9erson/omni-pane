@@ -1,6 +1,7 @@
 pub(crate) use operations::delete_confirmation;
 #[cfg(test)]
 mod batch_open_test;
+mod folder_counts;
 mod folder_sizes;
 #[cfg(test)]
 mod footer_summary_test;
@@ -12,6 +13,7 @@ pub(crate) mod rename;
 mod tree_selection_test;
 mod view;
 use crate::icons;
+use folder_counts::{FolderCounts, FsCountSource, apply_folder_count, folders_needing_counts};
 use folder_sizes::{FolderSizes, FsSizeSource, apply_folder_size};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
@@ -74,6 +76,11 @@ pub enum FileEvent {
     /// (#309).
     Selected,
     Changed,
+    /// Favorites changed (#272): the surface mutated its favorites (star,
+    /// unstar, reorder, or a rename-move rewrite) and persisted them. The
+    /// event carries the full ordered list so every receiving surface
+    /// applies it in memory only — exactly one surface writes the store.
+    FavoritesChanged(Vec<PathBuf>),
 }
 impl EventEmitter<FileEvent> for Files {}
 impl Focusable for Files {
@@ -244,6 +251,9 @@ pub struct Files {
     cache: Arc<std::sync::Mutex<ListingCache>>,
     /// In-memory bounded folder-size cache for directory-tab listings (#176).
     folder_sizes: Arc<std::sync::Mutex<FolderSizes>>,
+    /// In-memory bounded folder item-count cache for collapsed sidebar
+    /// folders and directory-tab subfolder rows (#268). Never persisted.
+    folder_counts: Arc<std::sync::Mutex<FolderCounts>>,
     /// Esc was pressed during an active file drag: the next drop is a no-op
     /// with zero filesystem side effects (#295).
     drag_cancelled: bool,
@@ -368,6 +378,14 @@ impl Files {
                                 }
                             }
                         }
+                        let mut touched_paths: Vec<&Path> = Vec::with_capacity(touched.len() * 2);
+                        for p in &touched {
+                            touched_paths.push(p);
+                            if let Some(parent) = p.parent() {
+                                touched_paths.push(parent);
+                            }
+                        }
+                        this.invalidate_folder_counts(touched_paths);
                         this.refresh(cx)
                     })
                     .is_err()
@@ -438,6 +456,7 @@ impl Files {
             git_epoch: 0,
             cache: Arc::new(std::sync::Mutex::new(ListingCache::default())),
             folder_sizes: Arc::new(std::sync::Mutex::new(FolderSizes::default())),
+            folder_counts: Arc::new(std::sync::Mutex::new(FolderCounts::default())),
             drag_cancelled: false,
             column_layout: DirectoryColumnLayout::default(),
             ctrl_menu: None,
@@ -465,6 +484,11 @@ impl Files {
         self.favorites_expanded
     }
     #[cfg(test)]
+    /// The ordered favorite list (test and shell seam for #272).
+    pub(crate) fn favorite_paths(&self) -> Vec<PathBuf> {
+        self.favorites.paths().to_vec()
+    }
+
     pub(crate) fn is_favorite(&self, path: &Path) -> bool {
         self.favorites.contains(path)
     }
@@ -710,6 +734,10 @@ impl Files {
             if let Ok(mut cache) = self.cache.lock() {
                 cache.clear();
             }
+            // #268: counts are keyed by hidden mode; a flip drops them all.
+            if let Ok(mut counts) = self.folder_counts.lock() {
+                counts.clear();
+            }
         }
         self.selected = Some(path);
         // #276: a reveal centers on the revealed selection instead of the
@@ -751,6 +779,53 @@ impl Files {
         }
     }
 
+    /// Progressively populate folder item-count badges (#268) for every
+    /// selectable folder row still missing one — collapsed sidebar tree
+    /// folders, roots, favorites, and directory-tab subfolder rows — on the
+    /// background executor through the bounded cache, so listings render
+    /// immediately while counts arrive per row. A completed count is applied
+    /// only when the hidden-files mode still matches the request and a
+    /// matching folder row still exists; stale results are silently dropped.
+    fn fill_folder_counts(&mut self, cx: &mut Context<Self>) {
+        let hidden = self.hidden;
+        for folder in folders_needing_counts(&self.rows) {
+            let counts = self.folder_counts.clone();
+            let path = folder.clone();
+            let work = cx.background_executor().spawn(async move {
+                counts
+                    .lock()
+                    .ok()
+                    .and_then(|mut cache| cache.get_or_compute(&path, hidden, &FsCountSource))
+            });
+            cx.spawn(async move |weak, cx| {
+                let Some(count) = work.await else { return };
+                let _ = weak.update(cx, |this, cx| {
+                    // Stale hidden-mode result from a toggled request: drop.
+                    if this.hidden != hidden {
+                        return;
+                    }
+                    // apply_folder_count ignores file rows, missing rows,
+                    // headers and placeholders; `false` means the row is
+                    // gone, so the stale result is silently dropped.
+                    if apply_folder_count(&mut this.rows, &folder, count) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// #268: drop cached folder item counts for `paths` (both hidden modes)
+    /// wherever the ListingCache is invalidated, so watcher ticks, internal
+    /// file operations and toggles keep badges accurate.
+    fn invalidate_folder_counts<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
+        if let Ok(mut counts) = self.folder_counts.lock() {
+            for p in paths {
+                counts.invalidate(p);
+            }
+        }
+    }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         // #276: ordinary refreshes (watcher, operations, toggles) leave any
         // pending navigation scroll reset alone.
@@ -844,6 +919,10 @@ impl Files {
                 if this.history.current().is_some() {
                     this.fill_folder_sizes(cx);
                 }
+                // #268: both surfaces background-fill item-count badges —
+                // the sidebar's collapsed folders, roots and favorites have
+                // no synchronous count at all.
+                this.fill_folder_counts(cx);
                 // #327/#329: prune vanished paths on both surfaces — the
                 // directory tab on every refresh, the sidebar tree on folder
                 // collapse, the hidden-file toggle and external deletion.
@@ -1061,6 +1140,20 @@ impl Files {
         if let Err(e) = self.favorites.save(&pins_file()) {
             self.error = Some(e.to_string())
         }
+        // #272: announce the new list so sibling surfaces and other windows
+        // synchronize; receivers never write the store themselves.
+        cx.emit(FileEvent::FavoritesChanged(self.favorites.paths().to_vec()));
+        self.refresh(cx)
+    }
+    /// Apply a favorites list received from a sibling surface or another
+    /// window (#272): replace in memory and re-render, never writing the
+    /// store. A list identical to the current one is a no-op, so echoes and
+    /// redundant applications cost nothing.
+    pub(crate) fn apply_favorites(&mut self, favorites: &[PathBuf], cx: &mut Context<Self>) {
+        if self.favorites.paths() == favorites {
+            return;
+        }
+        self.favorites = Favorites::from_paths(favorites.to_vec());
         self.refresh(cx)
     }
     /// Run `op` asynchronously. `undo_id` names the undo entry to drop on
@@ -1142,6 +1235,12 @@ impl Files {
                         cache.invalidate(parent);
                     }
                 }
+                self.invalidate_folder_counts(
+                    [a.as_path()]
+                        .into_iter()
+                        .chain(a.parent())
+                        .chain(b.parent()),
+                );
                 CLIP.with_borrow_mut(|c| {
                     if let Some((paths, true)) = c.as_mut()
                         && let Some(pos) = paths.iter().position(|p| p == a)
@@ -1185,6 +1284,7 @@ impl Files {
                 {
                     cache.invalidate(parent);
                 }
+                self.invalidate_folder_counts(p.parent().into_iter());
                 if let Some(parent) = p.parent() {
                     self.expanded.insert(parent.to_owned());
                 }
@@ -1197,6 +1297,7 @@ impl Files {
                         cache.invalidate(parent);
                     }
                 }
+                self.invalidate_folder_counts([p.as_path()].into_iter().chain(p.parent()));
                 (None, true)
             }
             Operation::Batch(_) => (None, false),

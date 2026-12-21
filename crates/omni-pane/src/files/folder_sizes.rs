@@ -359,6 +359,8 @@ mod tests {
             kind: "Folder".to_owned(),
             size: String::new(),
             date: String::new(),
+            item_count: None,
+            placeholder: false,
         }];
         assert!(apply_folder_size(
             &mut rows,

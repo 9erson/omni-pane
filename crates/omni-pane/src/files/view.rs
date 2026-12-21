@@ -346,11 +346,19 @@ impl Files {
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.clear();
                 }
+                // #268: counts are keyed by hidden mode; a flip drops them.
+                if let Ok(mut counts) = self.folder_counts.lock() {
+                    counts.clear();
+                }
                 self.refresh(cx)
             }
             Refresh => {
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.clear();
+                }
+                // #268: a manual refresh recomputes badges from scratch.
+                if let Ok(mut counts) = self.folder_counts.lock() {
+                    counts.clear();
                 }
                 self.refresh(cx)
             }
@@ -568,7 +576,9 @@ impl Files {
                     path: r.path.clone(),
                     folder: r.folder,
                     depth: r.depth,
-                    selectable: !r.section.is_header(),
+                    // #265: `Empty` placeholder rows are non-selectable, so
+                    // pure navigation skips them uniformly.
+                    selectable: super::listing::is_entry(r),
                 })
                 .collect();
             let decision = {
@@ -913,6 +923,30 @@ impl Files {
         if row.section.is_header() {
             return self.header_row(i, cx);
         }
+        // #265: `Empty` placeholder rows are fully inert — no icon, star,
+        // chevron, git dot, favorite star, hover/selection highlight,
+        // click, double-click, context menu or drag/drop. Just dimmed,
+        // muted, indented text separating the folder from its siblings.
+        if row.placeholder {
+            return div()
+                .id(("entry", i))
+                .flex()
+                .items_center()
+                .h(px(24.))
+                .w_full()
+                .rounded_sm()
+                .pr_2()
+                .pl(if tree {
+                    px(7. + row.depth as f32 * 15.)
+                } else {
+                    px(8. + row.depth as f32 * 15.)
+                })
+                .text_color(cx.theme().muted_foreground)
+                .opacity(0.55)
+                .child(div().w(px(10.)).flex_shrink_0())
+                .child(div().flex_1().min_w_0().truncate().child("Empty"))
+                .into_any_element();
+        }
         // #329: both surfaces highlight every selection-model member, so
         // ⌘/⇧ multi-selections light up in the sidebar tree too. Non-entry
         // rows never appear in the model's selectable set (headers are
@@ -1235,7 +1269,42 @@ impl Files {
             .size(px(16.))
             .flex_shrink_0()
             .when_some(icon, |s, icon| s.child(img(icon).size(px(16.))));
-        let name_text = div().flex_1().min_w_0().truncate().child(name(&row.path));
+        // #266: single-line ellipsis truncation stays for narrow widths, and
+        // the tooltip carries the complete untruncated case-exact filename.
+        // Header rows take another render path and `Empty` placeholders are
+        // non-interactive, so only selectable rows get a tooltip.
+        let full_name = name(&row.path);
+        let name_text: AnyElement = if row.placeholder {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(full_name)
+                .into_any_element()
+        } else {
+            // Tooltip requires a stateful element.
+            div()
+                .id(("entry-name", i))
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(full_name.clone())
+                .tooltip(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                    gpui_component::tooltip::Tooltip::new(full_name.clone()).build(window, cx)
+                })
+                .into_any_element()
+        };
+        // #267: direct visible item-count badge for expanded folders — subtle
+        // 11 px muted text immediately after the name, ahead of trailing git
+        // dots, stars and tab columns. Non-shrinking, so long names truncate
+        // with an ellipsis first while the badge stays visible and unclipped.
+        let count_badge = row.item_count.map(|c| {
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .text_color(muted)
+                .child(c.label())
+        });
         // Git status dot: one color for modified, another for untracked;
         // clean files render nothing.
         let git_dot = self.git_badges.get(&row.path).copied().map(|badge| {
@@ -1252,6 +1321,9 @@ impl Files {
         });
         if tree {
             line = line.child(icon_slot).child(name_text);
+            if let Some(badge) = count_badge {
+                line = line.child(badge);
+            }
             if let Some(dot) = git_dot {
                 line = line.child(dot);
             }
@@ -1271,6 +1343,9 @@ impl Files {
                 .flex_shrink_0()
                 .child(icon_slot)
                 .child(name_text);
+            if let Some(badge) = count_badge {
+                name_cell = name_cell.child(badge);
+            }
             if let Some(dot) = git_dot {
                 name_cell = name_cell.child(dot);
             }
@@ -1722,6 +1797,18 @@ impl Files {
                 w.dispatch_action(
                     Box::new(crate::commands::Run {
                         command: crate::commands::Command::CopyPath,
+                    }),
+                    cx,
+                );
+                cx.notify()
+            }
+            ExplorerMenuAction::CopyPosixPath => {
+                // #320: same dispatch pattern as Copy Path, POSIX-quoted.
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::CopyPosixPath,
                     }),
                     cx,
                 );
@@ -2640,40 +2727,75 @@ impl Render for Files {
         .track_scroll(self.scroll.clone())
         .flex_1()
         .min_h_0()
-        .w_full()
-        // #310: empty space in the file list presents the background menu.
-        // Row clicks stop propagation on mouse-down, so these handlers only
-        // ever fire on empty space.
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                w.focus(&this.focus);
-                this.open_background_menu(e.position, w, cx);
-                cx.stop_propagation();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                // #304: Control-left-click is a secondary click on macOS.
-                let pointer_mods = PointerModifiers {
-                    control: e.modifiers.control,
-                    shift: e.modifiers.shift,
-                    alt: e.modifiers.alt,
-                    platform: e.modifiers.platform,
-                };
-                if classify_secondary_click(PointerButton::Left, pointer_mods)
-                    == SecondaryClick::Yes
-                {
-                    w.focus(&this.focus);
-                    this.open_background_menu(e.position, w, cx);
-                    cx.stop_propagation();
-                }
-            }),
-        );
+        .w_full();
         if dir_tab {
             list = list.when_some(marquee_overlay, |l, o| l.with_decoration(o));
         }
+        // #265: a directory tab with zero visible entries and no listing
+        // error renders a subtle centered empty-folder state. The listing
+        // rows stay strictly empty (no placeholder row is ever inserted),
+        // keeping footer item counts exact.
+        let show_empty_dir_state = dir_tab
+            && self.error.is_none()
+            && !self.rows.iter().any(|r| super::listing::is_entry(r));
+        let list_body: AnyElement = if show_empty_dir_state {
+            div()
+                .id("dir-empty-state")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .text_size(px(13.))
+                .child("Empty Folder")
+                .into_any_element()
+        } else {
+            list.into_any_element()
+        };
+        // The #310 background-menu handlers live on this wrapper (an
+        // ancestor of the rows either way): row presses stop propagation,
+        // so they still only ever fire on empty space — including over the
+        // #265 empty state.
+        let list_host = div()
+            .id("files-list-host")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            // #310: empty space in the file list presents the background menu.
+            // Row clicks stop propagation on mouse-down, so these handlers only
+            // ever fire on empty space.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                    w.focus(&this.focus);
+                    this.open_background_menu(e.position, w, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                    // #304: Control-left-click is a secondary click on macOS.
+                    let pointer_mods = PointerModifiers {
+                        control: e.modifiers.control,
+                        shift: e.modifiers.shift,
+                        alt: e.modifiers.alt,
+                        platform: e.modifiers.platform,
+                    };
+                    if classify_secondary_click(PointerButton::Left, pointer_mods)
+                        == SecondaryClick::Yes
+                    {
+                        w.focus(&this.focus);
+                        this.open_background_menu(e.position, w, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(list_body);
         // #328: the marquee gesture lives on a stateful wrapper — plain
         // mouse-down/up/move handlers are carried by the wrapper's bubbling,
         // while `on_drag` needs a stateful element. A press that lands inside
@@ -2688,7 +2810,7 @@ impl Render for Files {
             .w_full()
             .flex()
             .flex_col()
-            .child(list)
+            .child(list_host)
             .when(dir_tab, |a| {
                 a.on_mouse_down(
                     MouseButton::Left,
@@ -2832,6 +2954,10 @@ fn explorer_menu_hint(
             crate::commands::resolved_shortcut(WorkspaceCommand::CopyPath, w)
                 .or_else(|| default.map(str::to_string))
         }
+        ExplorerMenuAction::CopyPosixPath => {
+            crate::commands::resolved_shortcut(WorkspaceCommand::CopyPosixPath, w)
+                .or_else(|| default.map(str::to_string))
+        }
         ExplorerMenuAction::MoveToTrash => {
             crate::commands::resolved_shortcut(WorkspaceCommand::DeleteFile, w)
                 .or_else(|| default.map(str::to_string))
@@ -2932,6 +3058,8 @@ mod tests {
             kind: String::new(),
             size: String::new(),
             date: String::new(),
+            item_count: None,
+            placeholder: false,
         }
     }
 
@@ -3014,5 +3142,26 @@ mod tests {
         assert_eq!(inline_new_folder_slot(Some(&edit), false, &rows), None);
         let rename = (Rename, PathBuf::from("/root/sub"));
         assert_eq!(inline_new_folder_slot(Some(&rename), true, &rows), None);
+    }
+
+    /// #265: the inline new-folder slot anchors immediately beneath an
+    /// expanded empty parent — between the folder row and its `Empty`
+    /// placeholder.
+    #[test]
+    fn inline_new_folder_slot_anchors_between_empty_parent_and_placeholder() {
+        let mut rows = vec![
+            row("/root", true, 0),
+            row("/root/empty", true, 1),
+            row("/root/empty", false, 2), // `Empty` placeholder (parent path)
+            row("/root/sib", true, 1),
+        ];
+        rows[2].placeholder = true;
+        let edit = (NewFolder, PathBuf::from("/root/empty"));
+        // Slot lands at index 2 — directly beneath the folder row, before
+        // the placeholder — at the child depth.
+        assert_eq!(
+            inline_new_folder_slot(Some(&edit), true, &rows),
+            Some((2, 2))
+        );
     }
 }

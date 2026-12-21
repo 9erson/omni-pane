@@ -196,6 +196,8 @@ fn constructed_row(
         kind: kind.to_owned(),
         size: size.to_owned(),
         date: String::new(),
+        item_count: None,
+        placeholder: false,
     }
 }
 

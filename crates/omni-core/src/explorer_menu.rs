@@ -39,6 +39,8 @@ pub enum ExplorerMenuAction {
     OpenWithOther,
     ShowInFinder,
     CopyPath,
+    /// #320: shell-safe POSIX single-quoted variant of Copy Path.
+    CopyPosixPath,
     CopyName,
     Rename,
     Duplicate,
@@ -111,6 +113,7 @@ fn default_hint(action: ExplorerMenuAction) -> Option<&'static str> {
         ExplorerMenuAction::OpenWith => None,
         ExplorerMenuAction::ShowInFinder => Some("⌥⌘R"),
         ExplorerMenuAction::CopyPath => Some("⌥⌘C"),
+        ExplorerMenuAction::CopyPosixPath => Some("⌥⌘⇧C"),
         ExplorerMenuAction::CopyName => None,
         ExplorerMenuAction::Rename => Some("F2"),
         ExplorerMenuAction::Duplicate => Some("⌘D"),
@@ -129,6 +132,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::OpenWithOther => "Other…",
         ExplorerMenuAction::ShowInFinder => "Show in Finder",
         ExplorerMenuAction::CopyPath => "Copy Path",
+        ExplorerMenuAction::CopyPosixPath => "Copy POSIX Path",
         ExplorerMenuAction::CopyName => "Copy Name",
         ExplorerMenuAction::Rename => "Rename…",
         ExplorerMenuAction::Duplicate => "Duplicate",
@@ -223,6 +227,11 @@ pub fn build_explorer_menu(
         bg_item(&mut entries, ExplorerMenuAction::CopyPath, target.exists);
         bg_item(
             &mut entries,
+            ExplorerMenuAction::CopyPosixPath,
+            target.exists,
+        );
+        bg_item(
+            &mut entries,
             ExplorerMenuAction::ShowInFinder,
             target.exists,
         );
@@ -303,6 +312,12 @@ pub fn build_explorer_menu(
     item(
         &mut entries,
         ExplorerMenuAction::CopyPath,
+        target.exists,
+        None,
+    );
+    item(
+        &mut entries,
+        ExplorerMenuAction::CopyPosixPath,
         target.exists,
         None,
     );
@@ -504,6 +519,8 @@ mod tests {
             // #324: Open With occupies canonical slot 2 as a submenu header.
             ExplorerMenuAction::ShowInFinder,
             ExplorerMenuAction::CopyPath,
+            // #320: POSIX variant sits between Copy Path and Copy Name.
+            ExplorerMenuAction::CopyPosixPath,
             ExplorerMenuAction::CopyName,
             ExplorerMenuAction::Rename,
             ExplorerMenuAction::Duplicate,
@@ -1008,6 +1025,7 @@ mod tests {
             ExplorerMenuAction::NewFolder,
             ExplorerMenuAction::Paste,
             ExplorerMenuAction::CopyPath,
+            ExplorerMenuAction::CopyPosixPath,
             ExplorerMenuAction::ShowInFinder,
             ExplorerMenuAction::TerminalHere,
             ExplorerMenuAction::Undo,
@@ -1097,6 +1115,7 @@ mod tests {
             ExplorerMenuAction::NewFile,
             ExplorerMenuAction::NewFolder,
             ExplorerMenuAction::CopyPath,
+            ExplorerMenuAction::CopyPosixPath,
             ExplorerMenuAction::ShowInFinder,
             ExplorerMenuAction::TerminalHere,
         ] {

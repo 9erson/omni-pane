@@ -191,11 +191,82 @@ impl Workspace {
                     this.inspected_multi = None;
                 }
                 FileEvent::Changed => {}
+                // #272: favorites changed on one surface — synchronize every
+                // Files surface in this window and every other open window.
+                FileEvent::FavoritesChanged(favorites) => {
+                    this.sync_favorites(favorites.clone(), source.clone(), w, cx)
+                }
             }
             this.changed(cx);
         })
         .detach();
         files
+    }
+
+    /// Every Files surface in this window (#272): the sidebar tree plus each
+    /// open directory tab.
+    fn favorites_surfaces(&self) -> Vec<Entity<Files>> {
+        let mut surfaces = vec![self.explorer.clone()];
+        surfaces.extend(
+            self.views
+                .values()
+                .filter_map(|view| view.as_directory().cloned()),
+        );
+        surfaces
+    }
+
+    /// Test seam for #272: the directory-tab Files surfaces (everything but
+    /// the sidebar).
+    #[cfg(test)]
+    pub(crate) fn directory_files(&self) -> Vec<Entity<Files>> {
+        self.favorites_surfaces().into_iter().skip(1).collect()
+    }
+
+    /// Apply `favorites` to every Files surface except `skip` (the mutator),
+    /// in memory only — receivers never write the store (#272).
+    fn apply_favorites(
+        &mut self,
+        favorites: &[PathBuf],
+        skip: Option<&Entity<Files>>,
+        cx: &mut Context<Self>,
+    ) {
+        for surface in self.favorites_surfaces() {
+            if skip.is_some_and(|s| *s == surface) {
+                continue;
+            }
+            surface.update(cx, |files, cx| files.apply_favorites(favorites, cx));
+        }
+    }
+
+    /// Propagate a favorites change (#272): every surface in this window
+    /// (except the mutator, which already applied its own change), then every
+    /// surface of every other open window through its shell root. Receiving
+    /// surfaces apply the carried list without emitting again, so exactly one
+    /// surface writes the store and no propagation loops.
+    fn sync_favorites(
+        &mut self,
+        favorites: Vec<PathBuf>,
+        source: Entity<Files>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_favorites(&favorites, Some(&source), cx);
+        let current = w.window_handle().window_id();
+        for handle in cx.windows() {
+            if handle.window_id() == current {
+                continue;
+            }
+            let favorites = favorites.clone();
+            let _ = handle.update(cx, |_, w, cx| {
+                if let Ok(view) = gpui_component::Root::read(w, cx)
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                {
+                    view.update(cx, |ws, cx| ws.apply_favorites(&favorites, None, cx));
+                }
+            });
+        }
     }
 
     pub(super) fn changed(&mut self, cx: &mut Context<Self>) {

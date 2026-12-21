@@ -490,4 +490,81 @@ mod tests {
         assert_eq!(decide(SidebarTree, NavKey::Left, None), Unhandled);
         assert_eq!(decide(SidebarTree, NavKey::CommandDown, None), Unhandled);
     }
+
+    /// #265: `Empty` placeholder rows arrive as `selectable: false` rows and
+    /// are skipped by every navigation key.
+    #[test]
+    fn placeholder_rows_are_skipped_by_navigation() {
+        // 0 header · 1 /ws (expanded, empty) · 2 placeholder · 3 /ws/b.txt
+        let r = |p: &str, folder: bool, depth: usize, selectable: bool| NavRow {
+            path: PathBuf::from(p),
+            folder,
+            depth,
+            selectable,
+        };
+        let rows = vec![
+            r("", false, 0, false),
+            r("/ws", true, 0, true),
+            r("/ws-empty-placeholder", false, 1, false),
+            r("/b.txt", false, 0, true),
+        ];
+        let ex = expanded();
+        let decide = |key, sel: Option<usize>| {
+            nav_decision(SidebarTree, key, &rows, sel, &|p| ex.contains(p))
+        };
+        // Down from the folder skips the placeholder onto the file.
+        assert_eq!(
+            decide(NavKey::Down, Some(1)),
+            Select {
+                index: 3,
+                preview: Some("/b.txt".into())
+            }
+        );
+        // Up from the file skips back onto the folder.
+        assert_eq!(
+            decide(NavKey::Up, Some(3)),
+            Select {
+                index: 1,
+                preview: None
+            }
+        );
+        // Right on the already-expanded empty folder: safe no-op select.
+        assert_eq!(
+            decide(NavKey::Right, Some(1)),
+            Select {
+                index: 1,
+                preview: None
+            }
+        );
+        // Home/End land on real entries, never the placeholder.
+        assert_eq!(
+            decide(NavKey::Home, None),
+            Select {
+                index: 1,
+                preview: None
+            }
+        );
+        assert_eq!(
+            decide(NavKey::End, None),
+            Select {
+                index: 3,
+                preview: Some("/b.txt".into())
+            }
+        );
+        // A trailing placeholder (last row) never steals End: empty folder
+        // expanded last in the tree.
+        let rows_trailing = vec![
+            r("", false, 0, false),
+            r("/ws", true, 0, true),
+            r("/ws-placeholder", false, 1, false),
+        ];
+        assert_eq!(
+            nav_decision(SidebarTree, NavKey::End, &rows_trailing, None, &|p| ex
+                .contains(p)),
+            Select {
+                index: 1,
+                preview: None
+            }
+        );
+    }
 }
