@@ -12,8 +12,8 @@ use gpui::prelude::{
 };
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Div, ExternalPaths, FontWeight, Image,
-    ImageFormat, KeyDownEvent, MouseButton, Render, ScrollStrategy, Stateful, Window, canvas, div,
-    img, px, uniform_list,
+    ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, Render, ScrollStrategy, Stateful,
+    Window, canvas, div, img, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Sizable as _,
@@ -22,12 +22,14 @@ use gpui_component::{
 };
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::NSString;
+use omni_core::row_click::{
+    ClickPhase, RowClickOutcome, RowKind, RowModifiers, RowSurface, row_click_outcome,
+};
 
 #[derive(Clone)]
 struct Drag(PathBuf, bool);
 impl Render for Drag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             .bg(cx.theme().popover)
             .rounded_md()
             .px_2()
@@ -454,6 +456,7 @@ impl Files {
         let active = cx.theme().list_active;
         let menu = self.menu(p.clone(), row.folder, false, cx);
         let target = p.clone();
+        let completed = p.clone();
         let external = p.clone();
         let mut line = div()
             .id(("entry", i))
@@ -469,26 +472,76 @@ impl Files {
             .when(selected, |s| s.bg(active))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, w, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
                     w.focus(&this.focus);
                     this.selected = Some(p.clone());
-                    cx.notify()
-                }),
-            )
-            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                if row.folder {
-                    if tree {
-                        if e.click_count() >= 2 {
+                    // #259: evaluate multi-click gestures on mouse-down so
+                    // pointer movement, drag tracking or re-layout cannot
+                    // swallow the second click. Folder navigation routes
+                    // through the same transition keyboard Return uses.
+                    let surface = if tree {
+                        RowSurface::SidebarTree
+                    } else {
+                        RowSurface::DirectoryTab
+                    };
+                    let kind = if row.folder {
+                        RowKind::Folder
+                    } else {
+                        RowKind::File
+                    };
+                    let mods = RowModifiers {
+                        platform: e.modifiers.platform,
+                        shift: e.modifiers.shift,
+                    };
+                    match row_click_outcome(
+                        surface,
+                        kind,
+                        ClickPhase::MouseDown,
+                        e.click_count,
+                        mods,
+                    ) {
+                        RowClickOutcome::NavigateFolder => this.navigate(target.clone(), cx),
+                        RowClickOutcome::ExpandNavigateTree => {
                             if this.expanded.insert(target.clone()) {
                                 this.refresh(cx);
                             }
                             cx.emit(FileEvent::Navigate(target.clone()));
                         }
-                    } else if e.click_count() >= 2 {
-                        this.navigate(target.clone(), cx)
+                        RowClickOutcome::OpenPermanent => {
+                            cx.emit(FileEvent::Open(target.clone(), false))
+                        }
+                        _ => {}
                     }
+                    cx.notify()
+                }),
+            )
+            // Click completion only ever previews (unmodified single click);
+            // every multi-click decision already ran on mouse-down above, so
+            // its completion is a no-op and triple-clicks resolve cleanly.
+            .on_click(cx.listener(move |_this, e: &ClickEvent, _, cx| {
+                let surface = if tree {
+                    RowSurface::SidebarTree
                 } else {
-                    cx.emit(FileEvent::Open(target.clone(), e.click_count() == 1))
+                    RowSurface::DirectoryTab
+                };
+                let kind = if row.folder {
+                    RowKind::Folder
+                } else {
+                    RowKind::File
+                };
+                let mods = RowModifiers {
+                    platform: e.modifiers().platform,
+                    shift: e.modifiers().shift,
+                };
+                if row_click_outcome(
+                    surface,
+                    kind,
+                    ClickPhase::ClickComplete,
+                    e.click_count(),
+                    mods,
+                ) == RowClickOutcome::PreviewFile
+                {
+                    cx.emit(FileEvent::Open(completed.clone(), true))
                 }
             }))
             .on_drag(Drag(row.path.clone(), row.favorite), |d, _, _, cx| {

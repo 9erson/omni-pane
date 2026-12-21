@@ -16,6 +16,7 @@ pub mod pane_menu;
 pub mod python_completions;
 pub mod python_indent;
 pub mod python_run;
+pub mod row_click;
 pub mod settings;
 pub mod sheet_edit;
 pub mod store;

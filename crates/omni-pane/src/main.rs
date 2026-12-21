@@ -14,6 +14,8 @@ mod editor_apply_test;
 mod editor_token_test;
 mod file_watch;
 mod files;
+#[cfg(test)]
+mod files_click_test;
 mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;

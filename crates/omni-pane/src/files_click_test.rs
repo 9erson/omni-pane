@@ -1,0 +1,362 @@
+//! Windowed row-click integration tests for directory tabs and the Explorer
+//! sidebar tree (issue #259).
+//!
+//! Seam: the real `Files` view driven by real GPUI mouse dispatch over
+//! temporary on-disk folders and files, with `FileEvent`s recorded through a
+//! real emitter subscription. Pins the mouse-down decision wiring (folder
+//! navigation, permanent file opens, modifier suppression) and the
+//! click-completion preview path on top of the GPUI-free
+//! `omni_core::row_click` decision matrix.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui::{
+    AppContext as _, Context, Entity, ParentElement as _, Render, Styled as _, TestAppContext,
+    Window, div, prelude::*,
+};
+use gpui_component::Root;
+
+use crate::files::{self, FileEvent};
+
+fn temp_tree(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("omni-rowclick-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("note.txt"), b"hi").unwrap();
+    root.canonicalize().unwrap()
+}
+
+#[derive(Default)]
+struct Recorder {
+    /// (path, preview) pairs from `FileEvent::Open`.
+    opens: Vec<(PathBuf, bool)>,
+    navigates: Vec<PathBuf>,
+    /// Directory-tab drill-ins from `FileEvent::Navigated`.
+    navigated: Vec<PathBuf>,
+}
+
+impl Recorder {
+    fn record(&mut self, event: &FileEvent) {
+        match event {
+            FileEvent::Open(p, preview) => self.opens.push((p.clone(), *preview)),
+            FileEvent::Navigate(p) => self.navigates.push(p.clone()),
+            FileEvent::Navigated(p) => self.navigated.push(p.clone()),
+            _ => {}
+        }
+    }
+    fn nav_count(&self, p: &Path) -> usize {
+        self.navigates
+            .iter()
+            .chain(&self.navigated)
+            .filter(|n| n.as_path() == p)
+            .count()
+    }
+    fn open_count(&self, p: &Path, preview: bool) -> usize {
+        self.opens
+            .iter()
+            .filter(|(o, prev)| o.as_path() == p && *prev == preview)
+            .count()
+    }
+}
+
+struct Host {
+    files: Entity<files::Files>,
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.files.clone())
+    }
+}
+
+fn files_window(
+    recorder: Rc<RefCell<Recorder>>,
+    roots: Vec<PathBuf>,
+    directory: Option<PathBuf>,
+    cx: &mut TestAppContext,
+) -> (gpui::WindowHandle<Root>, Entity<files::Files>) {
+    let slot: Rc<RefCell<Option<Entity<files::Files>>>> = Rc::default();
+    let slot2 = slot.clone();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+    });
+    let window = cx.add_window(move |window, cx| {
+        let files = cx.new(|cx| files::Files::new(roots, directory, window, cx));
+        let rec = recorder.clone();
+        cx.subscribe_in(&files, window, move |_, _, event, _, _| {
+            rec.borrow_mut().record(event)
+        })
+        .detach();
+        slot2.borrow_mut().replace(files.clone());
+        let host = cx.new(|_| Host {
+            files: files.clone(),
+        });
+        Root::new(host, window, cx)
+    });
+    cx.run_until_parked();
+    let files = slot.borrow().as_ref().unwrap().clone();
+    (window, files)
+}
+
+fn click(
+    window: &gpui::WindowHandle<Root>,
+    cx: &mut TestAppContext,
+    x: f32,
+    y: f32,
+    count: usize,
+    platform: bool,
+) {
+    let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
+    let position = gpui::point(gpui::px(x), gpui::px(y));
+    let mods = if platform {
+        gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        }
+    } else {
+        gpui::Modifiers::none()
+    };
+    vtc.simulate_event(gpui::MouseDownEvent {
+        position,
+        button: gpui::MouseButton::Left,
+        click_count: count,
+        first_mouse: false,
+        modifiers: mods,
+    });
+    vtc.simulate_event(gpui::MouseUpEvent {
+        position,
+        button: gpui::MouseButton::Left,
+        click_count: count,
+        modifiers: mods,
+    });
+    cx.run_until_parked();
+}
+
+/// One full double-click gesture (two down/up pairs, second count = 2).
+fn double_click(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext, x: f32, y: f32) {
+    click(window, cx, x, y, 1, false);
+    click(window, cx, x, y, 2, false);
+}
+
+fn directory(files: &Entity<files::Files>, cx: &TestAppContext) -> Option<PathBuf> {
+    cx.update(|cx| files.read(cx).directory())
+}
+
+fn selected(files: &Entity<files::Files>, cx: &TestAppContext) -> Option<PathBuf> {
+    cx.update(|cx| files.read(cx).selected().map(Path::to_path_buf))
+}
+
+// Directory-tab geometry (probed): toolbar + column header put the first
+// content row (here `sub`) centered near y=68; rows are 24px tall, so the
+// second row (`note.txt`) centers near y=92.
+const DIR_ROW_X: f32 = 30.0;
+const DIR_FOLDER_Y: f32 = 68.0;
+const DIR_FILE_Y: f32 = 92.0;
+// Sidebar tree geometry (probed): row 0 is the workspace root itself
+// (y≈44), `sub` is row 1 (y≈68), `note.txt` row 2 (y≈92).
+const TREE_FOLDER_Y: f32 = 68.0;
+const TREE_FILE_Y: f32 = 92.0;
+
+#[gpui::test]
+fn directory_tab_single_click_selects_without_navigating(cx: &mut TestAppContext) {
+    let root = temp_tree("tab-single");
+    let sub = root.join("sub");
+    let (window, files) = files_window(
+        Default::default(),
+        vec![root.clone()],
+        Some(root.clone()),
+        cx,
+    );
+    click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 1, false);
+    assert_eq!(
+        selected(&files, cx),
+        Some(sub.clone()),
+        "single click must select"
+    );
+    assert_eq!(
+        directory(&files, cx),
+        Some(root.clone()),
+        "single click must not navigate away from the current folder"
+    );
+}
+
+#[gpui::test]
+fn directory_tab_double_click_navigates_exactly_once(cx: &mut TestAppContext) {
+    let root = temp_tree("tab-double");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], Some(root.clone()), cx);
+    double_click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y);
+    assert_eq!(directory(&files, cx), Some(sub.clone()));
+    assert_eq!(
+        rec.borrow().nav_count(&sub),
+        1,
+        "a double-click must navigate exactly once (no duplicate from click completion)"
+    );
+    assert_eq!(
+        rec.borrow().opens,
+        vec![],
+        "folder navigation must never emit a file open"
+    );
+}
+
+#[gpui::test]
+fn directory_tab_triple_click_navigates_exactly_once(cx: &mut TestAppContext) {
+    let root = temp_tree("tab-triple");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], Some(root.clone()), cx);
+    click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 1, false);
+    click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 2, false);
+    click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 3, false);
+    assert_eq!(directory(&files, cx), Some(sub.clone()));
+    assert_eq!(
+        rec.borrow().nav_count(&sub),
+        1,
+        "triple-click must resolve to one navigation"
+    );
+}
+
+#[gpui::test]
+fn directory_tab_modifier_double_click_does_not_navigate(cx: &mut TestAppContext) {
+    let root = temp_tree("tab-mod");
+    let (window, files) = files_window(
+        Default::default(),
+        vec![root.clone()],
+        Some(root.clone()),
+        cx,
+    );
+    click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 1, true);
+    click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 2, true);
+    assert_eq!(
+        directory(&files, cx),
+        Some(root.clone()),
+        "Command must suppress folder navigation"
+    );
+}
+
+#[gpui::test]
+fn directory_tab_file_single_click_previews_on_completion(cx: &mut TestAppContext) {
+    let root = temp_tree("tab-file-single");
+    let file = root.join("note.txt");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], Some(root.clone()), cx);
+    click(&window, cx, DIR_ROW_X, DIR_FILE_Y, 1, false);
+    assert_eq!(
+        rec.borrow().open_count(&file, true),
+        1,
+        "an unmodified single click must preview exactly once on completion"
+    );
+    assert_eq!(rec.borrow().open_count(&file, false), 0);
+    assert_eq!(selected(&files, cx), Some(file));
+}
+
+#[gpui::test]
+fn directory_tab_file_double_click_opens_permanently_exactly_once(cx: &mut TestAppContext) {
+    let root = temp_tree("tab-file-double");
+    let file = root.join("note.txt");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], Some(root.clone()), cx);
+    double_click(&window, cx, DIR_ROW_X, DIR_FILE_Y);
+    assert_eq!(
+        rec.borrow().open_count(&file, false),
+        1,
+        "a double-click must open the file permanently exactly once, on mouse-down"
+    );
+    // The first click of the gesture legitimately completes as a single
+    // click before the second mouse-down arrives, so at most one preview
+    // may precede the permanent open; the count-2 completion itself is a
+    // no-op (otherwise the preview count would be 2).
+    assert!(
+        rec.borrow().open_count(&file, true) <= 1,
+        "the multi-click completion must not preview again"
+    );
+    let _ = files;
+}
+
+#[gpui::test]
+fn directory_tab_modifier_double_click_does_not_open_file(cx: &mut TestAppContext) {
+    let root = temp_tree("tab-file-mod");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], Some(root.clone()), cx);
+    click(&window, cx, DIR_ROW_X, DIR_FILE_Y, 1, true);
+    click(&window, cx, DIR_ROW_X, DIR_FILE_Y, 2, true);
+    assert_eq!(
+        rec.borrow().opens,
+        vec![],
+        "Command must suppress file opening"
+    );
+    let _ = files;
+}
+
+#[gpui::test]
+fn sidebar_tree_double_click_folder_expands_and_requests_navigate_once(cx: &mut TestAppContext) {
+    let root = temp_tree("tree-double");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    double_click(&window, cx, DIR_ROW_X, TREE_FOLDER_Y);
+    assert_eq!(
+        rec.borrow().nav_count(&sub),
+        1,
+        "a tree double-click must expand and request navigation exactly once"
+    );
+    assert_eq!(rec.borrow().opens, vec![]);
+    let _ = files;
+}
+
+#[gpui::test]
+fn sidebar_tree_single_click_folder_only_selects(cx: &mut TestAppContext) {
+    let root = temp_tree("tree-single");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    click(&window, cx, DIR_ROW_X, TREE_FOLDER_Y, 1, false);
+    assert_eq!(selected(&files, cx), Some(sub.clone()));
+    assert_eq!(
+        rec.borrow().nav_count(&sub),
+        0,
+        "single click must not navigate"
+    );
+    assert_eq!(rec.borrow().opens, vec![]);
+}
+
+#[gpui::test]
+fn sidebar_tree_file_single_click_previews_on_completion(cx: &mut TestAppContext) {
+    let root = temp_tree("tree-file");
+    let file = root.join("note.txt");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    click(&window, cx, DIR_ROW_X, TREE_FILE_Y, 1, false);
+    assert_eq!(
+        rec.borrow().open_count(&file, true),
+        1,
+        "tree file single click must preview exactly once on completion"
+    );
+    assert_eq!(rec.borrow().open_count(&file, false), 0);
+    let _ = files;
+}
+
+#[gpui::test]
+fn return_on_selected_folder_navigates_identically_to_double_click(cx: &mut TestAppContext) {
+    let root = temp_tree("tab-return");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], Some(root.clone()), cx);
+    // Select the folder, then press Return.
+    click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 1, false);
+    let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
+    vtc.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        is_held: false,
+    });
+    cx.run_until_parked();
+    assert_eq!(directory(&files, cx), Some(sub.clone()));
+    assert_eq!(
+        rec.borrow().nav_count(&sub),
+        1,
+        "Return must navigate exactly once"
+    );
+}
