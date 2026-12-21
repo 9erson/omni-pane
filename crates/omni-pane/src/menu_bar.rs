@@ -27,8 +27,8 @@ pub(crate) enum OsEdit {
 
 /// One menu bar entry. Every actionable leaf is a `Command`, guaranteeing the
 /// single shared dispatch path used by shortcuts, the palette and context
-/// menus. `Submenu` is reserved for future grouped entries (e.g. Open With /
-/// Show in Finder slots under File).
+/// menus. `Submenu` is reserved for future grouped static entries;
+/// [`MenuEntry::OpenWithMenu`] is the one dynamic slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum MenuEntry {
     Item {
@@ -43,6 +43,12 @@ pub(crate) enum MenuEntry {
         label: &'static str,
         items: &'static [MenuEntry],
     },
+    /// Dynamic `Open With` slot in the File menu (#325). The descriptor is
+    /// static, but the submenu's applications depend on the resolved target
+    /// file, so [`crate::commands::build_menus`] expands this variant from
+    /// the cached discovery rows (and renders a direct picker item on
+    /// non-macOS). Empty rows leave the OS to gray the submenu out.
+    OpenWithMenu,
 }
 
 /// One top-level menu of the bar.
@@ -95,6 +101,9 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             SEP,
             cmd("Save", Command::Save),
             cmd("Save As…", Command::SaveAs),
+            SEP,
+            MenuEntry::OpenWithMenu,
+            cmd("Show in Finder", Command::ShowInFinder),
             SEP,
             cmd("Close Tab", Command::Close),
             cmd("Reopen Closed Tab", Command::ReopenClosedTab),
@@ -155,11 +164,14 @@ pub(crate) const fn menu_bar() -> &'static [MenuBarMenu] {
 }
 
 /// Iterate actionable items (including through submenus) in display order.
+/// The dynamic [`MenuEntry::OpenWithMenu`] slot is skipped: its contents are
+/// discovered applications, not declared `Command` leaves.
 pub(crate) fn items<'a>(entries: &'a [MenuEntry]) -> impl Iterator<Item = &'a MenuEntry> {
     entries.iter().flat_map(|entry| match entry {
         MenuEntry::Submenu { items: sub, .. } => {
             Box::new(items(sub)) as Box<dyn Iterator<Item = _>>
         }
+        MenuEntry::OpenWithMenu => Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>,
         _ => Box::new(std::iter::once(entry)),
     })
 }
@@ -211,6 +223,9 @@ mod tests {
     #[test]
     fn file_menu_matches_ticket_structure() {
         let file = menus().iter().find(|m| m.label == "File").expect("File");
+        // `Open With` is the dynamic slot (skipped by `labels`) and sits in
+        // its own grouped section between Save and Close, beside
+        // `Show in Finder`.
         assert_eq!(
             labels(file),
             vec![
@@ -220,18 +235,86 @@ mod tests {
                 "Open Folder…",
                 "Save",
                 "Save As…",
+                "Show in Finder",
                 "Close Tab",
                 "Reopen Closed Tab",
             ]
         );
-        // Separators group the flat entries so downstream Open With /
-        // Show in Finder slots can slot in later.
+        assert!(file.items.contains(&MenuEntry::OpenWithMenu));
+        // Separators group the flat entries, including the Open With /
+        // Show in Finder section.
         assert_eq!(
             file.items
                 .iter()
                 .filter(|e| matches!(e, MenuEntry::Separator))
                 .count(),
-            3
+            4
+        );
+    }
+
+    #[test]
+    fn open_with_section_sits_between_save_and_close() {
+        let file = menus().iter().find(|m| m.label == "File").expect("File");
+        let pos = |pred: &dyn Fn(&MenuEntry) -> bool| {
+            file.items
+                .iter()
+                .position(|e| pred(e))
+                .unwrap_or_else(|| panic!("File menu entry missing"))
+        };
+        let save = pos(&|e| {
+            matches!(
+                e,
+                MenuEntry::Item {
+                    command: Command::Save,
+                    ..
+                }
+            )
+        });
+        let save_as = pos(&|e| {
+            matches!(
+                e,
+                MenuEntry::Item {
+                    command: Command::SaveAs,
+                    ..
+                }
+            )
+        });
+        let open_with = pos(&|e| matches!(e, MenuEntry::OpenWithMenu));
+        let show = pos(&|e| {
+            matches!(
+                e,
+                MenuEntry::Item {
+                    command: Command::ShowInFinder,
+                    ..
+                }
+            )
+        });
+        let close = pos(&|e| {
+            matches!(
+                e,
+                MenuEntry::Item {
+                    command: Command::Close,
+                    ..
+                }
+            )
+        });
+        // The grouped section sits between Save and Close, in order.
+        assert!(save < save_as && save_as < open_with && open_with < show && show < close);
+        // The section is grouped off from Save and Close by separators.
+        assert!(matches!(file.items[open_with - 1], MenuEntry::Separator));
+        assert!(matches!(file.items[show + 1], MenuEntry::Separator));
+    }
+
+    #[test]
+    fn show_in_finder_has_its_live_key_equivalent_default() {
+        // ⌥⌘R is the default global binding for ShowInFinder, so GPUI
+        // renders the right-aligned equivalent live and Settings overrides
+        // replace it at re-install — no duplicate entry anywhere else.
+        assert!(
+            GLOBAL_SHORTCUTS
+                .iter()
+                .any(|&(k, c, _)| k == "cmd-alt-r" && c == Command::ShowInFinder),
+            "⌥⌘R must default-bind ShowInFinder"
         );
     }
 
