@@ -15,7 +15,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DismissEvent, Div,
     DragMoveEvent, ExternalPaths, Focusable as _, FontWeight, Hsla, Image, ImageFormat,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollStrategy,
-    Stateful, UniformListDecoration, Window, anchored, canvas, deferred, div, img, px,
+    Size, Stateful, UniformListDecoration, Window, anchored, canvas, deferred, div, img, px,
     uniform_list,
 };
 use gpui_component::{
@@ -31,7 +31,7 @@ use omni_core::explorer_menu::{
     ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
     build_explorer_menu_multi,
 };
-use omni_core::favorites::{NavMove, RowSection, next_selectable_index};
+use omni_core::favorites::RowSection;
 use omni_core::marquee::{marquee_drag_started, marquee_row_range};
 use omni_core::pane_menu::{MenuDescriptor, MenuEntry};
 use omni_core::row_click::{
@@ -42,10 +42,12 @@ use omni_core::secondary_click::{
     selection_transition as secondary_selection_transition,
 };
 
-/// An internal drag: the dragged path plus whether the drag *origin* was a
-/// Favorites-section row (#271). The flag is section-aware, not the derived
-/// star flag: a workspace row living inside an expanded favorited folder
-/// still drags as a workspace item and moves, never reorders.
+/// An internal drag: the dragged paths (the whole ordered selection when the
+/// dragged row belongs to it, #334; a single path otherwise) plus whether
+/// the drag *origin* was a Favorites-section row (#271). The flag is
+/// section-aware, not the derived star flag: a workspace row living inside
+/// an expanded favorited folder still drags as a workspace item and moves,
+/// never reorders.
 #[derive(Clone)]
 struct Drag(Vec<PathBuf>, bool);
 
@@ -60,11 +62,20 @@ fn drag_payload(row: &Path, ordered_selection: &[PathBuf]) -> Vec<PathBuf> {
 }
 impl Render for Drag {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut ghost = div()
-            .bg(cx.theme().popover)
-            .rounded_md()
-            .px_2()
-            .child(name(&self.0));
+        // #334: a multi-selection drag ghosts "<m> items" instead of one name.
+        let mut ghost =
+            div()
+                .bg(cx.theme().popover)
+                .rounded_md()
+                .px_2()
+                .child(if self.0.len() > 1 {
+                    format!("{} items", self.0.len())
+                } else {
+                    self.0
+                        .first()
+                        .map(|p| name(p))
+                        .unwrap_or_else(|| String::from("(empty)"))
+                });
         // ⌥-copy badge on the drag ghost (#295), shown live while Option is held.
         if window.modifiers().alt {
             ghost = ghost.child(
@@ -180,10 +191,9 @@ impl Files {
         }
         self.error = None;
         let folder = containing(&p);
-        // #275: on a directory tab, the Focus Location shortcut opens the
-        // unified in-place path bar instead of the old secondary input row.
-        // The sidebar tree keeps its reveal fallback below.
-        if cmd == Location && self.history.current().is_some() {
+        // #275, #277: the Focus Location shortcut opens the unified in-place
+        // path bar everywhere — directory tabs and the Explorer sidebar.
+        if cmd == Location {
             self.begin_path_edit(w, cx);
             return;
         }
@@ -191,10 +201,12 @@ impl Files {
             // #273: the Add Folder flow opens the dedicated dialog card in
             // the header region instead of the old inline input strip.
             Add => self.open_add_dialog(w, cx),
-            NewFile | NewFolder | Rename | Move | Location => {
+            // #275/#277: Location is handled by the early return above.
+            Location => {}
+            NewFile | NewFolder | Rename | Move => {
                 let value = match cmd {
                     Rename => name(&p),
-                    Location | Move => folder.display().to_string(),
+                    Move => folder.display().to_string(),
                     _ => String::new(),
                 };
                 if cmd == NewFolder
@@ -475,79 +487,135 @@ impl Files {
                 cx,
             )
         } else if !self.rows.is_empty() {
-            let index = self.index();
-            let i = index.unwrap_or(0);
-            let row = self.rows[i].clone();
-            // #239 fix: plain arrow/Home/End navigation steps over the
-            // selectable rows only, via the pure `next_selectable_index`
-            // helper — section headers are skipped and no empty header path
-            // can enter the selection.
-            let step = |from: Option<usize>, mv: NavMove| {
-                next_selectable_index(
-                    &|j: usize| !self.rows[j].section.is_header(),
-                    self.rows.len(),
-                    from,
-                    mv,
-                )
-                .unwrap_or(i)
+            // #229: the whole tree-navigation key matrix resolves through
+            // the pure omni-core transition model; this handler only
+            // executes the typed decision. Modifier discipline: plain
+            // Up/Down/Left/Right/Home/End/Enter (no ⌘/⌃/⌥) resolve to
+            // intents; ⌘Down is the sole modifier-bearing navigation key;
+            // every other combination stays unresolved so window-level
+            // pane-focus and pane-split arrow shortcuts propagate while
+            // the Explorer holds focus.
+            let tree = self.history.current().is_none();
+            let surface = if tree {
+                RowSurface::SidebarTree
+            } else {
+                RowSurface::DirectoryTab
             };
-            let next = match k.key.as_str() {
-                "down" if !k.modifiers.platform => step(index, NavMove::Down),
-                "up" => step(index, NavMove::Up),
-                "home" => step(None, NavMove::First),
-                "end" => step(None, NavMove::Last),
-                "left" if self.history.current().is_none() => {
-                    if self.expanded.remove(&row.path) {
+            let plain = !k.modifiers.platform && !k.modifiers.control && !k.modifiers.alt;
+            let key = match k.key.as_str() {
+                key if plain => match key {
+                    "up" => Some(omni_core::explorer_keyboard::NavKey::Up),
+                    "down" => Some(omni_core::explorer_keyboard::NavKey::Down),
+                    "left" => Some(omni_core::explorer_keyboard::NavKey::Left),
+                    "right" => Some(omni_core::explorer_keyboard::NavKey::Right),
+                    "home" => Some(omni_core::explorer_keyboard::NavKey::Home),
+                    "end" => Some(omni_core::explorer_keyboard::NavKey::End),
+                    "enter" => Some(omni_core::explorer_keyboard::NavKey::Enter),
+                    _ => None,
+                },
+                "down"
+                    if k.modifiers.platform
+                        && !k.modifiers.control
+                        && !k.modifiers.alt
+                        && !k.modifiers.shift =>
+                {
+                    Some(omni_core::explorer_keyboard::NavKey::CommandDown)
+                }
+                _ => None,
+            };
+            let Some(key) = key else {
+                return;
+            };
+            let nav_rows: Vec<omni_core::explorer_keyboard::NavRow> = self
+                .rows
+                .iter()
+                .map(|r| omni_core::explorer_keyboard::NavRow {
+                    path: r.path.clone(),
+                    folder: r.folder,
+                    depth: r.depth,
+                    selectable: !r.section.is_header(),
+                })
+                .collect();
+            let decision = {
+                let expanded = |p: &Path| self.expanded.contains(p);
+                omni_core::explorer_keyboard::nav_decision(
+                    surface,
+                    key,
+                    &nav_rows,
+                    self.index(),
+                    &expanded,
+                )
+            };
+            use omni_core::explorer_keyboard::NavDecision;
+            match decision {
+                NavDecision::Unhandled => return,
+                NavDecision::Select { index, preview } => {
+                    self.selected = Some(self.rows[index].path.clone());
+                    self.selected_section = self.rows[index].section;
+                    // #327/#329: plain arrows collapse the selection back
+                    // to one row on both surfaces.
+                    let selectable = super::listing::selectable_paths(&self.rows);
+                    self.selection
+                        .select_single(&self.rows[index].path, &selectable);
+                    // #229: minimal scroll — steps nudge the new row in at
+                    // the near edge instead of center-jumping on every key;
+                    // Home/End jumps still center.
+                    let strategy = match key {
+                        omni_core::explorer_keyboard::NavKey::Down
+                        | omni_core::explorer_keyboard::NavKey::Right => ScrollStrategy::Bottom,
+                        omni_core::explorer_keyboard::NavKey::Up
+                        | omni_core::explorer_keyboard::NavKey::Left => ScrollStrategy::Top,
+                        _ => ScrollStrategy::Center,
+                    };
+                    self.scroll.scroll_to_item(index, strategy);
+                    // #229: instant preview on file steps rides #228's
+                    // non-focus-stealing seam; folder steps stay select-only.
+                    if let Some(p) = preview {
+                        cx.emit(FileEvent::SidebarPreview(p));
+                    }
+                    cx.notify();
+                }
+                NavDecision::Expand(p) => {
+                    // Reads only this folder through the per-directory
+                    // listing cache (refresh's cached load).
+                    if self.expanded.insert(p) {
+                        self.refresh(cx);
+                    }
+                }
+                NavDecision::Collapse(p) => {
+                    // Zero reads: prune the cache entry while removing.
+                    if self.expanded.remove(&p) {
                         if let Ok(mut cache) = self.cache.lock() {
-                            cache.remove(&row.path);
+                            cache.remove(&p);
                         }
                         self.refresh(cx);
-                        i
-                    } else {
-                        self.rows[..i]
-                            .iter()
-                            .rposition(|r| r.depth < row.depth)
-                            .unwrap_or(i)
                     }
                 }
-                "right" if row.folder && self.history.current().is_none() => {
-                    if self.expanded.insert(row.path) {
-                        self.refresh(cx);
-                        i
-                    } else if self.rows.get(i + 1).is_some_and(|r| r.depth > row.depth) {
-                        i + 1
+                NavDecision::OpenFile(p) => {
+                    // Enter/⌘Down on a file: permanent open-and-focus.
+                    // #228: the sidebar goes through the non-focus-stealing
+                    // seam.
+                    if tree {
+                        cx.emit(FileEvent::SidebarOpen(p))
                     } else {
-                        i
-                    }
-                }
-                "enter" | "down" | "right" => {
-                    if row.folder && self.history.current().is_some() {
-                        self.navigate(row.path, cx)
-                    } else if row.folder && self.history.current().is_none() {
-                        // #229/#260: Return on a selected sidebar-tree folder
-                        // toggles its expansion state only; it does not open a
-                        // tab (⌘Return via ⌘Down still navigates, above).
-                        self.toggle(row.path, cx)
-                    } else if self.history.current().is_none() {
-                        // #228: sidebar Enter opens permanently through the
-                        // non-focus-stealing seam.
-                        cx.emit(FileEvent::SidebarOpen(row.path.clone()))
-                    } else {
-                        cx.emit(FileEvent::Open(row.path, false))
+                        cx.emit(FileEvent::Open(p, false))
                     }
                     cx.stop_propagation();
                     return;
                 }
-                _ => return,
-            };
-            self.selected = Some(self.rows[next].path.clone());
-            // #327/#329: plain arrows collapse the selection back to one
-            // row on both surfaces.
-            let selectable = super::listing::selectable_paths(&self.rows);
-            self.selection
-                .select_single(&self.rows[next].path, &selectable);
-            self.scroll.scroll_to_item(next, ScrollStrategy::Center);
-            cx.notify();
+                NavDecision::ToggleFolder(p) => self.toggle(p, cx),
+                NavDecision::OpenFolder(p) => {
+                    // ⌘Down on a folder keeps opening it in a directory
+                    // tab; directory-tab Enter drills in.
+                    if tree {
+                        cx.emit(FileEvent::Navigate(p));
+                    } else {
+                        self.navigate(p, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+            }
         } else {
             return;
         }
@@ -1745,7 +1813,7 @@ impl Files {
     /// flips the drag into a copy batch.
     fn drag_drop(
         &mut self,
-        source: PathBuf,
+        sources: Vec<PathBuf>,
         dest: PathBuf,
         source_is_favorite: bool,
         target_is_favorite: bool,
@@ -1756,11 +1824,27 @@ impl Files {
         if self.cancel_drag(cx) {
             return;
         }
-        if source_is_favorite && target_is_favorite {
-            self.reorder_favorites(&source, &dest, cx);
+        if let [source] = sources.as_slice() {
+            let source = source.clone();
+            if source_is_favorite && target_is_favorite {
+                self.reorder_favorites(&source, &dest, cx);
+                return;
+            }
+            if !target_is_folder {
+                return;
+            }
+            self.transfer(
+                source,
+                dest,
+                true,
+                source_is_favorite,
+                target_is_favorite,
+                alt,
+                cx,
+            );
             return;
         }
-        if !target_is_folder {
+        if !target_is_folder || sources.is_empty() {
             return;
         }
         self.transfer_many(sources, dest, !alt, cx)
@@ -2079,18 +2163,87 @@ impl Files {
             }
             bar = bar.child(crumbs);
         } else {
-            bar = bar
-                .child(
+            // #277: the sidebar's primary root-header slot shows the active
+            // root as a width-adaptive clickable breadcrumb (no `Path`
+            // label, no input, no Go). Editing mode swaps the breadcrumb in
+            // place for the `Path` label beside the shared input — same
+            // elements as a directory tab, no duplicate location row.
+            let root = self.sidebar_active_root();
+            if self.path_edit.is_some() {
+                bar = bar.child(
                     div()
+                        .flex()
                         .flex_1()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Explorer"),
-                )
-                .child(
-                    button(3, "＋".into(), Add, current.clone())
-                        .tooltip(tooltip(tip("New Folder", "New Folder"))),
+                        .min_w_0()
+                        .items_center()
+                        .overflow_hidden()
+                        .child("Path")
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.path_input).small()),
+                        ),
                 );
+            } else {
+                let mut crumbs = div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .overflow_hidden()
+                    .font_weight(FontWeight::SEMIBOLD);
+                // Narrow sidebars show fewer segments; long names truncate.
+                let count = if self.width > px(550.) { 5 } else { 2 };
+                let line = omni_core::path_bar::derive_breadcrumbs(&root, count, CRUMB_MAX_CHARS);
+                if line.elided_leading {
+                    crumbs = crumbs.child(div().text_color(cx.theme().muted_foreground).child("…"));
+                }
+                let leaf = line.segments.len().saturating_sub(1);
+                for (i, segment) in line.segments.iter().enumerate() {
+                    if i > 0 {
+                        crumbs =
+                            crumbs.child(div().text_color(cx.theme().muted_foreground).child("›"));
+                    }
+                    let path = segment.path.clone();
+                    crumbs = crumbs.child(
+                        div()
+                            .id(("sidebar-crumb", i))
+                            .truncate()
+                            .px_1()
+                            .rounded_sm()
+                            .hover(move |s| s.bg(hover))
+                            .child(segment.name.clone())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if i == leaf {
+                                    // The active segment reveals the editor.
+                                    this.begin_path_edit(w, cx)
+                                } else {
+                                    // An ancestor reveals or adds that
+                                    // ancestor directory in the sidebar.
+                                    this.reveal(path.clone(), cx)
+                                }
+                            })),
+                    );
+                }
+                // Trailing empty space in the bar also reveals the editor.
+                crumbs = crumbs.child(
+                    div()
+                        .id("sidebar-crumb-spacer")
+                        .flex_1()
+                        .h_full()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                this.begin_path_edit(w, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+                bar = bar.child(crumbs);
+            }
+            bar = bar.child(creation);
         }
         // #302: the hidden-files tooltip is state-dependent — the click
         // action it describes, not the current visibility.
