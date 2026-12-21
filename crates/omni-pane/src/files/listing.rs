@@ -568,6 +568,56 @@ mod sniff_tests {
         assert_eq!(rows["broken"], "File");
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn cache_invalidate_re_sniffs_modified_extensionless_file() {
+        let dir = scratch("resniff");
+        let file = dir.join("notes"); // extensionless
+        std::fs::write(&file, b"").unwrap();
+        let mut cache = ListingCache::default();
+        // Directory-tab mode (Some(dir)) lists with details, so extensionless
+        // rows are content-sniffed.
+        let list = cache.load(
+            &[],
+            &[dir.clone()],
+            Some(dir.as_path()),
+            &HashSet::new(),
+            true,
+            false,
+            &FsDirSource,
+        );
+        let row = list
+            .rows
+            .iter()
+            .find(|r| r.section == RowSection::Entry && !r.folder)
+            .unwrap();
+        assert_eq!(name(&row.path), "notes");
+        assert_eq!(row.kind, "File");
+
+        // A stale cached row must not survive a content change: invalidation
+        // forces the reload to re-sniff, flipping the empty file to text.
+        cache.invalidate(&dir);
+        std::fs::write(&file, "hello world\n").unwrap();
+        let list = cache.load(
+            &[],
+            &[dir.clone()],
+            Some(dir.as_path()),
+            &HashSet::new(),
+            true,
+            false,
+            &FsDirSource,
+        );
+        let row = list
+            .rows
+            .iter()
+            .find(|r| r.section == RowSection::Entry && !r.folder)
+            .unwrap();
+        assert_eq!(row.kind, "Text");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn directory_counts_derive_from_visible_rows_without_io() {
     let row = |p: &str, section: RowSection, missing: bool| Row {
         path: PathBuf::from(p),

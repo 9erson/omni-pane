@@ -1874,6 +1874,59 @@ mod tests {
     }
 
     // #262 directory-tab content sniffing.
+    /// Hand-built minimal CFB (OLE2) container whose root entry carries the
+    /// Excel workbook CLSID — the smallest byte sequence infer classifies as
+    /// `application/vnd.ms-excel`.
+    fn minimal_ole2_xls_head() -> Vec<u8> {
+        let mut v = vec![0u8; 512];
+        v[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        v[24..26].copy_from_slice(&0x003Eu16.to_le_bytes()); // minor version
+        v[26..28].copy_from_slice(&0x0003u16.to_le_bytes()); // v3, 512-byte sectors
+        v[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes()); // little-endian
+        v[30..32].copy_from_slice(&9u16.to_le_bytes()); // sector shift
+        v[32..34].copy_from_slice(&6u16.to_le_bytes()); // mini sector shift
+        v[44..48].copy_from_slice(&1u32.to_le_bytes()); // one FAT sector
+        v[48..52].copy_from_slice(&1u32.to_le_bytes()); // directory at sector 1
+        v[56..60].copy_from_slice(&4096u32.to_le_bytes()); // mini stream cutoff
+        v[60..64].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes()); // no mini FAT
+        v[64..68].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes()); // no DIFAT chain
+        v[68..72].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes()); // DIFAT chain ends here
+        v[72..76].copy_from_slice(&0u32.to_le_bytes()); // zero DIFAT sectors
+        // DIFAT: FAT sector at 0, remaining entries FREE_SECT.
+        v[76..80].copy_from_slice(&0u32.to_le_bytes());
+        for cell in v[80..512].chunks_mut(4) {
+            cell.copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+        }
+        // FAT sector: FAT[0]=FATSECT, FAT[1]=ENDOFCHAIN (directory), rest free.
+        let mut fat = vec![0u8; 512];
+        for (i, cell) in [0xFFFFFFFDu32, 0xFFFFFFFE].iter().enumerate() {
+            fat[i * 4..i * 4 + 4].copy_from_slice(&cell.to_le_bytes());
+        }
+        for cell in fat[8..].chunks_mut(4) {
+            cell.copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+        }
+        v.extend_from_slice(&fat);
+        // Directory sector: Root Entry with the Excel CLSID, then empty slots.
+        let mut dir = vec![0u8; 512];
+        let name: Vec<u8> = "Root Entry"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        dir[0..name.len()].copy_from_slice(&name);
+        dir[64..66].copy_from_slice(&(name.len() as u16 + 2).to_le_bytes());
+        dir[66] = 5; // root storage entry
+        dir[67] = 1; // black
+        for cell in dir[68..80].chunks_mut(4) {
+            cell.copy_from_slice(&0xFFFFFFFFu32.to_le_bytes()); // no siblings/child
+        }
+        dir[80..96].copy_from_slice(&[
+            0x10, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ]);
+        v.extend_from_slice(&dir);
+        v
+    }
+
     fn padded(head: &[u8]) -> Vec<u8> {
         let mut v = head.to_vec();
         v.resize(300, b'A');
@@ -1882,6 +1935,8 @@ mod tests {
 
     #[test]
     fn sniff_magic_labels_match_deterministic_precedence() {
+        const M4A_HEAD: &[u8] = b"\x00\x00\x00\x20ftypM4A\x00\x00\x00\x00M4A mp42";
+        const AAC_ADTS_HEAD: &[u8] = b"\xFF\xF1\x50\x80\x00\x1F";
         let mach = {
             let mut v = vec![0xce, 0xfa, 0xed, 0xfe];
             v.extend_from_slice(b"rest");
@@ -1906,6 +1961,10 @@ mod tests {
         let elf = padded(b"\x7fELF\x02\x01\x01\x00rest");
         let xlsx = xlsx_head();
         let docx = docx_head();
+        let ole2_xls = minimal_ole2_xls_head();
+        // AIFF matches `audio/x-aiff`, which no specific label covers, so it
+        // exercises the generic `audio/*` fallback label.
+        let aiff = padded(b"FORM\x00\x00\x10\x00AIFF");
         let cases: &[(&[u8], &str)] = &[
             (b"%PDF-1.7\n1 0 obj\n", "PDF"),
             (PNG_HEAD, "PNG"),
@@ -1930,6 +1989,10 @@ mod tests {
             (&mp3, "MP3"),
             (&wav, "WAV"),
             (&flac, "FLAC"),
+            (M4A_HEAD, "M4A"),
+            (AAC_ADTS_HEAD, "AAC"),
+            (&ole2_xls, "XLS"),
+            (&aiff, "Audio"),
             (&webm, "Video"),
         ];
         for (bytes, expected) in cases {
@@ -1987,6 +2050,24 @@ mod tests {
         assert_eq!(sniff_file_kind(&broken), "File");
         // Missing path returns the fallback.
         assert_eq!(sniff_file_kind(&dir.join("nope")), "File");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sniff_file_kind_returns_fallback_for_fifo() {
+        let dir = std::env::temp_dir().join(format!("omni-sniff-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // The `meta.is_file()` gate must reject the FIFO without opening it
+        // (opening would block forever waiting for a writer).
+        assert_eq!(sniff_file_kind(&fifo), "File");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
