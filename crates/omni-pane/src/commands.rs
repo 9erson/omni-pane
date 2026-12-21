@@ -75,6 +75,8 @@ pub(super) enum Command {
     Palette,
     FindFile,
     Settings,
+    /// Read-only Keyboard Shortcuts cheatsheet overlay (⌘/).
+    Shortcuts,
     FindAcrossRoots,
     OpenFile,
     OpenFolder,
@@ -134,6 +136,11 @@ pub(super) enum Overlay {
     Settings {
         search: Entity<InputState>,
         bindings: Vec<Entity<InputState>>,
+    },
+    /// Keyboard Shortcuts cheatsheet with its focused filter field. The sheet
+    /// itself is rebuilt each render from the registry + Settings overrides.
+    Shortcuts {
+        filter: Entity<InputState>,
     },
     FindRoots(crate::find_roots::FindRootsPanel),
 }
@@ -529,15 +536,15 @@ impl Workspace {
                 }
             }
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
-            Command::Palette | Command::FindFile | Command::Settings => {
+            Command::Palette | Command::FindFile | Command::Settings | Command::Shortcuts => {
                 // Preserve which Explorer surface (sidebar or directory tab)
                 // holds focus when the palette opens: palette execution moves
                 // focus to the palette input, and Copy Path must still
                 // resolve the Explorer-focused selection.
-                if !matches!(cmd, Command::Settings) {
+                if matches!(cmd, Command::Palette | Command::FindFile) {
                     self.palette_files_focus = self.focused_files(w, cx);
                 }
-                self.overlay = Some(if !matches!(cmd, Command::Settings) {
+                self.overlay = Some(if matches!(cmd, Command::Palette | Command::FindFile) {
                     let input = cx.new(|cx| {
                         let mut field =
                             InputState::new(w, cx).placeholder("Commands, @ tabs, / files, : line");
@@ -598,7 +605,7 @@ impl Workspace {
                         // of the Explorer-root walk.
                         files: crate::palette::files_candidates(self.state.recents(), &[]),
                     }
-                } else {
+                } else if matches!(cmd, Command::Settings) {
                     let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search settings"));
                     cx.subscribe_in(&search, w, |_, _, _: &InputEvent, _, cx| cx.notify())
                         .detach();
@@ -623,6 +630,13 @@ impl Workspace {
                         .collect();
                     search.update(cx, |field, cx| field.focus(w, cx));
                     Overlay::Settings { search, bindings }
+                } else {
+                    let filter =
+                        cx.new(|cx| InputState::new(w, cx).placeholder("Filter shortcuts"));
+                    cx.subscribe_in(&filter, w, |_, _, _: &InputEvent, _, cx| cx.notify())
+                        .detach();
+                    filter.update(cx, |field, cx| field.focus(w, cx));
+                    Overlay::Shortcuts { filter }
                 });
                 self.ensure_visible(w, cx);
                 cx.notify();
@@ -946,6 +960,7 @@ impl Workspace {
         let label = match overlay {
             Overlay::Palette { .. } => "Commands",
             Overlay::Settings { .. } => "Settings",
+            Overlay::Shortcuts { .. } => "Keyboard Shortcuts",
             Overlay::FindRoots { .. } => "Find & Replace Across Roots",
         };
         div()
@@ -978,6 +993,11 @@ impl Workspace {
                     )
                     .when(matches!(overlay, Overlay::Settings { .. }), |el| {
                         el.child(crate::settings_panel::render_overlay_settings(
+                            self, overlay, w, cx,
+                        ))
+                    })
+                    .when(matches!(overlay, Overlay::Shortcuts { .. }), |el| {
+                        el.child(crate::shortcuts_sheet::render_overlay_shortcuts(
                             self, overlay, w, cx,
                         ))
                     })

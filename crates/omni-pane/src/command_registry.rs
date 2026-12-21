@@ -181,6 +181,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec("Toggle Inspector", Command::Inspector, CommandScope::Always),
     spec("Settings", Command::Settings, CommandScope::Always),
+    spec(
+        "Keyboard Shortcuts",
+        Command::Shortcuts,
+        CommandScope::Always,
+    ),
     spec("Open File", Command::OpenFile, CommandScope::Always),
     spec(
         "Find Workspace File",
@@ -462,6 +467,7 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("cmd-s", Command::Save, false),
     ("cmd-o", Command::OpenFile, false),
     ("cmd-,", Command::Settings, false),
+    ("cmd-/", Command::Shortcuts, false),
 ];
 
 /// Viewer key-context bindings: `(key, command, context)`.

@@ -32,6 +32,7 @@ mod palette;
 mod pane_menu;
 mod pdf;
 mod settings_panel;
+mod shortcuts_sheet;
 #[cfg(test)]
 mod tab_dispatch_test;
 #[cfg(test)]
