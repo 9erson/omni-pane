@@ -22,6 +22,9 @@ use gpui_component::{
     input::Input,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
 };
+use omni_core::directory_columns::{
+    DirectoryColumn, DirectoryColumnLayout, HORIZONTAL_CHROME, ResolvedColumns,
+};
 use omni_core::favorites::RowSection;
 use omni_core::row_click::{
     ClickPhase, RowClickOutcome, RowKind, RowModifiers, RowSurface, row_click_outcome,
@@ -728,23 +731,39 @@ impl Files {
         kind: String,
         cx: &App,
     ) -> Stateful<Div> {
-        let col = |n, text| {
-            div()
-                .w(px(n))
+        // #225: header and rows share one pure layout model — widths,
+        // alignment, padding and width-gating all come from omni-core.
+        let resolved = resolved_columns(f32::from(self.width));
+        let cell = |col: &omni_core::directory_columns::ResolvedColumn, text: String, cx: &App| {
+            let cell = div()
+                .w(px(col.width))
                 .flex_shrink_0()
+                .px_1()
+                .truncate()
                 .text_size(px(12.))
                 .text_color(cx.theme().muted_foreground)
-                .child(text)
+                .child(text);
+            match col.alignment {
+                omni_core::directory_columns::ColumnAlignment::Left => cell,
+                omni_core::directory_columns::ColumnAlignment::Center => cell.text_center(),
+                omni_core::directory_columns::ColumnAlignment::Right => cell.text_right(),
+            }
         };
-        let (show_date, show_size, show_kind) = visible_columns(f32::from(self.width));
-        if show_date {
-            line = line.child(col(138., date))
+        let find = |column| {
+            resolved
+                .visible
+                .iter()
+                .find(|c| c.column == column)
+                .copied()
+        };
+        if let Some(col) = find(DirectoryColumn::DateModified) {
+            line = line.child(cell(&col, date, cx))
         }
-        if show_size {
-            line = line.child(col(76., size).text_right())
+        if let Some(col) = find(DirectoryColumn::Size) {
+            line = line.child(cell(&col, size, cx))
         }
-        if show_kind {
-            line = line.child(col(72., kind))
+        if let Some(col) = find(DirectoryColumn::Kind) {
+            line = line.child(cell(&col, kind, cx))
         }
         line
     }
@@ -1101,10 +1120,11 @@ impl Render for Files {
     }
 }
 
-/// Width-gated column visibility for directory tabs:
-/// `(show_date, show_size, show_kind)`.
-fn visible_columns(width: f32) -> (bool, bool, bool) {
-    (width > 470.0, width > 280.0, width > 560.0)
+/// #225: resolve the shared directory column layout for one pane width.
+/// Ephemeral per render; preferred widths stay in omni-core defaults and
+/// are never persisted or mutated by gating.
+fn resolved_columns(width: f32) -> ResolvedColumns {
+    DirectoryColumnLayout::default().resolve(width, HORIZONTAL_CHROME)
 }
 
 /// Encode a resolved RGBA bitmap into PNG bytes for GPUI conversion.
@@ -1137,11 +1157,27 @@ mod tests {
     }
 
     #[test]
-    fn visible_columns_gates_by_width() {
-        assert_eq!(visible_columns(240.0), (false, false, false));
-        assert_eq!(visible_columns(320.0), (false, true, false));
-        assert_eq!(visible_columns(500.0), (true, true, false));
-        assert_eq!(visible_columns(600.0), (true, true, true));
+    fn resolved_columns_gates_by_width() {
+        use omni_core::directory_columns::DirectoryColumn as DC;
+        // Size needs 120 + 88 + 16 = 224 usable; 200 is too narrow.
+        let r = resolved_columns(200.0);
+        assert!(
+            !r.is_visible(DC::Size) && !r.is_visible(DC::DateModified) && !r.is_visible(DC::Kind)
+        );
+        // At 320 usable (304) fits Size + Kind but not Date Modified: gating
+        // considers columns in show priority (Size, Date, Kind), skipping
+        // ones that don't fit without blocking lower-priority fits.
+        let r = resolved_columns(320.0);
+        assert!(
+            r.is_visible(DC::Size) && !r.is_visible(DC::DateModified) && r.is_visible(DC::Kind)
+        );
+        // Kind needs 120 + 88 + 148 + 84 + 16 = 456; 440 falls short.
+        let r = resolved_columns(440.0);
+        assert!(
+            r.is_visible(DC::Size) && r.is_visible(DC::DateModified) && !r.is_visible(DC::Kind)
+        );
+        let r = resolved_columns(700.0);
+        assert!(r.is_visible(DC::Size) && r.is_visible(DC::DateModified) && r.is_visible(DC::Kind));
     }
 
     #[test]

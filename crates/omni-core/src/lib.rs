@@ -7,6 +7,7 @@ pub mod copy_path;
 pub mod csv;
 pub mod dir_history;
 pub mod dir_history_menu;
+pub mod directory_columns;
 pub mod explorer_state;
 pub mod favorites;
 pub mod json;
