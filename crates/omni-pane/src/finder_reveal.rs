@@ -1,0 +1,131 @@
+//! Finder reveal for `Show in Finder` (#322).
+//!
+//! Pure, GPUI-free target filtering and toast wording live here so they
+//! stay testable without GPUI; the platform handoff itself activates the
+//! workspace multi-URL file-viewer API on macOS so single and multi
+//! selections reveal together in one Finder window, falling back to
+//! `open -R` when URL construction fails (or as the only path elsewhere).
+//! Failure is reported, never silent: dispatch shows a transient toast.
+
+use std::path::{Path, PathBuf};
+
+use crate::file_target::FileTarget;
+
+/// Keep only the resolved targets that still exist on disk, in resolution
+/// order. A missing target (deleted or moved since resolution) is dropped
+/// rather than failing the whole reveal.
+pub(crate) fn existing_reveal_paths(targets: &[FileTarget]) -> Vec<PathBuf> {
+    targets
+        .iter()
+        .filter(|t| t.exists)
+        .map(|t| t.path.clone())
+        .collect()
+}
+
+/// Reveal the existing targets in Finder with items highlighted. Returns
+/// `false` when nothing could be revealed (no target exists, or the
+/// handoff failed) so dispatch can show the failure toast.
+pub(crate) fn reveal_in_finder(targets: &[FileTarget]) -> bool {
+    let paths = existing_reveal_paths(targets);
+    if paths.is_empty() {
+        return false;
+    }
+    reveal_paths(&paths.iter().map(|p| p.as_path()).collect::<Vec<_>>())
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_paths(paths: &[&Path]) -> bool {
+    use objc2::AnyThread as _;
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSArray, NSURL};
+
+    if let Some(urls) = paths
+        .iter()
+        .map(|p| NSURL::from_file_path(p))
+        .collect::<Option<Vec<Retained<NSURL>>>>()
+    {
+        let array = NSArray::from_retained_slice(&urls);
+        unsafe { NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&array) };
+        return true;
+    }
+    // Non-UTF-8 or otherwise unrepresentable path: `open -R` fallback.
+    reveal_via_open(paths)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn reveal_paths(paths: &[&Path]) -> bool {
+    reveal_via_open(paths)
+}
+
+/// Reveal with the `open -R` CLI: the documented fallback when the
+/// workspace activation API is unavailable.
+fn reveal_via_open(paths: &[&Path]) -> bool {
+    std::process::Command::new("open")
+        .arg("-R")
+        .args(paths)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Toast for a failed reveal: concise, count-aware, never silent.
+pub(crate) fn reveal_failure_message(count: usize) -> String {
+    match count {
+        1 => "Couldn't reveal item in Finder".to_string(),
+        n => format!("Couldn't reveal {n} items in Finder"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("omni-finder-reveal-{}-{name}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        path
+    }
+
+    fn target(path: PathBuf, exists: bool) -> FileTarget {
+        FileTarget {
+            path,
+            folder: false,
+            exists,
+        }
+    }
+
+    #[test]
+    fn only_existing_targets_survive_filtering_in_order() {
+        let real = file("kept.txt");
+        let missing = PathBuf::from("/definitely/missing");
+        let filtered = existing_reveal_paths(&[
+            target(missing.clone(), false),
+            target(real.clone(), true),
+            target(PathBuf::from("/also/missing"), false),
+        ]);
+        assert_eq!(filtered, vec![real]);
+    }
+
+    #[test]
+    fn empty_or_all_missing_targets_do_not_reveal() {
+        let missing = [target(PathBuf::from("/gone"), false)];
+        assert!(!reveal_in_finder(&[]));
+        assert!(!reveal_in_finder(&missing));
+    }
+
+    #[test]
+    fn existing_targets_reveal() {
+        let real = file("reveal.txt");
+        assert!(reveal_in_finder(&[target(real, true)]));
+    }
+
+    #[test]
+    fn failure_message_is_count_aware() {
+        assert_eq!(reveal_failure_message(1), "Couldn't reveal item in Finder");
+        assert_eq!(
+            reveal_failure_message(3),
+            "Couldn't reveal 3 items in Finder"
+        );
+    }
+}

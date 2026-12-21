@@ -2,6 +2,7 @@
 //! (typed with [`omni_core::ViewerKind`]), shared key-context constants,
 //! global default shortcuts, and viewer context bindings.
 
+use crate::browser::BrowserCommand;
 use crate::commands::Command;
 use crate::viewer_commands::{
     AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
@@ -9,6 +10,9 @@ use crate::viewer_commands::{
 use omni_core::{MediaState, Resource, Tab, ViewerKind};
 use std::path::Path;
 
+/// #218: browser tab surface. Attached only by the Browser view, so its
+/// bindings never shadow editors, directory tabs or other viewers.
+pub(crate) const KEY_CTX_BROWSER: &str = "Browser";
 pub(crate) const KEY_CTX_IMAGE: &str = "ImageViewer";
 pub(crate) const KEY_CTX_PDF: &str = "PdfViewer";
 pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
@@ -19,6 +23,8 @@ pub(crate) const KEY_CTX_FIND_ROOTS: &str = "FindRoots";
 pub(crate) const KEY_CTX_FILES: &str = "Files";
 
 pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
+/// Inline HUD-pill edit inputs (zoom % / page jump) inside the PDF viewer.
+pub(crate) const KEY_CTX_PDF_EDIT_INPUT: &str = "PdfHudEdit";
 pub(crate) const KEY_CTX_PDF_SEARCH_INPUT: &str = "PdfSearch > Input";
 pub(crate) const KEY_CTX_SHEET_NON_INPUT: &str = "SheetViewer && !Input";
 pub(crate) const KEY_CTX_AUDIO_NON_INPUT: &str = "AudioViewer && !Input";
@@ -33,10 +39,26 @@ pub(crate) enum CommandScope {
     JsonEditor,
     /// File-backed JSON actions (Show JSON Tree): path-derived only.
     JsonFile,
+    /// Run Python Script: file-backed `.py` documents only (`.pyi` stubs
+    /// and unsaved scratchpads excluded).
+    PythonEditor,
     MarkdownPreview,
     MarkdownSource,
     /// Explorer commands gated on explorer visibility and a current selection.
     ExplorerSelection,
+    /// Copy Path / Copy POSIX Path: a copyable path target exists — the
+    /// active tab exposes a filesystem path, or a visible Explorer holds a
+    /// selection. Target resolution decides what actually copies.
+    CopyPathTarget,
+    /// Unified external handoffs (#321): a resolved handoff target exists
+    /// on disk — file or folder. Evaluated from `resolve_file_targets`.
+    FileOrFolderTarget,
+    /// `Open With…` only (#332/#336): at least one resolved target exists
+    /// and every one is an existing regular file — never a folder or a
+    /// missing item, so no partial launch.
+    FileTarget,
+    /// Browser navigation verbs (#218): the active tab is a browser tab.
+    Browser,
     Viewer(ViewerKind),
 }
 
@@ -63,6 +85,9 @@ const fn audio(c: AudioCommand) -> Command {
 const fn doc(c: DocCommand) -> Command {
     Command::Viewer(ViewerCommand::Doc(c))
 }
+const fn bnav(c: BrowserCommand) -> Command {
+    Command::BrowserNav(c)
+}
 
 const fn spec(label: &'static str, command: Command, scope: CommandScope) -> CommandSpec {
     CommandSpec {
@@ -83,6 +108,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec("Save As", Command::SaveAs, CommandScope::Editor),
     spec("New Terminal", Command::Terminal, CommandScope::Always),
     spec("New Browser", Command::Browser, CommandScope::Always),
+    spec(
+        "Browser Back",
+        bnav(BrowserCommand::Back),
+        CommandScope::Browser,
+    ),
+    spec(
+        "Browser Forward",
+        bnav(BrowserCommand::Forward),
+        CommandScope::Browser,
+    ),
+    spec(
+        "Browser Reload",
+        bnav(BrowserCommand::Reload),
+        CommandScope::Browser,
+    ),
+    spec(
+        "Focus Address Bar",
+        bnav(BrowserCommand::FocusAddressBar),
+        CommandScope::Browser,
+    ),
     spec("Split Right", Command::SplitRight, CommandScope::Always),
     spec("Split Down", Command::SplitDown, CommandScope::Always),
     spec("Split Left", Command::SplitLeft, CommandScope::Always),
@@ -162,12 +207,44 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec("Zen Mode", Command::Zen, CommandScope::Always),
     spec("Toggle Explorer", Command::Explorer, CommandScope::Always),
     spec(
+        "Focus Explorer",
+        Command::FocusExplorer,
+        CommandScope::Always,
+    ),
+    spec(
         "Delete File",
         Command::DeleteFile,
         CommandScope::ExplorerSelection,
     ),
+    spec(
+        "Duplicate",
+        Command::Duplicate,
+        CommandScope::ExplorerSelection,
+    ),
+    spec(
+        "Get Info",
+        Command::GetInfo,
+        CommandScope::ExplorerSelection,
+    ),
+    spec("Copy Path", Command::CopyPath, CommandScope::CopyPathTarget),
+    spec(
+        "Copy POSIX Path",
+        Command::CopyPosixPath,
+        CommandScope::CopyPathTarget,
+    ),
+    spec(
+        "Show in Finder",
+        Command::ShowInFinder,
+        CommandScope::FileOrFolderTarget,
+    ),
+    spec("Open With…", Command::OpenWith, CommandScope::FileTarget),
     spec("Toggle Inspector", Command::Inspector, CommandScope::Always),
     spec("Settings", Command::Settings, CommandScope::Always),
+    spec(
+        "Keyboard Shortcuts",
+        Command::Shortcuts,
+        CommandScope::Always,
+    ),
     spec("Open File", Command::OpenFile, CommandScope::Always),
     spec(
         "Find Workspace File",
@@ -222,6 +299,36 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Convert to PNG",
+        img(ImageViewCommand::ConvertToPng),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Convert to JPEG",
+        img(ImageViewCommand::ConvertToJpeg),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Convert to WebP",
+        img(ImageViewCommand::ConvertToWebP),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Resize 50%",
+        img(ImageViewCommand::Resize50),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Resize 25%",
+        img(ImageViewCommand::Resize25),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Compress",
+        img(ImageViewCommand::Compress),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Next Page",
         pdf(PdfCommand::NextPage),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -229,6 +336,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Previous Page",
         pdf(PdfCommand::PreviousPage),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Fit Page",
+        pdf(PdfCommand::ZoomFitPage),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
@@ -244,6 +356,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Find Previous Match",
         pdf(PdfCommand::FindPrevious),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Export Current Page as PNG",
+        pdf(PdfCommand::ExportCurrentPageAsPng),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Export All Pages as PNG",
+        pdf(PdfCommand::ExportAllPagesAsPng),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Open in Preview",
+        pdf(PdfCommand::OpenInPreview),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Copy Selection",
+        pdf(PdfCommand::CopySelection),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
@@ -289,6 +421,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Actual Size (100%)",
         doc(DocCommand::ZoomActual),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Edit / Preview Word Document",
+        doc(DocCommand::ToggleEdit),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Save Word Document",
+        doc(DocCommand::SaveEdits),
         CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
@@ -343,6 +485,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::PreviewMarkdown,
         CommandScope::MarkdownSource,
     ),
+    spec(
+        "Run Python Script",
+        Command::RunPythonScript,
+        CommandScope::PythonEditor,
+    ),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
@@ -376,7 +523,12 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("ctrl-alt-right", Command::FocusNextPane, true),
     ("ctrl-alt-left", Command::FocusPreviousPane, true),
     ("cmd-b", Command::Explorer, false),
+    ("cmd-alt-c", Command::CopyPath, false),
+    ("cmd-alt-shift-c", Command::CopyPosixPath, false),
     ("cmd-alt-b", Command::Inspector, false),
+    // #321: Show in Finder's single binding — global only, never in a
+    // context table or Explorer key handler; ⌘R (Refresh) stays untouched.
+    ("cmd-alt-r", Command::ShowInFinder, false),
     ("cmd-j", Command::Terminal, false),
     ("cmd-shift-b", Command::Browser, false),
     ("cmd-k", Command::Palette, false),
@@ -385,8 +537,18 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("cmd-t", Command::NewTab, false),
     ("cmd-w", Command::Close, false),
     ("cmd-s", Command::Save, false),
+    // OS-integrated Edit verbs: defaults so the native Edit menu shows key
+    // equivalents; the editor's own input-context bindings for the same keys
+    // still win while an input is focused.
+    ("cmd-z", Command::Undo, false),
+    ("cmd-shift-z", Command::Redo, false),
+    ("cmd-x", Command::Cut, false),
+    ("cmd-c", Command::Copy, false),
+    ("cmd-v", Command::Paste, false),
+    ("cmd-a", Command::SelectAll, false),
     ("cmd-o", Command::OpenFile, false),
     ("cmd-,", Command::Settings, false),
+    ("cmd-/", Command::Shortcuts, false),
 ];
 
 /// Viewer key-context bindings: `(key, command, context)`.
@@ -402,7 +564,14 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("down", img(ImageViewCommand::PanDown), KEY_CTX_IMAGE),
     ("left", img(ImageViewCommand::PanLeft), KEY_CTX_IMAGE),
     ("right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
-    // PDF viewer (23)
+    // PDF viewer (24)
+    // #350: ⌘C copies the drag text selection; the non-input context keeps
+    // HUD input fields' own ⌘C (their text copy) untouched.
+    (
+        "cmd-c",
+        pdf(PdfCommand::CopySelection),
+        KEY_CTX_PDF_NON_INPUT,
+    ),
     (
         "pageup",
         pdf(PdfCommand::PreviousPage),
@@ -421,6 +590,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("-", pdf(PdfCommand::ZoomOut), KEY_CTX_PDF_NON_INPUT),
     ("cmd-0", pdf(PdfCommand::ZoomFit), KEY_CTX_PDF),
     ("cmd-1", pdf(PdfCommand::ZoomActual), KEY_CTX_PDF),
+    ("cmd-2", pdf(PdfCommand::ZoomFitPage), KEY_CTX_PDF),
     ("cmd-f", pdf(PdfCommand::OpenFind), KEY_CTX_PDF),
     ("enter", pdf(PdfCommand::FindNext), KEY_CTX_PDF_NON_INPUT),
     ("cmd-g", pdf(PdfCommand::FindNext), KEY_CTX_PDF),
@@ -441,6 +611,12 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         "escape",
         pdf(PdfCommand::CloseFind),
         KEY_CTX_PDF_SEARCH_INPUT,
+    ),
+    // HUD pill inline edit inputs: Esc cancels the draft and refocuses the PDF.
+    (
+        "escape",
+        pdf(PdfCommand::CancelHudEdit),
+        KEY_CTX_PDF_EDIT_INPUT,
     ),
     // Sheet viewer (10)
     (
@@ -530,9 +706,36 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         audio(AudioCommand::GoToEnd),
         KEY_CTX_AUDIO_NON_INPUT,
     ),
-    // File explorer & directory tabs (2)
+    // File explorer & directory tabs (3)
     ("backspace", Command::DeleteFile, KEY_CTX_FILES_NON_INPUT),
     ("delete", Command::DeleteFile, KEY_CTX_FILES_NON_INPUT),
+    (
+        "cmd-backspace",
+        Command::DeleteFile,
+        KEY_CTX_FILES_NON_INPUT,
+    ),
+    // #335: ⌘A select-all is routed through the registry too, so palette
+    // and shortcut plumbing see it uniformly; the Explorer's own key
+    // handler still claims the keystroke first (stop_propagation).
+    ("cmd-a", Command::SelectAll, KEY_CTX_FILES_NON_INPUT),
+    // Browser tab surface (#218): strictly context-scoped to the Browser
+    // view's key context, so ⌘R (Reload) and ⌘[ / ⌘] / ⌘L never shadow
+    // editors, directory tabs or other viewers. ⌘L stays live inside the
+    // address input itself (re-focus + select-the-URL is idempotent there).
+    ("cmd-[", bnav(BrowserCommand::Back), KEY_CTX_BROWSER),
+    ("cmd-]", bnav(BrowserCommand::Forward), KEY_CTX_BROWSER),
+    ("cmd-r", bnav(BrowserCommand::Reload), KEY_CTX_BROWSER),
+    (
+        "cmd-l",
+        bnav(BrowserCommand::FocusAddressBar),
+        KEY_CTX_BROWSER,
+    ),
+    // #294: ⌘D duplicates the selection through the unified dispatcher so it
+    // can never shadow text-editor shortcuts (context-gated like Delete).
+    ("cmd-d", Command::Duplicate, KEY_CTX_FILES_NON_INPUT),
+    // #309: Get Info (⌘I) mirrors ⌘D: Files && !Input so it never shadows
+    // text-editor shortcuts.
+    ("cmd-i", Command::GetInfo, KEY_CTX_FILES_NON_INPUT),
 ];
 
 /// Zero-allocation MRU label lookup for a dispatched command.
@@ -567,6 +770,9 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
     match command {
         Command::Viewer(viewer) => viewer_context(viewer.kind()),
         Command::DeleteFile => Some(KEY_CTX_FILES),
+        Command::Duplicate => Some(KEY_CTX_FILES),
+        Command::GetInfo => Some(KEY_CTX_FILES),
+        Command::BrowserNav(_) => Some(KEY_CTX_BROWSER),
         _ => None,
     }
 }
@@ -579,6 +785,7 @@ pub(crate) fn scope_applies(
     pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
     explorer_selection: bool,
+    file_targets: &[crate::file_target::FileTarget],
 ) -> bool {
     let is_editor = matches!(
         tab,
@@ -613,7 +820,28 @@ pub(crate) fn scope_applies(
                 && active_path
                     .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
         }
+        CommandScope::PythonEditor => {
+            is_editor
+                && active_path.is_some_and(|p| {
+                    p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+                })
+        }
         CommandScope::ExplorerSelection => explorer_selection,
+        CommandScope::CopyPathTarget => {
+            crate::copy_target::copy_target_applies(active_path, explorer_selection)
+        }
+        CommandScope::FileOrFolderTarget => {
+            crate::file_target::file_or_folder_target_applies(file_targets)
+        }
+        CommandScope::FileTarget => crate::file_target::file_target_applies(file_targets),
+        CommandScope::Browser => matches!(
+            tab,
+            Some(Tab {
+                resource: Resource::Browser(_),
+                ..
+            })
+        ),
         CommandScope::Viewer(kind) => matches!(
             tab,
             Some(Tab {
@@ -631,17 +859,61 @@ pub(crate) fn command_applies(
     pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
     explorer_selection: bool,
+    file_targets: &[crate::file_target::FileTarget],
     command: &Command,
 ) -> bool {
     if let Command::Viewer(viewer) = command {
-        return scope_applies(
+        if !scope_applies(
             tab,
             CommandScope::Viewer(viewer.kind()),
             sniffed_json_language,
             pathed_json_language,
             active_path,
             explorer_selection,
-        );
+            file_targets,
+        ) {
+            return false;
+        }
+        // Transform presets additionally require a static raster source for
+        // which the preset applies (convert-to-self and Compress on lossless
+        // sources are excluded); the tab's own path is the truth.
+        if let crate::viewer_commands::ViewerCommand::Image(
+            ImageViewCommand::ConvertToPng
+            | ImageViewCommand::ConvertToJpeg
+            | ImageViewCommand::ConvertToWebP
+            | ImageViewCommand::Resize50
+            | ImageViewCommand::Resize25
+            | ImageViewCommand::Compress,
+        ) = viewer
+        {
+            let preset = match viewer {
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ConvertToPng) => {
+                    omni_core::media_transforms::MediaPreset::ConvertToPng
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ConvertToJpeg) => {
+                    omni_core::media_transforms::MediaPreset::ConvertToJpeg
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ConvertToWebP) => {
+                    omni_core::media_transforms::MediaPreset::ConvertToWebP
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Resize50) => {
+                    omni_core::media_transforms::MediaPreset::Resize50
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Resize25) => {
+                    omni_core::media_transforms::MediaPreset::Resize25
+                }
+                _ => omni_core::media_transforms::MediaPreset::Compress,
+            };
+            let Some(Tab {
+                resource: Resource::Media { path, .. },
+                ..
+            }) = tab
+            else {
+                return false;
+            };
+            return omni_core::media_transforms::convert_preset_applies(path, preset);
+        }
+        return true;
     }
     PALETTE_COMMANDS
         .iter()
@@ -654,6 +926,7 @@ pub(crate) fn command_applies(
                 pathed_json_language,
                 active_path,
                 explorer_selection,
+                file_targets,
             )
         })
 }
@@ -683,9 +956,11 @@ mod tests {
             KEY_CTX_IMAGE,
             KEY_CTX_PDF,
             KEY_CTX_PDF_SEARCH,
+            KEY_CTX_PDF_EDIT_INPUT,
             KEY_CTX_SHEET,
             KEY_CTX_AUDIO,
             KEY_CTX_DOC,
+            KEY_CTX_BROWSER,
             KEY_CTX_FIND_ROOTS,
             KEY_CTX_FILES,
         ] {
@@ -738,6 +1013,8 @@ mod tests {
         );
         assert_eq!(label_context(&Command::Save), None);
         assert_eq!(label_context(&Command::DeleteFile), Some(KEY_CTX_FILES));
+        assert_eq!(label_context(&Command::Duplicate), Some(KEY_CTX_FILES));
+        assert_eq!(label_context(&Command::GetInfo), Some(KEY_CTX_FILES));
 
         // No duplicate palette label within the same exact scope (including ViewerKind).
         let mut seen = HashSet::new();
@@ -817,6 +1094,192 @@ mod tests {
     }
 
     #[test]
+    fn pdf_copy_selection_binds_cmd_c_only_outside_inputs() {
+        // #350: ⌘C in the PDF non-input context resolves CopySelection; HUD
+        // input fields (PdfHudEdit) keep their own ⌘C.
+        let mut keymap = gpui::Keymap::default();
+        for &(key, command, ctx) in CONTEXT_BINDINGS {
+            if ctx == KEY_CTX_PDF_NON_INPUT {
+                keymap.add_bindings([gpui::KeyBinding::new(
+                    key,
+                    crate::commands::Run { command },
+                    Some(ctx),
+                )]);
+            }
+        }
+        let pdf_ctx = [KeyContext::parse(KEY_CTX_PDF).expect("pdf ctx")];
+        let input_ctx = [
+            KeyContext::parse(KEY_CTX_PDF).expect("pdf ctx"),
+            // gpui-component inputs carry the generic "Input" context that
+            // the non-input binding expression excludes.
+            KeyContext::parse("Input").expect("input ctx"),
+        ];
+        let stroke = [gpui::Keystroke::parse("cmd-c").expect("stroke")];
+        let matched = keymap.bindings_for_input(&stroke, &pdf_ctx).0;
+        assert_eq!(
+            matched
+                .first()
+                .and_then(|b| b.action().as_any().downcast_ref::<crate::commands::Run>())
+                .map(|r| r.command),
+            Some(pdf(PdfCommand::CopySelection)),
+            "cmd-c in PdfViewer && !Input must resolve CopySelection"
+        );
+        assert!(
+            keymap.bindings_for_input(&stroke, &input_ctx).0.is_empty(),
+            "cmd-c inside a HUD edit input must not trigger CopySelection"
+        );
+        // Palette registration under the PDF viewer scope.
+        let pdf_tab = Tab {
+            resource: Resource::Media {
+                path: Path::new("/tmp/a.pdf").to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Pdf),
+            },
+            pinned: false,
+            preview: false,
+        };
+        assert!(command_applies(
+            Some(&pdf_tab),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &pdf(PdfCommand::CopySelection)
+        ));
+        assert_eq!(
+            palette_label(&pdf(PdfCommand::CopySelection)),
+            Some("Copy Selection")
+        );
+    }
+
+    #[test]
+    fn run_python_script_scope_gates_on_file_backed_py_documents() {
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        let image = Tab {
+            resource: Resource::Media {
+                path: Path::new("/tmp/a.png").to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        // File-backed .py editor: yes.
+        assert!(command_applies(
+            Some(&editor),
+            None,
+            None,
+            Some(Path::new("/tmp/tools/main.py")),
+            false,
+            &[],
+            &Command::RunPythonScript
+        ));
+        // .pyi stub: no.
+        assert!(!command_applies(
+            Some(&editor),
+            None,
+            None,
+            Some(Path::new("/tmp/tools/main.pyi")),
+            false,
+            &[],
+            &Command::RunPythonScript
+        ));
+        // Unsaved scratchpad (no path): no until Save As gives it a .py name.
+        assert!(!command_applies(
+            Some(&editor),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &Command::RunPythonScript
+        ));
+        // Non-editor tabs and no tab at all: no.
+        assert!(!command_applies(
+            Some(&image),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &Command::RunPythonScript
+        ));
+        assert!(!command_applies(
+            None,
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &Command::RunPythonScript
+        ));
+    }
+
+    #[test]
+    fn word_edit_and_save_commands_apply_only_on_doc_tabs() {
+        let dir = std::env::temp_dir().join(format!("omni-word-cmds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("doc.docx");
+        std::fs::write(&docx_path, b"stub").unwrap();
+        let doc_tab = Tab {
+            resource: Resource::Media {
+                path: docx_path,
+                state: MediaState::for_kind(ViewerKind::Doc),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        let image_tab = Tab {
+            resource: Resource::Media {
+                path: Path::new("/tmp/a.png").to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        for cmd in [doc(DocCommand::ToggleEdit), doc(DocCommand::SaveEdits)] {
+            assert!(command_applies(
+                Some(&doc_tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &cmd
+            ));
+            assert!(!command_applies(
+                Some(&editor),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &cmd
+            ));
+            assert!(!command_applies(
+                Some(&image_tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &cmd
+            ));
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
+            assert_eq!(palette_label(&cmd).is_some(), true);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn scope_gating_respects_viewer_kind_json_and_markdown() {
         let editor = Tab {
             resource: Resource::Editor(1),
@@ -845,6 +1308,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::FormatJson
         ));
         assert!(!command_applies(
@@ -853,6 +1317,7 @@ mod tests {
             Some("text"),
             None,
             false,
+            &[],
             &Command::ShowJsonTree
         ));
         assert!(command_applies(
@@ -861,6 +1326,7 @@ mod tests {
             Some("text"),
             Some(Path::new("/tmp/notes.md")),
             false,
+            &[],
             &Command::PreviewMarkdown
         ));
         assert!(command_applies(
@@ -869,6 +1335,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::EditMarkdownSource
         ));
         assert!(command_applies(
@@ -877,6 +1344,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit))
         ));
         assert!(!command_applies(
@@ -885,14 +1353,57 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage))
         ));
+        // PDF page-export verbs are owned by the Pdf viewer kind alone.
+        let pdf = Tab {
+            resource: Resource::Media {
+                path: Path::new("/tmp/a.pdf").to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Pdf),
+            },
+            pinned: false,
+            preview: false,
+        };
+        for cmd in [
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportCurrentPageAsPng)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportAllPagesAsPng)),
+        ] {
+            assert!(command_applies(
+                Some(&pdf),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &cmd
+            ));
+            assert!(!command_applies(
+                Some(&image),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &cmd
+            ));
+            assert!(!command_applies(
+                Some(&editor),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &cmd
+            ));
+        }
         assert!(!command_applies(
             Some(&image),
             None,
             None,
             None,
             false,
+            &[],
             &Command::Save
         ));
         // ExplorerSelection gates DeleteFile strictly on explorer visibility + selection.
@@ -902,6 +1413,7 @@ mod tests {
             None,
             None,
             true,
+            &[],
             &Command::DeleteFile
         ));
         assert!(!command_applies(
@@ -910,6 +1422,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
             &Command::DeleteFile
         ));
         let json_tree = Tab {
@@ -933,6 +1446,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &cmd
             ));
             assert!(!command_applies(
@@ -941,9 +1455,681 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
                 &cmd
             ));
-            assert!(!command_applies(None, None, None, None, false, &cmd));
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
         }
+    }
+    #[test]
+    fn image_convert_commands_apply_only_on_image_tabs_and_exclude_self_format() {
+        let dir =
+            std::env::temp_dir().join(format!("omni-pane-convert-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+
+        let png_tab = Tab {
+            resource: Resource::Media {
+                path: png.clone(),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let convert = |target| {
+            use crate::viewer_commands::ImageViewCommand as I;
+            Command::Viewer(ViewerCommand::Image(match target {
+                "png" => I::ConvertToPng,
+                "jpeg" => I::ConvertToJpeg,
+                _ => I::ConvertToWebP,
+            }))
+        };
+        // PNG tab: convert-to-PNG absent, other presets offered.
+        assert!(!command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &convert("png")
+        ));
+        assert!(command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &convert("jpeg")
+        ));
+        assert!(command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &convert("webp")
+        ));
+
+        // Other viewer kinds never see any convert command.
+        let pdf_tab = Tab {
+            resource: Resource::Media {
+                path: png.clone(),
+                state: MediaState::for_kind(ViewerKind::Pdf),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        for target in ["png", "jpeg", "webp"] {
+            assert!(!command_applies(
+                Some(&pdf_tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &convert(target)
+            ));
+            assert!(!command_applies(
+                Some(&editor),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &convert(target)
+            ));
+            assert!(!command_applies(
+                None,
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &convert(target)
+            ));
+        }
+
+        // Non-raster media (SVG bytes) never offers converts.
+        let svg = dir.join("shape.svg");
+        std::fs::write(&svg, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+        let svg_tab = Tab {
+            resource: Resource::Media {
+                path: svg,
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        for target in ["png", "jpeg", "webp"] {
+            assert!(!command_applies(
+                Some(&svg_tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &convert(target)
+            ));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resize_and_compress_commands_apply_by_source_format() {
+        let dir =
+            std::env::temp_dir().join(format!("omni-pane-resize-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tab_for = |path: &std::path::Path| Tab {
+            resource: Resource::Media {
+                path: path.to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let resize_or_compress = |cmd| {
+            Command::Viewer(ViewerCommand::Image(match cmd {
+                "r50" => ImageViewCommand::Resize50,
+                "r25" => ImageViewCommand::Resize25,
+                _ => ImageViewCommand::Compress,
+            }))
+        };
+
+        // PNG: resizes offered, Compress absent.
+        let png = dir.join("p.png");
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        let png_tab = tab_for(&png);
+        assert!(command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &resize_or_compress("r50")
+        ));
+        assert!(command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &resize_or_compress("r25")
+        ));
+        assert!(!command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &resize_or_compress("compress")
+        ));
+
+        // JPEG: all three offered.
+        let jpeg = dir.join("p.jpg");
+        image::DynamicImage::new_rgb8(1, 1)
+            .save_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg_tab = tab_for(&jpeg);
+        for cmd in ["r50", "r25", "compress"] {
+            assert!(command_applies(
+                Some(&jpeg_tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &resize_or_compress(cmd)
+            ));
+        }
+
+        // BMP and TIFF: no Compress.
+        for (ext, fmt) in [
+            ("bmp", image::ImageFormat::Bmp),
+            ("tiff", image::ImageFormat::Tiff),
+        ] {
+            let path = dir.join(format!("p.{ext}"));
+            image::RgbaImage::new(1, 1)
+                .save_with_format(&path, fmt)
+                .unwrap();
+            let tab = tab_for(&path);
+            assert!(!command_applies(
+                Some(&tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &resize_or_compress("compress")
+            ));
+            assert!(command_applies(
+                Some(&tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &resize_or_compress("r50")
+            ));
+        }
+
+        // Non-Image viewer kinds and non-media tabs never see the commands.
+        let pdf_tab = Tab {
+            resource: Resource::Media {
+                path: png.clone(),
+                state: MediaState::for_kind(ViewerKind::Pdf),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        for cmd in ["r50", "r25", "compress"] {
+            assert!(!command_applies(
+                Some(&pdf_tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &resize_or_compress(cmd)
+            ));
+            assert!(!command_applies(
+                Some(&editor),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &resize_or_compress(cmd)
+            ));
+            assert!(!command_applies(
+                None,
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &resize_or_compress(cmd)
+            ));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod copy_path_tests {
+    use super::*;
+    use crate::commands::Command;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    fn tab(resource: Resource) -> Tab {
+        Tab {
+            resource,
+            pinned: false,
+            preview: false,
+        }
+    }
+
+    #[test]
+    fn copy_path_shortcuts_are_registered_parse_and_are_unique() {
+        let mut globals = HashSet::new();
+        for &(key, _, _) in GLOBAL_SHORTCUTS {
+            assert!(globals.insert(key), "duplicate global shortcut {key}");
+        }
+        for (key, command, _) in [
+            ("cmd-alt-c", Command::CopyPath, false),
+            ("cmd-alt-shift-c", Command::CopyPosixPath, false),
+        ] {
+            assert!(crate::commands::valid_shortcut(key), "invalid {key}");
+            assert!(globals.contains(key), "{key} missing from GLOBAL_SHORTCUTS");
+            assert_eq!(palette_label(&command).is_some(), true);
+        }
+        assert_eq!(palette_label(&Command::CopyPath), Some("Copy Path"));
+        assert_eq!(
+            palette_label(&Command::CopyPosixPath),
+            Some("Copy POSIX Path")
+        );
+    }
+
+    #[test]
+    fn copy_path_commands_gate_on_a_copyable_target() {
+        let pathed = |p: &str| {
+            tab(Resource::Media {
+                path: PathBuf::from(p),
+                state: MediaState::for_kind(ViewerKind::Image),
+            })
+        };
+        // Directory tab, saved editor (pathed), media viewer, legacy paged file.
+        let directory = tab(Resource::Directory(PathBuf::from("/tmp/src")));
+        let saved_editor = tab(Resource::Editor(1));
+        let paged = tab(Resource::File(PathBuf::from("/tmp/legacy.log")));
+        for t in [pathed("/tmp/a.png"), directory, saved_editor, paged] {
+            assert!(
+                command_applies(
+                    Some(&t),
+                    None,
+                    None,
+                    Some(Path::new("/tmp/x")),
+                    false,
+                    &[],
+                    &Command::CopyPath
+                ),
+                "{:?} must apply with a path",
+                t.resource
+            );
+        }
+        // Pathless tabs: untitled scratchpad, browser, terminal — omitted
+        // unless a visible Explorer holds a selection.
+        let scratch = tab(Resource::Editor(2));
+        let browser = tab(Resource::Browser(String::new()));
+        let terminal = tab(Resource::Terminal(PathBuf::from("/tmp")));
+        for t in [scratch, browser, terminal] {
+            for cmd in [Command::CopyPath, Command::CopyPosixPath] {
+                assert!(!command_applies(
+                    Some(&t),
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &cmd
+                ));
+                assert!(command_applies(Some(&t), None, None, None, true, &[], &cmd));
+            }
+        }
+        // Media viewer with no path passed and no explorer selection: omitted.
+        for cmd in [Command::CopyPath, Command::CopyPosixPath] {
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_target_tests {
+    use super::*;
+    use crate::commands::Command;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    fn tab(resource: Resource) -> Tab {
+        Tab {
+            resource,
+            pinned: false,
+            preview: false,
+        }
+    }
+
+    fn file_target(path: &str, folder: bool, exists: bool) -> crate::file_target::FileTarget {
+        crate::file_target::FileTarget {
+            path: PathBuf::from(path),
+            folder,
+            exists,
+        }
+    }
+
+    #[test]
+    fn show_in_finder_has_exactly_one_global_shortcut_cmd_alt_r() {
+        let globals: Vec<_> = GLOBAL_SHORTCUTS
+            .iter()
+            .filter(|(_, c, _)| *c == Command::ShowInFinder)
+            .collect();
+        assert_eq!(globals.len(), 1, "exactly one global shortcut");
+        assert_eq!(globals[0].0, "cmd-alt-r");
+        // Zero duplicates in any context table or Explorer key handler.
+        for &(key, command, _) in CONTEXT_BINDINGS {
+            assert!(
+                !(command == Command::ShowInFinder),
+                "ShowInFinder must not appear in CONTEXT_BINDINGS"
+            );
+            assert_ne!(key, "cmd-alt-r", "cmd-alt-r duplicated in a context table");
+        }
+        for entry in crate::shortcuts_sheet::EXPLORER_SHORTCUTS {
+            assert!(
+                entry.action != "Show in Finder",
+                "ShowInFinder must not be re-bound in the Explorer key handler"
+            );
+        }
+        // ⌘R (Refresh) stays untouched: no global or context binding is
+        // plain cmd-r or r-for-Refresh beyond the Files surface's own row.
+        assert!(!GLOBAL_SHORTCUTS.iter().any(|&(key, _, _)| key == "cmd-r"));
+    }
+
+    #[test]
+    fn open_with_has_no_default_shortcut() {
+        assert!(
+            !GLOBAL_SHORTCUTS
+                .iter()
+                .any(|(_, c, _)| matches!(c, Command::OpenWith)),
+            "Open With must carry no default shortcut"
+        );
+        assert!(
+            !CONTEXT_BINDINGS
+                .iter()
+                .any(|(_, c, _)| matches!(c, Command::OpenWith))
+        );
+    }
+
+    #[test]
+    fn palette_labels_are_unique_and_registered() {
+        assert_eq!(
+            palette_label(&Command::ShowInFinder),
+            Some("Show in Finder")
+        );
+        assert_eq!(palette_label(&Command::OpenWith), Some("Open With…"));
+        let mut seen = HashSet::new();
+        for spec in PALETTE_COMMANDS {
+            assert!(seen.insert((spec.label, spec.scope)));
+        }
+    }
+
+    #[test]
+    fn file_or_folder_scope_gates_on_an_existing_resolved_target() {
+        let directory = tab(Resource::Directory(PathBuf::from("/tmp/src")));
+        let existing_file = [file_target("/tmp/a.txt", false, true)];
+        let existing_folder = [file_target("/tmp/d", true, true)];
+        let missing = [file_target("/tmp/gone", false, false)];
+        for targets in [&existing_file, &existing_folder] {
+            assert!(command_applies(
+                Some(&directory),
+                None,
+                None,
+                None,
+                false,
+                targets,
+                &Command::ShowInFinder
+            ));
+        }
+        assert!(!command_applies(
+            Some(&directory),
+            None,
+            None,
+            None,
+            false,
+            &missing,
+            &Command::ShowInFinder
+        ));
+        // No resolvable target: omitted everywhere.
+        assert!(!command_applies(
+            Some(&directory),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &Command::ShowInFinder
+        ));
+    }
+
+    #[test]
+    fn file_scope_gates_on_all_existing_regular_file_targets() {
+        // #332/#336: the gate drives batch execution — every selected
+        // item must be an existing regular file, otherwise disabled.
+        let single_file = [file_target("/tmp/a.txt", false, true)];
+        let single_folder = [file_target("/tmp/d", true, true)];
+        let multi_files = [
+            file_target("/tmp/a.txt", false, true),
+            file_target("/tmp/b.txt", false, true),
+        ];
+        let mixed = [
+            file_target("/tmp/a.txt", false, true),
+            file_target("/tmp/d", true, true),
+        ];
+        let with_missing = [
+            file_target("/tmp/a.txt", false, true),
+            file_target("/tmp/gone.txt", false, false),
+        ];
+        let editor = tab(Resource::Editor(1));
+        assert!(command_applies(
+            Some(&editor),
+            None,
+            None,
+            None,
+            false,
+            &single_file,
+            &Command::OpenWith
+        ));
+        assert!(command_applies(
+            Some(&editor),
+            None,
+            None,
+            None,
+            false,
+            &multi_files,
+            &Command::OpenWith
+        ));
+        for targets in [
+            &single_folder as &[_],
+            &mixed as &[_],
+            &with_missing as &[_],
+        ] {
+            assert!(!command_applies(
+                Some(&editor),
+                None,
+                None,
+                None,
+                false,
+                targets,
+                &Command::OpenWith
+            ));
+        }
+        assert!(!command_applies(
+            Some(&editor),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &Command::OpenWith
+        ));
+    }
+}
+
+#[cfg(test)]
+mod browser_nav_tests {
+    use super::*;
+    use crate::commands::Command;
+    use gpui::KeyContext;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    fn browser_tab() -> Tab {
+        Tab {
+            resource: Resource::Browser(String::new()),
+            pinned: false,
+            preview: false,
+        }
+    }
+
+    fn nav(cmd: BrowserCommand) -> Command {
+        Command::BrowserNav(cmd)
+    }
+
+    #[test]
+    fn browser_nav_commands_apply_only_on_browser_tabs() {
+        // #218: every unified browser verb is scoped to browser tabs so the
+        // palette and dispatcher can never route it to an editor, directory
+        // tab or another viewer.
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        let directory = Tab {
+            resource: Resource::Directory(PathBuf::from("/tmp/src")),
+            pinned: false,
+            preview: false,
+        };
+        let image = Tab {
+            resource: Resource::Media {
+                path: PathBuf::from("/tmp/a.png"),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        for cmd in [
+            nav(BrowserCommand::Back),
+            nav(BrowserCommand::Forward),
+            nav(BrowserCommand::Reload),
+            nav(BrowserCommand::FocusAddressBar),
+        ] {
+            assert!(command_applies(
+                Some(&browser_tab()),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &cmd
+            ));
+            for tab in [&editor, &directory, &image] {
+                assert!(!command_applies(
+                    Some(tab),
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &cmd
+                ));
+            }
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
+            assert_eq!(palette_label(&cmd).is_some(), true);
+            assert_eq!(label_context(&cmd), Some(KEY_CTX_BROWSER));
+        }
+    }
+
+    #[test]
+    fn browser_shortcuts_resolve_only_inside_the_browser_context() {
+        // ⌘[ ⌘] ⌘R ⌘L must resolve only when the Browser key context is on
+        // the focus path — never for editors, directory tabs or other viewers
+        // (and ⌘R stays untouched globally per #321).
+        let mut keymap = gpui::Keymap::default();
+        for &(key, command, ctx) in CONTEXT_BINDINGS {
+            if ctx == KEY_CTX_BROWSER {
+                keymap.add_bindings([gpui::KeyBinding::new(
+                    key,
+                    crate::commands::Run { command },
+                    Some(ctx),
+                )]);
+            }
+        }
+        let browser_ctx = [KeyContext::parse(KEY_CTX_BROWSER).expect("browser ctx")];
+        let expected = [
+            ("cmd-[", BrowserCommand::Back),
+            ("cmd-]", BrowserCommand::Forward),
+            ("cmd-r", BrowserCommand::Reload),
+            ("cmd-l", BrowserCommand::FocusAddressBar),
+        ];
+        for (key, cmd) in expected {
+            let stroke = [gpui::Keystroke::parse(key).expect("stroke")];
+            let matched = keymap.bindings_for_input(&stroke, &browser_ctx).0;
+            assert_eq!(
+                matched
+                    .first()
+                    .and_then(|b| b.action().as_any().downcast_ref::<crate::commands::Run>())
+                    .map(|r| r.command),
+                Some(nav(cmd)),
+                "{key} must resolve in the Browser context"
+            );
+            // Without the Browser context (any other surface): no match.
+            assert!(
+                keymap.bindings_for_input(&stroke, &[]).0.is_empty(),
+                "{key} must not resolve outside the Browser context"
+            );
+        }
+        // No duplicate keys within the Browser context.
+        let mut seen = HashSet::new();
+        for &(key, _, ctx) in CONTEXT_BINDINGS {
+            if ctx == KEY_CTX_BROWSER {
+                assert!(seen.insert(key), "duplicate browser binding {key}");
+            }
+        }
+        assert!(
+            !GLOBAL_SHORTCUTS
+                .iter()
+                .any(|&(key, _, _)| matches!(key, "cmd-r" | "cmd-l" | "cmd-[" | "cmd-]")),
+            "browser shortcuts stay out of the global table"
+        );
     }
 }

@@ -11,6 +11,32 @@ use gpui::{App, AppContext as _, Context, Entity, Focusable as _, PromptLevel, T
 use gpui_component::input::InputState;
 use omni_core::{Direction, Id, MediaState, Resource, Session, Tab};
 
+/// Focus policy for a path open (#228): what happens to keyboard focus
+/// once the opened tab becomes active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenFocusPolicy {
+    /// Leave keyboard focus where it is. Sidebar-originated opens (#228)
+    /// must not steal focus from the Explorer surface.
+    Unchanged,
+    /// Focus the opened tab only when its resource needs keyboard input
+    /// (the ordinary open policy).
+    Interactive,
+    /// Focus the opened tab unconditionally (explicit activation).
+    Always,
+}
+
+/// Reveal policy for a path open (#228): whether the Explorer sidebar
+/// reveals (expands ancestors of and selects) the opened path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenRevealPolicy {
+    /// Reveal the path in the sidebar tree when the Explorer is visible
+    /// and the path sits under one of its roots (ordinary opens).
+    Reveal,
+    /// Skip reveal and the accompanying refresh — sidebar-originated
+    /// opens (#228) leave the tree as the user arranged it.
+    Skip,
+}
+
 impl Workspace {
     pub(super) fn route_editor_history(
         &mut self,
@@ -29,6 +55,26 @@ impl Workspace {
             self.editor_history(redo, w, cx);
         }
     }
+    /// Current Inspector section collapse snapshot (runtime-only state).
+    pub(super) fn inspector_sections(&self) -> crate::inspector::InspectorSections {
+        self.inspector_sections
+    }
+
+    /// The ephemeral Get Info inspected-path override (#309), if set.
+    /// Runtime-only: populated by ⌘I / the Explorer menu's Get Info and
+    /// cleared on tab activation or a selection change elsewhere.
+    pub(super) fn inspected(&self) -> Option<&Path> {
+        self.inspected.as_deref()
+    }
+
+    /// Toggle one Inspector section, returning the new expanded flag.
+    pub(super) fn toggle_inspector_section(
+        &mut self,
+        section: crate::inspector::InspectorSection,
+    ) -> bool {
+        self.inspector_sections.toggle(section)
+    }
+
     pub(super) fn new(
         id: i64,
         state: Session,
@@ -44,6 +90,7 @@ impl Workspace {
             views: HashMap::new(),
             buffers: omni_core::buffers::DocumentBuffers::new(),
             explorer,
+            palette_files_focus: None,
             focus: cx.focus_handle(),
             zen: Default::default(),
             overlay: None,
@@ -56,6 +103,11 @@ impl Workspace {
             command_mru: Default::default(),
             toasts: Default::default(),
             inline_rename: None,
+            inspector_sections: Default::default(),
+            inspected: None,
+            inspected_multi: None,
+            open_popovers: Default::default(),
+            pane_menu_popover: None,
         };
         cx.observe_window_appearance(w, |_, w, cx| {
             crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
@@ -103,6 +155,10 @@ impl Workspace {
             }
             match event {
                 FileEvent::Open(p, preview) => this.open_path(p.clone(), *preview, w, cx),
+                // #228: sidebar tree previews and permanent opens keep
+                // Explorer keyboard focus and skip the reveal/refresh.
+                FileEvent::SidebarPreview(p) => this.open_from_sidebar(p.clone(), true, w, cx),
+                FileEvent::SidebarOpen(p) => this.open_from_sidebar(p.clone(), false, w, cx),
                 FileEvent::Navigate(p) => this.navigate_explorer(p.clone(), w, cx),
                 FileEvent::Navigated(p) => this.state.record_recent(p),
                 FileEvent::Terminal(p) => this.add(Resource::Terminal(p.clone()), false, w, cx),
@@ -114,13 +170,103 @@ impl Workspace {
                         }
                     }
                 }
+                FileEvent::Trashed { name, undo_id } => {
+                    // Single-item Trash pushes the clickable Undo pill with
+                    // its own 6-second lifetime; no separate undo bar.
+                    if *undo_id != 0 {
+                        this.report_toast_action(
+                            format!("Moved {name} to Trash"),
+                            "Undo",
+                            omni_core::ToastAction::Undo(*undo_id),
+                            omni_core::ToastStack::TRASH_UNDO_LIFETIME_MS,
+                            cx,
+                        );
+                    }
+                }
                 FileEvent::Error(msg) => this.report_toast(msg.clone(), cx),
+                // #309: a selection change anywhere drops the ephemeral
+                // Get Info override so the Inspector follows the context.
+                FileEvent::Selected => {
+                    this.inspected = None;
+                    this.inspected_multi = None;
+                }
                 FileEvent::Changed => {}
+                // #272: favorites changed on one surface — synchronize every
+                // Files surface in this window and every other open window.
+                FileEvent::FavoritesChanged(favorites) => {
+                    this.sync_favorites(favorites.clone(), source.clone(), w, cx)
+                }
             }
             this.changed(cx);
         })
         .detach();
         files
+    }
+
+    /// Every Files surface in this window (#272): the sidebar tree plus each
+    /// open directory tab.
+    fn favorites_surfaces(&self) -> Vec<Entity<Files>> {
+        let mut surfaces = vec![self.explorer.clone()];
+        surfaces.extend(
+            self.views
+                .values()
+                .filter_map(|view| view.as_directory().cloned()),
+        );
+        surfaces
+    }
+
+    /// Test seam for #272: the directory-tab Files surfaces (everything but
+    /// the sidebar).
+    #[cfg(test)]
+    pub(crate) fn directory_files(&self) -> Vec<Entity<Files>> {
+        self.favorites_surfaces().into_iter().skip(1).collect()
+    }
+
+    /// Apply `favorites` to every Files surface except `skip` (the mutator),
+    /// in memory only — receivers never write the store (#272).
+    fn apply_favorites(
+        &mut self,
+        favorites: &[PathBuf],
+        skip: Option<&Entity<Files>>,
+        cx: &mut Context<Self>,
+    ) {
+        for surface in self.favorites_surfaces() {
+            if skip.is_some_and(|s| *s == surface) {
+                continue;
+            }
+            surface.update(cx, |files, cx| files.apply_favorites(favorites, cx));
+        }
+    }
+
+    /// Propagate a favorites change (#272): every surface in this window
+    /// (except the mutator, which already applied its own change), then every
+    /// surface of every other open window through its shell root. Receiving
+    /// surfaces apply the carried list without emitting again, so exactly one
+    /// surface writes the store and no propagation loops.
+    fn sync_favorites(
+        &mut self,
+        favorites: Vec<PathBuf>,
+        source: Entity<Files>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_favorites(&favorites, Some(&source), cx);
+        let current = w.window_handle().window_id();
+        for handle in cx.windows() {
+            if handle.window_id() == current {
+                continue;
+            }
+            let favorites = favorites.clone();
+            let _ = handle.update(cx, |_, w, cx| {
+                if let Ok(view) = gpui_component::Root::read(w, cx)
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                {
+                    view.update(cx, |ws, cx| ws.apply_favorites(&favorites, None, cx));
+                }
+            });
+        }
     }
 
     pub(super) fn changed(&mut self, cx: &mut Context<Self>) {
@@ -181,7 +327,11 @@ impl Workspace {
                 },
                 Resource::File(path) => TabView::paged(path, w, cx),
                 Resource::Media { path, state } => TabView::media(path, state, w, cx),
-                Resource::Directory(p) => TabView::Directory(Self::files(vec![], Some(p), w, cx)),
+                Resource::Directory(p) => {
+                    let f = Self::files(vec![], Some(p), w, cx);
+                    cx.observe(&f, |_, _, cx| cx.notify()).detach();
+                    TabView::Directory(f)
+                }
                 Resource::Terminal(p) => {
                     let t = cx.new(|cx| Terminal::new(p, w, cx));
                     cx.observe(&t, |_, _, cx| cx.notify()).detach();
@@ -199,10 +349,14 @@ impl Workspace {
             };
             self.views.insert(id, view);
         }
-        let visible = if self.overlay.is_some() || self.drag_target.is_some() {
-            vec![]
-        } else {
+        let visible = if omni_core::browser_visibility::browser_visible(
+            self.overlay.is_some(),
+            self.drag_target.is_some(),
+            self.open_popovers.open_count(),
+        ) {
             active
+        } else {
+            vec![]
         };
         for (&id, view) in &self.views {
             if let Some(b) = view.as_browser() {
@@ -216,7 +370,7 @@ impl Workspace {
     }
 
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.focus_current_inner(true, w, cx);
+        self.focus_current_inner(OpenFocusPolicy::Always, OpenRevealPolicy::Reveal, w, cx);
     }
 
     pub(super) fn start_inline_rename(
@@ -313,9 +467,14 @@ impl Workspace {
         .detach();
     }
 
-    #[cfg(test)]
     pub(super) fn explorer_focus(&self, cx: &App) -> gpui::FocusHandle {
         gpui::Focusable::focus_handle(self.explorer.read(cx), cx)
+    }
+
+    /// Windowed-test access to the sidebar tree for emitting its events (#228).
+    #[cfg(test)]
+    pub(crate) fn sidebar(&self) -> &Entity<Files> {
+        &self.explorer
     }
 
     #[cfg(test)]
@@ -326,16 +485,26 @@ impl Workspace {
     }
 
     pub(super) fn focus_current_if_interactive(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let should_focus = self
-            .state
-            .tab(self.state.current())
-            .is_some_and(|tab| tab.resource.needs_keyboard_input());
-        self.focus_current_inner(should_focus, w, cx);
+        self.focus_current_inner(
+            OpenFocusPolicy::Interactive,
+            OpenRevealPolicy::Reveal,
+            w,
+            cx,
+        );
     }
 
-    fn focus_current_inner(&mut self, move_focus: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn focus_current_inner(
+        &mut self,
+        focus: OpenFocusPolicy,
+        reveal: OpenRevealPolicy,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ensure_visible(w, cx);
-        if self.state.explorer()
+        // #228: sidebar-originated opens skip the reveal so the tree stays
+        // as the user arranged it (no refresh churn).
+        if reveal == OpenRevealPolicy::Reveal
+            && self.state.explorer()
             && let Some(path) = self.path(self.state.current()).cloned()
             && self
                 .explorer
@@ -346,7 +515,15 @@ impl Workspace {
         {
             self.explorer.update(cx, |e, cx| e.reveal(path, cx));
         }
-        if move_focus {
+        let should_focus = match focus {
+            OpenFocusPolicy::Unchanged => false,
+            OpenFocusPolicy::Interactive => self
+                .state
+                .tab(self.state.current())
+                .is_some_and(|tab| tab.resource.needs_keyboard_input()),
+            OpenFocusPolicy::Always => true,
+        };
+        if should_focus {
             let handle = self
                 .views
                 .get(&self.state.current())
@@ -358,14 +535,31 @@ impl Workspace {
     }
 
     pub(super) fn activate(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_inner(id, false, w, cx);
+        self.activate_with_policies(id, OpenFocusPolicy::Always, OpenRevealPolicy::Reveal, w, cx);
     }
 
     fn activate_implicit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_inner(id, true, w, cx);
+        self.activate_with_policies(
+            id,
+            OpenFocusPolicy::Interactive,
+            OpenRevealPolicy::Reveal,
+            w,
+            cx,
+        );
     }
 
-    fn activate_inner(&mut self, id: Id, implicit: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn activate_with_policies(
+        &mut self,
+        id: Id,
+        focus: OpenFocusPolicy,
+        reveal: OpenRevealPolicy,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // #309: activating another tab drops the ephemeral Get Info
+        // override so the Inspector falls back to the now-active tab.
+        self.inspected = None;
+        self.inspected_multi = None;
         if let Some(p) = self
             .state
             .layout()
@@ -374,11 +568,7 @@ impl Workspace {
             .find(|p| p.tabs.contains(&id))
         {
             self.state.activate(p.id, id);
-            if implicit {
-                self.focus_current_if_interactive(w, cx);
-            } else {
-                self.focus_current(w, cx);
-            }
+            self.focus_current_inner(focus, reveal, w, cx);
         }
     }
 
@@ -405,8 +595,53 @@ impl Workspace {
         self.overlay.is_some()
     }
 
+    /// Register a controlled popover opening (intent-named; callers never
+    /// touch the counter directly). Re-synchronizes browser visibility so the
+    /// popover cannot be covered by an embedded native view.
+    pub(super) fn popover_opened(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_popovers.open();
+        self.ensure_visible(w, cx);
+        cx.notify();
+    }
+
+    /// Register a controlled popover closing — via command dispatch, dismissal
+    /// or teardown (intent-named). The counter saturates at zero, so stray
+    /// closes cannot underflow and strand browsers hidden.
+    pub(super) fn popover_closed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_popovers.close();
+        self.ensure_visible(w, cx);
+        cx.notify();
+    }
+
+    /// Whether any controlled popover is currently registered open.
+    pub(super) fn has_open_popovers(&self) -> bool {
+        self.open_popovers.has_open()
+    }
+
+    /// Tear down the pane `⋯` popover if one is live, notifying the shell
+    /// through [`Self::popover_closed`]. Called when a full workspace overlay
+    /// opens or dismisses so the two never stack.
+    pub(super) fn teardown_pane_menu_popover(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_menu_popover.take().is_some() {
+            self.popover_closed(w, cx);
+        }
+    }
+
+    /// Drop any live pane `⋯` popover and rebalance the open-popover counter
+    /// (saturating) without the full visibility resync — used on overlay
+    /// open/dismiss, where a render pass follows anyway. Runtime-only state;
+    /// nothing here is persisted.
+    fn teardown_pane_menu_popover_plain(&mut self) {
+        self.pane_menu_popover = None;
+        while self.open_popovers.has_open() {
+            self.open_popovers.close();
+        }
+    }
+
     pub(super) fn dismiss_overlay(&mut self) {
+        self.teardown_pane_menu_popover_plain();
         self.overlay = None;
+        self.palette_files_focus = None;
     }
 
     pub(super) fn overlay(&self) -> Option<&crate::Overlay> {
@@ -418,6 +653,7 @@ impl Workspace {
     }
 
     pub(super) fn set_overlay(&mut self, overlay: crate::Overlay) {
+        self.teardown_pane_menu_popover_plain();
         self.overlay = Some(overlay);
     }
 
@@ -466,14 +702,34 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_with_policies(
+            resource,
+            preview,
+            OpenFocusPolicy::Interactive,
+            OpenRevealPolicy::Reveal,
+            w,
+            cx,
+        );
+    }
+
+    /// Tab insertion with the caller's focus and reveal policies (#228);
+    /// preview-replacement semantics stay in the model.
+    fn add_with_policies(
+        &mut self,
+        resource: Resource,
+        preview: bool,
+        focus: OpenFocusPolicy,
+        reveal: OpenRevealPolicy,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The model owns preview-replacement semantics; the shell applies
         // the verdict by dropping the replaced tab's view.
         let (_id, replaced) = self.state.append_to_active(resource, preview);
         if let Some((old_tab, verdict)) = replaced {
             self.apply_removed_verdict(Some(old_tab), verdict);
         }
-        self.ensure_visible(w, cx);
-        self.focus_current_if_interactive(w, cx);
+        self.focus_current_inner(focus, reveal, w, cx);
     }
 
     pub(super) fn open_paths(
@@ -562,7 +818,38 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_path_with_recovery(path, preview, None, w, cx);
+        self.open_path_with_policies(
+            path,
+            preview,
+            OpenFocusPolicy::Interactive,
+            OpenRevealPolicy::Reveal,
+            None,
+            w,
+            cx,
+        );
+    }
+
+    /// Sidebar-originated open (#228): previews (preview tab replacement,
+    /// already-open activation) or opens permanently while keeping Explorer
+    /// keyboard focus unchanged and skipping the sidebar reveal/refresh.
+    /// Reuses the same canonicalization, already-open lookup, resource
+    /// classification and insertion path as an ordinary open.
+    pub(super) fn open_from_sidebar(
+        &mut self,
+        path: PathBuf,
+        preview: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_path_with_policies(
+            path,
+            preview,
+            OpenFocusPolicy::Unchanged,
+            OpenRevealPolicy::Skip,
+            None,
+            w,
+            cx,
+        );
     }
 
     /// `recovery` seeds the reopened editor's document with
@@ -576,6 +863,30 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_path_with_policies(
+            path,
+            preview,
+            OpenFocusPolicy::Interactive,
+            OpenRevealPolicy::Reveal,
+            recovery,
+            w,
+            cx,
+        );
+    }
+
+    /// The single path-open seam (#228): canonicalization, already-open
+    /// lookup, resource classification and insertion are shared; callers
+    /// pick the focus and reveal policies.
+    fn open_path_with_policies(
+        &mut self,
+        path: PathBuf,
+        preview: bool,
+        focus: OpenFocusPolicy,
+        reveal: OpenRevealPolicy,
+        recovery: Option<(String, String)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let path = path.canonicalize().unwrap_or(path);
         // Already open: activate instead of duplicating; a non-preview open
         // clears the existing tab's preview flag (model work).
@@ -583,7 +894,7 @@ impl Workspace {
             if !preview {
                 self.state.clear_preview(id);
             }
-            self.activate_implicit(id, w, cx);
+            self.activate_with_policies(id, focus, reveal, w, cx);
             return;
         }
         // A new open of any kind — editor, media or directory — records.
@@ -613,9 +924,9 @@ impl Workspace {
             let tab = self.state.insert_tab(resource, false);
             let verdict = self.state.replace_tab(current, tab);
             self.apply_removed_verdict(Some(current), verdict);
-            self.focus_current_if_interactive(w, cx);
+            self.focus_current_inner(focus, reveal, w, cx);
         } else {
-            self.add(resource, preview, w, cx)
+            self.add_with_policies(resource, preview, focus, reveal, w, cx)
         }
     }
 
@@ -647,6 +958,122 @@ impl Workspace {
         }
     }
 
+    /// The active tab's filesystem path for Copy Path purposes: a terminal
+    /// tab is pathless even though its shell has a working directory.
+    pub(super) fn copyable_active_path(&self, id: Id) -> Option<&PathBuf> {
+        match &self.state.tabs()[&id].resource {
+            Resource::Terminal(_) => None,
+            _ => self.path(id),
+        }
+    }
+
+    /// The Explorer surface currently holding keyboard focus: the active
+    /// directory tab's Files view, else the sidebar tree when visible.
+    pub(super) fn focused_files(&self, w: &Window, cx: &App) -> Option<Entity<Files>> {
+        if let Some(dir) = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_directory())
+            .cloned()
+            && gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w)
+        {
+            return Some(dir);
+        }
+        if self.state.explorer()
+            && gpui::Focusable::focus_handle(self.explorer.read(cx), cx).is_focused(w)
+        {
+            return Some(self.explorer.clone());
+        }
+        None
+    }
+
+    /// Gather the live copy-path inputs and run the GPUI-free resolver.
+    pub(super) fn resolve_copy_targets(&self, w: &Window, cx: &App) -> Vec<PathBuf> {
+        let focused = self
+            .focused_files(w, cx)
+            .or_else(|| self.palette_files_focus.clone());
+        let directory = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_directory())
+            .cloned();
+        // #335: the multi-selection flows through `directory_selection`; the
+        // single-path focused slot is suppressed when it would just mirror
+        // the focused directory tab (it outranks the slice in the resolver).
+        let focused_is_directory = focused.as_ref() == directory.as_ref();
+        let focused_selection = if focused_is_directory {
+            None
+        } else {
+            focused
+                .as_ref()
+                .and_then(|files| files.read(cx).selected().map(Path::to_owned))
+        };
+        let directory_selection: Vec<PathBuf> = directory
+            .as_ref()
+            .map(|dir| dir.read(cx).selected_paths())
+            .unwrap_or_default();
+        let active_path = self.copyable_active_path(self.state.current()).cloned();
+        let explorer_selection = if self.state.explorer() {
+            self.explorer.read(cx).selected().map(Path::to_owned)
+        } else {
+            None
+        };
+        crate::copy_target::resolve_copy_targets(crate::copy_target::CopyTargetInput {
+            explicit: None,
+            focused_selection: focused_selection.as_deref(),
+            directory_selection: &directory_selection,
+            active_path: active_path.as_deref(),
+            explorer_selection: explorer_selection.as_deref(),
+        })
+    }
+
+    /// Gather the live external-handoff inputs (#321) and run the GPUI-free
+    /// resolver: focused Explorer surface's selection, the active directory
+    /// tab's selection (falling back to its current folder), the active
+    /// tab's filesystem path, then a visible Explorer selection.
+    pub(super) fn resolve_file_targets(
+        &self,
+        w: &Window,
+        cx: &App,
+    ) -> Vec<crate::file_target::FileTarget> {
+        let focused = self
+            .focused_files(w, cx)
+            .or_else(|| self.palette_files_focus.clone());
+        let directory = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_directory())
+            .cloned();
+        // #335: as in `resolve_copy_targets`, keep the single-path focused
+        // slot from mirroring the focused directory tab's multi-selection.
+        let focused_is_directory = focused.as_ref() == directory.as_ref();
+        let focused_selection = if focused_is_directory {
+            None
+        } else {
+            focused
+                .as_ref()
+                .and_then(|files| files.read(cx).selected().map(Path::to_owned))
+        };
+        let directory_selection: Vec<PathBuf> = directory
+            .as_ref()
+            .map(|dir| dir.read(cx).selected_paths())
+            .unwrap_or_default();
+        let directory_folder = directory.as_ref().and_then(|dir| dir.read(cx).directory());
+        let active_path = self.copyable_active_path(self.state.current()).cloned();
+        let explorer_selection = if self.state.explorer() {
+            self.explorer.read(cx).selected().map(Path::to_owned)
+        } else {
+            None
+        };
+        crate::file_target::resolve_file_targets(crate::file_target::FileTargetInput {
+            focused_selection: focused_selection.as_deref(),
+            directory_selection: &directory_selection,
+            directory_folder: directory_folder.as_deref(),
+            active_path: active_path.as_deref(),
+            explorer_selection: explorer_selection.as_deref(),
+        })
+    }
+
     pub(super) fn cwd(&self, cx: &App) -> PathBuf {
         let id = self.state.current();
         if let Some(t) = self.views.get(&id).and_then(|v| v.as_terminal()) {
@@ -661,6 +1088,9 @@ impl Workspace {
                 }
             })
             .or_else(|| self.explorer.read(cx).roots().first().cloned())
+            // Default working directory rides the shared fallback chain
+            // (#316): remembered last folder, then Downloads, then Home.
+            .or_else(crate::files::fallback_folder)
             .unwrap_or_else(home)
     }
 
@@ -852,7 +1282,33 @@ impl Workspace {
     /// lifetime timer.
     pub(super) fn report_toast(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.toasts.push(text, crate::epoch_ms());
-        let lifetime = Duration::from_millis(omni_core::ToastStack::LIFETIME_MS);
+        self.arm_toast_expiry(omni_core::ToastStack::LIFETIME_MS, cx);
+        cx.notify();
+    }
+
+    /// Push a toast carrying a clickable action (label + typed payload)
+    /// with its own lifetime.
+    pub(super) fn report_toast_action(
+        &mut self,
+        text: impl Into<String>,
+        action_label: &str,
+        action: omni_core::ToastAction,
+        lifetime_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.toasts.push_with_action(
+            text,
+            Some(action_label),
+            Some(action),
+            lifetime_ms,
+            crate::epoch_ms(),
+        );
+        self.arm_toast_expiry(lifetime_ms, cx);
+        cx.notify();
+    }
+
+    fn arm_toast_expiry(&self, lifetime_ms: u64, cx: &mut Context<Self>) {
+        let lifetime = Duration::from_millis(lifetime_ms);
         cx.spawn(async move |weak, cx| {
             Timer::after(lifetime).await;
             let _ = weak.update(cx, |this, cx| {
@@ -861,6 +1317,28 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// A toast action button was clicked: dismiss the pill and run its
+    /// action. Undo dispatches to every Explorer surface — the one holding
+    /// the matching undo entry restores the item to its original location.
+    pub(super) fn run_toast_action(&mut self, toast_id: u64, cx: &mut Context<Self>) {
+        let action = self
+            .toasts
+            .toasts()
+            .iter()
+            .find(|toast| toast.id == toast_id)
+            .and_then(|toast| toast.action.clone());
+        self.toasts.dismiss(toast_id);
+        if let Some(omni_core::ToastAction::Undo(undo_id)) = action {
+            self.explorer
+                .update(cx, |files, cx| files.undo_by_id(undo_id, cx));
+            for view in self.views.values() {
+                if let Some(files) = view.as_directory() {
+                    files.update(cx, |files, cx| files.undo_by_id(undo_id, cx));
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -881,7 +1359,9 @@ impl Workspace {
         let _ = active_tab;
     }
 
-    pub(super) fn close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+    /// True when closing `id` would discard unsaved content: it is the
+    /// last view of a dirty resource.
+    fn close_dirty(&self, id: Id, cx: &App) -> bool {
         let last = self
             .state
             .tabs()
@@ -889,7 +1369,17 @@ impl Workspace {
             .filter(|t| t.resource == self.state.tabs()[&id].resource)
             .count()
             == 1;
-        let dirty = last && self.dirty(id, cx);
+        last && self.dirty(id, cx)
+    }
+
+    /// True when closing `id` must go through a confirmation prompt: it is
+    /// the last view of a dirty resource, or it runs a busy process.
+    fn close_protected(&self, id: Id, cx: &App) -> bool {
+        self.close_dirty(id, cx) || self.views.get(&id).is_some_and(|v| v.is_busy(cx))
+    }
+
+    pub(super) fn close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let dirty = self.close_dirty(id, cx);
         let busy = self.views.get(&id).is_some_and(|v| v.is_busy(cx));
         if dirty || busy {
             let options = if dirty {
@@ -925,6 +1415,71 @@ impl Workspace {
         } else {
             self.finish_close(id, w, cx)
         }
+    }
+
+    /// Batch close for Close Others / Close Tabs to the Right. Clean
+    /// targets close immediately; each protected target prompts one at a
+    /// time, waiting for the previous prompt's answer before presenting
+    /// the next, because two AppKit sheets on one window back-to-back
+    /// raise an exception or lose the second prompt.
+    pub(super) fn close_many(&mut self, targets: Vec<Id>, w: &mut Window, cx: &mut Context<Self>) {
+        let mut queue: std::collections::VecDeque<Id> = targets
+            .into_iter()
+            .filter(|id| self.state.tab(*id).is_some())
+            .collect();
+        while let Some(&id) = queue.front() {
+            if self.close_protected(id, cx) {
+                break;
+            }
+            queue.pop_front();
+            self.finish_close(id, w, cx);
+        }
+        if queue.is_empty() {
+            return;
+        }
+        cx.spawn_in(w, async move |weak, cx| {
+            while let Some(id) = queue.pop_front() {
+                let Ok(Some((dirty, answer))) = weak.update_in(cx, |this, w, cx| {
+                    // The tab may have been closed by another means while
+                    // an earlier prompt in this batch was answered.
+                    if this.state.tab(id).is_none() || !this.close_protected(id, cx) {
+                        return None;
+                    }
+                    let dirty = this.close_dirty(id, cx);
+                    let options = if dirty {
+                        vec!["Save", "Cancel", "Discard"]
+                    } else {
+                        vec!["Terminate", "Cancel"]
+                    };
+                    let answer = w.prompt(
+                        PromptLevel::Warning,
+                        if dirty {
+                            "Save changes before closing?"
+                        } else {
+                            "Terminate the running process?"
+                        },
+                        Some(&this.title(id, cx)),
+                        &options,
+                        cx,
+                    );
+                    Some((dirty, answer))
+                }) else {
+                    return;
+                };
+                let Ok(choice) = answer.await else { return };
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    if this.state.tab(id).is_none() {
+                        return;
+                    }
+                    match choice {
+                        0 if dirty => this.save(id, false, true, w, cx),
+                        0 | 2 => this.finish_close(id, w, cx),
+                        _ => {}
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {

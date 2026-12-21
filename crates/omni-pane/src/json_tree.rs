@@ -1,4 +1,4 @@
-use super::{large_file, name};
+use super::name;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, Window, div, prelude::*, px,
 };
@@ -271,16 +271,27 @@ impl Render for JsonTreeView {
                 .into_any_element()
         };
 
-        let path_for_menu = self.path.clone();
         let context_menu =
-            move |mut menu: PopupMenu, _w: &mut Window, _: &mut Context<PopupMenu>| {
-                let reveal_path = path_for_menu.clone();
-                menu = menu.item(PopupMenuItem::new("Reveal in Finder").on_click(
-                    move |_, _, _| {
-                        large_file::reveal_in_finder(&reveal_path);
-                    },
-                ));
-                menu
+            move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
+                // #326: standardized unified external-handoff commands.
+                menu = menu.item(
+                    PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                        w.dispatch_action(
+                            Box::new(crate::commands::Run {
+                                command: crate::commands::Command::ShowInFinder,
+                            }),
+                            cx,
+                        );
+                    }),
+                );
+                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: crate::commands::Command::OpenWith,
+                        }),
+                        cx,
+                    );
+                }))
             };
 
         let surface = div()

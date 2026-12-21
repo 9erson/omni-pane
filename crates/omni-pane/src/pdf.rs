@@ -1,11 +1,11 @@
-use super::{Command, large_file, name};
+use super::{Command, name};
 use futures::channel::oneshot;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable,
-    ListHorizontalSizingBehavior, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage,
-    ScrollStrategy, ScrollWheelEvent, SharedString, Task, Timer, UniformListDecoration,
-    UniformListScrollHandle, WeakEntity, Window, div, ease_out_quint, img, point, prelude::*, px,
-    uniform_list,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollStrategy, ScrollWheelEvent,
+    SharedString, Task, Timer, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window,
+    div, ease_out_quint, img, point, prelude::*, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
@@ -30,6 +30,8 @@ use std::{
 };
 
 pub const PAGE_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+/// Byte budget for the per-page text-layout LRU (separate from the bitmap LRU).
+const TEXT_LAYOUT_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGE_BITMAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PAGE_BITMAP_DIM: u32 = 4096;
 const PAGE_GAP_PX: f64 = 16.0;
@@ -40,6 +42,43 @@ const ENGINE_NOT_FOUND_REASON: &str = "PDF engine not found";
 const ENCRYPTED_REASON: &str = "Encrypted PDFs are not supported yet";
 
 type FileStamp = Option<(SystemTime, u64)>;
+
+/// Map a content-space pointer position to a page-relative normalized point
+/// inside the page card for page row `row`. Pure layout math shared by the
+/// selection hit-test path and unit tests, mirroring `render_page_row`'s
+/// card centering. When `clamp_to_card` is set, a point in the card's row but
+/// outside the card snaps to the nearest card edge (drag confinement);
+/// otherwise out-of-card points yield `None` (plain press hits nothing).
+#[allow(clippy::too_many_arguments)]
+fn page_point_in_card(
+    dw: f64,
+    dh: f64,
+    row_w: f64,
+    slot_h: f64,
+    scroll_left: f64,
+    scroll_top: f64,
+    x: f64,
+    y: f64,
+    row: usize,
+    clamp_to_card: bool,
+) -> Option<(f32, f32)> {
+    if dw <= 0.0 || dh <= 0.0 || slot_h <= 0.0 {
+        return None;
+    }
+    let content_x = x + scroll_left;
+    let content_y = y + scroll_top;
+    let card_x = ((row_w - dw) / 2.0).max(0.0);
+    let card_y = ((slot_h - dh) / 2.0).max(0.0);
+    let mut rx = (content_x - card_x) / dw;
+    let mut ry = (content_y - row as f64 * slot_h - card_y) / dh;
+    if clamp_to_card {
+        rx = rx.clamp(0.0, 1.0);
+        ry = ry.clamp(0.0, 1.0);
+    } else if !(0.0..=1.0).contains(&rx) || !(0.0..=1.0).contains(&ry) {
+        return None;
+    }
+    Some((rx as f32, ry as f32))
+}
 
 fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
     crate::file_watch::Stamp::from_tuple(stamp)
@@ -270,9 +309,30 @@ enum WorkerReq {
         active_gen: Arc<AtomicU64>,
         reply: oneshot::Sender<Option<Vec<SearchMatch>>>,
     },
+    ExtractText {
+        doc_id: u64,
+        page_index: u32,
+        expected_gen: u64,
+        active_gen: Arc<AtomicU64>,
+        reply: oneshot::Sender<Option<omni_core::pdf_selection::PageTextLayout>>,
+    },
     Close {
         doc_id: u64,
     },
+    ExportPages {
+        doc_id: u64,
+        jobs: Vec<ExportJob>,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
+}
+
+/// One page raster job of a PNG page export: rasterize `page_index` at
+/// `pixel_w` x `pixel_h` and write it to `path`.
+struct ExportJob {
+    page_index: u32,
+    pixel_w: u32,
+    pixel_h: u32,
+    path: PathBuf,
 }
 
 #[derive(Clone)]
@@ -410,8 +470,38 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                 let matches = search_document_in_worker(doc, &query, expected_gen, &active_gen);
                 let _ = reply.send(matches);
             }
+            WorkerReq::ExtractText {
+                doc_id,
+                page_index,
+                expected_gen,
+                active_gen,
+                reply,
+            } => {
+                if active_gen.load(Ordering::Relaxed) != expected_gen {
+                    let _ = reply.send(None);
+                    continue;
+                }
+                let result = match docs.get(&doc_id) {
+                    Some(doc) => extract_page_text_in_worker(doc, page_index),
+                    None => None,
+                };
+                if active_gen.load(Ordering::Relaxed) == expected_gen {
+                    let _ = reply.send(result);
+                }
+            }
             WorkerReq::Close { doc_id } => {
                 docs.remove(&doc_id);
+            }
+            WorkerReq::ExportPages {
+                doc_id,
+                jobs,
+                reply,
+            } => {
+                let result = match docs.get(&doc_id) {
+                    Some(doc) => export_pages_in_worker(doc, &jobs),
+                    None => Err("PDF document closed".to_owned()),
+                };
+                let _ = reply.send(result);
             }
         }
     }
@@ -559,6 +649,39 @@ fn raster_page_in_worker(
     })
 }
 
+/// Rasterize each export job's page at its fixed pixel size and write it as a
+/// sibling PNG, stopping at the first failure. Returns the number of pages
+/// written when every job succeeded.
+fn export_pages_in_worker(doc: &PdfDocument<'_>, jobs: &[ExportJob]) -> Result<usize, String> {
+    for job in jobs {
+        let idx =
+            u16::try_from(job.page_index).map_err(|_| "Page index out of bounds".to_owned())?;
+        let page = doc
+            .pages()
+            .get(idx)
+            .map_err(|_| format!("Unable to load page {}", job.page_index + 1))?;
+        let config = PdfRenderConfig::new()
+            .set_fixed_size(job.pixel_w.max(1) as i32, job.pixel_h.max(1) as i32)
+            .set_format(PdfBitmapFormat::BGRA)
+            .set_reverse_byte_order(false);
+        let bitmap = page
+            .render_with_config(&config)
+            .map_err(|_| format!("Unable to render page {}", job.page_index + 1))?;
+        let width = bitmap.width().max(1) as u32;
+        let height = bitmap.height().max(1) as u32;
+        // The raster is BGRA for GPUI; PNG wants RGBA, so swap R and B.
+        let mut rgba = bitmap.as_raw_bytes().to_vec();
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        let img = RgbaImage::from_raw(width, height, rgba)
+            .ok_or_else(|| "Invalid raster buffer".to_owned())?;
+        img.save(&job.path)
+            .map_err(|err| format!("Unable to write PNG: {err}"))?;
+    }
+    Ok(jobs.len())
+}
+
 fn normalize_segment_rect(
     page: &PdfPage<'_>,
     rect: PdfRect,
@@ -638,6 +761,66 @@ fn search_document_in_worker(
     }
 }
 
+/// Extract a page's text layout on the worker thread: page text in reading
+/// order plus one normalized, line-tagged rect per Unicode scalar. Rects go
+/// through the same 10k-pixel normalization path as search-match segment
+/// rects. Returns `None` when the page or its text is unreadable.
+fn extract_page_text_in_worker(
+    doc: &PdfDocument<'_>,
+    page_index: u32,
+) -> Option<omni_core::pdf_selection::PageTextLayout> {
+    use omni_core::pdf_selection::{CharBox, PageTextLayout};
+
+    let idx = u16::try_from(page_index).ok()?;
+    let page = doc.pages().get(idx).ok()?;
+    let text = page.text().ok()?;
+    let ref_cfg = PdfRenderConfig::new().set_fixed_size(10_000, 10_000);
+
+    // Line membership: pdfium text segments are line-shaped; tag each char
+    // index with its segment order.
+    let mut line_of: HashMap<usize, usize> = HashMap::new();
+    let segments = text.segments();
+    for seg_idx in 0..segments.len() {
+        let Ok(segment) = segments.get(seg_idx) else {
+            continue;
+        };
+        let chars = segment.chars().ok()?;
+        let Some(first) = chars.first_char_index() else {
+            continue;
+        };
+        let Some(last) = chars.last_char_index() else {
+            continue;
+        };
+        for char_idx in first..=last {
+            line_of.insert(char_idx, seg_idx as usize);
+        }
+    }
+
+    let mut layout = PageTextLayout::default();
+    for c in text.chars().iter() {
+        let Some(ch) = c.unicode_char() else {
+            continue;
+        };
+        let Ok(bounds) = c.loose_bounds() else {
+            continue;
+        };
+        let rect = normalize_segment_rect(&page, bounds, &ref_cfg);
+        let index = layout.text.len();
+        layout.text.push(ch);
+        layout.chars.push(CharBox {
+            index,
+            rect: omni_core::pdf_selection::SelectionRect {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+            },
+            line: line_of.get(&c.index()).copied().unwrap_or(0),
+        });
+    }
+    Some(layout)
+}
+
 fn target_raster_dimensions(
     page_w: f64,
     page_h: f64,
@@ -667,6 +850,40 @@ fn target_raster_dimensions(
 
 fn quantize_scale_key(display_scale: f64, backing_scale: f64) -> u32 {
     ((display_scale * backing_scale * 1000.0).round().max(1.0)) as u32
+}
+
+/// Parse a HUD zoom-percentage field (`"150"`, `"150%"`, `" 150 % "`) into a
+/// scale clamped to the global zoom range. Non-positive or non-finite input
+/// yields `None` so the caller reverts the draft.
+fn parse_zoom_percent(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    let trimmed = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    let value: f64 = trimmed.parse().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Some(ZoomState::clamp_scale(value / 100.0))
+}
+
+/// Parse a HUD page-jump field (`"12"`, `"12 of 50"`) into a clamped zero-based
+/// page index. The leading integer wins; out-of-range pages clamp to the ends.
+fn parse_page_number(text: &str, total_pages: usize) -> Option<usize> {
+    if total_pages == 0 {
+        return None;
+    }
+    let token = text.trim().split_whitespace().next()?;
+    let page: u64 = token.parse().ok()?;
+    Some((page.max(1) as usize).min(total_pages) - 1)
+}
+
+/// Hand `path` to macOS Preview via `open -a Preview`. Fire-and-forget; any
+/// spawn failure (Preview removed, non-macOS dev build) is silently ignored.
+fn open_in_preview(path: &Path) {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg("Preview")
+        .arg(path)
+        .spawn();
 }
 
 use crate::viewer::px_f64;
@@ -726,6 +943,10 @@ pub struct PdfView {
 
     page_cache: PageBitmapLru<Arc<RenderImage>>,
     in_flight: HashSet<CacheKey>,
+    /// Per-page text layouts keyed by `(page_index, 0)` under their own byte
+    /// budget; invalidated by the raster generation on document reload.
+    text_cache: PageBitmapLru<omni_core::pdf_selection::PageTextLayout>,
+    text_in_flight: HashSet<u32>,
     settled_scale_key: Option<u32>,
     settled_display_scale: Option<f64>,
     raster_generation: u64,
@@ -735,6 +956,18 @@ pub struct PdfView {
     hud_visible: bool,
     hud_fade_epoch: u64,
     hud_hide_task: Option<Task<()>>,
+    /// True while the pointer hovers the HUD pill: the fade timer freezes.
+    hud_hover: bool,
+    /// True while the zoom-percentage inline edit input is active.
+    zoom_editing: bool,
+    /// True while the page-jump inline edit input is active.
+    page_editing: bool,
+    /// Transient pill message (e.g. PNG export completion), shown while the
+    /// HUD is visible.
+    hud_message: Option<String>,
+    /// Inline HUD edit inputs: click-to-edit zoom percentage and page number.
+    zoom_input: Entity<InputState>,
+    page_input: Entity<InputState>,
 
     search_open: bool,
     search_input: Entity<InputState>,
@@ -744,6 +977,15 @@ pub struct PdfView {
     search_matches: Vec<SearchMatch>,
     matches_by_page: HashMap<u32, Vec<(usize, NormalizedRect)>>,
     active_match: Option<usize>,
+
+    /// Drag text selection (#349): the page holding the selection (index-based,
+    /// so it survives zoom, scroll, resize and page navigation), the selection
+    /// state machine over that page's text layout, and the page an active
+    /// press-drag started on (drags stay confined to it). Cleared only on
+    /// document reload; never persisted.
+    selection_page: Option<u32>,
+    selection_model: omni_core::pdf_selection::SelectionModel,
+    selection_drag: Option<u32>,
 
     workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
@@ -761,6 +1003,25 @@ impl PdfView {
         cx.subscribe_in(&search_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.on_search_query_changed(window, cx);
+            }
+        })
+        .detach();
+
+        let zoom_input = cx.new(|cx| InputState::new(window, cx).placeholder("100"));
+        cx.subscribe_in(&zoom_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_zoom_edit(window, cx);
+            } else if matches!(event, InputEvent::Blur) {
+                this.cancel_zoom_edit(window, cx);
+            }
+        })
+        .detach();
+        let page_input = cx.new(|cx| InputState::new(window, cx).placeholder("1"));
+        cx.subscribe_in(&page_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_page_edit(window, cx);
+            } else if matches!(event, InputEvent::Blur) {
+                this.cancel_page_edit(window, cx);
             }
         })
         .detach();
@@ -788,6 +1049,8 @@ impl PdfView {
             watch,
             error: None,
             page_cache: PageBitmapLru::new(PAGE_CACHE_BUDGET_BYTES),
+            text_cache: PageBitmapLru::new(TEXT_LAYOUT_BUDGET_BYTES),
+            text_in_flight: HashSet::new(),
             in_flight: HashSet::new(),
             settled_scale_key: None,
             settled_display_scale: None,
@@ -797,6 +1060,12 @@ impl PdfView {
             hud_visible: false,
             hud_fade_epoch: 0,
             hud_hide_task: None,
+            hud_hover: false,
+            zoom_editing: false,
+            page_editing: false,
+            hud_message: None,
+            zoom_input,
+            page_input,
             search_open: false,
             search_input,
             searching: false,
@@ -805,6 +1074,9 @@ impl PdfView {
             search_matches: Vec::new(),
             matches_by_page: HashMap::new(),
             active_match: None,
+            selection_page: None,
+            selection_model: omni_core::pdf_selection::SelectionModel::default(),
+            selection_drag: None,
             workspace_run: Some(on_command),
         };
         cx.on_release(|this, cx| {
@@ -840,7 +1112,9 @@ impl PdfView {
     fn zoom_label(&self) -> String {
         let scale = self.current_effective_scale();
         let pct = (scale * 100.0).round() as i64;
-        if self.zoom.is_fit() {
+        if self.zoom.is_fit_page() {
+            format!("{pct}% (Fit Page)")
+        } else if self.zoom.is_fit() {
             format!("{pct}% (Fit Width)")
         } else if (scale - 1.0).abs() < 0.005 {
             "100% (1:1)".into()
@@ -894,6 +1168,20 @@ impl PdfView {
         }
     }
 
+    /// Vertical extent available to a page: the viewport height itself for a
+    /// single-page document, or the height minus one inter-page gap so stacked
+    /// pages still fit per viewport in Fit Page mode.
+    fn fit_available_height(&self) -> f64 {
+        let vh = px_f64(self.viewport_bounds.size.height);
+        if vh <= 1.0 {
+            self.max_page_height
+        } else if self.page_sizes.len() > 1 && vh > PAGE_GAP_PX {
+            vh - PAGE_GAP_PX
+        } else {
+            vh
+        }
+    }
+
     fn current_effective_scale(&self) -> f64 {
         if !self.probed || self.page_sizes.is_empty() {
             return self.zoom.scale.unwrap_or(1.0);
@@ -901,12 +1189,29 @@ impl PdfView {
         if px_f64(self.viewport_bounds.size.width) <= 1.0 && self.zoom.is_fit() {
             return 1.0;
         }
+        if self.zoom.is_fit_page() {
+            return self.zoom.effective_page_scale(
+                self.max_page_width,
+                self.max_page_height,
+                self.fit_available_width(),
+                self.fit_available_height(),
+            );
+        }
         self.zoom
             .effective_width_scale(self.max_page_width, self.fit_available_width())
     }
 
     fn slot_height_for_scale(&self, scale: f64) -> f64 {
-        (self.max_page_height * scale).round().max(24.0) + PAGE_GAP_PX
+        let content = (self.max_page_height * scale).round().max(24.0) + PAGE_GAP_PX;
+        // When the whole page track fits inside the viewport, give the slot the
+        // full viewport height so the list has no extra scroll extent and the
+        // page centers vertically inside non-scrollable dark margin.
+        let vh = px_f64(self.viewport_bounds.size.height);
+        if vh > 1.0 && content <= vh {
+            vh
+        } else {
+            content
+        }
     }
 
     fn adjust_scroll_for_scale_change(&self, old_scale: f64, new_scale: f64, anchor_y: f64) {
@@ -965,22 +1270,45 @@ impl PdfView {
         }));
     }
 
-    fn reveal_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reveal_hud(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_hud_in(cx);
+    }
+
+    /// Window-independent half of [`Self::reveal_hud`], usable from async
+    /// completion handlers that hold no window handle. The fade timer freezes
+    /// while the pointer hovers the pill or a HUD edit input is active; once
+    /// the freeze lifts, the pill hides after one more full delay.
+    fn reveal_hud_in(&mut self, cx: &mut Context<Self>) {
         self.hud_fade_epoch += 1;
         let epoch = self.hud_fade_epoch;
         if !self.hud_visible {
             self.hud_visible = true;
             cx.notify();
         }
-        self.hud_hide_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            Timer::after(Duration::from_millis(HUD_FADE_DELAY_MS)).await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.hud_fade_epoch == epoch && !this.search_open {
-                    this.hud_visible = false;
-                    cx.notify();
+        self.hud_hide_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                Timer::after(Duration::from_millis(HUD_FADE_DELAY_MS)).await;
+                let done = weak
+                    .update(cx, |this, cx| {
+                        if this.hud_fade_epoch != epoch || this.search_open || this.hud_frozen() {
+                            return false;
+                        }
+                        this.hud_visible = false;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
                 }
-            });
+            }
         }));
+    }
+
+    /// True while the auto-hide fade must pause: pointer over the pill or a
+    /// HUD inline edit input active.
+    fn hud_frozen(&self) -> bool {
+        self.hud_hover || self.zoom_editing || self.page_editing
     }
 
     fn step_page(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
@@ -997,6 +1325,128 @@ impl PdfView {
         cx.notify();
     }
 
+    /// Begin editing the zoom-percentage field: seed it with the current
+    /// percentage, close any page-jump edit, and freeze the HUD fade.
+    fn begin_zoom_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        if self.page_editing {
+            self.page_editing = false;
+        }
+        let pct = (self.current_effective_scale() * 100.0).round() as i64;
+        self.zoom_input.update(cx, |input, cx| {
+            input.set_value(&pct.to_string(), window, cx);
+            input.focus(window, cx);
+        });
+        self.zoom_editing = true;
+        cx.notify();
+    }
+
+    /// Commit the zoom-percentage edit: clamp and apply the scale, then return
+    /// focus to the PDF surface. Invalid drafts are discarded (revert).
+    fn commit_zoom_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.zoom_editing {
+            return;
+        }
+        self.zoom_editing = false;
+        let text = self.zoom_input.read(cx).value().to_string();
+        let scale = parse_zoom_percent(&text);
+        if let Some(scale) = scale
+            && self.probed
+            && self.error.is_none()
+            && !self.page_sizes.is_empty()
+        {
+            let old_scale = self.current_effective_scale();
+            self.zoom.set_scale(scale);
+            let new_scale = self.current_effective_scale();
+            let anchor_y = px_f64(self.viewport_bounds.size.height).max(1.0) * 0.5;
+            self.adjust_scroll_for_scale_change(old_scale, new_scale, anchor_y);
+            self.schedule_zoom_reraster(window, cx);
+        }
+        window.focus(&self.focus);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    /// Cancel the zoom-percentage edit (Esc or blur): revert and refocus.
+    fn cancel_zoom_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.zoom_editing {
+            return;
+        }
+        self.zoom_editing = false;
+        window.focus(&self.focus);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    /// Begin editing the page-jump field: seed it with the current page
+    /// number, close any zoom edit, and freeze the HUD fade.
+    fn begin_page_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        if self.zoom_editing {
+            self.zoom_editing = false;
+        }
+        let page_num = (self.current_page + 1).min(self.page_sizes.len() as u32);
+        self.page_input.update(cx, |input, cx| {
+            input.set_value(&page_num.to_string(), window, cx);
+            input.focus(window, cx);
+        });
+        self.page_editing = true;
+        cx.notify();
+    }
+
+    /// Commit the page-jump edit: clamp to `1..=N`, scroll there, and return
+    /// focus to the PDF surface. Invalid drafts are discarded (revert).
+    fn commit_page_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.page_editing {
+            return;
+        }
+        self.page_editing = false;
+        let text = self.page_input.read(cx).value().to_string();
+        if let Some(page_index) = parse_page_number(&text, self.page_sizes.len()) {
+            let page = page_index as u32;
+            if page != self.current_page {
+                self.current_page = page;
+                self.pinned_scroll_y = Some(None);
+                self.scroll
+                    .scroll_to_item_strict(page_index, ScrollStrategy::Top);
+            }
+        }
+        window.focus(&self.focus);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    /// Cancel the page-jump edit (Esc or blur): revert and refocus.
+    fn cancel_page_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.page_editing {
+            return;
+        }
+        self.page_editing = false;
+        window.focus(&self.focus);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    /// Cancel whichever HUD inline edit is active (Esc routed through
+    /// [`PdfCommand::CancelHudEdit`]); stop the keystroke so lower-priority
+    /// consumers never see it.
+    fn cancel_hud_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_editing = self.zoom_editing || self.page_editing;
+        if self.zoom_editing {
+            self.cancel_zoom_edit(window, cx);
+        }
+        if self.page_editing {
+            self.cancel_page_edit(window, cx);
+        }
+        if was_editing {
+            cx.stop_propagation();
+        }
+    }
+
     /// The PDF viewer's own command surface, matched exhaustively over its
     /// sub-enum — no wildcard fallthrough over foreign viewer verbs.
     pub fn apply_pdf_command(
@@ -1011,6 +1461,7 @@ impl PdfView {
             | PdfCommand::ZoomOut
             | PdfCommand::ZoomBy(_)
             | PdfCommand::ZoomFit
+            | PdfCommand::ZoomFitPage
             | PdfCommand::ZoomActual => {
                 if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
                     return;
@@ -1021,6 +1472,7 @@ impl PdfView {
                     PdfCommand::ZoomOut => self.zoom.zoom_out(old_scale),
                     PdfCommand::ZoomBy(factor) => self.zoom.zoom_by_factor(old_scale, factor),
                     PdfCommand::ZoomFit => self.zoom.reset_fit(),
+                    PdfCommand::ZoomFitPage => self.zoom.set_fit_page(),
                     PdfCommand::ZoomActual => self.zoom.set_actual_size(),
                     _ => unreachable!(),
                 }
@@ -1033,6 +1485,8 @@ impl PdfView {
             }
             PdfCommand::NextPage => self.step_page(1, window, cx),
             PdfCommand::PreviousPage => self.step_page(-1, window, cx),
+            PdfCommand::ExportCurrentPageAsPng => self.export_pages(false, cx),
+            PdfCommand::ExportAllPagesAsPng => self.export_pages(true, cx),
             PdfCommand::OpenFind => self.open_search(window, cx),
             PdfCommand::FindNext => self.cycle_search(true, cx),
             PdfCommand::FindPrevious => self.cycle_search(false, cx),
@@ -1045,7 +1499,100 @@ impl PdfView {
                     cx.stop_propagation();
                 }
             }
+            PdfCommand::CancelHudEdit => self.cancel_hud_edit(window, cx),
+            PdfCommand::CopySelection => self.copy_selection(cx),
+            PdfCommand::OpenInPreview => {
+                if self.probed && self.error.is_none() {
+                    open_in_preview(&self.path);
+                }
+                self.reveal_hud(window, cx);
+            }
         }
+    }
+
+    /// Export pages as sibling PNGs on the pdfium worker thread. `all` false
+    /// rasterizes only the page being viewed; true rasterizes the whole
+    /// document capped at [`omni_core::media_transforms::PDF_EXPORT_PAGE_CAP`]
+    /// pages. The completion (or failure) is reported in the HUD pill.
+    fn export_pages(&mut self, all: bool, cx: &mut Context<Self>) {
+        if !self.probed || self.error.is_some() {
+            // A failed-open tab has nothing to export; say so instead of
+            // silently no-oping.
+            self.hud_message = Some("PDF failed to open; export unavailable".to_owned());
+            self.reveal_hud_in(cx);
+            cx.notify();
+            return;
+        }
+        if self.page_sizes.is_empty() {
+            return;
+        }
+        let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
+            return;
+        };
+        let plan = omni_core::media_transforms::pdf_export_plan(
+            self.page_sizes.len(),
+            (!all).then_some(self.current_page),
+        );
+        // Per-page naming from the actual page index (1-based), so exporting
+        // page k writes `stem-page-k.png` and separate exports never collide.
+        let mut jobs = Vec::with_capacity(plan.page_indices.len());
+        for &page_index in &plan.page_indices {
+            let Some(path) = omni_core::media_transforms::output_path(
+                &self.path,
+                omni_core::media_transforms::MediaPreset::ExportPageAsPng {
+                    page: page_index as usize + 1,
+                },
+            ) else {
+                self.hud_message = Some("PNG export failed: unreadable file name".to_owned());
+                self.reveal_hud_in(cx);
+                cx.notify();
+                return;
+            };
+            let (page_w, page_h) = self.page_sizes[page_index as usize];
+            jobs.push(ExportJob {
+                page_index,
+                // 2x page scale: page points rounded to whole pixels, doubled.
+                pixel_w: (page_w * 2.0).round().max(1.0) as u32,
+                pixel_h: (page_h * 2.0).round().max(1.0) as u32,
+                path,
+            });
+        }
+        let truncated = plan.truncated;
+        let doc_id = doc.id;
+        let out_dir = self
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+
+        let work = cx.background_executor().spawn(async move {
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::ExportPages {
+                    doc_id,
+                    jobs,
+                    reply: tx,
+                })
+                .err()?;
+            rx.await.ok()
+        });
+
+        cx.spawn(async move |weak, cx| {
+            let outcome = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.hud_message = Some(match outcome {
+                    Some(Ok(written)) => omni_core::media_transforms::pdf_export_summary(
+                        &out_dir, written, truncated,
+                    ),
+                    Some(Err(reason)) => format!("PNG export failed: {reason}"),
+                    None => "PNG export failed: PDF engine unavailable".to_owned(),
+                });
+                this.reveal_hud_in(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1207,6 +1754,10 @@ impl PdfView {
         self.search_matches.clear();
         self.matches_by_page.clear();
         self.active_match = None;
+
+        // Clear the drag text selection on reload per design (#349).
+        self.clear_selection();
+
         if self.search_open {
             self.search_open = false;
             self.search_input
@@ -1217,6 +1768,8 @@ impl PdfView {
         for img in self.page_cache.clear() {
             cx.drop_image(img, Some(window));
         }
+        self.text_cache.clear();
+        self.text_in_flight.clear();
 
         let path = self.path.clone();
         let doc_id = NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed);
@@ -1332,6 +1885,9 @@ impl PdfView {
     ) {
         let width_changed =
             (px_f64(self.viewport_bounds.size.width) - px_f64(bounds.size.width)).abs() > 0.5;
+        // Fit Page re-fits on vertical resizes too; Fit Width only cares about width.
+        let height_changed =
+            (px_f64(self.viewport_bounds.size.height) - px_f64(bounds.size.height)).abs() > 0.5;
         let was_unsized = px_f64(self.viewport_bounds.size.width) <= 1.0;
         self.viewport_bounds = bounds;
         self.backing_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
@@ -1381,7 +1937,9 @@ impl PdfView {
         if self.settled_scale_key.is_none() || was_unsized {
             self.settled_display_scale = Some(current_scale);
             self.settled_scale_key = Some(current_key);
-        } else if width_changed && self.zoom.is_fit() && self.settled_scale_key != Some(current_key)
+        } else if (width_changed || height_changed)
+            && self.zoom.is_fit()
+            && self.settled_scale_key != Some(current_key)
         {
             self.schedule_zoom_reraster(window, cx);
         }
@@ -1408,6 +1966,22 @@ impl PdfView {
                 continue;
             }
             self.spawn_page_raster(page_ix as u32, scale_key, raster_display_scale, window, cx);
+        }
+
+        // Schedule text-layout extraction for the same visible window ±1.
+        for page_ix in visible_range
+            .clone()
+            .chain(start..visible_range.start)
+            .chain(visible_range.end..end)
+        {
+            let page = page_ix as u32;
+            if page >= self.page_sizes.len() as u32
+                || self.text_cache.contains((page, 0))
+                || self.text_in_flight.contains(&page)
+            {
+                continue;
+            }
+            self.spawn_page_text_layout(page, window, cx);
         }
     }
 
@@ -1477,6 +2051,225 @@ impl PdfView {
         .detach();
     }
 
+    /// Request a page's text layout from the worker and cache it under the
+    /// text-layout LRU. Stale results (document reload or view closed) are
+    /// dropped via the shared raster generation guard.
+    fn spawn_page_text_layout(
+        &mut self,
+        page_index: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
+            return;
+        };
+        self.text_in_flight.insert(page_index);
+
+        let generation = self.watch.generation();
+        let raster_gen = self.raster_generation;
+        let active_gen = self.active_raster_gen.clone();
+        let doc_id = doc.id;
+
+        let work = cx.background_executor().spawn(async move {
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::ExtractText {
+                    doc_id,
+                    page_index,
+                    expected_gen: raster_gen,
+                    active_gen,
+                    reply: tx,
+                })
+                .ok()?;
+            rx.await.ok().flatten()
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let outcome = work.await;
+            let _ = weak.update_in(cx, |this, _window, _cx| {
+                this.text_in_flight.remove(&page_index);
+                let fresh = this.watch.fresh(generation) && this.raster_generation == raster_gen;
+                if let (true, Some(layout)) = (fresh, outcome) {
+                    // Rough resident-size estimate: text bytes plus per-char boxes.
+                    let bytes = layout.text.len().max(1) + layout.chars.len() * 32;
+                    this.text_cache
+                        .insert((page_index, 0), (bytes / 4).max(1) as u32, 1, layout);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Cached text layout for a page, if its text layer has been extracted.
+    fn selection_layout(&mut self, page: u32) -> Option<&omni_core::pdf_selection::PageTextLayout> {
+        self.text_cache.get((page, 0))
+    }
+
+    /// Copy the drag text selection to the clipboard in reading order
+    /// (issue #350). A missing selection, missing text layout, or empty
+    /// selection string is a silent no-op; a successful copy shows no toast
+    /// (the paste is the verification), mirroring the spreadsheet copy path.
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.selection_page else {
+            return;
+        };
+        let Some(selection) = self.selection_model.selection() else {
+            return;
+        };
+        let Some(layout) = self.selection_layout(page) else {
+            return;
+        };
+        let text = omni_core::pdf_selection::selection_text(layout, selection);
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// Map a window position to the page row it lands on and the
+    /// page-relative normalized point inside that page's card. `None` when
+    /// the point falls outside every page card.
+    fn pdf_page_point(
+        &self,
+        position: Point<Pixels>,
+        clamp_to_card: bool,
+    ) -> Option<(usize, f32, f32)> {
+        if self.page_sizes.is_empty() {
+            return None;
+        }
+        let scale = self.current_effective_scale();
+        let slot_h = self.slot_height_for_scale(scale);
+        let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
+        let row_w = vw.max((self.max_page_width * scale).round() + PAGE_SIDE_PAD_PX);
+        let offset = self.scroll.0.borrow().base_handle.offset();
+        let scroll_left = (-px_f64(offset.x)).max(0.0);
+        let scroll_top = (-px_f64(offset.y)).max(0.0);
+        let x = px_f64(position.x - self.viewport_bounds.origin.x);
+        let y = px_f64(position.y - self.viewport_bounds.origin.y);
+        let content_y = y + scroll_top;
+        if content_y < 0.0 {
+            if !clamp_to_card {
+                return None;
+            }
+            // Above the first page: clamped drags snap to its top edge.
+            let (pw, ph) = self.page_sizes[0];
+            let dw = (pw * scale).round().max(1.0);
+            let dh = (ph * scale).round().max(1.0);
+            return page_point_in_card(
+                dw,
+                dh,
+                row_w,
+                slot_h,
+                scroll_left,
+                scroll_top,
+                x,
+                y,
+                0,
+                clamp_to_card,
+            )
+            .map(|(rx, ry)| (0, rx, ry));
+        }
+        let row = (content_y / slot_h).floor() as usize;
+        let (pw, ph) = *self.page_sizes.get(row)?;
+        let dw = (pw * scale).round().max(1.0);
+        let dh = (ph * scale).round().max(1.0);
+        let (rx, ry) = page_point_in_card(
+            dw,
+            dh,
+            row_w,
+            slot_h,
+            scroll_left,
+            scroll_top,
+            x,
+            y,
+            row,
+            clamp_to_card,
+        )?;
+        Some((row, rx, ry))
+    }
+
+    /// Left-press on the page surface: plain press collapses the selection to
+    /// the character under the pointer (no drag threshold); shift-press
+    /// extends from the existing anchor. Pages without a text layer quietly
+    /// do nothing. State half of the GPUI mouse handler, testable without GPUI.
+    fn selection_press(&mut self, position: Point<Pixels>, extend_from_anchor: bool) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        let Some((page, x, y)) = self.pdf_page_point(position, false) else {
+            return;
+        };
+        let page = page as u32;
+        // Pages without a text layer (or whose layout has not been extracted
+        // yet) quietly do nothing.
+        let Some(layout) = self.text_cache.get((page, 0)) else {
+            return;
+        };
+        if layout.chars.is_empty() {
+            return;
+        }
+        if extend_from_anchor && self.selection_page == Some(page) {
+            // Shift-press extends from the existing anchor on this page.
+            self.selection_model.extend(layout, x, y);
+        } else {
+            // Plain press on a character collapses the selection to it.
+            self.selection_page = Some(page);
+            self.selection_model.begin(layout, x, y);
+        }
+        self.selection_drag = Some(page);
+    }
+
+    /// Press-drag move: extends the selection head, confined to the page the
+    /// drag started on; points outside the page card clamp to its edges so
+    /// line-end selection works. State half of the GPUI mouse-move handler.
+    fn selection_drag_to(&mut self, position: Point<Pixels>, dragging: bool) {
+        let Some(drag_page) = self.selection_drag else {
+            return;
+        };
+        if !dragging {
+            self.selection_drag = None;
+            return;
+        }
+        let Some((page, x, y)) = self.pdf_page_point(position, true) else {
+            return;
+        };
+        if page as u32 != drag_page {
+            return;
+        }
+        let Some(layout) = self.text_cache.get((drag_page, 0)) else {
+            return;
+        };
+        if layout.chars.is_empty() {
+            return;
+        }
+        self.selection_model.extend(layout, x, y);
+    }
+
+    /// Release ends the drag but keeps the selection.
+    fn selection_release(&mut self) {
+        self.selection_drag = None;
+    }
+
+    /// Clear the selection (document reload per design).
+    fn clear_selection(&mut self) {
+        self.selection_page = None;
+        self.selection_model.clear();
+        self.selection_drag = None;
+    }
+
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        self.selection_press(event.position, event.modifiers.shift);
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.selection_release();
+    }
+
     fn on_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
@@ -1500,7 +2293,13 @@ impl PdfView {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection_drag_to(event.position, event.dragging());
         if self.probed && self.error.is_none() && !self.page_sizes.is_empty() {
             self.reveal_hud(window, cx);
         }
@@ -1582,6 +2381,33 @@ impl PdfView {
             }
         }
 
+        // Drag text selection (#349): drawn after the search-match overlays so
+        // the newest action wins. Index-based selection rendered through the
+        // pure model's per-line rects tracks glyphs at any zoom because the
+        // rects are normalized page-relative.
+        if self.selection_page == Some(page_u32)
+            && let Some(sel) = self.selection_model.selection()
+            && sel.start < sel.end
+            && let Some(layout) = self.selection_layout(page_u32)
+        {
+            for r in omni_core::pdf_selection::selection_rects(layout, sel) {
+                let rx = (r.rect.x as f64 * dw) as f32;
+                let ry = (r.rect.y as f64 * dh) as f32;
+                let rw = (r.rect.w as f64 * dw).max(2.0) as f32;
+                let rh = (r.rect.h as f64 * dh).max(2.0) as f32;
+                card = card.child(
+                    div()
+                        .absolute()
+                        .left(px(rx))
+                        .top(px(ry))
+                        .w(px(rw))
+                        .h(px(rh))
+                        .rounded(px(1.))
+                        .bg(gpui::rgba(0x3b82f680)),
+                );
+            }
+        }
+
         div()
             .id(("pdf-page-row", index))
             .w(px(row_w as f32))
@@ -1593,7 +2419,7 @@ impl PdfView {
             .into_any_element()
     }
 
-    fn render_hud_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_hud_overlay(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         if (!self.hud_visible && !self.search_open)
             || !self.probed
             || self.error.is_some()
@@ -1602,16 +2428,49 @@ impl PdfView {
             return div().into_any_element();
         }
 
+        use crate::viewer_commands::PdfCommand;
+
         let total_pages = self.page_sizes.len();
         let page_num = (self.current_page as usize + 1).min(total_pages);
         let at_first = page_num <= 1;
         let at_last = page_num >= total_pages;
-        let run_prev = self.workspace_run.clone();
-        let run_next = self.workspace_run.clone();
+        let zoom_label = self.zoom_label();
+        let zoom_editing = self.zoom_editing;
+        let page_editing = self.page_editing;
+
+        let run = |cmd| {
+            let run_cb = self.workspace_run.clone();
+            move |_: &gpui::ClickEvent, w: &mut Window, cx: &mut App| {
+                if let Some(run) = &run_cb {
+                    run(cmd, w, cx);
+                }
+            }
+        };
+        let cmd = |c: crate::viewer_commands::PdfCommand| {
+            crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(c))
+        };
+
+        // #303: HUD controls carry the shared "Action (shortcut)" tooltip
+        // with the shortcut resolved live from the keymap, so Settings
+        // overrides appear automatically. The page and match navigators and
+        // the find-close control are the command-backed HUD verbs.
+        let prev_page_tip =
+            crate::commands::tooltip_text("Previous Page", cmd(PdfCommand::PreviousPage), w);
+        let next_page_tip =
+            crate::commands::tooltip_text("Next Page", cmd(PdfCommand::NextPage), w);
+        let match_prev_tip =
+            crate::commands::tooltip_text("Previous Match", cmd(PdfCommand::FindPrevious), w);
+        let match_next_tip =
+            crate::commands::tooltip_text("Next Match", cmd(PdfCommand::FindNext), w);
+        let find_close_tip =
+            crate::commands::tooltip_text("Close Find", cmd(PdfCommand::CloseFind), w);
 
         let mut pill = div()
             .id("pdf-hud-pill")
             .occlude()
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                this.hud_hover = *hovered;
+            }))
             .flex()
             .items_center()
             .gap_2()
@@ -1628,44 +2487,88 @@ impl PdfView {
                     .xsmall()
                     .label("‹")
                     .disabled(at_first)
-                    .on_click(move |_, w, cx| {
-                        if let Some(run) = &run_prev {
-                            run(
-                                crate::commands::Command::Viewer(
-                                    crate::viewer_commands::ViewerCommand::Pdf(
-                                        crate::viewer_commands::PdfCommand::PreviousPage,
-                                    ),
-                                ),
-                                w,
-                                cx,
-                            );
-                        }
-                    }),
+                    .tooltip(prev_page_tip)
+                    .on_click(run(cmd(PdfCommand::PreviousPage))),
             )
-            .child(
+            .child(if page_editing {
                 div()
+                    .key_context(crate::command_registry::KEY_CTX_PDF_EDIT_INPUT)
+                    .w(px(56.))
+                    .child(Input::new(&self.page_input).xsmall())
+                    .into_any_element()
+            } else {
+                div()
+                    .id("pdf-page-label")
+                    .cursor_pointer()
+                    .min_w(px(64.))
                     .text_color(cx.theme().foreground)
-                    .child(format!("page {page_num} / {total_pages}")),
-            )
+                    .on_click(cx.listener(|this, _, w, cx| this.begin_page_edit(w, cx)))
+                    .child(format!("{page_num} of {total_pages}"))
+                    .into_any_element()
+            })
             .child(
                 Button::new("pdf-next-page")
                     .xsmall()
                     .label("›")
                     .disabled(at_last)
-                    .on_click(move |_, w, cx| {
-                        if let Some(run) = &run_next {
-                            run(
-                                crate::commands::Command::Viewer(
-                                    crate::viewer_commands::ViewerCommand::Pdf(
-                                        crate::viewer_commands::PdfCommand::NextPage,
-                                    ),
-                                ),
-                                w,
-                                cx,
-                            );
-                        }
-                    }),
+                    .tooltip(next_page_tip)
+                    .on_click(run(cmd(PdfCommand::NextPage))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+            .child(
+                Button::new("pdf-zoom-out")
+                    .xsmall()
+                    .label("-")
+                    .on_click(run(cmd(PdfCommand::ZoomOut))),
+            )
+            .child(if zoom_editing {
+                div()
+                    .key_context(crate::command_registry::KEY_CTX_PDF_EDIT_INPUT)
+                    .w(px(64.))
+                    .child(Input::new(&self.zoom_input).xsmall())
+                    .into_any_element()
+            } else {
+                div()
+                    .id("pdf-zoom-label")
+                    .cursor_pointer()
+                    .min_w(px(64.))
+                    .text_color(cx.theme().foreground)
+                    .on_click(cx.listener(|this, _, w, cx| this.begin_zoom_edit(w, cx)))
+                    .child(zoom_label)
+                    .into_any_element()
+            })
+            .child(
+                Button::new("pdf-zoom-in")
+                    .xsmall()
+                    .label("+")
+                    .on_click(run(cmd(PdfCommand::ZoomIn))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+            .child(
+                Button::new("pdf-fit-width")
+                    .xsmall()
+                    .label("Fit Width")
+                    .on_click(run(cmd(PdfCommand::ZoomFit))),
+            )
+            .child(
+                Button::new("pdf-fit-page")
+                    .xsmall()
+                    .label("Fit Page")
+                    .on_click(run(cmd(PdfCommand::ZoomFitPage))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+            .child(
+                Button::new("pdf-open-preview")
+                    .xsmall()
+                    .label("Open in Preview")
+                    .on_click(run(cmd(PdfCommand::OpenInPreview))),
             );
+
+        if let Some(message) = self.hud_message.clone() {
+            pill = pill
+                .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+                .child(div().text_color(cx.theme().muted_foreground).child(message));
+        }
 
         if self.search_open {
             let query_empty = self.search_input.read(cx).value().is_empty();
@@ -1705,6 +2608,7 @@ impl PdfView {
                         .xsmall()
                         .label("‹")
                         .disabled(!has_matches)
+                        .tooltip(match_prev_tip)
                         .on_click(move |_, w, cx| {
                             if let Some(run) = &run_find_prev {
                                 run(
@@ -1724,6 +2628,7 @@ impl PdfView {
                         .xsmall()
                         .label("›")
                         .disabled(!has_matches)
+                        .tooltip(match_next_tip)
                         .on_click(move |_, w, cx| {
                             if let Some(run) = &run_find_next {
                                 run(
@@ -1742,6 +2647,7 @@ impl PdfView {
                     Button::new("pdf-search-close")
                         .xsmall()
                         .label("×")
+                        .tooltip(find_close_tip)
                         .on_click(move |_, w, cx| {
                             if let Some(run) = &run_close {
                                 run(
@@ -1823,9 +2729,27 @@ impl PdfView {
                             .child(
                                 Button::new("pdf-reveal")
                                     .small()
-                                    .label("Reveal in Finder")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        large_file::reveal_in_finder(&this.path);
+                                    .label("Show in Finder")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::ShowInFinder,
+                                            }),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("pdf-open-with")
+                                    .small()
+                                    .label("Open With…")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::OpenWith,
+                                            }),
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),
@@ -1853,9 +2777,15 @@ impl Focusable for PdfView {
 }
 
 impl Render for PdfView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.workspace_run.clone();
-        let path_for_menu = self.path.clone();
+        // #350: the context-menu Copy entry appears only while a drag text
+        // selection exists (dynamic-entry precedent from the Files menu).
+        let has_selection = self.selection_page.is_some()
+            && self
+                .selection_model
+                .selection()
+                .is_some_and(|s| s.end > s.start);
         let context_menu =
             move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
                 use crate::viewer_commands::{PdfCommand, ViewerCommand};
@@ -1863,7 +2793,8 @@ impl Render for PdfView {
                 for (label, cmd) in [
                     ("Zoom In", pdf(PdfCommand::ZoomIn)),
                     ("Zoom Out", pdf(PdfCommand::ZoomOut)),
-                    ("Zoom to Fit", pdf(PdfCommand::ZoomFit)),
+                    ("Fit Width", pdf(PdfCommand::ZoomFit)),
+                    ("Fit Page", pdf(PdfCommand::ZoomFitPage)),
                     ("Actual Size (100%)", pdf(PdfCommand::ZoomActual)),
                 ] {
                     let run_cb = run_cb.clone();
@@ -1891,13 +2822,52 @@ impl Render for PdfView {
                             }),
                     );
                 }
-                let reveal_path = path_for_menu.clone();
-                menu.separator()
-                    .item(
-                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
-                            large_file::reveal_in_finder(&reveal_path);
+                let run_open = run_cb.clone();
+                if has_selection {
+                    let run_copy = run_cb.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(super::commands::shortcut_label(
+                            "Copy",
+                            pdf(PdfCommand::CopySelection),
+                            w,
+                        ))
+                        .on_click(move |_, w, cx| {
+                            if let Some(run) = &run_copy {
+                                run(pdf(PdfCommand::CopySelection), w, cx);
+                            }
                         }),
-                    )
+                    );
+                }
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Open in Preview").on_click(move |_, w, cx| {
+                            if let Some(run) = &run_open {
+                                run(pdf(PdfCommand::OpenInPreview), w, cx);
+                            }
+                        }),
+                    );
+                // #326: standardized unified external-handoff commands.
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                            w.dispatch_action(
+                                Box::new(crate::commands::Run {
+                                    command: Command::ShowInFinder,
+                                }),
+                                cx,
+                            );
+                        }),
+                    );
+                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: Command::OpenWith,
+                        }),
+                        cx,
+                    );
+                }))
             };
 
         let content: AnyElement = if let Some(reason) = self.error.clone() {
@@ -1926,6 +2896,13 @@ impl Render for PdfView {
             .into_any_element()
         };
 
+        // The selection press handler sits on the page area, not the surface:
+        // the HUD pill is an occluded sibling painted after it, so presses
+        // into the HUD/search inputs never reach the selection handlers.
+        let page_area = div()
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .child(content);
+
         let surface = div()
             .id("pdf-viewer-surface")
             .key_context(crate::command_registry::KEY_CTX_PDF)
@@ -1936,8 +2913,10 @@ impl Render for PdfView {
             .bg(cx.theme().muted)
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .child(content)
-            .child(self.render_hud_overlay(cx));
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .child(page_area)
+            .child(self.render_hud_overlay(window, cx));
 
         div()
             .id("pdf-viewer-menu")
@@ -1950,6 +2929,70 @@ impl Render for PdfView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn zoom_ladder_steps_and_clamps() {
+        // Stepping up from shrink-to-fit uses the effective scale as the base.
+        let mut z = ZoomState::default();
+        assert!(z.is_fit());
+        z.zoom_in(0.5);
+        assert_eq!(z.scale, Some(0.625)); // 0.5 * ZOOM_STEP (1.25)
+        z.zoom_in(0.625);
+        assert_eq!(z.scale, Some(0.78125));
+        // Zooming out reverses along the same ladder.
+        z.zoom_out(0.78125);
+        assert_eq!(z.scale, Some(0.625));
+
+        // The ladder clamps at MAX_ZOOM and never passes it.
+        let mut maxed = ZoomState::default();
+        maxed.zoom_in(omni_core::viewer::MAX_ZOOM);
+        assert_eq!(maxed.scale, Some(omni_core::viewer::MAX_ZOOM));
+        // ...and at MIN_ZOOM going down.
+        let mut mined = ZoomState {
+            scale: Some(omni_core::viewer::MIN_ZOOM),
+            ..ZoomState::default()
+        };
+        mined.zoom_out(omni_core::viewer::MIN_ZOOM);
+        assert_eq!(mined.scale, Some(omni_core::viewer::MIN_ZOOM));
+
+        // Entering an explicit percentage from fit mode fixes the scale.
+        let mut fit = ZoomState::default();
+        fit.set_scale(parse_zoom_percent("150").unwrap());
+        assert_eq!(fit.scale, Some(1.5));
+
+        // Percentage parse: suffix, whitespace, clamping, rejects.
+        assert_eq!(parse_zoom_percent("150%"), Some(1.5));
+        assert_eq!(parse_zoom_percent(" 150 % "), Some(1.5));
+        assert_eq!(
+            parse_zoom_percent("9999"),
+            Some(omni_core::viewer::MAX_ZOOM)
+        );
+        assert_eq!(parse_zoom_percent("1"), Some(omni_core::viewer::MIN_ZOOM));
+        assert_eq!(parse_zoom_percent(""), None);
+        assert_eq!(parse_zoom_percent("abc"), None);
+        assert_eq!(parse_zoom_percent("0"), None);
+        assert_eq!(parse_zoom_percent("-10"), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn page_jump_parses_and_clamps() {
+        // 1-based page numbers map to zero-based indices.
+        assert_eq!(parse_page_number("1", 50), Some(0));
+        assert_eq!(parse_page_number("25", 50), Some(24));
+        assert_eq!(parse_page_number("50", 50), Some(49));
+        // "N of M" form keeps the leading integer.
+        assert_eq!(parse_page_number("12 of 50", 50), Some(11));
+        assert_eq!(parse_page_number("  12  ", 50), Some(11));
+        // Out-of-range pages clamp to the ends.
+        assert_eq!(parse_page_number("0", 50), Some(0));
+        assert_eq!(parse_page_number("9999", 50), Some(49));
+        // Negative numbers are invalid input: revert, like garbage text.
+        assert_eq!(parse_page_number("-3", 50), None);
+        // Unparseable and empty documents revert.
+        assert_eq!(parse_page_number("", 50), None);
+        assert_eq!(parse_page_number("page 3", 50), None);
+        assert_eq!(parse_page_number("1", 0), None);
+    }
 
     #[::core::prelude::v1::test]
     fn lru_cache_tracks_bgra_bytes_promotes_recency_and_evicts_oldest() {
@@ -2214,5 +3257,407 @@ mod tests {
         );
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_extracts_text_layout_with_normalized_char_rects_when_engine_present() {
+        let Ok(worker) = ensure_engine() else {
+            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-text-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("text.pdf");
+        fs::write(
+            &pdf_path,
+            build_searchable_test_pdf(&["alpha beta gamma", "second page"]),
+        )
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9300,
+                path: pdf_path,
+                reply: tx,
+            })
+            .unwrap();
+        smol::block_on(rx).unwrap().result.expect("PDF opens");
+
+        let active_gen = Arc::new(AtomicU64::new(1));
+        let (ttx, trx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExtractText {
+                doc_id: 9300,
+                page_index: 0,
+                expected_gen: 1,
+                active_gen,
+                reply: ttx,
+            })
+            .unwrap();
+        let layout = smol::block_on(trx)
+            .unwrap()
+            .expect("page 0 should have a text layer");
+        assert_eq!(layout.text, "alpha beta gamma");
+        assert_eq!(layout.chars.len(), layout.text.chars().count());
+
+        // CharBox.index is a byte offset matching each scalar's position.
+        for (pos, (byte_ofs, ch)) in layout.text.char_indices().enumerate() {
+            let c = &layout.chars[pos];
+            assert_eq!(c.index, byte_ofs, "scalar {pos}");
+            assert_eq!(layout.text[c.index..].chars().next(), Some(ch));
+        }
+        for c in &layout.chars {
+            // Rects are normalized page-relative within 0..1 with extent.
+            assert!(c.rect.x >= 0.0 && c.rect.x <= 1.0, "x {}", c.rect.x);
+            assert!(c.rect.y >= 0.0 && c.rect.y <= 1.0, "y {}", c.rect.y);
+            assert!(c.rect.w > 0.0, "w {}", c.rect.w);
+            assert!(c.rect.h > 0.0, "h {}", c.rect.h);
+            // Single-line fixture: every char belongs to line 0.
+            assert_eq!(c.line, 0);
+        }
+        // The full-line selection is one merged run.
+        let rects = omni_core::pdf_selection::selection_rects(
+            &layout,
+            omni_core::pdf_selection::Selection {
+                start: 0,
+                end: layout.text.len(),
+            },
+        );
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].line, 0);
+
+        worker.tx.send(WorkerReq::Close { doc_id: 9300 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_exports_pages_as_png_at_double_scale_without_touching_source() {
+        let Ok(worker) = ensure_engine() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-export-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("export.pdf");
+        let pdf_bytes = build_searchable_test_pdf(&["one", "two", "three"]);
+        fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9100,
+                path: pdf_path.clone(),
+                reply: tx,
+            })
+            .unwrap();
+        let opened = smol::block_on(rx).unwrap().result.expect("PDF opens");
+        assert_eq!(opened.page_sizes.len(), 3);
+        assert_eq!(opened.page_sizes[0], (612.0, 792.0));
+
+        // Export pages 0 and 2 the way `export_pages` plans them: 2x page
+        // scale (page points rounded and doubled) and page-numbered names.
+        let jobs: Vec<ExportJob> = [0u32, 2]
+            .iter()
+            .map(|&page_index| ExportJob {
+                page_index,
+                pixel_w: (612.0f64 * 2.0).round() as u32,
+                pixel_h: (792.0f64 * 2.0).round() as u32,
+                path: dir.join(format!("export-page-{}.png", page_index + 1)),
+            })
+            .collect();
+        let (etx, erx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExportPages {
+                doc_id: 9100,
+                jobs,
+                reply: etx,
+            })
+            .unwrap();
+        let written = smol::block_on(erx).unwrap().expect("export succeeds");
+        assert_eq!(written, 2);
+
+        // Each PNG is at 2x page scale: 1224x1584 for a 612x792 page.
+        for page in [1u32, 3] {
+            let decoded = image::ImageReader::open(dir.join(format!("export-page-{page}.png")))
+                .unwrap()
+                .with_guessed_format()
+                .unwrap()
+                .decode()
+                .unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (1224, 1584));
+        }
+        // The source PDF bytes are untouched by the export.
+        assert_eq!(fs::read(&pdf_path).unwrap(), pdf_bytes);
+
+        worker.tx.send(WorkerReq::Close { doc_id: 9100 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_export_of_over_cap_document_writes_exactly_the_cap() {
+        let Ok(worker) = ensure_engine() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-cap-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // One page past the cap; jobs are kept tiny since only the count
+        // matters here.
+        let page_count = omni_core::media_transforms::PDF_EXPORT_PAGE_CAP + 1;
+        let texts: Vec<String> = (0..page_count).map(|i| format!("page {i}")).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let pdf_path = dir.join("capped.pdf");
+        fs::write(&pdf_path, build_searchable_test_pdf(&refs)).unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9200,
+                path: pdf_path,
+                reply: tx,
+            })
+            .unwrap();
+        let opened = smol::block_on(rx).unwrap().result.expect("PDF opens");
+        assert_eq!(opened.page_sizes.len(), page_count);
+
+        let plan = omni_core::media_transforms::pdf_export_plan(page_count, None);
+        assert!(plan.truncated);
+        let jobs: Vec<ExportJob> = plan
+            .page_indices
+            .iter()
+            .map(|&page_index| ExportJob {
+                page_index,
+                pixel_w: 30,
+                pixel_h: 40,
+                path: dir.join(format!("capped-page-{}.png", page_index + 1)),
+            })
+            .collect();
+        let (etx, erx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExportPages {
+                doc_id: 9200,
+                jobs,
+                reply: etx,
+            })
+            .unwrap();
+        let written = smol::block_on(erx).unwrap().expect("export succeeds");
+        assert_eq!(written, omni_core::media_transforms::PDF_EXPORT_PAGE_CAP);
+        for page in 1..=omni_core::media_transforms::PDF_EXPORT_PAGE_CAP as u32 {
+            assert!(dir.join(format!("capped-page-{page}.png")).exists());
+        }
+        assert!(
+            !dir.join(format!(
+                "capped-page-{}.png",
+                omni_core::media_transforms::PDF_EXPORT_PAGE_CAP + 1
+            ))
+            .exists()
+        );
+
+        worker.tx.send(WorkerReq::Close { doc_id: 9200 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn page_point_in_card_maps_and_rejects_out_of_card_points() {
+        // Layout matching a single rendered page row: row_w 800, slot_h 808,
+        // card 612x792 centered -> card origin (94, 8), scroll at top.
+        let (dw, dh, row_w, slot_h) = (612.0, 792.0, 800.0, 808.0);
+        let (sl, st, x, y, row) = (0.0, 0.0, 100.0, 12.0, 0usize);
+
+        // In-card point maps to the page-relative fraction.
+        let (rx, ry) = page_point_in_card(dw, dh, row_w, slot_h, sl, st, x, y, row, false).unwrap();
+        assert!((rx - 6.0 / 612.0).abs() < 1e-9);
+        assert!((ry - 4.0 / 792.0).abs() < 1e-9);
+
+        // Out-of-card points are rejected for plain presses...
+        assert!(
+            page_point_in_card(dw, dh, row_w, slot_h, sl, st, 10.0, 12.0, row, false).is_none()
+        );
+        assert!(
+            page_point_in_card(dw, dh, row_w, slot_h, sl, st, 100.0, 900.0, row, false).is_none()
+        );
+
+        // ...and clamped to the card edges for confined drags.
+        let (rx, ry) =
+            page_point_in_card(dw, dh, row_w, slot_h, sl, st, 10.0, 12.0, row, true).unwrap();
+        assert_eq!(rx, 0.0);
+        let (rx, ry) =
+            page_point_in_card(dw, dh, row_w, slot_h, sl, st, 100.0, 900.0, row, true).unwrap();
+        assert_eq!(ry, 1.0);
+
+        // Scroll shifts the mapping in content space.
+        let (rx, ry) =
+            page_point_in_card(dw, dh, row_w, slot_h, 0.0, 808.0, x, y, 1, false).unwrap();
+        assert!((rx - 6.0 / 612.0).abs() < 1e-9);
+        assert!((ry - 4.0 / 792.0).abs() < 1e-9);
+    }
+
+    #[gpui::test]
+    fn drag_selection_press_drag_shift_extend_and_reload_clear(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("omni-pdf-sel-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("sel.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4 placeholder").unwrap();
+
+        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> = Arc::new(|_, _, _| {});
+        cx.update(|cx| gpui_component::init(cx));
+        let window = cx.add_window(|window, cx| {
+            PdfView::new(
+                pdf_path.clone(),
+                ZoomState::default(),
+                0,
+                on_command,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        fn text_layout_of(lines: &[&str]) -> omni_core::pdf_selection::PageTextLayout {
+            let mut layout = omni_core::pdf_selection::PageTextLayout::default();
+            for (line_no, line) in lines.iter().enumerate() {
+                for (i, ch) in line.chars().enumerate() {
+                    let index = layout.text.len();
+                    layout.text.push(ch);
+                    layout.chars.push(omni_core::pdf_selection::CharBox {
+                        index,
+                        rect: omni_core::pdf_selection::SelectionRect::new(
+                            i as f32 * 0.1,
+                            line_no as f32 * 0.1,
+                            0.1,
+                            0.05,
+                        ),
+                        line: line_no,
+                    });
+                }
+            }
+            layout
+        }
+
+        // Screen point for a normalized page point at the given scale, given
+        // the layout constants used below (viewport 800 wide, 600 tall).
+        let screen_point = |scale: f64, rx: f64, ry: f64| -> gpui::Point<Pixels> {
+            let dw = (612.0 * scale).round();
+            let dh = (792.0 * scale).round();
+            let row_w = 800.0f64.max((612.0 * scale).round() + PAGE_SIDE_PAD_PX);
+            let slot_h = dh.round().max(24.0) + PAGE_GAP_PX;
+            point(
+                px(((row_w - dw) / 2.0 + rx * dw) as f32),
+                px(((slot_h - dh) / 2.0 + ry * dh) as f32),
+            )
+        };
+
+        window
+            .update(cx, |this, _window, _cx| {
+                // Deterministic viewer state without touching the pdfium worker:
+                // one fixed scale, a single page, sized viewport, known layout.
+                this.zoom.set_scale(1.0);
+                this.probed = true;
+                this.page_sizes = vec![(612.0, 792.0), (612.0, 792.0)];
+                this.viewport_bounds = Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: gpui::size(px(800.), px(600.)),
+                };
+                let layout = text_layout_of(&["abc", "def"]);
+                this.text_cache
+                    .insert((0, 0), (layout.text.len() as u32).max(1), 1, layout);
+                this.scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(px(0.), px(0.)));
+
+                // Plain press on char 'a' collapses the selection (no threshold).
+                this.selection_press(screen_point(1.0, 0.01, 0.02), false);
+                assert_eq!(this.selection_page, Some(0));
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 0 })
+                );
+
+                // Press-drag across to char 'f' on line 1 selects a..f.
+                this.selection_drag_to(screen_point(1.0, 0.25, 0.02), true);
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 3 })
+                );
+                this.selection_drag_to(screen_point(1.0, 0.55, 0.15), true);
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 6 })
+                );
+
+                // Drag confined to the page where it started: row 1 is ignored.
+                this.selection_drag_to(screen_point(1.0, 0.5, 1.05), true);
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 6 })
+                );
+
+                // Zoom: indices are stable, mapping stays normalized.
+                this.zoom.set_scale(2.0);
+                this.selection_drag_to(screen_point(2.0, 0.55, 0.15), true);
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 6 })
+                );
+
+                // Release ends the drag but keeps the selection.
+                this.selection_release();
+                assert_eq!(this.selection_drag, None);
+                assert!(this.selection_model.selection().is_some());
+
+                // Shift-click extends from the anchor toward char 'c', still
+                // at the zoomed scale.
+                this.selection_press(screen_point(2.0, 0.25, 0.02), true);
+                assert_eq!(
+                    this.selection_model.selection(),
+                    Some(omni_core::pdf_selection::Selection { start: 0, end: 3 })
+                );
+
+                // Highlight overlay: rects computed through the pure model.
+                let sel = this.selection_model.selection().unwrap();
+                let rects = {
+                    let layout = this.text_cache.get((0, 0)).unwrap();
+                    omni_core::pdf_selection::selection_rects(layout, sel)
+                };
+                assert_eq!(rects.len(), 1);
+                assert!((rects[0].rect.x - 0.0).abs() < 1e-9);
+                assert!((rects[0].rect.w - 0.3).abs() < 1e-9);
+
+                // Reload clears the selection (per design).
+                this.clear_selection();
+                assert_eq!(this.selection_page, None);
+                assert_eq!(this.selection_model.selection(), None);
+                assert_eq!(this.selection_drag, None);
+            })
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn export_page_naming_uses_the_actual_page_index() {
+        // Exporting 0-based page 4 (page 5) must name the output after the
+        // page, not write `stem-page-1.png`, so separate exports never
+        // collide into the same `-1` sibling.
+        let source = Path::new("/tmp/doc.pdf");
+        let page_five = omni_core::media_transforms::output_path(
+            source,
+            omni_core::media_transforms::MediaPreset::ExportPageAsPng { page: 5 },
+        )
+        .unwrap();
+        assert_eq!(page_five, PathBuf::from("/tmp/doc-page-5.png"));
+        let page_one = omni_core::media_transforms::output_path(
+            source,
+            omni_core::media_transforms::MediaPreset::ExportPageAsPng { page: 1 },
+        )
+        .unwrap();
+        assert_eq!(page_one, PathBuf::from("/tmp/doc-page-1.png"));
+        assert_ne!(page_one, page_five);
     }
 }

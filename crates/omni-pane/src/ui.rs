@@ -1,5 +1,5 @@
 // Targeted imports (replacing the crate-root glob).
-use std::{fs, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 
 use super::commands::Command;
 use super::{Workspace, commands, drag};
@@ -8,15 +8,32 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, Focusable as _, KeyDownEvent, MouseButton,
-    SharedString, Window, WindowControlArea, div, ease_out_quint, px, relative,
+    Animation, AnimationExt, AnyElement, App, Bounds, Context, Focusable as _, KeyDownEvent,
+    MouseButton, Pixels, Point, SharedString, Size, Window, WindowControlArea, canvas, div,
+    ease_out_quint, px, relative, svg,
 };
-use gpui_component::{
-    ActiveTheme, Icon, IconName,
-    button::Button,
-    menu::{DropdownMenu, PopupMenuItem},
-};
+use gpui_component::{ActiveTheme, Icon, IconName, button::Button, tooltip::Tooltip};
+use omni_core::pane_menu::{MenuDescriptor, TriggerRect};
 use omni_core::{Id, Layout, Pane, Resource};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+/// The GPUI window's underlying NSView, used to reach the host `NSWindow`
+/// for native AppKit popup presentation.
+pub(crate) fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
+    use raw_window_handle::RawWindowHandle;
+    let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::AppKit(app_kit) => unsafe {
+            app_kit
+                .ns_view
+                .as_ptr()
+                .cast::<objc2_app_kit::NSView>()
+                .as_ref()
+        },
+        _ => None,
+    }
+}
 
 impl Workspace {
     /// Animated equalizer bars shown in a tab's label while its audio plays;
@@ -48,6 +65,13 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Tab label: the plain title. Dirty state is never spelled into the
+    /// title (#286) — it lives in the fixed right-edge close slot; pinned
+    /// state is likewise a dedicated button, not a `● ` prefix (#253).
+    fn tab_label(title: &str) -> String {
+        title.to_string()
+    }
+
     fn tab_visual(&self, id: Id, cx: &App) -> (IconName, String, bool, bool) {
         let title = self.title(id, cx);
         let dirty = self.dirty(id, cx);
@@ -65,7 +89,7 @@ impl Workspace {
         (icon, title, pinned, dirty)
     }
 
-    fn render_pane(&self, pane: &Pane, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pane(&self, pane: &Pane, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         let dragging_tab = self.drag_target.map(|(id, _)| id);
         let reduce_motion = drag::reduce_motion();
         let gap_slot = self.tab_gap_slot(pane.id, &pane.tabs, cx);
@@ -94,6 +118,11 @@ impl Workspace {
                 .into_any_element()
             }
         };
+        // #288: each tab's live bounds, captured at paint time so the
+        // right-click targeting rule resolves the tab under the pointer
+        // from fresh strip geometry even after scrolling or re-layout.
+        let tab_rect_cells: Rc<RefCell<Vec<(Id, Rc<Cell<Bounds<Pixels>>>)>>> =
+            Rc::new(RefCell::new(Vec::new()));
         let mut tabs = Vec::with_capacity(pane.tabs.len() + usize::from(gap_slot.is_some()));
         for (ix, &id) in pane.tabs.iter().enumerate() {
             if gap_slot == Some(ix) {
@@ -101,6 +130,18 @@ impl Workspace {
             }
             let active = pane.active == id;
             let (icon, title, pinned, dirty) = self.tab_visual(id, cx);
+            // #230/#287: bounded two-layer truncation applies to every tab
+            // kind — the display label is derived, the underlying title
+            // stays authoritative for rename, Inspector and persistence.
+            let formatted_title = omni_core::tab_title::format_tab_title(&title);
+            let display_title = formatted_title.display;
+            let title_truncated = formatted_title.truncated;
+            let title_tooltip = omni_core::tab_title::tab_title_tooltip(&title).map(|t| {
+                let t = t.to_string();
+                move |window: &mut Window, cx: &mut App| {
+                    Tooltip::new(crate::tooltip::format_tooltip(&t, None)).build(window, cx)
+                }
+            });
             let is_source = dragging_tab == Some(id);
             let audio_playing = self.views.get(&id).is_some_and(|v| v.is_playing(cx));
             let tab_path = active.then(|| self.path(id).cloned()).flatten();
@@ -109,6 +150,17 @@ impl Workspace {
                 .as_ref()
                 .filter(|r| r.target == crate::RenameTarget::Tab(id))
                 .map(|r| r.input.clone());
+            let pin_label =
+                crate::pane_menu::lifecycle_label(&Command::Pin, Some(&self.state.tabs()[&id]))
+                    .unwrap_or("Pin Tab");
+            // Paint-time bounds capture for this tab's targeting rect (#288).
+            let tab_bounds: Rc<Cell<Bounds<Pixels>>> =
+                Rc::new(Cell::new(Bounds::new(Point::default(), Size::default())));
+            tab_rect_cells.borrow_mut().push((id, tab_bounds.clone()));
+            let bounds_capture = {
+                let tab_bounds = tab_bounds.clone();
+                canvas(move |bounds, _, _| tab_bounds.set(bounds), |_, _, _, _| {})
+            };
             let tab = div()
                 .id(("tab", id))
                 .h(px(30.))
@@ -131,7 +183,23 @@ impl Workspace {
                         .border_color(cx.theme().border)
                 })
                 .when(is_source, |d| d.opacity(0.35))
-                .child(Icon::new(icon.clone()).size(px(14.)))
+                // #288: paint-only overlay recording this tab's live bounds
+                // for the right-click targeting rule (never intercepts input).
+                .child(bounds_capture.absolute().inset_0())
+                // #287: the read-only preview Eye badge is an isolated
+                // non-shrinking span with its own tooltip.
+                .child(if matches!(icon, IconName::Eye) {
+                    div()
+                        .id(("eye-badge", id))
+                        .child(Icon::new(icon.clone()).size(px(14.)))
+                        .tooltip(|window, cx| {
+                            Tooltip::new(crate::tooltip::format_tooltip("Read-only preview", None))
+                                .build(window, cx)
+                        })
+                        .into_any_element()
+                } else {
+                    Icon::new(icon.clone()).size(px(14.)).into_any_element()
+                })
                 .child(if let Some(input) = editing_tab {
                     div()
                         .w(px(140.))
@@ -152,12 +220,21 @@ impl Workspace {
                         .into_any_element()
                 } else {
                     div()
-                        .child(format!(
-                            "{}{}{}",
-                            if pinned { "● " } else { "" },
-                            title,
-                            if dirty { " •" } else { "" }
-                        ))
+                        .id(("tab-label", id))
+                        // #230/#287: 180 px pixel-cap guard for every tab
+                        // kind — wide glyphs (CJK, capitals) and scaled
+                        // displays can exceed the 28-scalar budget; badges
+                        // and slots stay separate non-shrinking siblings.
+                        .max_w(px(omni_core::tab_title::TAB_TITLE_MAX_W_PX))
+                        .truncate()
+                        .when_some(
+                            // #231: eligibility is decided by the pure
+                            // seam (truncated or >16 scalars); suppressed
+                            // while the tab is in inline rename mode.
+                            title_tooltip.clone().filter(|_| editing_tab.is_none()),
+                            |d, f| d.tooltip(f),
+                        )
+                        .child(display_title.clone())
                         .into_any_element()
                 })
                 .when(audio_playing, |d| d.child(Self::render_playing_bars(cx)))
@@ -172,6 +249,10 @@ impl Workspace {
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child("✎")
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(crate::tooltip::format_tooltip("Rename", None))
+                                    .build(window, cx)
+                            })
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 cx.stop_propagation();
                                 this.start_inline_rename(
@@ -184,22 +265,161 @@ impl Workspace {
                     )
                 })
                 .child(
+                    // Right-edge Lucide pin slot (#253): unpinned tabs reveal
+                    // the button on tab hover (suppressed during an active
+                    // drag, like ✎/×); pinned tabs keep it persistently
+                    // visible with subtle accent styling. Dispatch activates
+                    // the clicked tab before the unified Pin command so
+                    // `state.current()` targets that specific tab.
                     div()
-                        .id(("close", id))
+                        .id(("pin", id))
                         .px_1()
-                        .invisible()
+                        .when(!pinned, |d| d.invisible())
+                        .when(pinned, |d| d.text_color(cx.theme().accent))
                         .when(dragging_tab.is_none(), |d| {
                             d.group_hover("tab", |d| d.visible())
                         })
-                        .child("×")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(svg().path("icons/pin.svg").size(px(12.)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(crate::tooltip::format_tooltip(
+                                pin_label,
+                                super::commands::resolved_shortcut(Command::Pin, window).as_deref(),
+                            ))
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.activate(id, w, cx);
+                            this.run(Command::Pin, w, cx);
+                        })),
+                )
+                .child(
+                    // Fixed right-edge close slot (#286), Sublime-style. The
+                    // pure `close_slot_state` machine decides what shows: a
+                    // dirty tab keeps a persistent muted `•` that morphs into
+                    // the `×` on tab hover; a clean tab reveals `×` only on
+                    // hover (suppressed during an active drag). The glyphs
+                    // overlap in one slot via absolute positioning, and hover
+                    // toggling is declarative — GPUI group-hover classes, not
+                    // stored hover state. Clicking the slot still closes.
+                    div()
+                        .id(("close", id))
+                        .relative()
+                        .w(px(16.))
+                        .flex()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(dirty, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .flex()
+                                    .justify_center()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("•")
+                                    .when(dragging_tab.is_none(), |d| {
+                                        d.group_hover("tab", |d| d.hidden())
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .flex()
+                                .justify_center()
+                                .invisible()
+                                .when(dragging_tab.is_none(), |d| {
+                                    d.group_hover("tab", |d| d.visible())
+                                })
+                                .child("×"),
+                        )
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(crate::tooltip::format_tooltip(
+                                "Close Tab",
+                                super::commands::resolved_shortcut(Command::Close, window)
+                                    .as_deref(),
+                            ))
+                            .build(window, cx)
+                        })
                         .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
                             this.activate(id, w, cx);
                             this.run(Command::Close, w, cx);
                         })),
                 )
+                // #288: right-click targets the clicked tab — even an
+                // inactive one — and presents its context menu through the
+                // layered popup presenter without changing pane/tab selection.
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener({
+                        let tab_rect_cells = tab_rect_cells.clone();
+                        move |this, event: &gpui::MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            let rects: Vec<crate::tab_menu::TabRect> = tab_rect_cells
+                                .borrow()
+                                .iter()
+                                .map(|(tab_id, cell)| {
+                                    let bounds = cell.get();
+                                    crate::tab_menu::TabRect {
+                                        id: *tab_id,
+                                        x: bounds.origin.x.to_f64(),
+                                        width: bounds.size.width.to_f64(),
+                                    }
+                                })
+                                .collect();
+                            let point_x = event.position.x.to_f64();
+                            let Some(target) = crate::tab_menu::resolve_tab_at(&rects, point_x)
+                            else {
+                                return;
+                            };
+                            let tab = this.state.tabs()[&target].clone();
+                            let file_backed = this.path(target).is_some();
+                            let descriptor = crate::tab_menu::build_tab_menu(
+                                &tab,
+                                target,
+                                file_backed,
+                                &mut |command, label| {
+                                    Some(commands::shortcut_label(label, *command, w))
+                                },
+                            );
+                            let point = omni_core::pane_menu::PointerPoint {
+                                x: point_x,
+                                y: event.position.y.to_f64(),
+                            };
+                            present_tab_menu(this, &descriptor, point, w, cx);
+                        }
+                    }),
+                )
+                // #215: middle-click closes this exact tab through the
+                // unified close command — confirmation prompts for unsaved
+                // edits and busy terminals, closed-tab stack recording and
+                // cascading pane cleanup all live in that path. Isolated so
+                // the strip's empty-space handlers never see it.
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.activate(id, w, cx);
+                        this.run(Command::CloseTab(id), w, cx);
+                    }),
+                )
+                // #215: double-click promotes a preview tab to permanent in
+                // place (`promote_preview` no-ops on permanent and pinned
+                // tabs). Stopping propagation keeps the strip's
+                // double-click-new-tab gesture from also firing.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, w, cx| {
+                        if event.click_count >= 2 {
+                            cx.stop_propagation();
+                            this.run(Command::PromoteTab(id), w, cx);
+                        }
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, w, cx| this.activate(id, w, cx)));
-            tabs.push(self.tab_drag(id, pane.id, title, icon, pinned, dirty, tab, cx));
+            tabs.push(self.tab_drag(id, pane.id, display_title, icon, pinned, dirty, tab, cx));
         }
         if gap_slot == Some(pane.tabs.len()) {
             tabs.push(make_gap(pane.tabs.len()));
@@ -254,75 +474,66 @@ impl Workspace {
                 cx.listener(move |this, _, w, cx| this.activate(active_tab, w, cx)),
             );
         let body = self.pane_drop(pane_id, body, cx);
-        let weak = cx.weak_entity();
-        // Markdown conversion entries gate on the active tab's kind: Edit
-        // Source only on a Markdown preview, Preview only on an editor of
-        // a Markdown file.
-        let active = self.state.tab(active_tab);
-        let edit_source = active.is_some_and(|t| {
-            crate::command_registry::command_applies(
-                Some(t),
-                None,
-                None,
-                None,
-                false,
-                &Command::EditMarkdownSource,
-            )
-        });
-        let preview_md = active.is_some_and(|t| {
-            crate::command_registry::command_applies(
-                Some(t),
-                None,
-                None,
-                self.path(active_tab).map(|p| p.as_path()),
-                false,
-                &Command::PreviewMarkdown,
-            )
-        });
-        let menu = move |mut menu: gpui_component::menu::PopupMenu,
-                         w: &mut Window,
-                         _: &mut Context<gpui_component::menu::PopupMenu>| {
-            let mut entries = vec![
-                Command::SplitRight,
-                Command::SplitDown,
-                Command::SplitLeft,
-                Command::SplitUp,
-                Command::Terminal,
-                Command::Browser,
-                Command::Explorer,
-                Command::Inspector,
-                Command::Close,
-                Command::ReopenClosedTab,
-                Command::Pin,
-                Command::SwapPanes,
-                Command::EqualizeSplits,
-            ];
-            if edit_source {
-                entries.push(Command::EditMarkdownSource);
-            }
-            if preview_md {
-                entries.push(Command::PreviewMarkdown);
-            }
-            for command in entries {
-                let Some(label) = crate::command_registry::palette_label(&command) else {
-                    continue;
-                };
-                let weak = weak.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(commands::shortcut_label(label, command, w)).on_click(
-                        move |_, w, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                if !matches!(command, Command::Explorer | Command::Inspector) {
-                                    this.activate(active_tab, w, cx);
-                                }
-                                this.run(command, w, cx);
-                            });
-                        },
-                    ),
-                );
-            }
-            menu
+        // Contextual 28px tab toolbar (issue #254): descriptor built from the
+        // active tab's multi-view state; left-aligned tool buttons and the
+        // right-aligned neutral segmented Views group dispatch through the
+        // unified runner with activation-before-dispatch (per-pane toolbars
+        // must activate their own pane's tab first). Hidden entirely for
+        // single-view/plain tabs and single-tab Zen, matching the strip rule.
+        let toolbar_el = if !self.toolbar_hidden_for_zen(pane.tabs.len()) {
+            self.render_tab_toolbar(pane.active, w, cx)
+        } else {
+            None
         };
+        // Both pane-header menus render from shared GPUI-free descriptors
+        // (`pane_menu`): the tab-lifecycle `⋯` overflow and the `+ ▾` New
+        // Tab dropdown. Each trigger captures its live window-relative
+        // bounds at paint time and presents its descriptor through the
+        // native AppKit popup presenter on macOS, which layers above
+        // embedded browser/terminal child views. On non-macOS platforms the
+        // same descriptors are presented as GPU-rendered controlled
+        // popovers (`pane_popover`) whose lifecycle notifies the workspace
+        // shell's open-popover guard, keeping browser views hidden beneath
+        // them. Every selection still dispatches through the unified
+        // command runner with the shared activation-before-dispatch rule.
+        let trigger_bounds: Rc<Cell<Bounds<Pixels>>> =
+            Rc::new(Cell::new(Bounds::new(Point::default(), Size::default())));
+        let show_overflow = cx.listener({
+            let trigger_bounds = trigger_bounds.clone();
+            move |this, _, w, cx| {
+                let bounds = trigger_bounds.get();
+                let trigger = TriggerRect {
+                    x: bounds.origin.x.to_f64(),
+                    y: bounds.origin.y.to_f64(),
+                    width: bounds.size.width.to_f64(),
+                    height: bounds.size.height.to_f64(),
+                };
+                let active = this.state.tab(active_tab);
+                let descriptor =
+                    crate::pane_menu::build_pane_menu(active, &mut |command, _label| {
+                        commands::resolved_shortcut(*command, w)
+                    });
+                present_pane_header_menu(this, &descriptor, trigger, active_tab, w, cx);
+            }
+        });
+        let new_tab_trigger_bounds: Rc<Cell<Bounds<Pixels>>> =
+            Rc::new(Cell::new(Bounds::new(Point::default(), Size::default())));
+        let show_new_tab_menu = cx.listener({
+            let new_tab_trigger_bounds = new_tab_trigger_bounds.clone();
+            move |this, _, w, cx| {
+                let bounds = new_tab_trigger_bounds.get();
+                let trigger = TriggerRect {
+                    x: bounds.origin.x.to_f64(),
+                    y: bounds.origin.y.to_f64(),
+                    width: bounds.size.width.to_f64(),
+                    height: bounds.size.height.to_f64(),
+                };
+                let descriptor = crate::pane_menu::build_new_tab_menu(&mut |command, _label| {
+                    commands::resolved_shortcut(*command, w)
+                });
+                present_pane_header_menu(this, &descriptor, trigger, active_tab, w, cx);
+            }
+        });
         let strip = self.tab_strip_drop(
             pane.id,
             scroll,
@@ -332,6 +543,30 @@ impl Workspace {
                 .flex_1()
                 .min_w_0()
                 .overflow_x_scroll()
+                // #215: double-clicking (or middle-clicking) empty tab-strip
+                // space activates this pane and opens a new tab, matching
+                // the `+` button and ⌘T. Tab items stop propagation on
+                // these gestures, so this fires only on genuinely empty
+                // strip space; drag-and-drop and horizontal scrolling are
+                // untouched (they never dispatch on these handlers).
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, w, cx| {
+                        if event.click_count >= 2 {
+                            cx.stop_propagation();
+                            this.activate(active_tab, w, cx);
+                            this.run(Command::NewTab, w, cx);
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.activate(active_tab, w, cx);
+                        this.run(Command::NewTab, w, cx);
+                    }),
+                )
                 .children(tabs),
             cx,
         );
@@ -351,17 +586,68 @@ impl Workspace {
                     .child(
                         Button::new(("new-tab", pane.id))
                             .label("+")
+                            .tooltip(commands::tooltip_text("New Tab", Command::NewTab, w))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.activate(active_tab, w, cx);
                                 this.run(Command::NewTab, w, cx);
                             })),
                     )
                     .child(
-                        Button::new(("more", pane.id))
-                            .label("⋯")
-                            .dropdown_menu(menu),
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(
+                                // Capture the trigger button's live
+                                // window-relative bounds at paint time so the
+                                // New Tab menu anchors beneath it even after
+                                // window resizes or moves.
+                                canvas(
+                                    {
+                                        let new_tab_trigger_bounds = new_tab_trigger_bounds.clone();
+                                        move |bounds, _, _| new_tab_trigger_bounds.set(bounds)
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(
+                                Button::new(("new-tab-menu", pane.id))
+                                    .label("▾")
+                                    .tooltip(crate::tooltip::format_tooltip("New Tab Menu", None))
+                                    .on_click(show_new_tab_menu),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(
+                                // Capture the trigger button's live
+                                // window-relative bounds at paint time so the
+                                // native popup anchors beneath it even after
+                                // window resizes or moves.
+                                canvas(
+                                    {
+                                        let trigger_bounds = trigger_bounds.clone();
+                                        move |bounds, _, _| trigger_bounds.set(bounds)
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(
+                                Button::new(("more", pane.id))
+                                    .label("⋯")
+                                    .tooltip(crate::tooltip::format_tooltip("Tab Actions", None))
+                                    .on_click(show_overflow),
+                            ),
                     ),
             );
+        }
+        if let Some(toolbar) = toolbar_el {
+            pane_el = pane_el.child(toolbar);
         }
         pane_el = pane_el.child(body);
         if !zen_single_tab && let Some(view) = self.views.get(&pane.active) {
@@ -381,8 +667,12 @@ impl Workspace {
                     .bg(cx.theme().muted)
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(div().truncate().child(info.left))
-                    .child(div().flex_shrink_0().child(info.right)),
+                    // Both sides shrink: a long selected filename truncates
+                    // instead of pushing the directory path to zero width,
+                    // while the path side keeps shrinking first so the
+                    // selection details win the space they need.
+                    .child(div().min_w_0().truncate().child(info.left))
+                    .child(div().min_w_0().truncate().child(info.right)),
             );
         }
         if self.settling_pane(pane_id, cx) && !reduce_motion {
@@ -398,10 +688,127 @@ impl Workspace {
             pane_el.into_any_element()
         }
     }
+}
 
-    fn render_layout(&self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+/// Present one pane-header menu descriptor (`⋯` tab-lifecycle overflow or
+/// the `+ ▾` New Tab dropdown) through the layered popup presenter: native
+/// AppKit popup on macOS, controlled popover elsewhere, then dispatch the
+/// selected command through the unified runner with
+/// activation-before-dispatch on the triggering pane.
+fn present_pane_header_menu(
+    _this: &mut Workspace,
+    descriptor: &MenuDescriptor<crate::commands::Command>,
+    trigger: TriggerRect,
+    active_tab: Id,
+    w: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(ns_view) = native_window_view(w) else {
+            return;
+        };
+        let Some(window_ns) = ns_view.window() else {
+            return;
+        };
+        let selected = crate::native_menu::show_native_menu(descriptor, trigger, &window_ns);
+        // Pane menus carry no submenus; only the top-level slot maps.
+        let command = match selected {
+            Some(crate::native_menu::MenuSelection::Item(ix)) => {
+                descriptor.items().nth(ix).map(|item| item.command)
+            }
+            _ => None,
+        };
+        let Some(command) = command else {
+            return;
+        };
+        // Forward asynchronously: Escape/outside-click dismissals are clean
+        // no-ops and the web page stays interactive underneath.
+        let weak = cx.weak_entity();
+        w.defer(cx, move |w, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if crate::pane_menu::pane_menu_activates(&command) {
+                    this.activate(active_tab, w, cx);
+                }
+                this.run(command, w, cx);
+            });
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Open the controlled popover: the shell's open-popover guard hides
+        // browser views for the popover's whole lifecycle (open, close,
+        // dismissal, teardown).
+        let size = w.viewport_size();
+        this.pane_menu_popover = Some(crate::pane_popover::PaneMenuPopover::open(
+            descriptor,
+            trigger,
+            (size.width.to_f64(), size.height.to_f64()),
+            |command| command,
+        ));
+        this.popover_opened(w, cx);
+    }
+}
+
+/// Present one per-tab context-menu descriptor (#288) at the pointer
+/// through the layered popup presenter: native AppKit popup on macOS,
+/// controlled popover elsewhere. Unlike pane-header menus, dispatch never
+/// activates anything — the entries carry their target tab in the command
+/// payload, so pane/tab selection stays untouched.
+fn present_tab_menu(
+    _this: &mut Workspace,
+    descriptor: &MenuDescriptor<crate::commands::Command>,
+    point: omni_core::pane_menu::PointerPoint,
+    w: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(ns_view) = native_window_view(w) else {
+            return;
+        };
+        let Some(window_ns) = ns_view.window() else {
+            return;
+        };
+        let selected = crate::native_menu::show_native_menu_at(
+            descriptor,
+            omni_core::pane_menu::PopupOrigin::Pointer(point),
+            &window_ns,
+        );
+        // Tab menus carry no submenus; only the top-level slot maps.
+        let command = match selected {
+            Some(crate::native_menu::MenuSelection::Item(ix)) => {
+                descriptor.items().nth(ix).map(|item| item.command)
+            }
+            _ => None,
+        };
+        let Some(command) = command else {
+            return;
+        };
+        let weak = cx.weak_entity();
+        w.defer(cx, move |w, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.run(command, w, cx);
+            });
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let size = w.viewport_size();
+        _this.pane_menu_popover = Some(crate::pane_popover::PaneMenuPopover::open_at(
+            descriptor,
+            omni_core::pane_menu::PopupOrigin::Pointer(point),
+            (size.width.to_f64(), size.height.to_f64()),
+            |command| command,
+        ));
+        _this.popover_opened(w, cx);
+    }
+}
+
+impl Workspace {
+    fn render_layout(&self, layout: &Layout, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         match layout {
-            Layout::Leaf(pane) => self.render_pane(pane, cx),
+            Layout::Leaf(pane) => self.render_pane(pane, w, cx),
             Layout::Split {
                 id,
                 vertical,
@@ -410,8 +817,8 @@ impl Workspace {
                 second,
                 ..
             } => {
-                let first = self.render_layout(first, cx);
-                let second = self.render_layout(second, cx);
+                let first = self.render_layout(first, w, cx);
+                let second = self.render_layout(second, w, cx);
                 let a = div()
                     .min_w_0()
                     .min_h_0()
@@ -435,21 +842,65 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
+        // #325: refresh the native File menu's Open With section only when
+        // the resolved target file changed — the planner dedups on the
+        // resolved file key, so typing or unrelated updates never rebuild
+        // the bar. Empty rows render the submenu disabled.
+        if crate::menu_refresh::refresh(&self.resolve_file_targets(w, cx)) {
+            crate::commands::refresh_native_menus(cx);
+        }
         let layout = if self.zen.is_on() {
-            self.render_pane(self.state.active_pane(), cx)
+            self.render_pane(self.state.active_pane(), w, cx)
         } else {
-            self.render_layout(self.state.layout(), cx)
+            self.render_layout(self.state.layout(), w, cx)
         };
         let current = self.state.current();
+        // #309: the ephemeral Get Info override binds the Inspector's
+        // metadata to the selected item instead of the active tab, without
+        // opening it as a tab. Runtime-only; never persisted.
+        let inspected = self.inspected.clone();
+        // #331: multi-selection summary. The Get Info override wins while
+        // it holds two or more present paths; otherwise the live selection
+        // of the active directory tab (or the Explorer sidebar) drives the
+        // card directly.
+        let summary = if self.state.inspector() {
+            let paths: Option<Vec<PathBuf>> = if let Some(paths) = self.inspected_multi.clone() {
+                let present: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+                (present.len() >= 2).then_some(present)
+            } else {
+                let mut live = self
+                    .views
+                    .get(&current)
+                    .and_then(|v| v.as_directory())
+                    .map(|files| files.read(cx).selected_paths())
+                    .unwrap_or_default();
+                if live.len() < 2 && self.state.explorer() {
+                    let explorer_paths = self.explorer.read(cx).selected_paths();
+                    if explorer_paths.len() >= 2 {
+                        live = explorer_paths;
+                    }
+                }
+                (live.len() >= 2).then_some(live)
+            };
+            paths
+                .map(|p| crate::inspector::summary_entries(&p))
+                .and_then(|entries| crate::inspector::inspector_multi_summary(&entries))
+        } else {
+            None
+        };
         let mut metadata = if self.state.inspector() {
-            self.views
-                .get(&current)
-                .map(|view| view.inspector_metadata(cx))
-                .unwrap_or_default()
+            if let Some(path) = inspected.as_deref() {
+                crate::inspector::inspector_file_metadata(path)
+            } else {
+                self.views
+                    .get(&current)
+                    .map(|view| view.inspector_metadata(cx))
+                    .unwrap_or_default()
+            }
         } else {
             Vec::new()
         };
-        if self.state.inspector() {
+        if self.state.inspector() && inspected.is_none() {
             match &self.state.tabs()[&current].resource {
                 Resource::Editor(id) if !self.views.get(&current).is_some_and(|v| v.is_large()) => {
                     let doc = &self.state.docs()[id];
@@ -500,6 +951,11 @@ impl Render for Workspace {
                 _ => {}
             }
         }
+        // #331: the summary card replaces the standard metadata rows while
+        // two or more items are selected.
+        if let Some(current_summary) = &summary {
+            metadata = crate::inspector::summary_rows(current_summary);
+        }
         div()
             .size_full()
             .flex()
@@ -542,7 +998,7 @@ impl Render for Workspace {
                 }),
             )
             .child(self.drag_threshold_capture(cx))
-            .child(self.title_strip(cx))
+            .child(self.title_strip(w, cx))
             .child(
                 div()
                     .flex()
@@ -631,77 +1087,455 @@ impl Render for Workspace {
                             .as_ref()
                             .filter(|r| r.target == crate::RenameTarget::Inspector(current_id))
                             .map(|r| r.input.clone());
+                        // Tab-aware transforms descriptor: the same registry
+                        // guards the palette uses, so Inspector buttons and
+                        // ⌘K always offer the same verbs for this tab.
+                        let tab = self.state.tab(current_id);
+                        // #309/#331: while a Get Info override (or a live
+                        // multi-selection summary) binds the Inspector,
+                        // transform verbs (active-tab scoped) hide;
+                        // metadata-only display.
+                        let transforms_tab = if inspected.is_some() || summary.is_some() {
+                            None
+                        } else {
+                            tab
+                        };
+                        let (sniffed_json_language, pathed_json_language) =
+                            match tab.map(|t| &t.resource) {
+                                Some(Resource::Editor(doc)) => self.json_gate_languages(*doc),
+                                _ => (String::new(), String::new()),
+                            };
+                        let transforms = crate::inspector::inspector_transforms(
+                            transforms_tab,
+                            Some(sniffed_json_language.as_str()),
+                            Some(pathed_json_language.as_str()),
+                            active_path,
+                        );
+                        let sections = self.inspector_sections;
+                        let title_el = if let Some(current_summary) = &summary {
+                            // #331: the dedicated summary card replaces the
+                            // title and its inline rename control while a
+                            // multi-selection drives the Inspector.
+                            div()
+                                .mt_2()
+                                .w_full()
+                                .p_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().muted)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(current_summary.heading()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(current_summary.breakdown()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(current_summary.total_label()),
+                                )
+                                .into_any_element()
+                        } else if let Some(input) = editing_inspector {
+                            div()
+                                .mt_2()
+                                .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
+                                    if e.keystroke.key == "escape" {
+                                        cx.stop_propagation();
+                                        this.finish_inline_rename(
+                                            crate::files::rename::InlineEditEvent::CancelEsc,
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(gpui_component::Sizable::xsmall(
+                                    gpui_component::input::Input::new(&input),
+                                ))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .mt_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(self.title(current_id, cx)),
+                                )
+                                .when_some(inspector_path, |d, rename_path| {
+                                    d.child(
+                                        div()
+                                            .id("rename-inspector")
+                                            .px_1()
+                                            .cursor_pointer()
+                                            .child("✎")
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(crate::tooltip::format_tooltip(
+                                                    "Rename", None,
+                                                ))
+                                                .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                this.start_inline_rename(
+                                                    crate::RenameTarget::Inspector(current_id),
+                                                    rename_path.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .into_any_element()
+                        };
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
                                 .w(px(self.state.right()))
                                 .p_3()
                                 .child("Inspector")
-                                .children(preview_el)
-                                .child(if let Some(input) = editing_inspector {
-                                    div()
-                                        .mt_2()
-                                        .on_key_down(cx.listener(
-                                            |this, e: &gpui::KeyDownEvent, w, cx| {
-                                                if e.keystroke.key == "escape" {
-                                                    cx.stop_propagation();
-                                                    this.finish_inline_rename(
-                                                        crate::files::rename::InlineEditEvent::CancelEsc,
-                                                        w,
-                                                        cx,
-                                                    );
-                                                }
-                                            },
-                                        ))
-                                        .child(gpui_component::Sizable::xsmall(
-                                            gpui_component::input::Input::new(&input),
-                                        ))
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .mt_2()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .child(self.title(current_id, cx)),
-                                        )
-                                        .when_some(inspector_path, |d, rename_path| {
-                                            d.child(
-                                                div()
-                                                    .id("rename-inspector")
-                                                    .px_1()
-                                                    .cursor_pointer()
-                                                    .child("✎")
-                                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                                        this.start_inline_rename(
-                                                            crate::RenameTarget::Inspector(
-                                                                current_id,
-                                                            ),
-                                                            rename_path.clone(),
-                                                            w,
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                        })
-                                        .into_any_element()
+                                // Preview section: typed preview card plus the
+                                // inline-renamable tab title.
+                                .child(self.inspector_section_header(
+                                    "preview",
+                                    "Preview",
+                                    sections.preview,
+                                    crate::inspector::InspectorSection::Preview,
+                                    cx,
+                                ))
+                                .when(sections.preview, |d| d.children(preview_el).child(title_el))
+                                // Transforms section: rendered only when the
+                                // descriptor offers at least one verb; buttons
+                                // dispatch through the unified command runner.
+                                .when(!transforms.is_empty(), |d| {
+                                    d.child(self.inspector_section_header(
+                                        "transforms",
+                                        "Transforms",
+                                        sections.transforms,
+                                        crate::inspector::InspectorSection::Transforms,
+                                        cx,
+                                    ))
+                                    .when(
+                                        sections.transforms,
+                                        |d| {
+                                            d.children(transforms.into_iter().map(
+                                                |(label, command)| {
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "inspector-transform-{label}"
+                                                        )))
+                                                        .mt_1()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(cx.theme().border)
+                                                        .bg(cx.theme().popover)
+                                                        .text_size(px(12.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(cx.theme().muted))
+                                                        .child(label)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, w, cx| {
+                                                                this.run(command, w, cx);
+                                                            },
+                                                        ))
+                                                },
+                                            ))
+                                        },
+                                    )
                                 })
-                                .children(metadata.into_iter().map(|(label, value)| {
-                                    div().mt_2().flex().flex_col().child(label).child(value)
-                                })),
+                                // Metadata section: existing key-value rows.
+                                .child(self.inspector_section_header(
+                                    "metadata",
+                                    "Metadata",
+                                    sections.metadata,
+                                    crate::inspector::InspectorSection::Metadata,
+                                    cx,
+                                ))
+                                .when(sections.metadata, |d| {
+                                    d.children(metadata.into_iter().map(|(label, value)| {
+                                        div().mt_2().flex().flex_col().child(label).child(value)
+                                    }))
+                                }),
                         )
                     }),
             )
             .child(self.toast_pills(cx))
             .child(self.render_overlay(w, cx))
+            // The controlled pane-menu popover (non-macOS) renders last, above
+            // every overlay sibling; its guard keeps browsers hidden beneath it.
+            .child(crate::pane_popover::render_if_open(self, cx))
     }
 }
 
 impl Workspace {
+    /// Whether the toolbar is hidden in Zen mode: only a pane holding
+    /// exactly one tab hides it (same rule as the tab strip), multi-tab
+    /// Zen keeps it.
+    pub(super) fn toolbar_hidden_for_zen(&self, tab_count: usize) -> bool {
+        self.zen.is_on() && tab_count == 1
+    }
+
+    /// The GPUI-free toolbar descriptor for a tab: `None` on single-view /
+    /// plain tabs. Markdown source mode is an Editor tab with markdown
+    /// identity, classified here from the tab path.
+    pub(super) fn tab_toolbar_descriptor(
+        &self,
+        tab: Id,
+        cx: &App,
+    ) -> Option<omni_core::tab_toolbar::TabToolbar> {
+        use omni_core::tab_toolbar::{ToolbarViewKind, build_tab_toolbar};
+        let (kind, edit_mode, dirty) =
+            match self.views.get(&tab).and_then(|view| view.toolbar_state(cx)) {
+                Some(state) => state,
+                None => {
+                    let is_editor = matches!(
+                        self.state.tab(tab).map(|t| &t.resource),
+                        Some(Resource::Editor(_))
+                    );
+                    let path = self.path(tab);
+                    let markdown_source = is_editor
+                        && path.is_some_and(|p| {
+                            omni_core::viewer::markdown_format_from_extension(p).is_some()
+                        });
+                    // Other editor tabs: Python scripts (`.py`) derive the
+                    // Run item directly from the current path — untitled
+                    // scratchpads gain it on Save As, `.pyi` stubs and plain
+                    // editors stay chrome-free (issue #340).
+                    if is_editor && !markdown_source {
+                        if let Some(toolbar) = omni_core::tab_toolbar::python_editor_run_toolbar(
+                            path.map(|p| p.as_path()),
+                        ) {
+                            return Some(toolbar);
+                        }
+                        // JSON editors (issue #256): a `.json` path is the
+                        // truth for file-backed tabs; an untitled scratchpad
+                        // qualifies when its buffer content sniffs as JSON.
+                        // Re-derived every render, so Save As to a `.json`
+                        // name (or retyping a scratchpad) updates live.
+                        let sniffs_json = path.is_none()
+                            && self.state.tab(tab).and_then(|t| match &t.resource {
+                                omni_core::Resource::Editor(doc) => self
+                                    .buffers
+                                    .text(*doc)
+                                    .map(omni_core::buffers::json_content_sniffs),
+                                _ => None,
+                            }) == Some(true);
+                        return omni_core::tab_toolbar::json_editor_toolbar(
+                            path.map(|p| p.as_path()),
+                            sniffs_json,
+                        );
+                    }
+                    markdown_source
+                        .then(|| (ToolbarViewKind::Markdown, true, self.dirty(tab, cx)))?
+                }
+            };
+        let toolbar = build_tab_toolbar(kind, edit_mode, dirty);
+        (!toolbar.is_empty()).then_some(toolbar)
+    }
+
+    /// Contextual 28px tab toolbar for the pane's active tab (issue #254),
+    /// rendered below the tab strip when the GPUI-free descriptor
+    /// (`omni_core::tab_toolbar`) is non-empty — the four multi-view formats
+    /// only. Left tool buttons and the neutral segmented Views group
+    /// dispatch through the unified command runner with
+    /// activation-before-dispatch, so every click preserves unsaved-content
+    /// protection, undo history and Markdown tab/buffer identity.
+    fn render_tab_toolbar(
+        &self,
+        tab: Id,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use omni_core::tab_toolbar::ToolbarIcon;
+        let Some(toolbar) = self.tab_toolbar_descriptor(tab, cx) else {
+            return None;
+        };
+        let icon = |semantic| match semantic {
+            ToolbarIcon::Eye => Some(IconName::Eye),
+            // JSON tool glyphs (#256) — the closest matches in the bundled
+            // Lucide set; unmapped segments (pencil/play/table/save) still
+            // render label-only.
+            ToolbarIcon::Format => Some(IconName::SortAscending),
+            ToolbarIcon::Minify => Some(IconName::Minimize),
+            ToolbarIcon::Validate => Some(IconName::CircleCheck),
+            ToolbarIcon::Tree => Some(IconName::Frame),
+            _ => None,
+        };
+        let left: Vec<AnyElement> = toolbar
+            .left_buttons()
+            .iter()
+            .map(|button| {
+                let button = *button;
+                let command = crate::tab_view::TabView::toolbar_command(button.action);
+                div()
+                    .id(SharedString::from(format!(
+                        "toolbar-left-{}-{tab}",
+                        button.label.to_lowercase()
+                    )))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_size(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    // Narrow-pane collapse (#256): the icon stays fixed and
+                    // the label shrinks/truncates first, so a tight split
+                    // pane degrades toward icon-only without clipping or
+                    // wrapping; the tooltip always carries the full label.
+                    .when_some(icon(button.icon), |d, i| {
+                        d.child(Icon::new(i).size(px(13.)).flex_shrink_0())
+                    })
+                    .child(div().min_w_0().truncate().child(button.label))
+                    .when(button.enabled, |d| {
+                        let text = commands::tooltip_text(button.tooltip, command, w);
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().background))
+                            .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    })
+                    .when(!button.enabled, |d| {
+                        d.text_color(cx.theme().muted_foreground).opacity(0.6)
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if !button.enabled {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        this.activate(tab, w, cx);
+                        this.run(command, w, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let views: Vec<AnyElement> = toolbar
+            .views()
+            .into_iter()
+            .flatten()
+            .map(|option| {
+                let option = *option;
+                let command = crate::tab_view::TabView::toolbar_command(option.action);
+                div()
+                    .id(SharedString::from(format!(
+                        "toolbar-view-{}-{tab}",
+                        option.label.to_lowercase()
+                    )))
+                    .px_2()
+                    .py_0p5()
+                    .text_size(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when_some(icon(option.icon), |d, i| {
+                        d.child(Icon::new(i).size(px(13.)))
+                    })
+                    .child(option.label)
+                    // Neutral emphasis: background + border on the active
+                    // segment — never the primary accent CTA.
+                    .when(option.active, |d| {
+                        d.bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded_sm()
+                    })
+                    .when(!option.active, |d| {
+                        d.cursor_pointer()
+                            .text_color(cx.theme().muted_foreground)
+                            .hover(|s| s.bg(cx.theme().background))
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if option.active {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        this.activate(tab, w, cx);
+                        this.run(command, w, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .id(("tab-toolbar", tab))
+                .h(px(28.))
+                .flex_shrink_0()
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_size(px(12.))
+                .bg(cx.theme().muted)
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .overflow_hidden()
+                .child(div().flex().items_center().gap_1().children(left))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p_0p5()
+                        .children(views),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// A collapsible Inspector section header: chevron plus label, clicking
+    /// anywhere on it toggles the section. Collapse state lives on the
+    /// window's Workspace (runtime-only) — it never reaches the session
+    /// store.
+    fn inspector_section_header(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        expanded: bool,
+        section: crate::inspector::InspectorSection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(SharedString::from(format!("inspector-header-{id}")))
+            .mt_3()
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(12.)),
+            )
+            .child(div().text_size(px(11.)).child(label))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.inspector_sections.toggle(section);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     /// The floating toast pill stack at the bottom edge of the window:
     /// oldest to newest, one calm pill style, clicking dismisses. Fades in
     /// unless reduced motion is on.
@@ -727,6 +1561,30 @@ impl Workspace {
                     this.toasts.dismiss(id);
                     cx.notify();
                 }));
+            // Actionable pill (Trash undo): a button inside the pill; the
+            // button runs the action and dismisses, clicking elsewhere on
+            // the pill still just dismisses.
+            let pill = if let Some(label) = toast.action_label.clone() {
+                pill.child(
+                    div()
+                        .id(("toast-action", id))
+                        .ml_2()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_color(cx.theme().accent)
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.run_toast_action(id, cx);
+                        })),
+                )
+            } else {
+                pill
+            };
             if reduce_motion {
                 pill.into_any_element()
             } else {
@@ -756,8 +1614,15 @@ impl Workspace {
     /// an Inspector toggle at the right edge. Buttons are children of the
     /// drag-marked strip, so their hitboxes sit above the drag region and
     /// receive the click while the rest of the strip still drags the window.
-    fn title_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+    ///
+    /// Double-clicking empty strip space routes through the GPUI-free
+    /// `window_chrome` helper: macOS performs the native titlebar
+    /// double-click action (honoring the user's System Settings preference),
+    /// other platforms toggle maximize, fullscreen windows ignore the
+    /// gesture.
+    fn title_strip(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         div()
+            .id("title-strip")
             .h(px(30.))
             .flex_shrink_0()
             .flex()
@@ -767,10 +1632,43 @@ impl Workspace {
             // their spacing in the default title-bar inset).
             .pl(px(78.))
             .pr(px(6.))
-            .child(self.sidebar_toggle_button("title-strip-explorer", true, cx))
+            .on_click(cx.listener(Self::on_title_strip_click))
+            // Buttons isolate their mouse-down from the drag-marked strip so
+            // pressing or double-clicking a toggle never drags, zooms or
+            // minimizes the window.
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.sidebar_toggle_button("title-strip-explorer", true, w, cx)),
+            )
             .child(div().flex_1())
-            .child(self.sidebar_toggle_button("title-strip-inspector", false, cx))
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.sidebar_toggle_button("title-strip-inspector", false, w, cx)),
+            )
             .into_any_element()
+    }
+
+    /// The title strip's own click handler: only double-clicks matter, and
+    /// the gesture decision lives in omni-core's `window_chrome` so it stays
+    /// testable without GPUI.
+    fn on_title_strip_click(
+        &mut self,
+        event: &gpui::ClickEvent,
+        w: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        use omni_core::window_chrome::TitlebarDoubleClick;
+        match omni_core::window_chrome::titlebar_double_click(
+            event.click_count(),
+            w.is_fullscreen(),
+            cfg!(target_os = "macos"),
+        ) {
+            TitlebarDoubleClick::None => {}
+            TitlebarDoubleClick::NativeTitlebarAction => w.titlebar_double_click(),
+            TitlebarDoubleClick::ToggleMaximize => w.zoom_window(),
+        }
     }
 
     /// Icon button that dispatches the same command the keyboard shortcut,
@@ -781,6 +1679,7 @@ impl Workspace {
         &self,
         id: &'static str,
         explorer: bool,
+        w: &Window,
         cx: &Context<Self>,
     ) -> Button {
         let open = if explorer {
@@ -799,11 +1698,61 @@ impl Workspace {
         } else {
             Command::Inspector
         };
+        // The tooltip names the action, formatted through the shared
+        // formatter with the shortcut resolved live from the keymap.
+        let action = if explorer {
+            "Toggle Explorer"
+        } else {
+            "Toggle Inspector"
+        };
         Button::new(id)
             .compact()
             .icon(Icon::new(icon).size(px(14.)))
+            .tooltip(commands::tooltip_text(action, command, w))
             .on_click(cx.listener(move |this, _, w, cx| {
+                // Isolate the toggle's click: without this, a double-click-speed
+                // toggle bubbles to the title strip's click handler and zooms
+                // or minimizes the window.
+                cx.stop_propagation();
                 this.run(command, w, cx);
             }))
+    }
+}
+
+#[cfg(test)]
+mod pin_button_tests {
+    use super::Workspace;
+
+    /// Neither pinned state (#253) nor dirtiness (#286) is spelled into the
+    /// label: the title is clean text, and both affordances live in the
+    /// dedicated right-edge slot buttons.
+    #[test]
+    fn tab_label_is_clean_text_without_pinned_or_dirty_markers() {
+        assert_eq!(Workspace::tab_label("Notes"), "Notes");
+        assert!(!Workspace::tab_label("Notes").contains('●'));
+        assert!(!Workspace::tab_label("Notes").contains('•'));
+    }
+
+    /// The pin button's tooltip matches the `⋯` overflow's dynamic label:
+    /// pinned tabs offer Unpin Tab, unpinned tabs Pin Tab.
+    #[test]
+    fn lifecycle_label_tracks_pin_state() {
+        use crate::commands::Command;
+        use crate::pane_menu::lifecycle_label;
+        let tab = |pinned| omni_core::Tab {
+            resource: omni_core::Resource::Editor(1),
+            pinned,
+            preview: false,
+        };
+        let plain = tab(false);
+        assert_eq!(
+            lifecycle_label(&Command::Pin, Some(&plain)),
+            Some("Pin Tab")
+        );
+        let pinned = tab(true);
+        assert_eq!(
+            lifecycle_label(&Command::Pin, Some(&pinned)),
+            Some("Unpin Tab")
+        );
     }
 }

@@ -7,8 +7,9 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    Action, App, AppContext as _, AsKeystroke as _, Context, Entity, KeyBinding, KeyContext,
-    Keystroke, PathPromptOptions, Window, div, px, relative,
+    Action, App, AppContext as _, AsKeystroke as _, ClipboardItem, Context, Entity, KeyBinding,
+    KeyContext, Keystroke, Menu, MenuItem, OsAction, PathPromptOptions, PromptLevel,
+    SystemMenuType, Window, div, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Root,
@@ -32,6 +33,9 @@ pub(super) enum Command {
     SaveAs,
     Terminal,
     Browser,
+    /// Unified browser navigation verbs (#218): bound in the Browser key
+    /// context only, dispatched through the active tab's Browser view.
+    BrowserNav(crate::browser::BrowserCommand),
     SplitRight,
     SplitDown,
     SplitLeft,
@@ -62,18 +66,79 @@ pub(super) enum Command {
     ConvertTimestamp,
     Close,
     Pin,
+    /// #288 per-tab context menu: pin/unpin the baked-in target tab without
+    /// changing pane or tab selection.
+    PinTab(Id),
+    /// #288: open the inline rename editor on the baked-in target tab.
+    RenameTab(Id),
+    /// #288: close the baked-in target tab (context-menu Close).
+    CloseTab(Id),
+    /// #215 tab-strip gesture: promote the baked-in preview tab to a
+    /// permanent tab in place (double-click on a preview tab). A no-op on
+    /// permanent and pinned tabs.
+    PromoteTab(Id),
+    /// #288: close every unpinned tab except the baked-in target tab.
+    CloseOthers(Id),
+    /// #288: close every unpinned tab to the right of the baked-in target.
+    CloseTabsToRight(Id),
     /// Window-scoped Zen focus toggle (render-time collapse).
     Zen,
     Explorer,
+    /// Reveal (if hidden) and focus the Explorer sidebar without collapsing.
+    /// Always applicable; no default keybinding.
+    FocusExplorer,
     DeleteFile,
+    /// Unified Duplicate (⌘D): duplicate the Explorer/directory-tab selection
+    /// with copy-style naming through the shared Files operation runner.
+    /// Dispatched from shortcuts, palette and the Explorer row menu.
+    Duplicate,
+    /// Unified Get Info (⌘I): open the window's Inspector if closed (never
+    /// toggle it closed) and bind its metadata display to the Explorer /
+    /// directory-tab selection through the ephemeral inspected-path
+    /// override, without opening the item as a tab (#309).
+    GetInfo,
+    /// Unified Copy Path: copy the resolved target's raw path and raise a
+    /// toast. Dispatched from shortcuts, palette and the Explorer menu.
+    CopyPath,
+    /// Unified Copy POSIX Path: same resolution, POSIX single-quoted output.
+    CopyPosixPath,
+    /// Unified external handoff (#321): reveal the resolved target in
+    /// Finder. Registered under `FileOrFolderTarget` with the single
+    /// global shortcut ⌥⌘R; the reveal itself lands in #322.
+    ShowInFinder,
+    /// Unified external handoff (#321): open the single resolved file
+    /// target with a chosen application. Registered under `FileTarget`
+    /// with no default shortcut; the picker lands in #322+.
+    OpenWith,
+    /// #325: launch the single resolved file target with the application
+    /// chosen from the native File menu's `Open With` submenu. The argument
+    /// indexes the cached discovery rows (`crate::menu_refresh`), mirroring
+    /// the Explorer menu's index-based app routing; the file itself is
+    /// re-resolved at dispatch so selection rules stay shared.
+    OpenWithApp(usize),
+    /// Copy Name (#307): copy the resolved targets' final path components,
+    /// newline-joined for a multi-selection, with a `Name copied` toast.
+    /// Dispatched from the Explorer row menu.
+    CopyName,
     Inspector,
     Palette,
     FindFile,
     Settings,
+    /// Read-only Keyboard Shortcuts cheatsheet overlay (⌘/).
+    Shortcuts,
     FindAcrossRoots,
     OpenFile,
     OpenFolder,
     Save,
+    /// OS-integrated Edit menu verbs: forwarded to the focused input as the
+    /// shared editor edit actions (`gpui_component::input`), so behavior and
+    /// key equivalents match the native menu roles.
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
     Activate(Id),
     Line(u32),
     File(usize),
@@ -85,6 +150,8 @@ pub(super) enum Command {
     ShowJsonTree,
     EditMarkdownSource,
     PreviewMarkdown,
+    /// Run the active file-backed `.py` document in a fresh terminal tab.
+    RunPythonScript,
     CloseFindRoots,
     Viewer(crate::viewer_commands::ViewerCommand),
 }
@@ -111,6 +178,82 @@ impl Workspace {
             }
         }
     }
+
+    /// Run the on-disk file at `path` in a fresh terminal tab. Never writes:
+    /// the dirty-buffer prompt saves first through `save`, explicitly.
+    pub(super) fn run_python_now(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        let resolved = omni_core::python_run::resolve_python(&path);
+        let command = run_seed_command(&omni_core::python_run::build_python_command(
+            &resolved.interpreter,
+            &path.to_string_lossy(),
+        ));
+        // Fresh tab per Run: cwd is the script's folder; the seed is
+        // runtime-only on the Terminal view and never persisted —
+        // session restore and reopen-closed return plain shells.
+        let dir = path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        self.add(Resource::Terminal(dir), false, w, cx);
+        if let Some(crate::tab_view::TabView::Terminal(terminal)) =
+            self.views.get(&self.state.current())
+        {
+            terminal.update(cx, |terminal, cx| terminal.seed(command, cx));
+        }
+    }
+}
+
+/// Compose the terminal seed for a Run: the run command with a status report
+/// appended on the SAME line, so the tab shows the visible exit status
+/// (including 130 after Ctrl+C) while the shell stays open at its prompt.
+/// One line only: a second queued line would be consumed by an interactive
+/// script's `input()` as the answer instead of reaching the shell.
+fn run_seed_command(command: &str) -> String {
+    format!(
+        "{}; printf '[exit status: %s]\\n' \"$?\"\n",
+        command.trim_end_matches('\n')
+    )
+}
+
+/// What the dirty-run prompt's choice maps to. `None` (Cancel or a
+/// dismissed prompt) blocks the run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum RunAction {
+    SaveAndRun,
+    RunSaved,
+}
+
+/// Pure choice-index mapper for the three-option dirty-run prompt:
+/// index 0 saves then runs, index 1 runs the saved version, anything
+/// else cancels.
+fn run_choice_action(choice: usize) -> Option<RunAction> {
+    match choice {
+        0 => Some(RunAction::SaveAndRun),
+        1 => Some(RunAction::RunSaved),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RunAction, run_choice_action, run_seed_command};
+
+    #[test]
+    fn run_choice_action_proceeds_only_for_save_and_run_saved() {
+        assert_eq!(run_choice_action(0), Some(RunAction::SaveAndRun));
+        assert_eq!(run_choice_action(1), Some(RunAction::RunSaved));
+        assert_eq!(run_choice_action(2), None);
+        assert_eq!(run_choice_action(3), None);
+    }
+
+    #[test]
+    fn run_seed_command_appends_a_status_report_on_the_same_line() {
+        let seed = run_seed_command("'python3' '/tmp/fail.py'\n");
+        assert_eq!(
+            seed,
+            "'python3' '/tmp/fail.py'; printf '[exit status: %s]\\n' \"$?\"\n"
+        );
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Action)]
@@ -127,6 +270,11 @@ pub(super) enum Overlay {
     Settings {
         search: Entity<InputState>,
         bindings: Vec<Entity<InputState>>,
+    },
+    /// Keyboard Shortcuts cheatsheet with its focused filter field. The sheet
+    /// itself is rebuilt each render from the registry + Settings overrides.
+    Shortcuts {
+        filter: Entity<InputState>,
     },
     FindRoots(crate::find_roots::FindRootsPanel),
 }
@@ -161,6 +309,11 @@ pub(super) fn install(cx: &mut App) {
             .chain(context_bindings)
             .chain(find_roots_bindings),
     );
+    // Install the native macOS menu bar immediately after the key bindings
+    // register: GPUI resolves each item's right-aligned key equivalent from
+    // the keymap at this moment, so a re-install (Settings refresh) re-syncs
+    // the displayed shortcuts with the live overrides.
+    refresh_native_menus(cx);
     // A hidden Explorer can leave focus on a node absent from the current frame.
     // GPUI then dispatches from the root and reaches only the global Run listener.
     cx.on_action(|action: &Run, cx| {
@@ -182,6 +335,112 @@ pub(super) fn install(cx: &mut App) {
     });
 }
 
+/// Translate the GPUI-free [`crate::menu_bar`] descriptor into GPUI menus.
+/// Every item carries the shared `Run` action — the single dispatch path used
+/// by shortcuts, the palette and context menus — and GPUI fills each item's
+/// key equivalent from the live keymap. OS-integrated Edit verbs additionally
+/// map to their AppKit selectors (`cut:`, `copy:`, `paste:`, `selectAll:`).
+fn build_menus() -> Vec<Menu> {
+    crate::menu_bar::menu_bar()
+        .iter()
+        .map(|menu| Menu {
+            name: menu.label.into(),
+            items: render_menu_entries(menu.items),
+        })
+        .collect()
+}
+
+fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<MenuItem> {
+    use crate::menu_bar::{MenuEntry, OsEdit};
+    entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Item {
+                label,
+                command,
+                os_edit,
+            } => match os_edit {
+                Some(os_edit) => MenuItem::os_action(
+                    gpui::SharedString::from(*label),
+                    Run { command: *command },
+                    match os_edit {
+                        OsEdit::Undo => OsAction::Undo,
+                        OsEdit::Redo => OsAction::Redo,
+                        OsEdit::Cut => OsAction::Cut,
+                        OsEdit::Copy => OsAction::Copy,
+                        OsEdit::Paste => OsAction::Paste,
+                        OsEdit::SelectAll => OsAction::SelectAll,
+                    },
+                ),
+                None => {
+                    MenuItem::action(gpui::SharedString::from(*label), Run { command: *command })
+                }
+            },
+            MenuEntry::Separator => MenuItem::separator(),
+            MenuEntry::Services => MenuItem::os_submenu(
+                gpui::SharedString::from("Services"),
+                SystemMenuType::Services,
+            ),
+            MenuEntry::Submenu { label, items } => MenuItem::submenu(Menu {
+                name: (*label).into(),
+                items: render_menu_entries(items),
+            }),
+            MenuEntry::OpenWithMenu => open_with_menu_item(),
+        })
+        .collect()
+}
+
+/// #325: the native File menu's dynamic `Open With` entry. On macOS a
+/// submenu expanded from [`crate::menu_refresh`]'s cached discovery rows —
+/// every row carries the shared `Run` dispatch path (`OpenWithApp` for a
+/// chosen bundle, `OpenWith` for the `Other…` picker) — and empty cached
+/// rows leave AppKit to gray the submenu out when no applicable target
+/// resolves. Elsewhere it is a direct picker item backed by the default
+/// application handoff.
+fn open_with_menu_item() -> MenuItem {
+    #[cfg(target_os = "macos")]
+    {
+        MenuItem::submenu(Menu {
+            name: "Open With".into(),
+            items: crate::menu_refresh::cached_rows()
+                .into_iter()
+                .enumerate()
+                .map(|(index, row)| match row {
+                    crate::open_with::SubmenuItem::App { label, .. } => MenuItem::action(
+                        gpui::SharedString::from(label),
+                        Run {
+                            command: Command::OpenWithApp(index),
+                        },
+                    ),
+                    crate::open_with::SubmenuItem::Separator => MenuItem::separator(),
+                    crate::open_with::SubmenuItem::Other => MenuItem::action(
+                        gpui::SharedString::from(crate::open_with::OTHER_LABEL),
+                        Run {
+                            command: Command::OpenWith,
+                        },
+                    ),
+                })
+                .collect(),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    MenuItem::action(
+        "Open With…",
+        Run {
+            command: Command::OpenWith,
+        },
+    )
+}
+
+/// Re-install the native menu bar: the only way the `Open With` section
+/// reflects a newly resolved target. Called from the render loop only when
+/// [`crate::menu_refresh::refresh`] reports the target changed, and from
+/// [`install`] so Settings keymap overrides re-sync the displayed
+/// equivalents.
+pub(super) fn refresh_native_menus(cx: &App) {
+    cx.set_menus(build_menus());
+}
+
 pub(super) fn valid_shortcut(key: &str) -> bool {
     !key.trim().is_empty()
         && key
@@ -189,15 +448,15 @@ pub(super) fn valid_shortcut(key: &str) -> bool {
             .all(|part| Keystroke::parse(part).is_ok())
 }
 
-pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> String {
+/// Resolve the command's live shortcut against the window's keymap (custom
+/// Settings overrides included), formatted for display. Returns `None` when
+/// the command has no binding.
+pub(super) fn resolved_shortcut(command: Command, w: &Window) -> Option<String> {
     let action = Run { command };
     let context = label_context(&command)
         .and_then(|name| KeyContext::parse(name).ok())
         .map(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx));
-    let Some(binding) = context.unwrap_or_else(|| w.highest_precedence_binding_for_action(&action))
-    else {
-        return label.to_owned();
-    };
+    let binding = context.unwrap_or_else(|| w.highest_precedence_binding_for_action(&action))?;
     let shortcut = binding
         .keystrokes()
         .iter()
@@ -212,7 +471,21 @@ pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> Strin
         })
         .collect::<Vec<_>>()
         .join(" ");
-    format!("{label} {shortcut}")
+    Some(shortcut)
+}
+
+pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> String {
+    match resolved_shortcut(command, w) {
+        Some(shortcut) => format!("{label} {shortcut}"),
+        None => label.to_owned(),
+    }
+}
+
+/// Tooltip text for a chrome control backed by `command`: the shared
+/// `"Action (shortcut)"` format with the shortcut resolved live from the
+/// window's keymap, so Settings overrides show automatically.
+pub(super) fn tooltip_text(action: &str, command: Command, w: &Window) -> String {
+    crate::tooltip::format_tooltip(action, resolved_shortcut(command, w).as_deref())
 }
 impl Workspace {
     pub(super) fn on_run(&mut self, action: &Run, w: &mut Window, cx: &mut Context<Self>) {
@@ -294,6 +567,57 @@ impl Workspace {
                 }
             }
             Command::Terminal => self.add(Resource::Terminal(self.cwd(cx)), false, w, cx),
+            Command::RunPythonScript => {
+                let current = self.state.current();
+                let tab = self.state.tab(current);
+                if !crate::command_registry::command_applies(
+                    tab,
+                    None,
+                    None,
+                    self.path(current).map(|p| p.as_path()),
+                    false,
+                    &[],
+                    &cmd,
+                ) {
+                    return;
+                }
+                let Some(path) = self.path(current) else {
+                    return;
+                };
+                let path = path.clone();
+                if self.dirty(current, cx) {
+                    // Dirty buffer: the on-disk file and the buffer may
+                    // differ, so the run target is ambiguous until the user
+                    // chooses. Nothing is written except by Save and Run.
+                    let options = ["Save and Run", "Run Saved Version", "Cancel"];
+                    let answer = w.prompt(
+                        PromptLevel::Warning,
+                        "Run with unsaved changes?",
+                        Some(&path.to_string_lossy()),
+                        &options,
+                        cx,
+                    );
+                    cx.spawn_in(w, async move |weak, cx| {
+                        let Ok(choice) = answer.await else { return };
+                        let Some(action) = run_choice_action(choice) else {
+                            return;
+                        };
+                        let _ = weak.update_in(cx, |this, w, cx| {
+                            // The tab may have closed while the prompt was up.
+                            if this.state.tab(current).is_none() {
+                                return;
+                            }
+                            if action == RunAction::SaveAndRun {
+                                this.save(current, false, false, w, cx);
+                            }
+                            this.run_python_now(path, w, cx);
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.run_python_now(path.clone(), w, cx);
+                }
+            }
             Command::Browser => self.add(Resource::Browser(String::new()), false, w, cx),
             Command::SplitRight => self.split(true, false, None, w, cx),
             Command::SplitDown => self.split(false, false, None, w, cx),
@@ -382,7 +706,69 @@ impl Workspace {
                 }
             }
             Command::Close => self.close(self.state.current(), w, cx),
+            // #288 per-tab context-menu payloads: act on the baked-in target
+            // tab, never on (and never changing) the pane's selection.
+            Command::PinTab(id) => {
+                if self.state.tab(id).is_some() {
+                    self.state.toggle_pin(id);
+                    self.sort_pins();
+                    self.changed(cx);
+                }
+            }
+            Command::RenameTab(id) => {
+                if let Some(path) = self.path(id).cloned() {
+                    self.start_inline_rename(crate::RenameTarget::Tab(id), path, w, cx);
+                }
+            }
+            Command::CloseTab(id) => self.close(id, w, cx),
+            // #215: promote a preview tab to permanent in place. The
+            // GPUI-free `promote_preview` seam no-ops on permanent and
+            // pinned tabs, so only a real promotion marks the session
+            // changed and persists.
+            Command::PromoteTab(id) => {
+                if self.state.promote_preview(id) {
+                    self.changed(cx);
+                }
+            }
+            Command::CloseOthers(clicked) | Command::CloseTabsToRight(clicked) => {
+                let pane_tabs: Vec<Id> = match self
+                    .state
+                    .layout()
+                    .panes()
+                    .iter()
+                    .find(|pane| pane.tabs.contains(&clicked))
+                {
+                    Some(pane) => pane.tabs.clone(),
+                    None => return,
+                };
+                let targets = match cmd {
+                    Command::CloseOthers(_) => {
+                        crate::tab_menu::close_others_targets(&pane_tabs, clicked, |id| {
+                            self.state.tabs()[&id].pinned
+                        })
+                    }
+                    _ => crate::tab_menu::close_right_targets(&pane_tabs, clicked, |id| {
+                        self.state.tabs()[&id].pinned
+                    }),
+                };
+                // Each close runs through the ordinary protected path, but
+                // serially: clean targets close immediately and each
+                // dirty/busy target waits for the previous prompt's answer
+                // (`Workspace::close_many`), because two AppKit sheets on
+                // one window back-to-back raise an exception or lose the
+                // second prompt.
+                self.close_many(targets, w, cx);
+            }
             Command::Save => self.save(self.state.current(), false, false, w, cx),
+            // OS-integrated Edit verbs: forward to the focused element so the
+            // standard editor edit actions handle them exactly as their
+            // keyboard shortcuts do (no-op when nothing editable is focused).
+            Command::Undo => w.dispatch_action(Box::new(gpui_component::input::Undo), cx),
+            Command::Redo => w.dispatch_action(Box::new(gpui_component::input::Redo), cx),
+            Command::Cut => w.dispatch_action(Box::new(gpui_component::input::Cut), cx),
+            Command::Copy => w.dispatch_action(Box::new(gpui_component::input::Copy), cx),
+            Command::Paste => w.dispatch_action(Box::new(gpui_component::input::Paste), cx),
+            Command::SelectAll => w.dispatch_action(Box::new(gpui_component::input::SelectAll), cx),
             Command::Pin => {
                 self.state.toggle_pin(self.state.current());
                 self.sort_pins();
@@ -394,7 +780,23 @@ impl Workspace {
                 self.changed(cx);
             }
             Command::Explorer => {
+                // #227: toggling is a focus hand-off, from every entry point
+                // (shortcut, title-strip button, palette, pane context menu).
+                let opening = !self.state.explorer();
                 self.state.toggle_explorer();
+                if opening {
+                    w.focus(&self.explorer_focus(cx));
+                } else {
+                    self.focus_current(w, cx);
+                }
+                self.changed(cx);
+            }
+            Command::FocusExplorer => {
+                // #227: reveal when hidden, focus without collapsing when visible.
+                if !self.state.explorer() {
+                    self.state.set_explorer(true);
+                }
+                w.focus(&self.explorer_focus(cx));
                 self.changed(cx);
             }
             Command::Inspector => {
@@ -419,31 +821,219 @@ impl Workspace {
                     .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
                     .cloned()
                     .or_else(|| self.state.explorer().then(|| self.explorer.clone()));
-                let Some(files) = target_files else {
+                let Some(files) = target_files.clone() else {
                     return;
                 };
-                let Some(path) = files.read(cx).selected().map(std::path::Path::to_owned) else {
+                let paths = files.read(cx).selected_paths();
+                let Some(primary) = paths.first().cloned() else {
                     return;
                 };
-                let name = crate::name(&path);
-                let title = format!("Are you sure you want to delete \"{name}\"?");
-                let body = "This will move the item to the Trash. You can restore it with Undo."
-                    .to_owned();
+                // Single-item policy: move to Trash immediately, no modal;
+                // the Files surface emits `Trashed` and the shell pushes the
+                // clickable Undo pill.
+                if paths.len() == 1 {
+                    files.update(cx, |files, cx| files.trash(primary, cx));
+                    return;
+                }
+                // #333: N items show one confirmation naming the count, then
+                // execute as one compound undoable Explorer operation. Open
+                // tabs and unsaved editor drafts are untouched.
+                let Some((title, body)) = crate::files::delete_confirmation(&paths) else {
+                    return;
+                };
                 self.confirm(
                     title,
                     body,
-                    "Delete",
+                    "Move to Trash",
                     "Cancel",
-                    move |_this, _w, cx| {
-                        files.update(cx, |files, cx| files.trash(path, cx));
+                    move |_, _, cx| {
+                        if let Some(files) = target_files.clone() {
+                            files.update(cx, |files, cx| files.trash_many(paths.clone(), cx));
+                        }
                     },
                     w,
                     cx,
                 );
             }
+            Command::Duplicate => {
+                // Mirrors DeleteFile: a focused directory tab's Files view
+                // owns the command; otherwise the visible sidebar Explorer's
+                // selection duplicates (#294).
+                let target_files = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_directory())
+                    .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
+                    .cloned()
+                    .or_else(|| self.state.explorer().then(|| self.explorer.clone()));
+                let Some(files) = target_files else {
+                    return;
+                };
+                let paths = files.read(cx).selected_paths();
+                let Some(path) = paths.first().cloned() else {
+                    return;
+                };
+                // #333: the whole selection duplicates as one compound
+                // undoable operation; a single item keeps the #294 path.
+                files.update(cx, |files, cx| {
+                    if paths.len() > 1 {
+                        files.duplicate_many(paths, cx)
+                    } else {
+                        files.duplicate(path, cx)
+                    }
+                });
+            }
+            Command::GetInfo => {
+                // Mirrors Duplicate: a focused directory tab's Files view
+                // owns the command; otherwise the visible sidebar Explorer's
+                // selection (#309). The Inspector opens if closed and the
+                // ephemeral inspected-path override binds its metadata to
+                // the selection without opening a tab.
+                let target_files = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_directory())
+                    .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
+                    .cloned()
+                    .or_else(|| self.state.explorer().then(|| self.explorer.clone()));
+                let Some(files) = target_files else {
+                    return;
+                };
+                let paths = files.read(cx).selected_paths();
+                if !self.state.inspector() {
+                    self.state.set_inspector(true);
+                }
+                // #331: a multi-selection binds the whole set through the
+                // multi-item summary override; a single item keeps the
+                // #309 path override.
+                if paths.len() >= 2 {
+                    self.inspected = None;
+                    self.inspected_multi = Some(paths);
+                } else {
+                    self.inspected_multi = None;
+                    self.inspected = paths.first().map(|p| p.to_path_buf());
+                }
+                self.changed(cx);
+            }
+            Command::CopyPath | Command::CopyPosixPath => {
+                let posix = cmd == Command::CopyPosixPath;
+                let targets = self.resolve_copy_targets(w, cx);
+                if targets.is_empty() {
+                    return;
+                }
+                let strs: Vec<String> = targets
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let refs: Vec<&str> = strs.iter().map(String::as_str).collect();
+                let formatted = if posix {
+                    omni_core::copy_path::format_posix_paths(&refs)
+                } else {
+                    omni_core::copy_path::format_paths(&refs)
+                };
+                let Some(text) = formatted else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.report_toast(omni_core::copy_path::copy_toast_message(targets.len()), cx);
+            }
+            Command::CopyName => {
+                // #307: same target resolution as Copy Path, names only.
+                let targets = self.resolve_copy_targets(w, cx);
+                let Some(text) = omni_core::copy_name::format_names(&targets) else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                // #335: the count toast reflects the whole selection.
+                self.report_toast(omni_core::copy_name::name_toast_message(targets.len()), cx);
+            }
+            Command::ShowInFinder => {
+                // #322: reveal the resolved targets in Finder with items
+                // highlighted (one window for multi-selections). At least
+                // one existing target must resolve; failure reports a
+                // transient toast, never silent.
+                let targets = self.resolve_file_targets(w, cx);
+                if !crate::file_target::file_or_folder_target_applies(&targets) {
+                    return;
+                }
+                if !crate::finder_reveal::reveal_in_finder(&targets) {
+                    let existing = crate::finder_reveal::existing_reveal_paths(&targets).len();
+                    self.report_toast(crate::finder_reveal::reveal_failure_message(existing), cx);
+                }
+            }
+            Command::OpenWith => {
+                // #323/#336: every resolved target must be an existing
+                // regular file (the #332 gate); all of them open together
+                // in the chosen application as one handoff. The command
+                // opens the native macOS application picker directly.
+                // Canceling is a silent no-op that restores workspace
+                // focus; a failed launch reports a transient toast.
+                // Launching goes through the workspace multi-URL API
+                // (fallback `open -a`) and never alters default file
+                // associations.
+                let targets = self.resolve_file_targets(w, cx);
+                if !crate::file_target::file_target_applies(&targets) {
+                    return;
+                }
+                let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
+                #[cfg(target_os = "macos")]
+                {
+                    match crate::open_with::pick_and_launch(&files) {
+                        crate::open_with::PickerOutcome::Canceled
+                        | crate::open_with::PickerOutcome::Launched => {}
+                        crate::open_with::PickerOutcome::Failed => {
+                            self.report_toast(crate::open_with::failure_message(&files), cx);
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                if let Err(err) = omni_core::external_open::open_with_default(&files[0]) {
+                    self.report_toast(
+                        format!("{}: {err}", crate::open_with::failure_message(&files)),
+                        cx,
+                    );
+                }
+            }
+            Command::OpenWithApp(index) => {
+                // #325/#336: launch every resolved target — each an
+                // existing regular file per the #332 gate — with the
+                // application chosen from the native File menu's Open With
+                // submenu. The targets are re-resolved at dispatch (never
+                // the stale ones captured at menu build) and the launch
+                // goes through the same workspace multi-URL handoff as the
+                // picker, never altering default file associations.
+                // Failure is reported, never silent.
+                let targets = self.resolve_file_targets(w, cx);
+                if !crate::file_target::file_target_applies(&targets) {
+                    return;
+                }
+                let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
+                #[cfg(target_os = "macos")]
+                {
+                    // The bundle comes from the same cached rows the menu
+                    // rendered, so the item the user clicked is the app that
+                    // launches; a stale index (rebuilt rows) is a quiet no-op.
+                    let app = crate::menu_refresh::cached_rows()
+                        .into_iter()
+                        .enumerate()
+                        .find_map(|(i, row)| match row {
+                            crate::open_with::SubmenuItem::App { app, .. } if i == index => {
+                                Some(app.bundle_path)
+                            }
+                            _ => None,
+                        });
+                    let Some(app) = app else { return };
+                    if !crate::open_with::launch_with_app(&app, &files) {
+                        self.report_toast(crate::open_with::failure_message(&files), cx);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = index;
+            }
             Command::EditMarkdownSource => {
                 let tab = self.state.tab(self.state.current());
-                if crate::command_registry::command_applies(tab, None, None, None, false, &cmd) {
+                if crate::command_registry::command_applies(tab, None, None, None, false, &[], &cmd)
+                {
                     self.convert_markdown_tab(false, w, cx);
                 }
             }
@@ -456,14 +1046,22 @@ impl Workspace {
                     None,
                     self.path(id).map(|p| p.as_path()),
                     false,
+                    &[],
                     &cmd,
                 ) {
                     self.convert_markdown_tab(true, w, cx);
                 }
             }
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
-            Command::Palette | Command::FindFile | Command::Settings => {
-                self.overlay = Some(if !matches!(cmd, Command::Settings) {
+            Command::Palette | Command::FindFile | Command::Settings | Command::Shortcuts => {
+                // Preserve which Explorer surface (sidebar or directory tab)
+                // holds focus when the palette opens: palette execution moves
+                // focus to the palette input, and Copy Path must still
+                // resolve the Explorer-focused selection.
+                if matches!(cmd, Command::Palette | Command::FindFile) {
+                    self.palette_files_focus = self.focused_files(w, cx);
+                }
+                self.overlay = Some(if matches!(cmd, Command::Palette | Command::FindFile) {
                     let input = cx.new(|cx| {
                         let mut field =
                             InputState::new(w, cx).placeholder("Commands, @ tabs, / files, : line");
@@ -524,7 +1122,7 @@ impl Workspace {
                         // of the Explorer-root walk.
                         files: crate::palette::files_candidates(self.state.recents(), &[]),
                     }
-                } else {
+                } else if matches!(cmd, Command::Settings) {
                     let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search settings"));
                     cx.subscribe_in(&search, w, |_, _, _: &InputEvent, _, cx| cx.notify())
                         .detach();
@@ -549,6 +1147,13 @@ impl Workspace {
                         .collect();
                     search.update(cx, |field, cx| field.focus(w, cx));
                     Overlay::Settings { search, bindings }
+                } else {
+                    let filter =
+                        cx.new(|cx| InputState::new(w, cx).placeholder("Filter shortcuts"));
+                    cx.subscribe_in(&filter, w, |_, _, _: &InputEvent, _, cx| cx.notify())
+                        .detach();
+                    filter.update(cx, |field, cx| field.focus(w, cx));
+                    Overlay::Shortcuts { filter }
                 });
                 self.ensure_visible(w, cx);
                 cx.notify();
@@ -584,6 +1189,7 @@ impl Workspace {
                     None,
                     None,
                     false,
+                    &[],
                     &cmd,
                 ) {
                     return;
@@ -637,6 +1243,7 @@ impl Workspace {
                     Some(&self.editor_language(doc)),
                     None,
                     false,
+                    &[],
                     &cmd,
                 ) {
                     return;
@@ -657,6 +1264,36 @@ impl Workspace {
                 self.activate(id, w, cx);
                 cx.notify();
             }
+            Command::Viewer(
+                viewer_command @ crate::viewer_commands::ViewerCommand::Image(
+                    crate::viewer_commands::ImageViewCommand::ConvertToPng
+                    | crate::viewer_commands::ImageViewCommand::ConvertToJpeg
+                    | crate::viewer_commands::ImageViewCommand::ConvertToWebP
+                    | crate::viewer_commands::ImageViewCommand::Resize50
+                    | crate::viewer_commands::ImageViewCommand::Resize25
+                    | crate::viewer_commands::ImageViewCommand::Compress,
+                ),
+            ) => {
+                self.run_image_transform(viewer_command, w, cx);
+            }
+            Command::BrowserNav(nav) => {
+                let current = self.state.current();
+                let active = self.state.tab(current);
+                if !command_applies(
+                    active,
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &Command::BrowserNav(nav),
+                ) {
+                    return;
+                }
+                if let Some(crate::tab_view::TabView::Browser(browser)) = self.views.get(&current) {
+                    browser.update(cx, |browser, cx| browser.run_command(nav, w, cx));
+                }
+            }
             Command::Viewer(viewer_command) => {
                 let current = self.state.current();
                 let active = self.state.tab(current);
@@ -666,6 +1303,7 @@ impl Workspace {
                     None,
                     None,
                     false,
+                    &[],
                     &Command::Viewer(viewer_command),
                 ) {
                     return;
@@ -675,6 +1313,86 @@ impl Workspace {
                 }
             }
         }
+    }
+    /// Run an image transform preset end to end: gate on the source format,
+    /// refuse over-cap sources with a clear pill, then decode/encode on the
+    /// background executor and report the sibling output path. The source
+    /// file is never modified; an occupied name picks the next numbered
+    /// sibling via `output_path`.
+    fn run_image_transform(
+        &mut self,
+        viewer_command: crate::viewer_commands::ViewerCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::media_transforms::{ImageFormat, MediaPreset};
+        let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command else {
+            return;
+        };
+        use crate::viewer_commands::ImageViewCommand;
+        #[derive(Clone, Copy)]
+        enum Op {
+            Convert(ImageFormat),
+            Resize(f64),
+            Compress,
+        }
+        let Some((preset, op)) = (match image_cmd {
+            ImageViewCommand::ConvertToPng => {
+                Some((MediaPreset::ConvertToPng, Op::Convert(ImageFormat::Png)))
+            }
+            ImageViewCommand::ConvertToJpeg => {
+                Some((MediaPreset::ConvertToJpeg, Op::Convert(ImageFormat::Jpeg)))
+            }
+            ImageViewCommand::ConvertToWebP => {
+                Some((MediaPreset::ConvertToWebP, Op::Convert(ImageFormat::WebP)))
+            }
+            ImageViewCommand::Resize50 => Some((MediaPreset::Resize50, Op::Resize(0.5))),
+            ImageViewCommand::Resize25 => Some((MediaPreset::Resize25, Op::Resize(0.25))),
+            ImageViewCommand::Compress => Some((MediaPreset::Compress, Op::Compress)),
+            _ => None,
+        }) else {
+            return;
+        };
+        let id = self.state.current();
+        let Some(path) = self.path(id) else {
+            return;
+        };
+        if !omni_core::media_transforms::convert_preset_applies(&path, preset) {
+            return;
+        }
+        if let Some((width, height)) = omni_core::media_transforms::source_dimensions(&path)
+            && omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height))
+        {
+            self.report_toast(
+                "Image exceeds the 50-megapixel transform limit; not transformed",
+                cx,
+            );
+            return;
+        }
+        let Some(output) = omni_core::media_transforms::output_path(&path, preset) else {
+            return;
+        };
+        let source = path.clone();
+        let work = cx.background_executor().spawn(async move {
+            match op {
+                Op::Convert(format) => {
+                    omni_core::media_transforms::convert_image(&source, &output, format)
+                }
+                Op::Resize(scale) => {
+                    omni_core::media_transforms::resize_image(&source, &output, scale)
+                }
+                Op::Compress => omni_core::media_transforms::compress_image(&source, &output),
+            }
+            .map(|()| output)
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(output) => this.report_toast(format!("Wrote {}", output.display()), cx),
+                Err(error) => this.report_toast(format!("Transform failed: {error}"), cx),
+            });
+        })
+        .detach();
     }
     pub(crate) fn update_preferences(&mut self, settings: Settings, cx: &mut Context<Self>) {
         let result = (|| -> anyhow::Result<()> {
@@ -756,8 +1474,11 @@ impl Workspace {
             self.overlay = None;
             self.run(cmd, w, cx);
         }
-        if self.overlay.is_none() && !matches!(cmd, Command::Quit) {
-            self.focus_current(w, cx);
+        if self.overlay.is_none() {
+            self.palette_files_focus = None;
+            if !matches!(cmd, Command::Quit) {
+                self.focus_current(w, cx);
+            }
         }
     }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -765,7 +1486,7 @@ impl Workspace {
             return;
         };
         let selected = palette.selected;
-        let commands = self.palette_matches(cx);
+        let commands = self.palette_matches(w, cx);
         if let Some((_, cmd)) = commands.get(selected).cloned() {
             self.run_palette_command(cmd, w, cx);
         }
@@ -777,6 +1498,7 @@ impl Workspace {
         let label = match overlay {
             Overlay::Palette { .. } => "Commands",
             Overlay::Settings { .. } => "Settings",
+            Overlay::Shortcuts { .. } => "Keyboard Shortcuts",
             Overlay::FindRoots { .. } => "Find & Replace Across Roots",
         };
         div()
@@ -812,6 +1534,11 @@ impl Workspace {
                             self, overlay, w, cx,
                         ))
                     })
+                    .when(matches!(overlay, Overlay::Shortcuts { .. }), |el| {
+                        el.child(crate::shortcuts_sheet::render_overlay_shortcuts(
+                            self, overlay, w, cx,
+                        ))
+                    })
                     .when_some(
                         match overlay {
                             Overlay::Palette { .. } => Some(()),
@@ -827,13 +1554,14 @@ impl Workspace {
                             .child("Close")
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.overlay = None;
+                                this.palette_files_focus = None;
                                 this.focus_current(w, cx);
                             })),
                     ),
             )
             .into_any_element()
     }
-    pub(super) fn palette_matches(&self, cx: &App) -> Vec<(String, Command)> {
+    pub(super) fn palette_matches(&self, w: &Window, cx: &App) -> Vec<(String, Command)> {
         use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
         // The active tab's ownership gate, shared by every Commands-mode
         // path: viewer verbs defer to the owner-applicability function and
@@ -847,13 +1575,16 @@ impl Workspace {
             .unwrap_or_default();
         let explorer_selection =
             self.state.explorer() && self.explorer.read(cx).selected().is_some();
+        let file_targets = self.resolve_file_targets(w, cx);
         let gate = |command: &Command| {
             command_applies(
                 active,
                 Some(sniffed_json_language.as_str()),
                 Some(pathed_json_language.as_str()),
-                self.path(self.state.current()).map(|p| p.as_path()),
+                self.copyable_active_path(self.state.current())
+                    .map(|p| p.as_path()),
                 explorer_selection,
+                &file_targets,
                 command,
             )
         };

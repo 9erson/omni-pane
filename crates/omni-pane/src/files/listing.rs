@@ -1,7 +1,40 @@
 use super::{HashSet, Path, PathBuf, name};
-use objc2_foundation::NSString;
+use omni_core::favorites::{RowSection, canonicalize, same_target};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
+
+/// Favorite membership of one emitted path, judged against the favorites
+/// set itself — never propagated from a parent section or ancestor row.
+/// Canonical matching covers non-canonical spellings (symlink entries).
+fn in_favorites(pins: &[PathBuf], path: &Path) -> bool {
+    pins.iter().any(|p| same_target(p, path, &canonicalize))
+}
+
+/// #266 unified deterministic entry comparator shared by the cached
+/// directory source and the fallback listing reader: folders before files,
+/// then locale-aware natural comparison applied to case-folded names
+/// (Finder-style via `localizedStandardCompare` — comparing raw names is
+/// intransitive for case-only siblings, so `PDF`/`pdf` could reorder across
+/// refreshes), then an exact case-sensitive filename tie-breaker. Stored
+/// paths keep the exact on-disk child entry casing — only the sort key is
+/// folded, never the row.
+pub(super) fn compare_entries(
+    a: &str,
+    a_folder: bool,
+    b: &str,
+    b_folder: bool,
+) -> std::cmp::Ordering {
+    use objc2_foundation::NSString;
+    let natural = |x: &str, y: &str| {
+        NSString::from_str(&x.to_lowercase())
+            .localizedStandardCompare(&NSString::from_str(&y.to_lowercase()))
+            .into()
+    };
+    b_folder
+        .cmp(&a_folder)
+        .then_with(|| natural(a, b))
+        .then_with(|| a.cmp(b))
+}
 
 /// Injectable filesystem listing seam (reused by #176 folder sizes).
 pub(super) trait DirSource: Send + Sync {
@@ -19,63 +52,130 @@ pub(super) fn kind_label(path: &Path, folder: bool) -> String {
         _ => "File".to_owned(),
     }
 }
-/// Default OS filesystem implementation of [`DirSource`].
-pub(super) struct FsDirSource;
 
-impl DirSource for FsDirSource {
-    fn read_dir(&self, path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, String> {
-        read_dir_rows(path, hidden, details)
+/// Max extensionless regular files content-sniffed per folder read; the rest
+/// fall back to the generic "File" label.
+const SNIFF_BUDGET_PER_READ: usize = 256;
+
+/// Shared directory-tab row construction: zero-I/O extension Kind label plus
+/// bounded content sniffing for extensionless regular files (`details` mode
+/// only; the sidebar tree never sniffs).
+fn row_from_entry(
+    entry: std::fs::DirEntry,
+    folder: bool,
+    details: bool,
+    sniff_budget: &mut usize,
+) -> Row {
+    let path = entry.path();
+    let mut kind = kind_label(&path, folder);
+    // Sniff only when the extension yields nothing: extension-bearing names
+    // (including dotfiles with a secondary extension like `.env.local`) never
+    // read bytes. Symlinks (incl. broken ones) are skipped via `is_file`.
+    if details
+        && !folder
+        && kind == "File"
+        && entry.file_type().is_ok_and(|t| t.is_file())
+        && *sniff_budget > 0
+    {
+        *sniff_budget -= 1;
+        kind = omni_core::viewer::sniff_file_kind(&path).to_owned();
     }
+    let mut row = Row {
+        path: path.clone(),
+        folder,
+        depth: 0,
+        favorite: false,
+        section: RowSection::Entry,
+        missing: false,
+        kind,
+        size: String::new(),
+        date: String::new(),
+        placeholder: false,
+        item_count: None,
+    };
+    if details && let Ok(m) = entry.metadata() {
+        if !folder {
+            row.size = size(m.len())
+        }
+        let time = m.mtime();
+        // localtime_r initializes the caller-owned tm on success.
+        let mut tm = std::mem::MaybeUninit::uninit();
+        if !unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
+            let t = unsafe { tm.assume_init() };
+            row.date = format!(
+                "{:04}-{:02}-{:02}  {:02}:{:02}",
+                t.tm_year + 1900,
+                t.tm_mon + 1,
+                t.tm_mday,
+                t.tm_hour,
+                t.tm_min
+            )
+        }
+    }
+    row
 }
 
-fn read_dir_rows(path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, String> {
+/// Live directory-tab footer counts derived purely from the current visible
+/// rows (no filesystem reads): total items (files + subfolders, header or
+/// placeholder rows excluded) and how many of them are dot-prefixed hidden
+/// entries. Hidden rows only appear in `rows` when hidden files are shown,
+/// so the toggle state is already reflected in the input.
+pub(super) fn directory_counts(rows: &[Row]) -> (usize, usize) {
+    let mut items = 0usize;
+    let mut hidden = 0usize;
+    for row in rows {
+        if !is_entry(row) {
+            continue;
+        }
+        items += 1;
+        if name(&row.path).starts_with('.') {
+            hidden += 1;
+        }
+    }
+    (items, hidden)
+}
+
+/// #265 row-kind discrimination: the single predicate every consumer uses
+/// to tell interactive filesystem entries apart from non-interactive
+/// `Empty` placeholder rows. Selection, keyboard navigation, the inline
+/// new-folder slot, drag-and-drop, context menus, git dots, folder-size
+/// population and item counts all route through this guard so placeholders
+/// are uniformly inert.
+pub(super) fn is_entry(row: &Row) -> bool {
+    !row.section.is_header() && !row.placeholder
+}
+
+/// One directory read shared by the cached directory-source and the fallback
+/// listing path: builds rows and natural-sorts them (folders first).
+fn read_entries(path: &Path, hidden: bool, details: bool) -> Result<Vec<(String, Row)>, String> {
     let entries = std::fs::read_dir(path).map_err(|e| format!("{} · {e}", name(path)))?;
+    let mut sniff_budget = SNIFF_BUDGET_PER_READ;
     let mut rows = Vec::new();
     for entry in entries.flatten() {
         let label = entry.file_name();
         if !hidden && label.as_encoded_bytes().starts_with(b".") {
             continue;
         }
-        let path = entry.path();
         let folder = entry
             .file_type()
-            .is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir()));
-        let mut row = Row {
-            path: path.clone(),
-            folder,
-            depth: 0,
-            favorite: false,
-            kind: kind_label(&path, folder),
-            size: String::new(),
-            date: String::new(),
-        };
-        if details && let Ok(m) = entry.metadata() {
-            if !folder {
-                row.size = size(m.len())
-            }
-            let time = m.mtime();
-            // localtime_r initializes the caller-owned tm on success.
-            let mut tm = std::mem::MaybeUninit::uninit();
-            if !unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
-                let t = unsafe { tm.assume_init() };
-                row.date = format!(
-                    "{:04}-{:02}-{:02}  {:02}:{:02}",
-                    t.tm_year + 1900,
-                    t.tm_mon + 1,
-                    t.tm_mday,
-                    t.tm_hour,
-                    t.tm_min
-                )
-            }
-        }
-        rows.push((NSString::from_str(&label.to_string_lossy()), row));
+            .is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()));
+        let row = row_from_entry(entry, folder, details, &mut sniff_budget);
+        rows.push((label.to_string_lossy().into_owned(), row));
     }
-    rows.sort_by(|(a, x), (b, y)| {
-        y.folder
-            .cmp(&x.folder)
-            .then_with(|| a.localizedStandardCompare(b).into())
-    });
-    Ok(rows.into_iter().map(|(_, row)| row).collect())
+    rows.sort_by(|(a, x), (b, y)| compare_entries(a, x.folder, b, y.folder));
+    Ok(rows)
+}
+
+/// Default OS filesystem implementation of [`DirSource`].
+pub(super) struct FsDirSource;
+
+impl DirSource for FsDirSource {
+    fn read_dir(&self, path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, String> {
+        Ok(read_entries(path, hidden, details)?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect())
+    }
 }
 
 /// Per-directory listing cache: stores direct children for currently expanded
@@ -114,6 +214,7 @@ impl ListingCache {
         pins: &[PathBuf],
         dir: Option<&Path>,
         expanded: &HashSet<PathBuf>,
+        favorites_expanded: bool,
         hidden: bool,
         source: &dyn DirSource,
     ) -> Listing {
@@ -121,18 +222,54 @@ impl ListingCache {
         if let Some(dir) = dir {
             // Directory-tab mode keeps only its own directory entry.
             self.entries.retain(|k, _| k == dir);
-            self.flatten_dir(dir, 0, &HashSet::new(), hidden, true, source, &mut list);
+            self.flatten_dir(
+                dir,
+                0,
+                &HashSet::new(),
+                hidden,
+                true,
+                pins,
+                source,
+                &mut list,
+            );
         } else {
-            // Keep memory proportional to expanded folders.
+            // Keep memory proportional to expanded folders. Collapsing the
+            // Favorites group changes no expansion set entry, so cached
+            // listings survive untouched and collapse performs zero reads.
             self.entries.retain(|k, _| expanded.contains(k));
-            for p in roots
-                .iter()
-                .map(|p| (p, false))
-                .chain(pins.iter().map(|p| (p, true)))
-            {
-                list.rows.push(Row::folder(p.0.clone(), p.1));
-                if expanded.contains(p.0) {
-                    self.flatten_dir(p.0, 1, expanded, hidden, false, source, &mut list);
+            list.rows.push(Row::header(RowSection::FavoritesHeader));
+            if favorites_expanded {
+                for p in pins {
+                    // Missing-on-disk targets render dimmed and never
+                    // expand; existence is judged here, without error text.
+                    let missing = !p.exists();
+                    let folder = p.is_dir();
+                    list.rows
+                        .push(Row::favorite_entry(p.clone(), folder, true, missing));
+                    if folder && !missing && expanded.contains(p) {
+                        let pushed = self
+                            .flatten_dir(p, 1, expanded, hidden, false, pins, source, &mut list);
+                        // #265: expanded empty favorite → `Empty` placeholder.
+                        if pushed == 0 && list.error.is_none() {
+                            list.rows.push(Row::placeholder(p, 1));
+                        }
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                list.rows.push(Row::header(RowSection::WorkspaceDivider));
+                for p in roots {
+                    let mut root = Row::folder(p.clone(), false);
+                    root.favorite = in_favorites(pins, p);
+                    list.rows.push(root);
+                    if expanded.contains(p) {
+                        let pushed = self
+                            .flatten_dir(p, 1, expanded, hidden, false, pins, source, &mut list);
+                        // #265: expanded empty root → `Empty` placeholder.
+                        if pushed == 0 && list.error.is_none() {
+                            list.rows.push(Row::placeholder(p, 1));
+                        }
+                    }
                 }
             }
         }
@@ -147,9 +284,10 @@ impl ListingCache {
         expanded: &HashSet<PathBuf>,
         hidden: bool,
         details: bool,
+        pins: &[PathBuf],
         source: &dyn DirSource,
         list: &mut Listing,
-    ) {
+    ) -> usize {
         list.watched.insert(path.to_owned());
         if !self.entries.contains_key(path) {
             match source.read_dir(path, hidden, details) {
@@ -158,19 +296,44 @@ impl ListingCache {
                 }
                 Err(err) => {
                     list.error = Some(err);
-                    return;
+                    return 0;
                 }
             }
         }
         let children = self.entries[path].clone();
+        // #267: zero-extra-read synchronous count from the cached child list.
+        set_item_count(&mut list.rows, path, visible_child_count(&children, hidden));
+        let mut pushed = 0usize;
         for mut row in children {
             row.depth = depth;
+            // Favorite membership is per emitted path against the favorites
+            // set, never inherited from an ancestor: a child of a pinned
+            // directory tab or workspace root only carries the star when it
+            // is itself favorited.
+            row.favorite = in_favorites(pins, &row.path);
             let recurse = (row.folder && expanded.contains(&row.path)).then(|| row.path.clone());
             list.rows.push(row);
+            pushed += 1;
             if let Some(child) = recurse {
-                self.flatten_dir(&child, depth + 1, expanded, hidden, false, source, list);
+                let nested = self.flatten_dir(
+                    &child,
+                    depth + 1,
+                    expanded,
+                    hidden,
+                    false,
+                    pins,
+                    source,
+                    list,
+                );
+                // #265: an expanded child with no visible children gets a
+                // single `Empty` placeholder; a failed read never does.
+                if nested == 0 && list.error.is_none() {
+                    list.rows.push(Row::placeholder(&child, depth + 1));
+                }
+                pushed += nested;
             }
         }
+        pushed
     }
 }
 
@@ -180,9 +343,19 @@ pub(super) struct Row {
     pub depth: usize,
     pub folder: bool,
     pub favorite: bool,
+    /// Which sidebar band this row belongs to; headers are non-selectable.
+    pub section: RowSection,
+    /// Missing on disk: render dimmed and never expand.
+    pub missing: bool,
     pub kind: String,
     pub size: String,
     pub date: String,
+    /// #265: a non-interactive `Empty` marker beneath an expanded folder
+    /// with no visible children. Never selectable, never navigable.
+    pub placeholder: bool,
+    /// #267: direct visible item-count badge state for expanded folders.
+    /// `None` for zero/unavailable counts so empty folders never show `0`.
+    pub item_count: Option<ItemCount>,
 }
 
 impl Row {
@@ -192,11 +365,152 @@ impl Row {
             depth: 0,
             folder: true,
             favorite,
+            section: if favorite {
+                RowSection::Favorite
+            } else {
+                RowSection::Entry
+            },
+            missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
             date: String::new(),
+            placeholder: false,
+            item_count: None,
         }
     }
+
+    /// #265: the dimmed, muted, non-interactive `Empty` row emitted one
+    /// level beneath an expanded folder with no visible children. The path
+    /// carries the parent folder (display-only); `is_entry` rejects the
+    /// row everywhere interaction is resolved.
+    fn placeholder(parent: &Path, depth: usize) -> Self {
+        Self {
+            path: parent.to_owned(),
+            depth,
+            folder: false,
+            favorite: false,
+            section: RowSection::Entry,
+            missing: false,
+            kind: String::new(),
+            size: String::new(),
+            date: String::new(),
+            placeholder: true,
+            item_count: None,
+        }
+    }
+
+    /// A favorite entry: folders expand in place, files render without a
+    /// chevron; missing targets are dimmed and non-expandable.
+    fn favorite_entry(path: PathBuf, folder: bool, favorite: bool, missing: bool) -> Self {
+        Self {
+            folder,
+            missing,
+            ..Self::folder(path, favorite)
+        }
+    }
+
+    /// A non-selectable section header row. The path is a display-only
+    /// placeholder; clicks on headers dispatch to the group, not the path.
+    fn header(section: RowSection) -> Self {
+        Self {
+            path: PathBuf::new(),
+            depth: 0,
+            folder: false,
+            favorite: false,
+            section,
+            missing: false,
+            kind: String::new(),
+            size: String::new(),
+            date: String::new(),
+            placeholder: false,
+            item_count: None,
+        }
+    }
+}
+
+/// #267: a folder row's direct visible item-count badge state. Zero visible
+/// children map to `None` (no badge) so empty folders never display a `0`;
+/// counts at or past [`ItemCount::CAP`] collapse into the capped state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemCount {
+    Exact(usize),
+    Overflow,
+}
+
+impl ItemCount {
+    /// Counts at or above this cap render as `10,000+`.
+    pub const CAP: usize = 10_000;
+
+    /// Pure mapping from a direct visible child count to the badge state.
+    pub fn from_visible(visible: usize) -> Option<Self> {
+        match visible {
+            0 => None,
+            n if n >= Self::CAP => Some(Self::Overflow),
+            n => Some(Self::Exact(n)),
+        }
+    }
+
+    /// Display label: positive counts with thousands separators, the capped
+    /// state as `10,000+`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Exact(n) => format_count(*n),
+            Self::Overflow => format!("{}+", format_count(Self::CAP)),
+        }
+    }
+}
+
+/// Thousands-separated decimal formatting for badge labels (`9999` →
+/// `9,999`), GPUI-free.
+fn format_count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, b) in digits.bytes().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Direct visible children that survive the live dotfiles toggle: the badge
+/// must always match currently visible direct children, so a cache holding
+/// dotfiles while they are hidden filters them out with zero extra reads.
+fn visible_child_count(children: &[Row], hidden: bool) -> usize {
+    children
+        .iter()
+        .filter(|r| hidden || !name(&r.path).starts_with('.'))
+        .count()
+}
+
+/// #267: attach the item-count badge state to the folder row for `path` that
+/// was just pushed (the most recent non-header, non-placeholder instance —
+/// favorite and workspace instances are set by their own recursion).
+fn set_item_count(rows: &mut [Row], path: &Path, visible: usize) {
+    let count = ItemCount::from_visible(visible);
+    for row in rows.iter_mut().rev() {
+        if row.section.is_header() || row.placeholder {
+            continue;
+        }
+        if row.path == *path {
+            row.item_count = count;
+            return;
+        }
+    }
+}
+
+/// #329: the paths a multi-selection may cover, in visual order for the
+/// active surface. Section headers are display-only rows with no real path
+/// (the Favorites group header, the workspace divider); skipping them keeps
+/// non-entry rows out of the selection model, so they can never highlight
+/// or be selected. Placeholders and inline inputs never appear in `rows` at
+/// all — the inline new-folder input is render-only.
+pub(super) fn selectable_paths(rows: &[Row]) -> Vec<PathBuf> {
+    rows.iter()
+        .filter(|r| is_entry(r))
+        .map(|r| r.path.clone())
+        .collect()
 }
 
 #[derive(Default)]
@@ -212,25 +526,47 @@ impl Listing {
         pins: Vec<PathBuf>,
         dir: Option<PathBuf>,
         expanded: HashSet<PathBuf>,
+        favorites_expanded: bool,
         hidden: bool,
     ) -> Self {
         let mut list = Self::default();
         if let Some(dir) = dir {
-            list.read(&dir, 0, &HashSet::new(), hidden, true)
+            list.read(&dir, 0, &HashSet::new(), hidden, true, &pins);
         } else {
-            for p in roots
-                .into_iter()
-                .map(|p| (p, false))
-                .chain(pins.into_iter().map(|p| (p, true)))
-            {
-                list.rows.push(Row::folder(p.0.clone(), p.1));
-                if expanded.contains(&p.0) {
-                    list.read(&p.0, 1, &expanded, hidden, false)
+            list.rows.push(Row::header(RowSection::FavoritesHeader));
+            if favorites_expanded {
+                for p in &pins {
+                    let missing = !p.exists();
+                    let folder = p.is_dir();
+                    list.rows
+                        .push(Row::favorite_entry(p.clone(), folder, true, missing));
+                    if folder && !missing && expanded.contains(p) {
+                        let pushed = list.read(p, 1, &expanded, hidden, false, &pins);
+                        if pushed == 0 && list.error.is_none() {
+                            list.rows.push(Row::placeholder(p, 1));
+                        }
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                list.rows.push(Row::header(RowSection::WorkspaceDivider));
+                for p in &roots {
+                    let mut root = Row::folder(p.clone(), false);
+                    root.favorite = in_favorites(&pins, p);
+                    list.rows.push(root);
+                    if expanded.contains(p) {
+                        let pushed = list.read(p, 1, &expanded, hidden, false, &pins);
+                        if pushed == 0 && list.error.is_none() {
+                            list.rows.push(Row::placeholder(p, 1));
+                        }
+                    }
                 }
             }
         }
         list
     }
+    /// Returns how many entry rows this call pushed (nested descendants
+    /// included) for the #265 placeholder decision at call sites.
     fn read(
         &mut self,
         path: &Path,
@@ -238,67 +574,40 @@ impl Listing {
         expanded: &HashSet<PathBuf>,
         hidden: bool,
         details: bool,
-    ) {
+        pins: &[PathBuf],
+    ) -> usize {
         self.watched.insert(path.to_owned());
-        let entries = match std::fs::read_dir(path) {
+        let rows = match read_entries(path, hidden, details) {
             Ok(v) => v,
             Err(e) => {
-                self.error = Some(format!("{} · {e}", name(path)));
-                return;
+                self.error = Some(e);
+                return 0;
             }
         };
-        let mut rows = Vec::new();
-        for entry in entries.flatten() {
-            let label = entry.file_name();
-            if !hidden && label.as_encoded_bytes().starts_with(b".") {
-                continue;
-            }
-            let path = entry.path();
-            let folder = entry
-                .file_type()
-                .is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir()));
-            let mut row = Row {
-                path: path.clone(),
-                folder,
-                depth,
-                favorite: false,
-                kind: kind_label(&path, folder),
-                size: String::new(),
-                date: String::new(),
-            };
-            if details && let Ok(m) = entry.metadata() {
-                if !folder {
-                    row.size = size(m.len())
-                }
-                let time = m.mtime();
-                // localtime_r initializes the caller-owned tm on success.
-                let mut tm = std::mem::MaybeUninit::uninit();
-                if !unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
-                    let t = unsafe { tm.assume_init() };
-                    row.date = format!(
-                        "{:04}-{:02}-{:02}  {:02}:{:02}",
-                        t.tm_year + 1900,
-                        t.tm_mon + 1,
-                        t.tm_mday,
-                        t.tm_hour,
-                        t.tm_min
-                    )
-                }
-            }
-            rows.push((NSString::from_str(&label.to_string_lossy()), row));
-        }
-        rows.sort_by(|(a, x), (b, y)| {
-            y.folder
-                .cmp(&x.folder)
-                .then_with(|| a.localizedStandardCompare(b).into())
-        });
-        for (_, row) in rows {
+        // #267: the fallback reader populates the same synchronous count.
+        let visible = rows
+            .iter()
+            .filter(|(_, r)| hidden || !name(&r.path).starts_with('.'))
+            .count();
+        set_item_count(&mut self.rows, path, visible);
+        let mut pushed = 0usize;
+        for (_, mut row) in rows {
+            row.depth = depth;
+            row.favorite = in_favorites(pins, &row.path);
             let recurse = (row.folder && expanded.contains(&row.path)).then(|| row.path.clone());
             self.rows.push(row);
+            pushed += 1;
             if let Some(child) = recurse {
-                self.read(&child, depth + 1, expanded, hidden, false)
+                let nested = self.read(&child, depth + 1, expanded, hidden, false, pins);
+                // #265: an expanded child with no visible children gets a
+                // single `Empty` placeholder; a failed read never does.
+                if nested == 0 && self.error.is_none() {
+                    self.rows.push(Row::placeholder(&child, depth + 1));
+                }
+                pushed += nested;
             }
         }
+        pushed
     }
 }
 fn size(bytes: u64) -> String {
@@ -315,6 +624,427 @@ fn size(bytes: u64) -> String {
     }
     unreachable!()
 }
+// #262 directory-tab content sniffing for extensionless files.
+#[cfg(test)]
+mod sniff_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const PNG_HEAD: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("omni-list-sniff-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn kinds(dir: &Path, details: bool) -> Vec<(String, String)> {
+        FsDirSource
+            .read_dir(dir, true, details)
+            .unwrap()
+            .into_iter()
+            .map(|r| (name(&r.path), r.kind))
+            .collect()
+    }
+
+    #[test]
+    fn extensionless_files_sniff_by_content_in_details_mode_only() {
+        let dir = scratch("content");
+        std::fs::write(dir.join("image_noext"), PNG_HEAD).unwrap();
+        std::fs::write(dir.join("script_noext"), "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::write(dir.join("plain_noext"), "plain text\n").unwrap();
+        std::fs::write(dir.join("binary_noext"), b"ab\x00cd".as_slice()).unwrap();
+        std::fs::write(dir.join("named.png"), PNG_HEAD).unwrap();
+        std::fs::write(dir.join(".env.local"), "x=1\n").unwrap();
+
+        let by_name = |rows: Vec<_>| rows.into_iter().collect::<HashMap<_, _>>();
+        // Directory tab (details): content decides for extensionless names.
+        let details = by_name(kinds(&dir, true));
+        assert_eq!(details["image_noext"], "PNG");
+        assert_eq!(details["script_noext"], "Script");
+        assert_eq!(details["plain_noext"], "Text");
+        assert_eq!(details["binary_noext"], "File");
+        // Named and dotfiles with a secondary extension keep zero-I/O
+        // extension labels; the Name column keeps every full filename.
+        assert_eq!(details["named.png"], "PNG");
+        assert_eq!(details[".env.local"], "LOCAL");
+        assert!(details.contains_key("named.png"));
+
+        // Sidebar tree (no details): no sniffing at all.
+        let tree = by_name(kinds(&dir, false));
+        assert_eq!(tree["image_noext"], "File");
+        assert_eq!(tree["script_noext"], "File");
+        assert_eq!(tree["named.png"], "PNG");
+        assert_eq!(tree[".env.local"], "LOCAL");
+
+        // Name invariant: every surface shows the full filename including
+        // extension, and directory-tab kind labels never alter names.
+        for rows in [kinds(&dir, true), kinds(&dir, false)] {
+            for (name_shown, _) in rows {
+                assert!(
+                    [
+                        "image_noext",
+                        "script_noext",
+                        "plain_noext",
+                        "binary_noext",
+                        "named.png",
+                        ".env.local"
+                    ]
+                    .contains(&name_shown.as_str())
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sniff_budget_caps_at_256_per_folder_read_and_cache_holds_kinds() {
+        let dir = scratch("budget");
+        // 260 extensionless scripts: the first 256 sniff, the rest fall back.
+        for i in 0..260usize {
+            std::fs::write(dir.join(format!("s{i:03}")), "#!/bin/sh\n").unwrap();
+        }
+        let scripts = FsDirSource
+            .read_dir(&dir, true, true)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == "Script")
+            .count();
+        assert_eq!(scripts, SNIFF_BUDGET_PER_READ);
+        let files = FsDirSource
+            .read_dir(&dir, true, true)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.name_shown_is_file_fallback())
+            .count();
+        assert_eq!(files, 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Helper placed on Row via the test module to express the "File" fallback
+    // count without stringly-typed duplication in assertions.
+    impl Row {
+        fn name_shown_is_file_fallback(&self) -> bool {
+            self.kind == "File"
+        }
+    }
+
+    #[test]
+    fn fallback_fallback_path_sniffs_extensionless_rows_too() {
+        // The non-cached Listing::load path shares row construction.
+        let dir = scratch("fallback");
+        std::fs::write(dir.join("image_noext"), PNG_HEAD).unwrap();
+        let list = Listing::load(
+            vec![dir.clone()],
+            vec![],
+            Some(dir.clone()),
+            HashSet::new(),
+            true,
+            true,
+        );
+        let row = list.rows.iter().find(|r| !r.folder).unwrap();
+        assert_eq!(row.kind, "PNG");
+        assert_eq!(name(&row.path), "image_noext");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn broken_symlink_and_folders_never_sniff() {
+        let dir = scratch("nonregular");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(dir.join("broken"));
+            std::os::unix::fs::symlink(dir.join("missing"), dir.join("broken")).unwrap();
+        }
+        let rows: HashMap<String, String> = FsDirSource
+            .read_dir(&dir, true, true)
+            .unwrap()
+            .into_iter()
+            .map(|r| (name(&r.path), r.kind))
+            .collect();
+        assert_eq!(rows["sub"], "Folder");
+        #[cfg(unix)]
+        assert_eq!(rows["broken"], "File");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cache_invalidate_re_sniffs_modified_extensionless_file() {
+        let dir = scratch("resniff");
+        let file = dir.join("notes"); // extensionless
+        std::fs::write(&file, b"").unwrap();
+        let mut cache = ListingCache::default();
+        // Directory-tab mode (Some(dir)) lists with details, so extensionless
+        // rows are content-sniffed.
+        let list = cache.load(
+            &[],
+            &[dir.clone()],
+            Some(dir.as_path()),
+            &HashSet::new(),
+            true,
+            false,
+            &FsDirSource,
+        );
+        let row = list
+            .rows
+            .iter()
+            .find(|r| r.section == RowSection::Entry && !r.folder)
+            .unwrap();
+        assert_eq!(name(&row.path), "notes");
+        assert_eq!(row.kind, "File");
+
+        // A stale cached row must not survive a content change: invalidation
+        // forces the reload to re-sniff, flipping the empty file to text.
+        cache.invalidate(&dir);
+        std::fs::write(&file, "hello world\n").unwrap();
+        let list = cache.load(
+            &[],
+            &[dir.clone()],
+            Some(dir.as_path()),
+            &HashSet::new(),
+            true,
+            false,
+            &FsDirSource,
+        );
+        let row = list
+            .rows
+            .iter()
+            .find(|r| r.section == RowSection::Entry && !r.folder)
+            .unwrap();
+        assert_eq!(row.kind, "Text");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod case_sibling_tests {
+    use super::*;
+
+    fn file_row(dir: &Path, name: &str) -> Row {
+        Row {
+            path: dir.join(name),
+            depth: 0,
+            folder: false,
+            favorite: false,
+            section: RowSection::Entry,
+            missing: false,
+            kind: "Folder".to_owned(),
+            size: String::new(),
+            date: String::new(),
+            placeholder: false,
+            item_count: None,
+        }
+    }
+
+    /// Case-only siblings tie in locale-aware natural comparison and are
+    /// separated only by the exact case-sensitive tie-breaker, which orders
+    /// uppercase before lowercase deterministically regardless of input order.
+    #[test]
+    fn case_only_siblings_get_deterministic_tiebreak() {
+        let dir = Path::new("/d");
+        let forward = compare_entries("PDF", false, "pdf", false);
+        let reverse = compare_entries("pdf", false, "PDF", false);
+        assert_eq!(forward, std::cmp::Ordering::Less);
+        assert_eq!(reverse, std::cmp::Ordering::Greater);
+        let _ = dir;
+    }
+
+    /// `PDF` vs `pdfs` differ in natural comparison itself (prefix wins) but
+    /// both orders stay stable and the names are never folded together.
+    #[test]
+    fn case_prefix_siblings_order_naturally_and_stay_distinct() {
+        assert_eq!(
+            compare_entries("PDF", false, "pdfs", false),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_entries("pdfs", false, "PDF", false),
+            std::cmp::Ordering::Greater
+        );
+    }
+
+    /// Folders precede files before any name comparison, and exact
+    /// case-sensitive bytes break natural ties.
+    #[test]
+    fn folders_before_files_then_exact_bytes() {
+        assert_eq!(
+            compare_entries("z", true, "a", false),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_entries("a", false, "z", true),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_entries("a", false, "a", false),
+            std::cmp::Ordering::Equal
+        );
+        // Natural comparison is case-insensitive, so the exact tie-break
+        // decides; equal exact names compare equal.
+        assert_eq!(
+            compare_entries("A", false, "a", false),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    /// Through the injectable DirSource seam: sibling folders `PDF`, `pdf`
+    /// and `pdfs` keep exact on-disk casing as distinct cached rows, each
+    /// expands to its own children (case-sensitive expansion state), and the
+    /// emitted order is deterministic across cache round-trips.
+    #[test]
+    fn cache_preserves_case_only_siblings_across_expansion() {
+        struct SiblingSource;
+        impl DirSource for SiblingSource {
+            fn read_dir(
+                &self,
+                path: &Path,
+                _hidden: bool,
+                _details: bool,
+            ) -> Result<Vec<Row>, String> {
+                let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                Ok(match base {
+                    "root" => {
+                        let mut rows = vec![
+                            file_row(path, "Report.pdf"),
+                            Row {
+                                folder: true,
+                                kind: "Folder".to_owned(),
+                                ..file_row(path, "pdf")
+                            },
+                            Row {
+                                folder: true,
+                                kind: "Folder".to_owned(),
+                                ..file_row(path, "pdfs")
+                            },
+                            Row {
+                                folder: true,
+                                kind: "Folder".to_owned(),
+                                ..file_row(path, "PDF")
+                            },
+                        ];
+                        // Deliberately unsorted input, then ordered through
+                        // the same shared comparator read_entries uses — a
+                        // DirSource contract: rows arrive deterministically
+                        // sorted with exact casing intact.
+                        rows.reverse();
+                        rows.sort_by(|x, y| {
+                            compare_entries(&name(&x.path), x.folder, &name(&y.path), y.folder)
+                        });
+                        rows
+                    }
+                    "PDF" => vec![file_row(path, "upper.pdf")],
+                    "pdf" => vec![file_row(path, "lower.pdf")],
+                    "pdfs" => vec![file_row(path, "plural.pdf")],
+                    _ => Vec::new(),
+                })
+            }
+        }
+
+        let root = PathBuf::from("/d/root");
+        let pdf = root.join("PDF");
+        let pdf_lower = root.join("pdf");
+        let pdfs = root.join("pdfs");
+        // Both case-only siblings expanded at once: expansion keys on exact
+        // paths, so each sibling pulls its own distinct child.
+        let expanded = HashSet::from([root.clone(), pdf.clone(), pdf_lower.clone()]);
+        let mut cache = ListingCache::default();
+        let list = cache.load(
+            &[root.clone()],
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &SiblingSource,
+        );
+        let names: Vec<String> = list
+            .rows
+            .iter()
+            .filter(|r| r.depth == 1)
+            .map(|r| name(&r.path))
+            .collect();
+        assert_eq!(
+            names,
+            ["PDF", "pdf", "pdfs", "Report.pdf"].map(String::from),
+            "folders first, natural order, exact tie-break: PDF before pdf"
+        );
+        // Exact casing survived the cache and flattening; each expanded
+        // sibling emitted its own child.
+        assert!(list.rows.iter().any(|r| r.path == pdf));
+        assert!(list.rows.iter().any(|r| r.path == pdf_lower));
+        assert_eq!(
+            name(&list.rows.iter().find(|r| r.path == pdf).unwrap().path),
+            "PDF"
+        );
+        let leaf = |dir: &Path| {
+            name(
+                &list
+                    .rows
+                    .iter()
+                    .find(|r| r.depth == 2 && r.path.parent() == Some(dir))
+                    .unwrap()
+                    .path,
+            )
+        };
+        assert_eq!(leaf(&pdf), "upper.pdf");
+        assert_eq!(leaf(&pdf_lower), "lower.pdf");
+        // `pdfs` was not expanded: it stays a childless distinct row.
+        assert!(list.rows.iter().any(|r| r.path == pdfs && r.depth == 1));
+
+        // A second load from the same cache yields the identical order.
+        let again = cache.load(
+            &[root.clone()],
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &SiblingSource,
+        );
+        let again_names: Vec<String> = again
+            .rows
+            .iter()
+            .filter(|r| r.depth == 1)
+            .map(|r| name(&r.path))
+            .collect();
+        assert_eq!(again_names, names);
+    }
+}
+
+#[test]
+fn directory_counts_derive_from_visible_rows_without_io() {
+    let row = |p: &str, section: RowSection, missing: bool| Row {
+        path: PathBuf::from(p),
+        depth: 0,
+        folder: false,
+        favorite: false,
+        section,
+        missing,
+        kind: String::new(),
+        size: String::new(),
+        date: String::new(),
+        placeholder: false,
+        item_count: None,
+    };
+    // Headers/placeholders never count; dot-prefixed entries count toward
+    // both total and hidden when hidden files are shown.
+    let rows = vec![
+        row("/d", RowSection::FavoritesHeader, false),
+        row("/d", RowSection::WorkspaceDivider, false),
+        row("/d/a.txt", RowSection::Entry, false),
+        row("/d/sub", RowSection::Entry, false),
+        row("/d/.env", RowSection::Entry, false),
+        row("/d/.gitignore", RowSection::Entry, false),
+    ];
+    assert_eq!(directory_counts(&rows), (4, 2));
+    // Hidden files hidden: dot entries are absent from the visible rows.
+    assert_eq!(directory_counts(&rows[2..4]), (2, 0));
+    assert_eq!(directory_counts(&[]), (0, 0));
+}
+
 #[test]
 fn lazy_tree_and_natural_sort() {
     let dir = std::env::temp_dir().join(format!("omni-list-{}", std::process::id()));
@@ -333,16 +1063,18 @@ fn lazy_tree_and_natural_sort() {
             } else {
                 HashSet::new()
             },
+            true,
             hidden,
         )
     };
-    assert_eq!(load(false, false).rows.len(), 1);
-    assert_eq!(load(true, true).rows.len(), 5);
+    // Two section headers (Favorites + workspace divider) always lead.
+    assert_eq!(load(false, false).rows.len(), 3);
+    assert_eq!(load(true, true).rows.len(), 7);
     assert_eq!(
         load(true, false)
             .rows
             .iter()
-            .skip(1)
+            .filter(|r| r.depth == 1)
             .map(|r| name(&r.path))
             .collect::<Vec<_>>(),
         ["z", "file2", "file10"]
@@ -378,13 +1110,27 @@ fn expand_profile_synthetic_10k_tree() {
 
     // Warm full listing (49 folders already expanded).
     let t0 = std::time::Instant::now();
-    let baseline = Listing::load(vec![dir.clone()], vec![], None, expanded.clone(), false);
+    let baseline = Listing::load(
+        vec![dir.clone()],
+        vec![],
+        None,
+        expanded.clone(),
+        true,
+        false,
+    );
     let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     // Expand the 50th folder via full reload (before path).
     expanded.insert(new_folder.clone());
     let t1 = std::time::Instant::now();
-    let after_full = Listing::load(vec![dir.clone()], vec![], None, expanded.clone(), false);
+    let after_full = Listing::load(
+        vec![dir.clone()],
+        vec![],
+        None,
+        expanded.clone(),
+        true,
+        false,
+    );
     let full_expand_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     // Warm cached listing (49 folders), then expand the 50th folder via ListingCache.
@@ -396,6 +1142,7 @@ fn expand_profile_synthetic_10k_tree() {
         &[],
         None,
         &initial_expanded,
+        true,
         false,
         &FsDirSource,
     );
@@ -405,6 +1152,7 @@ fn expand_profile_synthetic_10k_tree() {
         &[],
         None,
         &expanded,
+        true,
         false,
         &FsDirSource,
     );
@@ -446,9 +1194,13 @@ mod cache_tests {
             depth: 0,
             folder: true,
             favorite: false,
+            section: omni_core::favorites::RowSection::Entry,
+            missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
             date: String::new(),
+            placeholder: false,
+            item_count: None,
         }
     }
 
@@ -493,10 +1245,11 @@ mod cache_tests {
             &[],
             None,
             &expanded,
+            true,
             false,
             &src,
         );
-        assert_eq!(list.rows.len(), 4);
+        assert_eq!(list.rows.len(), 6); // 2 headers + root + a + 2 kids
         assert_eq!(calls.lock().unwrap().len(), 2); // root + a
 
         // Expanding `b` reads ONLY `b` (exact count = 1 new read).
@@ -507,10 +1260,11 @@ mod cache_tests {
             &[],
             None,
             &expanded,
+            true,
             false,
             &src,
         );
-        assert_eq!(list.rows.len(), 5);
+        assert_eq!(list.rows.len(), 7); // headers + root + b + 2 kids
         assert_eq!(*calls.lock().unwrap(), vec![b.clone()]);
 
         // Collapsing `a` performs zero reads and drops `a`'s cache entry.
@@ -522,10 +1276,11 @@ mod cache_tests {
             &[],
             None,
             &expanded,
+            true,
             false,
             &src,
         );
-        assert_eq!(list.rows.len(), 4);
+        assert_eq!(list.rows.len(), 6);
         assert!(calls.lock().unwrap().is_empty());
         assert_eq!(cache.cached_len(), 2); // root + b
 
@@ -537,9 +1292,862 @@ mod cache_tests {
             &[],
             None,
             &expanded,
+            true,
             false,
             &src,
         );
         assert_eq!(*calls.lock().unwrap(), vec![b.clone()]);
+    }
+}
+
+#[cfg(test)]
+mod favorites_listing_tests {
+    use super::*;
+    use omni_core::favorites::{RowSection, same_target};
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    struct CountingDirSource {
+        data: HashMap<PathBuf, Result<Vec<Row>, String>>,
+        calls: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl DirSource for CountingDirSource {
+        fn read_dir(&self, path: &Path, _hidden: bool, _details: bool) -> Result<Vec<Row>, String> {
+            self.calls.lock().unwrap().push(path.to_owned());
+            self.data
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        }
+    }
+
+    fn folder_row(path: PathBuf) -> Row {
+        Row {
+            path,
+            depth: 0,
+            folder: true,
+            favorite: false,
+            section: RowSection::Entry,
+            missing: false,
+            kind: "Folder".to_owned(),
+            size: String::new(),
+            date: String::new(),
+            placeholder: false,
+            item_count: None,
+        }
+    }
+
+    fn fs_favorites(paths: &[PathBuf]) -> Vec<PathBuf> {
+        // Real filesystem existence checks back the missing/missing flags.
+        paths.to_vec()
+    }
+
+    fn source_for(dirs: &[PathBuf]) -> CountingDirSource {
+        let mut data = HashMap::new();
+        for d in dirs {
+            data.insert(d.clone(), Ok(vec![]));
+        }
+        CountingDirSource {
+            data,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Section ordering with roots and favorites: Favorites header leads
+    /// (even when empty), entries follow, then a divider above roots.
+    #[test]
+    fn listing_emits_favorites_header_entries_then_workspace_divider() {
+        let root = PathBuf::from("/roots");
+        let src = source_for(&[root.clone()]);
+        let mut cache = ListingCache::default();
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            fs_favorites(&[]).as_slice(),
+            None,
+            &HashSet::new(),
+            true,
+            false,
+            &src,
+        );
+        let sections: Vec<RowSection> = list.rows.iter().map(|r| r.section).collect();
+        assert_eq!(
+            sections,
+            vec![
+                RowSection::FavoritesHeader,
+                RowSection::WorkspaceDivider,
+                RowSection::Entry
+            ]
+        );
+
+        // An explicitly empty favorites list still shows the header, and a
+        // collapsed group emits no favorite entries at all.
+        let collapsed = cache.load(
+            std::slice::from_ref(&root),
+            fs_favorites(&[]).as_slice(),
+            None,
+            &HashSet::new(),
+            false,
+            false,
+            &src,
+        );
+        let sections: Vec<RowSection> = collapsed.rows.iter().map(|r| r.section).collect();
+        assert_eq!(
+            sections,
+            vec![
+                RowSection::FavoritesHeader,
+                RowSection::WorkspaceDivider,
+                RowSection::Entry
+            ]
+        );
+    }
+
+    /// Collapsing the Favorites group performs zero directory reads and
+    /// leaves cached root listings undisturbed; re-expanding reads only the
+    /// newly visible favorite folder (lazy expansion).
+    #[test]
+    fn zero_read_collapse_and_lazy_favorite_expansion() {
+        // The favorite must exist on disk: missing favorites never expand.
+        let fav_dir = std::env::temp_dir().join(format!("omni-fav-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fav_dir);
+        std::fs::create_dir_all(fav_dir.join("leaf")).unwrap();
+        let root = PathBuf::from("/zroot");
+        let mut data = HashMap::new();
+        data.insert(root.clone(), Ok(vec![folder_row(root.join("kid"))]));
+        data.insert(fav_dir.clone(), Ok(vec![folder_row(fav_dir.join("leaf"))]));
+        data.insert(fav_dir.join("leaf"), Ok(vec![]));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let src = CountingDirSource {
+            data,
+            calls: calls.clone(),
+        };
+        let pins = fs_favorites(std::slice::from_ref(&fav_dir));
+        let mut cache = ListingCache::default();
+
+        // Group expanded, favorite folder collapsed: only the root is read;
+        // the favorite appears as a row without any read (lazy expansion).
+        let mut expanded = HashSet::from([root.clone()]);
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &pins,
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        assert_eq!(*calls.lock().unwrap(), vec![root.clone()]);
+        let favorite_rows = list
+            .rows
+            .iter()
+            .filter(|r| r.section == RowSection::Favorite)
+            .count();
+        assert_eq!(favorite_rows, 1);
+
+        // Collapse the group: zero reads, root's cached children stay.
+        calls.lock().unwrap().clear();
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &pins,
+            None,
+            &expanded,
+            false,
+            false,
+            &src,
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(list.rows.iter().all(|r| r.section != RowSection::Favorite));
+        assert_eq!(
+            list.rows
+                .iter()
+                .filter(|r| r.section == RowSection::Entry)
+                .count(),
+            2 // root + kid, cache intact
+        );
+
+        // Expand the group AND the favorite folder: only the favorite is read.
+        calls.lock().unwrap().clear();
+        expanded.insert(fav_dir.clone());
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &pins,
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        // Expanding the favorite reads the favorite itself; its leaf child
+        // is only read when that child is expanded in turn.
+        assert_eq!(*calls.lock().unwrap(), vec![fav_dir.clone()]);
+        assert_eq!(list.rows.len(), 6); // 2 headers + divider + fav + leaf + root + kid
+        let _ = std::fs::remove_dir_all(&fav_dir);
+    }
+
+    /// A path that is both a favorite and a root appears in both sections
+    /// with distinct section identity; favorite membership is reflected on
+    /// subtree rows inside an expanded root too.
+    #[test]
+    fn duplicate_path_appears_in_both_sections_with_section_identity() {
+        let shared = PathBuf::from("/shared");
+        let src = source_for(&[shared.clone()]);
+        let mut cache = ListingCache::default();
+        let expanded = HashSet::new();
+        let list = cache.load(
+            std::slice::from_ref(&shared),
+            fs_favorites(std::slice::from_ref(&shared)).as_slice(),
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        let hits: Vec<&Row> = list
+            .rows
+            .iter()
+            .filter(|r| same_target(&r.path, &shared, &|p| Some(p.to_path_buf())))
+            .collect();
+        assert_eq!(hits.len(), 2, "favorite + root rows for the same path");
+        assert_eq!(hits[0].section, RowSection::Favorite);
+        assert!(hits[0].favorite);
+        assert_eq!(hits[1].section, RowSection::Entry);
+        // Favorite membership is per-path against the favorites set: the
+        // workspace-root instance carries the filled star too.
+        assert!(hits[1].favorite);
+    }
+
+    /// Missing-on-disk favorites render dimmed (missing flag) and are never
+    /// expanded — no read is attempted for them.
+    #[test]
+    fn missing_favorites_dim_and_never_expand() {
+        let root = PathBuf::from("/mroot");
+        let gone = PathBuf::from("/mroot-vanished");
+        let src = source_for(&[root.clone()]);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let src = CountingDirSource {
+            data: HashMap::from([(root.clone(), Ok(vec![]))]),
+            calls: calls.clone(),
+        };
+        let pins = vec![gone.clone()];
+        let mut cache = ListingCache::default();
+        let expanded = HashSet::from([gone.clone(), root.clone()]);
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &pins,
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        let fav = list
+            .rows
+            .iter()
+            .find(|r| r.section == RowSection::Favorite)
+            .unwrap();
+        assert!(fav.missing);
+        assert!(!calls.lock().unwrap().contains(&gone));
+    }
+
+    /// The fallback (non-cached) Listing::load path emits the same sections.
+    #[test]
+    fn fallback_load_emits_the_same_section_order() {
+        let root = PathBuf::from("/froot");
+        let list = Listing::load(
+            vec![root.clone()],
+            vec![],
+            None,
+            HashSet::new(),
+            true,
+            false,
+        );
+        let sections: Vec<RowSection> = list.rows.iter().map(|r| r.section).collect();
+        assert_eq!(
+            sections,
+            vec![
+                RowSection::FavoritesHeader,
+                RowSection::WorkspaceDivider,
+                RowSection::Entry
+            ]
+        );
+    }
+}
+
+#[test]
+fn selectable_paths_skips_non_entry_rows_in_tree_order() {
+    let row = |p: &str, section: RowSection| Row {
+        path: PathBuf::from(p),
+        depth: 0,
+        folder: false,
+        favorite: section == RowSection::Favorite,
+        section,
+        missing: false,
+        kind: String::new(),
+        size: String::new(),
+        date: String::new(),
+        placeholder: false,
+        item_count: None,
+    };
+    // A tree-ordered listing: favorites header, favorite entries, workspace
+    // divider, then workspace entries.
+    let rows = vec![
+        row("", RowSection::FavoritesHeader),
+        row("/pins/a", RowSection::Favorite),
+        row("", RowSection::WorkspaceDivider),
+        row("/ws/root", RowSection::Entry),
+        row("/ws/root/child", RowSection::Entry),
+    ];
+    assert_eq!(
+        selectable_paths(&rows),
+        vec![
+            PathBuf::from("/pins/a"),
+            PathBuf::from("/ws/root"),
+            PathBuf::from("/ws/root/child"),
+        ],
+        "headers never appear in the selectable set, so they can never highlight or be selected"
+    );
+    assert_eq!(selectable_paths(&[]), Vec::<PathBuf>::new());
+
+    // #329: the pure selection model transitions over that tree-ordered
+    // set — the same model directory tabs use.
+    use omni_core::selection_model::SelectionModel;
+    let selectable = selectable_paths(&rows);
+    let mut m = SelectionModel::default();
+    m.select_single(&selectable[0], &selectable);
+    // ⇧-click spans the visible range across sections.
+    m.extend_to(&selectable[2], &selectable);
+    assert_eq!(
+        m.ordered_selected(&selectable),
+        selectable,
+        "shift-click selects the inclusive tree-ordered range"
+    );
+    // ⌘-click toggles the first row off; the rest stay.
+    m.toggle(&selectable[0], &selectable);
+    assert_eq!(
+        m.ordered_selected(&selectable),
+        selectable[1..].to_vec(),
+        "cmd-click removes exactly the clicked row"
+    );
+    // ⇧Up moves the primary up one row and re-extends from the fixed
+    // anchor (/pins/a): the range spans anchor ..= moved primary.
+    m.extend_step(-1, &selectable);
+    assert_eq!(
+        m.ordered_selected(&selectable),
+        vec![selectable[0].clone(), selectable[1].clone()],
+        "shift-arrow moves the primary and re-extends from the anchor"
+    );
+    // A vanished row prunes while survivors stay.
+    let present = vec![selectable[1].clone(), selectable[2].clone()];
+    m.retain_present(&present);
+    assert_eq!(
+        m.ordered_selected(&present),
+        vec![selectable[1].clone()],
+        "retain_present keeps only still-visible selections"
+    );
+    assert_eq!(
+        m.primary(),
+        Some(selectable[1].as_path()),
+        "the primary is repaired onto a survivor"
+    );
+}
+
+#[cfg(test)]
+mod item_count_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn item_count_formatting_omits_zero_and_caps_at_10k() {
+        assert_eq!(ItemCount::from_visible(0), None);
+        assert_eq!(ItemCount::from_visible(40), Some(ItemCount::Exact(40)));
+        assert_eq!(
+            ItemCount::from_visible(9_999),
+            Some(ItemCount::Exact(9_999))
+        );
+        assert_eq!(
+            ItemCount::from_visible(10_000),
+            Some(ItemCount::Overflow),
+            "the cap boundary collapses into the 10,000+ state"
+        );
+        assert_eq!(ItemCount::from_visible(50_000), Some(ItemCount::Overflow));
+        assert_eq!(
+            ItemCount::from_visible(usize::MAX),
+            Some(ItemCount::Overflow)
+        );
+        // Labels: positive counts formatted with separators, cap as 10,000+.
+        assert_eq!(ItemCount::Exact(40).label(), "40");
+        assert_eq!(ItemCount::Exact(9_999).label(), "9,999");
+        assert_eq!(ItemCount::Exact(1_234_567).label(), "1,234,567");
+        assert_eq!(ItemCount::Overflow.label(), "10,000+");
+    }
+
+    struct CountingDirSource {
+        data: HashMap<PathBuf, Result<Vec<Row>, String>>,
+        calls: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl DirSource for CountingDirSource {
+        fn read_dir(&self, path: &Path, _hidden: bool, _details: bool) -> Result<Vec<Row>, String> {
+            self.calls.lock().unwrap().push(path.to_owned());
+            self.data
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        }
+    }
+
+    fn row(path: PathBuf, folder: bool) -> Row {
+        Row {
+            path,
+            depth: 0,
+            folder,
+            favorite: false,
+            section: RowSection::Entry,
+            missing: false,
+            kind: String::new(),
+            size: String::new(),
+            date: String::new(),
+            placeholder: false,
+            item_count: None,
+        }
+    }
+
+    /// Expanded folders get their exact direct visible count synchronously
+    /// from the cached child list with zero extra reads, and dotfiles toggles
+    /// update the badge immediately to match currently visible children.
+    #[test]
+    fn cached_expanded_folder_counts_synchronously_and_tracks_dotfile_toggle() {
+        let root = PathBuf::from("/ic-root");
+        let sub = root.join("pdfs");
+        let mut data = HashMap::new();
+        // 40 visible children plus one dotfile the cache holds.
+        let mut kids = (0..40usize)
+            .map(|i| row(root.join("pdfs").join(format!("f{i}")), false))
+            .collect::<Vec<_>>();
+        kids.push(row(sub.join(".env"), false));
+        data.insert(root.clone(), Ok(vec![row(sub.clone(), true)]));
+        data.insert(sub.clone(), Ok(kids));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let src = CountingDirSource {
+            data,
+            calls: calls.clone(),
+        };
+        let mut cache = ListingCache::default();
+
+        let mut expanded = HashSet::from([root.clone(), sub.clone()]);
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            true,
+            &src,
+        );
+        let badge = |l: &Listing, p: &Path| {
+            l.rows
+                .iter()
+                .find(|r| !r.section.is_header() && r.path == *p)
+                .unwrap()
+                .item_count
+        };
+        assert_eq!(badge(&list, &sub), Some(ItemCount::Exact(41)));
+        assert_eq!(badge(&list, &root), Some(ItemCount::Exact(1)));
+
+        // Re-serve the same listing from cache: zero extra reads, same badge.
+        calls.lock().unwrap().clear();
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            true,
+            &src,
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "zero extra filesystem reads"
+        );
+        assert_eq!(badge(&list, &sub), Some(ItemCount::Exact(41)));
+
+        // Hide dotfiles: the badge updates immediately from the same cache
+        // (41 → 40) without re-reading anything — the folder stays expanded.
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(badge(&list, &sub), Some(ItemCount::Exact(40)));
+    }
+
+    /// An unreadable folder leaves the count unset (no badge), and empty
+    /// folders never display a `0` badge.
+    #[test]
+    fn failed_reads_and_empty_folders_omit_the_badge() {
+        let root = PathBuf::from("/ic-err");
+        let bad = root.join("locked");
+        let empty = root.join("vacant");
+        let mut data = HashMap::new();
+        data.insert(
+            root.clone(),
+            Ok(vec![row(bad.clone(), true), row(empty.clone(), true)]),
+        );
+        data.insert(bad.clone(), Err("locked · denied".to_owned()));
+        data.insert(empty.clone(), Ok(vec![]));
+        let src = CountingDirSource {
+            data,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut cache = ListingCache::default();
+        let expanded = HashSet::from([root.clone()]);
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        let badge = |p: &Path| {
+            list.rows
+                .iter()
+                .find(|r| !r.section.is_header() && r.path == *p)
+                .unwrap()
+                .item_count
+        };
+        assert_eq!(badge(&bad), None, "read error leaves the count unset");
+        assert_eq!(badge(&empty), None, "zero visible children never show 0");
+    }
+
+    /// The fallback (non-cached) reader populates the same synchronous count,
+    /// honoring the live dotfiles toggle, with zero placeholder-badge leaks.
+    #[test]
+    fn fallback_reader_populates_counts_from_visible_children() {
+        let dir = std::env::temp_dir().join(format!("omni-ic-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let sub = dir.join("pdfs");
+        std::fs::create_dir(&sub).unwrap();
+        for i in 0..3usize {
+            std::fs::write(sub.join(format!("f{i}")), "").unwrap();
+        }
+        std::fs::write(sub.join(".hidden"), "").unwrap();
+
+        let load = |hidden| {
+            Listing::load(
+                vec![dir.clone()],
+                vec![],
+                None,
+                HashSet::from([dir.clone(), sub.clone()]),
+                true,
+                hidden,
+            )
+        };
+        let badge = |l: &Listing, p: &Path| {
+            l.rows
+                .iter()
+                .find(|r| !r.section.is_header() && !r.placeholder && r.path == *p)
+                .unwrap()
+                .item_count
+        };
+        assert_eq!(badge(&load(true), &sub), Some(ItemCount::Exact(4)));
+        assert_eq!(badge(&load(false), &sub), Some(ItemCount::Exact(3)));
+        assert_eq!(badge(&load(true), &dir), Some(ItemCount::Exact(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod empty_placeholder_tests {
+    use super::*;
+    use omni_core::favorites::RowSection;
+    use std::sync::{Arc, Mutex};
+
+    struct CountingDirSource {
+        data: HashMap<PathBuf, Result<Vec<Row>, String>>,
+        calls: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl DirSource for CountingDirSource {
+        fn read_dir(&self, path: &Path, hidden: bool, _details: bool) -> Result<Vec<Row>, String> {
+            self.calls.lock().unwrap().push(path.to_owned());
+            let rows = self
+                .data
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))?;
+            // Model the production dotfile filter so the hidden toggle is
+            // observable through the fake.
+            Ok(rows
+                .into_iter()
+                .filter(|r| hidden || !name(&r.path).starts_with('.'))
+                .collect())
+        }
+    }
+
+    fn folder_row(path: PathBuf) -> Row {
+        Row {
+            path,
+            depth: 0,
+            folder: true,
+            favorite: false,
+            section: RowSection::Entry,
+            missing: false,
+            kind: "Folder".to_owned(),
+            size: String::new(),
+            date: String::new(),
+            placeholder: false,
+            item_count: None,
+        }
+    }
+
+    fn placeholders<'a>(rows: &'a [Row]) -> Vec<&'a Row> {
+        rows.iter().filter(|r| r.placeholder).collect()
+    }
+
+    /// Expanding an empty (or dotfiles-only-hidden) folder emits exactly one
+    /// dimmed, non-entry `Empty` row one level beneath the folder, while a
+    /// following sibling stays at the parent's depth.
+    #[test]
+    fn empty_expanded_folder_emits_single_placeholder_before_next_sibling() {
+        let root = PathBuf::from("/ep-root");
+        let empty = root.join("empty-sub");
+        let sib = root.join("sib");
+        let mut data = HashMap::new();
+        data.insert(
+            root.clone(),
+            Ok(vec![folder_row(empty.clone()), folder_row(sib.clone())]),
+        );
+        data.insert(empty.clone(), Ok(vec![]));
+        data.insert(sib.clone(), Ok(vec![folder_row(sib.join("kid.txt"))]));
+        let src = CountingDirSource {
+            data,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let expanded = HashSet::from([root.clone(), empty.clone(), sib.clone()]);
+        let mut cache = ListingCache::default();
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        let ph = placeholders(&list.rows);
+        assert_eq!(ph.len(), 1, "one placeholder per empty expanded folder");
+        assert_eq!(ph[0].depth, 2, "one level beneath the empty folder");
+        assert_eq!(ph[0].path, empty, "placeholder carries the parent path");
+        assert!(!ph[0].folder);
+        assert_eq!(ph[0].section, RowSection::Entry);
+        assert!(is_entry(ph[0]) == false, "placeholder is not an entry");
+
+        // Sibling ordering: the placeholder sits between the empty folder
+        // and the next sibling, which stays at the parent's depth (1).
+        let empty_idx = list.rows.iter().position(|r| r.path == empty).unwrap();
+        let ph_idx = list.rows.iter().position(|r| r.placeholder).unwrap();
+        let sib_idx = list.rows.iter().position(|r| r.path == sib).unwrap();
+        assert!(empty_idx < ph_idx && ph_idx < sib_idx);
+        assert_eq!(list.rows[sib_idx].depth, 1);
+        assert_eq!(list.rows[ph_idx].depth, list.rows[empty_idx].depth + 1);
+    }
+
+    /// Collapsing an expanded empty folder removes its placeholder, prunes
+    /// the cache entry, and performs zero filesystem reads.
+    #[test]
+    fn collapse_prunes_cache_with_zero_reads_and_no_placeholder() {
+        let root = PathBuf::from("/ep-collapse");
+        let empty = root.join("leaf");
+        let mut data = HashMap::new();
+        data.insert(root.clone(), Ok(vec![folder_row(empty.clone())]));
+        data.insert(empty.clone(), Ok(vec![]));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let src = CountingDirSource {
+            data,
+            calls: calls.clone(),
+        };
+        let mut expanded = HashSet::from([root.clone()]);
+        let mut cache = ListingCache::default();
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        assert!(
+            placeholders(&list.rows).is_empty(),
+            "collapsed empty folder shows none"
+        );
+
+        // Expansion reads exactly root + leaf and emits the placeholder.
+        expanded.insert(empty.clone());
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        assert_eq!(placeholders(&list.rows).len(), 1);
+        assert_eq!(*calls.lock().unwrap(), vec![root.clone(), empty.clone()]);
+        assert_eq!(cache.cached_len(), 2);
+
+        // Collapse: zero reads, cache entry pruned, placeholder gone.
+        calls.lock().unwrap().clear();
+        expanded.remove(&empty);
+        cache.remove(&empty);
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(placeholders(&list.rows).is_empty());
+        assert_eq!(cache.cached_len(), 1);
+    }
+
+    /// A folder holding only dotfiles shows the placeholder when dotfiles
+    /// are hidden, and flips to real child rows (no placeholder) when the
+    /// toggle reveals them. (The view clears the listing cache on toggle.)
+    #[test]
+    fn dotfiles_toggle_transitions_placeholder_both_ways() {
+        let root = PathBuf::from("/ep-dot");
+        let sub = root.join("sub");
+        let mut data = HashMap::new();
+        data.insert(root.clone(), Ok(vec![folder_row(sub.clone())]));
+        data.insert(sub.clone(), Ok(vec![folder_row(sub.join(".env"))]));
+        let src = CountingDirSource {
+            data,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let expanded = HashSet::from([root.clone(), sub.clone()]);
+        let mut cache = ListingCache::default();
+        // Dotfiles hidden: the expanded folder counts as empty.
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        assert_eq!(placeholders(&list.rows).len(), 1);
+        // Dotfiles shown: real child row, no placeholder (cache cleared by
+        // the toggle, modeled here with a fresh cache).
+        let mut cache = ListingCache::default();
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            true,
+            &src,
+        );
+        assert!(placeholders(&list.rows).is_empty());
+        assert!(list.rows.iter().any(|r| name(&r.path) == ".env"));
+        // Toggling back off: placeholder returns.
+        let mut cache = ListingCache::default();
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        assert_eq!(placeholders(&list.rows).len(), 1);
+    }
+
+    /// Directory tabs never receive placeholder rows: an empty directory
+    /// keeps strictly zero rows and a zero item count.
+    #[test]
+    fn directory_tab_never_emits_placeholder_rows() {
+        let dir = PathBuf::from("/ep-tab");
+        let src = CountingDirSource {
+            data: HashMap::from([(dir.clone(), Ok(vec![]))]),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut cache = ListingCache::default();
+        let list = cache.load(
+            &[],
+            &[],
+            Some(dir.as_path()),
+            &HashSet::new(),
+            true,
+            false,
+            &src,
+        );
+        assert!(
+            list.rows.is_empty(),
+            "no placeholder row in a directory tab"
+        );
+        assert!(list.error.is_none());
+        assert_eq!(directory_counts(&list.rows), (0, 0));
+        assert!(list.rows.iter().all(is_entry));
+    }
+
+    /// A failed directory read preserves the error and never emits an
+    /// `Empty` placeholder — neither for the failed folder itself nor for
+    /// its ancestors.
+    #[test]
+    fn read_error_preserved_and_never_placeholder() {
+        let root = PathBuf::from("/ep-err");
+        let gone = root.join("gone");
+        let mut data = HashMap::new();
+        data.insert(root.clone(), Ok(vec![folder_row(gone.clone())]));
+        data.insert(gone.clone(), Err("gone-dir · Not found".to_owned()));
+        let src = CountingDirSource {
+            data,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let expanded = HashSet::from([root.clone(), gone.clone()]);
+        let mut cache = ListingCache::default();
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        assert!(list.error.is_some(), "error reporting intact");
+        assert!(placeholders(&list.rows).is_empty());
+    }
+
+    /// The entry-only predicate keeps placeholders out of the selection set
+    /// and the footer counts.
+    #[test]
+    fn entry_predicate_rejects_placeholders_in_selection_and_counts() {
+        let mut ph = Row::placeholder(&PathBuf::from("/ep-parent"), 1);
+        assert!(!is_entry(&ph));
+        let mut real = folder_row(PathBuf::from("/ep-parent/kid"));
+        assert!(is_entry(&real));
+        let rows = vec![ph, real];
+        assert_eq!(
+            selectable_paths(&rows),
+            vec![PathBuf::from("/ep-parent/kid")]
+        );
+        assert_eq!(directory_counts(&rows), (1, 0));
     }
 }

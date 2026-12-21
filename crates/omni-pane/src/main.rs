@@ -3,6 +3,7 @@ mod browser;
 mod command_registry;
 mod commands;
 mod completions;
+mod copy_target;
 mod docx;
 mod docx_edit;
 mod drag;
@@ -11,22 +12,67 @@ mod editor;
 mod editor_apply_test;
 #[cfg(test)]
 mod editor_token_test;
+#[cfg(test)]
+mod explorer_focus_test;
+#[cfg(test)]
+mod favorites_expansion_test;
+#[cfg(test)]
+mod favorites_sync_test;
+mod file_target;
 mod file_watch;
 mod files;
+#[cfg(test)]
+mod files_add_folder_test;
+#[cfg(test)]
+mod files_batch_test;
+#[cfg(test)]
+mod files_click_test;
+#[cfg(test)]
+mod files_creation_menu_test;
+#[cfg(test)]
+mod files_navigation_test;
+#[cfg(test)]
+mod files_path_bar_test;
+#[cfg(test)]
+mod files_sidebar_path_bar_test;
 mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;
+mod finder_reveal;
 mod gestures;
+mod icons;
+mod inspector;
+#[cfg(test)]
+mod inspector_dispatch_test;
 mod json_tree;
 mod large_file;
 mod markdown;
+mod menu_bar;
+mod menu_refresh;
+mod native_menu;
+mod open_with;
 mod palette;
+mod pane_menu;
+mod pane_popover;
 mod pdf;
 mod settings_panel;
+mod shortcuts_sheet;
+#[cfg(test)]
+mod sidebar_keyboard_test;
+#[cfg(test)]
+mod sidebar_open_test;
 #[cfg(test)]
 mod tab_dispatch_test;
+#[cfg(test)]
+mod tab_gesture_test;
+mod tab_menu;
+#[cfg(test)]
+mod tab_toolbar_test;
 mod tab_view;
 mod terminal;
+#[cfg(test)]
+mod title_strip_test;
+mod tooltip;
 mod ui;
 mod viewer;
 mod viewer_commands;
@@ -34,6 +80,8 @@ mod viewer_commands;
 mod viewer_commands_test;
 #[cfg(test)]
 mod viewer_focus_test;
+#[cfg(test)]
+mod viewer_tooltip_test;
 mod workspace;
 mod xlsx;
 
@@ -81,6 +129,11 @@ struct Workspace {
     views: HashMap<Id, TabView>,
     buffers: omni_core::buffers::DocumentBuffers,
     explorer: Entity<Files>,
+    /// Explorer surface focused when the palette opened (sidebar or a
+    /// directory tab), captured so palette-dispatched Copy Path still
+    /// resolves the Explorer-focused selection after focus moves to the
+    /// palette input. Cleared whenever the overlay dismisses.
+    palette_files_focus: Option<Entity<Files>>,
     focus: FocusHandle,
     zen: omni_core::ZenSidebar,
     overlay: Option<Overlay>,
@@ -99,6 +152,28 @@ struct Workspace {
     toasts: omni_core::ToastStack,
     /// Active inline rename editor for either the active tab title or the inspector.
     inline_rename: Option<InlineRename>,
+    /// Per-window Inspector section collapse state (Preview, Transforms,
+    /// Metadata). Defaults expanded; runtime-only, never persisted.
+    inspector_sections: inspector::InspectorSections,
+    /// Ephemeral Get Info inspected-path override (#309): populated by
+    /// ⌘I / the Explorer menu's Get Info so the Inspector's metadata binds
+    /// to that item without opening a tab. Cleared when another tab
+    /// activates or the Explorer selection changes; runtime-only, never
+    /// persisted.
+    inspected: Option<std::path::PathBuf>,
+    /// #331: ephemeral Get Info multi-selection override, set when ⌘I runs
+    /// on two or more selected items. Cleared alongside `inspected`;
+    /// runtime-only, never persisted.
+    inspected_multi: Option<Vec<std::path::PathBuf>>,
+    /// Balanced count of workspace-registered controlled popovers currently
+    /// open. Ephemeral runtime-only state, never persisted; it feeds the
+    /// shared browser-visibility predicate so GPU-rendered popovers are never
+    /// covered by embedded native browser views.
+    open_popovers: omni_core::browser_visibility::PopoverCounter,
+    /// Live non-macOS pane `⋯` controlled popover (the GPUI-rendered
+    /// fallback for the native AppKit popup). Runtime-only, never persisted;
+    /// its lifecycle drives [`Self::open_popovers`].
+    pane_menu_popover: Option<crate::pane_popover::PaneMenuPopover>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,8 +259,28 @@ fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
     }
 }
 
+/// Application asset source: the embedded gpui-component assets plus this
+/// workspace's own icons. The component asset pack does not ship a Lucide
+/// `pin`, so the tab pin button (#253) resolves it here.
+struct AppAssets;
+
+impl gpui::AssetSource for AppAssets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if path == "icons/pin.svg" {
+            return Ok(Some(std::borrow::Cow::Borrowed(
+                include_bytes!("../../../assets/icons/pin.svg").as_slice(),
+            )));
+        }
+        gpui_component_assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<gpui::SharedString>> {
+        gpui_component_assets::Assets.list(path)
+    }
+}
+
 fn main() {
-    let application = Application::new().with_assets(gpui_component_assets::Assets);
+    let application = Application::new().with_assets(AppAssets);
     let (tx, rx) = smol::channel::unbounded();
     application.on_open_urls(move |urls| {
         let _ = tx.try_send(

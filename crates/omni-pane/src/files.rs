@@ -1,14 +1,41 @@
+pub(crate) use operations::delete_confirmation;
+#[cfg(test)]
+mod batch_open_test;
+mod folder_counts;
 mod folder_sizes;
+#[cfg(test)]
+mod footer_summary_test;
 mod git_status;
 mod listing;
 mod operations;
 pub(crate) mod rename;
+#[cfg(test)]
+mod tree_selection_test;
 mod view;
+use crate::icons;
+use folder_counts::{FolderCounts, FsCountSource, apply_folder_count, folders_needing_counts};
 use folder_sizes::{FolderSizes, FsSizeSource, apply_folder_size};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::menu::PopupMenu;
 use listing::{FsDirSource, Listing, ListingCache, Row};
 use notify::{RecursiveMode, Watcher};
+use omni_core::add_folder::{
+    ADD_FOLDER_PLACEHOLDER, AddFolderDialog, AddFolderSubmit, resolve_add_folder_target,
+    submit_add_folder,
+};
+use omni_core::creation_menu::{
+    CreationAction, CreationMenuHighlight, build_creation_menu, resolve_creation_target,
+};
+use omni_core::dir_history::DirHistory;
+use omni_core::dir_history_menu::{back_menu, forward_menu};
+use omni_core::directory_columns::DirectoryColumnLayout;
+use omni_core::explorer_state::{
+    is_accessible_dir, load_explorer_state, record_visit, resolve_fallback_folder,
+    resolve_initial_explorer_state, rewrite_moved_folder, save_explorer_state,
+};
+use omni_core::favorites::{Favorites, RowSection};
+use omni_core::nav_gesture::{NavArrow, NavGestureAction, NavGestureState};
 use operations::{Operation, Undo, child};
 use std::{
     cell::RefCell,
@@ -20,6 +47,16 @@ use std::{
 #[derive(Clone, Debug)]
 pub enum FileEvent {
     Open(PathBuf, bool),
+    /// Sidebar tree preview (#228): open (or activate) as the single
+    /// preview tab without stealing Explorer keyboard focus and without
+    /// revealing the path in the tree. Distinct from a directory-tab
+    /// `Open`, which follows the ordinary open policies.
+    SidebarPreview(PathBuf),
+    /// Sidebar tree permanent open (#228): behaves like an ordinary
+    /// open (permanent tab) but keeps Explorer keyboard focus per its
+    /// focus policy and skips the reveal. Distinct from `Navigate`
+    /// (directory entry) and from a directory-tab `Open`.
+    SidebarOpen(PathBuf),
     /// Tree view: enter this folder in the active pane's directory tab.
     Navigate(PathBuf),
     /// A directory tab drilled into this subfolder — a user-initiated
@@ -27,8 +64,23 @@ pub enum FileEvent {
     Navigated(PathBuf),
     Terminal(PathBuf),
     Renamed(PathBuf, PathBuf),
+    /// A single item moved to Trash; the shell pushes the clickable
+    /// Undo toast. `undo_id` names the undo entry (0 = none).
+    Trashed {
+        name: String,
+        undo_id: u64,
+    },
     Error(String),
+    /// The listing selection changed (row click or menu select). The shell
+    /// uses it to clear the ephemeral Get Info inspected-path override
+    /// (#309).
+    Selected,
     Changed,
+    /// Favorites changed (#272): the surface mutated its favorites (star,
+    /// unstar, reorder, or a rename-move rewrite) and persisted them. The
+    /// event carries the full ordered list so every receiving surface
+    /// applies it in memory only — exactly one surface writes the store.
+    FavoritesChanged(Vec<PathBuf>),
 }
 impl EventEmitter<FileEvent> for Files {}
 impl Focusable for Files {
@@ -37,13 +89,66 @@ impl Focusable for Files {
     }
 }
 
-thread_local! {static CLIP:RefCell<Option<(PathBuf,bool)>>=const{RefCell::new(None)};}
+thread_local! {static CLIP:RefCell<Option<(Vec<PathBuf>,bool)>>=const{RefCell::new(None)};}
+/// #333 windowed-test seam: the current internal Copy/Cut clipboard.
+#[cfg(test)]
+pub(crate) fn clipboard_for_test() -> Option<(Vec<PathBuf>, bool)> {
+    CLIP.with_borrow(Clone::clone)
+}
 fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 use crate::name;
+/// Process-wide undo-entry id counter. Ids must be unique across every
+/// Files instance — explorer sidebar and all directory tabs receive each
+/// `FileEvent::Trashed` toast action, and only the owning surface's entry
+/// matches the id — so per-instance counters (both starting at 0) would let
+/// one surface undo another's operation.
+static UNDO_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn next_undo_id() -> u64 {
+    UNDO_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
 fn pins_file() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_STATE_FILE.with(|slot| slot.borrow().clone()) {
+        // Tests redirect both persisted stores so they never read or write
+        // the real user favorites.
+        return p;
+    }
     home().join("Library/Application Support/Omni Pane/favorites.json")
+}
+/// Windowed tests redirect the store to a temp file so they never read or
+/// write the real user state (thread-local: each `cargo test` runs on its
+/// own thread, so the default is `None` per test).
+#[cfg(test)]
+thread_local! {
+    static TEST_STATE_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_test_state_file(path: PathBuf) {
+    TEST_STATE_FILE.with(|slot| *slot.borrow_mut() = Some(path));
+}
+#[cfg(test)]
+pub(crate) fn clear_test_state_file() {
+    TEST_STATE_FILE.with(|slot| *slot.borrow_mut() = None);
+}
+fn explorer_state_file() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_STATE_FILE.with(|slot| slot.borrow().clone()) {
+        return p;
+    }
+    home().join("Library/Application Support/Omni Pane/explorer-state.json")
+}
+/// The shared last-folder → Downloads → Home fallback chain (#316), resolved
+/// against persisted explorer state. `None` when no candidate is accessible —
+/// callers degrade to their own last resort without erroring.
+pub(crate) fn fallback_folder() -> Option<PathBuf> {
+    let persisted = load_explorer_state(&explorer_state_file());
+    resolve_fallback_folder(
+        persisted.last_folder.as_deref(),
+        &home(),
+        &is_accessible_dir,
+    )
 }
 fn containing(p: &Path) -> PathBuf {
     if p.is_dir() {
@@ -54,8 +159,8 @@ fn containing(p: &Path) -> PathBuf {
     .to_owned()
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Command {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Command {
     NewFile,
     NewFolder,
     Rename,
@@ -67,10 +172,7 @@ enum Command {
     Paste,
     Undo,
     Terminal,
-    Finder,
-    External,
     QuickLook,
-    CopyPath,
     Pin,
     Remove,
     Open,
@@ -85,24 +187,72 @@ enum Command {
 pub struct Files {
     focus: FocusHandle,
     input: Entity<InputState>,
+    /// Dedicated input entity for the in-place path bar (#275); kept apart
+    /// from `input` so inline file operations never share path-bar state.
+    path_input: Entity<InputState>,
+    /// Ephemeral path-bar editing state (#275): draft text and inline
+    /// validation error. `None` renders the unfocused breadcrumb; never
+    /// persisted.
+    path_edit: Option<omni_core::path_bar::PathBarEdit>,
+    /// Dedicated input entity for the Add Folder dialog card (#273); kept
+    /// apart so dialog state never shares inline file-operation drafts.
+    add_input: Entity<InputState>,
+    /// Ephemeral Add Folder dialog state (#273): pre-filled value, inline
+    /// error, and the initial full-selection flag. `None` renders no card;
+    /// never persisted.
+    add_dialog: Option<AddFolderDialog>,
+    /// The `+` button's creation-menu-open highlight (#274): highlighted
+    /// while the native popup is open, cleared the moment an item is
+    /// selected or the menu is dismissed. Ephemeral; never persisted.
+    creation_menu: CreationMenuHighlight,
     edit: Option<(Command, PathBuf)>,
     roots: Vec<PathBuf>,
-    pins: Vec<PathBuf>,
-    dir: Option<PathBuf>,
-    back: Vec<PathBuf>,
-    forward: Vec<PathBuf>,
+    /// Favorited files and folders with local JSON persistence (#269).
+    favorites: Favorites,
+    /// Whether the Favorites group renders expanded; persisted beside the
+    /// favorites store. Toggling it re-renders without any directory read.
+    favorites_expanded: bool,
+    /// Unified navigation state for the directory tab (#278): the active
+    /// directory plus the back/forward stacks every entry point shares.
+    history: DirHistory,
     expanded: HashSet<PathBuf>,
     hidden: bool,
     rows: Vec<Row>,
     selected: Option<PathBuf>,
+    /// Which band the selection lives in, so a path that is both a favorite
+    /// and a workspace root resolves to the row the user clicked (#269).
+    selected_section: RowSection,
+    /// Pure multi-selection state for directory tabs (#327): the selected
+    /// set plus a fixed anchor and primary row. `selected` mirrors the
+    /// primary so every single-path consumer keeps working.
+    selection: omni_core::selection_model::SelectionModel,
+    /// A secondary click whose canonical menu is waiting for the matching
+    /// mouse-up (#337): the targeted path, whether it is a folder, and the
+    /// pointer position recorded at mouse-down. The menu is presented from
+    /// the mouse-up handler so AppKit's tracking loop never opens inside a
+    /// GPUI update (which aborts through menu-item validation re-entry) nor
+    /// while the button is still held. Ephemeral; cleared when presented.
+    pending_row_menu: Option<(PathBuf, bool, gpui::Point<gpui::Pixels>)>,
     scroll: UniformListScrollHandle,
-    icons: HashMap<PathBuf, Arc<Image>>,
+    /// Converted GPUI images for finished icon keys, bounded by the same
+    /// capacity as the bitmap cache (#263).
+    icons: HashMap<icons::IconKey, Arc<Image>>,
+    /// Bounded icon bitmap cache with per-key in-flight dedup; shared
+    /// across the sidebar tree and directory tabs (#263).
+    icon_cache: Arc<std::sync::Mutex<icons::IconCache>>,
+    /// Native icon resolution seam; runs off the main thread only.
+    icon_source: Arc<dyn icons::IconSource>,
     error: Option<String>,
-    undo: Vec<Undo>,
+    /// Undoable operations newest-last, each tagged with a unique id so
+    /// toast actions can undo a specific entry.
+    undo: Vec<(u64, Undo)>,
     busy: bool,
     watcher: Option<notify::RecommendedWatcher>,
     watched: HashSet<PathBuf>,
     scan: Option<Task<()>>,
+    /// #276: monotonic scan generations with a pending navigation scroll
+    /// reset; superseded completions are discarded without touching rows.
+    scan_coord: omni_core::scan_generation::ScanCoordinator,
     width: Pixels,
     /// In-memory git status dots for the current roots; never persisted.
     git_badges: HashMap<PathBuf, git_status::Badge>,
@@ -114,6 +264,32 @@ pub struct Files {
     cache: Arc<std::sync::Mutex<ListingCache>>,
     /// In-memory bounded folder-size cache for directory-tab listings (#176).
     folder_sizes: Arc<std::sync::Mutex<FolderSizes>>,
+    /// In-memory bounded folder item-count cache for collapsed sidebar
+    /// folders and directory-tab subfolder rows (#268). Never persisted.
+    folder_counts: Arc<std::sync::Mutex<FolderCounts>>,
+    /// The in-flight internal drag payload, if any (#295): Esc upgrades the
+    /// weak handle and marks the payload cancelled, and the flag travels on
+    /// the entity so a cross-surface drop sees the cancellation. A drag that
+    /// ended releases its entity, so a stale handle reads as no drag.
+    active_drag: Option<WeakEntity<view::Drag>>,
+    /// Live directory column widths for directory tabs (#226): mutated by
+    /// header-border drags and double-click reset, resolved per render and
+    /// never persisted.
+    column_layout: DirectoryColumnLayout,
+    /// Control-click (#304): the row menu the library context menu cannot
+    /// open (it only reacts to right-click), anchored at the press point.
+    ctrl_menu: Option<(Point<Pixels>, Entity<PopupMenu>)>,
+    /// Dismissal subscription for [`Self::ctrl_menu`]; dropped on replace.
+    ctrl_menu_dismiss: Option<Subscription>,
+    /// Press-and-hold / secondary-click gesture machine for the directory
+    /// tab back/forward arrows (#281, host wiring #283). Milliseconds come
+    /// from a monotonic counter bumped per gesture event.
+    nav_gesture: NavGestureState,
+    /// Monotonic clock feeding [`Self::nav_gesture`]; never rewinds.
+    nav_clock: u64,
+    /// Empty-space marquee drag in a directory tab (#328): pending press or
+    /// live drag state; `None` on the sidebar tree.
+    marquee: Option<view::MarqueeState>,
 }
 
 impl Files {
@@ -131,14 +307,66 @@ impl Files {
             }
         })
         .detach();
-        let pins = std::fs::read(pins_file())
-            .ok()
-            .and_then(|v| serde_json::from_slice(&v).ok())
-            .unwrap_or_else(|| {
-                ["Desktop", "Documents", "Downloads"]
-                    .map(|s| home().join(s))
-                    .to_vec()
-            });
+        // #275: the path bar owns a dedicated input entity so its draft,
+        // inline errors, and blur/escape transitions stay cleanly separated
+        // from the New File / New Folder / Rename / Move / Add inline inputs.
+        let path_input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(
+            &path_input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let value = input.read(cx).value().to_string();
+                    this.submit_path_bar(&value, window, cx);
+                }
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    if let Some(edit) = this.path_edit.as_mut() {
+                        edit.set_draft(value);
+                    }
+                }
+                // Clicking away restores the unfocused breadcrumb and clears the
+                // transient error without navigating.
+                InputEvent::Blur => this.cancel_path_edit(window, cx),
+                InputEvent::Focus => {}
+            },
+        )
+        .detach();
+        // #273: the Add Folder dialog card owns a dedicated input entity
+        // (with the descriptive placeholder) so its drafts, inline errors,
+        // and submit/escape transitions never touch inline file-operation
+        // state.
+        let add_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(ADD_FOLDER_PLACEHOLDER));
+        cx.subscribe_in(
+            &add_input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let value = input.read(cx).value().to_string();
+                    this.submit_add_dialog(&value, window, cx);
+                }
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    // Ignore echo of our own programmatic pre-fill: only a
+                    // genuinely new value releases the initial selection and
+                    // clears a stale error.
+                    if let Some(dialog) = this.add_dialog.as_mut() {
+                        if dialog.value != value {
+                            dialog.set_value(value);
+                            cx.notify();
+                        }
+                    }
+                }
+                // Blurring the field keeps the dialog open so the Add and
+                // Cancel buttons stay clickable.
+                InputEvent::Blur | InputEvent::Focus => {}
+            },
+        )
+        .detach();
+        let favorites = Favorites::load(&pins_file(), &home());
+        let persisted = load_explorer_state(&explorer_state_file());
+        let favorites_expanded = persisted.favorites_expanded;
         let (tx, rx) = smol::channel::unbounded::<Vec<PathBuf>>();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(e) = event
@@ -165,6 +393,14 @@ impl Files {
                                 }
                             }
                         }
+                        let mut touched_paths: Vec<&Path> = Vec::with_capacity(touched.len() * 2);
+                        for p in &touched {
+                            touched_paths.push(p);
+                            if let Some(parent) = p.parent() {
+                                touched_paths.push(parent);
+                            }
+                        }
+                        this.invalidate_folder_counts(touched_paths);
                         this.refresh(cx)
                     })
                     .is_err()
@@ -180,54 +416,178 @@ impl Files {
             .into_iter()
             .map(|p| p.canonicalize().unwrap_or(p))
             .collect::<Vec<_>>();
-        let pins = pins
-            .into_iter()
-            .map(|p| p.canonicalize().unwrap_or(p))
-            .collect::<Vec<_>>();
+        let favorites = Favorites::from_paths(
+            favorites
+                .paths()
+                .iter()
+                .map(|p| p.canonicalize().unwrap_or(p.clone()))
+                .collect(),
+        );
         let directory = directory.map(|d| d.canonicalize().unwrap_or(d));
+        // Startup resolution (#313): the sidebar explorer derives its roots
+        // through the shared resolver chain — accessible session roots in
+        // order, else remembered last folder, else Downloads, else Home —
+        // while directory tabs keep their caller-supplied (empty) roots.
+        // The expansion set starts empty in every case, so construction
+        // never reads a directory's contents.
+        let roots = if directory.is_none() {
+            resolve_initial_explorer_state(&roots, &persisted, &home(), &is_accessible_dir).roots
+        } else {
+            roots
+        };
         let mut this = Self {
             focus: cx.focus_handle(),
             input,
+            path_input,
+            path_edit: None,
+            add_input,
+            add_dialog: None,
+            creation_menu: CreationMenuHighlight::default(),
+            pending_row_menu: None,
             edit: None,
-            expanded: roots.iter().cloned().collect(),
+            expanded: HashSet::new(),
             roots,
-            pins,
-            dir: directory,
-            back: vec![],
-            forward: vec![],
+            favorites,
+            favorites_expanded,
+            selected_section: RowSection::Entry,
+            selection: omni_core::selection_model::SelectionModel::default(),
+            history: DirHistory::new(directory.clone()),
             hidden: false,
             rows: vec![],
             selected: None,
             scroll: UniformListScrollHandle::new(),
             icons: HashMap::new(),
+            icon_cache: Arc::new(std::sync::Mutex::new(icons::IconCache::default())),
+            icon_source: Arc::new(icons::NativeIconSource),
             error: None,
             undo: vec![],
             busy: false,
             watcher,
             watched: HashSet::new(),
             scan: None,
+            scan_coord: omni_core::scan_generation::ScanCoordinator::new(),
             width: px(0.),
             git_badges: HashMap::new(),
             git_epoch: 0,
             cache: Arc::new(std::sync::Mutex::new(ListingCache::default())),
             folder_sizes: Arc::new(std::sync::Mutex::new(FolderSizes::default())),
+            folder_counts: Arc::new(std::sync::Mutex::new(FolderCounts::default())),
+            active_drag: None,
+            column_layout: DirectoryColumnLayout::default(),
+            ctrl_menu: None,
+            ctrl_menu_dismiss: None,
+            nav_gesture: NavGestureState::new(),
+            nav_clock: 0,
+            marquee: None,
         };
+        // A directory tab opened from the tree (or a session-restored tab
+        // the user previously opened) records its folder as visited (#314);
+        // fresh windows have no directory and never touch the store, so a
+        // fallback default does not overwrite last_folder without a visit.
+        if let Some(d) = &directory {
+            this.record_visited(d, cx);
+        }
         this.refresh(cx);
         this
     }
     pub fn roots(&self) -> Vec<PathBuf> {
         self.roots.clone()
     }
+    /// Windowed-test accessors for Favorites expansion state (#315).
+    #[cfg(test)]
+    pub(crate) fn favorites_expanded(&self) -> bool {
+        self.favorites_expanded
+    }
+    #[cfg(test)]
+    /// The ordered favorite list (test and shell seam for #272).
+    pub(crate) fn favorite_paths(&self) -> Vec<PathBuf> {
+        self.favorites.paths().to_vec()
+    }
+
+    pub(crate) fn is_favorite(&self, path: &Path) -> bool {
+        self.favorites.contains(path)
+    }
+    #[cfg(test)]
+    pub(crate) fn expanded_dirs(&self) -> &HashSet<PathBuf> {
+        &self.expanded
+    }
+    /// Windowed-test accessor for the Add Folder dialog (#273): whether it
+    /// is open, its inline error, its draft value, and the initial
+    /// full-selection flag.
+    #[cfg(test)]
+    pub(crate) fn add_dialog_state_for_test(&self) -> (bool, Option<String>, String, bool) {
+        match &self.add_dialog {
+            Some(d) => (true, d.error.clone(), d.value.clone(), d.select_all),
+            None => (false, None, String::new(), false),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn submit_add_dialog_for_test(
+        &mut self,
+        value: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_add_dialog(value, w, cx)
+    }
+    #[cfg(test)]
+    pub(crate) fn add_input_focus_handle_for_test(&self, cx: &App) -> FocusHandle {
+        self.add_input.read(cx).focus_handle(cx)
+    }
+    #[cfg(test)]
+    pub(crate) fn add_input_set_value_for_test(
+        &mut self,
+        value: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_input
+            .update(cx, |input, cx| input.set_value(value.to_string(), w, cx));
+    }
     /// Current selected path in this explorer surface (tree or directory tab).
     pub fn selected(&self) -> Option<&Path> {
         self.selected.as_deref()
+    }
+    /// Windowed-test seam for the visible listing rows (#276).
+    #[cfg(test)]
+    pub(crate) fn rows_for_test(&self) -> Vec<PathBuf> {
+        self.rows.iter().map(|r| r.path.clone()).collect()
     }
     /// Move `path` to the Trash through the shared async operation runner
     /// (busy guard, undo entry, `FileEvent::Changed`, refresh, selection clear).
     pub fn trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if let Some(op) = operations::resolve_trash(Some(&path)) {
-            self.run(op, false, cx);
+            self.run(op, None, cx);
         }
+    }
+    /// Duplicate `path` in place with copy-style naming (#294): the shared
+    /// async operation runner picks the next free `name copy N.ext`, selects
+    /// the duplicate when it lands, and pushes the Trash inverse so undo
+    /// removes the duplicate.
+    pub fn duplicate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match operations::duplicate(&path) {
+            Ok(to) => self.run(Operation::Copy(path, to), None, cx),
+            Err(e) => {
+                self.error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+    /// Undo the entry a Trash toast names (`undo_id`); a no-op when this
+    /// surface has no matching entry.
+    pub fn undo_by_id(&mut self, undo_id: u64, cx: &mut Context<Self>) {
+        let Some(pos) = self.undo.iter().position(|(id, _)| *id == undo_id) else {
+            return;
+        };
+        let op = match self.undo[pos].1.checked() {
+            Ok(op) => op,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.run(op, Some(undo_id), cx);
     }
     /// Rename `path` to `new_name` in its parent directory through the shared
     /// validation, collision check, and async no-clobber move funnel.
@@ -241,20 +601,89 @@ impl Files {
             rename::RenameValidation::Valid(valid) => {
                 let parent = path.parent().unwrap_or(&path);
                 match rename::check_collision(parent, &valid) {
-                    Ok(dest) => self.run(Operation::Move(path, dest), false, cx),
+                    Ok(dest) => self.run(Operation::Move(path, dest), None, cx),
                     Err(msg) => cx.emit(FileEvent::Error(msg)),
                 }
             }
         }
     }
     pub fn directory(&self) -> Option<PathBuf> {
-        self.dir.clone()
+        self.history.current().map(Path::to_path_buf)
+    }
+    /// Windowed-test seam for the path bar (#275): editing visibility,
+    /// inline error, and draft text without reaching into private state.
+    #[cfg(test)]
+    pub(crate) fn path_bar_state_for_test(&self, cx: &App) -> (bool, Option<String>, String) {
+        (
+            self.path_edit.is_some(),
+            self.path_edit.as_ref().and_then(|e| e.error.clone()),
+            self.path_input.read(cx).value().to_string(),
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn path_input_for_test(&self) -> Entity<InputState> {
+        self.path_input.clone()
+    }
+    /// Windowed-test seam for the `+` creation menu (#274): highlight state
+    /// and the inline edit the last New File / New Folder dispatch opened.
+    #[cfg(test)]
+    pub(crate) fn creation_menu_state_for_test(&self) -> (bool, Option<(Command, PathBuf)>) {
+        (self.creation_menu.is_open(), self.edit.clone())
+    }
+    #[cfg(test)]
+    pub(crate) fn creation_menu_close_for_test(&mut self, cx: &mut Context<Self>) {
+        self.creation_menu.close();
+        cx.notify();
+    }
+    /// Windowed-test seam for the disabled navigation controls (#279): the
+    /// model enable flags and the error banner, so tests can assert that a
+    /// disabled Back/Forward/Up dispatch is completely inert.
+    #[cfg(test)]
+    pub(crate) fn nav_state_for_test(&self) -> (bool, bool, bool, Option<String>) {
+        (
+            self.history.can_go_back(),
+            self.history.can_go_forward(),
+            self.history
+                .current()
+                .map(|d| d.parent().is_some())
+                .unwrap_or(false),
+            self.error.clone(),
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn begin_path_edit_for_test(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.begin_path_edit(w, cx)
+    }
+    #[cfg(test)]
+    pub(crate) fn submit_path_bar_for_test(
+        &mut self,
+        value: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_path_bar(value, w, cx)
+    }
+    /// Whether hidden (dot-prefixed) files are currently shown.
+    pub fn shows_hidden(&self) -> bool {
+        self.hidden
+    }
+    /// Live footer counts for the active directory: total visible items and
+    /// visible dot-prefixed hidden entries. Derived from the current rows
+    /// with zero extra filesystem reads.
+    pub fn directory_counts(&self) -> (usize, usize) {
+        listing::directory_counts(&self.rows)
     }
     pub fn add_root(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !path.is_dir() {
             return;
         }
-        if !self.roots.contains(&path) {
+        // Adding a workspace root is an intentional folder visit (#314).
+        self.record_visited(&path, cx);
+        if !self
+            .roots
+            .iter()
+            .any(|r| r.canonicalize().ok().as_deref() == Some(path.as_path()))
+        {
             self.roots.push(path.clone());
             cx.emit(FileEvent::Changed)
         }
@@ -271,7 +700,13 @@ impl Files {
         let epoch = self.git_epoch;
         // A directory tab browses one directory and holds no roots; the
         // browsed directory resolves the same badges so both surfaces agree.
-        let roots: Vec<PathBuf> = self.dir.iter().chain(&self.roots).cloned().collect();
+        let roots: Vec<PathBuf> = self
+            .history
+            .current()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .chain(self.roots.iter().cloned())
+            .collect();
         let work = cx
             .background_executor()
             .spawn(async move { git_status::badges_for_roots(&roots) });
@@ -295,12 +730,12 @@ impl Files {
         .detach();
     }
     pub fn reveal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.dir.is_some() {
+        if self.history.current().is_some() {
             self.navigate(containing(&path), cx)
         } else if let Some(root) = self
             .roots
             .iter()
-            .chain(&self.pins)
+            .chain(self.favorites.paths())
             .find(|p| path.starts_with(p))
         {
             for p in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
@@ -318,9 +753,18 @@ impl Files {
             if let Ok(mut cache) = self.cache.lock() {
                 cache.clear();
             }
+            // #268: counts are keyed by hidden mode; a flip drops them all.
+            if let Ok(mut counts) = self.folder_counts.lock() {
+                counts.clear();
+            }
         }
         self.selected = Some(path);
-        self.refresh(cx)
+        // #276: a reveal centers on the revealed selection instead of the
+        // navigation scroll-to-top reset `navigate` marked.
+        self.refresh_with(
+            omni_core::scan_generation::ScrollIntent::CenterSelection,
+            cx,
+        )
     }
     /// Progressively populate directory-tab folder sizes on the background
     /// executor so listings render immediately while sizes arrive per row.
@@ -343,7 +787,9 @@ impl Files {
             cx.spawn(async move |weak, cx| {
                 let Some(size) = work.await else { return };
                 let _ = weak.update(cx, |this, cx| {
-                    if this.dir.is_some() && apply_folder_size(&mut this.rows, &folder, size) {
+                    if this.history.current().is_some()
+                        && apply_folder_size(&mut this.rows, &folder, size)
+                    {
                         cx.notify();
                     }
                 });
@@ -352,17 +798,88 @@ impl Files {
         }
     }
 
+    /// Progressively populate folder item-count badges (#268) for every
+    /// selectable folder row still missing one — collapsed sidebar tree
+    /// folders, roots, favorites, and directory-tab subfolder rows — on the
+    /// background executor through the bounded cache, so listings render
+    /// immediately while counts arrive per row. A completed count is applied
+    /// only when the hidden-files mode still matches the request and a
+    /// matching folder row still exists; stale results are silently dropped.
+    fn fill_folder_counts(&mut self, cx: &mut Context<Self>) {
+        let hidden = self.hidden;
+        for folder in folders_needing_counts(&self.rows) {
+            let counts = self.folder_counts.clone();
+            let path = folder.clone();
+            let work = cx.background_executor().spawn(async move {
+                counts
+                    .lock()
+                    .ok()
+                    .and_then(|mut cache| cache.get_or_compute(&path, hidden, &FsCountSource))
+            });
+            cx.spawn(async move |weak, cx| {
+                let Some(count) = work.await else { return };
+                let _ = weak.update(cx, |this, cx| {
+                    // Stale hidden-mode result from a toggled request: drop.
+                    if this.hidden != hidden {
+                        return;
+                    }
+                    // apply_folder_count ignores file rows, missing rows,
+                    // headers and placeholders; `false` means the row is
+                    // gone, so the stale result is silently dropped.
+                    if apply_folder_count(&mut this.rows, &folder, count) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// #268: drop cached folder item counts for `paths` (both hidden modes)
+    /// wherever the ListingCache is invalidated, so watcher ticks, internal
+    /// file operations and toggles keep badges accurate.
+    fn invalidate_folder_counts<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
+        if let Ok(mut counts) = self.folder_counts.lock() {
+            for p in paths {
+                counts.invalidate(p);
+            }
+        }
+    }
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        // #276: ordinary refreshes (watcher, operations, toggles) leave any
+        // pending navigation scroll reset alone.
+        self.refresh_with(omni_core::scan_generation::ScrollIntent::Keep, cx)
+    }
+
+    /// #276: stamp a monotonic scan generation for this refresh and keep the
+    /// currently displayed rows visible while the listing loads in the
+    /// background. A superseded completion is discarded without mutating
+    /// rows, selection, or scroll state; the latest generation swaps rows
+    /// atomically and consumes the pending scroll intent exactly once.
+    fn refresh_with(
+        &mut self,
+        intent: omni_core::scan_generation::ScrollIntent,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::scan_generation::{ScanDecision, ScrollIntent as Intent};
         self.refresh_git_badges(cx);
         let roots = self.roots.clone();
-        let pins: Vec<PathBuf> = self
-            .pins
-            .iter()
-            .filter(|p| !roots.contains(p))
-            .cloned()
+        let favorites_expanded = self.favorites_expanded;
+        // Favorites render in their own section even when the same path is
+        // also a workspace root: both rows appear, each with its own identity.
+        let pins: Vec<PathBuf> = self.favorites.paths().to_vec();
+        let (dir, expanded, hidden) = (
+            self.history.current().map(Path::to_path_buf),
+            self.expanded.clone(),
+            self.hidden,
+        );
+        let roots_for_git: Vec<PathBuf> = self
+            .history
+            .current()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .chain(self.roots.iter().cloned())
             .collect();
-        let (dir, expanded, hidden) = (self.dir.clone(), self.expanded.clone(), self.hidden);
-        let roots_for_git: Vec<PathBuf> = self.dir.iter().chain(&self.roots).cloned().collect();
         let cache = self.cache.clone();
         let load = cx.background_executor().spawn(async move {
             let list = match cache.lock() {
@@ -371,19 +888,34 @@ impl Files {
                     &pins,
                     dir.as_deref(),
                     &expanded,
+                    favorites_expanded,
                     hidden,
                     &FsDirSource,
                 ),
-                Err(_) => Listing::load(roots.clone(), pins, dir, expanded, hidden),
+                Err(_) => Listing::load(
+                    roots.clone(),
+                    pins,
+                    dir,
+                    expanded,
+                    favorites_expanded,
+                    hidden,
+                ),
             };
             // Index and HEAD changes (staging, commits, checkouts, branch
             // switches) re-token badges even when no browsed file moved.
             let git_watch = git_status::watch_paths_for_roots(&roots_for_git);
             (list, git_watch)
         });
+        let generation = self.scan_coord.begin(intent);
         self.scan = Some(cx.spawn(async move |weak, cx| {
             let (list, git_watch) = load.await;
             let _ = weak.update(cx, |this, cx| {
+                // #276: an out-of-order completion from an older generation
+                // is silently discarded — rows, selection and scroll stay.
+                let intent = match this.scan_coord.complete(generation) {
+                    ScanDecision::Discard => return,
+                    ScanDecision::Apply(applied) => applied,
+                };
                 if let Some(w) = &mut this.watcher {
                     for p in this.watched.difference(&list.watched) {
                         let _ = w.unwatch(p);
@@ -403,13 +935,36 @@ impl Files {
                     this.error = list.error
                 }
                 this.rows = list.rows;
-                if this.dir.is_some() {
+                if this.history.current().is_some() {
                     this.fill_folder_sizes(cx);
                 }
-                if let Some(i) = this.index() {
-                    this.scroll.scroll_to_item(i, ScrollStrategy::Center)
-                } else {
-                    this.selected = None
+                // #268: both surfaces background-fill item-count badges —
+                // the sidebar's collapsed folders, roots and favorites have
+                // no synchronous count at all.
+                this.fill_folder_counts(cx);
+                // #327/#329: prune vanished paths on both surfaces — the
+                // directory tab on every refresh, the sidebar tree on folder
+                // collapse, the hidden-file toggle and external deletion.
+                // Still-present selections stay; a vanished anchor or
+                // primary is repaired onto a survivor by the model.
+                let present = listing::selectable_paths(&this.rows);
+                this.selection.retain_present(&present);
+                if this.history.current().is_some() || !this.selection.is_empty() {
+                    this.selected = this.selection.primary().map(Path::to_path_buf);
+                }
+                // #276: apply the completion's scroll intent — a navigation
+                // resets to the top of the swapped listing; a reveal centers
+                // on the revealed selection; an ordinary refresh keeps the
+                // position unless a selected row needs centering.
+                match intent {
+                    Intent::Top => this.scroll.scroll_to_item(0, ScrollStrategy::Top),
+                    Intent::CenterSelection | Intent::Keep => {
+                        if let Some(i) = this.index() {
+                            this.scroll.scroll_to_item(i, ScrollStrategy::Center)
+                        } else if intent == Intent::Keep {
+                            this.selected = None
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -418,19 +973,166 @@ impl Files {
     }
     fn index(&self) -> Option<usize> {
         let p = self.selected.as_ref()?;
-        self.rows.iter().position(|r| &r.path == p)
+        // Section-aware identity: prefer the row in the selected band, then
+        // any row with the same path.
+        self.rows
+            .iter()
+            .position(|r| &r.path == p && r.section == self.selected_section)
+            .or_else(|| self.rows.iter().position(|r| &r.path == p))
+    }
+
+    /// Row index of `path` in the current listing (top = 0), if visible.
+    pub fn row_position(&self, path: &Path) -> Option<usize> {
+        self.rows.iter().position(|r| r.path == path)
+    }
+    /// Select a listing row's path, recording its section so duplicate paths
+    /// across the Favorites and workspace sections keep distinct selections.
+    pub fn select(&mut self, path: &Path, section: RowSection, cx: &mut Context<Self>) {
+        // #327/#329: a plain click replaces the multi-selection (directory
+        // tabs and the sidebar tree) and re-anchors it; the primary mirrors
+        // into `selected`.
+        let selectable = listing::selectable_paths(&self.rows);
+        self.selection.select_single(path, &selectable);
+        self.selected = Some(path.to_owned());
+        self.selected_section = section;
+        cx.emit(FileEvent::Selected);
+    }
+
+    /// #327/#329: current multi-selection in visual order (directory tabs
+    /// and the sidebar tree).
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        let selectable = listing::selectable_paths(&self.rows);
+        self.selection.ordered_selected(&selectable)
+    }
+
+    /// #333 windowed-test seam: replace the multi-selection with `paths`.
+    #[cfg(test)]
+    pub(crate) fn select_paths_for_test(&mut self, paths: &[PathBuf]) {
+        let selectable = listing::selectable_paths(&self.rows);
+        self.selection.clear();
+        for p in paths {
+            self.selection.toggle(p, &selectable);
+        }
+        self.selected = self.selection.primary().map(Path::to_path_buf);
+    }
+
+    /// #297 directory-tab footer seam: takes a slice of selected paths (as
+    /// produced by [`Self::selected_paths`]) so multi-select plugs in
+    /// unchanged, and projects it onto the footer's `(count, sole-selected
+    /// details)` pair. Details come from the rendered listing rows — no
+    /// filesystem reads — so the Size/Kind footer segments surface even when
+    /// the columns are width-gated away. `size` is `None` while a folder's
+    /// background sizing is still in flight and flips to the formatted label
+    /// (including the over-budget em dash) once computed.
+    pub fn selection_footer(
+        &self,
+        selected: &[PathBuf],
+    ) -> (usize, Option<omni_core::tab_footer::SelectedItemSummary>) {
+        // Count only paths that are visible entry rows: a stale selection
+        // (trashed, moved out, or hidden out of the listing) never counts.
+        let visible: Vec<&PathBuf> = selected
+            .iter()
+            .filter(|p| {
+                self.rows
+                    .iter()
+                    .any(|r| r.section == RowSection::Entry && &r.path == *p)
+            })
+            .collect();
+        let count = visible.len();
+        let item = if count == 1 {
+            self.selected_item_summary(visible[0])
+        } else {
+            None
+        };
+        (count, item)
+    }
+
+    /// Footer details for one selected entry, resolved against the visible
+    /// listing rows in the entry band.
+    fn selected_item_summary(
+        &self,
+        path: &Path,
+    ) -> Option<omni_core::tab_footer::SelectedItemSummary> {
+        use omni_core::tab_footer::SelectedItemSummary;
+        let row = self
+            .rows
+            .iter()
+            .find(|r| r.section == RowSection::Entry && r.path == path)?;
+        let name = row
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let size = (!row.size.trim().is_empty()).then(|| row.size.clone());
+        let kind = (!row.kind.trim().is_empty()).then(|| row.kind.clone());
+        Some(SelectedItemSummary { name, size, kind })
+    }
+
+    /// Collapse or expand the Favorites group header. Zero directory reads:
+    /// no expansion-set or cache entry changes, only the flag and a re-render.
+    pub fn toggle_favorites_group(&mut self, cx: &mut Context<Self>) {
+        self.favorites_expanded = !self.favorites_expanded;
+        let mut state = load_explorer_state(&explorer_state_file());
+        state.favorites_expanded = self.favorites_expanded;
+        if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
+            self.error = Some(e.to_string());
+        }
+        self.refresh(cx)
+    }
+
+    /// Record a user-visited folder as `last_folder` and persist atomically
+    /// (#314). Only directory visits change the store; a no-op visit writes
+    /// nothing. Lives outside per-window session records, so closing a clean
+    /// window never erases it.
+    fn record_visited(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let mut state = load_explorer_state(&explorer_state_file());
+        if record_visit(&mut state, path) {
+            if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
+                self.error = Some(e.to_string());
+            }
+        }
+    }
+    /// Rewrite the persisted `last_folder` across an internal move or rename
+    /// (#314): exact matches and descendants under a moved ancestor re-anchor
+    /// to the new path, saved atomically in one write.
+    fn rewrite_visited_move(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        let mut state = load_explorer_state(&explorer_state_file());
+        if rewrite_moved_folder(&mut state, from, to) {
+            if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
+                self.error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Toggle favorite membership for `path` and persist atomically.
+    pub fn toggle_favorite(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.favorites.toggle(path);
+        self.save_favorites(cx)
+    }
+
+    /// Favorite-to-favorite drag reorder, persisted atomically.
+    pub fn reorder_favorites(&mut self, source: &Path, dest: &Path, cx: &mut Context<Self>) {
+        self.favorites.reorder(source, dest);
+        self.save_favorites(cx)
+    }
+    /// Rewrite every favorite under `from` to live under `to` after an
+    /// internal rename or move (#271) — a renamed favorite, or any favorite
+    /// inside a moved ancestor, keeps pointing at the real path. Persists
+    /// atomically in one write; a rewrite that changed nothing saves nothing.
+    fn rewrite_favorites_move(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        let before = self.favorites.paths().to_vec();
+        self.favorites.rename_prefix(from, to);
+        if self.favorites.paths() != before.as_slice() {
+            self.save_favorites(cx);
+        }
     }
     pub(super) fn navigate(&mut self, p: PathBuf, cx: &mut Context<Self>) {
         if !p.is_dir() {
             cx.emit(FileEvent::Open(p, false));
             return;
         }
-        if let Some(prev) = self.dir.replace(p.clone())
-            && prev != p
-        {
-            self.back.push(prev);
-            self.forward.clear()
-        }
+        // Same-path navigation is a no-op in the history model (#278).
+        self.history.visit(p.clone());
         // Drilling into a subfolder inside this tab is a user-initiated
         // open of the new folder; the shell records it. The tree-click
         // path already records before calling navigate — the duplicate is
@@ -439,22 +1141,44 @@ impl Files {
         self.reset(cx)
     }
     fn reset(&mut self, cx: &mut Context<Self>) {
+        // Every entry into a directory tab here — drill-in, path entry, Up,
+        // Back/Forward (#314) — is a user visit of the current folder.
+        if let Some(dir) = self.history.current().map(Path::to_path_buf) {
+            self.record_visited(&dir, cx);
+        }
+        // #276: navigation keeps the current rows visible and the scroll
+        // handle intact while the replacement listing loads; the pending
+        // scroll-to-top reset applies when the listing lands.
         self.selected = None;
-        self.rows.clear();
-        self.scroll = UniformListScrollHandle::new();
-        self.refresh(cx);
+        self.selection.clear();
+        self.marquee = None;
+        self.refresh_with(omni_core::scan_generation::ScrollIntent::Top, cx);
         cx.emit(FileEvent::Changed)
     }
-    fn save_pins(&mut self, cx: &mut Context<Self>) {
-        let p = pins_file();
-        if let Err(e) = std::fs::create_dir_all(p.parent().unwrap())
-            .and_then(|_| std::fs::write(p, serde_json::to_vec(&self.pins)?))
-        {
+    fn save_favorites(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.favorites.save(&pins_file()) {
             self.error = Some(e.to_string())
         }
+        // #272: announce the new list so sibling surfaces and other windows
+        // synchronize; receivers never write the store themselves.
+        cx.emit(FileEvent::FavoritesChanged(self.favorites.paths().to_vec()));
         self.refresh(cx)
     }
-    fn run(&mut self, op: Operation, undo: bool, cx: &mut Context<Self>) {
+    /// Apply a favorites list received from a sibling surface or another
+    /// window (#272): replace in memory and re-render, never writing the
+    /// store. A list identical to the current one is a no-op, so echoes and
+    /// redundant applications cost nothing.
+    pub(crate) fn apply_favorites(&mut self, favorites: &[PathBuf], cx: &mut Context<Self>) {
+        if self.favorites.paths() == favorites {
+            return;
+        }
+        self.favorites = Favorites::from_paths(favorites.to_vec());
+        self.refresh(cx)
+    }
+    /// Run `op` asynchronously. `undo_id` names the undo entry to drop on
+    /// success (an explicit undo); `None` pushes the inverse as a new
+    /// undoable entry instead.
+    fn run(&mut self, op: Operation, undo_id: Option<u64>, cx: &mut Context<Self>) {
         if self.busy {
             self.error = Some("Another file operation is in progress".into());
             cx.notify();
@@ -478,63 +1202,24 @@ impl Files {
                         }
                     }
                     Ok(inverse) => {
-                        if undo {
-                            this.undo.pop();
+                        if let Some(id) = undo_id {
+                            this.undo.retain(|(entry_id, _)| *entry_id != id);
                         } else if let Some(u) = inverse {
-                            this.undo.push(u)
+                            this.undo.push((next_undo_id(), u));
                         }
-                        match op {
-                            Operation::Move(a, b) => {
-                                if let Ok(mut cache) = this.cache.lock() {
-                                    cache.invalidate_under(&a);
-                                    if let Some(parent) = a.parent() {
-                                        cache.invalidate(parent);
-                                    }
-                                    if let Some(parent) = b.parent() {
-                                        cache.invalidate(parent);
-                                    }
-                                }
-                                CLIP.with_borrow_mut(|c| {
-                                    if c.as_ref() == Some(&(a.clone(), true)) {
-                                        *c = None
-                                    }
-                                });
-                                for p in this
-                                    .roots
-                                    .iter_mut()
-                                    .chain(&mut this.pins)
-                                    .chain(&mut this.dir)
-                                {
-                                    if let Ok(suffix) = p.strip_prefix(&a) {
-                                        *p = b.join(suffix)
-                                    }
-                                }
-                                if this.expanded.remove(&a) {
-                                    this.expanded.insert(b.clone());
-                                }
-                                this.selected = Some(b.clone());
-                                cx.emit(FileEvent::Renamed(a, b));
-                            }
-                            Operation::Create(p, _) | Operation::Copy(_, p) => {
-                                if let Ok(mut cache) = this.cache.lock()
-                                    && let Some(parent) = p.parent()
-                                {
-                                    cache.invalidate(parent);
-                                }
-                                if let Some(parent) = p.parent() {
-                                    this.expanded.insert(parent.to_owned());
-                                }
-                                this.selected = Some(p)
-                            }
-                            Operation::Trash(p) => {
-                                if let Ok(mut cache) = this.cache.lock() {
-                                    cache.invalidate_under(&p);
-                                    if let Some(parent) = p.parent() {
-                                        cache.invalidate(parent);
-                                    }
-                                }
-                                this.selected = None
-                            }
+                        let (selection, trashed) = this.apply_op_effects(&op, cx);
+                        if let Operation::Trash(p) = &op {
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let undo_id = this.undo.last().map(|(id, _)| *id).unwrap_or(0);
+                            cx.emit(FileEvent::Trashed { name, undo_id });
+                        }
+                        match selection {
+                            Some(sel) => this.selected = Some(sel),
+                            None if trashed => this.selected = None,
+                            None => {}
                         }
                         cx.emit(FileEvent::Changed);
                         this.refresh(cx)
@@ -545,6 +1230,747 @@ impl Files {
         })
         .detach();
         cx.notify()
+    }
+    /// Post-success state effects shared by single operations (`run`) and
+    /// batch runs (`run_batch`) (#333): invalidate the touched ListingCache
+    /// entries, clear a consumed Cut clipboard entry, rewrite pins, roots,
+    /// navigation history and the expansion set across moves. Returns the
+    /// selection candidate (a move or copy target) and whether the
+    /// operation trashed an item; event emission stays with the callers.
+    fn apply_op_effects(
+        &mut self,
+        op: &Operation,
+        cx: &mut Context<Self>,
+    ) -> (Option<PathBuf>, bool) {
+        match op {
+            Operation::Move(a, b) => {
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.invalidate_under(a);
+                    if let Some(parent) = a.parent() {
+                        cache.invalidate(parent);
+                    }
+                    if let Some(parent) = b.parent() {
+                        cache.invalidate(parent);
+                    }
+                }
+                self.invalidate_folder_counts(
+                    [a.as_path()]
+                        .into_iter()
+                        .chain(a.parent())
+                        .chain(b.parent()),
+                );
+                CLIP.with_borrow_mut(|c| {
+                    if let Some((paths, true)) = c.as_mut()
+                        && let Some(pos) = paths.iter().position(|p| p == a)
+                    {
+                        paths.remove(pos);
+                        if paths.is_empty() {
+                            *c = None;
+                        }
+                    }
+                });
+                // Rewrite favorited paths across the internal rename or move
+                // (#271) and persist atomically, so internal operations never
+                // leave stale pins.
+                self.rewrite_favorites_move(a, b, cx);
+                // Keep the multi-selection pointed at the moved path so a
+                // rename of the selected item never drops the footer's
+                // selection details (the refresh's retain_present would
+                // otherwise prune the old path).
+                self.selection.rename_prefix(a, b);
+                self.selected = self.selection.primary().map(Path::to_path_buf);
+                for p in self.roots.iter_mut() {
+                    if let Ok(suffix) = p.strip_prefix(a) {
+                        *p = b.join(suffix)
+                    }
+                }
+                // Rewrite navigation history so back/forward and current
+                // keep pointing at real paths.
+                self.history.rename_prefix(a, b);
+                // Keep the persisted last folder pointing at a real path
+                // across internal moves (#314).
+                self.rewrite_visited_move(a, b, cx);
+                if self.expanded.remove(a) {
+                    self.expanded.insert(b.clone());
+                }
+                cx.emit(FileEvent::Renamed(a.clone(), b.clone()));
+                (Some(b.clone()), false)
+            }
+            Operation::Create(p, _) | Operation::Copy(_, p) => {
+                if let Ok(mut cache) = self.cache.lock()
+                    && let Some(parent) = p.parent()
+                {
+                    cache.invalidate(parent);
+                }
+                self.invalidate_folder_counts(p.parent().into_iter());
+                if let Some(parent) = p.parent() {
+                    self.expanded.insert(parent.to_owned());
+                }
+                (Some(p.clone()), false)
+            }
+            Operation::Trash(p) => {
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.invalidate_under(p);
+                    if let Some(parent) = p.parent() {
+                        cache.invalidate(parent);
+                    }
+                }
+                self.invalidate_folder_counts([p.as_path()].into_iter().chain(p.parent()));
+                (None, true)
+            }
+            Operation::Batch(_) => (None, false),
+        }
+    }
+    /// #333: execute per-item operations in order as one compound undoable
+    /// Explorer operation on the background executor. Successful inverses
+    /// collect in reverse into a single Undo entry; ListingCache entries for
+    /// every touched path invalidate; roots, pins, history and expansion
+    /// update on moves; partial failures surface in one error without
+    /// losing undoability for the completed steps.
+    fn run_batch(&mut self, ops: Vec<Operation>, cx: &mut Context<Self>) {
+        if ops.is_empty() {
+            return;
+        }
+        if self.busy {
+            self.error = Some("Another file operation is in progress".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        let total = ops.len();
+        let work = cx
+            .background_executor()
+            .spawn(async move { operations::run_batch(ops) });
+        cx.spawn(async move |weak, cx| {
+            let mut outcome = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.busy = false;
+                if outcome.succeeded.is_empty() {
+                    if let Some((_, e)) = outcome.failures.first() {
+                        this.error = Some(e.to_string());
+                    }
+                    cx.notify();
+                    return;
+                }
+                if !outcome.inverses.is_empty() {
+                    let entry = (
+                        next_undo_id(),
+                        operations::Undo::compound(std::mem::take(&mut outcome.inverses)),
+                    );
+                    this.undo.push(entry);
+                }
+                let mut selection = None;
+                let mut trashed = 0usize;
+                let mut trashed_name = None;
+                for op in &outcome.succeeded {
+                    let (sel, was_trash) = this.apply_op_effects(op, cx);
+                    if was_trash {
+                        trashed += 1;
+                        if let Operation::Trash(p) = op {
+                            trashed_name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                        }
+                    }
+                    selection = sel.or(selection);
+                }
+                if trashed > 0 {
+                    let name = if trashed == 1 {
+                        trashed_name.unwrap_or_default()
+                    } else {
+                        format!("{trashed} items")
+                    };
+                    let undo_id = this.undo.last().map(|(id, _)| *id).unwrap_or(0);
+                    cx.emit(FileEvent::Trashed { name, undo_id });
+                    this.selected = None;
+                } else if let Some(sel) = selection {
+                    this.selected = Some(sel);
+                }
+                if !outcome.failures.is_empty() {
+                    this.error = Some(format!(
+                        "{} of {} items failed",
+                        outcome.failures.len(),
+                        total
+                    ));
+                }
+                cx.emit(FileEvent::Changed);
+                this.refresh(cx);
+                cx.notify()
+            });
+        })
+        .detach();
+        cx.notify()
+    }
+    /// #333: Duplicate every selected item in visual order as one undoable
+    /// operation. A selected ancestor folder subsumes its selected
+    /// descendants first; same-stem items get distinct copy names.
+    pub fn duplicate_many(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        // Workspace roots cannot be duplicated: skip them instead of
+        // failing the whole batch.
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| !self.roots.contains(p))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let paths = operations::prune_descendants(&paths);
+        match operations::duplicate_batch(&paths) {
+            Ok(ops) => self.run_batch(ops, cx),
+            Err(e) => {
+                self.error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+    /// #333: transfer the whole selection into `folder` as one undoable
+    /// operation (Cut/Paste move, Copy/Paste duplicates). Every source goes
+    /// through the pure drop seam (#295) before any filesystem work; any
+    /// rejection aborts the whole batch with an error toast.
+    pub fn transfer_many(
+        &mut self,
+        sources: Vec<PathBuf>,
+        folder: PathBuf,
+        cut: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let sources = operations::prune_descendants(&sources);
+        let mut ops = Vec::new();
+        for source in sources {
+            let mut cut = cut;
+            match operations::validate_drop(&source, &folder, &self.roots, false, false, cut, false)
+            {
+                operations::DropDecision::Reject(reason) => {
+                    cx.emit(FileEvent::Error(reason.to_string()));
+                    cx.notify();
+                    return;
+                }
+                operations::DropDecision::Reorder | operations::DropDecision::Copy => cut = false,
+                operations::DropDecision::Move => {}
+            }
+            let Some(file) = source.file_name() else {
+                continue;
+            };
+            let to = folder.join(file);
+            if cut && source == to {
+                continue;
+            }
+            ops.push(if cut {
+                Operation::Move(source, to)
+            } else {
+                Operation::Copy(source, to)
+            });
+        }
+        self.run_batch(ops, cx)
+    }
+    /// #333: Move to Trash across the whole selection as one undoable
+    /// operation; a selected ancestor folder subsumes its selected
+    /// descendants. Protected roots (registered workspace roots and $HOME)
+    /// stay blocked: a batch naming one surfaces the rejection without
+    /// trashing anything.
+    pub fn trash_many(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let protected: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| self.roots.contains(p) || **p == home())
+            .cloned()
+            .collect();
+        if !protected.is_empty() {
+            self.error = Some("Can't move a registered root folder".into());
+            cx.notify();
+            return;
+        }
+        let paths = operations::prune_descendants(&paths);
+        let ops = paths.into_iter().map(Operation::Trash).collect();
+        self.run_batch(ops, cx)
+    }
+    /// Reveal the in-place path bar (#275): pre-fill and fully select the
+    /// current directory path. Only meaningful on a directory tab.
+    /// The active root the sidebar's breadcrumb shows (#277): pure model in
+    /// `omni_core::path_bar`, home injected here.
+    pub(super) fn sidebar_active_root(&self) -> PathBuf {
+        omni_core::path_bar::active_root(self.selected.as_deref(), &self.roots, &home())
+    }
+    /// Reveal the in-place path bar (#275, #277): pre-fill and fully select
+    /// the current directory path on a tab, or the sidebar's active root.
+    pub(super) fn begin_path_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let dir = match self.history.current().map(Path::to_path_buf) {
+            Some(dir) => dir,
+            None => self.sidebar_active_root(),
+        };
+        self.error = None;
+        self.path_edit = Some(omni_core::path_bar::PathBarEdit::new());
+        let value = dir.display().to_string();
+        self.path_input.update(cx, |input, cx| {
+            input.set_value(value, w, cx);
+            input.focus(w, cx);
+        });
+        // Pre-filled and fully selected: the input context owns ⌘A, deferred
+        // so the dispatch never draws re-entrantly. The focus may have moved
+        // on by the time the deferred keystroke runs; select only if the
+        // path input still holds it.
+        if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+            let path_input = self.path_input.read(cx).focus_handle(cx);
+            w.defer(cx, move |w, cx| {
+                if path_input.is_focused(w) {
+                    w.dispatch_keystroke(select_all, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// Escape or blur: discard the draft and any inline error, restore the
+    /// unfocused breadcrumb, and hand keyboard focus back to the file list.
+    fn cancel_path_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.path_edit.take().is_some() {
+            self.path_input
+                .update(cx, |input, cx| input.unselect(w, cx));
+            w.focus(&self.focus);
+            cx.notify();
+        }
+    }
+
+    /// Open the `+` creation menu (#274): highlight the `+` button, capture
+    /// the live trigger bounds, and present the three-item descriptor
+    /// anchored directly beneath `+`. Selecting an item or dismissing the
+    /// menu (outside click, Escape) clears the highlight immediately, so
+    /// the control never appears stuck. Menu-open state is ephemeral.
+    pub(crate) fn open_creation_menu(
+        &mut self,
+        trigger: omni_core::pane_menu::TriggerRect,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.creation_menu.open();
+        cx.notify();
+        let descriptor = build_creation_menu();
+        #[cfg(target_os = "macos")]
+        {
+            cx.spawn_in(w, async move |weak, cx| {
+                // Yield once so the highlighted `+` frame paints before the
+                // nested AppKit tracking loop blocks the main thread.
+                Timer::after(std::time::Duration::from_millis(1)).await;
+                let _ = cx.update(|window, cx| {
+                    let clear = |cx: &mut gpui::App| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.creation_menu.close();
+                            cx.notify();
+                        });
+                    };
+                    let Some(ns_view) = crate::ui::native_window_view(window) else {
+                        clear(cx);
+                        return;
+                    };
+                    let Some(window_ns) = ns_view.window() else {
+                        clear(cx);
+                        return;
+                    };
+                    let selected =
+                        crate::native_menu::show_native_menu(&descriptor, trigger, &window_ns);
+                    let action = selected.and_then(|selection| match selection {
+                        crate::native_menu::MenuSelection::Item(ix) => {
+                            descriptor.items().nth(ix).map(|item| item.command)
+                        }
+                        crate::native_menu::MenuSelection::SubItem { .. } => None,
+                    });
+                    let _ = weak.update(cx, |this, cx| {
+                        this.creation_menu.close();
+                        cx.notify();
+                        if let Some(action) = action {
+                            this.run_creation_action(action, window, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Guarded GPUI popup fallback: anchor beneath the captured `+`
+            // bounds and clear the highlight when the menu dismisses.
+            let at = Point::new(
+                px(trigger.x as f32),
+                px((trigger.y + trigger.height) as f32),
+            );
+            let weak = cx.weak_entity();
+            let builder = move |mut menu: PopupMenu, _, _| {
+                for item in descriptor.items() {
+                    let action = item.command;
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(item.label.clone()).on_click(
+                        move |_, w, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.creation_menu.close();
+                                cx.notify();
+                                this.run_creation_action(action, w, cx);
+                            });
+                        },
+                    ));
+                }
+                menu
+            };
+            let menu = PopupMenu::build(w, cx, builder);
+            self.ctrl_menu_dismiss = Some(cx.subscribe(&menu, {
+                move |this, _, _: &DismissEvent, cx| {
+                    this.ctrl_menu = None;
+                    this.ctrl_menu_dismiss = None;
+                    this.creation_menu.close();
+                    cx.notify();
+                }
+            }));
+            self.ctrl_menu = Some((at, menu));
+            cx.notify();
+        }
+    }
+
+    /// Whether the `+` creation menu is currently open (#274): drives the
+    /// button's active highlight styling.
+    pub(crate) fn creation_menu_open(&self) -> bool {
+        self.creation_menu.is_open()
+    }
+
+    /// A left press landed on an enabled back/forward arrow (#283): start a
+    /// hold in the #281 gesture machine and arm the 350 ms expiry timer. The
+    /// generation token guards the timer so a stale firing can't open a
+    /// menu for a replaced or cancelled hold.
+    pub(crate) fn nav_press(
+        &mut self,
+        arrow: NavArrow,
+        trigger: omni_core::pane_menu::TriggerRect,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.nav_clock += 1;
+        let now = self.nav_clock;
+        self.nav_gesture.press(arrow, true, now);
+        let generation = self.nav_gesture.active_generation();
+        cx.spawn_in(w, async move |weak, cx| {
+            Timer::after(std::time::Duration::from_millis(
+                omni_core::nav_gesture::HOLD_THRESHOLD_MS,
+            ))
+            .await;
+            let _ = cx.update(|w, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.nav_gesture.active_generation() != generation {
+                        return;
+                    }
+                    this.nav_clock = now + omni_core::nav_gesture::HOLD_THRESHOLD_MS;
+                    if let NavGestureAction::OpenHistoryMenu { arrow, .. } =
+                        this.nav_gesture.expire(this.nav_clock)
+                    {
+                        this.open_history_menu(arrow, trigger, w, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// The pressed left button came back up over the arrow (#283): an
+    /// unexpired hold is a single step through the ordinary Back/Forward
+    /// command; a menu-consumed hold is inert.
+    pub(crate) fn nav_release(&mut self, arrow: NavArrow, w: &mut Window, cx: &mut Context<Self>) {
+        self.nav_clock += 1;
+        if let NavGestureAction::Step { arrow, .. } = self.nav_gesture.release(self.nav_clock) {
+            let current = self
+                .history
+                .current()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(home);
+            let cmd = match arrow {
+                NavArrow::Back => Command::Back,
+                NavArrow::Forward => Command::Forward,
+            };
+            self.command(cmd, current, w, cx);
+        }
+    }
+
+    /// Open one arrow's history stack menu (#283): entries from the #280
+    /// pure builder, each jumping via the guarded multi-step jump. Opening
+    /// cancels the opposite arrow's pending hold; a dismissal (Escape,
+    /// outside click) leaves the folder and both stacks untouched because
+    /// the descriptor dispatches only on selection.
+    pub(crate) fn open_history_menu(
+        &mut self,
+        arrow: NavArrow,
+        trigger: omni_core::pane_menu::TriggerRect,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.nav_gesture.menu_opened(arrow);
+        let entries = match arrow {
+            NavArrow::Back => back_menu(&self.history),
+            NavArrow::Forward => forward_menu(&self.history),
+        };
+        if entries.is_empty() {
+            cx.notify();
+            return;
+        }
+        let descriptor = omni_core::pane_menu::MenuDescriptor::new(
+            entries
+                .into_iter()
+                .map(|entry| {
+                    omni_core::pane_menu::MenuEntry::Item(omni_core::pane_menu::MenuItem::pane(
+                        entry.label,
+                        None,
+                        (arrow, entry.offset),
+                    ))
+                })
+                .collect(),
+        );
+        #[cfg(target_os = "macos")]
+        {
+            cx.spawn_in(w, async move |weak, cx| {
+                // Yield once so the nested AppKit tracking loop never starts
+                // re-entrantly inside the press dispatch (same as #274).
+                Timer::after(std::time::Duration::from_millis(1)).await;
+                let _ = cx.update(|window, cx| {
+                    let Some(ns_view) = crate::ui::native_window_view(window) else {
+                        return;
+                    };
+                    let Some(window_ns) = ns_view.window() else {
+                        return;
+                    };
+                    let selected =
+                        crate::native_menu::show_native_menu(&descriptor, trigger, &window_ns);
+                    let jump = selected.and_then(|selection| match selection {
+                        crate::native_menu::MenuSelection::Item(ix) => {
+                            descriptor.items().nth(ix).map(|item| item.command)
+                        }
+                        crate::native_menu::MenuSelection::SubItem { .. } => None,
+                    });
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some((arrow, offset)) = jump {
+                            this.jump_history(arrow, offset, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // #285: anchored controlled-popover fallback — identical entries
+            // and ordering from the same descriptor, anchored directly
+            // beneath the arrow's captured bounds. Same trigger set and the
+            // same jump dispatch; dismissal carries zero side effects
+            // because the popover only dispatches on selection.
+            let at = Point::new(
+                px(trigger.x as f32),
+                px((trigger.y + trigger.height) as f32),
+            );
+            let weak = cx.weak_entity();
+            let builder = move |mut menu: PopupMenu, _, _| {
+                for item in descriptor.items() {
+                    let (arrow, offset) = item.command;
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(item.label.clone()).on_click(
+                        move |_, _, cx| {
+                            let _ =
+                                weak.update(cx, |this, cx| this.jump_history(arrow, offset, cx));
+                        },
+                    ));
+                }
+                menu
+            };
+            let menu = PopupMenu::build(w, cx, builder);
+            self.ctrl_menu_dismiss = Some(cx.subscribe(&menu, {
+                move |this, _, _: &DismissEvent, cx| {
+                    this.ctrl_menu = None;
+                    this.ctrl_menu_dismiss = None;
+                    cx.notify();
+                }
+            }));
+            self.ctrl_menu = Some((at, menu));
+            cx.notify();
+        }
+    }
+
+    /// Execute a history-menu jump (#283): the guarded multi-step jump in
+    /// the shared model shifts the current folder plus every skipped
+    /// intermediate onto the opposite stack in chronological order. Unlike
+    /// `reset`, the landed folder is deliberately *not* recorded as a
+    /// workspace visit — a history jump revisits, it doesn't discover.
+    /// Title, listing, breadcrumb and footer all refresh because the shell
+    /// observes `FileEvent::Changed` and the listing reloads.
+    pub(crate) fn jump_history(&mut self, arrow: NavArrow, offset: usize, cx: &mut Context<Self>) {
+        let step = match arrow {
+            NavArrow::Back => self
+                .history
+                .guarded_jump_back(offset, |p: &Path| p.is_dir()),
+            NavArrow::Forward => self
+                .history
+                .guarded_jump_forward(offset, |p: &Path| p.is_dir()),
+        };
+        match step {
+            omni_core::dir_history::GuardedStep::Moved(_) => {
+                self.error = None;
+                self.selected = None;
+                self.selection.clear();
+                self.marquee = None;
+                self.refresh_with(omni_core::scan_generation::ScrollIntent::Top, cx);
+                cx.emit(FileEvent::Changed);
+            }
+            omni_core::dir_history::GuardedStep::Stale(p) => {
+                self.error = Some(format!("Folder no longer exists: {}", p.display()));
+            }
+            omni_core::dir_history::GuardedStep::Empty => {}
+        }
+        cx.notify();
+    }
+
+    /// Dispatch a `+` creation-menu choice (#274) against the shared
+    /// contextual target folder (selected file's parent, selected folder,
+    /// first active root, or home). New File and New Folder reuse the
+    /// existing inline creation flows untouched; Add Folder opens the
+    /// dedicated #273 dialog pre-filled and selected. The `Path` label
+    /// stays reserved for the separate path-navigation command.
+    pub(crate) fn run_creation_action(
+        &mut self,
+        action: CreationAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.selected.as_ref().map(|p| (p.as_path(), p.is_dir()));
+        let target = resolve_creation_target(selected, &self.roots, &home());
+        match action {
+            CreationAction::NewFile => self.command(Command::NewFile, target, w, cx),
+            CreationAction::NewFolder => self.command(Command::NewFolder, target, w, cx),
+            CreationAction::AddFolder => self.open_add_dialog(w, cx),
+        }
+    }
+
+    /// Open the Add Folder dialog card (#273): pre-fill the focused input
+    /// with the contextual folder (selected file's parent, selected folder,
+    /// first active root, or home), wholly selected so typing replaces the
+    /// initial value in one keystroke. Ephemeral; never persisted.
+    pub(crate) fn open_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        let selected = self.selected.as_ref().map(|p| (p.as_path(), p.is_dir()));
+        let initial = resolve_add_folder_target(selected, &self.roots, &home());
+        let initial = initial.display().to_string();
+        // Set the text before the dialog state exists so the Change
+        // subscriber cannot clear the initial full-selection flag.
+        self.add_input
+            .update(cx, |input, cx| input.set_value(initial.clone(), w, cx));
+        self.add_dialog = Some(AddFolderDialog::open(initial));
+        self.add_input.update(cx, |input, cx| input.focus(w, cx));
+        // Defer the select-all keystroke: dispatching inside this update
+        // would draw the window re-entrantly and double-lease the Root.
+        if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+            w.defer(cx, move |w, cx| {
+                w.dispatch_keystroke(select_all, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Escape or Cancel: close the dialog without touching roots, clear the
+    /// draft, and hand keyboard focus back to the Explorer.
+    pub(crate) fn cancel_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.add_dialog.take().is_some() {
+            self.add_input
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            self.add_input.update(cx, |input, cx| input.unselect(w, cx));
+            w.focus(&self.focus);
+            cx.notify();
+        }
+    }
+
+    /// Return or the Add button (#273). Pure classification lives in
+    /// `omni_core::add_folder`; a valid directory routes through the
+    /// existing root-addition transition (`add_root`: append + expand +
+    /// refresh + `Changed` for session persistence; duplicates expand and
+    /// refresh idempotently). Invalid input keeps the dialog open with the
+    /// user's text and an inline error beneath the field.
+    fn submit_add_dialog(&mut self, value: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.add_dialog.is_none() {
+            return;
+        }
+        let probe = |p: &Path| {
+            if p.is_dir() {
+                Some(omni_core::path_bar::PathKind::Dir)
+            } else if p.exists() {
+                Some(omni_core::path_bar::PathKind::File)
+            } else {
+                None
+            }
+        };
+        match submit_add_folder(value, &home(), &self.roots, probe) {
+            AddFolderSubmit::Invalid(msg) => {
+                if let Some(dialog) = self.add_dialog.as_mut() {
+                    dialog.fail(msg);
+                }
+                cx.notify();
+            }
+            AddFolderSubmit::Added(path) | AddFolderSubmit::Duplicate(path) => {
+                self.add_dialog = None;
+                self.add_input
+                    .update(cx, |input, cx| input.set_value("", w, cx));
+                self.add_root(path, cx);
+                w.focus(&self.focus);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Return on a path-bar submission (#275, #277). Pure classification
+    /// lives in `omni_core::path_bar`; this applies the outcome to the tab,
+    /// or to the sidebar tree via `reveal` (which adds the containing
+    /// folder as a root when the target lies outside existing roots).
+    fn submit_path_bar(&mut self, value: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let sidebar = self.history.current().is_none();
+        let current = match self.history.current().map(Path::to_path_buf) {
+            Some(dir) => dir,
+            None => self.sidebar_active_root(),
+        };
+        let Some(edit) = self.path_edit.as_mut() else {
+            return;
+        };
+        let home_dir = home();
+        let probe = |p: &Path| {
+            if p.is_dir() {
+                Some(omni_core::path_bar::PathKind::Dir)
+            } else if p.exists() {
+                Some(omni_core::path_bar::PathKind::File)
+            } else {
+                None
+            }
+        };
+        match omni_core::path_bar::submit_path_bar(value, &current, &home_dir, probe) {
+            omni_core::path_bar::PathSubmit::Invalid(msg) => {
+                // Keep the input open and focused; the draft stays untouched
+                // and the error shows inline in the theme's danger color.
+                edit.fail(msg);
+                cx.notify();
+            }
+            outcome => {
+                match outcome {
+                    omni_core::path_bar::PathSubmit::Navigate(target) => {
+                        if sidebar {
+                            self.reveal(target, cx)
+                        } else {
+                            self.navigate(target, cx)
+                        }
+                    }
+                    omni_core::path_bar::PathSubmit::Open(file) => {
+                        // #277: the sidebar reveals the item in the tree
+                        // (adding its containing folder as a root when it
+                        // lies outside existing roots) instead of opening.
+                        if sidebar {
+                            self.reveal(file, cx)
+                        } else {
+                            cx.emit(FileEvent::Open(file, false))
+                        }
+                    }
+                    // Same directory: exit cleanly, no duplicate history
+                    // entry and no redundant refresh.
+                    omni_core::path_bar::PathSubmit::Unchanged => {}
+                    omni_core::path_bar::PathSubmit::Invalid(_) => unreachable!(),
+                }
+                self.path_edit = None;
+                w.focus(&self.focus);
+                cx.notify();
+            }
+        }
     }
     fn submit(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
         use Command::*;
@@ -568,7 +1994,7 @@ impl Files {
                     if cmd == Add {
                         anyhow::ensure!(target.is_dir(), "Choose a folder");
                         self.add_root(target, cx)
-                    } else if self.dir.is_some() {
+                    } else if self.history.current().is_some() {
                         self.navigate(target, cx)
                     } else {
                         self.reveal(target, cx)
@@ -576,7 +2002,7 @@ impl Files {
                 }
                 NewFile | NewFolder => self.run(
                     Operation::Create(child(&p, &value)?, cmd == NewFolder),
-                    false,
+                    None,
                     cx,
                 ),
                 Rename => {
@@ -596,7 +2022,7 @@ impl Files {
                                     anyhow::bail!("{msg}");
                                 }
                             };
-                            self.run(Operation::Move(p.clone(), dest), false, cx);
+                            self.run(Operation::Move(p.clone(), dest), None, cx);
                         }
                     }
                 }
@@ -605,7 +2031,19 @@ impl Files {
                         target.is_absolute() && target.is_dir(),
                         "Enter a destination folder"
                     );
-                    self.transfer(p, target, true, cx)
+                    // #333: Move to Folder transfers the whole multi-selection
+                    // in visual order as one compound undoable operation; a
+                    // single item keeps the existing single-op path.
+                    let paths = if self.selection.contains(&p) && self.selection.len() > 1 {
+                        self.selected_paths()
+                    } else {
+                        Vec::new()
+                    };
+                    if paths.len() > 1 {
+                        self.transfer_many(paths, target, true, cx)
+                    } else {
+                        self.transfer(p, target, true, false, false, false, cx)
+                    }
                 }
                 _ => {}
             }
@@ -624,7 +2062,39 @@ impl Files {
         }
         cx.notify()
     }
-    fn transfer(&mut self, p: PathBuf, folder: PathBuf, cut: bool, cx: &mut Context<Self>) {
+    /// Move or copy `p` into `folder` after pure drop validation (#295).
+    /// Favorite flags and `alt` feed the copy-vs-move and reorder decisions;
+    /// rejects surface as error toasts without touching the filesystem.
+    fn transfer(
+        &mut self,
+        p: PathBuf,
+        folder: PathBuf,
+        mut cut: bool,
+        source_is_favorite: bool,
+        target_is_favorite: bool,
+        alt: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match operations::validate_drop(
+            &p,
+            &folder,
+            &self.roots,
+            source_is_favorite,
+            target_is_favorite,
+            cut && !alt,
+            alt,
+        ) {
+            operations::DropDecision::Reject(reason) => {
+                // Surface as a toast through the shared Error path instead of
+                // an inline banner so rejections read like other file reports.
+                cx.emit(FileEvent::Error(reason.to_string()));
+                cx.notify();
+                return;
+            }
+            operations::DropDecision::Reorder => return,
+            operations::DropDecision::Copy => cut = false,
+            operations::DropDecision::Move => {}
+        }
         let Some(file) = p.file_name() else { return };
         let to = folder.join(file);
         if cut && p == to {
@@ -636,7 +2106,7 @@ impl Files {
             } else {
                 Operation::Copy(p, to)
             },
-            false,
+            None,
             cx,
         )
     }

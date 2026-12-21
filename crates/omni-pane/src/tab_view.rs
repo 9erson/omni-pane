@@ -563,15 +563,24 @@ impl TabView {
             Self::JsonTree(view) => view.read(cx).summary(),
             Self::Large(view) => view.read(cx).summary(),
             Self::Directory(view) => {
-                let dir = view.read(cx).directory();
+                let files = view.read(cx);
+                let dir = files.directory();
                 let name = path
                     .or(dir.as_deref())
                     .and_then(|p| p.file_name())
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let (items, hidden) = files.directory_counts();
+                let selected = files.selected_paths();
+                let (selected_count, selected_item) = files.selection_footer(&selected);
                 TabSummary::Directory {
                     path: dir.map(|p| p.display().to_string()),
                     name,
+                    items,
+                    hidden,
+                    show_hidden: files.shows_hidden(),
+                    selected_count,
+                    selected_item,
                 }
             }
             Self::Terminal(view) => TabSummary::Terminal {
@@ -669,7 +678,7 @@ impl TabView {
             Self::Doc(view) => {
                 if let ViewerCommand::Doc(doc) = cmd {
                     let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_doc_command(doc, cx));
+                    view.update(cx, |view, cx| view.apply_doc_command(doc, w, cx));
                     true
                 } else {
                     false
@@ -763,6 +772,73 @@ impl TabView {
     pub(super) fn is_error(&self) -> bool {
         matches!(self, Self::Error(_))
     }
+
+    /// Contextual tab-toolbar inputs for a multi-view tab (issue #254):
+    /// `(kind, edit_mode, dirty)`. `None` for single-view/plain tabs — the
+    /// pane renders no toolbar for them. Markdown preview reports
+    /// `(Markdown, false, false)`; the markdown source mode is an Editor tab
+    /// and is classified by the pane layer, which owns the tab path.
+    pub(super) fn toolbar_state(
+        &self,
+        cx: &App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        use omni_core::tab_toolbar::ToolbarViewKind;
+        match self {
+            Self::Markdown(_) => Some((ToolbarViewKind::Markdown, false, false)),
+            Self::Doc(view) => {
+                let view = view.read(cx);
+                Some((ToolbarViewKind::Word, view.is_editing(), view.is_dirty(cx)))
+            }
+            Self::Sheet(view) => {
+                let view = view.read(cx);
+                Some((
+                    ToolbarViewKind::Spreadsheet,
+                    view.is_editing(),
+                    view.is_dirty(),
+                ))
+            }
+            Self::Audio(view) => {
+                let view = view.read(cx);
+                Some((ToolbarViewKind::Audio, view.is_editing(), view.is_dirty()))
+            }
+            Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
+            | Self::Error(_) => None,
+        }
+    }
+
+    /// The command a descriptor action resolves to for the unified runner.
+    /// Each descriptor action is produced by the builder for exactly one
+    /// kind, so the mapping needs no kind input.
+    pub(super) fn toolbar_command(action: omni_core::tab_toolbar::ToolbarAction) -> Command {
+        use crate::viewer_commands::{AudioCommand, DocCommand, SheetCommand, ViewerCommand};
+        use omni_core::tab_toolbar::ToolbarAction;
+        match action {
+            ToolbarAction::Save => Command::Save,
+            ToolbarAction::MarkdownPreview => Command::PreviewMarkdown,
+            ToolbarAction::MarkdownEdit => Command::EditMarkdownSource,
+            ToolbarAction::WordToggleEdit => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))
+            }
+            ToolbarAction::SpreadsheetToggleEdit => {
+                Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit))
+            }
+            ToolbarAction::AudioToggleEdit => {
+                Command::Viewer(ViewerCommand::Audio(AudioCommand::ToggleEdit))
+            }
+            ToolbarAction::RunPython => Command::RunPythonScript,
+            ToolbarAction::FormatJson => Command::FormatJson,
+            ToolbarAction::MinifyJson => Command::MinifyJson,
+            ToolbarAction::ValidateJson => Command::ValidateJson,
+            ToolbarAction::OpenJsonTree => Command::ShowJsonTree,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -801,6 +877,25 @@ mod tests {
             } => {
                 assert_eq!(badge, "DOCX");
                 assert_eq!(subtitle, "");
+            }
+            InspectorPreview::Image { .. } => panic!("expected card preview"),
+        }
+
+        let directory = omni_core::tab_footer::TabSummary::Directory {
+            path: Some("/tmp/project".into()),
+            name: "project".into(),
+            items: 42,
+            hidden: 3,
+            show_hidden: false,
+            selected_count: 0,
+            selected_item: None,
+        };
+        match InspectorPreview::from_summary(None, &directory) {
+            InspectorPreview::Card {
+                badge, subtitle, ..
+            } => {
+                assert_eq!(badge, "Directory");
+                assert_eq!(subtitle, "project");
             }
             InspectorPreview::Image { .. } => panic!("expected card preview"),
         }

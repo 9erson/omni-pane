@@ -14,6 +14,18 @@ pub(crate) enum ImageViewCommand {
     PanDown,
     PanLeft,
     PanRight,
+    /// One-click convert presets. Each is refused (clear pill, nothing
+    /// written) when the source exceeds the 50-megapixel input cap, and a
+    /// source already in the target format never offers the command.
+    ConvertToPng,
+    ConvertToJpeg,
+    ConvertToWebP,
+    /// Same-format sibling at half the original dimensions.
+    Resize50,
+    /// Same-format sibling at a quarter of the original dimensions.
+    Resize25,
+    /// Re-encode JPEG/WebP at fixed quality 75 into a `-compressed` sibling.
+    Compress,
 }
 
 /// PDF viewer verbs.
@@ -23,6 +35,9 @@ pub(crate) enum PdfCommand {
     ZoomOut,
     ZoomBy(f64),
     ZoomFit,
+    /// Fit Page: persisted zoom mode fitting the whole page inside the
+    /// viewport (width and height), re-fitting live on pane resize.
+    ZoomFitPage,
     ZoomActual,
     NextPage,
     PreviousPage,
@@ -30,10 +45,29 @@ pub(crate) enum PdfCommand {
     FindNext,
     FindPrevious,
     CloseFind,
+    /// Rasterize the page being viewed to a sibling PNG at 2x page scale.
+    ExportCurrentPageAsPng,
+    /// Rasterize every page to sibling PNGs at 2x page scale, capped at
+    /// `omni_core::media_transforms::PDF_EXPORT_PAGE_CAP` pages.
+    ExportAllPagesAsPng,
+    /// Hand the file to macOS Preview via `open -a Preview`. Surfaced from the
+    /// HUD pill, ⌘K palette, and the PDF context menu — never from a ⌘-click
+    /// on the canvas.
+    OpenInPreview,
+    /// Cancel the active HUD pill inline edit (zoom % or page jump): revert the
+    /// draft value and return focus to the PDF surface. Bound to Esc while an
+    /// edit input is focused.
+    CancelHudEdit,
+    /// Copy the drag text selection (#349) to the clipboard in reading order
+    /// (issue #350). Silent no-op with no selection; mirrors the spreadsheet's
+    /// copy path.
+    CopySelection,
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+/// `ZoomBy` carries a continuous pinch factor (issue #217), so this enum is
+/// not `Eq`.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum SheetCommand {
     CopySelection,
     MoveSelection(i32, i32),
@@ -43,15 +77,24 @@ pub(crate) enum SheetCommand {
     SaveEdits,
     ZoomIn,
     ZoomOut,
+    /// Continuous multiplicative pinch zoom from the current effective scale.
+    ZoomBy(f64),
     ZoomActual,
 }
 
-/// Word document viewer verbs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+/// Word document viewer verbs. `ZoomBy` carries a continuous pinch factor
+/// (issue #217), so this enum is not `Eq`.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum DocCommand {
     ZoomIn,
     ZoomOut,
+    /// Continuous multiplicative pinch zoom from the current effective scale.
+    ZoomBy(f64),
     ZoomActual,
+    /// Toggle between the rendered preview and the plain-text edit surface.
+    ToggleEdit,
+    /// Save edit-buffer changes back to the .docx file atomically.
+    SaveEdits,
 }
 
 /// Audio player verbs.

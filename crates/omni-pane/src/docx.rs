@@ -1,4 +1,4 @@
-use super::{large_file, name};
+use super::name;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render,
     UnderlineStyle, Window, div, hash, img, prelude::*, px, relative,
@@ -1035,6 +1035,7 @@ impl DocxView {
     pub(crate) fn apply_doc_command(
         &mut self,
         cmd: crate::viewer_commands::DocCommand,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::viewer_commands::DocCommand;
@@ -1047,10 +1048,17 @@ impl DocxView {
                 crate::viewer::step_doc_zoom(&mut self.zoom, false);
                 cx.notify();
             }
+            DocCommand::ZoomBy(factor) => {
+                if crate::viewer::apply_doc_pinch_zoom(&mut self.zoom, factor) {
+                    cx.notify();
+                }
+            }
             DocCommand::ZoomActual => {
                 self.zoom.set_actual_size();
                 cx.notify();
             }
+            DocCommand::ToggleEdit => self.toggle_edit(window, cx),
+            DocCommand::SaveEdits => self.save_edits(cx).detach(),
         }
     }
 
@@ -1070,6 +1078,12 @@ impl DocxView {
         self.edit_baseline
             .as_deref()
             .is_some_and(|baseline| self.editor.read(cx).value().as_ref() != baseline)
+    }
+
+    /// True while the document shows its plain-text edit surface
+    /// (Preview|Edit toolbar segment and Save button reflect this).
+    pub fn is_editing(&self) -> bool {
+        self.editing
     }
 
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1165,6 +1179,16 @@ impl DocxView {
                     .to_owned(),
             ),
         ];
+        let scale = crate::viewer::doc_zoom_scale(&self.zoom);
+        let pct = (scale * 100.0).round() as i64;
+        rows.push((
+            "Zoom".into(),
+            if (scale - 1.0).abs() < 0.005 {
+                "100% (1:1)".into()
+            } else {
+                format!("{pct}%")
+            },
+        ));
         if let Some(doc) = &self.doc {
             if let Some(title) = &doc.title {
                 rows.push(("Title".into(), title.clone()));
@@ -1481,9 +1505,27 @@ impl DocxView {
                             .child(
                                 Button::new("doc-reveal")
                                     .small()
-                                    .label("Reveal in Finder")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        large_file::reveal_in_finder(&this.path);
+                                    .label("Show in Finder")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: crate::commands::Command::ShowInFinder,
+                                            }),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("doc-open-with")
+                                    .small()
+                                    .label("Open With…")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: crate::commands::Command::OpenWith,
+                                            }),
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),
@@ -1519,6 +1561,9 @@ impl Focusable for DocxView {
 impl Render for DocxView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: gpui::AnyElement = if self.editing {
+            // Edit mode body only: Save and Preview live in the pane's
+            // contextual tab toolbar (issue #254). Save status stays visible
+            // as a slim footer so feedback is not lost with the old 34px bar.
             let status = self
                 .save_status
                 .clone()
@@ -1528,60 +1573,23 @@ impl Render for DocxView {
                 .flex()
                 .flex_col()
                 .child(
-                    div()
-                        .h(px(34.))
-                        .flex_shrink_0()
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .bg(cx.theme().muted)
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            div()
-                                .id("docx-save-btn")
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .text_size(px(12.))
-                                .bg(cx.theme().background)
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .cursor_pointer()
-                                .child("Save")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_edits(cx).detach();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("docx-preview-btn")
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .text_size(px(12.))
-                                .bg(cx.theme().background)
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .cursor_pointer()
-                                .child("Preview")
-                                .on_click(cx.listener(|this, _, w, cx| this.toggle_edit(w, cx))),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(status),
-                        ),
-                )
-                .child(
                     div().flex_1().min_h_0().child(
                         gpui_component::input::Input::new(&self.editor)
                             .h_full()
                             .appearance(false)
                             .bordered(false),
                     ),
+                )
+                .child(
+                    div()
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(status),
                 )
                 .into_any_element()
         } else if let Some(reason) = self.error.clone() {
@@ -1666,12 +1674,10 @@ impl Render for DocxView {
                 .into_any_element()
         };
 
-        let path_for_menu = self.path.clone();
         let weak_for_menu = cx.weak_entity();
         let is_editing = self.editing;
         let context_menu =
             move |mut menu: PopupMenu, _w: &mut Window, _: &mut Context<PopupMenu>| {
-                let reveal_path = path_for_menu.clone();
                 let weak_toggle = weak_for_menu.clone();
                 let weak_save = weak_for_menu.clone();
                 let toggle_label = if is_editing {
@@ -1691,14 +1697,27 @@ impl Render for DocxView {
                         },
                     ));
                 }
+                // #326: standardized unified external-handoff commands.
                 menu = menu
                     .separator()
                     .item(
-                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
-                            large_file::reveal_in_finder(&reveal_path);
+                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                            w.dispatch_action(
+                                Box::new(crate::commands::Run {
+                                    command: crate::commands::Command::ShowInFinder,
+                                }),
+                                cx,
+                            );
                         }),
                     );
-                menu
+                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: crate::commands::Command::OpenWith,
+                        }),
+                        cx,
+                    );
+                }))
             };
 
         let surface = div()

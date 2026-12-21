@@ -1,7 +1,4 @@
-use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Render, Window, div,
-    prelude::*,
-};
+use gpui::{App, Context, Entity, FocusHandle, Focusable, Render, Window, div, prelude::*};
 use gpui_component::{
     Sizable,
     button::Button,
@@ -14,13 +11,6 @@ use std::{
 };
 
 const PAGE: u64 = 64 * 1024;
-
-pub(crate) fn reveal_in_finder(path: &Path) {
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(path)
-        .spawn();
-}
 
 struct Page {
     text: String,
@@ -210,36 +200,26 @@ impl Render for LargeFile {
                         Button::new("open-with")
                             .small()
                             .label("Open With…")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let response = cx.prompt_for_paths(PathPromptOptions {
-                                    files: true,
-                                    directories: false,
-                                    multiple: false,
-                                    prompt: None,
-                                });
-                                let path = this.path.clone();
-                                cx.spawn_in(window, async move |_, _| {
-                                    if let Ok(Ok(Some(paths))) = response.await {
-                                        if let Some(app) = paths.first().filter(|app| {
-                                            app.extension().is_some_and(|ext| ext == "app")
-                                        }) {
-                                            let _ = std::process::Command::new("/usr/bin/open")
-                                                .arg("-a")
-                                                .arg(app)
-                                                .arg(path)
-                                                .spawn();
-                                        }
-                                    }
-                                })
-                                .detach();
+                            .on_click(cx.listener(|_, _, w, cx| {
+                                w.dispatch_action(
+                                    Box::new(crate::commands::Run {
+                                        command: crate::commands::Command::OpenWith,
+                                    }),
+                                    cx,
+                                );
                             })),
                     )
                     .child(
                         Button::new("reveal")
                             .small()
-                            .label("Reveal in Finder")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                reveal_in_finder(&this.path);
+                            .label("Show in Finder")
+                            .on_click(cx.listener(|_, _, w, cx| {
+                                w.dispatch_action(
+                                    Box::new(crate::commands::Run {
+                                        command: crate::commands::Command::ShowInFinder,
+                                    }),
+                                    cx,
+                                );
                             })),
                     )
             })

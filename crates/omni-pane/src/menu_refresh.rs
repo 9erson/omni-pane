@@ -1,0 +1,242 @@
+//! Native File menu refresh for the `Open With` section (#325).
+//!
+//! The submenu's discovered applications depend on the resolved target
+//! files (one or several, #336), so the bar is re-installed only when
+//! that resolution changes. The
+//! dedup key, the pure update planner and the row cache are GPUI-free and
+//! unit-tested; the GPUI layer ([`crate::commands::build_menus`]) expands
+//! the cached rows, and the render loop calls [`refresh`] each frame with
+//! the live resolution — typing or unrelated updates leave the cached key
+//! untouched and never rebuild the bar. Empty cached rows render an empty
+//! submenu, which AppKit grays out: a clean disabled state when no
+//! applicable target resolves.
+
+use std::sync::Mutex;
+
+use crate::file_target::{FileTarget, file_target_applies};
+use crate::open_with::{self, SubmenuItem};
+
+/// The resolved-file key the submenu dedupes on: `Some` when every
+/// resolved target is an existing regular file (the `Open With` scope
+/// applies, #332/#336), `None` otherwise. Purely path-identity based —
+/// typing, buffer edits and unrelated selection changes never alter it.
+pub(crate) fn resolved_target_key(targets: &[FileTarget]) -> Option<String> {
+    if !file_target_applies(targets) {
+        return None;
+    }
+    let joined = targets
+        .iter()
+        .map(|t| t.path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(joined)
+}
+
+/// The cached submenu state: the key it was built for and the discovered
+/// rows (empty when no applicable target).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuState {
+    key: Option<String>,
+    rows: Vec<SubmenuItem>,
+}
+
+/// Pure update planner: `None` when the bar must stay as-is (the key is
+/// unchanged), or the next state — discovery runs only for an applicable
+/// target, and an inapplicable target clears the rows so the submenu
+/// renders disabled.
+pub(crate) fn plan_update(prev: &Option<MenuState>, targets: &[FileTarget]) -> Option<MenuState> {
+    let key = resolved_target_key(targets);
+    if let Some(state) = prev
+        && state.key == key
+    {
+        return None;
+    }
+    let rows = match &key {
+        Some(_) => {
+            // #336: discover across every selected file so the submenu
+            // lists only handlers that can open all of them.
+            let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
+            open_with::discover_apps(&files)
+        }
+        None => Vec::new(),
+    };
+    Some(MenuState { key, rows })
+}
+
+static MENU_STATE: Mutex<Option<MenuState>> = Mutex::new(None);
+
+/// Refresh the cached submenu state from the live target resolution.
+/// Returns `true` only when the resolved target changed and the native
+/// menu bar must be re-installed.
+pub(crate) fn refresh(targets: &[FileTarget]) -> bool {
+    let mut guard = MENU_STATE.lock().expect("menu state mutex");
+    if let Some(next) = plan_update(&guard, targets) {
+        *guard = Some(next);
+        true
+    } else {
+        false
+    }
+}
+
+/// A snapshot of the cached `Open With` rows for menu rendering. Empty
+/// when no applicable target is cached, so the OS disables the submenu.
+#[cfg(target_os = "macos")]
+pub(crate) fn cached_rows() -> Vec<SubmenuItem> {
+    MENU_STATE
+        .lock()
+        .expect("menu state mutex")
+        .as_ref()
+        .map(|state| state.rows.clone())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::open_with::{OTHER_LABEL, SubmenuItem};
+    use std::path::PathBuf;
+
+    fn file(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("omni-menu-refresh-{}-{name}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        path
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("omni-menu-refresh-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn one(path: PathBuf) -> Vec<FileTarget> {
+        vec![FileTarget {
+            folder: path.is_dir(),
+            exists: path.exists(),
+            path,
+        }]
+    }
+
+    fn is_other_only(rows: &[SubmenuItem]) -> bool {
+        matches!(rows, [SubmenuItem::Separator, SubmenuItem::Other])
+            || matches!(rows, [.., SubmenuItem::Separator, SubmenuItem::Other])
+    }
+
+    #[test]
+    fn key_resolves_only_for_all_existing_regular_file_targets() {
+        let existing = file("key.txt");
+        assert!(resolved_target_key(&one(existing.clone())).is_some());
+
+        // Folders, mixed selections and missing targets are not Open With
+        // targets.
+        let folder = dir("key.d");
+        assert_eq!(resolved_target_key(&one(folder.clone())), None);
+        assert_eq!(resolved_target_key(&[]), None);
+        let missing = vec![FileTarget {
+            folder: false,
+            exists: false,
+            path: PathBuf::from("/definitely/missing"),
+        }];
+        assert_eq!(resolved_target_key(&missing), None);
+
+        std::fs::remove_file(&existing).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn multi_file_selections_get_a_key_and_change_it_together() {
+        // #336: an all-files multi-selection applies as one unit; the key
+        // covers every path so adding or removing a file rebuilds.
+        let a = file("multi-a.txt");
+        let b = file("multi-b.txt");
+        let mut targets = one(a.clone());
+        targets.push(FileTarget {
+            folder: false,
+            exists: true,
+            path: b.clone(),
+        });
+        let first = plan_update(&None, &targets).expect("multi-selection plans a rebuild");
+        assert!(first.key.is_some());
+        assert_eq!(first.rows.last(), Some(&SubmenuItem::Other));
+
+        let swapped = one(b.clone());
+        assert_ne!(
+            resolved_target_key(&targets),
+            resolved_target_key(&swapped),
+            "the key spans every selected path"
+        );
+
+        // Mixing in a folder clears the key — no partial launch.
+        let folder = dir("multi.d");
+        let mut mixed = targets.clone();
+        mixed.push(FileTarget {
+            folder: true,
+            exists: true,
+            path: folder.clone(),
+        });
+        assert_eq!(resolved_target_key(&mixed), None);
+
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&b).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn plan_builds_rows_on_first_refresh_and_dedups_unchanged_keys() {
+        let existing = file("dedup.txt");
+        let targets = one(existing.clone());
+
+        let first = plan_update(&None, &targets).expect("first refresh plans a rebuild");
+        assert_eq!(
+            first.key,
+            Some(existing.display().to_string()),
+            "the key is the resolved file path"
+        );
+        assert!(!first.rows.is_empty(), "discovery always ends with Other…");
+        assert!(is_other_only(&first.rows) || first.rows.len() >= 2);
+        assert_eq!(first.rows.last(), Some(&SubmenuItem::Other));
+
+        // Identical resolution again: no rebuild. Typing or unrelated
+        // updates re-plan with the same key and plan nothing.
+        assert_eq!(plan_update(&Some(first.clone()), &targets), None);
+        assert_eq!(plan_update(&Some(first), &targets), None);
+
+        std::fs::remove_file(&existing).unwrap();
+    }
+
+    #[test]
+    fn plan_rebuilds_when_the_resolved_target_changes() {
+        let a = file("switch-a.txt");
+        let b = file("switch-b.txt");
+        let state = plan_update(&None, &one(a.clone())).expect("first");
+        let next = plan_update(&Some(state), &one(b.clone())).expect("target change rebuilds");
+        assert_eq!(next.key, Some(b.display().to_string()));
+
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&b).unwrap();
+    }
+
+    #[test]
+    fn plan_clears_rows_when_no_target_applies_so_the_menu_disables() {
+        let existing = file("disable.txt");
+        let state = plan_update(&None, &one(existing.clone())).expect("first");
+
+        let folder = one(dir("disable.d"));
+        let cleared = plan_update(&Some(state.clone()), &folder).expect("inapplicable rebuilds");
+        assert_eq!(cleared.key, None);
+        assert!(cleared.rows.is_empty(), "empty rows gray the submenu out");
+
+        // And back to a file: the submenu is rebuilt again.
+        let restored = plan_update(&Some(cleared), &one(existing.clone())).expect("restores");
+        assert_eq!(restored.rows.last(), Some(&SubmenuItem::Other));
+
+        std::fs::remove_file(&existing).unwrap();
+        std::fs::remove_dir_all(folder[0].path.clone()).unwrap();
+    }
+
+    #[test]
+    fn other_label_is_stable_for_the_menu_row() {
+        assert_eq!(OTHER_LABEL, "Other…");
+    }
+}

@@ -1,0 +1,471 @@
+//! GPUI-free contextual tab toolbar descriptor (issue #254): one pure builder
+//! maps a multi-view tab's kind, current mode and dirty flag to the toolbar a
+//! pane renders — optional left-aligned tool buttons plus the optional
+//! right-aligned neutral segmented Views group. UI layers translate the
+//! descriptor's typed icons and actions into their own widget/command
+//! vocabulary; the descriptor itself never touches GPUI.
+
+/// The four multi-view file formats that own a contextual toolbar.
+/// Single-view tabs (images, PDFs, plain editors, directories, terminals,
+/// browsers, large files, JSON tree) have no descriptor at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarViewKind {
+    Markdown,
+    Word,
+    Spreadsheet,
+    Audio,
+}
+
+/// Toolbar-level action the consuming UI resolves to its own command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarAction {
+    /// Unified save for the active tab (editor save or media save_edits).
+    Save,
+    /// Show the rendered Markdown preview.
+    MarkdownPreview,
+    /// Edit Markdown source in place (same tab/buffer identity).
+    MarkdownEdit,
+    /// Toggle Word document preview/edit.
+    WordToggleEdit,
+    /// Toggle spreadsheet view/edit.
+    SpreadsheetToggleEdit,
+    /// Toggle audio play/edit.
+    AudioToggleEdit,
+    /// Run the current Python script (editor tabs on a `.py` path).
+    RunPython,
+    /// Pretty-print the active JSON document.
+    FormatJson,
+    /// Strip insignificant whitespace from the active JSON document.
+    MinifyJson,
+    /// Parse-check the active JSON document and report the outcome.
+    ValidateJson,
+    /// Open (or reactivate) the JSON Tree tab for the active `.json` file.
+    OpenJsonTree,
+}
+
+/// Lucide-equivalent icon identity, resolved by the UI layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarIcon {
+    Save,
+    Eye,
+    Pencil,
+    Play,
+    FileText,
+    Table,
+    AudioLines,
+    /// Pretty-print / reformat glyph.
+    Format,
+    /// Collapse-whitespace glyph.
+    Minify,
+    /// Parse-check glyph.
+    Validate,
+    /// Hierarchical tree glyph.
+    Tree,
+}
+
+/// A left-aligned tool button (currently: conditional Save in edit mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolbarButton {
+    pub label: &'static str,
+    pub icon: ToolbarIcon,
+    pub action: ToolbarAction,
+    pub tooltip: &'static str,
+    pub enabled: bool,
+}
+
+/// One segmented Views option.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewOption {
+    pub label: &'static str,
+    pub icon: ToolbarIcon,
+    pub action: ToolbarAction,
+    pub active: bool,
+}
+
+/// A contextual toolbar descriptor. Empty (no buttons, no Views group)
+/// means the pane renders no toolbar at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabToolbar {
+    left: Vec<ToolbarButton>,
+    views: Option<Vec<ViewOption>>,
+}
+
+impl Default for TabToolbar {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl TabToolbar {
+    pub const fn none() -> Self {
+        Self {
+            left: Vec::new(),
+            views: None,
+        }
+    }
+
+    /// True when the pane must render no toolbar row.
+    pub fn is_empty(&self) -> bool {
+        self.left.is_empty() && self.views.is_none()
+    }
+
+    pub fn left_buttons(&self) -> &[ToolbarButton] {
+        &self.left
+    }
+
+    /// The right-aligned segmented Views group, `None` when the tab has a
+    /// single view.
+    pub fn views(&self) -> Option<&[ViewOption]> {
+        self.views.as_deref()
+    }
+}
+
+/// Build the contextual toolbar for a multi-view tab.
+///
+/// - Preview/plain mode: only the Views group, first segment active.
+/// - Edit mode: the Views group with the edit segment active, plus the
+///   left-aligned Save button (enabled only while there are unsaved edits).
+pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) -> TabToolbar {
+    let (view_label, view_icon, edit_label, edit_icon, toggle) = match kind {
+        ToolbarViewKind::Markdown => (
+            "Preview",
+            ToolbarIcon::Eye,
+            "Edit",
+            ToolbarIcon::Pencil,
+            ToolbarAction::MarkdownEdit,
+        ),
+        ToolbarViewKind::Word => (
+            "Preview",
+            ToolbarIcon::Eye,
+            "Edit",
+            ToolbarIcon::Pencil,
+            ToolbarAction::WordToggleEdit,
+        ),
+        ToolbarViewKind::Spreadsheet => (
+            "View",
+            ToolbarIcon::Table,
+            "Edit",
+            ToolbarIcon::Pencil,
+            ToolbarAction::SpreadsheetToggleEdit,
+        ),
+        ToolbarViewKind::Audio => (
+            "Play",
+            ToolbarIcon::Play,
+            "Edit",
+            ToolbarIcon::Pencil,
+            ToolbarAction::AudioToggleEdit,
+        ),
+    };
+    // Markdown's preview side is its own workspace command, not a toggle.
+    let view_action = if kind == ToolbarViewKind::Markdown {
+        ToolbarAction::MarkdownPreview
+    } else {
+        toggle
+    };
+    let views = vec![
+        ViewOption {
+            label: view_label,
+            icon: view_icon,
+            action: view_action,
+            active: !edit_mode,
+        },
+        ViewOption {
+            label: edit_label,
+            icon: edit_icon,
+            action: toggle,
+            active: edit_mode,
+        },
+    ];
+    let left = if edit_mode {
+        vec![ToolbarButton {
+            label: "Save",
+            icon: ToolbarIcon::Save,
+            action: ToolbarAction::Save,
+            tooltip: "Save changes",
+            enabled: dirty,
+        }]
+    } else {
+        Vec::new()
+    };
+    TabToolbar {
+        left,
+        views: Some(views),
+    }
+}
+
+/// The Run toolbar for a Python editor tab (issue #340): one always-enabled
+/// left-aligned Run item, no Views group.
+///
+/// Gating follows the language registry's path derivation and is
+/// re-evaluated from the tab's *current* path on every render: only a
+/// literal `.py` extension (case-insensitive) qualifies. Stub `.pyi` files
+/// stay edit-only even though the registry maps them to the Python
+/// language, and path-less untitled scratchpads stay chrome-free until
+/// Save As renames them to a `.py` file — at which point the toolbar picks
+/// the Run item up immediately, without reopening the tab.
+pub fn python_editor_run_toolbar(path: Option<&std::path::Path>) -> Option<TabToolbar> {
+    let is_script = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
+    is_script.then(|| TabToolbar {
+        left: vec![ToolbarButton {
+            label: "Run",
+            icon: ToolbarIcon::Play,
+            action: ToolbarAction::RunPython,
+            tooltip: "Run this Python script in a terminal",
+            enabled: true,
+        }],
+        views: None,
+    })
+}
+
+/// The JSON tools toolbar for an active JSON editor (issue #256): left
+/// aligned Format / Minify / Validate ghost tools — plus Tree for
+/// file-backed `.json` editors, which opens or reactivates the JSON Tree
+/// tab. No Views group: JSON editing stays single-view.
+///
+/// Gating, re-evaluated from the tab's *current* state on every render:
+/// a literal `.json` extension (case-insensitive) qualifies regardless of
+/// content, and a path-less untitled scratchpad qualifies when its buffer
+/// content sniffs as JSON (`omni_core::buffers::json_content_sniffs` — the
+/// caller passes that verdict as `sniffs_json`, keeping this builder
+/// GPUI-free and text-free). `sniffs_json` never upgrades a non-JSON path,
+/// and Tree is omitted for scratchpads because the tree tab is keyed on a
+/// file path.
+pub fn json_editor_toolbar(
+    path: Option<&std::path::Path>,
+    sniffs_json: bool,
+) -> Option<TabToolbar> {
+    let is_json_file = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    if !is_json_file && !(path.is_none() && sniffs_json) {
+        return None;
+    }
+    let json_tools = [
+        ToolbarButton {
+            label: "Format",
+            icon: ToolbarIcon::Format,
+            action: ToolbarAction::FormatJson,
+            tooltip: "Pretty-print this JSON document",
+            enabled: true,
+        },
+        ToolbarButton {
+            label: "Minify",
+            icon: ToolbarIcon::Minify,
+            action: ToolbarAction::MinifyJson,
+            tooltip: "Strip insignificant whitespace from this JSON document",
+            enabled: true,
+        },
+        ToolbarButton {
+            label: "Validate",
+            icon: ToolbarIcon::Validate,
+            action: ToolbarAction::ValidateJson,
+            tooltip: "Check this JSON document for syntax errors",
+            enabled: true,
+        },
+    ];
+    let left = match is_json_file {
+        true => {
+            let mut left = json_tools.to_vec();
+            left.push(ToolbarButton {
+                label: "Tree",
+                icon: ToolbarIcon::Tree,
+                action: ToolbarAction::OpenJsonTree,
+                tooltip: "Open this JSON file in the JSON Tree tab",
+                enabled: true,
+            });
+            left
+        }
+        false => json_tools.to_vec(),
+    };
+    Some(TabToolbar { left, views: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_preview_has_views_group_and_no_save() {
+        let toolbar = build_tab_toolbar(ToolbarViewKind::Markdown, false, false);
+        assert!(!toolbar.is_empty());
+        assert!(toolbar.left_buttons().is_empty());
+        let views = toolbar.views().expect("views group");
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].label, "Preview");
+        assert!(views[0].active);
+        assert_eq!(views[0].action, ToolbarAction::MarkdownPreview);
+        assert_eq!(views[1].label, "Edit");
+        assert!(!views[1].active);
+        assert_eq!(views[1].action, ToolbarAction::MarkdownEdit);
+    }
+
+    #[test]
+    fn markdown_edit_mode_adds_save_gated_on_dirty() {
+        let clean = build_tab_toolbar(ToolbarViewKind::Markdown, true, false);
+        let left = clean.left_buttons();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].action, ToolbarAction::Save);
+        assert!(!left[0].enabled, "clean buffer must disable Save");
+        assert!(clean.views().expect("views")[1].active);
+
+        let dirty = build_tab_toolbar(ToolbarViewKind::Markdown, true, true);
+        assert!(dirty.left_buttons()[0].enabled);
+    }
+
+    #[test]
+    fn word_segments_are_preview_edit_with_toggle_actions() {
+        for (edit_mode, active_index) in [(false, 0usize), (true, 1usize)] {
+            let toolbar = build_tab_toolbar(ToolbarViewKind::Word, edit_mode, false);
+            let views = toolbar.views().expect("views group");
+            assert_eq!(views.len(), 2);
+            assert_eq!(views[0].label, "Preview");
+            assert_eq!(views[1].label, "Edit");
+            for (ix, option) in views.iter().enumerate() {
+                assert_eq!(option.action, ToolbarAction::WordToggleEdit);
+                assert_eq!(option.active, ix == active_index);
+            }
+            assert_eq!(
+                toolbar.left_buttons().is_empty(),
+                !edit_mode,
+                "Save only in edit mode"
+            );
+        }
+    }
+
+    #[test]
+    fn spreadsheet_uses_view_label_and_save_edits_toggle() {
+        let toolbar = build_tab_toolbar(ToolbarViewKind::Spreadsheet, true, true);
+        let views = toolbar.views().expect("views group");
+        assert_eq!(views[0].label, "View");
+        assert_eq!(views[0].icon, ToolbarIcon::Table);
+        assert_eq!(views[0].action, ToolbarAction::SpreadsheetToggleEdit);
+        assert!(!views[0].active);
+        assert!(views[1].active);
+        assert_eq!(toolbar.left_buttons()[0].action, ToolbarAction::Save);
+        assert!(toolbar.left_buttons()[0].enabled);
+    }
+
+    #[test]
+    fn audio_uses_play_label_and_edit_segment() {
+        let preview = build_tab_toolbar(ToolbarViewKind::Audio, false, false);
+        let views = preview.views().expect("views group");
+        assert_eq!(views[0].label, "Play");
+        assert_eq!(views[0].icon, ToolbarIcon::Play);
+        assert!(views[0].active);
+        assert_eq!(views[1].label, "Edit");
+        assert_eq!(views[1].action, ToolbarAction::AudioToggleEdit);
+        assert!(preview.left_buttons().is_empty());
+
+        let edit = build_tab_toolbar(ToolbarViewKind::Audio, true, false);
+        let edit_views = edit.views().expect("views");
+        assert!(!edit_views[0].active);
+        assert!(edit_views[1].active);
+        assert!(!edit.left_buttons()[0].enabled);
+    }
+
+    #[test]
+    fn python_editor_run_toolbar_gates_on_py_extension() {
+        let run = python_editor_run_toolbar(Some(std::path::Path::new("scripts/hello.py")))
+            .expect("run toolbar");
+        assert!(!run.is_empty());
+        assert!(run.views().is_none(), "single-view editor: no Views group");
+        let left = run.left_buttons();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].label, "Run");
+        assert_eq!(left[0].icon, ToolbarIcon::Play);
+        assert_eq!(left[0].action, ToolbarAction::RunPython);
+        assert_eq!(left[0].tooltip, "Run this Python script in a terminal");
+        assert!(left[0].enabled);
+
+        // Case-insensitive match, but stub `.pyi` stays edit-only even
+        // though the language registry maps it to Python.
+        assert!(python_editor_run_toolbar(Some(std::path::Path::new("A.PY"))).is_some());
+        assert!(python_editor_run_toolbar(Some(std::path::Path::new("stub.pyi"))).is_none());
+        // Path-less scratchpads and non-Python files keep the empty descriptor.
+        assert!(python_editor_run_toolbar(None).is_none());
+        assert!(python_editor_run_toolbar(Some(std::path::Path::new("a.txt"))).is_none());
+        // A directory literally named `x.py`-like extension on extension-less
+        // paths: no extension at all means no Run item.
+        assert!(python_editor_run_toolbar(Some(std::path::Path::new("Makefile"))).is_none());
+    }
+
+    #[test]
+    fn json_editor_toolbar_gates_on_path_or_sniffed_scratchpad() {
+        // File-backed `.json` (case-insensitive): Format, Minify, Validate
+        // plus Tree — no Views group, every tool enabled.
+        let file_backed =
+            json_editor_toolbar(Some(std::path::Path::new("data/config.JSON")), false)
+                .expect("file-backed toolbar");
+        assert!(!file_backed.is_empty());
+        assert!(file_backed.views().is_none(), "JSON has no Views group");
+        let left = file_backed.left_buttons();
+        assert_eq!(
+            left.iter().map(|b| b.action).collect::<Vec<_>>(),
+            [
+                ToolbarAction::FormatJson,
+                ToolbarAction::MinifyJson,
+                ToolbarAction::ValidateJson,
+                ToolbarAction::OpenJsonTree,
+            ]
+        );
+        for button in left {
+            assert!(button.enabled);
+            assert!(!button.tooltip.is_empty());
+        }
+        assert_eq!(left[3].action, ToolbarAction::OpenJsonTree);
+
+        // A non-JSON file never gets the toolbar, even if the content
+        // would sniff as JSON.
+        assert!(json_editor_toolbar(Some(std::path::Path::new("a.txt")), true).is_none());
+        // A `.json`-extension path with non-sniffing content still
+        // qualifies: the path is the truth for file-backed editors.
+        assert!(json_editor_toolbar(Some(std::path::Path::new("data.json")), false).is_some());
+        // Extension-less paths like `Makefile` and `.jsond`-style
+        // near-misses stay chrome-free.
+        assert!(json_editor_toolbar(Some(std::path::Path::new("Makefile")), false).is_none());
+        assert!(json_editor_toolbar(Some(std::path::Path::new("notes.jsonl")), false).is_none());
+
+        // Sniffed untitled scratchpad: Format/Minify/Validate only —
+        // Tree is omitted because there is no file for the tree tab.
+        let scratchpad = json_editor_toolbar(None, true).expect("scratchpad toolbar");
+        assert!(scratchpad.views().is_none());
+        assert_eq!(
+            scratchpad
+                .left_buttons()
+                .iter()
+                .map(|b| b.action)
+                .collect::<Vec<_>>(),
+            [
+                ToolbarAction::FormatJson,
+                ToolbarAction::MinifyJson,
+                ToolbarAction::ValidateJson,
+            ]
+        );
+        // A scratchpad whose content does not sniff as JSON stays
+        // chrome-free.
+        assert!(json_editor_toolbar(None, false).is_none());
+    }
+
+    #[test]
+    fn empty_descriptor_exists_for_plain_tabs() {
+        let none = TabToolbar::none();
+        assert!(none.is_empty());
+        assert!(none.left_buttons().is_empty());
+        assert!(none.views().is_none());
+        // The builder never produces an empty descriptor: only multi-view
+        // kinds are accepted, and panes omit the call for plain tabs.
+        for kind in [
+            ToolbarViewKind::Markdown,
+            ToolbarViewKind::Word,
+            ToolbarViewKind::Spreadsheet,
+            ToolbarViewKind::Audio,
+        ] {
+            assert!(!build_tab_toolbar(kind, false, false).is_empty());
+            assert!(!build_tab_toolbar(kind, true, false).is_empty());
+        }
+    }
+}

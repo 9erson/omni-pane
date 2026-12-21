@@ -1,4 +1,4 @@
-use super::{Command, large_file, name};
+use super::{Command, name};
 use calamine::{Data, Reader, open_workbook_auto};
 use chrono::{Datelike, Timelike};
 use gpui::{
@@ -543,6 +543,16 @@ impl SheetView {
                     .to_owned(),
             ),
         ];
+        let scale = crate::viewer::doc_zoom_scale(&self.zoom);
+        let pct = (scale * 100.0).round() as i64;
+        rows.push((
+            "Zoom".into(),
+            if (scale - 1.0).abs() < 0.005 {
+                "100% (1:1)".into()
+            } else {
+                format!("{pct}%")
+            },
+        ));
         if let Some(loaded) = &self.loaded {
             let names = &loaded.sheet_names;
             let listing = if names.len() <= MAX_SHEET_TABS_SHOWN {
@@ -630,6 +640,11 @@ impl SheetView {
                 crate::viewer::step_doc_zoom(&mut self.zoom, false);
                 cx.notify();
             }
+            SheetCommand::ZoomBy(factor) => {
+                if crate::viewer::apply_doc_pinch_zoom(&mut self.zoom, factor) {
+                    cx.notify();
+                }
+            }
             SheetCommand::ZoomActual => {
                 self.zoom.set_actual_size();
                 cx.notify();
@@ -668,6 +683,12 @@ impl SheetView {
 
     pub fn is_dirty(&self) -> bool {
         self.edits.is_dirty()
+    }
+
+    /// True while the spreadsheet shows its editable grid (View|Edit toolbar
+    /// segment and Save button reflect this).
+    pub fn is_editing(&self) -> bool {
+        self.editing
     }
 
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
@@ -1261,9 +1282,27 @@ impl SheetView {
                             .child(
                                 Button::new("sheet-reveal")
                                     .small()
-                                    .label("Reveal in Finder")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        large_file::reveal_in_finder(&this.path);
+                                    .label("Show in Finder")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::ShowInFinder,
+                                            }),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("sheet-open-with")
+                                    .small()
+                                    .label("Open With…")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::OpenWith,
+                                            }),
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),
@@ -1299,7 +1338,6 @@ impl Focusable for SheetView {
 impl Render for SheetView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.workspace_run.clone();
-        let path_for_menu = self.path.clone();
         let is_editing = self.editing;
         let context_menu = move |mut menu: PopupMenu,
                                  w: &mut Window,
@@ -1329,7 +1367,6 @@ impl Render for SheetView {
                     }
                 }),
             );
-            let reveal_path = path_for_menu.clone();
             let edit_label = if is_editing {
                 "View Spreadsheet"
             } else {
@@ -1364,12 +1401,27 @@ impl Render for SheetView {
                         }
                     }),
                 );
-            menu.separator()
+            // #326: standardized unified external-handoff commands.
+            menu = menu
+                .separator()
                 .item(
-                    PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
-                        large_file::reveal_in_finder(&reveal_path);
+                    PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                        w.dispatch_action(
+                            Box::new(crate::commands::Run {
+                                command: Command::ShowInFinder,
+                            }),
+                            cx,
+                        );
                     }),
-                )
+                );
+            menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: Command::OpenWith,
+                    }),
+                    cx,
+                );
+            }))
         };
 
         let content: AnyElement = if let Some(reason) = self.error.clone() {

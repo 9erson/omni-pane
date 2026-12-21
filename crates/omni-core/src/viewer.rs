@@ -43,6 +43,10 @@ pub struct ZoomState {
     /// `None` means shrink-to-fit (never upscaling past 100%).
     /// `Some(scale)` means an explicit zoom factor clamped to `MIN_ZOOM..=MAX_ZOOM`.
     pub scale: Option<f64>,
+    /// While `scale` is `None`, fit the whole page into the viewport (width and
+    /// height) instead of just the width. Absent in legacy persisted sessions,
+    /// where `#[serde(default)]` restores the previous Fit Width behavior.
+    pub fit_page: bool,
     pub pan_x: f64,
     pub pan_y: f64,
 }
@@ -51,6 +55,7 @@ impl Default for ZoomState {
     fn default() -> Self {
         Self {
             scale: None,
+            fit_page: false,
             pan_x: 0.0,
             pan_y: 0.0,
         }
@@ -67,6 +72,12 @@ impl ZoomState {
 
     pub fn is_fit(&self) -> bool {
         self.scale.is_none()
+    }
+
+    /// `true` while the Fit Page zoom mode is active: shrink-to-fit that fits
+    /// the whole page (width and height) inside the viewport.
+    pub fn is_fit_page(&self) -> bool {
+        self.scale.is_none() && self.fit_page
     }
 
     pub fn is_valid(&self) -> bool {
@@ -116,6 +127,38 @@ impl ZoomState {
         }
     }
 
+    /// Fit-page scale factor: fit the whole content box inside the viewport
+    /// (width and height), never upscaling past 1.0 (100%).
+    pub fn fit_page_scale(content_w: f64, content_h: f64, view_w: f64, view_h: f64) -> f64 {
+        if content_w <= 0.0
+            || content_h <= 0.0
+            || view_w <= 0.0
+            || view_h <= 0.0
+            || !content_w.is_finite()
+            || !content_h.is_finite()
+            || !view_w.is_finite()
+            || !view_h.is_finite()
+        {
+            return 1.0;
+        }
+        (view_w / content_w).min(view_h / content_h).min(1.0)
+    }
+
+    /// Effective scale for a fit-page viewport: explicit scale wins; otherwise
+    /// the whole content box is fitted inside `(view_w, view_h)`.
+    pub fn effective_page_scale(
+        &self,
+        content_w: f64,
+        content_h: f64,
+        view_w: f64,
+        view_h: f64,
+    ) -> f64 {
+        match self.scale {
+            Some(scale) => Self::clamp_scale(scale),
+            None => Self::fit_page_scale(content_w, content_h, view_w, view_h),
+        }
+    }
+
     /// Displayed `(x, y, width, height)` in viewport coordinates.
     pub fn displayed_rect(
         &self,
@@ -138,6 +181,14 @@ impl ZoomState {
 
     pub fn set_actual_size(&mut self) {
         self.scale = Some(1.0);
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+    }
+
+    /// Enter the persisted Fit Page zoom mode (clears any explicit scale).
+    pub fn set_fit_page(&mut self) {
+        self.scale = None;
+        self.fit_page = true;
         self.pan_x = 0.0;
         self.pan_y = 0.0;
     }
@@ -674,6 +725,114 @@ pub fn detect_kind(path: &Path) -> Option<ViewerKind> {
     detect_kind_from_bytes(path, head.as_deref())
 }
 
+/// Byte cap for directory-tab content sniffing: magic signatures and text
+/// heuristics never need more than this head.
+pub const SNIFF_READ_CAP: u64 = 4096;
+
+/// Generic label reported for files with no recognizable content type.
+pub const SNIFF_FALLBACK_LABEL: &str = "File";
+
+/// Pure content classifier for extensionless files: deterministic magic-byte
+/// precedence via `infer`, then a text/script heuristic. Never touches the
+/// filesystem, so it is testable in isolation and safe on any thread.
+pub fn sniff_kind_label_from_bytes(bytes: &[u8]) -> &'static str {
+    if let Some(ty) = infer::get(bytes) {
+        let label = magic_label(ty.mime_type());
+        if label.is_some() {
+            return label.unwrap();
+        }
+        // A matched-but-unlisted type falls through to the text heuristic;
+        // binary containers fail it and land on the generic fallback below.
+    }
+    if !bytes.is_empty() && looks_like_text(bytes) {
+        return if bytes.starts_with(b"#!") {
+            "Script"
+        } else {
+            "Text"
+        };
+    }
+    SNIFF_FALLBACK_LABEL
+}
+
+/// Deterministic magic-byte precedence for the Kind column.
+fn magic_label(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "application/pdf" => "PDF",
+        "image/png" => "PNG",
+        "image/jpeg" => "JPEG",
+        "image/gif" => "GIF",
+        "image/webp" => "WebP",
+        "image/bmp" => "BMP",
+        "image/tiff" => "TIFF",
+        m if m.starts_with("image/") => "Image",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "DOCX",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "XLSX",
+        "application/vnd.ms-excel" => "XLS",
+        "application/zip" => "ZIP",
+        "application/gzip" => "GZIP",
+        "application/x-tar" => "TAR",
+        "application/x-7z-compressed" => "7Z",
+        "application/vnd.rar" => "RAR",
+        "audio/mpeg" => "MP3",
+        "audio/x-wav" => "WAV",
+        "audio/x-flac" => "FLAC",
+        "audio/ogg" => "OGG",
+        "audio/opus" => "OPUS",
+        "audio/m4a" => "M4A",
+        "audio/aac" => "AAC",
+        m if m.starts_with("audio/") => "Audio",
+        m if m.starts_with("video/") => "Video",
+        "application/x-mach-binary"
+        | "application/x-executable"
+        | "application/vnd.microsoft.portable-executable" => "Executable",
+        "application/wasm" => "WASM",
+        _ => return None,
+    })
+}
+
+/// Text/script heuristic: reject NUL bytes and excessive control bytes, then
+/// require UTF-8 (tolerating an incomplete trailing multi-byte sequence
+/// truncated at the [`SNIFF_READ_CAP`] boundary).
+fn looks_like_text(bytes: &[u8]) -> bool {
+    const ALLOWED_CONTROL: &[u8] = &[b'\t', b'\n', b'\r', 0x0b, 0x0c];
+    if bytes.contains(&0u8) {
+        return false;
+    }
+    let control = bytes
+        .iter()
+        .filter(|&&b| b < 0x20 && !ALLOWED_CONTROL.contains(&b) || b == 0x7f)
+        .count();
+    // More than 2% disallowed control bytes marks binary content.
+    if control * 50 > bytes.len() {
+        return false;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(e) if e.error_len().is_none() => true, // truncated tail at the cap
+        Err(_) => false,
+    }
+}
+
+/// Bounded filesystem wrapper around [`sniff_kind_label_from_bytes`]: inspects
+/// metadata before opening, reads only regular files, caps the read at
+/// [`SNIFF_READ_CAP`] bytes, and returns the generic fallback label on any I/O
+/// error or non-regular entry (directories, broken symlinks, FIFOs, sockets,
+/// devices).
+pub fn sniff_file_kind(path: &Path) -> &'static str {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return SNIFF_FALLBACK_LABEL;
+    };
+    if !meta.is_file() {
+        return SNIFF_FALLBACK_LABEL;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return SNIFF_FALLBACK_LABEL;
+    };
+    let mut buf = Vec::with_capacity(SNIFF_READ_CAP as usize);
+    let _ = (&mut file).take(SNIFF_READ_CAP).read_to_end(&mut buf);
+    sniff_kind_label_from_bytes(&buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1008,6 +1167,91 @@ mod tests {
         let roundtrip: MediaState =
             serde_json::from_str(&serde_json::to_string(&with_stale_sheet).unwrap()).unwrap();
         assert_eq!(roundtrip, with_stale_sheet);
+    }
+
+    #[test]
+    fn fit_page_scale_fits_whole_page_and_never_upscales() {
+        // Exact fit at 100% when page equals viewport.
+        assert!((ZoomState::fit_page_scale(612.0, 792.0, 612.0, 792.0) - 1.0).abs() < 1e-9);
+        // Width-constrained: 1224-wide page in a 612-wide viewport.
+        assert!((ZoomState::fit_page_scale(1224.0, 792.0, 612.0, 1000.0) - 0.5).abs() < 1e-9);
+        // Height-constrained: 1584-tall page in a 792-tall viewport.
+        assert!((ZoomState::fit_page_scale(612.0, 1584.0, 1000.0, 792.0) - 0.5).abs() < 1e-9);
+        // Small page in a large viewport never upscales past 100%.
+        assert_eq!(ZoomState::fit_page_scale(612.0, 792.0, 5000.0, 6000.0), 1.0);
+        // Degenerate inputs fall back to 1.0.
+        assert_eq!(ZoomState::fit_page_scale(0.0, 792.0, 500.0, 600.0), 1.0);
+        assert_eq!(ZoomState::fit_page_scale(612.0, 792.0, -1.0, 600.0), 1.0);
+        assert_eq!(
+            ZoomState::fit_page_scale(612.0, f64::NAN, 500.0, 600.0),
+            1.0
+        );
+    }
+
+    #[test]
+    fn fit_page_mode_transitions_and_serde_back_compat() {
+        // Default is Fit Width, not Fit Page.
+        let mut z = ZoomState::default();
+        assert!(z.is_fit());
+        assert!(!z.is_fit_page());
+
+        // Entering Fit Page clears any explicit scale.
+        z.set_scale(2.5);
+        assert!(!z.is_fit());
+        z.set_fit_page();
+        assert!(z.is_fit());
+        assert!(z.is_fit_page());
+        assert_eq!(z.scale, None);
+
+        // Explicit zoom or reset drops Fit Page back to Fit Width.
+        z.set_actual_size();
+        assert!(!z.is_fit_page());
+        z.set_fit_page();
+        z.reset_fit();
+        assert!(z.is_fit());
+        assert!(!z.is_fit_page());
+
+        // Legacy payloads from before FitPage existed (no `fit_page` field)
+        // deserialize as Fit Width.
+        let legacy: ZoomState =
+            serde_json::from_str(r#"{"scale":null,"pan_x":0.0,"pan_y":0.0}"#).unwrap();
+        assert_eq!(legacy, ZoomState::default());
+        assert!(!legacy.is_fit_page());
+
+        // Fit Page round-trips through the persisted representation.
+        let fit_page = ZoomState {
+            scale: None,
+            fit_page: true,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        };
+        let roundtrip: ZoomState =
+            serde_json::from_str(&serde_json::to_string(&fit_page).unwrap()).unwrap();
+        assert_eq!(roundtrip, fit_page);
+        assert!(roundtrip.is_fit_page());
+
+        // Legacy persisted MediaState::Pdf payloads restore cleanly on existing databases.
+        let legacy_pdf: MediaState = serde_json::from_str(
+            r#"{"kind":"pdf","zoom":{"scale":null,"pan_x":0.0,"pan_y":0.0},"page":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_pdf,
+            MediaState::Pdf {
+                zoom: ZoomState::default(),
+                page: 2,
+            }
+        );
+        assert!(legacy_pdf.is_valid());
+
+        // A Fit Page MediaState::Pdf survives a save/load round-trip.
+        let fit_pdf = MediaState::Pdf {
+            zoom: fit_page,
+            page: 3,
+        };
+        let restored: MediaState =
+            serde_json::from_str(&serde_json::to_string(&fit_pdf).unwrap()).unwrap();
+        assert_eq!(restored, fit_pdf);
     }
 
     #[test]
@@ -1536,6 +1780,7 @@ mod tests {
         let (iw, ih) = (2000.0, 1500.0);
         let mut restored = ZoomState {
             scale: Some(1.0),
+            fit_page: false,
             pan_x: 400.0,
             pan_y: -300.0,
         };
@@ -1553,6 +1798,7 @@ mod tests {
         // Zero-sized viewport (pre-layout default) leaves the restored offset untouched.
         let mut pending = ZoomState {
             scale: Some(1.0),
+            fit_page: false,
             pan_x: 250.0,
             pan_y: -150.0,
         };
@@ -1598,6 +1844,7 @@ mod tests {
         // Center-anchored zoom followed by clamp_pan keeps pan legal.
         let mut panned = ZoomState {
             scale: Some(2.0),
+            fit_page: false,
             pan_x: 1200.0,
             pan_y: 900.0,
         };
@@ -1624,5 +1871,203 @@ mod tests {
         assert!((px_up - (0.1_f64).exp()).abs() < 1e-9);
         let px_down = zoom_factor_from_scroll(false, -10.0).expect("px down");
         assert!(px_down < 1.0);
+    }
+
+    // #262 directory-tab content sniffing.
+    /// Hand-built minimal CFB (OLE2) container whose root entry carries the
+    /// Excel workbook CLSID — the smallest byte sequence infer classifies as
+    /// `application/vnd.ms-excel`.
+    fn minimal_ole2_xls_head() -> Vec<u8> {
+        let mut v = vec![0u8; 512];
+        v[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        v[24..26].copy_from_slice(&0x003Eu16.to_le_bytes()); // minor version
+        v[26..28].copy_from_slice(&0x0003u16.to_le_bytes()); // v3, 512-byte sectors
+        v[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes()); // little-endian
+        v[30..32].copy_from_slice(&9u16.to_le_bytes()); // sector shift
+        v[32..34].copy_from_slice(&6u16.to_le_bytes()); // mini sector shift
+        v[44..48].copy_from_slice(&1u32.to_le_bytes()); // one FAT sector
+        v[48..52].copy_from_slice(&1u32.to_le_bytes()); // directory at sector 1
+        v[56..60].copy_from_slice(&4096u32.to_le_bytes()); // mini stream cutoff
+        v[60..64].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes()); // no mini FAT
+        v[64..68].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes()); // no DIFAT chain
+        v[68..72].copy_from_slice(&0xFFFFFFFEu32.to_le_bytes()); // DIFAT chain ends here
+        v[72..76].copy_from_slice(&0u32.to_le_bytes()); // zero DIFAT sectors
+        // DIFAT: FAT sector at 0, remaining entries FREE_SECT.
+        v[76..80].copy_from_slice(&0u32.to_le_bytes());
+        for cell in v[80..512].chunks_mut(4) {
+            cell.copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+        }
+        // FAT sector: FAT[0]=FATSECT, FAT[1]=ENDOFCHAIN (directory), rest free.
+        let mut fat = vec![0u8; 512];
+        for (i, cell) in [0xFFFFFFFDu32, 0xFFFFFFFE].iter().enumerate() {
+            fat[i * 4..i * 4 + 4].copy_from_slice(&cell.to_le_bytes());
+        }
+        for cell in fat[8..].chunks_mut(4) {
+            cell.copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+        }
+        v.extend_from_slice(&fat);
+        // Directory sector: Root Entry with the Excel CLSID, then empty slots.
+        let mut dir = vec![0u8; 512];
+        let name: Vec<u8> = "Root Entry"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        dir[0..name.len()].copy_from_slice(&name);
+        dir[64..66].copy_from_slice(&(name.len() as u16 + 2).to_le_bytes());
+        dir[66] = 5; // root storage entry
+        dir[67] = 1; // black
+        for cell in dir[68..80].chunks_mut(4) {
+            cell.copy_from_slice(&0xFFFFFFFFu32.to_le_bytes()); // no siblings/child
+        }
+        dir[80..96].copy_from_slice(&[
+            0x10, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ]);
+        v.extend_from_slice(&dir);
+        v
+    }
+
+    fn padded(head: &[u8]) -> Vec<u8> {
+        let mut v = head.to_vec();
+        v.resize(300, b'A');
+        v
+    }
+
+    #[test]
+    fn sniff_magic_labels_match_deterministic_precedence() {
+        const M4A_HEAD: &[u8] = b"\x00\x00\x00\x20ftypM4A\x00\x00\x00\x00M4A mp42";
+        const AAC_ADTS_HEAD: &[u8] = b"\xFF\xF1\x50\x80\x00\x1F";
+        let mach = {
+            let mut v = vec![0xce, 0xfa, 0xed, 0xfe];
+            v.extend_from_slice(b"rest");
+            v
+        };
+        let mut tar = vec![0u8; 257];
+        tar.extend_from_slice(b"ustar\x000000\x00");
+        let tar_name = &tar[..];
+        let zip = padded(b"PK\x03\x04rest");
+        let zip_name = &zip[..];
+        let opus = {
+            let mut v = padded(b"OggS\x00\x02\x00\x00rest");
+            v[28..36].copy_from_slice(b"OpusHead");
+            v
+        };
+        let mp3 = padded(b"ID3\x04\x00\x00\x00\x00\x00\x00");
+        let wav = padded(b"RIFF\x24\x00\x00\x00WAVEfmt ");
+        let flac = padded(b"fLaC\x00\x00\x00\x22");
+        let mut webm = b"\x1aE\xdf\xa3\x42\x82\x84webm".to_vec();
+        webm.resize(300, b'A');
+        let ogg = padded(b"OggS\x00\x02\x00\x00rest");
+        let elf = padded(b"\x7fELF\x02\x01\x01\x00rest");
+        let xlsx = xlsx_head();
+        let docx = docx_head();
+        let ole2_xls = minimal_ole2_xls_head();
+        // AIFF matches `audio/x-aiff`, which no specific label covers, so it
+        // exercises the generic `audio/*` fallback label.
+        let aiff = padded(b"FORM\x00\x00\x10\x00AIFF");
+        let cases: &[(&[u8], &str)] = &[
+            (b"%PDF-1.7\n1 0 obj\n", "PDF"),
+            (PNG_HEAD, "PNG"),
+            (JPEG_HEAD, "JPEG"),
+            (GIF_HEAD, "GIF"),
+            (WEBP_HEAD, "WebP"),
+            (BMP_HEAD, "BMP"),
+            (TIFF_LE_HEAD, "TIFF"),
+            (HEIC_HEAD, "Image"),
+            (&xlsx, "XLSX"),
+            (&docx, "DOCX"),
+            (b"\x1f\x8b\x08\x00rest", "GZIP"),
+            (b"Rar!\x1a\x07\x01\x00rest", "RAR"),
+            (b"7z\xbc\xaf\x27\x1crest", "7Z"),
+            (tar_name, "TAR"),
+            (zip_name, "ZIP"),
+            (&elf, "Executable"),
+            (&mach, "Executable"),
+            (b"\x00asm\x01\x00\x00\x00", "WASM"),
+            (&ogg, "OGG"),
+            (&opus, "OPUS"),
+            (&mp3, "MP3"),
+            (&wav, "WAV"),
+            (&flac, "FLAC"),
+            (M4A_HEAD, "M4A"),
+            (AAC_ADTS_HEAD, "AAC"),
+            (&ole2_xls, "XLS"),
+            (&aiff, "Audio"),
+            (&webm, "Video"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(sniff_kind_label_from_bytes(bytes), *expected);
+        }
+    }
+
+    #[test]
+    fn sniff_text_heuristic_script_and_binary_fallback() {
+        assert_eq!(
+            sniff_kind_label_from_bytes(b"#!/bin/sh\necho hi\n"),
+            "Script"
+        );
+        assert_eq!(sniff_kind_label_from_bytes(b"plain text\n"), "Text");
+        assert_eq!(sniff_kind_label_from_bytes(b""), "File");
+        // NUL marks binary.
+        assert_eq!(sniff_kind_label_from_bytes(b"hello\x00world"), "File");
+        // Excessive control bytes mark binary.
+        assert_eq!(
+            sniff_kind_label_from_bytes(&[1u8, 2, 3, 4].repeat(20)),
+            "File"
+        );
+        // A few stray control bytes stay text.
+        assert_eq!(sniff_kind_label_from_bytes(b"a\x0bb\x0cc\n"), "Text");
+        // Invalid UTF-8 (not just an incomplete tail) is binary.
+        assert_eq!(sniff_kind_label_from_bytes(&[0xc3, 0x28, b'a']), "File");
+        // Incomplete trailing multi-byte sequence truncated at the cap is text.
+        assert_eq!(sniff_kind_label_from_bytes(&[b'a', 0xc3]), "Text");
+        assert_eq!(sniff_kind_label_from_bytes(&[0xe2, 0x82]), "Text");
+    }
+
+    #[test]
+    fn sniff_file_kind_wrapper_is_bounded_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("omni-sniff-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        // Regular file with PNG magic sniffs by content.
+        let png = dir.join("extensionless");
+        std::fs::write(&png, PNG_HEAD).unwrap();
+        assert_eq!(sniff_file_kind(&png), "PNG");
+
+        // Read cap: a script with NULs only after the 4 KiB boundary is text.
+        let big = dir.join("truncated_tail");
+        let mut body = b"#!/bin/sh\n".to_vec();
+        body.resize(SNIFF_READ_CAP as usize, b'a');
+        body.extend_from_slice(&[0u8; 64]); // beyond the cap, never read
+        std::fs::write(&big, &body).unwrap();
+        assert_eq!(sniff_file_kind(&big), "Script");
+
+        // Directory returns the fallback without opening.
+        assert_eq!(sniff_file_kind(&dir), "File");
+        // Broken symlink returns the fallback.
+        let broken = dir.join("broken_link");
+        let _ = std::fs::remove_file(&broken);
+        std::os::unix::fs::symlink(dir.join("missing-target"), &broken).unwrap();
+        assert_eq!(sniff_file_kind(&broken), "File");
+        // Missing path returns the fallback.
+        assert_eq!(sniff_file_kind(&dir.join("nope")), "File");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sniff_file_kind_returns_fallback_for_fifo() {
+        let dir = std::env::temp_dir().join(format!("omni-sniff-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // The `meta.is_file()` gate must reject the FIFO without opening it
+        // (opening would block forever waiting for a writer).
+        assert_eq!(sniff_file_kind(&fifo), "File");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

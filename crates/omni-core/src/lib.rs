@@ -1,20 +1,50 @@
+pub mod active_search;
+pub mod add_folder;
+pub mod address_bar;
 pub mod audio_edit;
+pub mod browser_visibility;
 pub mod buffers;
+pub mod copy_name;
+pub mod copy_path;
+pub mod creation_menu;
 pub mod csv;
+pub mod dir_history;
+pub mod dir_history_menu;
+pub mod directory_columns;
+pub mod explorer_keyboard;
+pub mod explorer_menu;
+pub mod explorer_state;
+pub mod external_open;
+pub mod favorites;
 pub mod json;
 pub mod languages;
 mod layout;
 pub mod markdown;
+pub mod marquee;
+pub mod media_transforms;
+pub mod nav_gesture;
 pub mod observability;
+pub mod pane_menu;
+pub mod path_bar;
+pub mod pdf_selection;
 pub mod python_completions;
 pub mod python_indent;
+pub mod python_run;
+pub mod row_click;
+pub mod scan_generation;
+pub mod secondary_click;
+pub mod selection_model;
 pub mod settings;
 pub mod sheet_edit;
 pub mod store;
+pub mod tab_close_slot;
 pub mod tab_footer;
+pub mod tab_title;
+pub mod tab_toolbar;
 pub mod transforms;
 pub mod ui_state;
 pub mod viewer;
+pub mod window_chrome;
 use anyhow::{Result, ensure};
 pub use layout::*;
 use serde::{Deserialize, Serialize};
@@ -24,7 +54,7 @@ use std::{
     path::{Path, PathBuf},
 };
 pub use store::{Store, read_text, save_text};
-pub use ui_state::{Toast, ToastStack, ZenSidebar};
+pub use ui_state::{Toast, ToastAction, ToastStack, ZenSidebar};
 pub use viewer::{MediaState, ViewerKind, ZoomState};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -51,6 +81,19 @@ impl Resource {
         matches!(
             self,
             Self::Editor(_) | Self::Directory(_) | Self::Terminal(_) | Self::Browser(_)
+        )
+    }
+
+    /// True for PDF viewer tabs (rich `Media` state). Legacy paged-file
+    /// tabs are deliberately excluded — title truncation (#230) applies
+    /// only to the current PDF viewer.
+    pub fn is_pdf_media(&self) -> bool {
+        matches!(
+            self,
+            Self::Media {
+                state: crate::viewer::MediaState::Pdf { .. },
+                ..
+            }
         )
     }
 }
@@ -180,8 +223,8 @@ impl Default for Session {
             roots: Vec::new(),
             explorer: false,
             inspector: false,
-            left: 228.,
-            right: 230.,
+            left: Self::DEFAULT_EXPLORER_WIDTH,
+            right: Self::DEFAULT_INSPECTOR_WIDTH,
             next: 4,
             scratch: 1,
             recents: Vec::new(),
@@ -210,6 +253,12 @@ pub struct CloseVerdict {
 impl Session {
     pub const SIDEBAR_MIN_WIDTH: f32 = 120.;
     pub const SIDEBAR_MAX_WIDTH: f32 = 600.;
+    /// Default Explorer sidebar width; also what double-clicking its resize
+    /// grip restores (#216).
+    pub const DEFAULT_EXPLORER_WIDTH: f32 = 228.;
+    /// Default Inspector sidebar width; also what double-clicking its resize
+    /// grip restores (#216).
+    pub const DEFAULT_INSPECTOR_WIDTH: f32 = 230.;
 
     // --- Read-only accessors ---
 
@@ -304,6 +353,23 @@ impl Session {
 
     pub fn resize_split(&mut self, id: Id, ratio: f32) {
         self.layout.resize(id, ratio);
+    }
+
+    /// Double-click reset (#216): snap one split back to exact 50/50,
+    /// siblings untouched. `false` when nothing changed.
+    pub fn reset_split(&mut self, id: Id) -> bool {
+        self.layout.reset_ratio(id)
+    }
+
+    /// Double-click reset (#216): restore a sidebar to its shared default
+    /// width constant (Explorer 228, Inspector 230).
+    pub fn reset_sidebar_width(&mut self, explorer_side: bool) {
+        let width = if explorer_side {
+            Self::DEFAULT_EXPLORER_WIDTH
+        } else {
+            Self::DEFAULT_INSPECTOR_WIDTH
+        };
+        self.set_sidebar_width(explorer_side, width);
     }
 
     pub fn equalize_splits(&mut self) -> bool {
@@ -757,6 +823,23 @@ impl Session {
         }
     }
 
+    /// Promote `id` from a preview tab to a permanent tab in place (issue
+    /// #215): clears the preview flag so subsequent single-click file
+    /// previews no longer replace it. A no-op returning `false` on any tab
+    /// that is not a preview — permanent and pinned tabs stay unchanged, so
+    /// double-clicking them neither alters state nor requires a save.
+    /// GPUI-free so the promote decision is testable without a window.
+    pub fn promote_preview(&mut self, id: Id) -> bool {
+        let Some(t) = self.tabs.get_mut(&id) else {
+            return false;
+        };
+        if !t.preview {
+            return false;
+        }
+        t.preview = false;
+        true
+    }
+
     /// Create a document record for `path` and return its id.
     pub fn create_document(&mut self, path: PathBuf) -> Id {
         let doc = self.alloc();
@@ -1076,6 +1159,71 @@ mod toast_tests {
     }
 
     #[test]
+    fn default_push_has_no_action_and_the_default_lifetime() {
+        let mut stack = ToastStack::default();
+        let id = stack.push("Copied", 0);
+        let toast = stack
+            .toasts()
+            .iter()
+            .find(|t| t.id == id)
+            .expect("pushed pill");
+        assert_eq!(toast.action_label, None);
+        assert_eq!(toast.action, None);
+        // Expired exactly at the default lifetime.
+        stack.expire(ToastStack::LIFETIME_MS);
+        assert!(stack.toasts().is_empty());
+    }
+
+    #[test]
+    fn action_pill_carries_label_payload_and_per_toast_lifetime() {
+        let mut stack = ToastStack::default();
+        let id = stack.push_with_action(
+            "Moved report.md to Trash",
+            Some("Undo"),
+            Some(ToastAction::Undo(7)),
+            ToastStack::TRASH_UNDO_LIFETIME_MS,
+            0,
+        );
+        let toast = stack
+            .toasts()
+            .iter()
+            .find(|t| t.id == id)
+            .expect("pushed pill");
+        assert_eq!(toast.text, "Moved report.md to Trash");
+        assert_eq!(toast.action_label.as_deref(), Some("Undo"));
+        assert_eq!(toast.action, Some(ToastAction::Undo(7)));
+        // Still live past the default lifetime, expires at its own.
+        stack.expire(ToastStack::LIFETIME_MS);
+        assert_eq!(
+            stack.toasts().iter().map(|t| t.id).collect::<Vec<_>>(),
+            [id]
+        );
+        stack.expire(ToastStack::TRASH_UNDO_LIFETIME_MS);
+        assert!(stack.toasts().is_empty());
+    }
+
+    #[test]
+    fn mixed_pills_expire_on_their_own_lifetimes() {
+        let mut stack = ToastStack::default();
+        let quick = stack.push("quick", 0);
+        let undo = stack.push_with_action(
+            "Moved a to Trash",
+            Some("Undo"),
+            Some(ToastAction::Undo(1)),
+            ToastStack::TRASH_UNDO_LIFETIME_MS,
+            0,
+        );
+        stack.expire(ToastStack::LIFETIME_MS);
+        assert_eq!(
+            stack.toasts().iter().map(|t| t.id).collect::<Vec<_>>(),
+            [undo]
+        );
+        stack.expire(ToastStack::TRASH_UNDO_LIFETIME_MS);
+        assert!(stack.toasts().is_empty());
+        let _ = quick;
+    }
+
+    #[test]
     fn click_dismisses_the_targeted_pill_and_esc_dismisses_the_newest() {
         let mut stack = ToastStack::default();
         let a = stack.push("a", 0);
@@ -1119,6 +1267,35 @@ mod tests {
         s.record_recent(&PathBuf::from("/tmp/file30.txt"));
         assert_eq!(s.recents[0], PathBuf::from("/tmp/file30.txt"));
         assert_eq!(s.recents.len(), Session::RECENTS_CAP);
+    }
+
+    #[test]
+    fn double_click_resets_split_and_sidebar_widths() {
+        let mut s = Session::default();
+        let mut layout = s.layout().clone();
+        layout.split(1, 100, Layout::single(2, 20), true, false);
+        let mut s = Session {
+            layout,
+            ..Session::default()
+        };
+        s.resize_split(100, 0.8);
+        s.set_sidebar_width(true, 400.);
+        s.set_sidebar_width(false, 500.);
+
+        // Divider reset: only the target split snaps to exactly one half.
+        assert!(s.reset_split(100));
+        assert!(matches!(s.layout(), Layout::Split { ratio, .. } if *ratio == 0.5));
+        // A second double-click on an already-centered divider is a no-op.
+        assert!(!s.reset_split(100));
+
+        // Grip resets restore the shared default constants, even when the
+        // requested width is outside the clamp range (the default is inside).
+        s.reset_sidebar_width(true);
+        s.reset_sidebar_width(false);
+        assert_eq!(s.left(), Session::DEFAULT_EXPLORER_WIDTH);
+        assert_eq!(s.right(), Session::DEFAULT_INSPECTOR_WIDTH);
+        assert_eq!(Session::DEFAULT_EXPLORER_WIDTH, 228.);
+        assert_eq!(Session::DEFAULT_INSPECTOR_WIDTH, 230.);
     }
 
     #[test]
@@ -1561,6 +1738,7 @@ dark_theme = "one-dark-pro"
                     state: MediaState::Image {
                         zoom: ZoomState {
                             scale: Some(2.5),
+                            fit_page: false,
                             pan_x: -40.0,
                             pan_y: 18.0,
                         },
@@ -1598,6 +1776,7 @@ dark_theme = "one-dark-pro"
             state: MediaState::Image {
                 zoom: ZoomState {
                     scale: Some(99.0),
+                    fit_page: false,
                     pan_x: 0.0,
                     pan_y: 0.0,
                 },
@@ -1611,6 +1790,7 @@ dark_theme = "one-dark-pro"
             state: MediaState::Pdf {
                 zoom: ZoomState {
                     scale: Some(1.5),
+                    fit_page: false,
                     pan_x: 0.0,
                     pan_y: 0.0,
                 },
@@ -1640,6 +1820,7 @@ dark_theme = "one-dark-pro"
             state: MediaState::Pdf {
                 zoom: ZoomState {
                     scale: Some(0.01),
+                    fit_page: false,
                     pan_x: 0.0,
                     pan_y: 0.0,
                 },
@@ -1856,6 +2037,29 @@ mod tab_lifecycle_tests {
         assert!(replaced2.is_none(), "no preview replacement for plain tabs");
         assert!(s.tabs.contains_key(&preview), "the preview survives");
         assert_eq!(s.layout.pane(s.active).active, plain);
+    }
+
+    #[test]
+    fn promote_preview_clears_the_flag_in_place() {
+        let mut s = Session::default();
+        let (preview, _) = s.append_to_active(Resource::Editor(11), true);
+        assert!(s.tabs[&preview].preview);
+        assert!(s.promote_preview(preview), "a preview promotes");
+        assert!(!s.tabs[&preview].preview, "the flag clears in place");
+        assert!(
+            s.layout.pane(s.active).tabs.contains(&preview),
+            "the tab stays in its slot"
+        );
+        assert_eq!(s.layout.pane(s.active).active, preview);
+    }
+
+    #[test]
+    fn promote_is_a_no_op_on_permanent_and_missing_tabs() {
+        let mut s = Session::default();
+        let (plain, _) = s.append_to_active(Resource::Editor(12), false);
+        assert!(!s.promote_preview(plain), "permanent tabs do not promote");
+        assert!(!s.tabs[&plain].preview);
+        assert!(!s.promote_preview(999), "missing tabs no-op");
     }
 
     #[test]

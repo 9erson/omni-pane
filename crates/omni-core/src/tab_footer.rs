@@ -47,6 +47,26 @@ impl TextMetrics {
     }
 }
 
+/// A single selected directory entry as the footer renders it.
+///
+/// `size` and `kind` are pre-formatted display segments; `None` (or
+/// whitespace-only text) means the segment is omitted from the footer line.
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+pub struct SelectedItemSummary {
+    pub name: String,
+    /// Pre-formatted size label (`828.8 KB`, `0 B`, or `—` when the
+    /// sizing budget was exceeded); `None` while sizing is still in flight.
+    pub size: Option<String>,
+    /// Pre-formatted kind label (`JS`, `TXT`, `Folder`); `None` when unknown.
+    pub kind: Option<String>,
+}
+
+impl SelectedItemSummary {
+    fn segment(value: &Option<String>) -> Option<&str> {
+        value.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
 /// Typed per-tab summary shared by the pane footer and inspector preview card.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TabSummary {
@@ -106,6 +126,17 @@ pub enum TabSummary {
     Directory {
         path: Option<String>,
         name: String,
+        /// Visible item count (files + subfolders, placeholders excluded).
+        items: usize,
+        /// Visible hidden (dot-prefixed) item count; meaningful only when
+        /// `show_hidden` is set.
+        hidden: usize,
+        /// Whether hidden files are currently shown in the listing.
+        show_hidden: bool,
+        /// Number of selected entries in the listing.
+        selected_count: usize,
+        /// Details of the sole selected entry when exactly one is selected.
+        selected_item: Option<SelectedItemSummary>,
     },
     Terminal {
         cwd: String,
@@ -298,13 +329,52 @@ impl TabFooterInfo {
                 left_parts.push(file_type.clone());
                 right_parts.push("Large File".to_owned());
             }
-            TabSummary::Directory { path, .. } => {
-                if let Some(p) = path {
-                    left_parts.push(p.clone());
+            TabSummary::Directory {
+                path,
+                name: _,
+                items,
+                hidden,
+                show_hidden,
+                selected_count,
+                selected_item,
+            } => {
+                // A blank or missing sole-selected name is invalid: fall
+                // through to the counts form instead of an empty segment.
+                if *selected_count == 1
+                    && let Some(item) = selected_item
+                    && !item.name.trim().is_empty()
+                {
+                    let mut segments = vec![item.name.trim().to_owned()];
+                    if let Some(size) = SelectedItemSummary::segment(&item.size) {
+                        segments.push(size.to_owned());
+                    }
+                    if let Some(kind) = SelectedItemSummary::segment(&item.kind) {
+                        segments.push(kind.to_owned());
+                    }
+                    left_parts.push(segments.join(" · "));
+                } else if *selected_count > 0 {
+                    // Hidden is a listing-level count and comes before the
+                    // selected count per the spec's fixed order.
+                    let item_label = if *items == 1 { "item" } else { "items" };
+                    let mut counts = format!("{items} {item_label}");
+                    if *show_hidden {
+                        counts.push_str(&format!(", {hidden} hidden"));
+                    }
+                    counts.push_str(&format!(", {selected_count} selected"));
+                    left_parts.push(counts);
                 } else {
-                    left_parts.push("Directory".to_owned());
+                    let item_label = if *items == 1 { "item" } else { "items" };
+                    let mut counts = format!("{items} {item_label}");
+                    if *show_hidden {
+                        counts.push_str(&format!(", {hidden} hidden"));
+                    }
+                    left_parts.push(counts);
                 }
-                right_parts.push("Directory".to_owned());
+                if let Some(p) = path {
+                    right_parts.push(p.clone());
+                } else {
+                    right_parts.push("Directory".to_owned());
+                }
             }
             TabSummary::Terminal { cwd } => {
                 if cwd.is_empty() {
@@ -450,6 +520,257 @@ mod tests {
         let err = TabFooterInfo::from_summary(&TabSummary::Error);
         assert_eq!(err.left, "Error");
         assert_eq!(err.right, "Unavailable");
+    }
+
+    #[test]
+    fn footer_directory_counts_singular_plural_and_hidden() {
+        let summary = |items, hidden, show_hidden| TabSummary::Directory {
+            path: Some("/tmp/src".into()),
+            name: "src".into(),
+            items,
+            hidden,
+            show_hidden,
+            selected_count: 0,
+            selected_item: None,
+        };
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(0, 0, false)).left,
+            "0 items"
+        );
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(1, 0, false)).left,
+            "1 item"
+        );
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(5, 0, false)).left,
+            "5 items"
+        );
+        // When hidden files are shown the count is always appended, even 0.
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(0, 0, true)).left,
+            "0 items, 0 hidden"
+        );
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(1, 1, true)).left,
+            "1 item, 1 hidden"
+        );
+        assert_eq!(
+            TabFooterInfo::from_summary(&summary(5, 0, true)).left,
+            "5 items, 0 hidden"
+        );
+    }
+
+    #[test]
+    fn footer_directory_path_on_right_with_directory_fallback() {
+        let with_path = TabFooterInfo::from_summary(&TabSummary::Directory {
+            path: Some("/tmp/src".into()),
+            name: "src".into(),
+            items: 12,
+            hidden: 3,
+            show_hidden: true,
+            selected_count: 0,
+            selected_item: None,
+        });
+        assert_eq!(with_path.left, "12 items, 3 hidden");
+        assert_eq!(with_path.right, "/tmp/src");
+
+        let no_path = TabFooterInfo::from_summary(&TabSummary::Directory {
+            path: None,
+            name: String::new(),
+            items: 0,
+            hidden: 0,
+            show_hidden: false,
+            selected_count: 0,
+            selected_item: None,
+        });
+        assert_eq!(no_path.left, "0 items");
+        assert_eq!(no_path.right, "Directory");
+    }
+
+    #[test]
+    fn footer_directory_single_selection_joins_segments_with_middle_dots() {
+        let footer = |name: &str, size: Option<&str>, kind: Option<&str>| {
+            TabFooterInfo::from_summary(&TabSummary::Directory {
+                path: Some("/tmp/src".into()),
+                name: "src".into(),
+                items: 48,
+                hidden: 0,
+                show_hidden: false,
+                selected_count: 1,
+                selected_item: Some(SelectedItemSummary {
+                    name: name.into(),
+                    size: size.map(Into::into),
+                    kind: kind.map(Into::into),
+                }),
+            })
+            .left
+        };
+
+        assert_eq!(
+            footer("App.js", Some("828.8 KB"), Some("JS")),
+            "App.js · 828.8 KB · JS"
+        );
+        assert_eq!(
+            footer("empty.txt", Some("0 B"), Some("TXT")),
+            "empty.txt · 0 B · TXT"
+        );
+        assert_eq!(
+            footer("Makefile", Some("1.2 KB"), Some("Text")),
+            "Makefile · 1.2 KB · Text"
+        );
+        // Sizing still in flight: size omitted without dangling separator.
+        assert_eq!(footer("docs", None, Some("Folder")), "docs · Folder");
+        // Computed size present.
+        assert_eq!(
+            footer("docs", Some("1.24 MB"), Some("Folder")),
+            "docs · 1.24 MB · Folder"
+        );
+        // Budget exceeded em dash preserved.
+        assert_eq!(
+            footer("docs", Some("—"), Some("Folder")),
+            "docs · — · Folder"
+        );
+    }
+
+    #[test]
+    fn footer_directory_selection_omits_whitespace_only_segments() {
+        let footer = |size: Option<&str>, kind: Option<&str>| {
+            TabFooterInfo::from_summary(&TabSummary::Directory {
+                path: None,
+                name: "src".into(),
+                items: 3,
+                hidden: 0,
+                show_hidden: false,
+                selected_count: 1,
+                selected_item: Some(SelectedItemSummary {
+                    name: "App.js".into(),
+                    size: size.map(Into::into),
+                    kind: kind.map(Into::into),
+                }),
+            })
+            .left
+        };
+
+        assert_eq!(footer(Some("   "), Some("JS")), "App.js · JS");
+        assert_eq!(footer(Some("828.8 KB"), Some("  ")), "App.js · 828.8 KB");
+        assert_eq!(footer(Some(" "), Some("")), "App.js");
+    }
+
+    #[test]
+    fn footer_directory_multi_selection_shows_items_and_selected_counts() {
+        let footer = |items, selected_count, hidden, show_hidden| {
+            TabFooterInfo::from_summary(&TabSummary::Directory {
+                path: Some("/tmp/src".into()),
+                name: "src".into(),
+                items,
+                hidden,
+                show_hidden,
+                selected_count,
+                selected_item: Some(SelectedItemSummary {
+                    name: "App.js".into(),
+                    size: Some("828.8 KB".into()),
+                    kind: Some("JS".into()),
+                }),
+            })
+            .left
+        };
+        assert_eq!(footer(48, 3, 0, false), "48 items, 3 selected");
+        assert_eq!(footer(12, 3, 0, false), "12 items, 3 selected");
+        assert_eq!(footer(1, 2, 0, false), "1 item, 2 selected");
+        // Hidden segment appended only while hidden files are shown; it is a
+        // listing-level count, not a per-selection one.
+        assert_eq!(footer(48, 3, 2, true), "48 items, 2 hidden, 3 selected");
+    }
+
+    #[test]
+    fn footer_directory_transitions_0_1_multi_and_back_update_smoothly() {
+        // #330: the left line must move between the three formats with no
+        // stale text as the selection shrinks and clears.
+        let left = |selected_count: usize, show_hidden: bool| {
+            TabFooterInfo::from_summary(&TabSummary::Directory {
+                path: Some("/tmp/src".into()),
+                name: "src".into(),
+                items: 48,
+                hidden: 4,
+                show_hidden,
+                selected_count,
+                selected_item: if selected_count == 1 {
+                    Some(SelectedItemSummary {
+                        name: "App.js".into(),
+                        size: Some("828.8 KB".into()),
+                        kind: Some("JS".into()),
+                    })
+                } else {
+                    None
+                },
+            })
+            .left
+        };
+        assert_eq!(left(0, false), "48 items");
+        assert_eq!(left(1, false), "App.js · 828.8 KB · JS");
+        assert_eq!(left(2, false), "48 items, 2 selected");
+        assert_eq!(left(5, false), "48 items, 5 selected");
+        assert_eq!(left(1, false), "App.js · 828.8 KB · JS");
+        assert_eq!(left(0, false), "48 items");
+        // Hidden variant tracks the same transitions.
+        assert_eq!(left(0, true), "48 items, 4 hidden");
+        assert_eq!(left(1, true), "App.js · 828.8 KB · JS");
+        assert_eq!(left(3, true), "48 items, 4 hidden, 3 selected");
+    }
+
+    #[test]
+    fn footer_directory_no_selection_delegates_to_item_counts() {
+        let footer = |items, hidden, show_hidden| {
+            TabFooterInfo::from_summary(&TabSummary::Directory {
+                path: Some("/tmp/src".into()),
+                name: "src".into(),
+                items,
+                hidden,
+                show_hidden,
+                selected_count: 0,
+                selected_item: None,
+            })
+            .left
+        };
+
+        assert_eq!(footer(0, 0, false), "0 items");
+        assert_eq!(footer(1, 0, false), "1 item");
+        assert_eq!(footer(48, 0, false), "48 items");
+        assert_eq!(footer(48, 5, true), "48 items, 5 hidden");
+    }
+
+    #[test]
+    fn footer_directory_single_selection_with_blank_or_missing_name_falls_back_to_counts() {
+        // (a) count 1 with no item details at all.
+        let missing = TabFooterInfo::from_summary(&TabSummary::Directory {
+            path: Some("/tmp/src".into()),
+            name: "src".into(),
+            items: 12,
+            hidden: 2,
+            show_hidden: true,
+            selected_count: 1,
+            selected_item: None,
+        });
+        assert_eq!(missing.left, "12 items, 2 hidden, 1 selected");
+        // (b) a blank name yields the counts form, never an empty segment.
+        let footer = |name: &str| {
+            TabFooterInfo::from_summary(&TabSummary::Directory {
+                path: None,
+                name: "src".into(),
+                items: 8,
+                hidden: 0,
+                show_hidden: false,
+                selected_count: 1,
+                selected_item: Some(SelectedItemSummary {
+                    name: name.into(),
+                    size: Some("828.8 KB".into()),
+                    kind: Some("JS".into()),
+                }),
+            })
+            .left
+        };
+        assert_eq!(footer(""), "8 items, 1 selected");
+        assert_eq!(footer("   "), "8 items, 1 selected");
     }
 
     #[test]

@@ -1,53 +1,262 @@
 // Targeted imports (replacing the crate-root glob).
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use super::Command;
 use super::Command::*;
-use super::operations::{Operation, duplicate};
+use super::operations::Operation;
 use super::{CLIP, FileEvent, Files, containing, git_status, home, listing::Row, name};
+use crate::icons;
 use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, ExternalPaths,
-    FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, Render, ScrollStrategy, Stateful,
-    Window, canvas, div, img, px, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DismissEvent, Div,
+    DragMoveEvent, ExternalPaths, Focusable as _, FontWeight, Hsla, Image, ImageFormat,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollStrategy,
+    Size, Stateful, UniformListDecoration, Window, anchored, canvas, deferred, div, img, px,
+    uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, Sizable as _,
+    ActiveTheme, Icon, IconName, Sizable as _,
+    button::{Button, ButtonVariants as _},
     input::Input,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
 };
-use objc2_app_kit::NSWorkspace;
-use objc2_foundation::NSString;
+use omni_core::directory_columns::{
+    DirectoryColumn, DragSnapshot, HORIZONTAL_CHROME, ResolvedColumn,
+};
+use omni_core::explorer_menu::{
+    ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
+    build_explorer_menu_multi,
+};
+use omni_core::favorites::RowSection;
+use omni_core::marquee::{marquee_drag_started, marquee_row_range};
+use omni_core::pane_menu::{MenuDescriptor, MenuEntry};
+use omni_core::row_click::{
+    ClickPhase, RowClickOutcome, RowKind, RowModifiers, RowSurface, row_click_outcome,
+};
+use omni_core::secondary_click::{
+    PointerButton, PointerModifiers, SecondaryClick, SelectionTransition, classify_secondary_click,
+    selection_transition as secondary_selection_transition,
+};
 
+/// An internal drag: the dragged paths (the whole ordered selection when the
+/// dragged row belongs to it, #334; a single path otherwise) plus whether
+/// the drag *origin* was a Favorites-section row (#271). The flag is
+/// section-aware, not the derived star flag: a workspace row living inside
+/// an expanded favorited folder still drags as a workspace item and moves,
+/// never reorders.
 #[derive(Clone)]
-struct Drag(PathBuf, bool);
+pub(crate) struct Drag {
+    paths: Vec<PathBuf>,
+    favorite_origin: bool,
+    /// Esc-cancellation flag (#295). Lives on the payload entity — not on
+    /// the source surface — so a drop handled by a different surface (a
+    /// directory tab, the Explorer sidebar) sees the same cancellation.
+    cancelled: bool,
+}
+
+/// #334: the ordered drag payload, pure — the whole selection in visual
+/// order when the dragged row belongs to it, else just that row.
+fn drag_payload(row: &Path, ordered_selection: &[PathBuf]) -> Vec<PathBuf> {
+    if ordered_selection.len() > 1 && ordered_selection.iter().any(|p| p == row) {
+        ordered_selection.to_vec()
+    } else {
+        vec![row.to_path_buf()]
+    }
+}
 impl Render for Drag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // #334: a multi-selection drag ghosts "<m> items" instead of one name.
+        let mut ghost =
+            div()
+                .bg(cx.theme().popover)
+                .rounded_md()
+                .px_2()
+                .child(if self.paths.len() > 1 {
+                    format!("{} items", self.paths.len())
+                } else {
+                    self.paths
+                        .first()
+                        .map(|p| name(p))
+                        .unwrap_or_else(|| String::from("(empty)"))
+                });
+        // ⌥-copy badge on the drag ghost (#295), shown live while Option is held.
+        if window.modifiers().alt {
+            ghost = ghost.child(
+                div()
+                    .ml_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("⧉ copy"),
+            );
+        }
+        ghost
+    }
+}
+
+/// Directory-tab row height in px; the marquee geometry and the uniform
+/// list share it (#328).
+pub(crate) const ROW_HEIGHT_PX: f32 = 24.0;
+
+/// Longest untruncated breadcrumb segment name before `…` clipping (#275).
+const CRUMB_MAX_CHARS: usize = 24;
+
+/// Live empty-space marquee state in a directory tab (#328). `start_*` and
+/// `current_*` are viewport-relative px; `viewport_top` is the window y of
+/// the list viewport captured at press. `active` flips once the press
+/// passes the drag threshold; before that, a release is a plain empty-space
+/// click that clears the selection.
+#[derive(Clone)]
+pub(crate) struct MarqueeState {
+    start_y: f32,
+    current_y: f32,
+    start_x: f32,
+    current_x: f32,
+    viewport_top: f32,
+    /// ⌘ or ⇧ at press: union with the pre-drag selection instead of
+    /// replacing it.
+    additive: bool,
+    /// Selection snapshot at press — the additive base and the Esc restore.
+    baseline: Vec<PathBuf>,
+    active: bool,
+}
+
+/// Drag payload that lets an empty-space press become a marquee; the state
+/// itself lives on [`Files::marquee`], the payload only carries the gesture.
+struct MarqueeDrag;
+impl Render for MarqueeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .bg(cx.theme().popover)
-            .rounded_md()
-            .px_2()
-            .child(name(&self.0))
+    }
+}
+
+/// Translucent accent marquee rectangle drawn as a uniform-list decoration,
+/// positioned in content coordinates and clipped to the list viewport by
+/// the list's own content mask (#328).
+struct MarqueeOverlay {
+    top_content: f32,
+    height: f32,
+    color: Hsla,
+}
+
+impl UniformListDecoration for MarqueeOverlay {
+    fn compute(
+        &self,
+        _: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: Point<Pixels>,
+        _: Pixels,
+        _: usize,
+        _: &mut Window,
+        _: &mut App,
+    ) -> AnyElement {
+        if self.height <= 0.0 {
+            return div().into_any_element();
+        }
+        div()
+            .absolute()
+            .left(px(0.))
+            .w(bounds.size.width)
+            .top(px(self.top_content))
+            .h(px(self.height))
+            .bg(self.color)
+            .into_any_element()
     }
 }
 
 impl Files {
-    fn command(&mut self, cmd: Command, p: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+    /// #335: batch open of a multi-selection. Applies only when `p` belongs
+    /// to a selection of two or more items; returning false lets single-item
+    /// callers keep their ordinary path. Every selected item is handled in
+    /// visual order: files open as kept (non-preview) tabs, folders expand
+    /// in place in the sidebar tree or open as directory tabs in a
+    /// directory-tab surface.
+    pub(crate) fn batch_open(&mut self, p: &Path, cx: &mut Context<Self>) -> bool {
+        if !self.selection.contains(p) || self.selection.len() < 2 {
+            return false;
+        }
+        let paths = self.selected_paths();
+        let tree = self.history.current().is_none();
+        let mut expanded = false;
+        for path in &paths {
+            let folder = match self.rows.iter().find(|r| &r.path == path) {
+                Some(row) => row.folder,
+                None => path.is_dir(),
+            };
+            match (tree, folder) {
+                // Sidebar tree: files open as kept tabs, folders expand.
+                (true, true) => {
+                    if self.expanded.insert(path.clone()) {
+                        expanded = true;
+                    }
+                }
+                (true, false) => cx.emit(FileEvent::SidebarOpen(path.clone())),
+                // Directory tab: files open as kept tabs, folders open as
+                // directory tabs.
+                (false, _) => cx.emit(FileEvent::Open(path.clone(), false)),
+            }
+        }
+        if expanded {
+            self.refresh(cx);
+        }
+        true
+    }
+
+    /// #333 windowed-test seam: dispatch an Explorer command exactly as the
+    /// shortcut table, menus and toolbar do.
+    #[cfg(test)]
+    pub(crate) fn command_for_test(
+        &mut self,
+        cmd: Command,
+        p: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command(cmd, p, w, cx)
+    }
+    pub(crate) fn command(
+        &mut self,
+        cmd: Command,
+        p: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // #279: disabled navigation controls are fully inert. Whatever the
+        // dispatch path (a stray synthetic click, a shortcut, a menu), a
+        // direction with nothing to go to must not run — not even the
+        // `self.error = None` below, so the error banner never flickers.
+        match cmd {
+            Back if !self.history.can_go_back() => return,
+            Forward if !self.history.can_go_forward() => return,
+            Up if p.parent().is_none() => return,
+            _ => {}
+        }
         self.error = None;
         let folder = containing(&p);
+        // #275, #277: the Focus Location shortcut opens the unified in-place
+        // path bar everywhere — directory tabs and the Explorer sidebar.
+        if cmd == Location {
+            self.begin_path_edit(w, cx);
+            return;
+        }
         match cmd {
-            NewFile | NewFolder | Rename | Move | Location | Add => {
+            // #273: the Add Folder flow opens the dedicated dialog card in
+            // the header region instead of the old inline input strip.
+            Add => self.open_add_dialog(w, cx),
+            // #275/#277: Location is handled by the early return above.
+            Location => {}
+            NewFile | NewFolder | Rename | Move => {
                 let value = match cmd {
                     Rename => name(&p),
-                    Location | Move => folder.display().to_string(),
-                    Add => home().display().to_string(),
+                    Move => folder.display().to_string(),
                     _ => String::new(),
                 };
-                if cmd == NewFolder && self.dir.is_none() && self.expanded.insert(folder.clone()) {
+                if cmd == NewFolder
+                    && self.history.current().is_none()
+                    && self.expanded.insert(folder.clone())
+                {
                     self.refresh(cx);
                 }
                 self.edit = Some((
@@ -63,53 +272,68 @@ impl Files {
                     input.focus(w, cx)
                 });
             }
-            Open => cx.emit(FileEvent::Open(p, false)),
-            Terminal => cx.emit(FileEvent::Terminal(folder)),
-            External | Finder | QuickLook => {
-                let mut command = std::process::Command::new(if cmd == QuickLook {
-                    "/usr/bin/qlmanage"
-                } else {
-                    "/usr/bin/open"
-                });
-                if cmd == Finder {
-                    command.arg("-R");
-                } else if cmd == QuickLook {
-                    command.arg("-p");
+            // #228: a sidebar-originated open keeps Explorer focus and skips
+            // the reveal; directory tabs keep the ordinary open policies.
+            // #335: Open on a multi-selection opens every selected item as
+            // one batch instead of just the primary.
+            Open => {
+                if !self.batch_open(&p, cx) {
+                    if self.history.current().is_none() {
+                        cx.emit(FileEvent::SidebarOpen(p))
+                    } else {
+                        cx.emit(FileEvent::Open(p, false))
+                    }
                 }
-                command.arg(p);
+            }
+            Terminal => cx.emit(FileEvent::Terminal(folder)),
+            QuickLook => {
+                let mut command = std::process::Command::new("/usr/bin/qlmanage");
+                command.arg("-p").arg(p);
                 cx.background_executor()
                     .spawn(async move {
                         let _ = command.status();
                     })
                     .detach();
             }
-            CopyPath => cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string())),
-            Copy | Cut => CLIP.with_borrow_mut(|c| *c = Some((p, cmd == Cut))),
+            // #333: the internal clipboard holds the whole multi-selection
+            // (visual order) when the command targets a selected row, else
+            // the single row — ⌘C/⌘X transfer the entire selection.
+            Copy | Cut => {
+                let paths = if self.selection.contains(&p) && self.selection.len() > 1 {
+                    self.selected_paths()
+                } else {
+                    vec![p]
+                };
+                CLIP.with_borrow_mut(|c| *c = Some((paths, cmd == Cut)));
+            }
             Paste => {
                 if let Some((from, cut)) = CLIP.with_borrow(Clone::clone) {
-                    self.transfer(from, folder, cut, cx)
-                }
-            }
-            Duplicate => match duplicate(&p) {
-                Ok(to) => self.run(Operation::Copy(p, to), false, cx),
-                Err(e) => self.error = Some(e.to_string()),
-            },
-            Undo => {
-                if let Some(u) = self.undo.last() {
-                    match u.checked() {
-                        Ok(op) => self.run(op, true, cx),
-                        Err(e) => self.error = Some(e.to_string()),
+                    if from.len() > 1 {
+                        self.transfer_many(from, folder, cut, cx)
+                    } else if let Some(from) = from.into_iter().next() {
+                        self.transfer(from, folder, cut, false, false, false, cx)
                     }
                 }
             }
-            Pin => {
-                if self.pins.contains(&p) {
-                    self.pins.retain(|x| x != &p)
+            Duplicate => {
+                let multi = self.selection.contains(&p) && self.selection.len() > 1;
+                if multi {
+                    let paths = self.selected_paths();
+                    self.duplicate_many(paths, cx)
                 } else {
-                    self.pins.push(p)
+                    self.duplicate(p, cx)
                 }
-                self.save_pins(cx)
             }
+            Undo => {
+                let id = self.undo.last().map(|(id, _)| *id);
+                let checked = self.undo.last().map(|(_, u)| u.checked());
+                match checked {
+                    Some(Ok(op)) => self.run(op, id, cx),
+                    Some(Err(e)) => self.error = Some(e.to_string()),
+                    None => {}
+                }
+            }
+            Pin => self.toggle_favorite(&p, cx),
             Remove => {
                 self.roots.retain(|x| x != &p);
                 self.refresh(cx);
@@ -120,25 +344,39 @@ impl Files {
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.clear();
                 }
+                // #268: counts are keyed by hidden mode; a flip drops them.
+                if let Ok(mut counts) = self.folder_counts.lock() {
+                    counts.clear();
+                }
                 self.refresh(cx)
             }
             Refresh => {
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.clear();
                 }
+                // #268: a manual refresh recomputes badges from scratch.
+                if let Ok(mut counts) = self.folder_counts.lock() {
+                    counts.clear();
+                }
                 self.refresh(cx)
             }
             Back | Forward => {
-                let (src, dst) = if cmd == Back {
-                    (&mut self.back, &mut self.forward)
+                // Single-step traversal through the shared history model;
+                // stale entries that no longer exist are pruned and skipped
+                // (#282). When every entry in that direction was stale, the
+                // current folder is kept and the last stale path is reported
+                // through the explorer error banner.
+                let step = if cmd == Forward {
+                    self.history.guarded_forward(|p: &Path| p.is_dir())
                 } else {
-                    (&mut self.forward, &mut self.back)
+                    self.history.guarded_back(|p: &Path| p.is_dir())
                 };
-                if let Some(next) = src.pop() {
-                    if let Some(prev) = self.dir.replace(next) {
-                        dst.push(prev)
+                match step {
+                    omni_core::dir_history::GuardedStep::Moved(_) => self.reset(cx),
+                    omni_core::dir_history::GuardedStep::Stale(p) => {
+                        self.error = Some(format!("Folder no longer exists: {}", p.display()));
                     }
-                    self.reset(cx)
+                    omni_core::dir_history::GuardedStep::Empty => {}
                 }
             }
             Up => {
@@ -159,6 +397,25 @@ impl Files {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
+        // #273: Escape during the Add Folder dialog closes the card without
+        // touching roots and returns keyboard focus to the Explorer.
+        if self.add_dialog.is_some() {
+            if k.key == "escape" {
+                self.cancel_add_dialog(w, cx);
+                cx.stop_propagation()
+            }
+            return;
+        }
+        // #275: Escape during path-bar editing discards the draft and any
+        // inline error, restores the unfocused breadcrumb, and returns
+        // keyboard focus to the file list.
+        if self.path_edit.is_some() {
+            if k.key == "escape" {
+                self.cancel_path_edit(w, cx);
+                cx.stop_propagation()
+            }
+            return;
+        }
         if self.edit.is_some() {
             if k.key == "escape" {
                 self.edit = None;
@@ -168,30 +425,105 @@ impl Files {
             }
             return;
         }
+        // Esc during an active file drag or marquee cancels it with zero
+        // filesystem side effects (#295). The cancelled flag lives on the
+        // Drag payload entity so a cross-surface drop sees it too. With
+        // nothing in flight, Esc is *not* consumed here — it bubbles so the
+        // workspace can dismiss toasts.
+        if k.key == "escape" {
+            // #328: Esc mid-marquee cancels the drag and restores the exact
+            // pre-drag selection.
+            if let Some(m) = self.marquee.take() {
+                if m.active {
+                    let baseline = m.baseline.clone();
+                    self.apply_marquee(0..0, &baseline, true, cx);
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            // A drag that already ended releases its payload entity, so a
+            // stale weak handle upgrades to `None` and Esc stays free.
+            if let Some(drag) = self.active_drag.take().and_then(|d| d.upgrade()) {
+                let _ = drag.update(cx, |d, _| d.cancelled = true);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        // #327/#329: multi-select keyboard on both surfaces — directory tabs
+        // and the sidebar tree. ⇧Up/⇧Down/⇧Home/⇧End extend or contract from
+        // the fixed anchor, scrolling the moving edge into view; ⌘A selects
+        // every visible selectable entry. Both stop before the shortcut
+        // table so previews and navigation never fire.
+        if !self.rows.is_empty() {
+            let selectable = super::listing::selectable_paths(&self.rows);
+            let extended = if k.modifiers.shift && !k.modifiers.platform {
+                match k.key.as_str() {
+                    "up" => {
+                        self.selection.extend_step(-1, &selectable);
+                        true
+                    }
+                    "down" => {
+                        self.selection.extend_step(1, &selectable);
+                        true
+                    }
+                    "home" => {
+                        if let Some(first) = selectable.first() {
+                            self.selection.extend_to(first, &selectable);
+                        }
+                        true
+                    }
+                    "end" => {
+                        if let Some(last) = selectable.last() {
+                            self.selection.extend_to(last, &selectable);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if extended {
+                self.selected = self.selection.primary().map(Path::to_path_buf);
+                if let Some(i) = self.index() {
+                    self.scroll.scroll_to_item(i, ScrollStrategy::Center);
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if k.modifiers.platform && k.key == "a" {
+                self.selection.select_all(&selectable);
+                self.selected = self.selection.primary().map(Path::to_path_buf);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
         let current = self
-            .dir
-            .clone()
+            .history
+            .current()
+            .map(Path::to_path_buf)
             .or_else(|| self.roots.first().cloned())
             .unwrap_or_else(home);
         let p = self.selected.clone().unwrap_or_else(|| current.clone());
-        let cmd = match (k.modifiers.platform, k.key.as_str()) {
-            (true, "l") => Some(Location),
-            (true, "[") => Some(Back),
-            (true, "]") => Some(Forward),
-            (true, "up") if self.dir.is_some() => Some(Up),
-            (true, ".") => Some(Hidden),
-            (true, "r") => Some(Refresh),
-            (true, "z") => Some(Undo),
-            (true, "v") => Some(Paste),
-            (true, "n") if k.modifiers.shift => Some(NewFolder),
-            _ if self.selected.is_none() => None,
-            (true, "c") => Some(if k.modifiers.alt { CopyPath } else { Copy }),
-            (true, "x") => Some(Cut),
-            (true, "d") => Some(Duplicate),
-            (false, "space") => Some(QuickLook),
-            (false, "f2") => Some(Rename),
-            _ => None,
-        };
+        // Dispatch comes straight from the shared declarative Explorer
+        // shortcut table (#300), so the handler and the cheatsheet's
+        // Explorer & Files section cannot drift. ⌘↑ keeps its own history
+        // guard; with no history it falls through to selection movement.
+        let cmd = crate::shortcuts_sheet::lookup_explorer_shortcut(
+            k.modifiers.platform,
+            k.modifiers.shift,
+            k.modifiers.alt,
+            k.key.as_str(),
+        )
+        .filter(|entry| !entry.needs_selection || self.selected.is_some())
+        .filter(|entry| {
+            entry.files_command != Some(Command::Up) || self.history.current().is_some()
+        })
+        .and_then(|entry| entry.files_command);
         if let Some(cmd) = cmd {
             self.command(
                 cmd,
@@ -204,56 +536,143 @@ impl Files {
                 cx,
             )
         } else if !self.rows.is_empty() {
-            let index = self.index();
-            let i = index.unwrap_or(0);
-            let row = self.rows[i].clone();
-            let next = match k.key.as_str() {
-                "down" if !k.modifiers.platform => {
-                    index.map_or(0, |i| (i + 1).min(self.rows.len() - 1))
+            // #229: the whole tree-navigation key matrix resolves through
+            // the pure omni-core transition model; this handler only
+            // executes the typed decision. Modifier discipline: plain
+            // Up/Down/Left/Right/Home/End/Enter (no ⌘/⌃/⌥) resolve to
+            // intents; ⌘Down is the sole modifier-bearing navigation key;
+            // every other combination stays unresolved so window-level
+            // pane-focus and pane-split arrow shortcuts propagate while
+            // the Explorer holds focus.
+            let tree = self.history.current().is_none();
+            let surface = if tree {
+                RowSurface::SidebarTree
+            } else {
+                RowSurface::DirectoryTab
+            };
+            let plain = !k.modifiers.platform && !k.modifiers.control && !k.modifiers.alt;
+            let key = match k.key.as_str() {
+                key if plain => match key {
+                    "up" => Some(omni_core::explorer_keyboard::NavKey::Up),
+                    "down" => Some(omni_core::explorer_keyboard::NavKey::Down),
+                    "left" => Some(omni_core::explorer_keyboard::NavKey::Left),
+                    "right" => Some(omni_core::explorer_keyboard::NavKey::Right),
+                    "home" => Some(omni_core::explorer_keyboard::NavKey::Home),
+                    "end" => Some(omni_core::explorer_keyboard::NavKey::End),
+                    "enter" => Some(omni_core::explorer_keyboard::NavKey::Enter),
+                    _ => None,
+                },
+                "down"
+                    if k.modifiers.platform
+                        && !k.modifiers.control
+                        && !k.modifiers.alt
+                        && !k.modifiers.shift =>
+                {
+                    Some(omni_core::explorer_keyboard::NavKey::CommandDown)
                 }
-                "up" => i.saturating_sub(1),
-                "home" => 0,
-                "end" => self.rows.len() - 1,
-                "left" if self.dir.is_none() => {
-                    if self.expanded.remove(&row.path) {
+                _ => None,
+            };
+            let Some(key) = key else {
+                return;
+            };
+            let nav_rows: Vec<omni_core::explorer_keyboard::NavRow> = self
+                .rows
+                .iter()
+                .map(|r| omni_core::explorer_keyboard::NavRow {
+                    path: r.path.clone(),
+                    folder: r.folder,
+                    depth: r.depth,
+                    // #265: `Empty` placeholder rows are non-selectable, so
+                    // pure navigation skips them uniformly.
+                    selectable: super::listing::is_entry(r),
+                })
+                .collect();
+            let decision = {
+                let expanded = |p: &Path| self.expanded.contains(p);
+                omni_core::explorer_keyboard::nav_decision(
+                    surface,
+                    key,
+                    &nav_rows,
+                    self.index(),
+                    &expanded,
+                )
+            };
+            use omni_core::explorer_keyboard::NavDecision;
+            match decision {
+                NavDecision::Unhandled => return,
+                NavDecision::Select { index, preview } => {
+                    self.selected = Some(self.rows[index].path.clone());
+                    self.selected_section = self.rows[index].section;
+                    // #327/#329: plain arrows collapse the selection back
+                    // to one row on both surfaces.
+                    let selectable = super::listing::selectable_paths(&self.rows);
+                    self.selection
+                        .select_single(&self.rows[index].path, &selectable);
+                    // #229: minimal scroll — steps nudge the new row in at
+                    // the near edge instead of center-jumping on every key;
+                    // Home/End jumps still center.
+                    let strategy = match key {
+                        omni_core::explorer_keyboard::NavKey::Down
+                        | omni_core::explorer_keyboard::NavKey::Right => ScrollStrategy::Bottom,
+                        omni_core::explorer_keyboard::NavKey::Up
+                        | omni_core::explorer_keyboard::NavKey::Left => ScrollStrategy::Top,
+                        _ => ScrollStrategy::Center,
+                    };
+                    self.scroll.scroll_to_item(index, strategy);
+                    // #229: instant preview on file steps rides #228's
+                    // non-focus-stealing seam; folder steps stay select-only.
+                    if let Some(p) = preview {
+                        cx.emit(FileEvent::SidebarPreview(p));
+                    }
+                    cx.notify();
+                }
+                NavDecision::Expand(p) => {
+                    // Reads only this folder through the per-directory
+                    // listing cache (refresh's cached load).
+                    if self.expanded.insert(p) {
+                        self.refresh(cx);
+                    }
+                }
+                NavDecision::Collapse(p) => {
+                    // Zero reads: prune the cache entry while removing.
+                    if self.expanded.remove(&p) {
                         if let Ok(mut cache) = self.cache.lock() {
-                            cache.remove(&row.path);
+                            cache.remove(&p);
                         }
                         self.refresh(cx);
-                        i
-                    } else {
-                        self.rows[..i]
-                            .iter()
-                            .rposition(|r| r.depth < row.depth)
-                            .unwrap_or(i)
                     }
                 }
-                "right" if row.folder && self.dir.is_none() => {
-                    if self.expanded.insert(row.path) {
-                        self.refresh(cx);
-                        i
-                    } else if self.rows.get(i + 1).is_some_and(|r| r.depth > row.depth) {
-                        i + 1
-                    } else {
-                        i
+                NavDecision::OpenFile(p) => {
+                    // #335: Enter on a file inside a multi-selection opens
+                    // the whole selection as one batch.
+                    if self.batch_open(&p, cx) {
+                        cx.stop_propagation();
+                        return;
                     }
-                }
-                "enter" | "down" | "right" => {
-                    if row.folder && self.dir.is_some() {
-                        self.navigate(row.path, cx)
-                    } else if row.folder && !k.modifiers.platform {
-                        self.toggle(row.path, cx)
+                    // Enter/⌘Down on a file: permanent open-and-focus.
+                    // #228: the sidebar goes through the non-focus-stealing
+                    // seam.
+                    if tree {
+                        cx.emit(FileEvent::SidebarOpen(p))
                     } else {
-                        cx.emit(FileEvent::Open(row.path, false))
+                        cx.emit(FileEvent::Open(p, false))
                     }
                     cx.stop_propagation();
                     return;
                 }
-                _ => return,
-            };
-            self.selected = Some(self.rows[next].path.clone());
-            self.scroll.scroll_to_item(next, ScrollStrategy::Center);
-            cx.notify();
+                NavDecision::ToggleFolder(p) => self.toggle(p, cx),
+                NavDecision::OpenFolder(p) => {
+                    // ⌘Down on a folder keeps opening it in a directory
+                    // tab; directory-tab Enter drills in.
+                    if tree {
+                        cx.emit(FileEvent::Navigate(p));
+                    } else {
+                        self.navigate(p, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+            }
         } else {
             return;
         }
@@ -268,19 +687,15 @@ impl Files {
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
         let mut items = vec![("New File…", NewFile), ("New Folder…", NewFolder)];
         if !background {
-            items.extend([
-                ("Open in Tab", Open),
-                ("Open Externally", External),
-                ("Quick Look", QuickLook),
-            ]);
+            items.extend([("Open in Tab", Open), ("Quick Look", QuickLook)]);
             if self.roots.contains(&p) {
                 items.push(("Remove from Workspace", Remove))
-            } else if folder && self.dir.is_none() {
+            } else if folder && self.history.current().is_none() {
                 items.push((
-                    if self.pins.contains(&p) {
-                        "Unpin"
+                    if self.favorites.contains(&p) {
+                        "Remove from Favorites"
                     } else {
-                        "Pin to Favorites"
+                        "Add to Favorites"
                     },
                     Pin,
                 ))
@@ -296,19 +711,38 @@ impl Files {
         if CLIP.with_borrow(|c| c.is_some()) {
             items.push(("Paste", Paste))
         }
-        items.extend([
-            ("Copy Path", CopyPath),
-            ("Reveal in Finder", Finder),
-            ("Terminal Here", Terminal),
-        ]);
+        items.extend([("Terminal Here", Terminal)]);
         let has_undo = !self.undo.is_empty();
         if has_undo {
             items.push(("Undo", Undo))
         }
         let weak = cx.weak_entity();
         move |mut menu, _, _| {
+            // Copy Path routes through the unified workspace command (#319):
+            // focus this surface and select the explicit target so target
+            // resolution picks it, then dispatch like the shortcuts and
+            // palette do.
+            let mut copy_path_menu = |mut menu: PopupMenu,
+                                      weak: gpui::WeakEntity<Files>,
+                                      menu_target: PathBuf|
+             -> PopupMenu {
+                menu.item(PopupMenuItem::new("Copy Path").on_click(move |_, w, cx| {
+                    let target = menu_target.clone();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.selected = Some(target);
+                        w.focus(&this.focus);
+                        cx.notify();
+                    });
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: crate::commands::Command::CopyPath,
+                        }),
+                        cx,
+                    );
+                }))
+            };
             for &(label, cmd) in &items {
-                if matches!(cmd, Open | Rename | CopyPath) {
+                if matches!(cmd, Open | Rename) {
                     menu = menu.separator()
                 }
                 let weak = weak.clone();
@@ -316,6 +750,21 @@ impl Files {
                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
                     let _ = weak.update(cx, |this, cx| this.command(cmd, p.clone(), w, cx));
                 }));
+            }
+            // Show in Finder routes through the #322 shared reveal helper on
+            // the explicit menu target, like the unified Explorer row menu —
+            // the legacy files-private `Finder` command is gone (#326).
+            menu = copy_path_menu(menu, weak.clone(), p.clone());
+            {
+                let weak = weak.clone();
+                let target = p.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Show in Finder").on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.reveal_explicit(&target, cx);
+                        });
+                    }),
+                );
             }
             if !background {
                 let weak = weak.clone();
@@ -341,28 +790,59 @@ impl Files {
             menu
         }
     }
-    fn icon(&mut self, row: &Row) -> Option<Arc<Image>> {
-        let key = if row.depth == 0 && self.dir.is_none()
-            || row.path.extension().is_some_and(|s| s == "app")
-        {
-            row.path.clone()
-        } else if row.folder {
-            PathBuf::from("/")
-        } else {
-            PathBuf::from(row.path.extension().unwrap_or_default())
-        };
+    /// Look up the icon for a row, requesting an asynchronous native
+    /// resolution on first sight (#263). Cached hits render immediately;
+    /// misses render the reserved 16pt slot and fill in when the
+    /// background task lands, so layout never shifts during load.
+    fn icon(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        let key = icons::icon_key(&row.path, row.folder, &row.kind, &icons::home_dir());
         if let Some(image) = self.icons.get(&key) {
             return Some(image.clone());
         }
-        let icon =
-            NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(row.path.to_str()?));
-        let data = icon.TIFFRepresentation()?;
-        let image = Arc::new(Image::from_bytes(ImageFormat::Tiff, data.to_vec()));
-        if self.icons.len() > 256 {
-            self.icons.clear()
+        // Negative cache: a previously failed lookup never retries.
+        let cached = self.icon_cache.lock().ok().and_then(|c| c.get(&key));
+        if cached.is_some() {
+            return None;
         }
-        self.icons.insert(key, image.clone());
-        Some(image)
+        let claimed = self
+            .icon_cache
+            .lock()
+            .map(|mut c| c.begin(key.clone()))
+            .unwrap_or(false);
+        if !claimed {
+            return None;
+        }
+        let source = self.icon_source.clone();
+        let fetch_key = key.clone();
+        let work = cx.background_executor().spawn(async move {
+            source.resolve(&fetch_key).map(|bitmap| {
+                let png = to_gpui_png(&bitmap);
+                (bitmap, png)
+            })
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Ok(mut cache) = this.icon_cache.lock() {
+                    cache.complete(
+                        key.clone(),
+                        result.as_ref().map(|(bitmap, _)| bitmap.clone()),
+                    );
+                }
+                if let Some((_, Some(png))) = result.as_ref() {
+                    let image = Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
+                    if this.icons.len() > icons::CACHE_CAPACITY
+                        && let Some(oldest) = this.icons.keys().next().cloned()
+                    {
+                        this.icons.remove(&oldest);
+                    }
+                    this.icons.insert(key.clone(), image);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        None
     }
 }
 
@@ -404,21 +884,15 @@ impl Files {
             .into_any_element()
     }
 
-    fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
-        let row = self.rows[i].clone();
-        let p = row.path.clone();
-        let selected = self.selected.as_ref() == Some(&p);
-        let tree = self.dir.is_none();
-        let expanded = self.expanded.contains(&p);
-        let icon = self.icon(&row);
+    /// #239 fix: section header rows are display-only — no selection,
+    /// preview, context menu or drag, and no empty-path payload. The
+    /// Favorites header carries a chevron wired to the group toggle; the
+    /// workspace divider renders its label above the roots.
+    fn header_row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let section = self.rows[i].section;
         let muted = cx.theme().muted_foreground;
-        let hover = cx.theme().list_hover;
-        let active = cx.theme().list_active;
-        let menu = self.menu(p.clone(), row.folder, false, cx);
-        let target = p.clone();
-        let external = p.clone();
         let mut line = div()
-            .id(("entry", i))
+            .id(("header", i))
             .flex()
             .items_center()
             .gap_1()
@@ -426,64 +900,392 @@ impl Files {
             .w_full()
             .rounded_sm()
             .pr_2()
-            .pl(px(7. + row.depth as f32 * 15.))
+            .pl(px(7.))
+            .text_color(muted);
+        if section == RowSection::FavoritesHeader {
+            let chevron = if self.favorites_expanded {
+                "⌄"
+            } else {
+                "›"
+            };
+            line = line
+                .cursor_pointer()
+                .child(chevron)
+                .child(div().flex_1().min_w_0().truncate().child("Favorites"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_favorites_group(cx);
+                        cx.stop_propagation();
+                    }),
+                );
+        } else {
+            line = line
+                .mt_1()
+                .child(div().flex_1().min_w_0().truncate().child("Workspace"));
+        }
+        line.into_any_element()
+    }
+
+    fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let row = self.rows[i].clone();
+        let p = row.path.clone();
+        let tree = self.history.current().is_none();
+        // #239 fix: section header rows are display-only — no selection,
+        // preview, context menu, drag or drop; the Favorites header carries
+        // the collapse/expand chevron instead.
+        if row.section.is_header() {
+            return self.header_row(i, cx);
+        }
+        // #265: `Empty` placeholder rows are fully inert — no icon, star,
+        // chevron, git dot, favorite star, hover/selection highlight,
+        // click, double-click, context menu or drag/drop. Just dimmed,
+        // muted, indented text separating the folder from its siblings.
+        if row.placeholder {
+            return div()
+                .id(("entry", i))
+                .flex()
+                .items_center()
+                .h(px(24.))
+                .w_full()
+                .rounded_sm()
+                .pr_2()
+                .pl(if tree {
+                    px(7. + row.depth as f32 * 15.)
+                } else {
+                    px(8. + row.depth as f32 * 15.)
+                })
+                .text_color(cx.theme().muted_foreground)
+                .opacity(0.55)
+                .child(div().w(px(10.)).flex_shrink_0())
+                .child(div().flex_1().min_w_0().truncate().child("Empty"))
+                .into_any_element();
+        }
+        // #329: both surfaces highlight every selection-model member, so
+        // ⌘/⇧ multi-selections light up in the sidebar tree too. Non-entry
+        // rows never appear in the model's selectable set (headers are
+        // skipped by `selectable_paths`), so they never highlight. The
+        // legacy single-selection mirror additionally requires a section
+        // match, so a duplicate path highlighted in one band does not light
+        // the same path's row in the other band.
+        let selected = (self.selected.as_ref() == Some(&p) && row.section == self.selected_section)
+            || self.selection.contains(&p);
+        let expanded = self.expanded.contains(&p);
+        let icon = self.icon(&row, cx);
+        let muted = cx.theme().muted_foreground;
+        let hover = cx.theme().list_hover;
+        let active = cx.theme().list_active;
+        let target = p.clone();
+        let completed = p.clone();
+        let external = p.clone();
+        let secondary_target = p.clone();
+        let secondary_section = row.section;
+        // #210: resolve the column layout once per row; directory-tab rows
+        // drop the flex gap so metadata cells line up with the header, and
+        // the Name group gets a bounded container matching the header cell.
+        let resolved = if tree {
+            None
+        } else {
+            Some(
+                self.column_layout
+                    .resolve(f32::from(self.width), HORIZONTAL_CHROME),
+            )
+        };
+        // #270: interactive favorite star. Favorited rows keep an
+        // accent-filled star visible; every other selectable entry reveals a
+        // muted outline star on row hover (group-hover). Section headers
+        // never show one.
+        let star = if !row.section.is_header() {
+            let (tip, icon) = if row.favorite {
+                (
+                    "Remove from Favorites",
+                    Icon::new(IconName::Star).text_color(cx.theme().accent),
+                )
+            } else {
+                (
+                    "Add to Favorites",
+                    Icon::new(IconName::StarOff).text_color(muted),
+                )
+            };
+            let tooltip = |text: &'static str| {
+                move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                    gpui_component::tooltip::Tooltip::new(text.to_string()).build(window, cx)
+                }
+            };
+            let star_target = p.clone();
+            Some(
+                div()
+                    .id(("fav-star", i))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .size(px(13.))
+                    .child(icon.size(px(13.)))
+                    .when(!row.favorite, |s| {
+                        s.opacity(0.).group_hover("row", |d| d.opacity(1.))
+                    })
+                    .tooltip(tooltip(tip))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_favorite(&star_target, cx);
+                        cx.stop_propagation()
+                    })),
+            )
+        } else {
+            None
+        };
+        let mut line = div()
+            .id(("entry", i))
+            .flex()
+            .items_center()
+            .h(px(24.))
+            .w_full()
+            .rounded_sm()
+            .pr_2()
+            .pl(if tree {
+                px(7. + row.depth as f32 * 15.)
+            } else {
+                px(8. + row.depth as f32 * 15.)
+            })
+            .when(tree, |s| s.gap_1())
+            .group("row")
             .hover(move |s| s.bg(hover))
             .when(selected, |s| s.bg(active))
+            // #239 fix: missing-on-disk favorites render dimmed.
+            .when(row.missing, |s| s.opacity(0.45))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, w, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                    // #304: macOS Control-left-click is a secondary context
+                    // click, never a plain left-click: select + focus the
+                    // row and open its menu; no preview, navigation or drag.
+                    let pointer_mods = PointerModifiers {
+                        control: e.modifiers.control,
+                        shift: e.modifiers.shift,
+                        alt: e.modifiers.alt,
+                        platform: e.modifiers.platform,
+                    };
+                    if classify_secondary_click(PointerButton::Left, pointer_mods)
+                        == SecondaryClick::Yes
+                    {
+                        w.focus(&this.focus);
+                        this.secondary_select(&p, secondary_section, cx);
+                        // #337: hold the menu for the mouse-up — see the
+                        // right-click handler below.
+                        this.pending_row_menu = Some((p.clone(), row.folder, e.position));
+                        cx.stop_propagation();
+                        return;
+                    }
                     w.focus(&this.focus);
-                    this.selected = Some(p.clone());
-                    cx.notify()
-                }),
-            )
-            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                if row.folder {
-                    if tree {
-                        if e.click_count() >= 2 {
+                    // #327/#329: both surfaces route ⌘- and ⇧-clicks through
+                    // the pure selection model; neither previews, opens or
+                    // navigates. Plain clicks keep the row-click outcomes.
+                    {
+                        let selectable = super::listing::selectable_paths(&this.rows);
+                        if e.modifiers.platform {
+                            this.selection.toggle(&p, &selectable);
+                            this.selected = this.selection.primary().map(Path::to_path_buf);
+                            cx.emit(FileEvent::Selected);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        if e.modifiers.shift {
+                            this.selection.extend_to(&p, &selectable);
+                            this.selected = this.selection.primary().map(Path::to_path_buf);
+                            cx.emit(FileEvent::Selected);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    this.select(&p.clone(), row.section, cx);
+                    // #259: evaluate multi-click gestures on mouse-down so
+                    // pointer movement, drag tracking or re-layout cannot
+                    // swallow the second click. Folder navigation routes
+                    // through the same transition keyboard Return uses.
+                    let surface = if tree {
+                        RowSurface::SidebarTree
+                    } else {
+                        RowSurface::DirectoryTab
+                    };
+                    let kind = if row.folder {
+                        RowKind::Folder
+                    } else {
+                        RowKind::File
+                    };
+                    let mods = RowModifiers {
+                        platform: e.modifiers.platform,
+                        shift: e.modifiers.shift,
+                    };
+                    match row_click_outcome(
+                        surface,
+                        kind,
+                        ClickPhase::MouseDown,
+                        e.click_count,
+                        mods,
+                    ) {
+                        RowClickOutcome::NavigateFolder => this.navigate(target.clone(), cx),
+                        RowClickOutcome::ExpandNavigateTree => {
                             if this.expanded.insert(target.clone()) {
                                 this.refresh(cx);
                             }
                             cx.emit(FileEvent::Navigate(target.clone()));
                         }
-                    } else if e.click_count() >= 2 {
-                        this.navigate(target.clone(), cx)
+                        // #228: sidebar double-clicks open permanently through
+                        // the non-focus-stealing seam.
+                        RowClickOutcome::OpenPermanent => {
+                            if surface == RowSurface::SidebarTree {
+                                cx.emit(FileEvent::SidebarOpen(target.clone()))
+                            } else {
+                                cx.emit(FileEvent::Open(target.clone(), false))
+                            }
+                        }
+                        _ => {}
                     }
+                    cx.notify()
+                }),
+            )
+            // Click completion only ever previews (unmodified single click);
+            // every multi-click decision already ran on mouse-down above, so
+            // its completion is a no-op and triple-clicks resolve cleanly.
+            .on_click(cx.listener(move |_this, e: &ClickEvent, _, cx| {
+                // #304: a secondary click's completion must never preview.
+                let pointer_mods = PointerModifiers {
+                    control: e.modifiers().control,
+                    shift: e.modifiers().shift,
+                    alt: e.modifiers().alt,
+                    platform: e.modifiers().platform,
+                };
+                if classify_secondary_click(PointerButton::Left, pointer_mods)
+                    == SecondaryClick::Yes
+                {
+                    return;
+                }
+                let surface = if tree {
+                    RowSurface::SidebarTree
                 } else {
-                    cx.emit(FileEvent::Open(target.clone(), e.click_count() == 1))
+                    RowSurface::DirectoryTab
+                };
+                let kind = if row.folder {
+                    RowKind::Folder
+                } else {
+                    RowKind::File
+                };
+                let mods = RowModifiers {
+                    platform: e.modifiers().platform,
+                    shift: e.modifiers().shift,
+                };
+                if row_click_outcome(
+                    surface,
+                    kind,
+                    ClickPhase::ClickComplete,
+                    e.click_count(),
+                    mods,
+                ) == RowClickOutcome::PreviewFile
+                {
+                    // #228: sidebar previews go through the non-focus-stealing
+                    // seam (single preview tab, focus kept, reveal skipped).
+                    if surface == RowSurface::SidebarTree {
+                        cx.emit(FileEvent::SidebarPreview(completed.clone()))
+                    } else {
+                        cx.emit(FileEvent::Open(completed.clone(), true))
+                    }
                 }
             }))
-            .on_drag(Drag(row.path.clone(), row.favorite), |d, _, _, cx| {
-                cx.new(|_| d.clone())
-            });
-        if row.folder {
-            let dest = row.path.clone();
-            line = line
-                .drag_over::<Drag>(|s, _, _, cx| s.bg(cx.theme().drop_target))
-                .drag_over::<ExternalPaths>(|s, _, _, cx| s.bg(cx.theme().drop_target))
-                .on_drop(cx.listener(move |this, d: &Drag, _, cx| {
-                    if d.1 && row.favorite {
-                        if let (Some(a), Some(b)) = (
-                            this.pins.iter().position(|p| p == &d.0),
-                            this.pins.iter().position(|p| p == &dest),
-                        ) {
-                            let pin = this.pins.remove(a);
-                            this.pins.insert(b, pin);
-                            this.save_pins(cx)
-                        }
-                    } else if !d.1 && d.0 != dest {
-                        this.transfer(d.0.clone(), dest.clone(), true, cx)
+            // #304: macOS Control-left-click is a secondary click, so its
+            // canonical menu also waits for the mouse-up (#337). A plain
+            // left-click leaves no pending menu and this handler is a no-op.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseUpEvent, w, cx| {
+                    this.present_pending_row_menu(w, cx);
+                }),
+            )
+            // #304: right-click is a reliable secondary click: select + focus
+            // the row (preserving an existing selection); the unified
+            // canonical menu (#306) opens at the pointer on the matching
+            // mouse-up (#337), so AppKit's tracking loop never starts inside
+            // a GPUI update or while the button is still held; no preview,
+            // navigation or drag.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                    w.focus(&this.focus);
+                    this.secondary_select(&secondary_target, secondary_section, cx);
+                    this.pending_row_menu =
+                        Some((secondary_target.clone(), row.folder, e.position));
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseUpEvent, w, cx| {
+                    this.present_pending_row_menu(w, cx);
+                }),
+            )
+            .on_drag(
+                Drag {
+                    paths: drag_payload(&row.path, &self.selected_paths()),
+                    favorite_origin: row.section.is_favorite(),
+                    cancelled: false,
+                },
+                {
+                    // Fresh drags start un-cancelled; the payload entity is
+                    // remembered so Esc can mark it cancelled (#295).
+                    let drag_state = cx.weak_entity();
+                    move |d, _, _, cx| {
+                        let drag = cx.new(|_| d.clone());
+                        let _ = drag_state.update(cx, |this, _| {
+                            this.active_drag = Some(drag.downgrade());
+                        });
+                        drag
                     }
-                    cx.stop_propagation()
-                }))
-                .on_drop(cx.listener(move |this, d: &ExternalPaths, _, cx| {
-                    this.finder_drop(d, Some(external.clone()), cx);
+                },
+            );
+        // Drop targets: folders accept transfers (and favorite-to-favorite
+        // reorders, #271); Favorites-section rows accept reorders even when
+        // they are files, so a pin can drop onto any pin. Workspace rows
+        // that merely carry the star (inside an expanded favorite) stay
+        // non-targets for reorder but folders among them still transfer.
+        let target_is_favorite = row.section.is_favorite();
+        if row.folder || target_is_favorite {
+            let dest = row.path.clone();
+            let target_folder = row.folder;
+            let mut drop_line = line
+                .drag_over::<Drag>(|s, _, _, cx| s.bg(cx.theme().drop_target))
+                .on_drop(cx.listener(move |this, d: &Drag, w, cx| {
+                    if d.cancelled {
+                        // Esc-cancelled drag: consume the drop with no side
+                        // effects (#295); the flag travels on the payload.
+                        return;
+                    }
+                    this.drag_drop(
+                        d.paths.clone(),
+                        dest.clone(),
+                        d.favorite_origin,
+                        target_is_favorite,
+                        target_folder,
+                        w.modifiers().alt,
+                        cx,
+                    );
                     cx.stop_propagation()
                 }));
+            if row.folder {
+                drop_line = drop_line
+                    .drag_over::<ExternalPaths>(|s, _, _, cx| s.bg(cx.theme().drop_target))
+                    .on_drop(cx.listener(move |this, d: &ExternalPaths, _, cx| {
+                        this.finder_drop(d, Some(external.clone()), cx);
+                        cx.stop_propagation()
+                    }));
+            }
+            line = drop_line;
         }
         if tree {
-            // The disclosure arrow toggles expansion only; its own click
-            // region stops propagation so the row's navigate click never fires.
+            // The disclosure arrow toggles expansion only. #260: it reacts on
+            // mouse-down and stops propagation there, so its press never
+            // reaches the row's gesture — a rapid chevron double-click toggles
+            // twice and never expands-navigates.
             let arrow = row.path.clone();
             let mut chevron = div()
                 .id(("disclose", i))
@@ -493,79 +1295,816 @@ impl Files {
             chevron = if row.folder {
                 chevron
                     .child(if expanded { "⌄" } else { "›" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(arrow.clone(), cx);
-                        cx.stop_propagation();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle(arrow.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    )
             } else {
                 chevron.child("")
             };
             line = line.child(chevron);
         }
-        line = line
-            .when_some(icon, |s, icon| {
-                s.child(img(icon).size(px(16.)).flex_shrink_0())
-            })
-            .child(div().flex_1().min_w_0().truncate().child(name(&row.path)));
+        // The 16pt slot is always reserved so async icon arrival (#263)
+        // never shifts layout mid-load.
+        let icon_slot = div()
+            .size(px(16.))
+            .flex_shrink_0()
+            .when_some(icon, |s, icon| s.child(img(icon).size(px(16.))));
+        // #266: single-line ellipsis truncation stays for narrow widths, and
+        // the tooltip carries the complete untruncated case-exact filename.
+        // Header rows take another render path and `Empty` placeholders are
+        // non-interactive, so only selectable rows get a tooltip.
+        let full_name = name(&row.path);
+        let name_text: AnyElement = if row.placeholder {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(full_name)
+                .into_any_element()
+        } else {
+            // Tooltip requires a stateful element.
+            div()
+                .id(("entry-name", i))
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(full_name.clone())
+                .tooltip(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                    gpui_component::tooltip::Tooltip::new(full_name.clone()).build(window, cx)
+                })
+                .into_any_element()
+        };
+        // #267: direct visible item-count badge for expanded folders — subtle
+        // 11 px muted text immediately after the name, ahead of trailing git
+        // dots, stars and tab columns. Non-shrinking, so long names truncate
+        // with an ellipsis first while the badge stays visible and unclipped.
+        let count_badge = row.item_count.map(|c| {
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .text_color(muted)
+                .child(c.label())
+        });
         // Git status dot: one color for modified, another for untracked;
         // clean files render nothing.
-        if let Some(badge) = self.git_badges.get(&row.path).copied() {
+        let git_dot = self.git_badges.get(&row.path).copied().map(|badge| {
             let color = match badge {
                 git_status::Badge::Modified => cx.theme().warning,
                 git_status::Badge::Untracked => cx.theme().link,
             };
-            line = line.child(
-                div()
-                    .w(px(6.))
-                    .h(px(6.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(color),
-            )
-        }
-        if row.favorite {
-            line = line.child(div().text_color(muted).child("★"))
+            div()
+                .w(px(6.))
+                .h(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(color)
+        });
+        if tree {
+            line = line.child(icon_slot).child(name_text);
+            if let Some(badge) = count_badge {
+                line = line.child(badge);
+            }
+            if let Some(dot) = git_dot {
+                line = line.child(dot);
+            }
+            if let Some(star) = star {
+                line = line.child(star)
+            }
+        } else {
+            // #210: the Name group lives inside a container sized to the
+            // resolved Name width, so the Name cell's outer bounds match
+            // the Name header cell exactly.
+            let r = resolved.as_ref().expect("directory tab resolves columns");
+            let mut name_cell = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .w(px(r.name_width))
+                .flex_shrink_0()
+                .child(icon_slot)
+                .child(name_text);
+            if let Some(badge) = count_badge {
+                name_cell = name_cell.child(badge);
+            }
+            if let Some(dot) = git_dot {
+                name_cell = name_cell.child(dot);
+            }
+            if let Some(star) = star {
+                name_cell = name_cell.child(star);
+            }
+            line = line.child(name_cell);
         }
         if !tree {
-            line = self.columns(line, row.date, row.size, row.kind, cx)
+            line = self.columns(
+                line,
+                resolved.as_ref().expect("directory tab resolves columns"),
+                row.date,
+                row.size,
+                row.kind,
+                cx,
+            )
         }
-        div()
-            .id(("file-menu", i))
-            .child(line.context_menu(menu))
-            .into_any_element()
+        line.into_any_element()
     }
     fn columns(
         &self,
         mut line: Stateful<Div>,
+        resolved: &omni_core::directory_columns::ResolvedColumns,
         date: String,
         size: String,
         kind: String,
         cx: &App,
     ) -> Stateful<Div> {
-        let col = |n, text| {
-            div()
-                .w(px(n))
-                .flex_shrink_0()
-                .text_size(px(12.))
-                .text_color(cx.theme().muted_foreground)
-                .child(text)
+        // #225: header and rows share one pure layout model — widths,
+        // alignment, padding and width-gating all come from omni-core.
+        // #226: widths come from the live column layout so drags resize
+        // header and rows together.
+        let find = |column| {
+            resolved
+                .visible
+                .iter()
+                .find(|c| c.column == column)
+                .copied()
         };
-        let (show_date, show_size, show_kind) = visible_columns(f32::from(self.width));
-        if show_date {
-            line = line.child(col(138., date))
+        if let Some(col) = find(DirectoryColumn::DateModified) {
+            line = line.child(directory_cell(&col, date, cx))
         }
-        if show_size {
-            line = line.child(col(76., size).text_right())
+        if let Some(col) = find(DirectoryColumn::Size) {
+            line = line.child(directory_cell(&col, size, cx))
         }
-        if show_kind {
-            line = line.child(col(72., kind))
+        if let Some(col) = find(DirectoryColumn::Kind) {
+            line = line.child(directory_cell(&col, kind, cx))
         }
         line
+    }
+    /// #226: one interior/trailing border handle in the directory header.
+    /// 6px hit target centered on the boundary with a -3px margin so the
+    /// zero-width handle never shifts header-to-row alignment; a 1px
+    /// hairline appears on hover and the cursor switches to column resize.
+    fn border_handle(
+        &self,
+        id: &'static str,
+        border: ColumnBorder,
+        snapshot: DragSnapshot,
+        start_x: &Arc<Mutex<Pixels>>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let start = start_x.clone();
+        let start_for_drag = start_x.clone();
+        div()
+            .id(id)
+            .w(px(6.))
+            .h_full()
+            .flex_shrink_0()
+            .ml(px(-3.))
+            .mr(px(-3.))
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .group("col-border")
+            .child(
+                div()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(cx.theme().border)
+                    .invisible()
+                    .group_hover("col-border", |d| d.visible()),
+            )
+            .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| {
+                *start.lock().unwrap() = e.position.x;
+                cx.stop_propagation();
+            })
+            .on_drag(
+                ColumnResizeDrag {
+                    border,
+                    snapshot: Arc::new(snapshot),
+                    start_x: start_for_drag,
+                },
+                |drag, _, _, cx| cx.new(|_| drag.clone()),
+            )
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<ColumnResizeDrag>, _, cx| {
+                    let drag = event.drag(cx).clone();
+                    let dx = f32::from(event.event.position.x - *drag.start_x.lock().unwrap());
+                    this.column_layout = match drag.border {
+                        ColumnBorder::Interior(left) => {
+                            this.column_layout
+                                .apply_interior_drag(&drag.snapshot, left, dx)
+                        }
+                        ColumnBorder::Boundary => {
+                            this.column_layout.apply_boundary_drag(&drag.snapshot, dx)
+                        }
+                    };
+                    cx.notify();
+                },
+            ))
+            // Double-click any border resets every trailing column to its
+            // default width.
+            .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                if e.click_count() >= 2 {
+                    this.column_layout.reset_columns();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+    }
+    /// Esc during an active file drag cancels it: the next drop is consumed
+    /// with zero filesystem side effects (#295).
+    /// #304: apply the pure selection transition for a secondary click —
+    /// replace the selection with the clicked row unless it already holds it.
+    fn secondary_select(&mut self, p: &Path, section: RowSection, cx: &mut Context<Self>) {
+        // #332: a secondary click on any member of a multi-selection
+        // preserves the whole selection — the primary-only comparison in
+        // `selection_transition` would otherwise collapse it.
+        if self.selection.len() > 1 && self.selection.contains(p) {
+            return;
+        }
+        let clicked = p.to_string_lossy().into_owned();
+        let current = self
+            .selected
+            .as_deref()
+            .map(|s| s.to_string_lossy().into_owned());
+        if secondary_selection_transition(current.as_deref(), &clicked)
+            == SelectionTransition::Preserve
+        {
+            return;
+        }
+        self.select(p, section, cx);
+        cx.notify();
+    }
+
+    /// #328: set the directory-tab selection to the marquee's intersected
+    /// rows — replaced outright, or unioned with `baseline` when the press
+    /// carried ⌘/⇧. Non-entry rows (headers) are filtered out before the
+    /// update, so they never join the selection. Also restores the pre-drag
+    /// snapshot on Esc: passing an empty range with `additive` yields
+    /// exactly `baseline`.
+    fn apply_marquee(
+        &mut self,
+        range: std::ops::Range<usize>,
+        baseline: &[PathBuf],
+        additive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+        let mut target: Vec<PathBuf> = if additive { baseline.to_vec() } else { vec![] };
+        for i in range {
+            // Headers and placeholder rows (e.g. the Empty card) never join
+            // a marquee selection — the same guard every other path uses.
+            if !super::listing::is_entry(&self.rows[i]) {
+                continue;
+            }
+            let p = self.rows[i].path.clone();
+            if !target.contains(&p) {
+                target.push(p);
+            }
+        }
+        self.selection.clear();
+        for p in &target {
+            self.selection.toggle(p, &selectable);
+        }
+        self.selected = self.selection.primary().map(Path::to_path_buf);
+        cx.emit(FileEvent::Selected);
+    }
+
+    /// #306: present the unified canonical Explorer context menu at the
+    /// press point. Both surfaces (sidebar tree and directory tab) build
+    /// the descriptor from the same pure builder; on macOS it is presented
+    /// as a native AppKit popup anchored at the pointer (#305), elsewhere
+    /// as the GPUI popup overlay with disabled items kept visible.
+    /// #337: present the canonical menu a secondary mouse-down queued, at
+    /// the pointer position recorded then. Runs on the matching mouse-up, so
+    /// a plain click or a release outside the list simply clears it.
+    fn present_pending_row_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, folder, at)) = self.pending_row_menu.take() {
+            self.open_row_menu(&path, folder, at, w, cx);
+        }
+    }
+
+    fn open_row_menu(
+        &mut self,
+        p: &Path,
+        folder: bool,
+        at: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = if self.history.current().is_none() {
+            ExplorerSurface::Sidebar
+        } else {
+            ExplorerSurface::DirectoryTab
+        };
+        // #332: a secondary click inside the selection preserves it, so the
+        // descriptor receives the whole ordered slice with per-item
+        // metadata; an unselected row was already collapsed to itself by
+        // `secondary_select`, yielding a single-member slice.
+        let ordered: Vec<PathBuf> = if self.selection.contains(p) {
+            let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+            self.selection.ordered_selected(&selectable)
+        } else {
+            vec![p.to_path_buf()]
+        };
+        let targets: Vec<ExplorerTarget> = ordered
+            .iter()
+            .map(|path| {
+                let is_folder = path.is_dir();
+                ExplorerTarget::for_path(
+                    path,
+                    is_folder,
+                    self.roots.contains(path),
+                    self.favorites.contains(path),
+                )
+            })
+            .collect();
+        // #324: the Open With submenu rows are discovered across the whole
+        // slice, intersected so only handlers for every member list.
+        let open_with_apps: Vec<String> = crate::open_with::discover_apps(&ordered)
+            .iter()
+            .filter_map(|row| match row {
+                crate::open_with::SubmenuItem::App { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+            .collect();
+        let descriptor = build_explorer_menu_multi(
+            surface,
+            &targets,
+            self.explorer_menu_flags(),
+            &open_with_apps,
+            &mut |action, hint| explorer_menu_hint(action, hint, w),
+        );
+        self.present_explorer_menu(descriptor, p, at, w, cx);
+    }
+
+    /// Live capability flags shared by the row and background menus (#310).
+    fn explorer_menu_flags(&self) -> ExplorerMenuFlags {
+        ExplorerMenuFlags {
+            clipboard_occupied: CLIP.with_borrow(|c| c.is_some()),
+            undo_available: !self.undo.is_empty(),
+            // #307: Copy Name is live; enablement follows the selection.
+            copy_name_available: true,
+            // #309: Get Info is live — it opens and binds the Inspector.
+            get_info_available: true,
+            // #308: Open With is live — a single existing file launches in
+            // its default external application through the external-open seam.
+            open_with_available: true,
+            ..Default::default()
+        }
+    }
+
+    /// The folder a background (empty-space) menu targets (#310): the
+    /// directory tab's current directory, else the sidebar's selected folder,
+    /// else the first workspace root, else home.
+    fn background_target(&self) -> PathBuf {
+        self.history
+            .current()
+            .map(Path::to_path_buf)
+            .or_else(|| self.selected.clone().filter(|p| p.is_dir()))
+            .or_else(|| self.roots.first().cloned())
+            .unwrap_or_else(home)
+    }
+
+    /// #310: present the unified canonical menu on an empty-space secondary
+    /// click. The same descriptor builder in background mode targets the
+    /// surface's folder, so only the background-applicable subset appears and
+    /// presentation is identical to the row menu.
+    fn open_background_menu(&mut self, at: Point<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.background_target();
+        let surface = if self.history.current().is_none() {
+            ExplorerSurface::Sidebar
+        } else {
+            ExplorerSurface::DirectoryTab
+        };
+        let target = ExplorerTarget::for_path(&dir, true, self.roots.contains(&dir), false);
+        let descriptor = build_explorer_menu(
+            surface,
+            &target,
+            self.explorer_menu_flags(),
+            true,
+            &[],
+            &mut |action, hint| explorer_menu_hint(action, hint, w),
+        );
+        self.present_explorer_menu(descriptor, &dir, at, w, cx);
+    }
+
+    /// Shared presentation for both menu variants (#306, #310): native
+    /// AppKit at the pointer on macOS, the guarded GPUI popup elsewhere.
+    fn present_explorer_menu(
+        &mut self,
+        descriptor: MenuDescriptor<ExplorerMenuAction>,
+        p: &Path,
+        at: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            // Present the popup from a spawned task that yields once: the
+            // nested AppKit tracking loop must never run while a GPUI update
+            // holds the App borrow (synchronous presentation or a defer both
+            // still sit inside the flush, and AppKit's menu-item validation
+            // re-enters GPUI's app-menu handler, aborting the process). A
+            // spawned task with a timer tick runs after the borrow is
+            // released — the same hygiene as the `+` creation menu — and the
+            // selection forwards through the unified action runner below.
+            let weak = cx.weak_entity();
+            let p = p.to_owned();
+            cx.spawn_in(w, async move |weak, cx| {
+                gpui::Timer::after(std::time::Duration::from_millis(1)).await;
+                let _ = cx.update(|w, cx| {
+                    let Some(ns_view) = crate::ui::native_window_view(w) else {
+                        return;
+                    };
+                    let Some(window_ns) = ns_view.window() else {
+                        return;
+                    };
+                    let origin = omni_core::pane_menu::PopupOrigin::Pointer(
+                        omni_core::pane_menu::PointerPoint {
+                            x: at.x.to_f64(),
+                            y: at.y.to_f64(),
+                        },
+                    );
+                    let selected =
+                        crate::native_menu::show_native_menu_at(&descriptor, origin, &window_ns);
+                    let Some(action) = selected.and_then(|selection| match selection {
+                        crate::native_menu::MenuSelection::Item(ix) => {
+                            descriptor.items().nth(ix).map(|item| item.command)
+                        }
+                        crate::native_menu::MenuSelection::SubItem { parent, child } => descriptor
+                            .submenus()
+                            .nth(parent)
+                            .and_then(|sub| sub.items.get(child))
+                            .map(|item| item.command),
+                    }) else {
+                        return;
+                    };
+                    let _ = weak.update(cx, |this, cx| this.run_menu_action(action, &p, w, cx));
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let weak = cx.weak_entity();
+            let target = p.to_owned();
+            let builder = move |mut menu: PopupMenu,
+                                w: &mut Window,
+                                cx: &mut Context<PopupMenu>|
+                  -> PopupMenu {
+                for entry in &descriptor.entries {
+                    menu = match entry {
+                        MenuEntry::Separator => menu.separator(),
+                        MenuEntry::Item(item) => {
+                            let action = item.command;
+                            let enabled = item.enabled;
+                            let p = target.clone();
+                            let weak = weak.clone();
+                            menu.item(
+                                PopupMenuItem::new(item.label.clone())
+                                    .disabled(!enabled)
+                                    .on_click(move |_, w, cx| {
+                                        if !enabled {
+                                            return;
+                                        }
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.run_menu_action(action, &p, w, cx)
+                                        });
+                                    }),
+                            )
+                        }
+                        // #324: the Open With submenu; a disabled header
+                        // greys in place and never presents its children.
+                        MenuEntry::Submenu(sub) => {
+                            let rows = sub.items.clone();
+                            menu.submenu(sub.label.clone(), w, cx, move |sub_menu, _, _| {
+                                let mut m = sub_menu;
+                                for item in &rows {
+                                    let action = item.command;
+                                    let p = target.clone();
+                                    let weak = weak.clone();
+                                    m = m.item(PopupMenuItem::new(item.label.clone()).on_click(
+                                        move |_, w, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.run_menu_action(action, &p, w, cx)
+                                            });
+                                        },
+                                    ));
+                                }
+                                m
+                            })
+                        }
+                    };
+                }
+                menu
+            };
+            let menu = PopupMenu::build(w, cx, builder);
+            self.ctrl_menu_dismiss = Some(cx.subscribe(&menu, {
+                move |this, _, _: &DismissEvent, cx| {
+                    this.ctrl_menu = None;
+                    this.ctrl_menu_dismiss = None;
+                    cx.notify();
+                }
+            }));
+            self.ctrl_menu = Some((at, menu));
+            cx.notify();
+        }
+    }
+    /// #306: dispatch a canonical menu action end to end. Placeholder
+    /// actions (Open With, Get Info) stay disabled in the builder, so no
+    /// dispatch path exists until their slices land.
+    /// Reveal an explicit path (or the preserved multi-selection it
+    /// belongs to) through the #322 shared reveal helper, without
+    /// re-deriving focus through the workspace dispatcher (#324/#326).
+    fn reveal_explicit(&mut self, p: &Path, cx: &mut Context<Self>) {
+        let paths = self.menu_targets(p);
+        let targets: Vec<crate::file_target::FileTarget> = paths
+            .iter()
+            .map(|path| crate::file_target::FileTarget {
+                path: path.clone(),
+                folder: path.is_dir(),
+                exists: path.exists(),
+            })
+            .collect();
+        if !crate::file_target::file_or_folder_target_applies(&targets) {
+            return;
+        }
+        if !crate::finder_reveal::reveal_in_finder(&targets) {
+            let existing = crate::finder_reveal::existing_reveal_paths(&targets).len();
+            self.error = Some(crate::finder_reveal::reveal_failure_message(existing));
+        }
+    }
+
+    fn run_menu_action(
+        &mut self,
+        action: ExplorerMenuAction,
+        p: &Path,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ExplorerMenuAction::Open => {
+                // #335: a multi-selection opens as one batch through the
+                // same seam the keyboard and command paths use; single-item
+                // falls through to the ordinary open.
+                if self.batch_open(p, cx) {
+                    cx.notify();
+                    return;
+                }
+                if p.is_dir() {
+                    if self.history.current().is_none() {
+                        // Sidebar folder: expand and enter like a
+                        // double-click (#304's ExpandNavigateTree path).
+                        if self.expanded.insert(p.to_owned()) {
+                            self.refresh(cx);
+                        }
+                        cx.emit(FileEvent::Navigate(p.to_owned()));
+                    } else {
+                        self.navigate(p.to_owned(), cx)
+                    }
+                } else if self.history.current().is_none() {
+                    // #228: sidebar menu Open goes through the
+                    // non-focus-stealing seam.
+                    cx.emit(FileEvent::SidebarOpen(p.to_owned()))
+                } else {
+                    cx.emit(FileEvent::Open(p.to_owned(), false))
+                }
+            }
+            ExplorerMenuAction::ShowInFinder => self.reveal_explicit(p, cx),
+            ExplorerMenuAction::CopyPath => {
+                // #335: a multi-selection copies the whole slice through the
+                // menu targets; the single-item dispatch stays as-is.
+                let targets = self.menu_targets(p);
+                if targets.len() > 1 {
+                    let strs: Vec<String> = targets
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    let refs: Vec<&str> = strs.iter().map(String::as_str).collect();
+                    if let Some(text) = omni_core::copy_path::format_paths(&refs) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                    cx.notify();
+                    return;
+                }
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::CopyPath,
+                    }),
+                    cx,
+                );
+                cx.notify()
+            }
+            ExplorerMenuAction::CopyPosixPath => {
+                // #320: same dispatch pattern as Copy Path, POSIX-quoted.
+                // #335: multi-selection copies the whole menu-target slice.
+                let targets = self.menu_targets(p);
+                if targets.len() > 1 {
+                    let strs: Vec<String> = targets
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    let refs: Vec<&str> = strs.iter().map(String::as_str).collect();
+                    if let Some(text) = omni_core::copy_path::format_posix_paths(&refs) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                    cx.notify();
+                    return;
+                }
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::CopyPosixPath,
+                    }),
+                    cx,
+                );
+                cx.notify()
+            }
+            ExplorerMenuAction::CopyName => {
+                // #307: same dispatch pattern as Copy Path, names only.
+                // #335: multi-selection copies the whole menu-target slice.
+                let targets = self.menu_targets(p);
+                if targets.len() > 1 {
+                    if let Some(text) = omni_core::copy_name::format_names(&targets) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                    cx.notify();
+                    return;
+                }
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::CopyName,
+                    }),
+                    cx,
+                );
+                cx.notify()
+            }
+            ExplorerMenuAction::MoveToTrash => {
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::DeleteFile,
+                    }),
+                    cx,
+                );
+                cx.notify()
+            }
+            ExplorerMenuAction::Rename => self.command(Rename, p.to_owned(), w, cx),
+            ExplorerMenuAction::Duplicate => self.command(Duplicate, p.to_owned(), w, cx),
+            ExplorerMenuAction::QuickLook => self.command(QuickLook, p.to_owned(), w, cx),
+            ExplorerMenuAction::NewFile => self.command(NewFile, p.to_owned(), w, cx),
+            ExplorerMenuAction::NewFolder => self.command(NewFolder, p.to_owned(), w, cx),
+            ExplorerMenuAction::Pin | ExplorerMenuAction::Unpin => {
+                self.command(Pin, p.to_owned(), w, cx)
+            }
+            ExplorerMenuAction::RemoveFromWorkspace => self.command(Remove, p.to_owned(), w, cx),
+            ExplorerMenuAction::MoveToFolder => self.command(Move, p.to_owned(), w, cx),
+            ExplorerMenuAction::Copy => self.command(Copy, p.to_owned(), w, cx),
+            ExplorerMenuAction::Cut => self.command(Cut, p.to_owned(), w, cx),
+            ExplorerMenuAction::Paste => self.command(Paste, p.to_owned(), w, cx),
+            ExplorerMenuAction::TerminalHere => self.command(Terminal, p.to_owned(), w, cx),
+            ExplorerMenuAction::Undo => self.command(Undo, p.to_owned(), w, cx),
+            ExplorerMenuAction::GetInfo => {
+                // #309: unified Get Info routes through the workspace
+                // dispatcher like Move to Trash: focus this surface, select
+                // the explicit target, then dispatch. The shell opens the
+                // Inspector if closed and binds the ephemeral
+                // inspected-path override.
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::GetInfo,
+                    }),
+                    cx,
+                );
+                cx.notify()
+            }
+            ExplorerMenuAction::OpenWith => {
+                // #324: the flat slot became the submenu header — the
+                // builder never emits it as an invokable item, so this arm
+                // is unreachable on any dispatch path.
+            }
+            ExplorerMenuAction::OpenWithApp(ix) => {
+                // #324: launch the chosen submenu application with the
+                // explicit row target (or preserved multi-selection). The
+                // discovery list re-resolves at dispatch time; the modal
+                // menu means the registry cannot have changed meaningfully.
+                let files = self.menu_targets(p);
+                let app = crate::open_with::discover_apps(&files)
+                    .iter()
+                    .filter_map(|row| match row {
+                        crate::open_with::SubmenuItem::App { app, .. } => Some(app.clone()),
+                        _ => None,
+                    })
+                    .nth(ix);
+                let Some(app) = app else { return };
+                if !crate::open_with::launch_with_app(&app.bundle_path, &files) {
+                    self.error = Some(format!(
+                        "Open With failed for {}: {}",
+                        app.name,
+                        crate::open_with::failure_message(&files)
+                    ));
+                }
+            }
+            ExplorerMenuAction::OpenWithOther => {
+                // #324: the `Other…` row drives #323's native picker flow
+                // with the explicit targets.
+                let files = self.menu_targets(p);
+                match crate::open_with::pick_and_launch(&files) {
+                    crate::open_with::PickerOutcome::Canceled
+                    | crate::open_with::PickerOutcome::Launched => {}
+                    crate::open_with::PickerOutcome::Failed => {
+                        self.error = Some(crate::open_with::failure_message(&files));
+                    }
+                }
+            }
+            // #324/#332: the Open With submenu header itself never
+            // dispatches — the native layer resolves only child rows.
+            ExplorerMenuAction::OpenWith => {}
+        }
+        cx.notify()
+    }
+    /// #324: the explicit targets a context-menu invocation acts on: the
+    /// preserved multi-selection when the right-clicked row belongs to it,
+    /// else the row alone. Callers pass these straight into the shared
+    /// reveal/open helpers instead of re-deriving focus.
+    fn menu_targets(&self, p: &Path) -> Vec<PathBuf> {
+        if self.selection.len() > 1 && self.selection.contains(p) {
+            let selectable = super::listing::selectable_paths(&self.rows);
+            self.selection.ordered_selected(&selectable)
+        } else {
+            vec![p.to_owned()]
+        }
+    }
+    /// Drop point for an internal file drag (#295, #271, #334). The payload
+    /// carries one path or the whole ordered selection: a single path keeps
+    /// the original semantics — favorite-to-favorite is a pure pin reorder,
+    /// everything else validates before any filesystem work, and a non-folder
+    /// target (a favorited file hit by a non-favorite drag) is a silent
+    /// no-op. A multi-selection dropped onto a folder transfers every item
+    /// through `transfer_many`, so descendant pruning applies and the move
+    /// lands as one compound undoable `Batch` operation (#333); ⌥ still
+    /// flips the drag into a copy batch.
+    fn drag_drop(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        source_is_favorite: bool,
+        target_is_favorite: bool,
+        target_is_folder: bool,
+        alt: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let [source] = sources.as_slice() {
+            let source = source.clone();
+            if source_is_favorite && target_is_favorite {
+                self.reorder_favorites(&source, &dest, cx);
+                return;
+            }
+            if !target_is_folder {
+                return;
+            }
+            self.transfer(
+                source,
+                dest,
+                true,
+                source_is_favorite,
+                target_is_favorite,
+                alt,
+                cx,
+            );
+            return;
+        }
+        if !target_is_folder || sources.is_empty() {
+            return;
+        }
+        self.transfer_many(sources, dest, !alt, cx)
+    }
+    /// #334 windowed-test seam: drop an internal drag payload exactly as the
+    /// row and background drop handlers do.
+    #[cfg(test)]
+    pub(crate) fn drag_drop_for_test(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_drop(sources, dest, false, false, true, false, cx)
     }
     fn finder_drop(&mut self, d: &ExternalPaths, to: Option<PathBuf>, cx: &mut Context<Self>) {
         if let Some(to) = to {
             if let [p] = d.paths() {
-                self.transfer(p.clone(), to, false, cx)
+                self.transfer(p.clone(), to, false, false, false, false, cx)
             } else {
                 self.error = Some("Drop one item at a time".into());
                 cx.notify()
@@ -580,6 +2119,133 @@ impl Files {
             }
         }
     }
+    /// The Add Folder dialog card (#273): the "Add folder" label (never
+    /// "Path"), the pre-filled input with the descriptive placeholder, the
+    /// inline validation error directly beneath the field, and the Add
+    /// (primary) / Cancel buttons. Sized to narrow sidebar widths: column
+    /// flex with `min_w_0` + `truncate`, no horizontal overflow.
+    fn add_folder_card(&self, cx: &mut Context<Self>) -> Div {
+        let Some(dialog) = self.add_dialog.as_ref() else {
+            return div();
+        };
+        let mut card = div()
+            .mx_2()
+            .my_1()
+            .p_2()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(dialog.label()),
+            )
+            .child(Input::new(&self.add_input).small());
+        if let Some(err) = &dialog.error {
+            card = card.child(
+                div()
+                    .id("add-folder-error")
+                    .truncate()
+                    .text_color(cx.theme().danger)
+                    .child(err.clone()),
+            );
+        }
+        card.child(
+            div()
+                .flex()
+                .gap_1()
+                .child(
+                    Button::new("add-folder-add")
+                        .small()
+                        .primary()
+                        .label("Add")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            let value = this.add_input.read(cx).value().to_string();
+                            this.submit_add_dialog(&value, w, cx);
+                        })),
+                )
+                .child(
+                    Button::new("add-folder-cancel")
+                        .small()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, w, cx| this.cancel_add_dialog(w, cx))),
+                ),
+        )
+    }
+
+    /// The Explorer `+` creation button (#274): a compact `＋` control that
+    /// captures its live window-relative bounds at paint time and opens the
+    /// three-item native creation menu anchored beneath itself. While the
+    /// menu is open the button shows the active accent styling; the menu's
+    /// selection or dismissal clears it (#274's highlight contract).
+    fn creation_button(&self, cx: &mut Context<Self>) -> Div {
+        let creation_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> = std::rc::Rc::new(
+            std::cell::Cell::new(Bounds::new(Point::default(), Size::default())),
+        );
+        let open_creation = cx.listener({
+            let creation_bounds = creation_bounds.clone();
+            move |this, _, w, cx| {
+                let bounds = creation_bounds.get();
+                this.open_creation_menu(
+                    omni_core::pane_menu::TriggerRect {
+                        x: bounds.origin.x.to_f64(),
+                        y: bounds.origin.y.to_f64(),
+                        width: bounds.size.width.to_f64(),
+                        height: bounds.size.height.to_f64(),
+                    },
+                    w,
+                    cx,
+                );
+            }
+        });
+        let hover = cx.theme().list_hover;
+        let accent = cx.theme().accent;
+        let accent_fg = cx.theme().accent_foreground;
+        div()
+            .relative()
+            .flex_shrink_0()
+            // Capture the trigger button's live window-relative bounds at
+            // paint time so the native popup anchors beneath `+` even after
+            // window resizes, moves, or narrow sidebars.
+            .child(
+                canvas(
+                    {
+                        let creation_bounds = creation_bounds.clone();
+                        move |bounds, _, _| creation_bounds.set(bounds)
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .id("add-root")
+                    .px_1()
+                    .rounded_sm()
+                    .truncate()
+                    .text_size(px(16.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    // Active highlight while the creation menu is open.
+                    .when(self.creation_menu_open(), |s| {
+                        s.bg(accent).text_color(accent_fg)
+                    })
+                    .child("＋")
+                    .on_click(open_creation)
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new("Create").build(window, cx)
+                    }),
+            )
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
@@ -590,11 +2256,15 @@ impl Files {
             .flex_shrink_0()
             .overflow_hidden();
         let current = self
-            .dir
-            .clone()
+            .history
+            .current()
+            .map(Path::to_path_buf)
             .or_else(|| self.roots.first().cloned())
             .unwrap_or_else(home);
         let hover = cx.theme().list_hover;
+        // Built before the `button` helper captures `cx` immutably via its
+        // listeners; the creation button needs its own mutable listener.
+        let creation = self.creation_button(cx);
         let button = |id: usize, label: String, cmd, p: PathBuf| {
             div()
                 .id(("file-control", id))
@@ -606,18 +2276,170 @@ impl Files {
                 .child(label)
                 .on_click(cx.listener(move |this, _, w, cx| this.command(cmd, p.clone(), w, cx)))
         };
-        if let Some(dir) = &self.dir {
-            for (i, label, cmd, enabled) in [
-                (0, "‹", Back, !self.back.is_empty()),
-                (1, "›", Forward, !self.forward.is_empty()),
-                (2, "↑", Up, dir.parent().is_some()),
-            ] {
-                bar = bar.child(
-                    button(i, label.into(), cmd, current.clone())
-                        .flex_shrink_0()
-                        .text_size(px(16.))
-                        .when(!enabled, |s| s.opacity(0.35)),
-                );
+        // #302: tooltip labels and their shortcut glyphs come from the shared
+        // Explorer shortcut table (#300) via the #299 formatter.
+        let tip = |label: &str, action: &str| {
+            crate::shortcuts_sheet::explorer_tooltip(label, action).to_owned()
+        };
+        let tooltip = |text: String| {
+            move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+            }
+        };
+        if let Some(dir) = self.history.current() {
+            let nav = [
+                ("‹", "Back", "Go Back", Back, self.history.can_go_back()),
+                (
+                    "›",
+                    "Forward",
+                    "Go Forward",
+                    Forward,
+                    self.history.can_go_forward(),
+                ),
+                (
+                    "↑",
+                    "Enclosing Folder",
+                    "Open Enclosing Folder",
+                    Up,
+                    dir.parent().is_some(),
+                ),
+            ];
+            for (i, (glyph, label, action, cmd, enabled)) in nav.into_iter().enumerate() {
+                let current = current.clone();
+                // #279: the arrows keep their slot in the bar whether enabled
+                // or not (no layout shift), but a disabled control renders
+                // dimmed with a default cursor, no hover highlight and —
+                // because no click handler is mounted at all — completely
+                // ignores left-clicks, right-clicks, Control-clicks and
+                // press-and-hold gestures. `command` re-checks the same
+                // model flags so stray dispatches stay inert too.
+                let control = div()
+                    .id(("file-control", i))
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded_sm()
+                    .truncate()
+                    .text_size(px(16.))
+                    .tooltip(tooltip(tip(label, action)));
+                bar = bar.child(if enabled {
+                    // #283: Back/Forward mount the history-menu triggers —
+                    // right-click, ⌃-click, and a 350 ms press-and-hold open
+                    // the native menu anchored beneath the arrow, a short
+                    // click still steps once. Up keeps the plain on_click.
+                    let history_arrow = match cmd {
+                        Back => Some(omni_core::nav_gesture::NavArrow::Back),
+                        Forward => Some(omni_core::nav_gesture::NavArrow::Forward),
+                        _ => None,
+                    };
+                    let control = control.cursor_pointer().hover(move |s| s.bg(hover));
+                    match history_arrow {
+                        Some(arrow) => {
+                            let arrow_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> =
+                                std::rc::Rc::new(std::cell::Cell::new(Bounds::new(
+                                    Point::default(),
+                                    Size::default(),
+                                )));
+                            let trigger =
+                                |bounds: Bounds<Pixels>| omni_core::pane_menu::TriggerRect {
+                                    x: bounds.origin.x.to_f64(),
+                                    y: bounds.origin.y.to_f64(),
+                                    width: bounds.size.width.to_f64(),
+                                    height: bounds.size.height.to_f64(),
+                                };
+                            let down_bounds = arrow_bounds.clone();
+                            let right_bounds = arrow_bounds.clone();
+                            let ctrl_bounds = arrow_bounds.clone();
+                            control
+                                .relative()
+                                .child(
+                                    canvas(
+                                        {
+                                            let arrow_bounds = arrow_bounds.clone();
+                                            move |bounds, _, _| arrow_bounds.set(bounds)
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .child(glyph)
+                                // #283: the hold starts on mouse-down, not
+                                // click, so the 350 ms timer runs while the
+                                // button is physically held.
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                                        let pointer_mods = PointerModifiers {
+                                            control: e.modifiers.control,
+                                            shift: e.modifiers.shift,
+                                            alt: e.modifiers.alt,
+                                            platform: e.modifiers.platform,
+                                        };
+                                        if classify_secondary_click(
+                                            PointerButton::Left,
+                                            pointer_mods,
+                                        ) == SecondaryClick::Yes
+                                        {
+                                            this.nav_gesture.secondary_click();
+                                            this.open_history_menu(
+                                                arrow,
+                                                trigger(ctrl_bounds.get()),
+                                                w,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                            return;
+                                        }
+                                        this.nav_press(arrow, trigger(down_bounds.get()), w, cx);
+                                    }),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.nav_release(arrow, w, cx)
+                                    }),
+                                )
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        // Released elsewhere: cancel rather
+                                        // than step; the #281 machine drops
+                                        // menu-consumed holds silently.
+                                        this.nav_gesture.cancel();
+                                    }),
+                                )
+                                // Right-click opens the history menu directly.
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.nav_gesture.secondary_click();
+                                        this.open_history_menu(
+                                            arrow,
+                                            trigger(right_bounds.get()),
+                                            w,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                // Pointer leaving cancels any in-flight hold.
+                                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                                    if !*over {
+                                        this.nav_gesture.cancel();
+                                    }
+                                }))
+                        }
+                        None => {
+                            control
+                                .child(glyph)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.command(cmd, current.clone(), w, cx)
+                                }))
+                        }
+                    }
+                } else {
+                    control.cursor_default().opacity(0.35).child(glyph)
+                });
             }
             let mut crumbs = div()
                 .flex()
@@ -625,42 +2447,159 @@ impl Files {
                 .min_w_0()
                 .items_center()
                 .overflow_hidden();
-            let count = if self.width > px(550.) { 5 } else { 2 };
-            let paths = dir.ancestors().take(count).collect::<Vec<_>>();
-            for (i, p) in paths.into_iter().rev().enumerate() {
-                if i > 0 {
-                    crumbs = crumbs.child(div().text_color(cx.theme().muted_foreground).child("›"))
+            // #275: editing mode hides the breadcrumb in place and shows the
+            // `Path` label beside a dedicated input, pre-filled and fully
+            // selected — no Go button and no duplicate second row.
+            if self.path_edit.is_some() {
+                crumbs = crumbs.child("Path").child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.path_input).small()),
+                );
+            } else {
+                // #275: width-aware derivation — narrow panes show fewer
+                // segments and long names truncate gracefully.
+                let count = if self.width > px(550.) { 5 } else { 2 };
+                let line = omni_core::path_bar::derive_breadcrumbs(dir, count, CRUMB_MAX_CHARS);
+                if line.elided_leading {
+                    crumbs = crumbs.child(div().text_color(cx.theme().muted_foreground).child("…"));
                 }
-                let path = p.to_owned();
+                let leaf = line.segments.len().saturating_sub(1);
+                for (i, segment) in line.segments.iter().enumerate() {
+                    if i > 0 {
+                        crumbs =
+                            crumbs.child(div().text_color(cx.theme().muted_foreground).child("›"));
+                    }
+                    let path = segment.path.clone();
+                    crumbs = crumbs.child(
+                        div()
+                            .id(("crumb", i))
+                            .truncate()
+                            .px_1()
+                            .rounded_sm()
+                            .hover(move |s| s.bg(hover))
+                            .child(segment.name.clone())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if i == leaf {
+                                    // The active segment reveals the in-place
+                                    // path editor.
+                                    this.begin_path_edit(w, cx)
+                                } else {
+                                    this.navigate(path.clone(), cx)
+                                }
+                            })),
+                    );
+                }
+                // Trailing empty space in the bar also reveals the editor;
+                // stopping propagation keeps the surface's focus grab from
+                // swallowing the click.
                 crumbs = crumbs.child(
                     div()
-                        .id(("crumb", i))
-                        .truncate()
-                        .px_1()
-                        .rounded_sm()
-                        .hover(move |s| s.bg(hover))
-                        .child(name(p))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            if this.dir.as_ref() == Some(&path) {
-                                this.command(Location, path.clone(), w, cx)
-                            } else {
-                                this.navigate(path.clone(), cx)
-                            }
-                        })),
+                        .id("crumb-spacer")
+                        .flex_1()
+                        .h_full()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                this.begin_path_edit(w, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
                 );
             }
             bar = bar.child(crumbs);
         } else {
-            bar = bar
-                .child(
+            // #277: the sidebar's primary root-header slot shows the active
+            // root as a width-adaptive clickable breadcrumb (no `Path`
+            // label, no input, no Go). Editing mode swaps the breadcrumb in
+            // place for the `Path` label beside the shared input — same
+            // elements as a directory tab, no duplicate location row.
+            let root = self.sidebar_active_root();
+            if self.path_edit.is_some() {
+                bar = bar.child(
                     div()
+                        .flex()
                         .flex_1()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Explorer"),
-                )
-                .child(button(3, "＋".into(), Add, current.clone()));
+                        .min_w_0()
+                        .items_center()
+                        .overflow_hidden()
+                        .child("Path")
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.path_input).small()),
+                        ),
+                );
+            } else {
+                let mut crumbs = div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .overflow_hidden()
+                    .font_weight(FontWeight::SEMIBOLD);
+                // Narrow sidebars show fewer segments; long names truncate.
+                let count = if self.width > px(550.) { 5 } else { 2 };
+                let line = omni_core::path_bar::derive_breadcrumbs(&root, count, CRUMB_MAX_CHARS);
+                if line.elided_leading {
+                    crumbs = crumbs.child(div().text_color(cx.theme().muted_foreground).child("…"));
+                }
+                let leaf = line.segments.len().saturating_sub(1);
+                for (i, segment) in line.segments.iter().enumerate() {
+                    if i > 0 {
+                        crumbs =
+                            crumbs.child(div().text_color(cx.theme().muted_foreground).child("›"));
+                    }
+                    let path = segment.path.clone();
+                    crumbs = crumbs.child(
+                        div()
+                            .id(("sidebar-crumb", i))
+                            .truncate()
+                            .px_1()
+                            .rounded_sm()
+                            .hover(move |s| s.bg(hover))
+                            .child(segment.name.clone())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if i == leaf {
+                                    // The active segment reveals the editor.
+                                    this.begin_path_edit(w, cx)
+                                } else {
+                                    // An ancestor reveals or adds that
+                                    // ancestor directory in the sidebar.
+                                    this.reveal(path.clone(), cx)
+                                }
+                            })),
+                    );
+                }
+                // Trailing empty space in the bar also reveals the editor.
+                crumbs = crumbs.child(
+                    div()
+                        .id("sidebar-crumb-spacer")
+                        .flex_1()
+                        .h_full()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                this.begin_path_edit(w, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+                bar = bar.child(crumbs);
+            }
+            bar = bar.child(creation);
         }
+        // #302: the hidden-files tooltip is state-dependent — the click
+        // action it describes, not the current visibility.
+        let hidden_label = if self.hidden {
+            "Hide Hidden Files"
+        } else {
+            "Show Hidden Files"
+        };
         bar.child(
             button(
                 4,
@@ -674,11 +2613,16 @@ impl Files {
                 current.clone(),
             )
             .text_size(px(11.))
-            .text_color(cx.theme().muted_foreground),
+            .text_color(cx.theme().muted_foreground)
+            .tooltip(tooltip(tip(hidden_label, "Toggle Hidden Files"))),
         )
-        .child(button(5, "↻".into(), Refresh, current.clone()))
+        .child(
+            button(5, "↻".into(), Refresh, current.clone())
+                .tooltip(tooltip(tip("Refresh", "Refresh"))),
+        )
         .child(
             button(6, "•••".into(), Location, current.clone())
+                .tooltip(tooltip(tip("More Actions", "")))
                 .context_menu(self.menu(current, true, true, cx)),
         )
     }
@@ -687,7 +2631,7 @@ impl Files {
 impl Render for Files {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
-        let dir = self.dir.clone();
+        let dir = self.history.current().map(Path::to_path_buf);
         let target = dir.clone();
         let mut root = div()
             .id("files")
@@ -704,15 +2648,38 @@ impl Render for Files {
             .text_color(cx.theme().foreground)
             .bg(cx.theme().background)
             .on_key_down(cx.listener(Self::key))
+            // #227: clicking anywhere inside the Explorer surface — including
+            // empty space beneath the rows — gives it keyboard focus, but
+            // never steals it from an active inline input field (#275
+            // includes the path bar).
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, w, cx| {
+                    if !this.input.focus_handle(cx).is_focused(w)
+                        && !this.path_input.focus_handle(cx).is_focused(w)
+                    {
+                        w.focus(&this.focus);
+                    }
+                }),
+            )
             .on_drop(cx.listener(move |this, d: &ExternalPaths, _, cx| {
                 this.finder_drop(d, dir.clone(), cx);
                 cx.stop_propagation()
             }))
-            .on_drop(cx.listener(move |this, d: &Drag, _, cx| {
-                if let Some(p) = target.clone()
-                    && !d.1
-                {
-                    this.transfer(d.0.clone(), p, true, cx)
+            .on_drop(cx.listener(move |this, d: &Drag, w, cx| {
+                if d.cancelled {
+                    return;
+                }
+                if let Some(p) = target.clone() {
+                    this.drag_drop(
+                        d.paths.clone(),
+                        p,
+                        d.favorite_origin,
+                        false,
+                        true,
+                        w.modifiers().alt,
+                        cx,
+                    )
                 }
             }))
             .child(
@@ -731,8 +2698,30 @@ impl Render for Files {
                 .h(px(0.)),
             )
             .child(self.toolbar(cx));
-        let inline_slot =
-            inline_new_folder_slot(self.edit.as_ref(), self.dir.is_none(), &self.rows);
+        // #273: the dedicated Add Folder dialog card sits directly beneath
+        // the Explorer header: label, pre-filled input, inline validation
+        // error, and Add / Cancel buttons.
+        if self.add_dialog.is_some() {
+            root = root.child(self.add_folder_card(cx));
+        }
+        // #275: the path bar's inline validation error sits directly
+        // beneath the path input, in the theme's danger color, and is
+        // separate from general file-operation errors (`self.error`).
+        if let Some(err) = self.path_edit.as_ref().and_then(|e| e.error.clone()) {
+            root = root.child(
+                div()
+                    .id("path-error")
+                    .px_2()
+                    .text_color(cx.theme().danger)
+                    .truncate()
+                    .child(err),
+            );
+        }
+        let inline_slot = inline_new_folder_slot(
+            self.edit.as_ref(),
+            self.history.current().is_none(),
+            &self.rows,
+        );
         if inline_slot.is_none()
             && let Some((cmd, _)) = &self.edit
         {
@@ -741,7 +2730,6 @@ impl Render for Files {
                 NewFolder => "New folder",
                 Rename => "Rename",
                 Move => "Move to",
-                Add => "Add folder",
                 _ => "Path",
             };
             root = root.child(
@@ -767,33 +2755,80 @@ impl Render for Files {
                     })),
             )
         }
-        if let Some(dir) = self.dir.clone() {
-            let header = self.columns(
-                div()
-                    .id("columns")
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .h(px(24.))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(div().flex_1().child("Name")),
-                "Date Modified".into(),
-                "Size".into(),
-                "Kind".into(),
-                cx,
-            );
+        if let Some(dir) = self.history.current().map(Path::to_path_buf) {
+            // #226: the header carries an interactive resize handle on every
+            // interior column border plus the trailing boundary. Handles are
+            // zero-width (6px target, -3px margins) so header and data rows
+            // stay perfectly aligned while widths come from the live layout.
+            let resolved = self
+                .column_layout
+                .resolve(f32::from(self.width), HORIZONTAL_CHROME);
+            let snapshot = self
+                .column_layout
+                .start_drag(f32::from(self.width), HORIZONTAL_CHROME);
+            let start_x = Arc::new(Mutex::new(px(0.)));
+            let mut header = div()
+                .id("columns")
+                .flex()
+                .items_center()
+                .px_2()
+                .h(px(24.))
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .text_color(cx.theme().muted_foreground)
+                .child(div().flex_1().child("Name"));
+            for (i, col) in resolved.visible.iter().enumerate() {
+                let border = if i == 0 {
+                    ColumnBorder::Interior(DirectoryColumn::Name)
+                } else {
+                    ColumnBorder::Interior(resolved.visible[i - 1].column)
+                };
+                let id = match i {
+                    0 => "col-border-0",
+                    1 => "col-border-1",
+                    _ => "col-border-2",
+                };
+                header =
+                    header.child(self.border_handle(id, border, snapshot.clone(), &start_x, cx));
+                header = header.child(directory_cell(col, col.column.label().to_string(), cx));
+            }
+            if !resolved.visible.is_empty() {
+                header = header.child(self.border_handle(
+                    "col-border-end",
+                    ColumnBorder::Boundary,
+                    snapshot,
+                    &start_x,
+                    cx,
+                ));
+            }
             root = root.child(header.context_menu(self.menu(dir, true, true, cx)));
         }
         let total_rows = self.rows.len() + usize::from(inline_slot.is_some());
-        let list = uniform_list(
+        let dir_tab = self.history.current().is_some();
+        // #328: the live marquee rectangle in content coordinates, drawn as
+        // a decoration so the list's content mask clips it to the viewport.
+        let marquee_overlay = self.marquee.as_ref().filter(|m| m.active).map(|m| {
+            let scroll_top = -f32::from(self.scroll.0.borrow().base_handle.offset().y);
+            let lo = m.start_y.min(m.current_y) + scroll_top;
+            let hi = m.start_y.max(m.current_y) + scroll_top;
+            let mut color = cx.theme().accent;
+            color.a = 0.25;
+            MarqueeOverlay {
+                top_content: lo,
+                height: hi - lo,
+                color,
+            }
+        });
+        let mut list = uniform_list(
             "files-list",
             total_rows,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                let slot =
-                    inline_new_folder_slot(this.edit.as_ref(), this.dir.is_none(), &this.rows);
+                let slot = inline_new_folder_slot(
+                    this.edit.as_ref(),
+                    this.history.current().is_none(),
+                    &this.rows,
+                );
                 range
                     .filter_map(|i| {
                         if let Some((insert_at, depth)) = slot {
@@ -812,15 +2847,331 @@ impl Render for Files {
         .flex_1()
         .min_h_0()
         .w_full();
-        root.child(list)
-            .when(self.busy, |s| s.child(div().px_2().child("Working…")))
+        if dir_tab {
+            list = list.when_some(marquee_overlay, |l, o| l.with_decoration(o));
+        }
+        // #265: a directory tab with zero visible entries and no listing
+        // error renders a subtle centered empty-folder state. The listing
+        // rows stay strictly empty (no placeholder row is ever inserted),
+        // keeping footer item counts exact.
+        let show_empty_dir_state = dir_tab
+            && self.error.is_none()
+            && !self.rows.iter().any(|r| super::listing::is_entry(r));
+        let list_body: AnyElement = if show_empty_dir_state {
+            div()
+                .id("dir-empty-state")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .text_size(px(13.))
+                .child("Empty Folder")
+                .into_any_element()
+        } else {
+            list.into_any_element()
+        };
+        // The #310 background-menu handlers live on this wrapper (an
+        // ancestor of the rows either way): row presses stop propagation,
+        // so they still only ever fire on empty space — including over the
+        // #265 empty state.
+        let list_host = div()
+            .id("files-list-host")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            // #310: empty space in the file list presents the background menu.
+            // Row clicks stop propagation on mouse-down, so these handlers only
+            // ever fire on empty space.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                    w.focus(&this.focus);
+                    this.open_background_menu(e.position, w, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                    // #304: Control-left-click is a secondary click on macOS.
+                    let pointer_mods = PointerModifiers {
+                        control: e.modifiers.control,
+                        shift: e.modifiers.shift,
+                        alt: e.modifiers.alt,
+                        platform: e.modifiers.platform,
+                    };
+                    if classify_secondary_click(PointerButton::Left, pointer_mods)
+                        == SecondaryClick::Yes
+                    {
+                        w.focus(&this.focus);
+                        this.open_background_menu(e.position, w, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(list_body);
+        // #328: the marquee gesture lives on a stateful wrapper — plain
+        // mouse-down/up/move handlers are carried by the wrapper's bubbling,
+        // while `on_drag` needs a stateful element. A press that lands inside
+        // the rendered rows is a row press that bubbled up — it never starts
+        // a marquee, keeping row clicks and drag-and-drop untouched.
+        // ⌃-click is a secondary click: the background menu above owns it,
+        // not the marquee.
+        let list_area = div()
+            .id("files-list-area")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(list_host)
+            .when(dir_tab, |a| {
+                a.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                        let pointer_mods = PointerModifiers {
+                            control: e.modifiers.control,
+                            shift: e.modifiers.shift,
+                            alt: e.modifiers.alt,
+                            platform: e.modifiers.platform,
+                        };
+                        if classify_secondary_click(PointerButton::Left, pointer_mods)
+                            == SecondaryClick::Yes
+                        {
+                            return;
+                        }
+                        let scroll = this.scroll.0.borrow();
+                        let b = scroll.base_handle.bounds();
+                        let scroll_top = -f32::from(scroll.base_handle.offset().y);
+                        let viewport_top = f32::from(b.top());
+                        let content_y = f32::from(e.position.y) - viewport_top + scroll_top;
+                        if content_y < this.rows.len() as f32 * ROW_HEIGHT_PX {
+                            return;
+                        }
+                        let selectable: Vec<PathBuf> =
+                            this.rows.iter().map(|r| r.path.clone()).collect();
+                        w.focus(&this.focus);
+                        this.marquee = Some(MarqueeState {
+                            start_y: f32::from(e.position.y) - viewport_top,
+                            current_y: f32::from(e.position.y) - viewport_top,
+                            start_x: f32::from(e.position.x - b.left()),
+                            current_x: f32::from(e.position.x - b.left()),
+                            viewport_top,
+                            additive: e.modifiers.platform || e.modifiers.shift,
+                            baseline: this.selection.ordered_selected(&selectable),
+                            active: false,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .on_drag(MarqueeDrag, |_, _, _, cx| cx.new(|_| MarqueeDrag))
+                .on_drag_move(cx.listener(|this, e: &DragMoveEvent<MarqueeDrag>, _, cx| {
+                    let Some(m) = this.marquee.as_mut() else {
+                        return;
+                    };
+                    let viewport_left =
+                        f32::from(this.scroll.0.borrow().base_handle.bounds().left());
+                    let y = f32::from(e.event.position.y) - m.viewport_top;
+                    let x = f32::from(e.event.position.x) - viewport_left;
+                    if !m.active {
+                        if !marquee_drag_started(x - m.start_x, y - m.start_y) {
+                            return;
+                        }
+                        m.active = true;
+                    }
+                    m.current_y = y;
+                    m.current_x = x;
+                    let scroll_top = -f32::from(this.scroll.0.borrow().base_handle.offset().y);
+                    let range = marquee_row_range(
+                        m.start_y,
+                        m.current_y,
+                        scroll_top,
+                        ROW_HEIGHT_PX,
+                        this.rows.len(),
+                    );
+                    let baseline = m.baseline.clone();
+                    let additive = m.additive;
+                    this.apply_marquee(range, &baseline, additive, cx);
+                    cx.notify();
+                }))
+                .on_drop(cx.listener(|this, _: &MarqueeDrag, _, cx| {
+                    this.marquee = None;
+                    cx.notify();
+                }))
+                // #328: a release outside the list (over another pane) never
+                // reaches `on_drop`/`on_mouse_up`, which would leave the
+                // marquee stuck active and let the next Esc revert the
+                // committed selection. Commit whatever is on screen instead.
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                        if this.marquee.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                        // A release before the drag threshold is a plain
+                        // empty-space click: clear the selection (#328).
+                        if let Some(m) = this.marquee.take() {
+                            if !m.active && this.history.current().is_some() {
+                                this.selection.clear();
+                                this.selected = None;
+                                cx.emit(FileEvent::Selected);
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )
+            });
+        root = root
+            .child(list_area)
+            .when(self.busy, |s| s.child(div().px_2().child("Working…")));
+        // #304: the Control-click row menu, anchored at the press point.
+        if let Some((at, menu)) = self.ctrl_menu.clone() {
+            root = root.child(
+                deferred(
+                    anchored()
+                        .position(at)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu),
+                )
+                .with_priority(usize::MAX - 1),
+            );
+        }
+        root
     }
 }
 
-/// Width-gated column visibility for directory tabs:
-/// `(show_date, show_size, show_kind)`.
-fn visible_columns(width: f32) -> (bool, bool, bool) {
-    (width > 470.0, width > 280.0, width > 560.0)
+/// #306: resolve a canonical menu action's shortcut hint live. Registered
+/// workspace commands come from the command registry/keymap; Explorer
+/// bindings come from the declarative Explorer shortcut table (#300).
+/// Falls back to the builder's canonical default hint.
+fn explorer_menu_hint(
+    action: ExplorerMenuAction,
+    default: Option<&str>,
+    w: &Window,
+) -> Option<String> {
+    use crate::commands::Command as WorkspaceCommand;
+    use crate::shortcuts_sheet::lookup_explorer_shortcut as lookup;
+    // Canonical glyph order matches `commands::shortcut_label` (⌘⇧⌥⌃).
+    let key_glyph = |key: &str| match key {
+        "space" => "Space".to_string(),
+        "backspace" => "⌫".to_string(),
+        other if other.chars().count() == 1 => other.to_uppercase(),
+        other => other.to_string(),
+    };
+    let display = |cmd: bool, alt: bool, key: &str| -> Option<String> {
+        lookup(cmd, false, alt, key)?;
+        let mut hint = String::new();
+        if cmd {
+            hint.push('⌘');
+        }
+        if alt {
+            hint.push('⌥');
+        }
+        hint.push_str(&key_glyph(key));
+        Some(hint)
+    };
+    match action {
+        ExplorerMenuAction::CopyPath => {
+            crate::commands::resolved_shortcut(WorkspaceCommand::CopyPath, w)
+                .or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::CopyPosixPath => {
+            crate::commands::resolved_shortcut(WorkspaceCommand::CopyPosixPath, w)
+                .or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::MoveToTrash => {
+            crate::commands::resolved_shortcut(WorkspaceCommand::DeleteFile, w)
+                .or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::ShowInFinder => {
+            crate::commands::resolved_shortcut(WorkspaceCommand::ShowInFinder, w)
+                .or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::GetInfo => {
+            crate::commands::resolved_shortcut(WorkspaceCommand::GetInfo, w)
+                .or_else(|| display(true, false, "i"))
+                .or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::Rename => {
+            display(false, false, "f2").or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::Duplicate => {
+            display(true, false, "d").or_else(|| default.map(str::to_string))
+        }
+        ExplorerMenuAction::QuickLook => {
+            display(false, false, "space").or_else(|| default.map(str::to_string))
+        }
+        _ => default.map(str::to_string),
+    }
+}
+
+/// One directory-column border: interior (to the right of `left`) or the
+/// trailing boundary at the right edge of the last visible column (#226).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ColumnBorder {
+    Interior(DirectoryColumn),
+    Boundary,
+}
+
+/// Drag payload for a column-border handle (#226). The snapshot captured at
+/// drag start drives every redistribute, so pointer moves never accumulate
+/// rounding drift; `start_x` is captured on mouse-down.
+#[derive(Clone)]
+struct ColumnResizeDrag {
+    border: ColumnBorder,
+    snapshot: Arc<DragSnapshot>,
+    start_x: Arc<Mutex<Pixels>>,
+}
+
+impl Render for ColumnResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// One directory column cell, shared by the header row and data rows (#225).
+fn directory_cell(col: &ResolvedColumn, text: String, cx: &App) -> Div {
+    let cell = div()
+        .w(px(col.width))
+        .flex_shrink_0()
+        .px_2()
+        .truncate()
+        .text_size(px(12.))
+        .text_color(cx.theme().muted_foreground)
+        .child(text);
+    match col.alignment {
+        omni_core::directory_columns::ColumnAlignment::Left => cell,
+        omni_core::directory_columns::ColumnAlignment::Center => cell.text_center(),
+        omni_core::directory_columns::ColumnAlignment::Right => cell.text_right(),
+    }
+}
+
+/// #225/#226: resolve the live directory column layout for one pane width.
+/// Test-only: production code resolves through `Files::column_layout`.
+#[cfg(test)]
+fn resolved_columns(width: f32) -> omni_core::directory_columns::ResolvedColumns {
+    omni_core::directory_columns::DirectoryColumnLayout::default().resolve(width, HORIZONTAL_CHROME)
+}
+
+/// Encode a resolved RGBA bitmap into PNG bytes for GPUI conversion.
+fn to_gpui_png(bitmap: &crate::icons::IconBitmap) -> Option<Vec<u8>> {
+    let raw =
+        image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.rgba.as_ref().to_vec())?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(raw)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .ok()?;
+    Some(out.into_inner())
 }
 
 #[cfg(test)]
@@ -833,18 +3184,78 @@ mod tests {
             folder,
             depth,
             favorite: false,
+            section: omni_core::favorites::RowSection::Entry,
+            missing: false,
             kind: String::new(),
             size: String::new(),
             date: String::new(),
+            item_count: None,
+            placeholder: false,
         }
     }
 
     #[test]
-    fn visible_columns_gates_by_width() {
-        assert_eq!(visible_columns(240.0), (false, false, false));
-        assert_eq!(visible_columns(320.0), (false, true, false));
-        assert_eq!(visible_columns(500.0), (true, true, false));
-        assert_eq!(visible_columns(600.0), (true, true, true));
+    fn resolved_columns_gates_by_width() {
+        use omni_core::directory_columns::DirectoryColumn as DC;
+        // Size needs 120 + 88 + 16 = 224 usable; 200 is too narrow.
+        let r = resolved_columns(200.0);
+        assert!(
+            !r.is_visible(DC::Size) && !r.is_visible(DC::DateModified) && !r.is_visible(DC::Kind)
+        );
+        // At 320 usable (304) fits Size but not Date Modified: gating stops
+        // at the first non-fitting trailing column, so Kind is hidden too —
+        // the hide order on narrowing stays monotonic (Kind, then Date).
+        let r = resolved_columns(320.0);
+        assert!(
+            r.is_visible(DC::Size) && !r.is_visible(DC::DateModified) && !r.is_visible(DC::Kind)
+        );
+        // Kind needs 120 + 88 + 148 + 84 + 16 = 456; 440 falls short.
+        let r = resolved_columns(440.0);
+        assert!(
+            r.is_visible(DC::Size) && r.is_visible(DC::DateModified) && !r.is_visible(DC::Kind)
+        );
+        let r = resolved_columns(700.0);
+        assert!(r.is_visible(DC::Size) && r.is_visible(DC::DateModified) && r.is_visible(DC::Kind));
+    }
+
+    #[test]
+    fn explorer_table_carries_the_new_menu_bindings() {
+        use crate::shortcuts_sheet::EXPLORER_SHORTCUTS;
+        // #321: Show in Finder's single binding is the workspace global
+        // ⌥⌘R, so the Explorer table must not re-bind it.
+        assert!(
+            !EXPLORER_SHORTCUTS
+                .iter()
+                .any(|e| e.action == "Show in Finder"),
+            "Show in Finder must not appear in the Explorer key table"
+        );
+        let info = EXPLORER_SHORTCUTS
+            .iter()
+            .find(|e| e.action == "Get Info")
+            .expect("Get Info entry");
+        assert_eq!(
+            (info.cmd, info.shift, info.alt, info.key),
+            (true, false, false, "i")
+        );
+        assert_eq!(info.files_command, None);
+    }
+
+    #[test]
+    fn drag_payload_carries_the_ordered_selection_only_for_selected_rows() {
+        // #334: a row inside the multi-selection drags the whole ordered slice.
+        let sel = vec![PathBuf::from("/d/a"), PathBuf::from("/d/b")];
+        assert_eq!(drag_payload(Path::new("/d/a"), &sel), sel);
+        // An unselected row drags only itself.
+        assert_eq!(
+            drag_payload(Path::new("/d/c"), &sel),
+            vec![PathBuf::from("/d/c")]
+        );
+        // A single-selection row drags only itself even when selected.
+        let one = vec![PathBuf::from("/d/a")];
+        assert_eq!(
+            drag_payload(Path::new("/d/a"), &one),
+            vec![PathBuf::from("/d/a")]
+        );
     }
 
     #[test]
@@ -862,5 +3273,26 @@ mod tests {
         assert_eq!(inline_new_folder_slot(Some(&edit), false, &rows), None);
         let rename = (Rename, PathBuf::from("/root/sub"));
         assert_eq!(inline_new_folder_slot(Some(&rename), true, &rows), None);
+    }
+
+    /// #265: the inline new-folder slot anchors immediately beneath an
+    /// expanded empty parent — between the folder row and its `Empty`
+    /// placeholder.
+    #[test]
+    fn inline_new_folder_slot_anchors_between_empty_parent_and_placeholder() {
+        let mut rows = vec![
+            row("/root", true, 0),
+            row("/root/empty", true, 1),
+            row("/root/empty", false, 2), // `Empty` placeholder (parent path)
+            row("/root/sib", true, 1),
+        ];
+        rows[2].placeholder = true;
+        let edit = (NewFolder, PathBuf::from("/root/empty"));
+        // Slot lands at index 2 — directly beneath the folder row, before
+        // the placeholder — at the child depth.
+        assert_eq!(
+            inline_new_folder_slot(Some(&edit), true, &rows),
+            Some((2, 2))
+        );
     }
 }

@@ -1,4 +1,4 @@
-use super::{Command, large_file, name};
+use super::{Command, name};
 use exif::{In, Reader as ExifReader, Tag};
 use futures::FutureExt;
 use gpui::{
@@ -344,8 +344,18 @@ pub(crate) fn px_f64(value: Pixels) -> f64 {
 pub(crate) const DOC_ZOOM_MIN: f64 = 0.5;
 pub(crate) const DOC_ZOOM_MAX: f64 = 3.0;
 
+/// GPUI-free modifier decision: ⌘/Ctrl, ⌥ (alt), or platform zoom pinch
+/// modifiers all request zoom; anything else is a plain scroll (pan).
+pub(crate) fn wheel_zoom_requested(platform: bool, control: bool, alt: bool) -> bool {
+    platform || control || alt
+}
+
 pub(crate) fn scroll_zoom_factor(event: &ScrollWheelEvent) -> Option<f64> {
-    if !event.modifiers.platform && !event.modifiers.control {
+    if !wheel_zoom_requested(
+        event.modifiers.platform,
+        event.modifiers.control,
+        event.modifiers.alt,
+    ) {
         return None;
     }
     match event.delta {
@@ -370,6 +380,19 @@ pub(crate) fn step_doc_zoom(zoom: &mut omni_core::ZoomState, zoom_in: bool) {
         zoom.zoom_out(current);
     }
     zoom.set_scale(doc_zoom_scale(zoom));
+}
+
+/// Continuous pinch zoom for Spreadsheet/Word tabs (issue #217): multiply the
+/// current effective scale by `factor`, clamped to `DOC_ZOOM_MIN..=DOC_ZOOM_MAX`.
+/// Non-finite, non-positive, or negligible factors (|factor − 1| < 1e-4) are
+/// malformed deltas and return `false` without touching `zoom`.
+pub(crate) fn apply_doc_pinch_zoom(zoom: &mut omni_core::ZoomState, factor: f64) -> bool {
+    if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() < 1e-4 {
+        return false;
+    }
+    let next = (doc_zoom_scale(zoom) * factor).clamp(DOC_ZOOM_MIN, DOC_ZOOM_MAX);
+    zoom.set_scale(next);
+    true
 }
 
 pub(crate) fn apply_doc_scroll_zoom(
@@ -697,6 +720,14 @@ impl ImageView {
             ImageViewCommand::PanRight => self.zoom.pan_by(-PAN_STEP_PX, 0.0, iw, ih, vw, vh),
             ImageViewCommand::PanUp => self.zoom.pan_by(0.0, PAN_STEP_PX, iw, ih, vw, vh),
             ImageViewCommand::PanDown => self.zoom.pan_by(0.0, -PAN_STEP_PX, iw, ih, vw, vh),
+            // Convert presets run at the workspace level (background executor
+            // + toast pill); they never reach the viewer's zoom/pan surface.
+            ImageViewCommand::ConvertToPng
+            | ImageViewCommand::ConvertToJpeg
+            | ImageViewCommand::ConvertToWebP
+            | ImageViewCommand::Resize50
+            | ImageViewCommand::Resize25
+            | ImageViewCommand::Compress => {}
         }
         cx.notify();
     }
@@ -857,7 +888,11 @@ impl ImageView {
             cx.notify();
             return;
         }
-        if event.modifiers.platform || event.modifiers.control {
+        if wheel_zoom_requested(
+            event.modifiers.platform,
+            event.modifiers.control,
+            event.modifiers.alt,
+        ) {
             return;
         }
         // Bare two-finger scroll pans instead of zooming.
@@ -950,9 +985,27 @@ impl ImageView {
                             .child(
                                 Button::new("image-reveal")
                                     .small()
-                                    .label("Reveal in Finder")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        large_file::reveal_in_finder(&this.path);
+                                    .label("Show in Finder")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::ShowInFinder,
+                                            }),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("image-open-with")
+                                    .small()
+                                    .label("Open With…")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::OpenWith,
+                                            }),
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),
@@ -1004,7 +1057,6 @@ impl Render for ImageView {
         .inset_0();
 
         let run_cb = self.workspace_run.clone();
-        let path_for_menu = self.path.clone();
         let context_menu =
             move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
                 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
@@ -1025,13 +1077,29 @@ impl Render for ImageView {
                             }),
                     );
                 }
-                let reveal_path = path_for_menu.clone();
-                menu.separator()
+                // #326: external handoff standardizes on the unified
+                // `Show in Finder` / `Open With…` commands; the viewer's own
+                // path rides the workspace's active-tab resolution.
+                menu = menu
+                    .separator()
                     .item(
-                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
-                            large_file::reveal_in_finder(&reveal_path);
+                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                            w.dispatch_action(
+                                Box::new(crate::commands::Run {
+                                    command: Command::ShowInFinder,
+                                }),
+                                cx,
+                            );
                         }),
-                    )
+                    );
+                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: Command::OpenWith,
+                        }),
+                        cx,
+                    );
+                }))
             };
 
         let content: gpui::AnyElement = if let Some(reason) = self.error.clone() {
@@ -1111,6 +1179,39 @@ impl Render for ImageView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn pinch_zoom_multiplies_from_current_scale_and_clamps() {
+        // Multiplicative from the current effective scale.
+        let mut zoom = omni_core::ZoomState::default();
+        assert!(apply_doc_pinch_zoom(&mut zoom, 1.5));
+        assert!((doc_zoom_scale(&zoom) - 1.5).abs() < 1e-9);
+
+        // Continuous: 1.5 x 1.2 from 1.5 lands at 1.8, not a step value.
+        assert!(apply_doc_pinch_zoom(&mut zoom, 1.2));
+        assert!((doc_zoom_scale(&zoom) - 1.8).abs() < 1e-9);
+
+        // Clamped high: zooming in from 2.9 caps at 3.0 (300%).
+        assert!(apply_doc_pinch_zoom(&mut zoom, 10.0));
+        assert!((doc_zoom_scale(&zoom) - DOC_ZOOM_MAX).abs() < 1e-9);
+
+        // Clamped low: zooming out from 100% caps at 0.5 (50%).
+        let mut zoom = omni_core::ZoomState::default();
+        assert!(apply_doc_pinch_zoom(&mut zoom, 0.01));
+        assert!((doc_zoom_scale(&zoom) - DOC_ZOOM_MIN).abs() < 1e-9);
+    }
+
+    #[::core::prelude::v1::test]
+    fn pinch_zoom_ignores_malformed_deltas() {
+        for factor in [0.0, -1.5, f64::NAN, f64::INFINITY, 1.0, 1.0 + 1e-6] {
+            let mut zoom = omni_core::ZoomState::default();
+            assert!(
+                !apply_doc_pinch_zoom(&mut zoom, factor),
+                "factor {factor} must be ignored"
+            );
+            assert_eq!(zoom.scale, None, "zoom untouched by factor {factor}");
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn exif_orientation_transforms_dimensions_and_pixels() {
@@ -1229,5 +1330,49 @@ mod tests {
         assert_eq!(rotated.size(0).height.0, 8);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn wheel_event(control: bool, alt: bool, platform: bool, dy: f64) -> ScrollWheelEvent {
+        use gpui::{Modifiers, TouchPhase, point};
+        ScrollWheelEvent {
+            position: point(px(0.0), px(0.0)),
+            delta: ScrollDelta::Lines(point(0.0, dy as f32)),
+            modifiers: Modifiers {
+                control,
+                alt,
+                platform,
+                ..Modifiers::default()
+            },
+            touch_phase: TouchPhase::Moved,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn wheel_zoom_requested_accepts_cmd_ctrl_alt_and_rejects_plain_scroll() {
+        assert!(wheel_zoom_requested(false, true, false)); // Ctrl
+        assert!(wheel_zoom_requested(true, false, false)); // ⌘ / platform
+        assert!(wheel_zoom_requested(false, false, true)); // ⌥ Option
+        assert!(wheel_zoom_requested(true, true, true)); // combined
+        assert!(!wheel_zoom_requested(false, false, false)); // plain scroll pans
+    }
+
+    #[::core::prelude::v1::test]
+    fn scroll_zoom_factor_accepts_alt_cmd_and_ctrl_wheel_events() {
+        // ⌥ + scroll zooms (scroll up zooms in).
+        let alt = wheel_event(false, true, false, 1.0);
+        let alt_factor = scroll_zoom_factor(&alt).expect("alt+scroll should zoom");
+        assert!(alt_factor > 1.0);
+
+        // ⌘/Ctrl + scroll still zooms.
+        assert!(scroll_zoom_factor(&wheel_event(true, false, false, 1.0)).is_some());
+        assert!(scroll_zoom_factor(&wheel_event(false, false, true, 1.0)).is_some());
+
+        // Scroll down zooms out under ⌥.
+        let alt_out = scroll_zoom_factor(&wheel_event(false, true, false, -1.0))
+            .expect("alt+scroll should zoom");
+        assert!(alt_out < 1.0);
+
+        // No modifiers -> no zoom (pan path).
+        assert!(scroll_zoom_factor(&wheel_event(false, false, false, 1.0)).is_none());
     }
 }

@@ -33,6 +33,11 @@ pub struct Terminal {
     cell: Size<Pixels>,
     size: GridSize,
     scroll: f32,
+    /// Runtime-only command typed into the PTY once the shell is up
+    /// (the Run Python Script seed). Never persisted: the resource and
+    /// session restore carry only the working directory.
+    pending_seed: Option<String>,
+    prompt_seen: bool,
 }
 
 impl Terminal {
@@ -64,6 +69,8 @@ impl Terminal {
                 cell_height: 18,
             }),
             scroll: 0.,
+            pending_seed: None,
+            prompt_seen: false,
         };
         terminal.start(cx);
         terminal
@@ -112,6 +119,8 @@ impl Terminal {
         self.busy = false;
         self.scroll = 0.;
         self.exit = None;
+        self.pending_seed = None;
+        self.prompt_seen = false;
         let (session, rx) = match Session::start(&self.cwd, &self.shell, self.size) {
             Ok(pair) => pair,
             Err(err) => {
@@ -171,9 +180,40 @@ impl Terminal {
         }));
     }
 
+    /// Queue a command to be typed into the running PTY as shell input once
+    /// the shell has produced its first output. The command line-disciplines
+    /// in the tty and executes at the prompt; the tab stays open afterwards.
+    pub fn seed(&mut self, command: String, cx: &mut Context<Self>) {
+        if self.exit.is_some() {
+            return;
+        }
+        self.pending_seed = Some(command);
+        cx.spawn(async move |this, cx| {
+            // Wait for the shell's prompt (its first output); a bounded
+            // fallback keeps a silent shell from swallowing the seed.
+            for _ in 0..50 {
+                Timer::after(Duration::from_millis(100)).await;
+                if this.update(cx, |this, _| this.prompt_seen).unwrap_or(true) {
+                    break;
+                }
+            }
+            this.update(cx, |this, cx| {
+                if let Some(command) = this.pending_seed.take()
+                    && this.exit.is_none()
+                    && let Some(session) = &this.session
+                {
+                    session.write(command);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         match event {
+            Event::Wakeup => self.prompt_seen = true,
             Event::Title(title) => {
                 self.title = title
                     .chars()

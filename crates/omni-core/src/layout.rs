@@ -80,6 +80,19 @@ impl Layout {
         }
     }
 
+    /// Snap one split's ratio back to the default exact 50/50, leaving all
+    /// other splits untouched. `false` when the id is not a split or was
+    /// already at one half.
+    pub fn reset_ratio(&mut self, id: Id) -> bool {
+        if let Some(Self::Split { ratio, .. }) = self.node(id) {
+            let changed = (*ratio - 0.5).abs() > f32::EPSILON;
+            *ratio = 0.5;
+            changed
+        } else {
+            false
+        }
+    }
+
     pub fn split(&mut self, pane: Id, divider: Id, new: Layout, vertical: bool, before: bool) {
         let node = self.node(pane).expect("unknown pane");
         let old = std::mem::replace(node, Self::single(0, 0));
@@ -435,6 +448,37 @@ mod tests {
         let mut single = Layout::single(7, 70);
         single.equalize();
         assert!(matches!(single, Layout::Leaf(_)));
+    }
+
+    #[test]
+    fn reset_ratio_snaps_only_the_target_split_to_exact_half() {
+        // Double-clicking one divider snaps only that divider's split.
+        let mut tree = nested();
+        tree.resize(100, 0.8);
+        tree.resize(101, 0.7);
+        assert!(tree.reset_ratio(101));
+        assert!(matches!(&tree, Layout::Split { id: 100, ratio, .. } if *ratio == 0.8));
+        let Some(Layout::Split { id: 101, ratio, .. }) = tree.node(101) else {
+            panic!("column split missing")
+        };
+        assert_eq!(*ratio, 0.5);
+
+        // The leaf count weighting means the snapped split is exactly 0.5,
+        // not a recomputed equalize share.
+        let mut two = Layout::single(1, 10);
+        two.split(1, 100, Layout::single(2, 20), true, false);
+        two.resize(100, 0.9);
+        assert!(two.reset_ratio(100));
+        assert!(matches!(&two, Layout::Split { ratio, .. } if *ratio == 0.5));
+        // Already at one half: no change reported.
+        assert!(!two.reset_ratio(100));
+
+        // Unknown id and leaf ids report nothing and change nothing.
+        let mut tree = nested();
+        tree.resize(100, 0.8);
+        assert!(!tree.reset_ratio(99));
+        assert!(!tree.reset_ratio(1));
+        assert!(matches!(tree, Layout::Split { ratio, .. } if ratio == 0.8));
     }
 
     #[test]

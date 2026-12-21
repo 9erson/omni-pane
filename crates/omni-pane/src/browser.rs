@@ -8,16 +8,30 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     webview::WebView,
 };
+use omni_core::active_search::{BrowserTabNav, NavigationFailureOutcome, PageLoadOutcome};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 pub struct NewTab(pub String);
 impl EventEmitter<NewTab> for Browser {}
+
+/// #218: browser navigation verbs shared by the toolbar, the Browser key
+/// context (⌘[ ⌘] ⌘R ⌘L) and the palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum BrowserCommand {
+    Back,
+    Forward,
+    Reload,
+    FocusAddressBar,
+}
 
 enum Message {
     Url(String),
     Title(String),
     NewTab(String),
     Download(String),
+    /// #221: the post-load probe found the WebKit provisional navigation
+    /// never committed for the armed submission.
+    NavigationFailed,
 }
 
 pub struct Browser {
@@ -25,7 +39,8 @@ pub struct Browser {
     web: Option<Entity<WebView>>,
     _context: WebContext,
     _events: Task<()>,
-    url: String,
+    probe_tx: smol::channel::Sender<Message>,
+    nav: BrowserTabNav,
     title: String,
     error: Option<String>,
     download: Option<String>,
@@ -50,39 +65,14 @@ fn allowed_url(value: &str) -> bool {
         .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
 }
 
-fn address_url(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let candidate = if value.contains("://") {
-        value.to_string()
-    } else if value == "localhost"
-        || value.starts_with("localhost:")
-        || value.starts_with("localhost/")
-        || value.starts_with("127.0.0.1")
-        || value.starts_with("[::1]")
-    {
-        format!("http://{value}")
-    } else {
-        format!("https://{value}")
-    };
-    let url = url::Url::parse(&candidate).ok()?;
-    if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() {
-        Some(url.into())
-    } else {
-        None
-    }
-}
-
 impl Browser {
     pub fn new(url: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Enter a URL or localhost"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search Google or enter a URL"));
         cx.subscribe_in(&address, window, |this, input, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let value = input.read(cx).value().to_string();
-                this.navigate(&value, window, cx);
+                this.submit_address(&value, window, cx);
             }
         })
         .detach();
@@ -92,13 +82,17 @@ impl Browser {
                 let _ = this.update_in(cx, |this, window, cx| {
                     match event {
                         Message::Url(url) => {
-                            this.url = url.clone();
+                            let display = match this.nav.page_loaded(url.clone()) {
+                                PageLoadOutcome::PreservedSearch => this.nav.display_url(),
+                                PageLoadOutcome::Synced => url.clone(),
+                            };
                             this.address
-                                .update(cx, |input, cx| input.set_value(url, window, cx));
+                                .update(cx, |input, cx| input.set_value(display, window, cx));
                         }
                         Message::Title(title) => this.title = title,
                         Message::NewTab(url) => cx.emit(NewTab(url)),
                         Message::Download(status) => this.download = Some(status),
+                        Message::NavigationFailed => this.resolve_navigation_failure(window, cx),
                     }
                     cx.notify();
                 });
@@ -169,53 +163,165 @@ impl Browser {
             web,
             _context: context,
             _events: events,
-            url: String::new(),
+            probe_tx: tx.clone(),
+            nav: BrowserTabNav::new(),
             title: String::new(),
             error,
             download: None,
         };
         if !url.is_empty() {
-            this.navigate(&url, window, cx);
+            this.nav.navigate(url.clone());
+            let target = url.clone();
+            this.navigate(&target, Some(url), window, cx);
         } else {
             this.address.read(cx).focus_handle(cx).focus(window);
         }
         this
     }
-    fn navigate(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(url) = address_url(value) else {
-            self.error = Some("Enter a valid HTTP or HTTPS address".into());
+    fn submit_address(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match omni_core::address_bar::classify_address_bar_input(value) {
+            omni_core::address_bar::AddressBarInput::Noop => {}
+            omni_core::address_bar::AddressBarInput::Reject => {
+                self.error = Some(omni_core::address_bar::REJECTED_ADDRESS_ERROR.into());
+                cx.notify();
+            }
+            omni_core::address_bar::AddressBarInput::Navigate(url) => {
+                let target = url.clone();
+                self.nav.submit_navigate(value, target.clone());
+                self.navigate(&target, Some(url), window, cx);
+                self.schedule_failure_probe(target, cx);
+            }
+            omni_core::address_bar::AddressBarInput::Search(url) => {
+                self.nav.begin_search(value, url.clone());
+                self.navigate(url.as_str(), Some(self.nav.display_url()), window, cx);
+            }
+        }
+    }
+    /// #221: after the load window, verify WebKit actually committed the
+    /// armed navigation. lb-wry surfaces no `didFailProvisionalNavigation`
+    /// callback, so a failed provisional navigation is detected by asking the
+    /// live page for its URL: if it never became the target, the navigation
+    /// failed and the fallback resolves it. A committed load has already
+    /// cleared the arming, so the probe is skipped.
+    fn schedule_failure_probe(&mut self, target: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.nav.is_pending_fallback() {
+                    return;
+                }
+                let Some(web) = &this.web else { return };
+                let probe_tx = this.probe_tx.clone();
+                let _ = web.read(cx).raw().evaluate_script_with_callback(
+                    "window.location.href",
+                    move |result| {
+                        // The result is a JSON string literal; unwrap quotes.
+                        let actual = result.trim().trim_matches('"');
+                        if actual != target.as_str() {
+                            let _ = probe_tx.try_send(Message::NavigationFailed);
+                        }
+                    },
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// #221: resolve a reported WebKit navigation failure through the
+    /// omni-core state machine: fall back once to a Google search of the
+    /// original typed string.
+    fn resolve_navigation_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let NavigationFailureOutcome::FallbackSearch { query, url } =
+            self.nav.navigation_failed()
+        {
+            self.error = Some(format!(
+                "Couldn't reach the address. Searching Google for \u{201c}{query}\u{201d}\u{2026}"
+            ));
+            self.address
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+            let target = url.clone();
+            if let Some(web) = &self.web {
+                let _ = web.read(cx).raw().load_url(&target);
+            }
+        }
+        cx.notify();
+    }
+
+    fn navigate(
+        &mut self,
+        value: &str,
+        display: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !allowed_url(value) {
+            self.error = Some(omni_core::address_bar::REJECTED_ADDRESS_ERROR.into());
             cx.notify();
             return;
-        };
+        }
+        let url = value.to_string();
         if let Some(web) = &self.web {
             if let Err(err) = web.read(cx).raw().load_url(&url) {
                 self.error = Some(err.to_string());
             } else {
                 self.error = None;
-                self.url = url.clone();
-                self.address
-                    .update(cx, |input, cx| input.set_value(url, window, cx));
+                if let Some(display) = display {
+                    self.address
+                        .update(cx, |input, cx| input.set_value(display, window, cx));
+                }
             }
         }
         cx.notify();
     }
     pub fn title(&self) -> String {
         if self.title.is_empty() {
-            if self.url.is_empty() {
+            if self.nav.persisted_url().is_empty() {
                 "Browser".into()
             } else {
-                self.url.clone()
+                self.nav.persisted_url().clone()
             }
         } else {
             self.title.clone()
         }
     }
     pub fn metadata(&self) -> Vec<(String, String)> {
-        vec![("URL".into(), self.url.clone())]
+        vec![("URL".into(), self.nav.persisted_url())]
     }
     pub fn url(&self) -> String {
-        self.url.clone()
+        self.nav.persisted_url()
     }
+    /// #218: single dispatch seam for the unified browser verbs. The
+    /// navigation verbs drive the WebView's session history; the address-bar
+    /// verb focuses the input and selects its full URL for overtyping.
+    pub(crate) fn run_command(
+        &mut self,
+        cmd: BrowserCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            BrowserCommand::Back => self.run_script("history.back()", cx),
+            BrowserCommand::Forward => self.run_script("history.forward()", cx),
+            BrowserCommand::Reload => self.run_script("location.reload()", cx),
+            BrowserCommand::FocusAddressBar => {
+                self.address.update(cx, |input, cx| input.focus(window, cx));
+                // Select the whole URL so typing replaces it, browser-style.
+                if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+                    window.dispatch_keystroke(select_all, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_script(&mut self, script: &str, cx: &mut Context<Self>) {
+        if let Some(web) = &self.web {
+            let _ = web.read(cx).raw().evaluate_script(script);
+        }
+    }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if let Some(web) = &self.web {
             web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
@@ -230,6 +336,11 @@ impl Focusable for Browser {
 impl Render for Browser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            // #218: Browser key context (⌘[ ⌘] ⌘R ⌘L). It sits on the focus
+            // path only while a browser tab is the active view, so the
+            // bindings can never shadow editors, directory tabs or other
+            // viewers.
+            .key_context(crate::command_registry::KEY_CTX_BROWSER)
             .size_full()
             .flex()
             .flex_col()
@@ -238,17 +349,24 @@ impl Render for Browser {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(Button::new("back").small().label("←").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if let Some(web) = &this.web {
-                                let _ = web.read(cx).raw().evaluate_script("history.back()");
-                            }
-                        },
-                    )))
+                    .child(
+                        // #302: browser toolbar tooltips through the shared
+                        // #299 formatter (no bound shortcuts, bare labels).
+                        Button::new("back")
+                            .small()
+                            .label("←")
+                            .tooltip(crate::tooltip::format_tooltip("Back", None))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(web) = &this.web {
+                                    let _ = web.read(cx).raw().evaluate_script("history.back()");
+                                }
+                            })),
+                    )
                     .child(
                         Button::new("forward")
                             .small()
                             .label("→")
+                            .tooltip(crate::tooltip::format_tooltip("Forward", None))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(web) = &this.web {
                                     let _ = web.read(cx).raw().evaluate_script("history.forward()");
@@ -259,6 +377,7 @@ impl Render for Browser {
                         Button::new("reload")
                             .small()
                             .label("↻")
+                            .tooltip(crate::tooltip::format_tooltip("Reload", None))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(web) = &this.web {
                                     let _ = web.read(cx).raw().evaluate_script("location.reload()");
