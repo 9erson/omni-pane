@@ -1332,9 +1332,17 @@ impl Files {
     }
     /// Reveal the in-place path bar (#275): pre-fill and fully select the
     /// current directory path. Only meaningful on a directory tab.
+    /// The active root the sidebar's breadcrumb shows (#277): pure model in
+    /// `omni_core::path_bar`, home injected here.
+    pub(super) fn sidebar_active_root(&self) -> PathBuf {
+        omni_core::path_bar::active_root(self.selected.as_deref(), &self.roots, &home())
+    }
+    /// Reveal the in-place path bar (#275, #277): pre-fill and fully select
+    /// the current directory path on a tab, or the sidebar's active root.
     pub(super) fn begin_path_edit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(dir) = self.history.current().map(Path::to_path_buf) else {
-            return;
+        let dir = match self.history.current().map(Path::to_path_buf) {
+            Some(dir) => dir,
+            None => self.sidebar_active_root(),
         };
         self.error = None;
         self.path_edit = Some(omni_core::path_bar::PathBarEdit::new());
@@ -1561,8 +1569,10 @@ impl Files {
     /// Return on a path-bar submission (#275). Pure classification lives in
     /// `omni_core::path_bar`; this only applies the outcome to the tab.
     fn submit_path_bar(&mut self, value: &str, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = self.path_edit.as_mut() else {
-            return;
+        let sidebar = self.history.current().is_none();
+        let current = match self.history.current().map(Path::to_path_buf) {
+            Some(dir) => dir,
+            None => self.sidebar_active_root(),
         };
         let Some(current) = self.history.current().map(Path::to_path_buf) else {
             return;

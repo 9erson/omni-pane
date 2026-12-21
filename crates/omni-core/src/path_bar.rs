@@ -110,6 +110,22 @@ pub fn submit_path_bar(
     }
 }
 
+/// Resolve the active root whose breadcrumb the Explorer sidebar shows
+/// (#277): the workspace root containing the current tree selection — the
+/// innermost one when roots nest — else the first configured root, else the
+/// user's home directory when no roots exist.
+pub fn active_root(selected: Option<&Path>, roots: &[PathBuf], home: &Path) -> PathBuf {
+    if let Some(sel) = selected
+        && let Some(root) = roots
+            .iter()
+            .filter(|r| sel.starts_with(r))
+            .max_by_key(|r| r.components().count())
+    {
+        return root.clone();
+    }
+    roots.first().cloned().unwrap_or_else(|| home.to_path_buf())
+}
+
 /// One clickable breadcrumb segment: the display name and the folder path
 /// it navigates to.
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -327,6 +343,39 @@ mod tests {
         let names: Vec<&str> = line.segments.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["/", "Users", "tester"]);
         assert!(!line.elided_leading);
+    }
+
+    #[test]
+    fn active_root_follows_the_selection_inside_a_root() {
+        let roots = vec![PathBuf::from("/work"), PathBuf::from("/other")];
+        assert_eq!(
+            active_root(Some(Path::new("/work/src/main.rs")), &roots, &home()),
+            PathBuf::from("/work")
+        );
+    }
+
+    #[test]
+    fn nested_roots_pick_the_innermost_container() {
+        let roots = vec![PathBuf::from("/work"), PathBuf::from("/work/site")];
+        assert_eq!(
+            active_root(Some(Path::new("/work/site/img/a.png")), &roots, &home()),
+            PathBuf::from("/work/site")
+        );
+    }
+
+    #[test]
+    fn no_or_outside_selection_falls_back_to_the_first_root() {
+        let roots = vec![PathBuf::from("/work"), PathBuf::from("/other")];
+        assert_eq!(active_root(None, &roots, &home()), PathBuf::from("/work"));
+        assert_eq!(
+            active_root(Some(Path::new("/elsewhere/x")), &roots, &home()),
+            PathBuf::from("/work")
+        );
+    }
+
+    #[test]
+    fn empty_roots_fall_back_to_home() {
+        assert_eq!(active_root(None, &[], &home()), home());
     }
 
     #[test]

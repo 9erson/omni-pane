@@ -31,6 +31,8 @@ mod files_creation_menu_test;
 mod files_navigation_test;
 #[cfg(test)]
 mod files_path_bar_test;
+#[cfg(test)]
+mod files_sidebar_path_bar_test;
 mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;
