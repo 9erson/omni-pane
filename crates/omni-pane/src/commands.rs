@@ -888,17 +888,14 @@ impl Workspace {
                         crate::open_with::PickerOutcome::Canceled
                         | crate::open_with::PickerOutcome::Launched => {}
                         crate::open_with::PickerOutcome::Failed => {
-                            self.report_toast(
-                                format!("Open With failed for {}", files[0].display()),
-                                cx,
-                            );
+                            self.report_toast(crate::open_with::failure_message(&files), cx);
                         }
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
                 if let Err(err) = omni_core::external_open::open_with_default(&files[0]) {
                     self.report_toast(
-                        format!("Open With failed for {}: {err}", files[0].display()),
+                        format!("{}: {err}", crate::open_with::failure_message(&files)),
                         cx,
                     );
                 }
@@ -932,10 +929,7 @@ impl Workspace {
                         });
                     let Some(app) = app else { return };
                     if !crate::open_with::launch_with_app(&app, &files) {
-                        self.report_toast(
-                            format!("Open With failed for {}", files[0].display()),
-                            cx,
-                        );
+                        self.report_toast(crate::open_with::failure_message(&files), cx);
                     }
                 }
                 #[cfg(not(target_os = "macos"))]

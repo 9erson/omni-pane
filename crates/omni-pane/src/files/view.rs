@@ -267,12 +267,15 @@ impl Files {
             }
             // #228: a sidebar-originated open keeps Explorer focus and skips
             // the reveal; directory tabs keep the ordinary open policies.
+            // #335: Open on a multi-selection opens every selected item as
+            // one batch instead of just the primary.
             Open => {
                 if !self.batch_open(&p, cx) {
                     if self.history.current().is_none() {
-                    cx.emit(FileEvent::SidebarOpen(p))
-                } else {
-                    cx.emit(FileEvent::Open(p, false))
+                        cx.emit(FileEvent::SidebarOpen(p))
+                    } else {
+                        cx.emit(FileEvent::Open(p, false))
+                    }
                 }
             }
             Terminal => cx.emit(FileEvent::Terminal(folder)),
@@ -353,27 +356,21 @@ impl Files {
             }
             Back | Forward => {
                 // Single-step traversal through the shared history model;
-                // stale entries that no longer exist are pruned and skipped.
-                let forward = cmd == Forward;
-                loop {
-                    let next = if forward {
-                        self.history.peek_forward()
-                    } else {
-                        self.history.peek_back()
+                // stale entries that no longer exist are pruned and skipped
+                // (#282). When every entry in that direction was stale, the
+                // current folder is kept and the last stale path is reported
+                // through the explorer error banner.
+                let step = if cmd == Forward {
+                    self.history.guarded_forward(|p: &Path| p.is_dir())
+                } else {
+                    self.history.guarded_back(|p: &Path| p.is_dir())
+                };
+                match step {
+                    omni_core::dir_history::GuardedStep::Moved(_) => self.reset(cx),
+                    omni_core::dir_history::GuardedStep::Stale(p) => {
+                        self.error = Some(format!("Folder no longer exists: {}", p.display()));
                     }
-                    .map(Path::to_path_buf);
-                    let Some(next) = next else { break };
-                    if !next.is_dir() {
-                        self.history.prune(&next);
-                        continue;
-                    }
-                    if forward {
-                        self.history.go_forward();
-                    } else {
-                        self.history.go_back();
-                    }
-                    self.reset(cx);
-                    break;
+                    omni_core::dir_history::GuardedStep::Empty => {}
                 }
             }
             Up => {
@@ -1804,7 +1801,11 @@ impl Files {
                     .nth(ix);
                 let Some(app) = app else { return };
                 if !crate::open_with::launch_with_app(&app.bundle_path, &files) {
-                    self.error = Some(format!("Open With failed for {}", app.name));
+                    self.error = Some(format!(
+                        "Open With failed for {}: {}",
+                        app.name,
+                        crate::open_with::failure_message(&files)
+                    ));
                 }
             }
             ExplorerMenuAction::OpenWithOther => {
@@ -1815,7 +1816,7 @@ impl Files {
                     crate::open_with::PickerOutcome::Canceled
                     | crate::open_with::PickerOutcome::Launched => {}
                     crate::open_with::PickerOutcome::Failed => {
-                        self.error = Some(format!("Open With failed for {}", files[0].display()));
+                        self.error = Some(crate::open_with::failure_message(&files));
                     }
                 }
             }
