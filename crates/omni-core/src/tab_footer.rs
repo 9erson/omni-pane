@@ -350,7 +350,12 @@ impl TabFooterInfo {
                     }
                     left_parts.push(segments.join(" · "));
                 } else if *selected_count > 1 {
-                    left_parts.push(format!("{selected_count} items selected"));
+                    let item_label = if *items == 1 { "item" } else { "items" };
+                    let mut counts = format!("{items} {item_label}, {selected_count} selected");
+                    if *show_hidden {
+                        counts.push_str(&format!(", {hidden} hidden"));
+                    }
+                    left_parts.push(counts);
                 } else {
                     let item_label = if *items == 1 { "item" } else { "items" };
                     let mut counts = format!("{items} {item_label}");
@@ -646,22 +651,29 @@ mod tests {
     }
 
     #[test]
-    fn footer_directory_multi_selection_uses_placeholder() {
-        let footer = TabFooterInfo::from_summary(&TabSummary::Directory {
-            path: Some("/tmp/src".into()),
-            name: "src".into(),
-            items: 48,
-            hidden: 0,
-            show_hidden: false,
-            selected_count: 3,
-            selected_item: Some(SelectedItemSummary {
-                name: "App.js".into(),
-                size: Some("828.8 KB".into()),
-                kind: Some("JS".into()),
-            }),
-        });
-        assert_eq!(footer.left, "3 items selected");
-        assert_eq!(footer.right, "/tmp/src");
+    fn footer_directory_multi_selection_shows_items_and_selected_counts() {
+        let footer = |items, selected_count, hidden, show_hidden| {
+            TabFooterInfo::from_summary(&TabSummary::Directory {
+                path: Some("/tmp/src".into()),
+                name: "src".into(),
+                items,
+                hidden,
+                show_hidden,
+                selected_count,
+                selected_item: Some(SelectedItemSummary {
+                    name: "App.js".into(),
+                    size: Some("828.8 KB".into()),
+                    kind: Some("JS".into()),
+                }),
+            })
+            .left
+        };
+        assert_eq!(footer(48, 3, 0, false), "48 items, 3 selected");
+        assert_eq!(footer(12, 3, 0, false), "12 items, 3 selected");
+        assert_eq!(footer(1, 2, 0, false), "1 item, 2 selected");
+        // Hidden segment appended only while hidden files are shown; it is a
+        // listing-level count, not a per-selection one.
+        assert_eq!(footer(48, 3, 2, true), "48 items, 3 selected, 2 hidden");
     }
 
     #[test]

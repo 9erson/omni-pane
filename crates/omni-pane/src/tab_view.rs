@@ -571,14 +571,16 @@ impl TabView {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let (items, hidden) = files.directory_counts();
+                let selected = files.selected_paths();
+                let (selected_count, selected_item) = files.selection_footer(&selected);
                 TabSummary::Directory {
                     path: dir.map(|p| p.display().to_string()),
                     name,
                     items,
                     hidden,
                     show_hidden: files.shows_hidden(),
-                    selected_count: 0,
-                    selected_item: None,
+                    selected_count,
+                    selected_item,
                 }
             }
             Self::Terminal(view) => TabSummary::Terminal {

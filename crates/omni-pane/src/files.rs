@@ -1,4 +1,6 @@
 mod folder_sizes;
+#[cfg(test)]
+mod footer_summary_test;
 mod git_status;
 mod listing;
 mod operations;
@@ -666,6 +668,48 @@ impl Files {
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         let selectable = listing::selectable_paths(&self.rows);
         self.selection.ordered_selected(&selectable)
+    }
+
+    /// #297 directory-tab footer seam: takes a slice of selected paths (as
+    /// produced by [`Self::selected_paths`]) so multi-select plugs in
+    /// unchanged, and projects it onto the footer's `(count, sole-selected
+    /// details)` pair. Details come from the rendered listing rows — no
+    /// filesystem reads — so the Size/Kind footer segments surface even when
+    /// the columns are width-gated away. `size` is `None` while a folder's
+    /// background sizing is still in flight and flips to the formatted label
+    /// (including the over-budget em dash) once computed.
+    pub fn selection_footer(
+        &self,
+        selected: &[PathBuf],
+    ) -> (usize, Option<omni_core::tab_footer::SelectedItemSummary>) {
+        let count = selected.len();
+        let item = if count == 1 {
+            self.selected_item_summary(&selected[0])
+        } else {
+            None
+        };
+        (count, item)
+    }
+
+    /// Footer details for one selected entry, resolved against the visible
+    /// listing rows in the entry band.
+    fn selected_item_summary(
+        &self,
+        path: &Path,
+    ) -> Option<omni_core::tab_footer::SelectedItemSummary> {
+        use omni_core::tab_footer::SelectedItemSummary;
+        let row = self
+            .rows
+            .iter()
+            .find(|r| r.section == RowSection::Entry && r.path == path)?;
+        let name = row
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let size = (!row.size.trim().is_empty()).then(|| row.size.clone());
+        let kind = (!row.kind.trim().is_empty()).then(|| row.kind.clone());
+        Some(SelectedItemSummary { name, size, kind })
     }
 
     /// Collapse or expand the Favorites group header. Zero directory reads:
