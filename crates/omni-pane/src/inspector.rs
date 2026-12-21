@@ -68,9 +68,12 @@ mod sections_tests {
 
 /// The applicable Inspector transform rows for the active tab, in registry
 /// order: the 8 text transforms on any editor tab, the 3 JSON verbs added
-/// on JSON editors (`.json` by path or JSON-sniffed content), and an empty
-/// list for every other tab kind — the Transforms section hides entirely
-/// when this is empty.
+/// on JSON editors (`.json` by path or JSON-sniffed content), the image
+/// transform presets on Image tabs (`convert_preset_applies` per source
+/// format, so no convert-to-self and no Compress on PNG) and the two PDF
+/// export presets on PDF tabs — one button per media preset from
+/// `omni_core::media_transforms::presets_for`. An empty list for every
+/// other tab kind hides the Transforms section entirely.
 pub(crate) fn inspector_transforms(
     tab: Option<&Tab>,
     sniffed_json_language: Option<&str>,
@@ -123,6 +126,7 @@ pub(crate) fn inspector_transforms(
 mod tests {
     use super::*;
     use omni_core::ViewerKind;
+    use omni_core::media_transforms::MediaPreset;
     use std::path::PathBuf;
 
     fn editor() -> Tab {
@@ -192,16 +196,13 @@ mod tests {
     }
 
     #[test]
-    fn non_editor_tab_kinds_yield_an_empty_list() {
-        let image = media("/tmp/a.png", ViewerKind::Image);
+    fn non_media_non_editor_tab_kinds_yield_an_empty_list() {
         let directory = Tab {
             resource: Resource::Directory(PathBuf::from("/tmp/src")),
             pinned: false,
             preview: false,
         };
         for tab in [
-            image,
-            media("/tmp/a.pdf", ViewerKind::Pdf),
             media("/tmp/s.csv", ViewerKind::Sheet),
             media("/tmp/a.mp3", ViewerKind::Audio),
             media("/tmp/a.docx", ViewerKind::Doc),
@@ -214,6 +215,149 @@ mod tests {
             );
         }
         assert!(inspector_transforms(None, Some("json"), Some("json"), None).is_empty());
+    }
+
+    #[test]
+    fn png_tab_lists_exactly_the_applicable_presets_no_convert_to_self_no_compress() {
+        let rows = inspector_transforms(
+            Some(&media("/tmp/a.png", ViewerKind::Image)),
+            None,
+            None,
+            None,
+        );
+        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
+        assert_eq!(
+            labels,
+            [
+                "Convert to JPEG",
+                "Convert to WebP",
+                "Resize 50%",
+                "Resize 25%"
+            ]
+        );
+    }
+
+    #[test]
+    fn jpeg_tab_adds_compress_and_omits_convert_to_jpeg() {
+        let rows = inspector_transforms(
+            Some(&media("/tmp/a.jpg", ViewerKind::Image)),
+            None,
+            None,
+            None,
+        );
+        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
+        assert_eq!(
+            labels,
+            [
+                "Convert to PNG",
+                "Convert to WebP",
+                "Resize 50%",
+                "Resize 25%",
+                "Compress"
+            ]
+        );
+    }
+
+    #[test]
+    fn non_raster_image_tabs_hide_transforms() {
+        for path in ["/tmp/anim.gif", "/tmp/logo.svg"] {
+            assert!(
+                inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None)
+                    .is_empty(),
+                "{path} must hide Transforms"
+            );
+        }
+    }
+
+    #[test]
+    fn pdf_tab_lists_exactly_the_two_export_presets() {
+        let rows = inspector_transforms(
+            Some(&media("/tmp/a.pdf", ViewerKind::Pdf)),
+            None,
+            None,
+            None,
+        );
+        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
+        assert_eq!(
+            labels,
+            ["Export Current Page as PNG", "Export All Pages as PNG"]
+        );
+    }
+
+    fn preset_command(preset: &MediaPreset) -> Command {
+        use crate::viewer_commands::{ImageViewCommand, PdfCommand, ViewerCommand};
+        match preset {
+            MediaPreset::ConvertToPng => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::ConvertToPng))
+            }
+            MediaPreset::ConvertToJpeg => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::ConvertToJpeg))
+            }
+            MediaPreset::ConvertToWebP => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::ConvertToWebP))
+            }
+            MediaPreset::Resize50 => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Resize50))
+            }
+            MediaPreset::Resize25 => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Resize25))
+            }
+            MediaPreset::Compress => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Compress))
+            }
+            MediaPreset::ExportPageAsPng { .. } => {
+                Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportCurrentPageAsPng))
+            }
+            MediaPreset::ExportAllPagesAsPng => {
+                Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportAllPagesAsPng))
+            }
+        }
+    }
+
+    #[test]
+    fn media_rows_agree_with_presets_for_one_to_one() {
+        // Every registry-sourced media row maps to a preset `presets_for`
+        // offers for the same source, and the counts match — the one
+        // applicability truth for sidebar and palette.
+        use omni_core::media_transforms::{MediaSource, SourceImageFormat, presets_for};
+        let cases = [
+            (
+                media("/tmp/a.png", ViewerKind::Image),
+                MediaSource::StaticRaster {
+                    format: SourceImageFormat::Png,
+                },
+            ),
+            (
+                media("/tmp/a.jpg", ViewerKind::Image),
+                MediaSource::StaticRaster {
+                    format: SourceImageFormat::Jpeg,
+                },
+            ),
+            (
+                media("/tmp/a.pdf", ViewerKind::Pdf),
+                MediaSource::Pdf { page_count: 3 },
+            ),
+        ];
+        for (tab, source) in cases {
+            let rows = inspector_transforms(Some(&tab), None, None, None);
+            let presets = presets_for(&source);
+            assert_eq!(rows.len(), presets.len(), "{source:?}");
+            for (_, cmd) in &rows {
+                assert!(matches!(
+                    cmd,
+                    Command::Viewer(
+                        crate::viewer_commands::ViewerCommand::Image(_)
+                            | crate::viewer_commands::ViewerCommand::Pdf(_)
+                    )
+                ));
+            }
+            // The row commands are exactly the preset set, in preset
+            // order (labels may differ per-preset; the registry's palette
+            // label is the sidebar's truth).
+            let expected: Vec<Command> = presets.iter().map(|p| preset_command(p)).collect();
+            let got: Vec<Command> = rows.iter().map(|(_, c)| *c).collect();
+            assert_eq!(got, expected, "{source:?}");
+        }
     }
 
     #[test]
