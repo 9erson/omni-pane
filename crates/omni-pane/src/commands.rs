@@ -8,7 +8,7 @@ use gpui::prelude::{
 };
 use gpui::{
     Action, App, AppContext as _, AsKeystroke as _, ClipboardItem, Context, Entity, KeyBinding,
-    KeyContext, Keystroke, PathPromptOptions, Window, div, px, relative,
+    KeyContext, Keystroke, Menu, MenuItem, OsAction, PathPromptOptions, PromptLevel,
 };
 use gpui_component::{
     ActiveTheme, Root,
@@ -122,6 +122,60 @@ impl Workspace {
                 self.report_toast(format!("Invalid JSON at {err}; buffer unchanged"), cx);
             }
         }
+    }
+
+    /// Run the on-disk file at `path` in a fresh terminal tab. Never writes:
+    /// the dirty-buffer prompt saves first through `save`, explicitly.
+    pub(super) fn run_python_now(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        let resolved = omni_core::python_run::resolve_python(&path);
+        let command = omni_core::python_run::build_python_command(
+            &resolved.interpreter,
+            &path.to_string_lossy(),
+        );
+        // Fresh tab per Run: cwd is the script's folder; the seed is
+        // runtime-only on the Terminal view and never persisted —
+        // session restore and reopen-closed return plain shells.
+        let dir = path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        self.add(Resource::Terminal(dir), false, w, cx);
+        if let Some(crate::tab_view::TabView::Terminal(terminal)) =
+            self.views.get(&self.state.current())
+        {
+            terminal.update(cx, |terminal, cx| terminal.seed(command, cx));
+        }
+    }
+}
+
+/// What the dirty-run prompt's choice maps to. `None` (Cancel or a
+/// dismissed prompt) blocks the run.
+pub(super) enum RunAction {
+    SaveAndRun,
+    RunSaved,
+}
+
+/// Pure choice-index mapper for the three-option dirty-run prompt:
+/// index 0 saves then runs, index 1 runs the saved version, anything
+/// else cancels.
+fn run_choice_action(choice: usize) -> Option<RunAction> {
+    match choice {
+        0 => Some(RunAction::SaveAndRun),
+        1 => Some(RunAction::RunSaved),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RunAction, run_choice_action};
+
+    #[test]
+    fn run_choice_action_proceeds_only_for_save_and_run_saved() {
+        assert_eq!(run_choice_action(0), Some(RunAction::SaveAndRun));
+        assert_eq!(run_choice_action(1), Some(RunAction::RunSaved));
+        assert_eq!(run_choice_action(2), None);
+        assert_eq!(run_choice_action(3), None);
     }
 }
 
@@ -341,23 +395,38 @@ impl Workspace {
                 let Some(path) = self.path(current) else {
                     return;
                 };
-                let resolved = omni_core::python_run::resolve_python(path);
-                let command = omni_core::python_run::build_python_command(
-                    &resolved.interpreter,
-                    &path.to_string_lossy(),
-                );
-                // Fresh tab per Run: cwd is the script's folder; the seed is
-                // runtime-only on the Terminal view and never persisted —
-                // session restore and reopen-closed return plain shells.
-                let dir = path
-                    .parent()
-                    .map(std::path::Path::to_path_buf)
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                self.add(Resource::Terminal(dir), false, w, cx);
-                if let Some(crate::tab_view::TabView::Terminal(terminal)) =
-                    self.views.get(&self.state.current())
-                {
-                    terminal.update(cx, |terminal, cx| terminal.seed(command, cx));
+                let path = path.clone();
+                if self.dirty(current, cx) {
+                    // Dirty buffer: the on-disk file and the buffer may
+                    // differ, so the run target is ambiguous until the user
+                    // chooses. Nothing is written except by Save and Run.
+                    let options = ["Save and Run", "Run Saved Version", "Cancel"];
+                    let answer = w.prompt(
+                        PromptLevel::Warning,
+                        "Run with unsaved changes?",
+                        Some(&path.to_string_lossy()),
+                        &options,
+                        cx,
+                    );
+                    cx.spawn_in(w, async move |weak, cx| {
+                        let Ok(choice) = answer.await else { return };
+                        let Some(action) = run_choice_action(choice) else {
+                            return;
+                        };
+                        let _ = weak.update_in(cx, |this, w, cx| {
+                            // The tab may have closed while the prompt was up.
+                            if this.state.tab(current).is_none() {
+                                return;
+                            }
+                            if action == RunAction::SaveAndRun {
+                                this.save(current, false, false, w, cx);
+                            }
+                            this.run_python_now(path, w, cx);
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.run_python_now(path.clone(), w, cx);
                 }
             }
             Command::Browser => self.add(Resource::Browser(String::new()), false, w, cx),
