@@ -252,7 +252,11 @@ impl Workspace {
                 },
                 Resource::File(path) => TabView::paged(path, w, cx),
                 Resource::Media { path, state } => TabView::media(path, state, w, cx),
-                Resource::Directory(p) => TabView::Directory(Self::files(vec![], Some(p), w, cx)),
+                Resource::Directory(p) => {
+                    let f = Self::files(vec![], Some(p), w, cx);
+                    cx.observe(&f, |_, _, cx| cx.notify()).detach();
+                    TabView::Directory(f)
+                }
                 Resource::Terminal(p) => {
                     let t = cx.new(|cx| Terminal::new(p, w, cx));
                     cx.observe(&t, |_, _, cx| cx.notify()).detach();
@@ -392,6 +396,12 @@ impl Workspace {
         gpui::Focusable::focus_handle(self.explorer.read(cx), cx)
     }
 
+    /// Windowed-test access to the sidebar tree for emitting its events (#228).
+    #[cfg(test)]
+    pub(crate) fn sidebar(&self) -> &Entity<Files> {
+        &self.explorer
+    }
+
     #[cfg(test)]
     pub(super) fn active_view_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
         self.views
@@ -482,11 +492,7 @@ impl Workspace {
             .find(|p| p.tabs.contains(&id))
         {
             self.state.activate(p.id, id);
-            if implicit {
-                self.focus_current_if_interactive(w, cx);
-            } else {
-                self.focus_current(w, cx);
-            }
+            self.focus_current_inner(focus, reveal, w, cx);
         }
     }
 
@@ -647,8 +653,7 @@ impl Workspace {
         if let Some((old_tab, verdict)) = replaced {
             self.apply_removed_verdict(Some(old_tab), verdict);
         }
-        self.ensure_visible(w, cx);
-        self.focus_current_if_interactive(w, cx);
+        self.focus_current_inner(focus, reveal, w, cx);
     }
 
     pub(super) fn open_paths(
@@ -813,7 +818,7 @@ impl Workspace {
             if !preview {
                 self.state.clear_preview(id);
             }
-            self.activate_implicit(id, w, cx);
+            self.activate_with_policies(id, focus, reveal, w, cx);
             return;
         }
         // A new open of any kind — editor, media or directory — records.
@@ -843,9 +848,9 @@ impl Workspace {
             let tab = self.state.insert_tab(resource, false);
             let verdict = self.state.replace_tab(current, tab);
             self.apply_removed_verdict(Some(current), verdict);
-            self.focus_current_if_interactive(w, cx);
+            self.focus_current_inner(focus, reveal, w, cx);
         } else {
-            self.add(resource, preview, w, cx)
+            self.add_with_policies(resource, preview, focus, reveal, w, cx)
         }
     }
 

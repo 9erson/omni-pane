@@ -872,5 +872,22 @@ mod tests {
             }
             InspectorPreview::Image { .. } => panic!("expected card preview"),
         }
+
+        let directory = omni_core::tab_footer::TabSummary::Directory {
+            path: Some("/tmp/project".into()),
+            name: "project".into(),
+            items: 42,
+            hidden: 3,
+            show_hidden: false,
+        };
+        match InspectorPreview::from_summary(None, &directory) {
+            InspectorPreview::Card {
+                badge, subtitle, ..
+            } => {
+                assert_eq!(badge, "Directory");
+                assert_eq!(subtitle, "project");
+            }
+            InspectorPreview::Image { .. } => panic!("expected card preview"),
+        }
     }
 }

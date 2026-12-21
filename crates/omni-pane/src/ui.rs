@@ -455,8 +455,8 @@ impl Workspace {
                     .bg(cx.theme().muted)
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(div().truncate().child(info.left))
-                    .child(div().flex_shrink_0().child(info.right)),
+                    .child(div().flex_shrink_0().child(info.left))
+                    .child(div().min_w_0().truncate().child(info.right)),
             );
         }
         if self.settling_pane(pane_id, cx) && !reduce_motion {
