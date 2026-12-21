@@ -20,6 +20,9 @@ use omni_core::add_folder::{
     ADD_FOLDER_PLACEHOLDER, AddFolderDialog, AddFolderSubmit, resolve_add_folder_target,
     submit_add_folder,
 };
+use omni_core::creation_menu::{
+    CreationAction, CreationMenuHighlight, build_creation_menu, resolve_creation_target,
+};
 use omni_core::dir_history::DirHistory;
 use omni_core::directory_columns::DirectoryColumnLayout;
 use omni_core::explorer_state::{
@@ -180,6 +183,10 @@ pub struct Files {
     /// error, and the initial full-selection flag. `None` renders no card;
     /// never persisted.
     add_dialog: Option<AddFolderDialog>,
+    /// The `+` button's creation-menu-open highlight (#274): highlighted
+    /// while the native popup is open, cleared the moment an item is
+    /// selected or the menu is dismissed. Ephemeral; never persisted.
+    creation_menu: CreationMenuHighlight,
     edit: Option<(Command, PathBuf)>,
     roots: Vec<PathBuf>,
     /// Favorited files and folders with local JSON persistence (#269).
@@ -392,6 +399,7 @@ impl Files {
             path_edit: None,
             add_input,
             add_dialog: None,
+            creation_menu: CreationMenuHighlight::default(),
             edit: None,
             expanded: HashSet::new(),
             roots,
@@ -565,6 +573,21 @@ impl Files {
     pub(crate) fn path_input_for_test(&self) -> Entity<InputState> {
         self.path_input.clone()
     }
+    /// Windowed-test seam for the `+` creation menu (#274): highlight state
+    /// and the inline edit the last New File / New Folder dispatch opened.
+    #[cfg(test)]
+    pub(crate) fn creation_menu_state_for_test(&self) -> (bool, Option<(Command, PathBuf)>) {
+        (self.creation_menu.is_open(), self.edit.clone())
+    }
+    #[cfg(test)]
+    pub(crate) fn creation_menu_close_for_test(&mut self, cx: &mut Context<Self>) {
+        self.creation_menu.close();
+        cx.notify();
+    }
+    /// Windowed-test seam for the disabled navigation controls (#279): the
+    /// model enable flags and the error banner, so tests can assert that a
+    /// disabled Back/Forward/Up dispatch is completely inert.
+    #[cfg(test)]
     #[cfg(test)]
     pub(crate) fn begin_path_edit_for_test(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.begin_path_edit(w, cx)
@@ -1338,6 +1361,126 @@ impl Files {
                 .update(cx, |input, cx| input.unselect(w, cx));
             w.focus(&self.focus);
             cx.notify();
+        }
+    }
+
+    /// Open the `+` creation menu (#274): highlight the `+` button, capture
+    /// the live trigger bounds, and present the three-item descriptor
+    /// anchored directly beneath `+`. Selecting an item or dismissing the
+    /// menu (outside click, Escape) clears the highlight immediately, so
+    /// the control never appears stuck. Menu-open state is ephemeral.
+    pub(crate) fn open_creation_menu(
+        &mut self,
+        trigger: omni_core::pane_menu::TriggerRect,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.creation_menu.open();
+        cx.notify();
+        let descriptor = build_creation_menu();
+        #[cfg(target_os = "macos")]
+        {
+            cx.spawn_in(w, async move |weak, cx| {
+                // Yield once so the highlighted `+` frame paints before the
+                // nested AppKit tracking loop blocks the main thread.
+                Timer::after(std::time::Duration::from_millis(1)).await;
+                let _ = cx.update(|window, cx| {
+                    let clear = |cx: &mut gpui::App| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.creation_menu.close();
+                            cx.notify();
+                        });
+                    };
+                    let Some(ns_view) = crate::ui::native_window_view(window) else {
+                        clear(cx);
+                        return;
+                    };
+                    let Some(window_ns) = ns_view.window() else {
+                        clear(cx);
+                        return;
+                    };
+                    let selected =
+                        crate::native_menu::show_native_menu(&descriptor, trigger, &window_ns);
+                    let action = selected.and_then(|selection| match selection {
+                        crate::native_menu::MenuSelection::Item(ix) => {
+                            descriptor.items().nth(ix).map(|item| item.command)
+                        }
+                        crate::native_menu::MenuSelection::SubItem { .. } => None,
+                    });
+                    let _ = weak.update(cx, |this, cx| {
+                        this.creation_menu.close();
+                        cx.notify();
+                        if let Some(action) = action {
+                            this.run_creation_action(action, window, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Guarded GPUI popup fallback: anchor beneath the captured `+`
+            // bounds and clear the highlight when the menu dismisses.
+            let at = Point::new(
+                px(trigger.x as f32),
+                px((trigger.y + trigger.height) as f32),
+            );
+            let weak = cx.weak_entity();
+            let builder = move |mut menu: PopupMenu, _, _| {
+                for item in descriptor.items() {
+                    let action = item.command;
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(item.label.clone()).on_click(
+                        move |_, w, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.creation_menu.close();
+                                cx.notify();
+                                this.run_creation_action(action, w, cx);
+                            });
+                        },
+                    ));
+                }
+                menu
+            };
+            let menu = PopupMenu::build(w, cx, builder);
+            self.ctrl_menu_dismiss = Some(cx.subscribe(&menu, {
+                move |this, _, _: &DismissEvent, cx| {
+                    this.ctrl_menu = None;
+                    this.ctrl_menu_dismiss = None;
+                    this.creation_menu.close();
+                    cx.notify();
+                }
+            }));
+            self.ctrl_menu = Some((at, menu));
+            cx.notify();
+        }
+    }
+
+    /// Whether the `+` creation menu is currently open (#274): drives the
+    /// button's active highlight styling.
+    pub(crate) fn creation_menu_open(&self) -> bool {
+        self.creation_menu.is_open()
+    }
+
+    /// Dispatch a `+` creation-menu choice (#274) against the shared
+    /// contextual target folder (selected file's parent, selected folder,
+    /// first active root, or home). New File and New Folder reuse the
+    /// existing inline creation flows untouched; Add Folder opens the
+    /// dedicated #273 dialog pre-filled and selected. The `Path` label
+    /// stays reserved for the separate path-navigation command.
+    pub(crate) fn run_creation_action(
+        &mut self,
+        action: CreationAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.selected.as_ref().map(|p| (p.as_path(), p.is_dir()));
+        let target = resolve_creation_target(selected, &self.roots, &home());
+        match action {
+            CreationAction::NewFile => self.command(Command::NewFile, target, w, cx),
+            CreationAction::NewFolder => self.command(Command::NewFolder, target, w, cx),
+            CreationAction::AddFolder => self.open_add_dialog(w, cx),
         }
     }
 

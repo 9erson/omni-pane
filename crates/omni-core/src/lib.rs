@@ -6,6 +6,7 @@ pub mod browser_visibility;
 pub mod buffers;
 pub mod copy_name;
 pub mod copy_path;
+pub mod creation_menu;
 pub mod csv;
 pub mod dir_history;
 pub mod dir_history_menu;

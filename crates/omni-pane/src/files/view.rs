@@ -1819,6 +1819,72 @@ impl Files {
         )
     }
 
+    /// The Explorer `+` creation button (#274): a compact `＋` control that
+    /// captures its live window-relative bounds at paint time and opens the
+    /// three-item native creation menu anchored beneath itself. While the
+    /// menu is open the button shows the active accent styling; the menu's
+    /// selection or dismissal clears it (#274's highlight contract).
+    fn creation_button(&self, cx: &mut Context<Self>) -> Div {
+        let creation_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> = std::rc::Rc::new(
+            std::cell::Cell::new(Bounds::new(Point::default(), Size::default())),
+        );
+        let open_creation = cx.listener({
+            let creation_bounds = creation_bounds.clone();
+            move |this, _, w, cx| {
+                let bounds = creation_bounds.get();
+                this.open_creation_menu(
+                    omni_core::pane_menu::TriggerRect {
+                        x: bounds.origin.x.to_f64(),
+                        y: bounds.origin.y.to_f64(),
+                        width: bounds.size.width.to_f64(),
+                        height: bounds.size.height.to_f64(),
+                    },
+                    w,
+                    cx,
+                );
+            }
+        });
+        let hover = cx.theme().list_hover;
+        let accent = cx.theme().accent;
+        let accent_fg = cx.theme().accent_foreground;
+        div()
+            .relative()
+            .flex_shrink_0()
+            // Capture the trigger button's live window-relative bounds at
+            // paint time so the native popup anchors beneath `+` even after
+            // window resizes, moves, or narrow sidebars.
+            .child(
+                canvas(
+                    {
+                        let creation_bounds = creation_bounds.clone();
+                        move |bounds, _, _| creation_bounds.set(bounds)
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .id("add-root")
+                    .px_1()
+                    .rounded_sm()
+                    .truncate()
+                    .text_size(px(16.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    // Active highlight while the creation menu is open.
+                    .when(self.creation_menu_open(), |s| {
+                        s.bg(accent).text_color(accent_fg)
+                    })
+                    .child("＋")
+                    .on_click(open_creation)
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new("Create").build(window, cx)
+                    }),
+            )
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
@@ -1835,6 +1901,9 @@ impl Files {
             .or_else(|| self.roots.first().cloned())
             .unwrap_or_else(home);
         let hover = cx.theme().list_hover;
+        // Built before the `button` helper captures `cx` immutably via its
+        // listeners; the creation button needs its own mutable listener.
+        let creation = self.creation_button(cx);
         let button = |id: usize, label: String, cmd, p: PathBuf| {
             div()
                 .id(("file-control", id))
