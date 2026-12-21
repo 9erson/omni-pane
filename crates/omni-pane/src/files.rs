@@ -13,7 +13,8 @@ use listing::{FsDirSource, Listing, ListingCache, Row};
 use notify::{RecursiveMode, Watcher};
 use omni_core::dir_history::DirHistory;
 use omni_core::explorer_state::{
-    is_accessible_dir, load_explorer_state, resolve_initial_explorer_state, save_explorer_state,
+    is_accessible_dir, load_explorer_state, record_visit, resolve_initial_explorer_state,
+    rewrite_moved_folder, save_explorer_state,
 };
 use omni_core::favorites::{Favorites, RowSection};
 use operations::{Operation, Undo, child};
@@ -267,6 +268,13 @@ impl Files {
             ctrl_menu: None,
             ctrl_menu_dismiss: None,
         };
+        // A directory tab opened from the tree (or a session-restored tab
+        // the user previously opened) records its folder as visited (#314);
+        // fresh windows have no directory and never touch the store, so a
+        // fallback default does not overwrite last_folder without a visit.
+        if let Some(d) = &directory {
+            this.record_visited(d, cx);
+        }
         this.refresh(cx);
         this
     }
@@ -338,6 +346,8 @@ impl Files {
         if !path.is_dir() {
             return;
         }
+        // Adding a workspace root is an intentional folder visit (#314).
+        self.record_visited(&path, cx);
         if !self.roots.contains(&path) {
             self.roots.push(path.clone());
             cx.emit(FileEvent::Changed)
@@ -557,6 +567,30 @@ impl Files {
         self.refresh(cx)
     }
 
+    /// Record a user-visited folder as `last_folder` and persist atomically
+    /// (#314). Only directory visits change the store; a no-op visit writes
+    /// nothing. Lives outside per-window session records, so closing a clean
+    /// window never erases it.
+    fn record_visited(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let mut state = load_explorer_state(&explorer_state_file());
+        if record_visit(&mut state, path) {
+            if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
+                self.error = Some(e.to_string());
+            }
+        }
+    }
+    /// Rewrite the persisted `last_folder` across an internal move or rename
+    /// (#314): exact matches and descendants under a moved ancestor re-anchor
+    /// to the new path, saved atomically in one write.
+    fn rewrite_visited_move(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        let mut state = load_explorer_state(&explorer_state_file());
+        if rewrite_moved_folder(&mut state, from, to) {
+            if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
+                self.error = Some(e.to_string());
+            }
+        }
+    }
+
     /// Toggle favorite membership for `path` and persist atomically.
     pub fn toggle_favorite(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.favorites.toggle(path);
@@ -583,6 +617,11 @@ impl Files {
         self.reset(cx)
     }
     fn reset(&mut self, cx: &mut Context<Self>) {
+        // Every entry into a directory tab here — drill-in, path entry, Up,
+        // Back/Forward (#314) — is a user visit of the current folder.
+        if let Some(dir) = self.history.current().map(Path::to_path_buf) {
+            self.record_visited(&dir, cx);
+        }
         self.selected = None;
         self.rows.clear();
         self.scroll = UniformListScrollHandle::new();
@@ -653,6 +692,9 @@ impl Files {
                                 // Rewrite navigation history so back/forward
                                 // and current keep pointing at real paths.
                                 this.history.rename_prefix(&a, &b);
+                                // Keep the persisted last folder pointing at
+                                // a real path across internal moves (#314).
+                                this.rewrite_visited_move(&a, &b, cx);
                                 if this.expanded.remove(&a) {
                                     this.expanded.insert(b.clone());
                                 }

@@ -79,6 +79,45 @@ pub fn resolve_fallback_folder(
     .find(|p| is_accessible(p))
 }
 
+/// Record `path` as the last visited folder (#314). Only directories enter
+/// the store: the path is canonicalized first (so macOS /tmp-style symlinks
+/// persist as their real location), non-directories and missing paths are
+/// ignored, and an unchanged visit is a no-op. Returns whether the state
+/// changed and needs saving.
+pub fn record_visit(state: &mut ExplorerState, path: &Path) -> bool {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    if !canonical.is_dir() {
+        return false;
+    }
+    if state.last_folder.as_deref() == Some(canonical.as_path()) {
+        return false;
+    }
+    state.last_folder = Some(canonical);
+    true
+}
+
+/// Rewrite the remembered folder across an internal explorer move or rename
+/// (#314): an exact match moves to `to`, and a remembered folder under a
+/// moved ancestor is re-anchored under `to`. Returns whether the state
+/// changed and needs saving.
+pub fn rewrite_moved_folder(state: &mut ExplorerState, from: &Path, to: &Path) -> bool {
+    let Some(last) = state.last_folder.as_ref() else {
+        return false;
+    };
+    let rewritten = if last == from {
+        Some(to.to_owned())
+    } else {
+        last.strip_prefix(from).ok().map(|suffix| to.join(suffix))
+    };
+    match rewritten {
+        Some(next) if next != *last => {
+            state.last_folder = Some(next);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Outcome of the pure startup resolver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitialExplorerState {
@@ -342,6 +381,104 @@ mod tests {
         );
         assert!(r.roots.is_empty());
         assert!(r.expanded.is_empty());
+    }
+
+    #[test]
+    fn record_visit_persists_a_directory_and_round_trips() {
+        let h = home();
+        // record_visit canonicalizes, so compare against the canonical home
+        // (macOS /var → /private/var symlink resolution).
+        let h = fs::canonicalize(&h).unwrap();
+        fs::create_dir_all(h.join("visited")).unwrap();
+        let mut state = ExplorerState::default();
+        assert!(record_visit(&mut state, &h.join("visited")));
+        assert_eq!(state.last_folder, Some(h.join("visited")));
+        let tmp = TempDir::new();
+        save_explorer_state(&tmp.path(), &state).unwrap();
+        assert_eq!(load_explorer_state(&tmp.path()), state);
+    }
+
+    #[test]
+    fn record_visit_canonicalizes_symlinked_directories() {
+        let h = home();
+        let h = fs::canonicalize(&h).unwrap();
+        let real = h.join("real-dir");
+        fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, h.join("link-dir")).unwrap();
+        let mut state = ExplorerState::default();
+        let entry = if cfg!(unix) {
+            h.join("link-dir")
+        } else {
+            real.clone()
+        };
+        assert!(record_visit(&mut state, &entry));
+        assert_eq!(state.last_folder, Some(real));
+    }
+
+    #[test]
+    fn record_visit_ignores_files_missing_and_unchanged() {
+        let h = home();
+        let h = fs::canonicalize(&h).unwrap();
+        fs::write(h.join("afile"), "x").unwrap();
+        let mut state = ExplorerState::default();
+        // Regular file and missing path never enter the store.
+        assert!(!record_visit(&mut state, &h.join("afile")));
+        assert!(!record_visit(&mut state, &h.join("gone")));
+        assert_eq!(state.last_folder, None);
+        // An unchanged visit saves nothing.
+        fs::create_dir_all(h.join("dir")).unwrap();
+        assert!(record_visit(&mut state, &h.join("dir")));
+        assert!(!record_visit(&mut state, &h.join("dir")));
+        assert_eq!(state.last_folder, Some(h.join("dir")));
+    }
+
+    #[test]
+    fn moved_folder_rewrites_exact_and_descendant_matches() {
+        // Exact match moves wholesale.
+        let mut state = ExplorerState {
+            last_folder: Some(PathBuf::from("/a/b")),
+            favorites_expanded: true,
+        };
+        assert!(rewrite_moved_folder(
+            &mut state,
+            Path::new("/a/b"),
+            Path::new("/c/d")
+        ));
+        assert_eq!(state.last_folder, Some(PathBuf::from("/c/d")));
+
+        // A descendant under a moved ancestor is re-anchored.
+        let mut state = ExplorerState {
+            last_folder: Some(PathBuf::from("/a/b/sub/leaf")),
+            favorites_expanded: true,
+        };
+        assert!(rewrite_moved_folder(
+            &mut state,
+            Path::new("/a/b"),
+            Path::new("/c/d")
+        ));
+        assert_eq!(state.last_folder, Some(PathBuf::from("/c/d/sub/leaf")));
+
+        // Unrelated remembered folder is untouched.
+        let mut state = ExplorerState {
+            last_folder: Some(PathBuf::from("/elsewhere")),
+            favorites_expanded: true,
+        };
+        assert!(!rewrite_moved_folder(
+            &mut state,
+            Path::new("/a/b"),
+            Path::new("/c/d")
+        ));
+        assert_eq!(state.last_folder, Some(PathBuf::from("/elsewhere")));
+
+        // Nothing remembered is a no-op.
+        let mut state = ExplorerState::default();
+        assert!(!rewrite_moved_folder(
+            &mut state,
+            Path::new("/a/b"),
+            Path::new("/c/d")
+        ));
+        assert_eq!(state.last_folder, None);
     }
 
     #[test]
