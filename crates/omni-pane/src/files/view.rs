@@ -69,7 +69,13 @@ impl Files {
                 let value = match cmd {
                     Rename => name(&p),
                     Location | Move => folder.display().to_string(),
-                    Add => home().display().to_string(),
+                    // Prefill via the shared fallback chain (#316): last
+                    // folder, then Downloads, then Home; Home if none are
+                    // accessible.
+                    Add => super::fallback_folder()
+                        .unwrap_or_else(home)
+                        .display()
+                        .to_string(),
                     _ => String::new(),
                 };
                 if cmd == NewFolder
@@ -287,6 +293,13 @@ impl Files {
                 _ => return,
             };
             self.selected = Some(self.rows[next].path.clone());
+            // #327: plain arrows collapse the directory-tab selection back
+            // to one row.
+            if self.history.current().is_some() {
+                let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+                self.selection
+                    .select_single(&self.rows[next].path, &selectable);
+            }
             self.scroll.scroll_to_item(next, ScrollStrategy::Center);
             cx.notify();
         } else {
@@ -495,8 +508,8 @@ impl Files {
     fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let row = self.rows[i].clone();
         let p = row.path.clone();
-        let selected = self.selected.as_ref() == Some(&p);
         let tree = self.history.current().is_none();
+        let selected = self.selected.as_ref() == Some(&p) || (!tree && self.selection.contains(&p));
         let expanded = self.expanded.contains(&p);
         let icon = self.icon(&row, cx);
         let muted = cx.theme().muted_foreground;
@@ -688,17 +701,14 @@ impl Files {
         }
         // The 16pt slot is always reserved so async icon arrival (#263)
         // never shifts layout mid-load.
-        line = line
-            .child(
-                div()
-                    .size(px(16.))
-                    .flex_shrink_0()
-                    .when_some(icon, |s, icon| s.child(img(icon).size(px(16.)))),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(name(&row.path)));
+        let icon_slot = div()
+            .size(px(16.))
+            .flex_shrink_0()
+            .when_some(icon, |s, icon| s.child(img(icon).size(px(16.))));
+        let name_text = div().flex_1().min_w_0().truncate().child(name(&row.path));
         // Git status dot: one color for modified, another for untracked;
         // clean files render nothing.
-        if let Some(badge) = self.git_badges.get(&row.path).copied() {
+        let git_dot = self.git_badges.get(&row.path).copied().map(|badge| {
             let color = match badge {
                 git_status::Badge::Modified => cx.theme().warning,
                 git_status::Badge::Untracked => cx.theme().link,
@@ -716,13 +726,21 @@ impl Files {
             line = line.child(div().text_color(muted).child("★"))
         }
         if !tree {
-            line = self.columns(line, row.date, row.size, row.kind, cx)
+            line = self.columns(
+                line,
+                resolved.as_ref().expect("directory tab resolves columns"),
+                row.date,
+                row.size,
+                row.kind,
+                cx,
+            )
         }
         line.into_any_element()
     }
     fn columns(
         &self,
         mut line: Stateful<Div>,
+        resolved: &omni_core::directory_columns::ResolvedColumns,
         date: String,
         size: String,
         kind: String,
@@ -732,9 +750,6 @@ impl Files {
         // alignment, padding and width-gating all come from omni-core.
         // #226: widths come from the live column layout so drags resize
         // header and rows together.
-        let resolved = self
-            .column_layout
-            .resolve(f32::from(self.width), HORIZONTAL_CHROME);
         let find = |column| {
             resolved
                 .visible
@@ -785,7 +800,7 @@ impl Files {
                     .invisible()
                     .group_hover("col-border", |d| d.visible()),
             )
-            .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, _| {
+            .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| {
                 *start.lock().unwrap() = e.position.x;
             })
             .on_drag(
@@ -1129,13 +1144,26 @@ impl Files {
                 .on_click(cx.listener(move |this, _, w, cx| this.command(cmd, p.clone(), w, cx)))
         };
         if let Some(dir) = self.history.current() {
-            for (i, label, cmd, enabled) in [
-                (0, "‹", Back, self.history.can_go_back()),
-                (1, "›", Forward, self.history.can_go_forward()),
-                (2, "↑", Up, dir.parent().is_some()),
-            ] {
+            let nav = [
+                ("‹", "Back", "Go Back", Back, self.history.can_go_back()),
+                (
+                    "›",
+                    "Forward",
+                    "Go Forward",
+                    Forward,
+                    self.history.can_go_forward(),
+                ),
+                (
+                    "↑",
+                    "Enclosing Folder",
+                    "Open Enclosing Folder",
+                    Up,
+                    dir.parent().is_some(),
+                ),
+            ];
+            for (i, (glyph, label, action, cmd, enabled)) in nav.into_iter().enumerate() {
                 bar = bar.child(
-                    button(i, label.into(), cmd, current.clone())
+                    button(i, glyph.into(), cmd, current.clone())
                         .flex_shrink_0()
                         .text_size(px(16.))
                         .when(!enabled, |s| s.opacity(0.35)),
@@ -1198,7 +1226,6 @@ impl Files {
             .text_size(px(11.))
             .text_color(cx.theme().muted_foreground),
         )
-        .child(button(5, "↻".into(), Refresh, current.clone()))
         .child(
             button(6, "•••".into(), Location, current.clone())
                 .context_menu(self.menu(current, true, true, cx)),
@@ -1337,12 +1364,7 @@ impl Render for Files {
                 };
                 header =
                     header.child(self.border_handle(id, border, snapshot.clone(), &start_x, cx));
-                let label = match col.column {
-                    DirectoryColumn::DateModified => "Date Modified",
-                    DirectoryColumn::Size => "Size",
-                    _ => "Kind",
-                };
-                header = header.child(directory_cell(col, label.to_string(), cx));
+                header = header.child(directory_cell(col, col.column.label().to_string(), cx));
             }
             if !resolved.visible.is_empty() {
                 header = header.child(self.border_handle(
@@ -1547,12 +1569,12 @@ mod tests {
         assert!(
             !r.is_visible(DC::Size) && !r.is_visible(DC::DateModified) && !r.is_visible(DC::Kind)
         );
-        // At 320 usable (304) fits Size + Kind but not Date Modified: gating
-        // considers columns in show priority (Size, Date, Kind), skipping
-        // ones that don't fit without blocking lower-priority fits.
+        // At 320 usable (304) fits Size but not Date Modified: gating stops
+        // at the first non-fitting trailing column, so Kind is hidden too —
+        // the hide order on narrowing stays monotonic (Kind, then Date).
         let r = resolved_columns(320.0);
         assert!(
-            r.is_visible(DC::Size) && !r.is_visible(DC::DateModified) && r.is_visible(DC::Kind)
+            r.is_visible(DC::Size) && !r.is_visible(DC::DateModified) && !r.is_visible(DC::Kind)
         );
         // Kind needs 120 + 88 + 148 + 84 + 16 = 456; 440 falls short.
         let r = resolved_columns(440.0);
@@ -1566,15 +1588,14 @@ mod tests {
     #[test]
     fn explorer_table_carries_the_new_menu_bindings() {
         use crate::shortcuts_sheet::EXPLORER_SHORTCUTS;
-        let show = EXPLORER_SHORTCUTS
-            .iter()
-            .find(|e| e.action == "Show in Finder")
-            .expect("Show in Finder entry");
-        assert_eq!(
-            (show.cmd, show.shift, show.alt, show.key),
-            (true, false, true, "r")
+        // #321: Show in Finder's single binding is the workspace global
+        // ⌥⌘R, so the Explorer table must not re-bind it.
+        assert!(
+            !EXPLORER_SHORTCUTS
+                .iter()
+                .any(|e| e.action == "Show in Finder"),
+            "Show in Finder must not appear in the Explorer key table"
         );
-        assert_eq!(show.files_command, Some(Finder));
         let info = EXPLORER_SHORTCUTS
             .iter()
             .find(|e| e.action == "Get Info")

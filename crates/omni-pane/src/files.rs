@@ -133,6 +133,10 @@ pub struct Files {
     /// Which band the selection lives in, so a path that is both a favorite
     /// and a workspace root resolves to the row the user clicked (#269).
     selected_section: RowSection,
+    /// Pure multi-selection state for directory tabs (#327): the selected
+    /// set plus a fixed anchor and primary row. `selected` mirrors the
+    /// primary so every single-path consumer keeps working.
+    selection: omni_core::selection_model::SelectionModel,
     scroll: UniformListScrollHandle,
     /// Converted GPUI images for finished icon keys, bounded by the same
     /// capacity as the bitmap cache (#263).
@@ -263,6 +267,7 @@ impl Files {
             favorites,
             favorites_expanded,
             selected_section: RowSection::Entry,
+            selection: omni_core::selection_model::SelectionModel::default(),
             history: DirHistory::new(directory.clone()),
             hidden: false,
             rows: vec![],
@@ -543,6 +548,11 @@ impl Files {
                 this.rows = list.rows;
                 if this.history.current().is_some() {
                     this.fill_folder_sizes(cx);
+                    // #327: prune vanished paths from the directory-tab
+                    // selection, keeping still-present rows selected.
+                    let present: Vec<PathBuf> = this.rows.iter().map(|r| r.path.clone()).collect();
+                    this.selection.retain_present(&present);
+                    this.selected = this.selection.primary().map(Path::to_path_buf);
                 }
                 if let Some(i) = this.index() {
                     this.scroll.scroll_to_item(i, ScrollStrategy::Center)
@@ -571,9 +581,20 @@ impl Files {
     /// Select a listing row's path, recording its section so duplicate paths
     /// across the Favorites and workspace sections keep distinct selections.
     pub fn select(&mut self, path: &Path, section: RowSection, cx: &mut Context<Self>) {
+        // #327: a plain click replaces the multi-selection (directory tabs)
+        // and re-anchors it; the primary mirrors into `selected`.
+        let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+        self.selection.select_single(path, &selectable);
         self.selected = Some(path.to_owned());
         self.selected_section = section;
         cx.emit(FileEvent::Selected);
+    }
+
+    /// #327: current multi-selection in visual order (directory tabs; the
+    /// sidebar tree surfaces at most the single primary).
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+        self.selection.ordered_selected(&selectable)
     }
 
     /// Collapse or expand the Favorites group header. Zero directory reads:
@@ -644,6 +665,7 @@ impl Files {
             self.record_visited(&dir, cx);
         }
         self.selected = None;
+        self.selection.clear();
         self.rows.clear();
         self.scroll = UniformListScrollHandle::new();
         self.refresh(cx);
