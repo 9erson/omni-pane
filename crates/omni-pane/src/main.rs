@@ -33,6 +33,7 @@ mod tab_view;
 mod terminal;
 #[cfg(test)]
 mod title_strip_test;
+mod tooltip;
 mod ui;
 mod viewer;
 mod viewer_commands;

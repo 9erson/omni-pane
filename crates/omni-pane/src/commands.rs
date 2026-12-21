@@ -196,15 +196,15 @@ pub(super) fn valid_shortcut(key: &str) -> bool {
             .all(|part| Keystroke::parse(part).is_ok())
 }
 
-pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> String {
+/// Resolve the command's live shortcut against the window's keymap (custom
+/// Settings overrides included), formatted for display. Returns `None` when
+/// the command has no binding.
+pub(super) fn resolved_shortcut(command: Command, w: &Window) -> Option<String> {
     let action = Run { command };
     let context = label_context(&command)
         .and_then(|name| KeyContext::parse(name).ok())
         .map(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx));
-    let Some(binding) = context.unwrap_or_else(|| w.highest_precedence_binding_for_action(&action))
-    else {
-        return label.to_owned();
-    };
+    let binding = context.unwrap_or_else(|| w.highest_precedence_binding_for_action(&action))?;
     let shortcut = binding
         .keystrokes()
         .iter()
@@ -219,7 +219,21 @@ pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> Strin
         })
         .collect::<Vec<_>>()
         .join(" ");
-    format!("{label} {shortcut}")
+    Some(shortcut)
+}
+
+pub(super) fn shortcut_label(label: &str, command: Command, w: &Window) -> String {
+    match resolved_shortcut(command, w) {
+        Some(shortcut) => format!("{label} {shortcut}"),
+        None => label.to_owned(),
+    }
+}
+
+/// Tooltip text for a chrome control backed by `command`: the shared
+/// `"Action (shortcut)"` format with the shortcut resolved live from the
+/// window's keymap, so Settings overrides show automatically.
+pub(super) fn tooltip_text(action: &str, command: Command, w: &Window) -> String {
+    crate::tooltip::format_tooltip(action, resolved_shortcut(command, w).as_deref())
 }
 impl Workspace {
     pub(super) fn on_run(&mut self, action: &Run, w: &mut Window, cx: &mut Context<Self>) {

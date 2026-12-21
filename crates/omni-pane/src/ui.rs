@@ -16,7 +16,16 @@ use gpui_component::{
     button::Button,
     menu::{DropdownMenu, PopupMenuItem},
 };
+use gpui_component::{ActiveTheme, Icon, IconName, button::Button, tooltip::Tooltip};
 use omni_core::{Id, Layout, Pane, Resource};
+fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
+    use raw_window_handle::RawWindowHandle;
+    let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::AppKit(app_kit) => unsafe {
+            app_kit
+                .ns_view
+                .as_ptr()
 
 impl Workspace {
     /// Animated equalizer bars shown in a tab's label while its audio plays;
@@ -65,7 +74,7 @@ impl Workspace {
         (icon, title, pinned, dirty)
     }
 
-    fn render_pane(&self, pane: &Pane, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pane(&self, pane: &Pane, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         let dragging_tab = self.drag_target.map(|(id, _)| id);
         let reduce_motion = drag::reduce_motion();
         let gap_slot = self.tab_gap_slot(pane.id, &pane.tabs, cx);
@@ -172,6 +181,10 @@ impl Workspace {
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child("✎")
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(crate::tooltip::format_tooltip("Rename", None))
+                                    .build(window, cx)
+                            })
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 cx.stop_propagation();
                                 this.start_inline_rename(
@@ -192,6 +205,14 @@ impl Workspace {
                             d.group_hover("tab", |d| d.visible())
                         })
                         .child("×")
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(crate::tooltip::format_tooltip(
+                                "Close Tab",
+                                super::commands::resolved_shortcut(Command::Close, window)
+                                    .as_deref(),
+                            ))
+                            .build(window, cx)
+                        })
                         .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
                             this.activate(id, w, cx);
@@ -318,6 +339,7 @@ impl Workspace {
                     .child(
                         Button::new(("new-tab", pane.id))
                             .label("+")
+                            .tooltip(commands::tooltip_text("New Tab", Command::NewTab, w))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.activate(active_tab, w, cx);
                                 this.run(Command::NewTab, w, cx);
@@ -327,6 +349,9 @@ impl Workspace {
                         Button::new(("more", pane.id))
                             .label("⋯")
                             .dropdown_menu(menu),
+                                    .tooltip(crate::tooltip::format_tooltip("Pane Actions", None))
+                                    .on_click(show_overflow),
+                            ),
                     ),
             );
         }
@@ -366,9 +391,9 @@ impl Workspace {
         }
     }
 
-    fn render_layout(&self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+    fn render_layout(&self, layout: &Layout, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         match layout {
-            Layout::Leaf(pane) => self.render_pane(pane, cx),
+            Layout::Leaf(pane) => self.render_pane(pane, w, cx),
             Layout::Split {
                 id,
                 vertical,
@@ -377,8 +402,8 @@ impl Workspace {
                 second,
                 ..
             } => {
-                let first = self.render_layout(first, cx);
-                let second = self.render_layout(second, cx);
+                let first = self.render_layout(first, w, cx);
+                let second = self.render_layout(second, w, cx);
                 let a = div()
                     .min_w_0()
                     .min_h_0()
@@ -403,9 +428,9 @@ impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
         let layout = if self.zen.is_on() {
-            self.render_pane(self.state.active_pane(), cx)
+            self.render_pane(self.state.active_pane(), w, cx)
         } else {
-            self.render_layout(self.state.layout(), cx)
+            self.render_layout(self.state.layout(), w, cx)
         };
         let current = self.state.current();
         let mut metadata = if self.state.inspector() {
@@ -509,7 +534,7 @@ impl Render for Workspace {
                 }),
             )
             .child(self.drag_threshold_capture(cx))
-            .child(self.title_strip(cx))
+            .child(self.title_strip(w, cx))
             .child(
                 div()
                     .flex()
@@ -607,6 +632,14 @@ impl Render for Workspace {
                             Some(pathed_json_language.as_str()),
                             active_path,
                         );
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(crate::tooltip::format_tooltip(
+                                                    "Rename", None,
+                                                ))
+                                                .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                this.start_inline_rename(
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
                                 .w(px(self.state.right()))
@@ -762,7 +795,7 @@ impl Workspace {
     /// double-click action (honoring the user's System Settings preference),
     /// other platforms toggle maximize, fullscreen windows ignore the
     /// gesture.
-    fn title_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn title_strip(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("title-strip")
             .h(px(30.))
@@ -781,7 +814,7 @@ impl Workspace {
             .child(
                 div()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.sidebar_toggle_button("title-strip-explorer", true, cx)),
+                    .child(self.sidebar_toggle_button("title-strip-explorer", true, w, cx)),
             )
             .child(div().flex_1())
             .child(
@@ -821,6 +854,7 @@ impl Workspace {
         &self,
         id: &'static str,
         explorer: bool,
+        w: &Window,
         cx: &Context<Self>,
     ) -> Button {
         let open = if explorer {
@@ -839,9 +873,15 @@ impl Workspace {
         } else {
             Command::Inspector
         };
+        // The tooltip names the action, formatted through the shared
+        // formatter with the shortcut resolved live from the keymap.
+        let action = if explorer {
+            "Toggle Explorer"
+        } else {
         Button::new(id)
             .compact()
             .icon(Icon::new(icon).size(px(14.)))
+            .tooltip(commands::tooltip_text(action, command, w))
             .on_click(cx.listener(move |this, _, w, cx| {
                 // Isolate the toggle's click: without this, a double-click-speed
                 // toggle bubbles to the title strip's click handler and zooms
