@@ -810,6 +810,9 @@ impl Files {
         let flags = ExplorerMenuFlags {
             clipboard_occupied: CLIP.with_borrow(|c| c.is_some()),
             undo_available: !self.undo.is_empty(),
+            // #307: Copy Name is live; enablement follows the selection.
+            copy_name_available: true,
+            // #309: Get Info is live — it opens and binds the Inspector.
             ..Default::default()
         };
         let descriptor = build_explorer_menu(surface, &target, flags, &mut |action, hint| {
@@ -924,6 +927,18 @@ impl Files {
                 );
                 cx.notify()
             }
+            ExplorerMenuAction::CopyName => {
+                // #307: same dispatch pattern as Copy Path, names only.
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::CopyName,
+                    }),
+                    cx,
+                );
+                cx.notify()
+            }
             ExplorerMenuAction::MoveToTrash => {
                 self.selected = Some(p.to_owned());
                 w.focus(&self.focus);
@@ -950,8 +965,6 @@ impl Files {
             ExplorerMenuAction::Paste => self.command(Paste, p.to_owned(), w, cx),
             ExplorerMenuAction::TerminalHere => self.command(Terminal, p.to_owned(), w, cx),
             ExplorerMenuAction::Undo => self.command(Undo, p.to_owned(), w, cx),
-            ExplorerMenuAction::OpenWith
-            | ExplorerMenuAction::CopyName
             | ExplorerMenuAction::GetInfo => {
                 // Visible disabled placeholder; the builder never enables
                 // these in this slice.

@@ -79,6 +79,10 @@ pub(super) enum Command {
     CopyPath,
     /// Unified Copy POSIX Path: same resolution, POSIX single-quoted output.
     CopyPosixPath,
+    /// Copy Name (#307): copy the resolved targets' final path components,
+    /// newline-joined for a multi-selection, with a `Name copied` toast.
+    /// Dispatched from the Explorer row menu.
+    CopyName,
     Inspector,
     Palette,
     FindFile,
@@ -704,6 +708,15 @@ impl Workspace {
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.report_toast(omni_core::copy_path::copy_toast_message(targets.len()), cx);
+            }
+            Command::CopyName => {
+                // #307: same target resolution as Copy Path, names only.
+                let targets = self.resolve_copy_targets(w, cx);
+                let Some(text) = omni_core::copy_name::format_names(&targets) else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.report_toast(omni_core::copy_name::name_toast_message(), cx);
             }
             Command::EditMarkdownSource => {
                 let tab = self.state.tab(self.state.current());

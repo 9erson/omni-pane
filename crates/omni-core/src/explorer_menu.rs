@@ -218,7 +218,7 @@ pub fn build_explorer_menu(
     item(
         &mut entries,
         ExplorerMenuAction::CopyName,
-        flags.copy_name_available && single,
+        flags.copy_name_available && target.selection_count > 0,
         None,
     );
     entries.push(MenuEntry::Separator);
@@ -517,6 +517,48 @@ mod tests {
         for action in [ExplorerMenuAction::Open, ExplorerMenuAction::MoveToTrash] {
             assert!(d.items().any(|i| i.command == action), "{action:?} hidden");
         }
+    }
+
+    #[test]
+    fn copy_name_enables_on_any_selection_only_when_available() {
+        let enabled = ExplorerMenuFlags {
+            copy_name_available: true,
+            ..Default::default()
+        };
+        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &target(), enabled);
+        assert!(
+            d.items()
+                .find(|i| i.command == ExplorerMenuAction::CopyName)
+                .unwrap()
+                .enabled
+        );
+        // A multi-selection still copies: names join with newlines.
+        let mut multi = target();
+        multi.selection_count = 3;
+        let d = build_explorer_menu_default(ExplorerSurface::DirectoryTab, &multi, enabled);
+        assert!(
+            d.items()
+                .find(|i| i.command == ExplorerMenuAction::CopyName)
+                .unwrap()
+                .enabled
+        );
+        // Empty selection and the capability flag both disable the item,
+        // keeping it visible.
+        let mut none = target();
+        none.selection_count = 0;
+        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &none, enabled);
+        let item = d
+            .items()
+            .find(|i| i.command == ExplorerMenuAction::CopyName)
+            .unwrap();
+        assert!(item.label == "Copy Name" && !item.enabled);
+        let d =
+            build_explorer_menu_default(ExplorerSurface::Sidebar, &target(), Default::default());
+        let item = d
+            .items()
+            .find(|i| i.command == ExplorerMenuAction::CopyName)
+            .unwrap();
+        assert!(!item.enabled);
     }
 
     #[test]
