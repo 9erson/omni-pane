@@ -24,6 +24,7 @@ mod files_click_test;
 mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;
+mod finder_reveal;
 mod gestures;
 mod icons;
 mod inspector;

@@ -758,18 +758,24 @@ impl Workspace {
                 self.report_toast(omni_core::copy_name::name_toast_message(), cx);
             }
             Command::ShowInFinder => {
-                // #321: resolution and applicability only — at least one
-                // existing target must resolve. The Finder reveal itself
-                // lands in #322; until then dispatch is a quiet no-op.
+                // #322: reveal the resolved targets in Finder with items
+                // highlighted (one window for multi-selections). At least
+                // one existing target must resolve; failure reports a
+                // transient toast, never silent.
                 let targets = self.resolve_file_targets(w, cx);
                 if !crate::file_target::file_or_folder_target_applies(&targets) {
                     return;
                 }
+                if !crate::finder_reveal::reveal_in_finder(&targets) {
+                    let existing = crate::finder_reveal::existing_reveal_paths(&targets).len();
+                    self.report_toast(crate::finder_reveal::reveal_failure_message(existing), cx);
+                }
             }
             Command::OpenWith => {
-                // #321: resolution and applicability only — exactly one
-                // existing file target must resolve. The Open With picker
-                // lands in #322; until then dispatch is a quiet no-op.
+                // #308: exactly one existing file target must resolve; it
+                // launches in its default external application via the
+                // `open` utility seam in omni-core. #247 replaces this
+                // default launch with its registered-application picker.
                 let targets = self.resolve_file_targets(w, cx);
                 if !crate::file_target::file_target_applies(&targets) {
                     return;
