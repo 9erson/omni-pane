@@ -231,7 +231,20 @@ impl Files {
             }
             Paste => {
                 if let Some((from, cut)) = CLIP.with_borrow(Clone::clone) {
-                    self.transfer(from, folder, cut, false, false, false, cx)
+                    if from.len() > 1 {
+                        self.transfer_many(from, folder, cut, cx)
+                    } else if let Some(from) = from.into_iter().next() {
+                        self.transfer(from, folder, cut, false, false, false, cx)
+                    }
+                }
+            }
+            Duplicate => {
+                let multi = self.selection.contains(&p) && self.selection.len() > 1;
+                if multi {
+                    let paths = self.selected_paths();
+                    self.duplicate_many(paths, cx)
+                } else {
+                    self.duplicate(p, cx)
                 }
             }
             Undo => {

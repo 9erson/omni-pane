@@ -22,6 +22,8 @@ mod files;
 #[cfg(test)]
 mod files_add_folder_test;
 #[cfg(test)]
+mod files_batch_test;
+#[cfg(test)]
 mod files_click_test;
 #[cfg(test)]
 mod files_navigation_test;

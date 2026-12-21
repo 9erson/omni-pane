@@ -1,3 +1,4 @@
+pub(crate) use operations::delete_confirmation;
 mod folder_sizes;
 #[cfg(test)]
 mod footer_summary_test;
@@ -74,7 +75,12 @@ impl Focusable for Files {
     }
 }
 
-thread_local! {static CLIP:RefCell<Option<(PathBuf,bool)>>=const{RefCell::new(None)};}
+thread_local! {static CLIP:RefCell<Option<(Vec<PathBuf>,bool)>>=const{RefCell::new(None)};}
+/// #333 windowed-test seam: the current internal Copy/Cut clipboard.
+#[cfg(test)]
+pub(crate) fn clipboard_for_test() -> Option<(Vec<PathBuf>, bool)> {
+    CLIP.with_borrow(Clone::clone)
+}
 fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -483,6 +489,11 @@ impl Files {
     pub fn selected(&self) -> Option<&Path> {
         self.selected.as_deref()
     }
+    /// Windowed-test seam for the visible listing rows (#276).
+    #[cfg(test)]
+    pub(crate) fn rows_for_test(&self) -> Vec<PathBuf> {
+        self.rows.iter().map(|r| r.path.clone()).collect()
+    }
     /// Move `path` to the Trash through the shared async operation runner
     /// (busy guard, undo entry, `FileEvent::Changed`, refresh, selection clear).
     pub fn trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -797,10 +808,19 @@ impl Files {
                 if this.history.current().is_some() || !this.selection.is_empty() {
                     this.selected = this.selection.primary().map(Path::to_path_buf);
                 }
-                if let Some(i) = this.index() {
-                    this.scroll.scroll_to_item(i, ScrollStrategy::Center)
-                } else {
-                    this.selected = None
+                // #276: apply the completion's scroll intent — a navigation
+                // resets to the top of the swapped listing; a reveal centers
+                // on the revealed selection; an ordinary refresh keeps the
+                // position unless a selected row needs centering.
+                match intent {
+                    Intent::Top => this.scroll.scroll_to_item(0, ScrollStrategy::Top),
+                    Intent::CenterSelection | Intent::Keep => {
+                        if let Some(i) = this.index() {
+                            this.scroll.scroll_to_item(i, ScrollStrategy::Center)
+                        } else if intent == Intent::Keep {
+                            this.selected = None
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -841,6 +861,17 @@ impl Files {
         self.selection.ordered_selected(&selectable)
     }
 
+    /// #333 windowed-test seam: replace the multi-selection with `paths`.
+    #[cfg(test)]
+    pub(crate) fn select_paths_for_test(&mut self, paths: &[PathBuf]) {
+        let selectable = listing::selectable_paths(&self.rows);
+        self.selection.clear();
+        for p in paths {
+            self.selection.toggle(p, &selectable);
+        }
+        self.selected = self.selection.primary().map(Path::to_path_buf);
+    }
+
     /// #297 directory-tab footer seam: takes a slice of selected paths (as
     /// produced by [`Self::selected_paths`]) so multi-select plugs in
     /// unchanged, and projects it onto the footer's `(count, sole-selected
@@ -853,9 +884,19 @@ impl Files {
         &self,
         selected: &[PathBuf],
     ) -> (usize, Option<omni_core::tab_footer::SelectedItemSummary>) {
-        let count = selected.len();
+        // Count only paths that are visible entry rows: a stale selection
+        // (trashed, moved out, or hidden out of the listing) never counts.
+        let visible: Vec<&PathBuf> = selected
+            .iter()
+            .filter(|p| {
+                self.rows
+                    .iter()
+                    .any(|r| r.section == RowSection::Entry && &r.path == *p)
+            })
+            .collect();
+        let count = visible.len();
         let item = if count == 1 {
-            self.selected_item_summary(&selected[0])
+            self.selected_item_summary(visible[0])
         } else {
             None
         };
@@ -961,9 +1002,11 @@ impl Files {
         if let Some(dir) = self.history.current().map(Path::to_path_buf) {
             self.record_visited(&dir, cx);
         }
+        // #276: navigation keeps the current rows visible and the scroll
+        // handle intact while the replacement listing loads; the pending
+        // scroll-to-top reset applies when the listing lands.
         self.selected = None;
         self.selection.clear();
-        self.rows.clear();
         self.marquee = None;
         self.refresh_with(omni_core::scan_generation::ScrollIntent::Top, cx);
         cx.emit(FileEvent::Changed)
@@ -1289,7 +1332,19 @@ impl Files {
                         target.is_absolute() && target.is_dir(),
                         "Enter a destination folder"
                     );
-                    self.transfer(p, target, true, false, false, false, cx)
+                    // #333: Move to Folder transfers the whole multi-selection
+                    // in visual order as one compound undoable operation; a
+                    // single item keeps the existing single-op path.
+                    let paths = if self.selection.contains(&p) && self.selection.len() > 1 {
+                        self.selected_paths()
+                    } else {
+                        Vec::new()
+                    };
+                    if paths.len() > 1 {
+                        self.transfer_many(paths, target, true, cx)
+                    } else {
+                        self.transfer(p, target, true, false, false, false, cx)
+                    }
                 }
                 _ => {}
             }

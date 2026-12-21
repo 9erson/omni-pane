@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use objc2_foundation::{NSFileManager, NSURL};
 use std::{
+    collections::HashSet,
     ffi::CString,
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -59,6 +60,25 @@ pub(super) enum Operation {
     Copy(PathBuf, PathBuf),
     Move(PathBuf, PathBuf),
     Trash(PathBuf),
+    /// #333: a compound entry — sub-steps run in order (the reverse of the
+    /// forward order), so undoing a batch replays each inverse in order.
+    Batch(Vec<Operation>),
+}
+
+/// #333: prune a batch selection so a selected ancestor folder subsumes its
+/// selected descendants before any recursive batch operation. Pure and
+/// order-independent; component-based prefix checks keep shared-string
+/// siblings (`/dir` vs `/dir2`) intact.
+pub(super) fn prune_descendants(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if kept.iter().any(|k| p.starts_with(k)) {
+            continue;
+        }
+        kept.retain(|k| !k.starts_with(p));
+        kept.push(p.clone());
+    }
+    kept
 }
 
 pub(super) fn resolve_trash(selected: Option<&Path>) -> Option<Operation> {
@@ -106,16 +126,118 @@ pub(super) fn duplicate(path: &Path) -> Result<PathBuf> {
     anyhow::bail!("No available copy name")
 }
 
-pub(super) struct Undo(Operation, u64, u64);
+/// One captured inverse step: the undo operation plus the (device, inode)
+/// identity of the item it restores, so undo refuses after an outside
+/// replacement.
+#[derive(Clone, Debug)]
+pub(super) struct UndoStep(Operation, u64, u64);
+
+/// A single undo entry. `steps` holds one step for per-item operations and,
+/// for #333 batch operations, every successful item's inverse in reverse
+/// forward order — so one Undo restores the whole batch.
+#[derive(Clone, Debug)]
+pub(super) struct Undo(Vec<UndoStep>);
 
 impl Undo {
+    /// Capture the inverse for a single forward operation from the identity
+    /// of its produced inverse; `None` when the inverse left no item behind.
+    fn capture(inverse: Operation) -> Option<Undo> {
+        let m = inverse.source().symlink_metadata().ok()?;
+        Some(Undo(vec![UndoStep(inverse, m.dev(), m.ino())]))
+    }
+    /// #333: one compound entry from every successful item's inverse,
+    /// already in reverse forward order.
+    pub(super) fn compound(steps: Vec<UndoStep>) -> Undo {
+        Undo(steps)
+    }
     pub fn checked(&self) -> Result<Operation> {
-        let m = self.0.source().symlink_metadata()?;
-        ensure!(
-            (m.dev(), m.ino()) == (self.1, self.2),
-            "Item replaced since last operation"
-        );
-        Ok(self.0.clone())
+        let mut ops = Vec::with_capacity(self.0.len());
+        for UndoStep(op, dev, ino) in &self.0 {
+            let m = op.source().symlink_metadata()?;
+            ensure!(
+                (m.dev(), m.ino()) == (*dev, *ino),
+                "Item replaced since last operation"
+            );
+            ops.push(op.clone());
+        }
+        Ok(Operation::Batch(ops))
+    }
+}
+
+/// #333: outcome of a batch run — per-item atomic steps executed in order,
+/// successful inverses collected in reverse, failures surfaced per item
+/// without losing undoability for completed steps.
+pub(super) struct BatchOutcome {
+    pub succeeded: Vec<Operation>,
+    pub inverses: Vec<UndoStep>,
+    pub failures: Vec<(PathBuf, anyhow::Error)>,
+}
+
+pub(super) fn run_batch(ops: Vec<Operation>) -> BatchOutcome {
+    let mut outcome = BatchOutcome {
+        succeeded: Vec::new(),
+        inverses: Vec::new(),
+        failures: Vec::new(),
+    };
+    for op in ops {
+        match op.run_inner() {
+            Ok(Some(inverse)) => {
+                if let Some(m) = inverse.source().symlink_metadata().ok() {
+                    outcome.inverses.push(UndoStep(inverse, m.dev(), m.ino()));
+                }
+                outcome.succeeded.push(op);
+            }
+            Ok(None) => outcome.succeeded.push(op),
+            Err(e) => outcome.failures.push((op.source().to_owned(), e)),
+        }
+    }
+    // Undo replays in reverse forward order.
+    outcome.inverses.reverse();
+    outcome
+}
+
+/// #333: batch duplicate targets with copy-style naming (#294) resolved
+/// against both the filesystem and the other targets already assigned in the
+/// same batch, so duplicating same-stem items never collides.
+pub(super) fn duplicate_batch(paths: &[PathBuf]) -> Result<Vec<Operation>> {
+    let mut taken: HashSet<PathBuf> = HashSet::new();
+    let mut ops = Vec::with_capacity(paths.len());
+    for path in paths {
+        let stem = path.file_stem().context("No file name")?;
+        let ext = path.extension();
+        let mut assigned = None;
+        for i in 1..10000 {
+            let candidate = path.with_file_name(copy_name(stem, ext, i));
+            if !taken.contains(&candidate) && !candidate.try_exists()? && !candidate.is_symlink() {
+                assigned = Some(candidate);
+                break;
+            }
+        }
+        let to = assigned.context("No available copy name")?;
+        taken.insert(to.clone());
+        ops.push(Operation::Copy(path.clone(), to));
+    }
+    Ok(ops)
+}
+
+/// #333: confirmation copy for Move to Trash. One item names the file;
+/// N items name the count. `None` when there is nothing to delete.
+pub(crate) fn delete_confirmation(paths: &[PathBuf]) -> Option<(String, String)> {
+    let pruned = prune_descendants(paths);
+    let count = pruned.len();
+    match count {
+        0 => None,
+        1 => {
+            let name = pruned[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Some(("Move to Trash".into(), format!("Move “{name}” to Trash?")))
+        }
+        n => Some((
+            "Move to Trash".into(),
+            format!("Move {n} items to the Trash?"),
+        )),
     }
 }
 
@@ -123,9 +245,14 @@ impl Operation {
     pub fn source(&self) -> &Path {
         match self {
             Self::Create(p, _) | Self::Copy(p, _) | Self::Move(p, _) | Self::Trash(p) => p,
+            Self::Batch(steps) => steps.first().map(|s| s.source()).unwrap_or(Path::new("")),
         }
     }
     pub fn run(&self) -> Result<Option<Undo>> {
+        Ok(Self::run_inner(self)?.and_then(Undo::capture))
+    }
+    /// Execute the forward step; `Ok(Some(op))` names the inverse operation.
+    fn run_inner(&self) -> Result<Option<Operation>> {
         use Operation::*;
         let url = |p: &Path| NSURL::from_file_path(p).context("Invalid file URL");
         let manager = NSFileManager::defaultManager();
@@ -174,12 +301,23 @@ impl Operation {
                 };
                 Move(target, p.clone())
             }
+            Batch(steps) => {
+                // Undo replays the collected inverses in order; a step that
+                // fails does not stop the remaining steps, and the first
+                // failure surfaces as the entry's error.
+                let mut first_error = None;
+                for step in steps {
+                    if let Err(e) = step.run() {
+                        first_error.get_or_insert(e);
+                    }
+                }
+                match first_error {
+                    Some(e) => return Err(e),
+                    None => return Ok(None),
+                }
+            }
         };
-        Ok(inverse
-            .source()
-            .symlink_metadata()
-            .ok()
-            .map(|m| Undo(inverse, m.dev(), m.ino())))
+        Ok(Some(inverse))
     }
 }
 
@@ -303,5 +441,134 @@ mod tests {
         ));
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    fn temp_tree(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "omni-batch-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("dest")).unwrap();
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        dir
+    }
+
+    #[test]
+    fn prune_descendants_drops_subsumed_descendants_and_keeps_prefix_siblings() {
+        let dir = |s: &str| PathBuf::from(s);
+        // A selected ancestor subsumes its selected descendants.
+        assert_eq!(
+            prune_descendants(&[dir("/w/dir"), dir("/w/dir/sub"), dir("/w/other.txt")]),
+            vec![dir("/w/dir"), dir("/w/other.txt")]
+        );
+        // Shared string prefixes are not ancestry: /dir2 survives /dir.
+        assert_eq!(
+            prune_descendants(&[dir("/w/dir"), dir("/w/dir2")]),
+            vec![dir("/w/dir"), dir("/w/dir2")]
+        );
+        // Order-independent: ancestor listed last still subsumes.
+        assert_eq!(
+            prune_descendants(&[dir("/w/dir/sub/deep"), dir("/w/dir")]),
+            vec![dir("/w/dir")]
+        );
+        // Duplicates collapse.
+        assert_eq!(
+            prune_descendants(&[dir("/w/a"), dir("/w/a")]),
+            vec![dir("/w/a")]
+        );
+        assert!(prune_descendants(&[]).is_empty());
+    }
+
+    #[test]
+    fn compound_batch_undo_restores_everything() -> Result<()> {
+        let dir = temp_tree("undo");
+        let dest = dir.join("dest");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        // Duplicates in one batch get distinct names…
+        let dup_ops = duplicate_batch(&[a.clone(), a.clone(), b.clone()])?;
+        assert_eq!(dup_ops.len(), 3);
+        let targets: Vec<PathBuf> = dup_ops
+            .iter()
+            .map(|op| match op {
+                Operation::Copy(_, to) => to.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_ne!(targets[0], targets[1]);
+        assert_ne!(targets[0], targets[2]);
+        // …and the batch mixes copies with a move into a subfolder.
+        let mut batch = dup_ops.clone();
+        batch.push(Operation::Move(b.clone(), dest.join("moved-b.txt")));
+        let outcome = run_batch(batch);
+        assert!(outcome.failures.is_empty());
+        assert_eq!(outcome.succeeded.len(), 4);
+        assert!(targets.iter().all(|t| t.exists()));
+        assert!(dest.join("moved-b.txt").exists());
+        // One compound Undo restores the whole batch without clobbering.
+        let undo = Undo::compound(outcome.inverses).checked()?;
+        undo.run()?;
+        assert!(targets.iter().all(|t| !t.exists()));
+        assert!(!dest.join("moved-b.txt").exists());
+        assert_eq!(fs::read_to_string(&a)?, "a");
+        assert_eq!(fs::read_to_string(&b)?, "b");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn batch_partial_failure_keeps_completed_steps_undoable() -> Result<()> {
+        let dir = temp_tree("partial");
+        let dest = dir.join("dest");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        // Second op fails: destination already exists (RENAME_EXCL).
+        fs::write(dest.join("b.txt"), "existing").unwrap();
+        let outcome = run_batch(vec![
+            Operation::Copy(a.clone(), dest.join("a.txt")),
+            Operation::Move(b.clone(), dest.join("b.txt")),
+            Operation::Copy(b.clone(), dest.join("b copy.txt")),
+        ]);
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].0, b);
+        assert_eq!(outcome.succeeded.len(), 2);
+        // One compound undo restores only the completed steps.
+        let undo = Undo::compound(outcome.inverses).checked()?;
+        undo.run()?;
+        assert!(!dest.join("a.txt").exists());
+        assert!(!dest.join("b copy.txt").exists());
+        assert_eq!(fs::read_to_string(dest.join("b.txt"))?, "existing");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn delete_confirmation_copy_names_file_then_count() {
+        let one = vec![PathBuf::from("/w/report.txt")];
+        let (title, body) = delete_confirmation(&one).unwrap();
+        assert_eq!(title, "Move to Trash");
+        assert!(
+            body.contains("report.txt"),
+            "singular names the file: {body}"
+        );
+        let many = vec![
+            PathBuf::from("/w/a.txt"),
+            PathBuf::from("/w/b.txt"),
+            PathBuf::from("/w/sub"),
+        ];
+        let (_, body) = delete_confirmation(&many).unwrap();
+        assert!(body.contains("3"), "plural names the count: {body}");
+        assert!(!body.contains("a.txt"));
+        // A descendant is pruned before counting: the subsumed pair names
+        // the surviving ancestor alone.
+        let nested = vec![PathBuf::from("/w/sub"), PathBuf::from("/w/sub/x")];
+        let (_, body) = delete_confirmation(&nested).unwrap();
+        assert_eq!(body, "Move “sub” to Trash?");
+        assert!(delete_confirmation(&[]).is_none());
     }
 }

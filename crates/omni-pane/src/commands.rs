@@ -729,16 +729,39 @@ impl Workspace {
                     .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
                     .cloned()
                     .or_else(|| self.state.explorer().then(|| self.explorer.clone()));
-                let Some(files) = target_files else {
+                let Some(files) = target_files.clone() else {
                     return;
                 };
-                let Some(path) = files.read(cx).selected().map(std::path::Path::to_owned) else {
+                let paths = files.read(cx).selected_paths();
+                let Some(primary) = paths.first().cloned() else {
                     return;
                 };
                 // Single-item policy: move to Trash immediately, no modal;
                 // the Files surface emits `Trashed` and the shell pushes the
                 // clickable Undo pill.
-                files.update(cx, |files, cx| files.trash(path, cx));
+                if paths.len() == 1 {
+                    files.update(cx, |files, cx| files.trash(primary, cx));
+                    return;
+                }
+                // #333: N items show one confirmation naming the count, then
+                // execute as one compound undoable Explorer operation. Open
+                // tabs and unsaved editor drafts are untouched.
+                let Some((title, body)) = crate::files::delete_confirmation(&paths) else {
+                    return;
+                };
+                self.confirm(
+                    title,
+                    body,
+                    "Move to Trash",
+                    "Cancel",
+                    move |_, _, cx| {
+                        if let Some(files) = target_files.clone() {
+                            files.update(cx, |files, cx| files.trash_many(paths.clone(), cx));
+                        }
+                    },
+                    w,
+                    cx,
+                );
             }
             Command::Duplicate => {
                 // Mirrors DeleteFile: a focused directory tab's Files view
@@ -754,10 +777,19 @@ impl Workspace {
                 let Some(files) = target_files else {
                     return;
                 };
-                let Some(path) = files.read(cx).selected().map(std::path::Path::to_owned) else {
+                let paths = files.read(cx).selected_paths();
+                let Some(path) = paths.first().cloned() else {
                     return;
                 };
-                files.update(cx, |files, cx| files.duplicate(path, cx));
+                // #333: the whole selection duplicates as one compound
+                // undoable operation; a single item keeps the #294 path.
+                files.update(cx, |files, cx| {
+                    if paths.len() > 1 {
+                        files.duplicate_many(paths, cx)
+                    } else {
+                        files.duplicate(path, cx)
+                    }
+                });
             }
             Command::GetInfo => {
                 // Mirrors Duplicate: a focused directory tab's Files view
