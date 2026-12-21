@@ -65,15 +65,11 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Tab label: the title plus the dirty dot. Pinned state is no longer
     /// spelled into the title (#253) — the pin affordance is a dedicated
     /// right-edge button instead of a leading `● ` prefix.
-    fn tab_label(title: &str, dirty: bool) -> String {
-        let mut label = title.to_string();
-        if dirty {
-            label.push_str(" •");
-        }
-        label
+    /// Tab label: the plain title. Dirty state is never spelled into the
+    fn tab_label(title: &str) -> String {
+        title.to_string()
     }
 
     fn tab_visual(&self, id: Id, cx: &App) -> (IconName, String, bool, bool) {
@@ -182,9 +178,7 @@ impl Workspace {
                         ))
                         .into_any_element()
                 } else {
-                    div()
-                        .child(Self::tab_label(&title, dirty))
-                        .into_any_element()
+                    div().child(Self::tab_label(&title)).into_any_element()
                 })
                 .when(audio_playing, |d| d.child(Self::render_playing_bars(cx)))
                 .when_some(tab_path, |d, rename_path| {
@@ -244,12 +238,33 @@ impl Workspace {
                         })),
                 )
                 .child(
+                    // Fixed right-edge close slot (#286), Sublime-style. The
+                    // pure `close_slot_state` machine decides what shows: a
+                    // dirty tab keeps a persistent muted `•` that morphs into
+                    // the `×` on tab hover; a clean tab reveals `×` only on
+                    // hover (suppressed during an active drag). The glyphs
+                    // overlap in one slot via absolute positioning, and hover
+                    // toggling is declarative — GPUI group-hover classes, not
+                    // stored hover state. Clicking the slot still closes.
                     div()
                         .id(("close", id))
-                        .px_1()
-                        .invisible()
-                        .when(dragging_tab.is_none(), |d| {
-                            d.group_hover("tab", |d| d.visible())
+                        .relative()
+                        .w(px(16.))
+                        .flex()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(dirty, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .flex()
+                                    .justify_center()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("•")
+                                    .when(dragging_tab.is_none(), |d| {
+                                        d.group_hover("tab", |d| d.hidden())
+                                    }),
+                            )
                         })
                         .child("×")
                         .tooltip(move |window, cx| {
@@ -265,6 +280,50 @@ impl Workspace {
                             this.activate(id, w, cx);
                             this.run(Command::Close, w, cx);
                         })),
+                )
+                // #288: right-click targets the clicked tab — even an
+                // inactive one — and presents its context menu through the
+                // layered popup presenter without changing pane/tab selection.
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener({
+                        let tab_rect_cells = tab_rect_cells.clone();
+                        move |this, event: &gpui::MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            let rects: Vec<crate::tab_menu::TabRect> = tab_rect_cells
+                                .borrow()
+                                .iter()
+                                .map(|(tab_id, cell)| {
+                                    let bounds = cell.get();
+                                    crate::tab_menu::TabRect {
+                                        id: *tab_id,
+                                        x: bounds.origin.x.to_f64(),
+                                        width: bounds.size.width.to_f64(),
+                                    }
+                                })
+                                .collect();
+                            let point_x = event.position.x.to_f64();
+                            let Some(target) = crate::tab_menu::resolve_tab_at(&rects, point_x)
+                            else {
+                                return;
+                            };
+                            let tab = this.state.tabs()[&target].clone();
+                            let file_backed = this.path(target).is_some();
+                            let descriptor = crate::tab_menu::build_tab_menu(
+                                &tab,
+                                target,
+                                file_backed,
+                                &mut |command, label| {
+                                    Some(commands::shortcut_label(label, *command, w))
+                                },
+                            );
+                            let point = omni_core::pane_menu::PointerPoint {
+                                x: point_x,
+                                y: event.position.y.to_f64(),
+                            };
+                            present_tab_menu(this, &descriptor, point, w, cx);
+                        }
+                    }),
                 )
                 .on_click(cx.listener(move |this, _, w, cx| this.activate(id, w, cx)));
             tabs.push(self.tab_drag(id, pane.id, title, icon, pinned, dirty, tab, cx));
@@ -571,6 +630,61 @@ fn present_pane_header_menu(
             |command| command,
         ));
         this.popover_opened(w, cx);
+    }
+}
+
+/// Present one per-tab context-menu descriptor (#288) at the pointer
+/// through the layered popup presenter: native AppKit popup on macOS,
+/// controlled popover elsewhere. Unlike pane-header menus, dispatch never
+/// activates anything — the entries carry their target tab in the command
+/// payload, so pane/tab selection stays untouched.
+fn present_tab_menu(
+    _this: &mut Workspace,
+    descriptor: &MenuDescriptor<crate::commands::Command>,
+    point: omni_core::pane_menu::PointerPoint,
+    w: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(ns_view) = native_window_view(w) else {
+            return;
+        };
+        let Some(window_ns) = ns_view.window() else {
+            return;
+        };
+        let selected = crate::native_menu::show_native_menu_at(
+            descriptor,
+            omni_core::pane_menu::PopupOrigin::Pointer(point),
+            &window_ns,
+        );
+        // Tab menus carry no submenus; only the top-level slot maps.
+        let command = match selected {
+            Some(crate::native_menu::MenuSelection::Item(ix)) => {
+                descriptor.items().nth(ix).map(|item| item.command)
+            }
+            _ => None,
+        };
+        let Some(command) = command else {
+            return;
+        };
+        let weak = cx.weak_entity();
+        w.defer(cx, move |w, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.run(command, w, cx);
+            });
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let size = w.viewport_size();
+        _this.pane_menu_popover = Some(crate::pane_popover::PaneMenuPopover::open_at(
+            descriptor,
+            omni_core::pane_menu::PopupOrigin::Pointer(point),
+            (size.width.to_f64(), size.height.to_f64()),
+            |command| command,
+        ));
+        _this.popover_opened(w, cx);
     }
 }
 
@@ -1492,14 +1606,12 @@ impl Workspace {
 mod pin_button_tests {
     use super::Workspace;
 
-    /// Pinned state is never spelled into the label (#253); only the dirty
     /// dot survives. The pin affordance is the dedicated right-edge button.
     #[test]
-    fn tab_label_omits_pinned_prefix_and_keeps_dirty_dot() {
-        assert_eq!(Workspace::tab_label("Notes", false), "Notes");
-        assert_eq!(Workspace::tab_label("Notes", true), "Notes •");
-        assert!(!Workspace::tab_label("Notes", false).contains('●'));
-        assert!(!Workspace::tab_label("Notes", true).contains('●'));
+    fn tab_label_is_clean_text_without_pinned_or_dirty_markers() {
+        assert_eq!(Workspace::tab_label("Notes"), "Notes");
+        assert!(!Workspace::tab_label("Notes").contains('●'));
+        assert!(!Workspace::tab_label("Notes").contains('•'));
     }
 
     /// The pin button's tooltip matches the `⋯` overflow's dynamic label:
