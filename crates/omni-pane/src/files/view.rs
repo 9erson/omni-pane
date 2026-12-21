@@ -20,8 +20,7 @@ use gpui_component::{
     input::Input,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
 };
-use objc2_app_kit::NSWorkspace;
-use objc2_foundation::NSString;
+use omni_core::favorites::RowSection;
 use omni_core::row_click::{
     ClickPhase, RowClickOutcome, RowKind, RowModifiers, RowSurface, row_click_outcome,
 };
@@ -118,14 +117,7 @@ impl Files {
                     None => {}
                 }
             }
-            Pin => {
-                if self.pins.contains(&p) {
-                    self.pins.retain(|x| x != &p)
-                } else {
-                    self.pins.push(p)
-                }
-                self.save_pins(cx)
-            }
+            Pin => self.toggle_favorite(&p, cx),
             Remove => {
                 self.roots.retain(|x| x != &p);
                 self.refresh(cx);
@@ -313,7 +305,7 @@ impl Files {
                 items.push(("Remove from Workspace", Remove))
             } else if folder && self.history.current().is_none() {
                 items.push((
-                    if self.pins.contains(&p) {
+                    if self.favorites.contains(&p) {
                         "Unpin"
                     } else {
                         "Pin to Favorites"
@@ -476,6 +468,7 @@ impl Files {
         let target = p.clone();
         let completed = p.clone();
         let external = p.clone();
+        let secondary_section = row.section;
         let mut line = div()
             .id(("entry", i))
             .flex()
@@ -491,8 +484,9 @@ impl Files {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                        this.secondary_select(&p, secondary_section, cx);
                     w.focus(&this.focus);
-                    this.selected = Some(p.clone());
+                    this.select(&p.clone(), row.section);
                     // #259: evaluate multi-click gestures on mouse-down so
                     // pointer movement, drag tracking or re-layout cannot
                     // swallow the second click. Folder navigation routes
@@ -562,6 +556,9 @@ impl Files {
                     cx.emit(FileEvent::Open(completed.clone(), true))
                 }
             }))
+                    this.secondary_select(&secondary_target, secondary_section, cx);
+                }),
+            )
             .on_drag(Drag(row.path.clone(), row.favorite), {
                 // A fresh drag re-arms drops (Esc cancellation is per-drag).
                 let drag_state = cx.weak_entity();
@@ -674,6 +671,18 @@ impl Files {
     }
     /// Esc during an active file drag cancels it: the next drop is consumed
     /// with zero filesystem side effects (#295).
+    fn secondary_select(&mut self, p: &Path, section: RowSection, cx: &mut Context<Self>) {
+        let clicked = p.to_string_lossy().into_owned();
+        let current = self
+            .selected
+            .as_deref()
+            .map(|s| s.to_string_lossy().into_owned());
+        self.select(p, section);
+        cx.notify();
+    }
+
+    /// #304: open the row menu at the press point for a Control-click — the
+    /// library context menu trigger only reacts to right-click, so the same
     fn cancel_drag(&mut self, cx: &mut Context<Self>) -> bool {
         let cancelled = std::mem::take(&mut self.drag_cancelled);
         if cancelled {
@@ -696,14 +705,7 @@ impl Files {
             return;
         }
         if source_is_favorite && target_is_favorite {
-            if let (Some(a), Some(b)) = (
-                self.pins.iter().position(|p| p == &source),
-                self.pins.iter().position(|p| p == &dest),
-            ) {
-                let pin = self.pins.remove(a);
-                self.pins.insert(b, pin);
-                self.save_pins(cx);
-            }
+            self.reorder_favorites(&source, &dest, cx);
             return;
         }
         self.transfer(
@@ -992,6 +994,8 @@ mod tests {
             folder,
             depth,
             favorite: false,
+            section: omni_core::favorites::RowSection::Entry,
+            missing: false,
             kind: String::new(),
             size: String::new(),
             date: String::new(),

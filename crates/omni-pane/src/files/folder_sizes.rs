@@ -354,6 +354,8 @@ mod tests {
             depth: 0,
             folder: true,
             favorite: false,
+            section: omni_core::favorites::RowSection::Entry,
+            missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
             date: String::new(),

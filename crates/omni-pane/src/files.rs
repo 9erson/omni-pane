@@ -10,6 +10,8 @@ use gpui_component::input::{InputEvent, InputState};
 use listing::{FsDirSource, Listing, ListingCache, Row};
 use notify::{RecursiveMode, Watcher};
 use omni_core::dir_history::DirHistory;
+use omni_core::explorer_state::{load_explorer_state, save_explorer_state};
+use omni_core::favorites::{Favorites, RowSection};
 use operations::{Operation, Undo, child};
 use std::{
     cell::RefCell,
@@ -52,6 +54,9 @@ use crate::name;
 fn pins_file() -> PathBuf {
     home().join("Library/Application Support/Omni Pane/favorites.json")
 }
+fn explorer_state_file() -> PathBuf {
+    home().join("Library/Application Support/Omni Pane/explorer-state.json")
+}
 fn containing(p: &Path) -> PathBuf {
     if p.is_dir() {
         p
@@ -93,7 +98,11 @@ pub struct Files {
     input: Entity<InputState>,
     edit: Option<(Command, PathBuf)>,
     roots: Vec<PathBuf>,
-    pins: Vec<PathBuf>,
+    /// Favorited files and folders with local JSON persistence (#269).
+    favorites: Favorites,
+    /// Whether the Favorites group renders expanded; persisted beside the
+    /// favorites store. Toggling it re-renders without any directory read.
+    favorites_expanded: bool,
     /// Unified navigation state for the directory tab (#278): the active
     /// directory plus the back/forward stacks every entry point shares.
     history: DirHistory,
@@ -101,6 +110,9 @@ pub struct Files {
     hidden: bool,
     rows: Vec<Row>,
     selected: Option<PathBuf>,
+    /// Which band the selection lives in, so a path that is both a favorite
+    /// and a workspace root resolves to the row the user clicked (#269).
+    selected_section: RowSection,
     scroll: UniformListScrollHandle,
     icons: HashMap<PathBuf, Arc<Image>>,
     error: Option<String>,
@@ -143,14 +155,8 @@ impl Files {
             }
         })
         .detach();
-        let pins = std::fs::read(pins_file())
-            .ok()
-            .and_then(|v| serde_json::from_slice(&v).ok())
-            .unwrap_or_else(|| {
-                ["Desktop", "Documents", "Downloads"]
-                    .map(|s| home().join(s))
-                    .to_vec()
-            });
+        let favorites = Favorites::load(&pins_file(), &home());
+        let favorites_expanded = load_explorer_state(&explorer_state_file()).favorites_expanded;
         let (tx, rx) = smol::channel::unbounded::<Vec<PathBuf>>();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(e) = event
@@ -192,10 +198,13 @@ impl Files {
             .into_iter()
             .map(|p| p.canonicalize().unwrap_or(p))
             .collect::<Vec<_>>();
-        let pins = pins
-            .into_iter()
-            .map(|p| p.canonicalize().unwrap_or(p))
-            .collect::<Vec<_>>();
+        let favorites = Favorites::from_paths(
+            favorites
+                .paths()
+                .iter()
+                .map(|p| p.canonicalize().unwrap_or(p.clone()))
+                .collect(),
+        );
         let directory = directory.map(|d| d.canonicalize().unwrap_or(d));
         let mut this = Self {
             focus: cx.focus_handle(),
@@ -203,7 +212,9 @@ impl Files {
             edit: None,
             expanded: roots.iter().cloned().collect(),
             roots,
-            pins,
+            favorites,
+            favorites_expanded,
+            selected_section: RowSection::Entry,
             history: DirHistory::new(directory),
             hidden: false,
             rows: vec![],
@@ -334,7 +345,7 @@ impl Files {
         } else if let Some(root) = self
             .roots
             .iter()
-            .chain(&self.pins)
+            .chain(self.favorites.paths())
             .find(|p| path.starts_with(p))
         {
             for p in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
@@ -391,12 +402,10 @@ impl Files {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_git_badges(cx);
         let roots = self.roots.clone();
-        let pins: Vec<PathBuf> = self
-            .pins
-            .iter()
-            .filter(|p| !roots.contains(p))
-            .cloned()
-            .collect();
+        let favorites_expanded = self.favorites_expanded;
+        // Favorites render in their own section even when the same path is
+        // also a workspace root: both rows appear, each with its own identity.
+        let pins: Vec<PathBuf> = self.favorites.paths().to_vec();
         let (dir, expanded, hidden) = (
             self.history.current().map(Path::to_path_buf),
             self.expanded.clone(),
@@ -417,10 +426,18 @@ impl Files {
                     &pins,
                     dir.as_deref(),
                     &expanded,
+                    favorites_expanded,
                     hidden,
                     &FsDirSource,
                 ),
-                Err(_) => Listing::load(roots.clone(), pins, dir, expanded, hidden),
+                Err(_) => Listing::load(
+                    roots.clone(),
+                    pins,
+                    dir,
+                    expanded,
+                    favorites_expanded,
+                    hidden,
+                ),
             };
             // Index and HEAD changes (staging, commits, checkouts, branch
             // switches) re-token badges even when no browsed file moved.
@@ -464,7 +481,47 @@ impl Files {
     }
     fn index(&self) -> Option<usize> {
         let p = self.selected.as_ref()?;
-        self.rows.iter().position(|r| &r.path == p)
+        // Section-aware identity: prefer the row in the selected band, then
+        // any row with the same path.
+        self.rows
+            .iter()
+            .position(|r| &r.path == p && r.section == self.selected_section)
+            .or_else(|| self.rows.iter().position(|r| &r.path == p))
+    }
+
+    /// Row index of `path` in the current listing (top = 0), if visible.
+    pub fn row_position(&self, path: &Path) -> Option<usize> {
+        self.rows.iter().position(|r| r.path == path)
+    }
+    /// Select a listing row's path, recording its section so duplicate paths
+    /// across the Favorites and workspace sections keep distinct selections.
+    pub fn select(&mut self, path: &Path, section: RowSection) {
+        self.selected = Some(path.to_owned());
+        self.selected_section = section;
+    }
+
+    /// Collapse or expand the Favorites group header. Zero directory reads:
+    /// no expansion-set or cache entry changes, only the flag and a re-render.
+    pub fn toggle_favorites_group(&mut self, cx: &mut Context<Self>) {
+        self.favorites_expanded = !self.favorites_expanded;
+        let mut state = load_explorer_state(&explorer_state_file());
+        state.favorites_expanded = self.favorites_expanded;
+        if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
+            self.error = Some(e.to_string());
+        }
+        self.refresh(cx)
+    }
+
+    /// Toggle favorite membership for `path` and persist atomically.
+    pub fn toggle_favorite(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.favorites.toggle(path);
+        self.save_favorites(cx)
+    }
+
+    /// Favorite-to-favorite drag reorder, persisted atomically.
+    pub fn reorder_favorites(&mut self, source: &Path, dest: &Path, cx: &mut Context<Self>) {
+        self.favorites.reorder(source, dest);
+        self.save_favorites(cx)
     }
     pub(super) fn navigate(&mut self, p: PathBuf, cx: &mut Context<Self>) {
         if !p.is_dir() {
@@ -487,11 +544,8 @@ impl Files {
         self.refresh(cx);
         cx.emit(FileEvent::Changed)
     }
-    fn save_pins(&mut self, cx: &mut Context<Self>) {
-        let p = pins_file();
-        if let Err(e) = std::fs::create_dir_all(p.parent().unwrap())
-            .and_then(|_| std::fs::write(p, serde_json::to_vec(&self.pins)?))
-        {
+    fn save_favorites(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.favorites.save(&pins_file()) {
             self.error = Some(e.to_string())
         }
         self.refresh(cx)
@@ -545,7 +599,8 @@ impl Files {
                                         *c = None
                                     }
                                 });
-                                for p in this.roots.iter_mut().chain(&mut this.pins) {
+                                this.favorites.rename_prefix(&a, &b);
+                                for p in this.roots.iter_mut() {
                                     if let Ok(suffix) = p.strip_prefix(&a) {
                                         *p = b.join(suffix)
                                     }

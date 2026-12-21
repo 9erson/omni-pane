@@ -1,5 +1,6 @@
 use super::{HashSet, Path, PathBuf, name};
 use objc2_foundation::NSString;
+use omni_core::favorites::RowSection;
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 
@@ -52,6 +53,8 @@ fn row_from_entry(
         folder,
         depth: 0,
         favorite: false,
+        section: RowSection::Entry,
+        missing: false,
         kind,
         size: String::new(),
         date: String::new(),
@@ -155,6 +158,7 @@ impl ListingCache {
         pins: &[PathBuf],
         dir: Option<&Path>,
         expanded: &HashSet<PathBuf>,
+        favorites_expanded: bool,
         hidden: bool,
         source: &dyn DirSource,
     ) -> Listing {
@@ -162,18 +166,42 @@ impl ListingCache {
         if let Some(dir) = dir {
             // Directory-tab mode keeps only its own directory entry.
             self.entries.retain(|k, _| k == dir);
-            self.flatten_dir(dir, 0, &HashSet::new(), hidden, true, source, &mut list);
+            self.flatten_dir(
+                dir,
+                0,
+                &HashSet::new(),
+                hidden,
+                true,
+                pins.iter().any(|pin| pin == dir),
+                source,
+                &mut list,
+            );
         } else {
-            // Keep memory proportional to expanded folders.
+            // Keep memory proportional to expanded folders. Collapsing the
+            // Favorites group changes no expansion set entry, so cached
+            // listings survive untouched and collapse performs zero reads.
             self.entries.retain(|k, _| expanded.contains(k));
-            for p in roots
-                .iter()
-                .map(|p| (p, false))
-                .chain(pins.iter().map(|p| (p, true)))
-            {
-                list.rows.push(Row::folder(p.0.clone(), p.1));
-                if expanded.contains(p.0) {
-                    self.flatten_dir(p.0, 1, expanded, hidden, false, source, &mut list);
+            list.rows.push(Row::header(RowSection::FavoritesHeader));
+            if favorites_expanded {
+                for p in pins {
+                    // Missing-on-disk targets render dimmed and never
+                    // expand; existence is judged here, without error text.
+                    let missing = !p.exists();
+                    let folder = p.is_dir();
+                    list.rows
+                        .push(Row::favorite_entry(p.clone(), folder, true, missing));
+                    if folder && !missing && expanded.contains(p) {
+                        self.flatten_dir(p, 1, expanded, hidden, false, true, source, &mut list);
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                list.rows.push(Row::header(RowSection::WorkspaceDivider));
+                for p in roots {
+                    list.rows.push(Row::folder(p.clone(), false));
+                    if expanded.contains(p) {
+                        self.flatten_dir(p, 1, expanded, hidden, false, false, source, &mut list);
+                    }
                 }
             }
         }
@@ -188,6 +216,7 @@ impl ListingCache {
         expanded: &HashSet<PathBuf>,
         hidden: bool,
         details: bool,
+        favorite: bool,
         source: &dyn DirSource,
         list: &mut Listing,
     ) {
@@ -206,10 +235,22 @@ impl ListingCache {
         let children = self.entries[path].clone();
         for mut row in children {
             row.depth = depth;
+            // Favorite membership reflects on every visible row of the
+            // subtree (and on directory-tab rows inside a favorite).
+            row.favorite |= favorite;
             let recurse = (row.folder && expanded.contains(&row.path)).then(|| row.path.clone());
             list.rows.push(row);
             if let Some(child) = recurse {
-                self.flatten_dir(&child, depth + 1, expanded, hidden, false, source, list);
+                self.flatten_dir(
+                    &child,
+                    depth + 1,
+                    expanded,
+                    hidden,
+                    false,
+                    favorite,
+                    source,
+                    list,
+                );
             }
         }
     }
@@ -221,6 +262,10 @@ pub(super) struct Row {
     pub depth: usize,
     pub folder: bool,
     pub favorite: bool,
+    /// Which sidebar band this row belongs to; headers are non-selectable.
+    pub section: RowSection,
+    /// Missing on disk: render dimmed and never expand.
+    pub missing: bool,
     pub kind: String,
     pub size: String,
     pub date: String,
@@ -233,7 +278,39 @@ impl Row {
             depth: 0,
             folder: true,
             favorite,
+            section: if favorite {
+                RowSection::Favorite
+            } else {
+                RowSection::Entry
+            },
+            missing: false,
             kind: "Folder".to_owned(),
+            size: String::new(),
+            date: String::new(),
+        }
+    }
+
+    /// A favorite entry: folders expand in place, files render without a
+    /// chevron; missing targets are dimmed and non-expandable.
+    fn favorite_entry(path: PathBuf, folder: bool, favorite: bool, missing: bool) -> Self {
+        Self {
+            folder,
+            missing,
+            ..Self::folder(path, favorite)
+        }
+    }
+
+    /// A non-selectable section header row. The path is a display-only
+    /// placeholder; clicks on headers dispatch to the group, not the path.
+    fn header(section: RowSection) -> Self {
+        Self {
+            path: PathBuf::new(),
+            depth: 0,
+            folder: false,
+            favorite: false,
+            section,
+            missing: false,
+            kind: String::new(),
             size: String::new(),
             date: String::new(),
         }
@@ -253,20 +330,32 @@ impl Listing {
         pins: Vec<PathBuf>,
         dir: Option<PathBuf>,
         expanded: HashSet<PathBuf>,
+        favorites_expanded: bool,
         hidden: bool,
     ) -> Self {
         let mut list = Self::default();
         if let Some(dir) = dir {
-            list.read(&dir, 0, &HashSet::new(), hidden, true)
+            list.read(&dir, 0, &HashSet::new(), hidden, true, pins.contains(&dir))
         } else {
-            for p in roots
-                .into_iter()
-                .map(|p| (p, false))
-                .chain(pins.into_iter().map(|p| (p, true)))
-            {
-                list.rows.push(Row::folder(p.0.clone(), p.1));
-                if expanded.contains(&p.0) {
-                    list.read(&p.0, 1, &expanded, hidden, false)
+            list.rows.push(Row::header(RowSection::FavoritesHeader));
+            if favorites_expanded {
+                for p in &pins {
+                    let missing = !p.exists();
+                    let folder = p.is_dir();
+                    list.rows
+                        .push(Row::favorite_entry(p.clone(), folder, true, missing));
+                    if folder && !missing && expanded.contains(p) {
+                        list.read(p, 1, &expanded, hidden, false, true)
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                list.rows.push(Row::header(RowSection::WorkspaceDivider));
+                for p in &roots {
+                    list.rows.push(Row::folder(p.clone(), false));
+                    if expanded.contains(p) {
+                        list.read(p, 1, &expanded, hidden, false, false)
+                    }
                 }
             }
         }
@@ -279,6 +368,7 @@ impl Listing {
         expanded: &HashSet<PathBuf>,
         hidden: bool,
         details: bool,
+        favorite: bool,
     ) {
         self.watched.insert(path.to_owned());
         let rows = match read_entries(path, hidden, details) {
@@ -293,7 +383,7 @@ impl Listing {
             let recurse = (row.folder && expanded.contains(&row.path)).then(|| row.path.clone());
             self.rows.push(row);
             if let Some(child) = recurse {
-                self.read(&child, depth + 1, expanded, hidden, false)
+                self.read(&child, depth + 1, expanded, hidden, false, favorite)
             }
         }
     }
@@ -430,6 +520,7 @@ mod sniff_tests {
             Some(dir.clone()),
             HashSet::new(),
             true,
+            true,
         );
         let row = list.rows.iter().find(|r| !r.folder).unwrap();
         assert_eq!(row.kind, "PNG");
@@ -477,16 +568,18 @@ fn lazy_tree_and_natural_sort() {
             } else {
                 HashSet::new()
             },
+            true,
             hidden,
         )
     };
-    assert_eq!(load(false, false).rows.len(), 1);
-    assert_eq!(load(true, true).rows.len(), 5);
+    // Two section headers (Favorites + workspace divider) always lead.
+    assert_eq!(load(false, false).rows.len(), 3);
+    assert_eq!(load(true, true).rows.len(), 7);
     assert_eq!(
         load(true, false)
             .rows
             .iter()
-            .skip(1)
+            .filter(|r| r.depth == 1)
             .map(|r| name(&r.path))
             .collect::<Vec<_>>(),
         ["z", "file2", "file10"]
@@ -522,13 +615,27 @@ fn expand_profile_synthetic_10k_tree() {
 
     // Warm full listing (49 folders already expanded).
     let t0 = std::time::Instant::now();
-    let baseline = Listing::load(vec![dir.clone()], vec![], None, expanded.clone(), false);
+    let baseline = Listing::load(
+        vec![dir.clone()],
+        vec![],
+        None,
+        expanded.clone(),
+        true,
+        false,
+    );
     let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     // Expand the 50th folder via full reload (before path).
     expanded.insert(new_folder.clone());
     let t1 = std::time::Instant::now();
-    let after_full = Listing::load(vec![dir.clone()], vec![], None, expanded.clone(), false);
+    let after_full = Listing::load(
+        vec![dir.clone()],
+        vec![],
+        None,
+        expanded.clone(),
+        true,
+        false,
+    );
     let full_expand_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     // Warm cached listing (49 folders), then expand the 50th folder via ListingCache.
@@ -540,6 +647,7 @@ fn expand_profile_synthetic_10k_tree() {
         &[],
         None,
         &initial_expanded,
+        true,
         false,
         &FsDirSource,
     );
@@ -549,6 +657,7 @@ fn expand_profile_synthetic_10k_tree() {
         &[],
         None,
         &expanded,
+        true,
         false,
         &FsDirSource,
     );
@@ -590,6 +699,8 @@ mod cache_tests {
             depth: 0,
             folder: true,
             favorite: false,
+            section: omni_core::favorites::RowSection::Entry,
+            missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
             date: String::new(),
@@ -637,10 +748,11 @@ mod cache_tests {
             &[],
             None,
             &expanded,
+            true,
             false,
             &src,
         );
-        assert_eq!(list.rows.len(), 4);
+        assert_eq!(list.rows.len(), 6); // 2 headers + root + a + 2 kids
         assert_eq!(calls.lock().unwrap().len(), 2); // root + a
 
         // Expanding `b` reads ONLY `b` (exact count = 1 new read).
@@ -651,10 +763,11 @@ mod cache_tests {
             &[],
             None,
             &expanded,
+            true,
             false,
             &src,
         );
-        assert_eq!(list.rows.len(), 5);
+        assert_eq!(list.rows.len(), 7); // headers + root + b + 2 kids
         assert_eq!(*calls.lock().unwrap(), vec![b.clone()]);
 
         // Collapsing `a` performs zero reads and drops `a`'s cache entry.
@@ -666,10 +779,11 @@ mod cache_tests {
             &[],
             None,
             &expanded,
+            true,
             false,
             &src,
         );
-        assert_eq!(list.rows.len(), 4);
+        assert_eq!(list.rows.len(), 6);
         assert!(calls.lock().unwrap().is_empty());
         assert_eq!(cache.cached_len(), 2); // root + b
 
@@ -681,9 +795,279 @@ mod cache_tests {
             &[],
             None,
             &expanded,
+            true,
             false,
             &src,
         );
         assert_eq!(*calls.lock().unwrap(), vec![b.clone()]);
+    }
+}
+
+#[cfg(test)]
+mod favorites_listing_tests {
+    use super::*;
+    use omni_core::favorites::{RowSection, same_target};
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    struct CountingDirSource {
+        data: HashMap<PathBuf, Result<Vec<Row>, String>>,
+        calls: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl DirSource for CountingDirSource {
+        fn read_dir(&self, path: &Path, _hidden: bool, _details: bool) -> Result<Vec<Row>, String> {
+            self.calls.lock().unwrap().push(path.to_owned());
+            self.data
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        }
+    }
+
+    fn folder_row(path: PathBuf) -> Row {
+        Row {
+            path,
+            depth: 0,
+            folder: true,
+            favorite: false,
+            section: RowSection::Entry,
+            missing: false,
+            kind: "Folder".to_owned(),
+            size: String::new(),
+            date: String::new(),
+        }
+    }
+
+    fn fs_favorites(paths: &[PathBuf]) -> Vec<PathBuf> {
+        // Real filesystem existence checks back the missing/missing flags.
+        paths.to_vec()
+    }
+
+    fn source_for(dirs: &[PathBuf]) -> CountingDirSource {
+        let mut data = HashMap::new();
+        for d in dirs {
+            data.insert(d.clone(), Ok(vec![]));
+        }
+        CountingDirSource {
+            data,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Section ordering with roots and favorites: Favorites header leads
+    /// (even when empty), entries follow, then a divider above roots.
+    #[test]
+    fn listing_emits_favorites_header_entries_then_workspace_divider() {
+        let root = PathBuf::from("/roots");
+        let src = source_for(&[root.clone()]);
+        let mut cache = ListingCache::default();
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            fs_favorites(&[]).as_slice(),
+            None,
+            &HashSet::new(),
+            true,
+            false,
+            &src,
+        );
+        let sections: Vec<RowSection> = list.rows.iter().map(|r| r.section).collect();
+        assert_eq!(
+            sections,
+            vec![
+                RowSection::FavoritesHeader,
+                RowSection::WorkspaceDivider,
+                RowSection::Entry
+            ]
+        );
+
+        // An explicitly empty favorites list still shows the header, and a
+        // collapsed group emits no favorite entries at all.
+        let collapsed = cache.load(
+            std::slice::from_ref(&root),
+            fs_favorites(&[]).as_slice(),
+            None,
+            &HashSet::new(),
+            false,
+            false,
+            &src,
+        );
+        let sections: Vec<RowSection> = collapsed.rows.iter().map(|r| r.section).collect();
+        assert_eq!(
+            sections,
+            vec![
+                RowSection::FavoritesHeader,
+                RowSection::WorkspaceDivider,
+                RowSection::Entry
+            ]
+        );
+    }
+
+    /// Collapsing the Favorites group performs zero directory reads and
+    /// leaves cached root listings undisturbed; re-expanding reads only the
+    /// newly visible favorite folder (lazy expansion).
+    #[test]
+    fn zero_read_collapse_and_lazy_favorite_expansion() {
+        // The favorite must exist on disk: missing favorites never expand.
+        let fav_dir = std::env::temp_dir().join(format!("omni-fav-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fav_dir);
+        std::fs::create_dir_all(fav_dir.join("leaf")).unwrap();
+        let root = PathBuf::from("/zroot");
+        let mut data = HashMap::new();
+        data.insert(root.clone(), Ok(vec![folder_row(root.join("kid"))]));
+        data.insert(fav_dir.clone(), Ok(vec![folder_row(fav_dir.join("leaf"))]));
+        data.insert(fav_dir.join("leaf"), Ok(vec![]));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let src = CountingDirSource {
+            data,
+            calls: calls.clone(),
+        };
+        let pins = fs_favorites(std::slice::from_ref(&fav_dir));
+        let mut cache = ListingCache::default();
+
+        // Group expanded, favorite folder collapsed: only the root is read;
+        // the favorite appears as a row without any read (lazy expansion).
+        let mut expanded = HashSet::from([root.clone()]);
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &pins,
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        assert_eq!(*calls.lock().unwrap(), vec![root.clone()]);
+        let favorite_rows = list
+            .rows
+            .iter()
+            .filter(|r| r.section == RowSection::Favorite)
+            .count();
+        assert_eq!(favorite_rows, 1);
+
+        // Collapse the group: zero reads, root's cached children stay.
+        calls.lock().unwrap().clear();
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &pins,
+            None,
+            &expanded,
+            false,
+            false,
+            &src,
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(list.rows.iter().all(|r| r.section != RowSection::Favorite));
+        assert_eq!(
+            list.rows
+                .iter()
+                .filter(|r| r.section == RowSection::Entry)
+                .count(),
+            2 // root + kid, cache intact
+        );
+
+        // Expand the group AND the favorite folder: only the favorite is read.
+        calls.lock().unwrap().clear();
+        expanded.insert(fav_dir.clone());
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &pins,
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        // Expanding the favorite reads the favorite itself; its leaf child
+        // is only read when that child is expanded in turn.
+        assert_eq!(*calls.lock().unwrap(), vec![fav_dir.clone()]);
+        assert_eq!(list.rows.len(), 6); // 2 headers + divider + fav + leaf + root + kid
+        let _ = std::fs::remove_dir_all(&fav_dir);
+    }
+
+    /// A path that is both a favorite and a root appears in both sections
+    /// with distinct section identity; favorite membership is reflected on
+    /// subtree rows inside an expanded root too.
+    #[test]
+    fn duplicate_path_appears_in_both_sections_with_section_identity() {
+        let shared = PathBuf::from("/shared");
+        let src = source_for(&[shared.clone()]);
+        let mut cache = ListingCache::default();
+        let expanded = HashSet::new();
+        let list = cache.load(
+            std::slice::from_ref(&shared),
+            fs_favorites(std::slice::from_ref(&shared)).as_slice(),
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        let hits: Vec<&Row> = list
+            .rows
+            .iter()
+            .filter(|r| same_target(&r.path, &shared, &|p| Some(p.to_path_buf())))
+            .collect();
+        assert_eq!(hits.len(), 2, "favorite + root rows for the same path");
+        assert_eq!(hits[0].section, RowSection::Favorite);
+        assert!(hits[0].favorite);
+        assert_eq!(hits[1].section, RowSection::Entry);
+        assert!(!hits[1].favorite);
+    }
+
+    /// Missing-on-disk favorites render dimmed (missing flag) and are never
+    /// expanded — no read is attempted for them.
+    #[test]
+    fn missing_favorites_dim_and_never_expand() {
+        let root = PathBuf::from("/mroot");
+        let gone = PathBuf::from("/mroot-vanished");
+        let src = source_for(&[root.clone()]);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let src = CountingDirSource {
+            data: HashMap::from([(root.clone(), Ok(vec![]))]),
+            calls: calls.clone(),
+        };
+        let pins = vec![gone.clone()];
+        let mut cache = ListingCache::default();
+        let expanded = HashSet::from([gone.clone(), root.clone()]);
+        let list = cache.load(
+            std::slice::from_ref(&root),
+            &pins,
+            None,
+            &expanded,
+            true,
+            false,
+            &src,
+        );
+        let fav = list
+            .rows
+            .iter()
+            .find(|r| r.section == RowSection::Favorite)
+            .unwrap();
+        assert!(fav.missing);
+        assert!(!calls.lock().unwrap().contains(&gone));
+    }
+
+    /// The fallback (non-cached) Listing::load path emits the same sections.
+    #[test]
+    fn fallback_load_emits_the_same_section_order() {
+        let root = PathBuf::from("/froot");
+        let list = Listing::load(
+            vec![root.clone()],
+            vec![],
+            None,
+            HashSet::new(),
+            true,
+            false,
+        );
+        let sections: Vec<RowSection> = list.rows.iter().map(|r| r.section).collect();
+        assert_eq!(
+            sections,
+            vec![
+                RowSection::FavoritesHeader,
+                RowSection::WorkspaceDivider,
+                RowSection::Entry
+            ]
+        );
     }
 }

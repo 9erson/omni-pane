@@ -154,10 +154,16 @@ fn selected(files: &Entity<files::Files>, cx: &TestAppContext) -> Option<PathBuf
 const DIR_ROW_X: f32 = 30.0;
 const DIR_FOLDER_Y: f32 = 68.0;
 const DIR_FILE_Y: f32 = 92.0;
-// Sidebar tree geometry (probed): row 0 is the workspace root itself
-// (y≈44), `sub` is row 1 (y≈68), `note.txt` row 2 (y≈92).
-const TREE_FOLDER_Y: f32 = 68.0;
-const TREE_FILE_Y: f32 = 92.0;
+// Sidebar tree geometry (probed): rows are 24px tall starting at y≈44.
+// #269: the tree leads with the Favorites group rows, so tree row Y is
+// resolved from the live listing instead of a fixed offset — the favorites
+// section length varies with the machine's persisted state.
+fn tree_row_y(files: &Entity<files::Files>, cx: &TestAppContext, path: &Path) -> f32 {
+    let index = cx
+        .update(|cx| files.read(cx).row_position(path))
+        .expect("tree row is visible");
+    44.0 + 24.0 * index as f32 + 2.0
+}
 
 #[gpui::test]
 fn directory_tab_single_click_selects_without_navigating(cx: &mut TestAppContext) {
@@ -297,7 +303,8 @@ fn sidebar_tree_double_click_folder_expands_and_requests_navigate_once(cx: &mut 
     let sub = root.join("sub");
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
-    double_click(&window, cx, DIR_ROW_X, TREE_FOLDER_Y);
+    let y = tree_row_y(&files, cx, &sub);
+    double_click(&window, cx, DIR_ROW_X, y);
     assert_eq!(
         rec.borrow().nav_count(&sub),
         1,
@@ -313,7 +320,8 @@ fn sidebar_tree_single_click_folder_only_selects(cx: &mut TestAppContext) {
     let sub = root.join("sub");
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
-    click(&window, cx, DIR_ROW_X, TREE_FOLDER_Y, 1, false);
+    let y = tree_row_y(&files, cx, &sub);
+    click(&window, cx, DIR_ROW_X, y, 1, false);
     assert_eq!(selected(&files, cx), Some(sub.clone()));
     assert_eq!(
         rec.borrow().nav_count(&sub),
@@ -329,7 +337,8 @@ fn sidebar_tree_file_single_click_previews_on_completion(cx: &mut TestAppContext
     let file = root.join("note.txt");
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
-    click(&window, cx, DIR_ROW_X, TREE_FILE_Y, 1, false);
+    let y = tree_row_y(&files, cx, &file);
+    click(&window, cx, DIR_ROW_X, y, 1, false);
     assert_eq!(
         rec.borrow().open_count(&file, true),
         1,

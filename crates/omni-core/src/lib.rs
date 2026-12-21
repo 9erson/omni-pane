@@ -1,5 +1,5 @@
-pub mod address_bar;
 pub mod active_search;
+pub mod address_bar;
 pub mod audio_edit;
 pub mod buffers;
 pub mod copy_path;
@@ -7,6 +7,7 @@ pub mod csv;
 pub mod dir_history;
 pub mod dir_history_menu;
 pub mod explorer_state;
+pub mod favorites;
 pub mod json;
 pub mod languages;
 mod layout;
