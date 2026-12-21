@@ -2,7 +2,7 @@
 
 The Cargo workspace contains two crates. The responsibilities below guide implementation. See the [acceptance checks](roadmap.md) for verification status.
 
-- `omni-core` owns pure Rust models and transitions for layout, tabs, document identity and session state, split into focused modules (`settings`, `store`, `ui_state`, `csv`, `json`, `transforms`, `viewer`, `buffers`, `sheet_edit`, `audio_edit`, `tab_footer`). Keep native handles and UI types out of the models.
+- `omni-core` owns pure Rust models and transitions for layout, tabs, document identity and session state, split into focused modules (`settings`, `store`, `ui_state`, `csv`, `json`, `transforms`, `viewer`, `buffers`, `sheet_edit`, `audio_edit`, `tab_footer`, `media_transforms`). Keep native handles and UI types out of the models.
 - `omni-pane` integrates GPUI 0.2.2, GPUI Component 0.5.1 and Lucide assets with macOS. It owns rendering, input, native dialogs, file access and persistence.
 
 Represent each window as a tree of splits with tab groups at the leaves. Keep focus and sidebars at window scope. Resolve a command against the active window, pane and selection regardless of how it was invoked.

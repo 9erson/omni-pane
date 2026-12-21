@@ -6,6 +6,7 @@ pub mod json;
 pub mod languages;
 mod layout;
 pub mod markdown;
+pub mod media_transforms;
 pub mod observability;
 pub mod python_completions;
 pub mod python_indent;
