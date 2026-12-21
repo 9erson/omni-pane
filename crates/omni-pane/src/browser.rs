@@ -50,39 +50,14 @@ fn allowed_url(value: &str) -> bool {
         .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
 }
 
-fn address_url(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let candidate = if value.contains("://") {
-        value.to_string()
-    } else if value == "localhost"
-        || value.starts_with("localhost:")
-        || value.starts_with("localhost/")
-        || value.starts_with("127.0.0.1")
-        || value.starts_with("[::1]")
-    {
-        format!("http://{value}")
-    } else {
-        format!("https://{value}")
-    };
-    let url = url::Url::parse(&candidate).ok()?;
-    if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() {
-        Some(url.into())
-    } else {
-        None
-    }
-}
-
 impl Browser {
     pub fn new(url: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Enter a URL or localhost"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search Google or enter a URL"));
         cx.subscribe_in(&address, window, |this, input, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let value = input.read(cx).value().to_string();
-                this.navigate(&value, window, cx);
+                this.submit_address(&value, window, cx);
             }
         })
         .detach();
@@ -181,12 +156,26 @@ impl Browser {
         }
         this
     }
+    fn submit_address(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match omni_core::address_bar::classify_address_bar_input(value) {
+            omni_core::address_bar::AddressBarInput::Noop => {}
+            omni_core::address_bar::AddressBarInput::Reject => {
+                self.error = Some(omni_core::address_bar::REJECTED_ADDRESS_ERROR.into());
+                cx.notify();
+            }
+            omni_core::address_bar::AddressBarInput::Navigate(url)
+            | omni_core::address_bar::AddressBarInput::Search(url) => {
+                self.navigate(&url, window, cx);
+            }
+        }
+    }
     fn navigate(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(url) = address_url(value) else {
-            self.error = Some("Enter a valid HTTP or HTTPS address".into());
+        if !allowed_url(value) {
+            self.error = Some(omni_core::address_bar::REJECTED_ADDRESS_ERROR.into());
             cx.notify();
             return;
-        };
+        }
+        let url = value.to_string();
         if let Some(web) = &self.web {
             if let Err(err) = web.read(cx).raw().load_url(&url) {
                 self.error = Some(err.to_string());
