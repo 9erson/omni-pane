@@ -673,7 +673,43 @@ mod tests {
         assert_eq!(footer(1, 2, 0, false), "1 item, 2 selected");
         // Hidden segment appended only while hidden files are shown; it is a
         // listing-level count, not a per-selection one.
-        assert_eq!(footer(48, 3, 2, true), "48 items, 3 selected, 2 hidden");
+        assert_eq!(footer(48, 3, 2, true), "48 items, 2 hidden, 3 selected");
+    }
+
+    #[test]
+    fn footer_directory_transitions_0_1_multi_and_back_update_smoothly() {
+        // #330: the left line must move between the three formats with no
+        // stale text as the selection shrinks and clears.
+        let left = |selected_count: usize, show_hidden: bool| {
+            TabFooterInfo::from_summary(&TabSummary::Directory {
+                path: Some("/tmp/src".into()),
+                name: "src".into(),
+                items: 48,
+                hidden: 4,
+                show_hidden,
+                selected_count,
+                selected_item: if selected_count == 1 {
+                    Some(SelectedItemSummary {
+                        name: "App.js".into(),
+                        size: Some("828.8 KB".into()),
+                        kind: Some("JS".into()),
+                    })
+                } else {
+                    None
+                },
+            })
+            .left
+        };
+        assert_eq!(left(0, false), "48 items");
+        assert_eq!(left(1, false), "App.js · 828.8 KB · JS");
+        assert_eq!(left(2, false), "48 items, 2 selected");
+        assert_eq!(left(5, false), "48 items, 5 selected");
+        assert_eq!(left(1, false), "App.js · 828.8 KB · JS");
+        assert_eq!(left(0, false), "48 items");
+        // Hidden variant tracks the same transitions.
+        assert_eq!(left(0, true), "48 items, 4 hidden");
+        assert_eq!(left(1, true), "App.js · 828.8 KB · JS");
+        assert_eq!(left(3, true), "48 items, 4 hidden, 3 selected");
     }
 
     #[test]
