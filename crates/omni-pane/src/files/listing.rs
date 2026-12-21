@@ -337,6 +337,19 @@ impl Row {
     }
 }
 
+/// #329: the paths a multi-selection may cover, in visual order for the
+/// active surface. Section headers are display-only rows with no real path
+/// (the Favorites group header, the workspace divider); skipping them keeps
+/// non-entry rows out of the selection model, so they can never highlight
+/// or be selected. Placeholders and inline inputs never appear in `rows` at
+/// all — the inline new-folder input is render-only.
+pub(super) fn selectable_paths(rows: &[Row]) -> Vec<PathBuf> {
+    rows.iter()
+        .filter(|r| !r.section.is_header())
+        .map(|r| r.path.clone())
+        .collect()
+}
+
 #[derive(Default)]
 pub(super) struct Listing {
     pub rows: Vec<Row>,
@@ -1166,4 +1179,80 @@ mod favorites_listing_tests {
             ]
         );
     }
+}
+
+#[test]
+fn selectable_paths_skips_non_entry_rows_in_tree_order() {
+    let row = |p: &str, section: RowSection| Row {
+        path: PathBuf::from(p),
+        depth: 0,
+        folder: false,
+        favorite: section == RowSection::Favorite,
+        section,
+        missing: false,
+        kind: String::new(),
+        size: String::new(),
+        date: String::new(),
+    };
+    // A tree-ordered listing: favorites header, favorite entries, workspace
+    // divider, then workspace entries.
+    let rows = vec![
+        row("", RowSection::FavoritesHeader),
+        row("/pins/a", RowSection::Favorite),
+        row("", RowSection::WorkspaceDivider),
+        row("/ws/root", RowSection::Entry),
+        row("/ws/root/child", RowSection::Entry),
+    ];
+    assert_eq!(
+        selectable_paths(&rows),
+        vec![
+            PathBuf::from("/pins/a"),
+            PathBuf::from("/ws/root"),
+            PathBuf::from("/ws/root/child"),
+        ],
+        "headers never appear in the selectable set, so they can never highlight or be selected"
+    );
+    assert_eq!(selectable_paths(&[]), Vec::<PathBuf>::new());
+
+    // #329: the pure selection model transitions over that tree-ordered
+    // set — the same model directory tabs use.
+    use omni_core::selection_model::SelectionModel;
+    let selectable = selectable_paths(&rows);
+    let mut m = SelectionModel::default();
+    m.select_single(&selectable[0], &selectable);
+    // ⇧-click spans the visible range across sections.
+    m.extend_to(&selectable[2], &selectable);
+    assert_eq!(
+        m.ordered_selected(&selectable),
+        selectable,
+        "shift-click selects the inclusive tree-ordered range"
+    );
+    // ⌘-click toggles the first row off; the rest stay.
+    m.toggle(&selectable[0], &selectable);
+    assert_eq!(
+        m.ordered_selected(&selectable),
+        selectable[1..].to_vec(),
+        "cmd-click removes exactly the clicked row"
+    );
+    // ⇧Up moves the primary up one row and re-extends from the fixed
+    // anchor (/pins/a): the range spans anchor ..= moved primary.
+    m.extend_step(-1, &selectable);
+    assert_eq!(
+        m.ordered_selected(&selectable),
+        vec![selectable[0].clone(), selectable[1].clone()],
+        "shift-arrow moves the primary and re-extends from the anchor"
+    );
+    // A vanished row prunes while survivors stay.
+    let present = vec![selectable[1].clone(), selectable[2].clone()];
+    m.retain_present(&present);
+    assert_eq!(
+        m.ordered_selected(&present),
+        vec![selectable[1].clone()],
+        "retain_present keeps only still-visible selections"
+    );
+    assert_eq!(
+        m.primary(),
+        Some(selectable[1].as_path()),
+        "the primary is repaired onto a survivor"
+    );
 }

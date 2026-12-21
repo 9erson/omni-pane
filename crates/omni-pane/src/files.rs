@@ -3,6 +3,8 @@ mod git_status;
 mod listing;
 mod operations;
 pub(crate) mod rename;
+#[cfg(test)]
+mod tree_selection_test;
 mod view;
 use crate::icons;
 use folder_sizes::{FolderSizes, FsSizeSource, apply_folder_size};
@@ -605,10 +607,15 @@ impl Files {
                 this.rows = list.rows;
                 if this.history.current().is_some() {
                     this.fill_folder_sizes(cx);
-                    // #327: prune vanished paths from the directory-tab
-                    // selection, keeping still-present rows selected.
-                    let present: Vec<PathBuf> = this.rows.iter().map(|r| r.path.clone()).collect();
-                    this.selection.retain_present(&present);
+                }
+                // #327/#329: prune vanished paths on both surfaces — the
+                // directory tab on every refresh, the sidebar tree on folder
+                // collapse, the hidden-file toggle and external deletion.
+                // Still-present selections stay; a vanished anchor or
+                // primary is repaired onto a survivor by the model.
+                let present = listing::selectable_paths(&this.rows);
+                this.selection.retain_present(&present);
+                if this.history.current().is_some() || !this.selection.is_empty() {
                     this.selected = this.selection.primary().map(Path::to_path_buf);
                 }
                 if let Some(i) = this.index() {
@@ -638,19 +645,20 @@ impl Files {
     /// Select a listing row's path, recording its section so duplicate paths
     /// across the Favorites and workspace sections keep distinct selections.
     pub fn select(&mut self, path: &Path, section: RowSection, cx: &mut Context<Self>) {
-        // #327: a plain click replaces the multi-selection (directory tabs)
-        // and re-anchors it; the primary mirrors into `selected`.
-        let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+        // #327/#329: a plain click replaces the multi-selection (directory
+        // tabs and the sidebar tree) and re-anchors it; the primary mirrors
+        // into `selected`.
+        let selectable = listing::selectable_paths(&self.rows);
         self.selection.select_single(path, &selectable);
         self.selected = Some(path.to_owned());
         self.selected_section = section;
         cx.emit(FileEvent::Selected);
     }
 
-    /// #327: current multi-selection in visual order (directory tabs; the
-    /// sidebar tree surfaces at most the single primary).
+    /// #327/#329: current multi-selection in visual order (directory tabs
+    /// and the sidebar tree).
     pub fn selected_paths(&self) -> Vec<PathBuf> {
-        let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+        let selectable = listing::selectable_paths(&self.rows);
         self.selection.ordered_selected(&selectable)
     }
 

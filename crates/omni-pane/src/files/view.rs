@@ -303,12 +303,13 @@ impl Files {
             cx.stop_propagation();
             return;
         }
-        // #327: directory-tab multi-select keyboard. ⇧Up/⇧Down/⇧Home/⇧End
-        // extend or contract from the fixed anchor, scrolling the moving edge
-        // into view; ⌘A selects every visible selectable entry. Both stop
-        // before the shortcut table so previews and navigation never fire.
-        if self.history.current().is_some() && !self.rows.is_empty() {
-            let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+        // #327/#329: multi-select keyboard on both surfaces — directory tabs
+        // and the sidebar tree. ⇧Up/⇧Down/⇧Home/⇧End extend or contract from
+        // the fixed anchor, scrolling the moving edge into view; ⌘A selects
+        // every visible selectable entry. Both stop before the shortcut
+        // table so previews and navigation never fire.
+        if !self.rows.is_empty() {
+            let selectable = super::listing::selectable_paths(&self.rows);
             let extended = if k.modifiers.shift && !k.modifiers.platform {
                 match k.key.as_str() {
                     "up" => {
@@ -448,13 +449,11 @@ impl Files {
                 _ => return,
             };
             self.selected = Some(self.rows[next].path.clone());
-            // #327: plain arrows collapse the directory-tab selection back
-            // to one row.
-            if self.history.current().is_some() {
-                let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
-                self.selection
-                    .select_single(&self.rows[next].path, &selectable);
-            }
+            // #327/#329: plain arrows collapse the selection back to one
+            // row on both surfaces.
+            let selectable = super::listing::selectable_paths(&self.rows);
+            self.selection
+                .select_single(&self.rows[next].path, &selectable);
             self.scroll.scroll_to_item(next, ScrollStrategy::Center);
             cx.notify();
         } else {
@@ -664,7 +663,11 @@ impl Files {
         let row = self.rows[i].clone();
         let p = row.path.clone();
         let tree = self.history.current().is_none();
-        let selected = self.selected.as_ref() == Some(&p) || (!tree && self.selection.contains(&p));
+        // #329: both surfaces highlight every selection-model member, so
+        // ⌘/⇧ multi-selections light up in the sidebar tree too. Non-entry
+        // rows never appear in the model's selectable set (headers are
+        // skipped by `selectable_paths`), so they never highlight.
+        let selected = self.selected.as_ref() == Some(&p) || self.selection.contains(&p);
         let expanded = self.expanded.contains(&p);
         let icon = self.icon(&row, cx);
         let muted = cx.theme().muted_foreground;
@@ -768,12 +771,11 @@ impl Files {
                         return;
                     }
                     w.focus(&this.focus);
-                    // #327: directory tabs route ⌘- and ⇧-clicks through the
-                    // pure selection model; neither previews, opens or
+                    // #327/#329: both surfaces route ⌘- and ⇧-clicks through
+                    // the pure selection model; neither previews, opens or
                     // navigates. Plain clicks keep the row-click outcomes.
-                    if !tree {
-                        let selectable: Vec<PathBuf> =
-                            this.rows.iter().map(|r| r.path.clone()).collect();
+                    {
+                        let selectable = super::listing::selectable_paths(&this.rows);
                         if e.modifiers.platform {
                             this.selection.toggle(&p, &selectable);
                             this.selected = this.selection.primary().map(Path::to_path_buf);
