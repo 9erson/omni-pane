@@ -577,6 +577,8 @@ impl TabView {
                     items,
                     hidden,
                     show_hidden: files.shows_hidden(),
+                    selected_count: 0,
+                    selected_item: None,
                 }
             }
             Self::Terminal(view) => TabSummary::Terminal {
@@ -879,6 +881,8 @@ mod tests {
             items: 42,
             hidden: 3,
             show_hidden: false,
+            selected_count: 0,
+            selected_item: None,
         };
         match InspectorPreview::from_summary(None, &directory) {
             InspectorPreview::Card {
