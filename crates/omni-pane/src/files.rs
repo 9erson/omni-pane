@@ -1613,6 +1613,42 @@ impl Files {
             })
             .detach();
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // #285: anchored controlled-popover fallback — identical entries
+            // and ordering from the same descriptor, anchored directly
+            // beneath the arrow's captured bounds. Same trigger set and the
+            // same jump dispatch; dismissal carries zero side effects
+            // because the popover only dispatches on selection.
+            let at = Point::new(
+                px(trigger.x as f32),
+                px((trigger.y + trigger.height) as f32),
+            );
+            let weak = cx.weak_entity();
+            let builder = move |mut menu: PopupMenu, _, _| {
+                for item in descriptor.items() {
+                    let (arrow, offset) = item.command;
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(item.label.clone()).on_click(
+                        move |_, _, cx| {
+                            let _ =
+                                weak.update(cx, |this, cx| this.jump_history(arrow, offset, cx));
+                        },
+                    ));
+                }
+                menu
+            };
+            let menu = PopupMenu::build(w, cx, builder);
+            self.ctrl_menu_dismiss = Some(cx.subscribe(&menu, {
+                move |this, _, _: &DismissEvent, cx| {
+                    this.ctrl_menu = None;
+                    this.ctrl_menu_dismiss = None;
+                    cx.notify();
+                }
+            }));
+            self.ctrl_menu = Some((at, menu));
+            cx.notify();
+        }
     }
 
     /// Execute a history-menu jump (#283): the guarded multi-step jump in
