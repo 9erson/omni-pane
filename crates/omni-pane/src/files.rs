@@ -64,13 +64,33 @@ use crate::name;
 fn pins_file() -> PathBuf {
     home().join("Library/Application Support/Omni Pane/favorites.json")
 }
+/// Windowed tests redirect the store to a temp file so they never read or
+/// write the real user state (thread-local: each `cargo test` runs on its
+/// own thread, so the default is `None` per test).
+#[cfg(test)]
+thread_local! {
+    static TEST_STATE_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_test_state_file(path: PathBuf) {
+    TEST_STATE_FILE.with(|slot| *slot.borrow_mut() = Some(path));
+}
+#[cfg(test)]
+pub(crate) fn clear_test_state_file() {
+    TEST_STATE_FILE.with(|slot| *slot.borrow_mut() = None);
+}
 fn explorer_state_file() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_STATE_FILE.with(|slot| slot.borrow().clone()) {
+        return p;
+    }
     home().join("Library/Application Support/Omni Pane/explorer-state.json")
 }
 /// The shared last-folder → Downloads → Home fallback chain (#316), resolved
 /// against persisted explorer state. `None` when no candidate is accessible —
 /// callers degrade to their own last resort without erroring.
 pub(crate) fn fallback_folder() -> Option<PathBuf> {
+    let persisted = load_explorer_state(&explorer_state_file());
     resolve_fallback_folder(
         persisted.last_folder.as_deref(),
         &home(),
@@ -305,6 +325,15 @@ impl Files {
     }
     pub fn roots(&self) -> Vec<PathBuf> {
         self.roots.clone()
+    }
+    /// Windowed-test accessors for Favorites expansion state (#315).
+    #[cfg(test)]
+    pub(crate) fn favorites_expanded(&self) -> bool {
+        self.favorites_expanded
+    }
+    #[cfg(test)]
+    pub(crate) fn expanded_dirs(&self) -> &HashSet<PathBuf> {
+        &self.expanded
     }
     /// Current selected path in this explorer surface (tree or directory tab).
     pub fn selected(&self) -> Option<&Path> {
