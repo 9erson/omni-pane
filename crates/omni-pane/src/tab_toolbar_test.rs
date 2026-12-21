@@ -370,3 +370,150 @@ fn zen_mode_hides_toolbar_only_on_single_tab_panes(cx: &mut TestAppContext) {
     });
     assert!(!hidden_multi, "multi-tab Zen keeps the toolbar");
 }
+
+#[gpui::test]
+fn json_editor_tab_derives_json_tools_toolbar(cx: &mut TestAppContext) {
+    let (_window, path, workspace) = workspace_window(cx, "config.json", |p| {
+        std::fs::write(p, "{\"a\": 1}").unwrap();
+    });
+    assert_eq!(path.extension().unwrap(), "json");
+    let toolbar = descriptor_of(&workspace, cx).expect("json toolbar");
+    assert!(
+        toolbar.views().is_none(),
+        "JSON is single-view: no Views group"
+    );
+    let actions: Vec<_> = toolbar.left_buttons().iter().map(|b| b.action).collect();
+    assert_eq!(
+        actions,
+        [
+            omni_core::tab_toolbar::ToolbarAction::FormatJson,
+            omni_core::tab_toolbar::ToolbarAction::MinifyJson,
+            omni_core::tab_toolbar::ToolbarAction::ValidateJson,
+            omni_core::tab_toolbar::ToolbarAction::OpenJsonTree,
+        ],
+        "file-backed .json gets Tree"
+    );
+    for button in toolbar.left_buttons() {
+        assert!(button.enabled);
+    }
+}
+
+#[gpui::test]
+fn json_scratchpad_sniffs_and_omits_tree(cx: &mut TestAppContext) {
+    // A file-backed non-JSON path never qualifies even with JSON content…
+    let (_window, _path, workspace) = workspace_window(cx, "looks.json.txt", |p| {
+        std::fs::write(p, "[1, 2]").unwrap();
+    });
+    assert!(
+        descriptor_of(&workspace, cx).is_none(),
+        "extension is truth for file-backed tabs"
+    );
+
+    // …while an untitled scratchpad whose buffer sniffs as JSON gets the
+    // three JSON tools without Tree.
+    let (window, _seed, workspace) = workspace_window(cx, "seed2.txt", |p| {
+        std::fs::write(p, "seed").unwrap();
+    });
+    run(cx, &window, &workspace, Command::NewTab);
+    let scratch_id = cx.update(|cx| workspace.read(cx).state.current());
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            let doc = match ws.state.tab(scratch_id).unwrap().resource {
+                omni_core::Resource::Editor(doc) => doc,
+                _ => panic!("scratch is an editor"),
+            };
+            ws.buffers.apply_edit(doc, "  {\"b\": [2]}".to_owned());
+        });
+    });
+    let toolbar = descriptor_of(&workspace, cx).expect("sniffed scratchpad toolbar");
+    let actions: Vec<_> = toolbar.left_buttons().iter().map(|b| b.action).collect();
+    assert_eq!(
+        actions,
+        [
+            omni_core::tab_toolbar::ToolbarAction::FormatJson,
+            omni_core::tab_toolbar::ToolbarAction::MinifyJson,
+            omni_core::tab_toolbar::ToolbarAction::ValidateJson,
+        ],
+        "sniffed scratchpad omits Tree"
+    );
+
+    // Non-sniffing scratchpad content keeps the tab chrome-free.
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            let doc = match ws.state.tab(scratch_id).unwrap().resource {
+                omni_core::Resource::Editor(doc) => doc,
+                _ => panic!("scratch is an editor"),
+            };
+            ws.buffers.apply_edit(doc, "plain prose".to_owned());
+        });
+    });
+    assert!(descriptor_of(&workspace, cx).is_none());
+}
+
+#[gpui::test]
+fn json_toolbar_actions_dispatch_through_unified_runner(cx: &mut TestAppContext) {
+    let (window, path, workspace) = workspace_window(cx, "dispatch.json", |p| {
+        std::fs::write(p, "{\"b\":2,\"a\":1}").unwrap();
+    });
+    // Format rewrites the buffer and dirties it.
+    run(cx, &window, &workspace, Command::FormatJson);
+    let formatted = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let doc = match ws.state.tab(ws.state.current()).unwrap().resource {
+            omni_core::Resource::Editor(doc) => doc,
+            _ => panic!("json tab is an editor"),
+        };
+        ws.buffers.text(doc).unwrap().to_owned()
+    });
+    assert_ne!(formatted, "{\"b\":2,\"a\":1}", "format rewrote the buffer");
+    assert!(formatted.contains('\n'), "format pretty-printed");
+
+    // Minify collapses it back to one line without changing the value.
+    run(cx, &window, &workspace, Command::MinifyJson);
+    let minified = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let doc = match ws.state.tab(ws.state.current()).unwrap().resource {
+            omni_core::Resource::Editor(doc) => doc,
+            _ => panic!("json tab is an editor"),
+        };
+        ws.buffers.text(doc).unwrap().to_owned()
+    });
+    assert!(!minified.contains('\n'), "minify stripped newlines");
+
+    // Validate reports on the message surface without rewriting.
+    run(cx, &window, &workspace, Command::ValidateJson);
+
+    // Tree opens (and on a second dispatch reacts) the JSON Tree tab keyed
+    // on the file path.
+    run(cx, &window, &workspace, Command::ShowJsonTree);
+    let tree_kind = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        ws.state.tab(ws.state.current()).unwrap().resource.clone()
+    });
+    match tree_kind {
+        omni_core::Resource::Media {
+            path: tree_path,
+            state: omni_core::MediaState::Json {},
+        } => assert_eq!(tree_path, path),
+        other => panic!("expected JSON tree tab, got {other:?}"),
+    }
+    run(cx, &window, &workspace, Command::ShowJsonTree);
+    let count = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .state
+            .tabs()
+            .values()
+            .filter(|t| {
+                matches!(
+                    t.resource,
+                    omni_core::Resource::Media {
+                        state: omni_core::MediaState::Json {},
+                        ..
+                    }
+                )
+            })
+            .count()
+    });
+    assert_eq!(count, 1, "ShowJsonTree reactivates instead of duplicating");
+}

@@ -33,6 +33,14 @@ pub enum ToolbarAction {
     AudioToggleEdit,
     /// Run the current Python script (editor tabs on a `.py` path).
     RunPython,
+    /// Pretty-print the active JSON document.
+    FormatJson,
+    /// Strip insignificant whitespace from the active JSON document.
+    MinifyJson,
+    /// Parse-check the active JSON document and report the outcome.
+    ValidateJson,
+    /// Open (or reactivate) the JSON Tree tab for the active `.json` file.
+    OpenJsonTree,
 }
 
 /// Lucide-equivalent icon identity, resolved by the UI layer.
@@ -45,6 +53,14 @@ pub enum ToolbarIcon {
     FileText,
     Table,
     AudioLines,
+    /// Pretty-print / reformat glyph.
+    Format,
+    /// Collapse-whitespace glyph.
+    Minify,
+    /// Parse-check glyph.
+    Validate,
+    /// Hierarchical tree glyph.
+    Tree,
 }
 
 /// A left-aligned tool button (currently: conditional Save in edit mode).
@@ -204,6 +220,70 @@ pub fn python_editor_run_toolbar(path: Option<&std::path::Path>) -> Option<TabTo
     })
 }
 
+/// The JSON tools toolbar for an active JSON editor (issue #256): left
+/// aligned Format / Minify / Validate ghost tools — plus Tree for
+/// file-backed `.json` editors, which opens or reactivates the JSON Tree
+/// tab. No Views group: JSON editing stays single-view.
+///
+/// Gating, re-evaluated from the tab's *current* state on every render:
+/// a literal `.json` extension (case-insensitive) qualifies regardless of
+/// content, and a path-less untitled scratchpad qualifies when its buffer
+/// content sniffs as JSON (`omni_core::buffers::json_content_sniffs` — the
+/// caller passes that verdict as `sniffs_json`, keeping this builder
+/// GPUI-free and text-free). `sniffs_json` never upgrades a non-JSON path,
+/// and Tree is omitted for scratchpads because the tree tab is keyed on a
+/// file path.
+pub fn json_editor_toolbar(
+    path: Option<&std::path::Path>,
+    sniffs_json: bool,
+) -> Option<TabToolbar> {
+    let is_json_file = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    if !is_json_file && !(path.is_none() && sniffs_json) {
+        return None;
+    }
+    let json_tools = [
+        ToolbarButton {
+            label: "Format",
+            icon: ToolbarIcon::Format,
+            action: ToolbarAction::FormatJson,
+            tooltip: "Pretty-print this JSON document",
+            enabled: true,
+        },
+        ToolbarButton {
+            label: "Minify",
+            icon: ToolbarIcon::Minify,
+            action: ToolbarAction::MinifyJson,
+            tooltip: "Strip insignificant whitespace from this JSON document",
+            enabled: true,
+        },
+        ToolbarButton {
+            label: "Validate",
+            icon: ToolbarIcon::Validate,
+            action: ToolbarAction::ValidateJson,
+            tooltip: "Check this JSON document for syntax errors",
+            enabled: true,
+        },
+    ];
+    let left = match is_json_file {
+        true => {
+            let mut left = json_tools.to_vec();
+            left.push(ToolbarButton {
+                label: "Tree",
+                icon: ToolbarIcon::Tree,
+                action: ToolbarAction::OpenJsonTree,
+                tooltip: "Open this JSON file in the JSON Tree tab",
+                enabled: true,
+            });
+            left
+        }
+        false => json_tools.to_vec(),
+    };
+    Some(TabToolbar { left, views: None })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +391,63 @@ mod tests {
         // A directory literally named `x.py`-like extension on extension-less
         // paths: no extension at all means no Run item.
         assert!(python_editor_run_toolbar(Some(std::path::Path::new("Makefile"))).is_none());
+    }
+
+    #[test]
+    fn json_editor_toolbar_gates_on_path_or_sniffed_scratchpad() {
+        // File-backed `.json` (case-insensitive): Format, Minify, Validate
+        // plus Tree — no Views group, every tool enabled.
+        let file_backed =
+            json_editor_toolbar(Some(std::path::Path::new("data/config.JSON")), false)
+                .expect("file-backed toolbar");
+        assert!(!file_backed.is_empty());
+        assert!(file_backed.views().is_none(), "JSON has no Views group");
+        let left = file_backed.left_buttons();
+        assert_eq!(
+            left.iter().map(|b| b.action).collect::<Vec<_>>(),
+            [
+                ToolbarAction::FormatJson,
+                ToolbarAction::MinifyJson,
+                ToolbarAction::ValidateJson,
+                ToolbarAction::OpenJsonTree,
+            ]
+        );
+        for button in left {
+            assert!(button.enabled);
+            assert!(!button.tooltip.is_empty());
+        }
+        assert_eq!(left[3].action, ToolbarAction::OpenJsonTree);
+
+        // A non-JSON file never gets the toolbar, even if the content
+        // would sniff as JSON.
+        assert!(json_editor_toolbar(Some(std::path::Path::new("a.txt")), true).is_none());
+        // A `.json`-extension path with non-sniffing content still
+        // qualifies: the path is the truth for file-backed editors.
+        assert!(json_editor_toolbar(Some(std::path::Path::new("data.json")), false).is_some());
+        // Extension-less paths like `Makefile` and `.jsond`-style
+        // near-misses stay chrome-free.
+        assert!(json_editor_toolbar(Some(std::path::Path::new("Makefile")), false).is_none());
+        assert!(json_editor_toolbar(Some(std::path::Path::new("notes.jsonl")), false).is_none());
+
+        // Sniffed untitled scratchpad: Format/Minify/Validate only —
+        // Tree is omitted because there is no file for the tree tab.
+        let scratchpad = json_editor_toolbar(None, true).expect("scratchpad toolbar");
+        assert!(scratchpad.views().is_none());
+        assert_eq!(
+            scratchpad
+                .left_buttons()
+                .iter()
+                .map(|b| b.action)
+                .collect::<Vec<_>>(),
+            [
+                ToolbarAction::FormatJson,
+                ToolbarAction::MinifyJson,
+                ToolbarAction::ValidateJson,
+            ]
+        );
+        // A scratchpad whose content does not sniff as JSON stays
+        // chrome-free.
+        assert!(json_editor_toolbar(None, false).is_none());
     }
 
     #[test]

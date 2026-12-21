@@ -833,6 +833,10 @@ impl TabView {
                 Command::Viewer(ViewerCommand::Audio(AudioCommand::ToggleEdit))
             }
             ToolbarAction::RunPython => Command::RunPythonScript,
+            ToolbarAction::FormatJson => Command::FormatJson,
+            ToolbarAction::MinifyJson => Command::MinifyJson,
+            ToolbarAction::ValidateJson => Command::ValidateJson,
+            ToolbarAction::OpenJsonTree => Command::ShowJsonTree,
         }
     }
 }

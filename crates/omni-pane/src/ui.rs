@@ -491,7 +491,10 @@ impl Workspace {
                     .bg(cx.theme().muted)
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(div().flex_shrink_0().child(info.left))
+                    // Both sides shrink: a long selected filename truncates
+                    // instead of pushing the directory path to zero width,
+                    // while the path side keeps shrinking first so the
+                    // selection details win the space they need.
                     .child(div().min_w_0().truncate().child(info.right)),
             );
         }
@@ -1081,7 +1084,7 @@ impl Workspace {
                     // scratchpads gain it on Save As, `.pyi` stubs and plain
                     // editors stay chrome-free (issue #340).
                     if is_editor && !markdown_source {
-                        return omni_core::tab_toolbar::python_editor_run_toolbar(
+                        if let Some(toolbar) = omni_core::tab_toolbar::python_editor_run_toolbar(
                             path.map(|p| p.as_path()),
                         ) {
                             return Some(toolbar);
@@ -1099,6 +1102,9 @@ impl Workspace {
                                     .map(omni_core::buffers::json_content_sniffs),
                                 _ => None,
                             }) == Some(true);
+                        return omni_core::tab_toolbar::json_editor_toolbar(
+                            path.map(|p| p.as_path()),
+                            sniffs_json,
                         );
                     }
                     markdown_source
@@ -1128,8 +1134,13 @@ impl Workspace {
         };
         let icon = |semantic| match semantic {
             ToolbarIcon::Eye => Some(IconName::Eye),
-            // The bundled Lucide set has no pencil/play/table/save glyphs;
-            // those segments render label-only.
+            // JSON tool glyphs (#256) — the closest matches in the bundled
+            // Lucide set; unmapped segments (pencil/play/table/save) still
+            // render label-only.
+            ToolbarIcon::Format => Some(IconName::SortAscending),
+            ToolbarIcon::Minify => Some(IconName::Minimize),
+            ToolbarIcon::Validate => Some(IconName::CircleCheck),
+            ToolbarIcon::Tree => Some(IconName::Frame),
             _ => None,
         };
         let left: Vec<AnyElement> = toolbar
@@ -1156,7 +1167,7 @@ impl Workspace {
                     // pane degrades toward icon-only without clipping or
                     // wrapping; the tooltip always carries the full label.
                     .when_some(icon(button.icon), |d, i| {
-                        d.child(Icon::new(i).size(px(13.)))
+                        d.child(Icon::new(i).size(px(13.)).flex_shrink_0())
                     })
                     .child(button.label)
                     .when(button.enabled, |d| {
