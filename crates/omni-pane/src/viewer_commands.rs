@@ -53,7 +53,9 @@ pub(crate) enum PdfCommand {
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+/// `ZoomBy` carries a continuous pinch factor (issue #217), so this enum is
+/// not `Eq`.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum SheetCommand {
     CopySelection,
     MoveSelection(i32, i32),
@@ -63,14 +65,19 @@ pub(crate) enum SheetCommand {
     SaveEdits,
     ZoomIn,
     ZoomOut,
+    /// Continuous multiplicative pinch zoom from the current effective scale.
+    ZoomBy(f64),
     ZoomActual,
 }
 
-/// Word document viewer verbs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+/// Word document viewer verbs. `ZoomBy` carries a continuous pinch factor
+/// (issue #217), so this enum is not `Eq`.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum DocCommand {
     ZoomIn,
     ZoomOut,
+    /// Continuous multiplicative pinch zoom from the current effective scale.
+    ZoomBy(f64),
     ZoomActual,
 }
 

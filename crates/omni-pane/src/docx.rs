@@ -1047,6 +1047,11 @@ impl DocxView {
                 crate::viewer::step_doc_zoom(&mut self.zoom, false);
                 cx.notify();
             }
+            DocCommand::ZoomBy(factor) => {
+                if crate::viewer::apply_doc_pinch_zoom(&mut self.zoom, factor) {
+                    cx.notify();
+                }
+            }
             DocCommand::ZoomActual => {
                 self.zoom.set_actual_size();
                 cx.notify();
@@ -1165,6 +1170,16 @@ impl DocxView {
                     .to_owned(),
             ),
         ];
+        let scale = crate::viewer::doc_zoom_scale(&self.zoom);
+        let pct = (scale * 100.0).round() as i64;
+        rows.push((
+            "Zoom".into(),
+            if (scale - 1.0).abs() < 0.005 {
+                "100% (1:1)".into()
+            } else {
+                format!("{pct}%")
+            },
+        ));
         if let Some(doc) = &self.doc {
             if let Some(title) = &doc.title {
                 rows.push(("Title".into(), title.clone()));

@@ -543,6 +543,16 @@ impl SheetView {
                     .to_owned(),
             ),
         ];
+        let scale = crate::viewer::doc_zoom_scale(&self.zoom);
+        let pct = (scale * 100.0).round() as i64;
+        rows.push((
+            "Zoom".into(),
+            if (scale - 1.0).abs() < 0.005 {
+                "100% (1:1)".into()
+            } else {
+                format!("{pct}%")
+            },
+        ));
         if let Some(loaded) = &self.loaded {
             let names = &loaded.sheet_names;
             let listing = if names.len() <= MAX_SHEET_TABS_SHOWN {
@@ -629,6 +639,11 @@ impl SheetView {
             SheetCommand::ZoomOut => {
                 crate::viewer::step_doc_zoom(&mut self.zoom, false);
                 cx.notify();
+            }
+            SheetCommand::ZoomBy(factor) => {
+                if crate::viewer::apply_doc_pinch_zoom(&mut self.zoom, factor) {
+                    cx.notify();
+                }
             }
             SheetCommand::ZoomActual => {
                 self.zoom.set_actual_size();

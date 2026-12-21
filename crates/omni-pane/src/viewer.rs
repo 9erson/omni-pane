@@ -382,6 +382,19 @@ pub(crate) fn step_doc_zoom(zoom: &mut omni_core::ZoomState, zoom_in: bool) {
     zoom.set_scale(doc_zoom_scale(zoom));
 }
 
+/// Continuous pinch zoom for Spreadsheet/Word tabs (issue #217): multiply the
+/// current effective scale by `factor`, clamped to `DOC_ZOOM_MIN..=DOC_ZOOM_MAX`.
+/// Non-finite, non-positive, or negligible factors (|factor − 1| < 1e-4) are
+/// malformed deltas and return `false` without touching `zoom`.
+pub(crate) fn apply_doc_pinch_zoom(zoom: &mut omni_core::ZoomState, factor: f64) -> bool {
+    if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() < 1e-4 {
+        return false;
+    }
+    let next = (doc_zoom_scale(zoom) * factor).clamp(DOC_ZOOM_MIN, DOC_ZOOM_MAX);
+    zoom.set_scale(next);
+    true
+}
+
 pub(crate) fn apply_doc_scroll_zoom(
     zoom: &mut omni_core::ZoomState,
     event: &ScrollWheelEvent,
@@ -1133,6 +1146,39 @@ impl Render for ImageView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn pinch_zoom_multiplies_from_current_scale_and_clamps() {
+        // Multiplicative from the current effective scale.
+        let mut zoom = omni_core::ZoomState::default();
+        assert!(apply_doc_pinch_zoom(&mut zoom, 1.5));
+        assert!((doc_zoom_scale(&zoom) - 1.5).abs() < 1e-9);
+
+        // Continuous: 1.5 x 1.2 from 1.5 lands at 1.8, not a step value.
+        assert!(apply_doc_pinch_zoom(&mut zoom, 1.2));
+        assert!((doc_zoom_scale(&zoom) - 1.8).abs() < 1e-9);
+
+        // Clamped high: zooming in from 2.9 caps at 3.0 (300%).
+        assert!(apply_doc_pinch_zoom(&mut zoom, 10.0));
+        assert!((doc_zoom_scale(&zoom) - DOC_ZOOM_MAX).abs() < 1e-9);
+
+        // Clamped low: zooming out from 100% caps at 0.5 (50%).
+        let mut zoom = omni_core::ZoomState::default();
+        assert!(apply_doc_pinch_zoom(&mut zoom, 0.01));
+        assert!((doc_zoom_scale(&zoom) - DOC_ZOOM_MIN).abs() < 1e-9);
+    }
+
+    #[::core::prelude::v1::test]
+    fn pinch_zoom_ignores_malformed_deltas() {
+        for factor in [0.0, -1.5, f64::NAN, f64::INFINITY, 1.0, 1.0 + 1e-6] {
+            let mut zoom = omni_core::ZoomState::default();
+            assert!(
+                !apply_doc_pinch_zoom(&mut zoom, factor),
+                "factor {factor} must be ignored"
+            );
+            assert_eq!(zoom.scale, None, "zoom untouched by factor {factor}");
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn exif_orientation_transforms_dimensions_and_pixels() {
