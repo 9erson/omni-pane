@@ -28,6 +28,12 @@ pub enum FileEvent {
     Navigated(PathBuf),
     Terminal(PathBuf),
     Renamed(PathBuf, PathBuf),
+    /// A single item moved to Trash; the shell pushes the clickable
+    /// Undo toast. `undo_id` names the undo entry (0 = none).
+    Trashed {
+        name: String,
+        undo_id: u64,
+    },
     Error(String),
     Changed,
 }
@@ -98,7 +104,10 @@ pub struct Files {
     scroll: UniformListScrollHandle,
     icons: HashMap<PathBuf, Arc<Image>>,
     error: Option<String>,
-    undo: Vec<Undo>,
+    /// Undoable operations newest-last, each tagged with a unique id so
+    /// toast actions can undo a specific entry.
+    undo: Vec<(u64, Undo)>,
+    undo_next: u64,
     busy: bool,
     watcher: Option<notify::RecommendedWatcher>,
     watched: HashSet<PathBuf>,
@@ -114,6 +123,9 @@ pub struct Files {
     cache: Arc<std::sync::Mutex<ListingCache>>,
     /// In-memory bounded folder-size cache for directory-tab listings (#176).
     folder_sizes: Arc<std::sync::Mutex<FolderSizes>>,
+    /// Esc was pressed during an active file drag: the next drop is a no-op
+    /// with zero filesystem side effects (#295).
+    drag_cancelled: bool,
 }
 
 impl Files {
@@ -200,6 +212,7 @@ impl Files {
             icons: HashMap::new(),
             error: None,
             undo: vec![],
+            undo_next: 0,
             busy: false,
             watcher,
             watched: HashSet::new(),
@@ -209,6 +222,7 @@ impl Files {
             git_epoch: 0,
             cache: Arc::new(std::sync::Mutex::new(ListingCache::default())),
             folder_sizes: Arc::new(std::sync::Mutex::new(FolderSizes::default())),
+            drag_cancelled: false,
         };
         this.refresh(cx);
         this
@@ -224,8 +238,24 @@ impl Files {
     /// (busy guard, undo entry, `FileEvent::Changed`, refresh, selection clear).
     pub fn trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if let Some(op) = operations::resolve_trash(Some(&path)) {
-            self.run(op, false, cx);
+            self.run(op, None, cx);
         }
+    }
+    /// Undo the entry a Trash toast names (`undo_id`); a no-op when this
+    /// surface has no matching entry.
+    pub fn undo_by_id(&mut self, undo_id: u64, cx: &mut Context<Self>) {
+        let Some(pos) = self.undo.iter().position(|(id, _)| *id == undo_id) else {
+            return;
+        };
+        let op = match self.undo[pos].1.checked() {
+            Ok(op) => op,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.run(op, Some(undo_id), cx);
     }
     /// Rename `path` to `new_name` in its parent directory through the shared
     /// validation, collision check, and async no-clobber move funnel.
@@ -239,7 +269,7 @@ impl Files {
             rename::RenameValidation::Valid(valid) => {
                 let parent = path.parent().unwrap_or(&path);
                 match rename::check_collision(parent, &valid) {
-                    Ok(dest) => self.run(Operation::Move(path, dest), false, cx),
+                    Ok(dest) => self.run(Operation::Move(path, dest), None, cx),
                     Err(msg) => cx.emit(FileEvent::Error(msg)),
                 }
             }
@@ -466,7 +496,10 @@ impl Files {
         }
         self.refresh(cx)
     }
-    fn run(&mut self, op: Operation, undo: bool, cx: &mut Context<Self>) {
+    /// Run `op` asynchronously. `undo_id` names the undo entry to drop on
+    /// success (an explicit undo); `None` pushes the inverse as a new
+    /// undoable entry instead.
+    fn run(&mut self, op: Operation, undo_id: Option<u64>, cx: &mut Context<Self>) {
         if self.busy {
             self.error = Some("Another file operation is in progress".into());
             cx.notify();
@@ -490,10 +523,11 @@ impl Files {
                         }
                     }
                     Ok(inverse) => {
-                        if undo {
-                            this.undo.pop();
+                        if let Some(id) = undo_id {
+                            this.undo.retain(|(entry_id, _)| *entry_id != id);
                         } else if let Some(u) = inverse {
-                            this.undo.push(u)
+                            this.undo_next += 1;
+                            this.undo.push((this.undo_next, u));
                         }
                         match op {
                             Operation::Move(a, b) => {
@@ -543,6 +577,12 @@ impl Files {
                                         cache.invalidate(parent);
                                     }
                                 }
+                                let name = p
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let undo_id = this.undo.last().map(|(id, _)| *id).unwrap_or(0);
+                                cx.emit(FileEvent::Trashed { name, undo_id });
                                 this.selected = None
                             }
                         }
@@ -586,7 +626,7 @@ impl Files {
                 }
                 NewFile | NewFolder => self.run(
                     Operation::Create(child(&p, &value)?, cmd == NewFolder),
-                    false,
+                    None,
                     cx,
                 ),
                 Rename => {
@@ -606,7 +646,7 @@ impl Files {
                                     anyhow::bail!("{msg}");
                                 }
                             };
-                            self.run(Operation::Move(p.clone(), dest), false, cx);
+                            self.run(Operation::Move(p.clone(), dest), None, cx);
                         }
                     }
                 }
@@ -646,7 +686,7 @@ impl Files {
             } else {
                 Operation::Copy(p, to)
             },
-            false,
+            None,
             cx,
         )
     }

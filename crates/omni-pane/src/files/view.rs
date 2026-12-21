@@ -93,15 +93,16 @@ impl Files {
                 }
             }
             Duplicate => match duplicate(&p) {
-                Ok(to) => self.run(Operation::Copy(p, to), false, cx),
+                Ok(to) => self.run(Operation::Copy(p, to), None, cx),
                 Err(e) => self.error = Some(e.to_string()),
             },
             Undo => {
-                if let Some(u) = self.undo.last() {
-                    match u.checked() {
-                        Ok(op) => self.run(op, true, cx),
-                        Err(e) => self.error = Some(e.to_string()),
-                    }
+                let id = self.undo.last().map(|(id, _)| *id);
+                let checked = self.undo.last().map(|(_, u)| u.checked());
+                match checked {
+                    Some(Ok(op)) => self.run(op, id, cx),
+                    Some(Err(e)) => self.error = Some(e.to_string()),
+                    None => {}
                 }
             }
             Pin => {

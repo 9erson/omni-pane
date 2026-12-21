@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
 };
 pub use store::{Store, read_text, save_text};
-pub use ui_state::{Toast, ToastStack, ZenSidebar};
+pub use ui_state::{Toast, ToastAction, ToastStack, ZenSidebar};
 pub use viewer::{MediaState, ViewerKind, ZoomState};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1082,6 +1082,71 @@ mod toast_tests {
         stack.expire(2 * ToastStack::LIFETIME_MS);
         assert!(stack.toasts().is_empty());
         let _ = a;
+    }
+
+    #[test]
+    fn default_push_has_no_action_and_the_default_lifetime() {
+        let mut stack = ToastStack::default();
+        let id = stack.push("Copied", 0);
+        let toast = stack
+            .toasts()
+            .iter()
+            .find(|t| t.id == id)
+            .expect("pushed pill");
+        assert_eq!(toast.action_label, None);
+        assert_eq!(toast.action, None);
+        // Expired exactly at the default lifetime.
+        stack.expire(ToastStack::LIFETIME_MS);
+        assert!(stack.toasts().is_empty());
+    }
+
+    #[test]
+    fn action_pill_carries_label_payload_and_per_toast_lifetime() {
+        let mut stack = ToastStack::default();
+        let id = stack.push_with_action(
+            "Moved report.md to Trash",
+            Some("Undo"),
+            Some(ToastAction::Undo(7)),
+            ToastStack::TRASH_UNDO_LIFETIME_MS,
+            0,
+        );
+        let toast = stack
+            .toasts()
+            .iter()
+            .find(|t| t.id == id)
+            .expect("pushed pill");
+        assert_eq!(toast.text, "Moved report.md to Trash");
+        assert_eq!(toast.action_label.as_deref(), Some("Undo"));
+        assert_eq!(toast.action, Some(ToastAction::Undo(7)));
+        // Still live past the default lifetime, expires at its own.
+        stack.expire(ToastStack::LIFETIME_MS);
+        assert_eq!(
+            stack.toasts().iter().map(|t| t.id).collect::<Vec<_>>(),
+            [id]
+        );
+        stack.expire(ToastStack::TRASH_UNDO_LIFETIME_MS);
+        assert!(stack.toasts().is_empty());
+    }
+
+    #[test]
+    fn mixed_pills_expire_on_their_own_lifetimes() {
+        let mut stack = ToastStack::default();
+        let quick = stack.push("quick", 0);
+        let undo = stack.push_with_action(
+            "Moved a to Trash",
+            Some("Undo"),
+            Some(ToastAction::Undo(1)),
+            ToastStack::TRASH_UNDO_LIFETIME_MS,
+            0,
+        );
+        stack.expire(ToastStack::LIFETIME_MS);
+        assert_eq!(
+            stack.toasts().iter().map(|t| t.id).collect::<Vec<_>>(),
+            [undo]
+        );
+        stack.expire(ToastStack::TRASH_UNDO_LIFETIME_MS);
+        assert!(stack.toasts().is_empty());
+        let _ = quick;
     }
 
     #[test]

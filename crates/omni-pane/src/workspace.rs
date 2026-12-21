@@ -115,6 +115,19 @@ impl Workspace {
                         }
                     }
                 }
+                FileEvent::Trashed { name, undo_id } => {
+                    // Single-item Trash pushes the clickable Undo pill with
+                    // its own 6-second lifetime; no separate undo bar.
+                    if *undo_id != 0 {
+                        this.report_toast_action(
+                            format!("Moved {name} to Trash"),
+                            "Undo",
+                            omni_core::ToastAction::Undo(*undo_id),
+                            omni_core::ToastStack::TRASH_UNDO_LIFETIME_MS,
+                            cx,
+                        );
+                    }
+                }
                 FileEvent::Error(msg) => this.report_toast(msg.clone(), cx),
                 FileEvent::Changed => {}
             }
@@ -913,7 +926,33 @@ impl Workspace {
     /// lifetime timer.
     pub(super) fn report_toast(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.toasts.push(text, crate::epoch_ms());
-        let lifetime = Duration::from_millis(omni_core::ToastStack::LIFETIME_MS);
+        self.arm_toast_expiry(omni_core::ToastStack::LIFETIME_MS, cx);
+        cx.notify();
+    }
+
+    /// Push a toast carrying a clickable action (label + typed payload)
+    /// with its own lifetime.
+    pub(super) fn report_toast_action(
+        &mut self,
+        text: impl Into<String>,
+        action_label: &str,
+        action: omni_core::ToastAction,
+        lifetime_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.toasts.push_with_action(
+            text,
+            Some(action_label),
+            Some(action),
+            lifetime_ms,
+            crate::epoch_ms(),
+        );
+        self.arm_toast_expiry(lifetime_ms, cx);
+        cx.notify();
+    }
+
+    fn arm_toast_expiry(&self, lifetime_ms: u64, cx: &mut Context<Self>) {
+        let lifetime = Duration::from_millis(lifetime_ms);
         cx.spawn(async move |weak, cx| {
             Timer::after(lifetime).await;
             let _ = weak.update(cx, |this, cx| {
@@ -922,6 +961,28 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// A toast action button was clicked: dismiss the pill and run its
+    /// action. Undo dispatches to every Explorer surface — the one holding
+    /// the matching undo entry restores the item to its original location.
+    pub(super) fn run_toast_action(&mut self, toast_id: u64, cx: &mut Context<Self>) {
+        let action = self
+            .toasts
+            .toasts()
+            .iter()
+            .find(|toast| toast.id == toast_id)
+            .and_then(|toast| toast.action.clone());
+        self.toasts.dismiss(toast_id);
+        if let Some(omni_core::ToastAction::Undo(undo_id)) = action {
+            self.explorer
+                .update(cx, |files, cx| files.undo_by_id(undo_id, cx));
+            for view in self.views.values() {
+                if let Some(files) = view.as_directory() {
+                    files.update(cx, |files, cx| files.undo_by_id(undo_id, cx));
+                }
+            }
+        }
         cx.notify();
     }
 

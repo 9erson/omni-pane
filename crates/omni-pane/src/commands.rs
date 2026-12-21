@@ -467,21 +467,10 @@ impl Workspace {
                 let Some(path) = files.read(cx).selected().map(std::path::Path::to_owned) else {
                     return;
                 };
-                let name = crate::name(&path);
-                let title = format!("Are you sure you want to delete \"{name}\"?");
-                let body = "This will move the item to the Trash. You can restore it with Undo."
-                    .to_owned();
-                self.confirm(
-                    title,
-                    body,
-                    "Delete",
-                    "Cancel",
-                    move |_this, _w, cx| {
-                        files.update(cx, |files, cx| files.trash(path, cx));
-                    },
-                    w,
-                    cx,
-                );
+                // Single-item policy: move to Trash immediately, no modal;
+                // the Files surface emits `Trashed` and the shell pushes the
+                // clickable Undo pill.
+                files.update(cx, |files, cx| files.trash(path, cx));
             }
             Command::CopyPath | Command::CopyPosixPath => {
                 let posix = cmd == Command::CopyPosixPath;

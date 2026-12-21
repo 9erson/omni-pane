@@ -694,6 +694,30 @@ impl Workspace {
                     this.toasts.dismiss(id);
                     cx.notify();
                 }));
+            // Actionable pill (Trash undo): a button inside the pill; the
+            // button runs the action and dismisses, clicking elsewhere on
+            // the pill still just dismisses.
+            let pill = if let Some(label) = toast.action_label.clone() {
+                pill.child(
+                    div()
+                        .id(("toast-action", id))
+                        .ml_2()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_color(cx.theme().accent)
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.run_toast_action(id, cx);
+                        })),
+                )
+            } else {
+                pill
+            };
             if reduce_motion {
                 pill.into_any_element()
             } else {

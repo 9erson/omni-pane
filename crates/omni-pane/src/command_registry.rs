@@ -575,9 +575,14 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         audio(AudioCommand::GoToEnd),
         KEY_CTX_AUDIO_NON_INPUT,
     ),
-    // File explorer & directory tabs (2)
+    // File explorer & directory tabs (3)
     ("backspace", Command::DeleteFile, KEY_CTX_FILES_NON_INPUT),
     ("delete", Command::DeleteFile, KEY_CTX_FILES_NON_INPUT),
+    (
+        "cmd-backspace",
+        Command::DeleteFile,
+        KEY_CTX_FILES_NON_INPUT,
+    ),
 ];
 
 /// Zero-allocation MRU label lookup for a dispatched command.
