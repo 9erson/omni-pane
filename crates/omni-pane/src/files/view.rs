@@ -1092,7 +1092,19 @@ impl Files {
             self.roots.contains(&p.to_owned()),
             self.favorites.contains(p),
         );
-        let flags = ExplorerMenuFlags {
+        let descriptor = build_explorer_menu(
+            surface,
+            &target,
+            self.explorer_menu_flags(),
+            false,
+            &mut |action, hint| explorer_menu_hint(action, hint, w),
+        );
+        self.present_explorer_menu(descriptor, p, at, w, cx);
+    }
+
+    /// Live capability flags shared by the row and background menus (#310).
+    fn explorer_menu_flags(&self) -> ExplorerMenuFlags {
+        ExplorerMenuFlags {
             clipboard_occupied: CLIP.with_borrow(|c| c.is_some()),
             undo_available: !self.undo.is_empty(),
             // #307: Copy Name is live; enablement follows the selection.
@@ -1103,10 +1115,53 @@ impl Files {
             // its default external application through the external-open seam.
             open_with_available: true,
             ..Default::default()
+        }
+    }
+
+    /// The folder a background (empty-space) menu targets (#310): the
+    /// directory tab's current directory, else the sidebar's selected folder,
+    /// else the first workspace root, else home.
+    fn background_target(&self) -> PathBuf {
+        self.history
+            .current()
+            .map(Path::to_path_buf)
+            .or_else(|| self.selected.clone().filter(|p| p.is_dir()))
+            .or_else(|| self.roots.first().cloned())
+            .unwrap_or_else(home)
+    }
+
+    /// #310: present the unified canonical menu on an empty-space secondary
+    /// click. The same descriptor builder in background mode targets the
+    /// surface's folder, so only the background-applicable subset appears and
+    /// presentation is identical to the row menu.
+    fn open_background_menu(&mut self, at: Point<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.background_target();
+        let surface = if self.history.current().is_none() {
+            ExplorerSurface::Sidebar
+        } else {
+            ExplorerSurface::DirectoryTab
         };
-        let descriptor = build_explorer_menu(surface, &target, flags, &mut |action, hint| {
-            explorer_menu_hint(action, hint, w)
-        });
+        let target = ExplorerTarget::for_path(&dir, true, self.roots.contains(&dir), false);
+        let descriptor = build_explorer_menu(
+            surface,
+            &target,
+            self.explorer_menu_flags(),
+            true,
+            &mut |action, hint| explorer_menu_hint(action, hint, w),
+        );
+        self.present_explorer_menu(descriptor, &dir, at, w, cx);
+    }
+
+    /// Shared presentation for both menu variants (#306, #310): native
+    /// AppKit at the pointer on macOS, the guarded GPUI popup elsewhere.
+    fn present_explorer_menu(
+        &mut self,
+        descriptor: MenuDescriptor<ExplorerMenuAction>,
+        p: &Path,
+        at: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         #[cfg(target_os = "macos")]
         {
             let Some(ns_view) = crate::ui::native_window_view(w) else {
@@ -1671,8 +1726,38 @@ impl Render for Files {
         .track_scroll(self.scroll.clone())
         .flex_1()
         .min_h_0()
-        .w_full();
-        root = root
+        .w_full()
+        // #310: empty space in the file list presents the background menu.
+        // Row clicks stop propagation on mouse-down, so these handlers only
+        // ever fire on empty space.
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                w.focus(&this.focus);
+                this.open_background_menu(e.position, w, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                // #304: Control-left-click is a secondary click on macOS.
+                let pointer_mods = PointerModifiers {
+                    control: e.modifiers.control,
+                    shift: e.modifiers.shift,
+                    alt: e.modifiers.alt,
+                    platform: e.modifiers.platform,
+                };
+                if classify_secondary_click(PointerButton::Left, pointer_mods)
+                    == SecondaryClick::Yes
+                {
+                    w.focus(&this.focus);
+                    this.open_background_menu(e.position, w, cx);
+                    cx.stop_propagation();
+                }
+            }),
+        );
+        if dir_tab {
             .child(list)
             .when(self.busy, |s| s.child(div().px_2().child("Working…")));
         // #304: the Control-click row menu, anchored at the press point.
