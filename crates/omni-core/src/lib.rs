@@ -4,6 +4,7 @@ pub mod buffers;
 pub mod copy_path;
 pub mod csv;
 pub mod dir_history;
+pub mod dir_history_menu;
 pub mod json;
 pub mod languages;
 mod layout;
