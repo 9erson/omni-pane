@@ -74,6 +74,11 @@ pub(super) enum Command {
     /// with copy-style naming through the shared Files operation runner.
     /// Dispatched from shortcuts, palette and the Explorer row menu.
     Duplicate,
+    /// Unified Get Info (⌘I): open the window's Inspector if closed (never
+    /// toggle it closed) and bind its metadata display to the Explorer /
+    /// directory-tab selection through the ephemeral inspected-path
+    /// override, without opening the item as a tab (#309).
+    GetInfo,
     /// Unified Copy Path: copy the resolved target's raw path and raise a
     /// toast. Dispatched from shortcuts, palette and the Explorer menu.
     CopyPath,
@@ -686,6 +691,31 @@ impl Workspace {
                     return;
                 };
                 files.update(cx, |files, cx| files.duplicate(path, cx));
+            }
+            Command::GetInfo => {
+                // Mirrors Duplicate: a focused directory tab's Files view
+                // owns the command; otherwise the visible sidebar Explorer's
+                // selection (#309). The Inspector opens if closed and the
+                // ephemeral inspected-path override binds its metadata to
+                // the selection without opening a tab.
+                let target_files = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_directory())
+                    .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
+                    .cloned()
+                    .or_else(|| self.state.explorer().then(|| self.explorer.clone()));
+                let Some(files) = target_files else {
+                    return;
+                };
+                let Some(path) = files.read(cx).selected().map(std::path::Path::to_owned) else {
+                    return;
+                };
+                if !self.state.inspector() {
+                    self.state.set_inspector(true);
+                }
+                self.inspected = Some(path);
+                self.changed(cx);
             }
             Command::CopyPath | Command::CopyPosixPath => {
                 let posix = cmd == Command::CopyPosixPath;

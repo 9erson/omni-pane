@@ -126,6 +126,12 @@ struct Workspace {
     /// Per-window Inspector section collapse state (Preview, Transforms,
     /// Metadata). Defaults expanded; runtime-only, never persisted.
     inspector_sections: inspector::InspectorSections,
+    /// Ephemeral Get Info inspected-path override (#309): populated by
+    /// ⌘I / the Explorer menu's Get Info so the Inspector's metadata binds
+    /// to that item without opening a tab. Cleared when another tab
+    /// activates or the Explorer selection changes; runtime-only, never
+    /// persisted.
+    inspected: Option<std::path::PathBuf>,
     /// Balanced count of workspace-registered controlled popovers currently
     /// open. Ephemeral runtime-only state, never persisted; it feeds the
     /// shared browser-visibility predicate so GPU-rendered popovers are never

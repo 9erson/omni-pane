@@ -7,6 +7,7 @@
 use crate::command_registry::{CommandScope, PALETTE_COMMANDS, command_applies};
 use crate::commands::Command;
 use omni_core::{MediaState, Resource, Tab};
+use std::fs;
 use std::path::Path;
 
 /// Which collapsible Inspector section a header toggles.
@@ -48,6 +49,70 @@ impl InspectorSections {
         *slot = !*slot;
         *slot
     }
+}
+
+/// #309: GPUI-free Inspector target resolution. The ephemeral Get Info
+/// inspected-path override wins when set; once cleared, the Inspector
+/// falls back cleanly to the active tab's path.
+pub(crate) fn inspector_target<'a>(
+    inspected_override: Option<&'a Path>,
+    active_tab_path: Option<&'a Path>,
+) -> Option<&'a Path> {
+    inspected_override.or(active_tab_path)
+}
+
+/// Filesystem metadata rows for an Inspector bound to an arbitrary path
+/// via the Get Info override (#309). Pure std, no GPUI; missing paths
+/// still produce the identity rows so the section never goes blank.
+pub(crate) fn inspector_file_metadata(path: &Path) -> Vec<(String, String)> {
+    let meta = fs::metadata(path);
+    let mut rows = vec![
+        (
+            "Name".to_string(),
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+        ),
+        (
+            "Kind".to_string(),
+            if meta.as_ref().is_ok_and(|m| m.is_dir()) {
+                "Folder".to_string()
+            } else {
+                "File".to_string()
+            },
+        ),
+    ];
+    if let Some(len) = meta.as_ref().ok().filter(|m| m.is_file()).map(|m| m.len()) {
+        rows.push(("Size".to_string(), format!("{} bytes", len)));
+    }
+    rows.push(("Path".to_string(), path.display().to_string()));
+    if let Some(modified) = meta.as_ref().ok().and_then(|m| m.modified().ok()) {
+        let seconds = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as libc::time_t;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        let mut buf = [0u8; 64];
+        unsafe {
+            if !libc::localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
+                let len = libc::strftime(
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    c"%Y-%m-%d %H:%M".as_ptr(),
+                    tm.as_mut_ptr(),
+                );
+                if len > 0 {
+                    rows.push((
+                        "Modified".to_string(),
+                        std::str::from_utf8(&buf[..len as usize])
+                            .unwrap_or_default()
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -106,6 +171,20 @@ pub(crate) fn inspector_transforms(
                         | Command::FormatJson
                         | Command::MinifyJson
                         | Command::ValidateJson
+                )
+                || matches!(
+                    spec.command,
+                    Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                        crate::viewer_commands::ImageViewCommand::ConvertToPng
+                            | crate::viewer_commands::ImageViewCommand::ConvertToJpeg
+                            | crate::viewer_commands::ImageViewCommand::ConvertToWebP
+                            | crate::viewer_commands::ImageViewCommand::Resize50
+                            | crate::viewer_commands::ImageViewCommand::Resize25
+                            | crate::viewer_commands::ImageViewCommand::Compress
+                    )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
+                        crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng
+                            | crate::viewer_commands::PdfCommand::ExportAllPagesAsPng
+                    ))
                 )
         })
         .filter(|spec| {
@@ -367,5 +446,51 @@ mod tests {
         let rows = inspector_transforms(Some(&editor()), None, None, None);
         let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
         assert_eq!(labels, TEXT_TRANSFORMS);
+    }
+
+    /// #309: GPUI-free target resolution — the ephemeral Get Info override
+    /// wins; once cleared, resolution falls back cleanly to the active tab.
+    #[test]
+    fn target_resolution_prefers_the_override_over_the_active_tab() {
+        let o = Path::new("/tmp/selected.txt");
+        let a = Path::new("/tmp/active.md");
+        assert_eq!(inspector_target(Some(o), Some(a)), Some(o));
+        assert_eq!(inspector_target(Some(o), None), Some(o));
+    }
+
+    #[test]
+    fn target_resolution_falls_back_to_the_active_tab_once_cleared() {
+        let a = Path::new("/tmp/active.md");
+        assert_eq!(inspector_target(None, Some(a)), Some(a));
+        assert_eq!(inspector_target(None, None), None);
+    }
+
+    #[test]
+    fn file_metadata_rows_describe_the_bound_path() {
+        let dir = std::env::temp_dir().join(format!("omni-inspector-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("info.txt");
+        fs::write(&file, b"hello").unwrap();
+        let labels: Vec<_> = inspector_file_metadata(&file)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(labels, ["Name", "Kind", "Size", "Path", "Modified"]);
+        let rows = inspector_file_metadata(&file);
+        assert_eq!(rows[0].1, "info.txt");
+        assert_eq!(rows[1].1, "File");
+        assert_eq!(rows[2].1, "5 bytes");
+        assert!(rows[3].1.ends_with("info.txt"));
+        assert!(!rows[4].1.is_empty());
+        // Folders omit the Size row and report the Folder kind.
+        let rows = inspector_file_metadata(&dir);
+        assert_eq!(rows[1].1, "Folder");
+        assert!(!rows.iter().any(|(l, _)| l == "Size"));
+        // A missing path still yields identity rows (never blank).
+        let missing = dir.join("gone.txt");
+        let rows = inspector_file_metadata(&missing);
+        assert_eq!(rows[0].1, "gone.txt");
+        assert_eq!(rows[1].1, "File");
+        fs::remove_dir_all(&dir).ok();
     }
 }

@@ -34,6 +34,13 @@ impl Workspace {
         self.inspector_sections
     }
 
+    /// The ephemeral Get Info inspected-path override (#309), if set.
+    /// Runtime-only: populated by ⌘I / the Explorer menu's Get Info and
+    /// cleared on tab activation or a selection change elsewhere.
+    pub(super) fn inspected(&self) -> Option<&Path> {
+        self.inspected.as_deref()
+    }
+
     /// Toggle one Inspector section, returning the new expanded flag.
     pub(super) fn toggle_inspector_section(
         &mut self,
@@ -71,6 +78,7 @@ impl Workspace {
             toasts: Default::default(),
             inline_rename: None,
             inspector_sections: Default::default(),
+            inspected: None,
             open_popovers: Default::default(),
             pane_menu_popover: None,
         };
@@ -145,6 +153,9 @@ impl Workspace {
                     }
                 }
                 FileEvent::Error(msg) => this.report_toast(msg.clone(), cx),
+                // #309: a selection change anywhere drops the ephemeral
+                // Get Info override so the Inspector follows the context.
+                FileEvent::Selected => this.inspected = None,
                 FileEvent::Changed => {}
             }
             this.changed(cx);
@@ -399,6 +410,9 @@ impl Workspace {
     }
 
     fn activate_inner(&mut self, id: Id, implicit: bool, w: &mut Window, cx: &mut Context<Self>) {
+        // #309: activating another tab drops the ephemeral Get Info
+        // override so the Inspector falls back to the now-active tab.
+        self.inspected = None;
         if let Some(p) = self
             .state
             .layout()

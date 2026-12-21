@@ -813,6 +813,7 @@ impl Files {
             // #307: Copy Name is live; enablement follows the selection.
             copy_name_available: true,
             // #309: Get Info is live — it opens and binds the Inspector.
+            get_info_available: true,
             ..Default::default()
         };
         let descriptor = build_explorer_menu(surface, &target, flags, &mut |action, hint| {
@@ -965,7 +966,23 @@ impl Files {
             ExplorerMenuAction::Paste => self.command(Paste, p.to_owned(), w, cx),
             ExplorerMenuAction::TerminalHere => self.command(Terminal, p.to_owned(), w, cx),
             ExplorerMenuAction::Undo => self.command(Undo, p.to_owned(), w, cx),
-            | ExplorerMenuAction::GetInfo => {
+            ExplorerMenuAction::GetInfo => {
+                // #309: unified Get Info routes through the workspace
+                // dispatcher like Move to Trash: focus this surface, select
+                // the explicit target, then dispatch. The shell opens the
+                // Inspector if closed and binds the ephemeral
+                // inspected-path override.
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::GetInfo,
+                    }),
+                    cx,
+                );
+                cx.notify()
+            }
+            ExplorerMenuAction::OpenWith => {
                 // Visible disabled placeholder; the builder never enables
                 // these in this slice.
             }
@@ -1337,7 +1354,9 @@ fn explorer_menu_hint(
             display(true, true, "r").or_else(|| default.map(str::to_string))
         }
         ExplorerMenuAction::GetInfo => {
-            display(false, false, "i").or_else(|| default.map(str::to_string))
+            crate::commands::resolved_shortcut(WorkspaceCommand::GetInfo, w)
+                .or_else(|| display(true, false, "i"))
+                .or_else(|| default.map(str::to_string))
         }
         ExplorerMenuAction::Rename => {
             display(false, false, "f2").or_else(|| default.map(str::to_string))

@@ -375,6 +375,30 @@ mod tests {
     }
 
     #[test]
+    fn get_info_enables_only_with_the_capability_and_a_single_selection() {
+        let flags = ExplorerMenuFlags {
+            get_info_available: true,
+            ..Default::default()
+        };
+        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &target(), flags);
+        assert!(
+            d.items()
+                .find(|i| i.command == ExplorerMenuAction::GetInfo)
+                .unwrap()
+                .enabled
+        );
+        let mut multi = target();
+        multi.selection_count = 2;
+        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &multi, flags);
+        assert!(
+            !d.items()
+                .find(|i| i.command == ExplorerMenuAction::GetInfo)
+                .unwrap()
+                .enabled
+        );
+    }
+
+    #[test]
     fn primary_hints_match_the_canonical_labels() {
         let d = build_explorer_menu_default(
             ExplorerSurface::DirectoryTab,

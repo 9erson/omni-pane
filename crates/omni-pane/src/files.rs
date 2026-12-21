@@ -42,6 +42,10 @@ pub enum FileEvent {
         undo_id: u64,
     },
     Error(String),
+    /// The listing selection changed (row click or menu select). The shell
+    /// uses it to clear the ephemeral Get Info inspected-path override
+    /// (#309).
+    Selected,
     Changed,
 }
 impl EventEmitter<FileEvent> for Files {}
@@ -553,6 +557,7 @@ impl Files {
     pub fn select(&mut self, path: &Path, section: RowSection) {
         self.selected = Some(path.to_owned());
         self.selected_section = section;
+        cx.emit(FileEvent::Selected);
     }
 
     /// Collapse or expand the Favorites group header. Zero directory reads:

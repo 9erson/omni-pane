@@ -185,6 +185,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::Duplicate,
         CommandScope::ExplorerSelection,
     ),
+    spec(
+        "Get Info",
+        Command::GetInfo,
+        CommandScope::ExplorerSelection,
+    ),
     spec("Copy Path", Command::CopyPath, CommandScope::CopyPathTarget),
     spec(
         "Copy POSIX Path",
@@ -655,6 +660,9 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     // #294: ⌘D duplicates the selection through the unified dispatcher so it
     // can never shadow text-editor shortcuts (context-gated like Delete).
     ("cmd-d", Command::Duplicate, KEY_CTX_FILES_NON_INPUT),
+    // #309: Get Info (⌘I) mirrors ⌘D: Files && !Input so it never shadows
+    // text-editor shortcuts.
+    ("cmd-i", Command::GetInfo, KEY_CTX_FILES_NON_INPUT),
 ];
 
 /// Zero-allocation MRU label lookup for a dispatched command.
@@ -690,6 +698,7 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::Viewer(viewer) => viewer_context(viewer.kind()),
         Command::DeleteFile => Some(KEY_CTX_FILES),
         Command::Duplicate => Some(KEY_CTX_FILES),
+        Command::GetInfo => Some(KEY_CTX_FILES),
         _ => None,
     }
 }
@@ -915,6 +924,7 @@ mod tests {
         assert_eq!(label_context(&Command::Save), None);
         assert_eq!(label_context(&Command::DeleteFile), Some(KEY_CTX_FILES));
         assert_eq!(label_context(&Command::Duplicate), Some(KEY_CTX_FILES));
+        assert_eq!(label_context(&Command::GetInfo), Some(KEY_CTX_FILES));
 
         // No duplicate palette label within the same exact scope (including ViewerKind).
         let mut seen = HashSet::new();

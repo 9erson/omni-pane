@@ -515,15 +515,23 @@ impl Render for Workspace {
             self.render_layout(self.state.layout(), w, cx)
         };
         let current = self.state.current();
+        // #309: the ephemeral Get Info override binds the Inspector's
+        // metadata to the selected item instead of the active tab, without
+        // opening it as a tab. Runtime-only; never persisted.
+        let inspected = self.inspected.clone();
         let mut metadata = if self.state.inspector() {
-            self.views
-                .get(&current)
-                .map(|view| view.inspector_metadata(cx))
-                .unwrap_or_default()
+            if let Some(path) = inspected.as_deref() {
+                crate::inspector::inspector_file_metadata(path)
+            } else {
+                self.views
+                    .get(&current)
+                    .map(|view| view.inspector_metadata(cx))
+                    .unwrap_or_default()
+            }
         } else {
             Vec::new()
         };
-        if self.state.inspector() {
+        if self.state.inspector() && inspected.is_none() {
             match &self.state.tabs()[&current].resource {
                 Resource::Editor(id) if !self.views.get(&current).is_some_and(|v| v.is_large()) => {
                     let doc = &self.state.docs()[id];
@@ -709,13 +717,17 @@ impl Render for Workspace {
                         // guards the palette uses, so Inspector buttons and
                         // ⌘K always offer the same verbs for this tab.
                         let tab = self.state.tab(current_id);
+                        // #309: while a Get Info override binds the
+                        // Inspector, transform verbs (active-tab scoped)
+                        // hide; metadata-only display.
+                        let transforms_tab = if inspected.is_some() { None } else { tab };
                         let (sniffed_json_language, pathed_json_language) =
                             match tab.map(|t| &t.resource) {
                                 Some(Resource::Editor(doc)) => self.json_gate_languages(*doc),
                                 _ => (String::new(), String::new()),
                             };
                         let transforms = crate::inspector::inspector_transforms(
-                            tab,
+                            transforms_tab,
                             Some(sniffed_json_language.as_str()),
                             Some(pathed_json_language.as_str()),
                             active_path,

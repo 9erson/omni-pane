@@ -243,9 +243,10 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         Some(FilesCommand::Finder),
         true,
     ),
-    // Get Info is a visible disabled menu placeholder until its slice
-    // (#308+) lands; the binding is display-only.
-    es(false, false, false, "i", "Get Info", None, true),
+    // Get Info (⌘I) is dispatched through the workspace unified registry
+    // (cmd-i → GetInfo in the Files && !Input context, #309), mirroring
+    // ⌘D, so it can never shadow text-editor shortcuts; no files command.
+    es(true, false, false, "i", "Get Info", None, true),
     es(
         true,
         false,
