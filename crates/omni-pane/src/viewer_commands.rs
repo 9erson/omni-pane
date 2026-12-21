@@ -58,6 +58,10 @@ pub(crate) enum PdfCommand {
     /// draft value and return focus to the PDF surface. Bound to Esc while an
     /// edit input is focused.
     CancelHudEdit,
+    /// Copy the drag text selection (#349) to the clipboard in reading order
+    /// (issue #350). Silent no-op with no selection; mirrors the spreadsheet's
+    /// copy path.
+    CopySelection,
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.

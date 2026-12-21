@@ -1,11 +1,11 @@
 use super::{Command, large_file, name};
 use futures::channel::oneshot;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable,
-    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Point, Render, RenderImage, ScrollStrategy, ScrollWheelEvent, SharedString,
-    Task, Timer, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div,
-    ease_out_quint, img, point, prelude::*, px, uniform_list,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollStrategy, ScrollWheelEvent,
+    SharedString, Task, Timer, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window,
+    div, ease_out_quint, img, point, prelude::*, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
@@ -1500,6 +1500,7 @@ impl PdfView {
                 }
             }
             PdfCommand::CancelHudEdit => self.cancel_hud_edit(window, cx),
+            PdfCommand::CopySelection => self.copy_selection(cx),
             PdfCommand::OpenInPreview => {
                 if self.probed && self.error.is_none() {
                     open_in_preview(&self.path);
@@ -2103,6 +2104,27 @@ impl PdfView {
     /// Cached text layout for a page, if its text layer has been extracted.
     fn selection_layout(&mut self, page: u32) -> Option<&omni_core::pdf_selection::PageTextLayout> {
         self.text_cache.get((page, 0))
+    }
+
+    /// Copy the drag text selection to the clipboard in reading order
+    /// (issue #350). A missing selection, missing text layout, or empty
+    /// selection string is a silent no-op; a successful copy shows no toast
+    /// (the paste is the verification), mirroring the spreadsheet copy path.
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.selection_page else {
+            return;
+        };
+        let Some(selection) = self.selection_model.selection() else {
+            return;
+        };
+        let Some(layout) = self.selection_layout(page) else {
+            return;
+        };
+        let text = omni_core::pdf_selection::selection_text(layout, selection);
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     /// Map a window position to the page row it lands on and the
@@ -2740,6 +2762,13 @@ impl Render for PdfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.workspace_run.clone();
         let path_for_menu = self.path.clone();
+        // #350: the context-menu Copy entry appears only while a drag text
+        // selection exists (dynamic-entry precedent from the Files menu).
+        let has_selection = self.selection_page.is_some()
+            && self
+                .selection_model
+                .selection()
+                .is_some_and(|s| s.end > s.start);
         let context_menu =
             move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
                 use crate::viewer_commands::{PdfCommand, ViewerCommand};
@@ -2777,6 +2806,21 @@ impl Render for PdfView {
                     );
                 }
                 let run_open = run_cb.clone();
+                if has_selection {
+                    let run_copy = run_cb.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(super::commands::shortcut_label(
+                            "Copy",
+                            pdf(PdfCommand::CopySelection),
+                            w,
+                        ))
+                        .on_click(move |_, w, cx| {
+                            if let Some(run) = &run_copy {
+                                run(pdf(PdfCommand::CopySelection), w, cx);
+                            }
+                        }),
+                    );
+                }
                 menu = menu
                     .separator()
                     .item(

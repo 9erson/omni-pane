@@ -345,6 +345,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec(
         "Copy Selection",
+        pdf(PdfCommand::CopySelection),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Copy Selection",
         sheet(SheetCommand::CopySelection),
         CommandScope::Viewer(ViewerKind::Sheet),
     ),
@@ -529,7 +534,14 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("down", img(ImageViewCommand::PanDown), KEY_CTX_IMAGE),
     ("left", img(ImageViewCommand::PanLeft), KEY_CTX_IMAGE),
     ("right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
-    // PDF viewer (23)
+    // PDF viewer (24)
+    // #350: ⌘C copies the drag text selection; the non-input context keeps
+    // HUD input fields' own ⌘C (their text copy) untouched.
+    (
+        "cmd-c",
+        pdf(PdfCommand::CopySelection),
+        KEY_CTX_PDF_NON_INPUT,
+    ),
     (
         "pageup",
         pdf(PdfCommand::PreviousPage),
@@ -1024,6 +1036,65 @@ mod tests {
                 "{key} inside inline Input must not trigger DeleteFile"
             );
         }
+    }
+
+    #[test]
+    fn pdf_copy_selection_binds_cmd_c_only_outside_inputs() {
+        // #350: ⌘C in the PDF non-input context resolves CopySelection; HUD
+        // input fields (PdfHudEdit) keep their own ⌘C.
+        let mut keymap = gpui::Keymap::default();
+        for &(key, command, ctx) in CONTEXT_BINDINGS {
+            if ctx == KEY_CTX_PDF_NON_INPUT {
+                keymap.add_bindings([gpui::KeyBinding::new(
+                    key,
+                    crate::commands::Run { command },
+                    Some(ctx),
+                )]);
+            }
+        }
+        let pdf_ctx = [KeyContext::parse(KEY_CTX_PDF).expect("pdf ctx")];
+        let input_ctx = [
+            KeyContext::parse(KEY_CTX_PDF).expect("pdf ctx"),
+            // gpui-component inputs carry the generic "Input" context that
+            // the non-input binding expression excludes.
+            KeyContext::parse("Input").expect("input ctx"),
+        ];
+        let stroke = [gpui::Keystroke::parse("cmd-c").expect("stroke")];
+        let matched = keymap.bindings_for_input(&stroke, &pdf_ctx).0;
+        assert_eq!(
+            matched
+                .first()
+                .and_then(|b| b.action().as_any().downcast_ref::<crate::commands::Run>())
+                .map(|r| r.command),
+            Some(pdf(PdfCommand::CopySelection)),
+            "cmd-c in PdfViewer && !Input must resolve CopySelection"
+        );
+        assert!(
+            keymap.bindings_for_input(&stroke, &input_ctx).0.is_empty(),
+            "cmd-c inside a HUD edit input must not trigger CopySelection"
+        );
+        // Palette registration under the PDF viewer scope.
+        let pdf_tab = Tab {
+            resource: Resource::Media {
+                path: Path::new("/tmp/a.pdf").to_path_buf(),
+                state: MediaState::for_kind(ViewerKind::Pdf),
+            },
+            pinned: false,
+            preview: false,
+        };
+        assert!(command_applies(
+            Some(&pdf_tab),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &pdf(PdfCommand::CopySelection)
+        ));
+        assert_eq!(
+            palette_label(&pdf(PdfCommand::CopySelection)),
+            Some("Copy Selection")
+        );
     }
 
     #[test]
