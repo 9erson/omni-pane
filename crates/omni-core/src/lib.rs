@@ -9,6 +9,7 @@ pub mod markdown;
 pub mod observability;
 pub mod python_completions;
 pub mod python_indent;
+pub mod python_run;
 pub mod settings;
 pub mod sheet_edit;
 pub mod store;
