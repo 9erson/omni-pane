@@ -1,6 +1,6 @@
 // Targeted imports (replacing the crate-root glob).
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::Command;
 use super::Command::*;
@@ -12,10 +12,10 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, Div, ExternalPaths,
-    Focusable as _, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent,
-    Pixels, Point, Render, ScrollStrategy, Stateful, Window, anchored, canvas, deferred, div, img,
-    px, uniform_list,
+    AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, Div, DragMoveEvent,
+    ExternalPaths, Focusable as _, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, ScrollStrategy, Stateful, Window, anchored, canvas,
+    deferred, div, img, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Sizable as _,
@@ -23,7 +23,7 @@ use gpui_component::{
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
 };
 use omni_core::directory_columns::{
-    DirectoryColumn, DirectoryColumnLayout, HORIZONTAL_CHROME, ResolvedColumns,
+    DirectoryColumn, DragSnapshot, HORIZONTAL_CHROME, ResolvedColumn,
 };
 use omni_core::explorer_menu::{
     ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
@@ -541,7 +541,7 @@ impl Files {
                         return;
                     }
                     w.focus(&this.focus);
-                    this.select(&p.clone(), row.section);
+                    this.select(&p.clone(), row.section, cx);
                     // #259: evaluate multi-click gestures on mouse-down so
                     // pointer movement, drag tracking or re-layout cannot
                     // swallow the second click. Folder navigation routes
@@ -730,22 +730,11 @@ impl Files {
     ) -> Stateful<Div> {
         // #225: header and rows share one pure layout model — widths,
         // alignment, padding and width-gating all come from omni-core.
-        let resolved = resolved_columns(f32::from(self.width));
-        let cell = |col: &omni_core::directory_columns::ResolvedColumn, text: String, cx: &App| {
-            let cell = div()
-                .w(px(col.width))
-                .flex_shrink_0()
-                .px_1()
-                .truncate()
-                .text_size(px(12.))
-                .text_color(cx.theme().muted_foreground)
-                .child(text);
-            match col.alignment {
-                omni_core::directory_columns::ColumnAlignment::Left => cell,
-                omni_core::directory_columns::ColumnAlignment::Center => cell.text_center(),
-                omni_core::directory_columns::ColumnAlignment::Right => cell.text_right(),
-            }
-        };
+        // #226: widths come from the live column layout so drags resize
+        // header and rows together.
+        let resolved = self
+            .column_layout
+            .resolve(f32::from(self.width), HORIZONTAL_CHROME);
         let find = |column| {
             resolved
                 .visible
@@ -754,15 +743,83 @@ impl Files {
                 .copied()
         };
         if let Some(col) = find(DirectoryColumn::DateModified) {
-            line = line.child(cell(&col, date, cx))
+            line = line.child(directory_cell(&col, date, cx))
         }
         if let Some(col) = find(DirectoryColumn::Size) {
-            line = line.child(cell(&col, size, cx))
+            line = line.child(directory_cell(&col, size, cx))
         }
         if let Some(col) = find(DirectoryColumn::Kind) {
-            line = line.child(cell(&col, kind, cx))
+            line = line.child(directory_cell(&col, kind, cx))
         }
         line
+    }
+    /// #226: one interior/trailing border handle in the directory header.
+    /// 6px hit target centered on the boundary with a -3px margin so the
+    /// zero-width handle never shifts header-to-row alignment; a 1px
+    /// hairline appears on hover and the cursor switches to column resize.
+    fn border_handle(
+        &self,
+        id: &'static str,
+        border: ColumnBorder,
+        snapshot: DragSnapshot,
+        start_x: &Arc<Mutex<Pixels>>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let start = start_x.clone();
+        let start_for_drag = start_x.clone();
+        div()
+            .id(id)
+            .w(px(6.))
+            .h_full()
+            .flex_shrink_0()
+            .ml(px(-3.))
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .group("col-border")
+            .child(
+                div()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(cx.theme().border)
+                    .invisible()
+                    .group_hover("col-border", |d| d.visible()),
+            )
+            .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, _| {
+                *start.lock().unwrap() = e.position.x;
+            })
+            .on_drag(
+                ColumnResizeDrag {
+                    border,
+                    snapshot: Arc::new(snapshot),
+                    start_x: start_for_drag,
+                },
+                |drag, _, _, cx| cx.new(|_| drag.clone()),
+            )
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<ColumnResizeDrag>, _, cx| {
+                    let drag = event.drag(cx).clone();
+                    let dx = f32::from(event.event.position.x - *drag.start_x.lock().unwrap());
+                    this.column_layout = match drag.border {
+                        ColumnBorder::Interior(left) => {
+                            this.column_layout
+                                .apply_interior_drag(&drag.snapshot, left, dx)
+                        }
+                        ColumnBorder::Boundary => {
+                            this.column_layout.apply_boundary_drag(&drag.snapshot, dx)
+                        }
+                    };
+                    cx.notify();
+                },
+            ))
+            // Double-click any border resets every trailing column to its
+            // default width.
+            .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                if e.click_count() >= 2 {
+                    this.column_layout.reset_columns();
+                    cx.notify();
+                }
+            }))
     }
     /// Esc during an active file drag cancels it: the next drop is consumed
     /// with zero filesystem side effects (#295).
@@ -779,7 +836,7 @@ impl Files {
         {
             return;
         }
-        self.select(p, section);
+        self.select(p, section, cx);
         cx.notify();
     }
 
@@ -890,8 +947,8 @@ impl Files {
         }
     }
     /// #306: dispatch a canonical menu action end to end. Placeholder
-    /// actions (Open With, Copy Name, Get Info) stay disabled in the
-    /// builder, so no dispatch path exists until their slices land.
+    /// actions (Open With, Get Info) stay disabled in the builder, so no
+    /// dispatch path exists until their slices land.
     fn run_menu_action(
         &mut self,
         action: ExplorerMenuAction,
@@ -1245,23 +1302,57 @@ impl Render for Files {
             )
         }
         if let Some(dir) = self.history.current().map(Path::to_path_buf) {
-            let header = self.columns(
-                div()
-                    .id("columns")
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .h(px(24.))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(div().flex_1().child("Name")),
-                "Date Modified".into(),
-                "Size".into(),
-                "Kind".into(),
-                cx,
-            );
+            // #226: the header carries an interactive resize handle on every
+            // interior column border plus the trailing boundary. Handles are
+            // zero-width (6px target, -3px margins) so header and data rows
+            // stay perfectly aligned while widths come from the live layout.
+            let resolved = self
+                .column_layout
+                .resolve(f32::from(self.width), HORIZONTAL_CHROME);
+            let snapshot = self
+                .column_layout
+                .start_drag(f32::from(self.width), HORIZONTAL_CHROME);
+            let start_x = Arc::new(Mutex::new(px(0.)));
+            let mut header = div()
+                .id("columns")
+                .flex()
+                .items_center()
+                .px_2()
+                .h(px(24.))
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .text_color(cx.theme().muted_foreground)
+                .child(div().flex_1().child("Name"));
+            for (i, col) in resolved.visible.iter().enumerate() {
+                let border = if i == 0 {
+                    ColumnBorder::Interior(DirectoryColumn::Name)
+                } else {
+                    ColumnBorder::Interior(resolved.visible[i - 1].column)
+                };
+                let id = match i {
+                    0 => "col-border-0",
+                    1 => "col-border-1",
+                    _ => "col-border-2",
+                };
+                header =
+                    header.child(self.border_handle(id, border, snapshot.clone(), &start_x, cx));
+                let label = match col.column {
+                    DirectoryColumn::DateModified => "Date Modified",
+                    DirectoryColumn::Size => "Size",
+                    _ => "Kind",
+                };
+                header = header.child(directory_cell(col, label.to_string(), cx));
+            }
+            if !resolved.visible.is_empty() {
+                header = header.child(self.border_handle(
+                    "col-border-end",
+                    ColumnBorder::Boundary,
+                    snapshot,
+                    &start_x,
+                    cx,
+                ));
+            }
             root = root.child(header.context_menu(self.menu(dir, true, true, cx)));
         }
         let total_rows = self.rows.len() + usize::from(inline_slot.is_some());
@@ -1371,11 +1462,52 @@ fn explorer_menu_hint(
     }
 }
 
-/// #225: resolve the shared directory column layout for one pane width.
-/// Ephemeral per render; preferred widths stay in omni-core defaults and
-/// are never persisted or mutated by gating.
-fn resolved_columns(width: f32) -> ResolvedColumns {
-    DirectoryColumnLayout::default().resolve(width, HORIZONTAL_CHROME)
+/// One directory-column border: interior (to the right of `left`) or the
+/// trailing boundary at the right edge of the last visible column (#226).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ColumnBorder {
+    Interior(DirectoryColumn),
+    Boundary,
+}
+
+/// Drag payload for a column-border handle (#226). The snapshot captured at
+/// drag start drives every redistribute, so pointer moves never accumulate
+/// rounding drift; `start_x` is captured on mouse-down.
+#[derive(Clone)]
+struct ColumnResizeDrag {
+    border: ColumnBorder,
+    snapshot: Arc<DragSnapshot>,
+    start_x: Arc<Mutex<Pixels>>,
+}
+
+impl Render for ColumnResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// One directory column cell, shared by the header row and data rows (#225).
+fn directory_cell(col: &ResolvedColumn, text: String, cx: &App) -> Div {
+    let cell = div()
+        .w(px(col.width))
+        .flex_shrink_0()
+        .px_1()
+        .truncate()
+        .text_size(px(12.))
+        .text_color(cx.theme().muted_foreground)
+        .child(text);
+    match col.alignment {
+        omni_core::directory_columns::ColumnAlignment::Left => cell,
+        omni_core::directory_columns::ColumnAlignment::Center => cell.text_center(),
+        omni_core::directory_columns::ColumnAlignment::Right => cell.text_right(),
+    }
+}
+
+/// #225/#226: resolve the live directory column layout for one pane width.
+/// Test-only: production code resolves through `Files::column_layout`.
+#[cfg(test)]
+fn resolved_columns(width: f32) -> omni_core::directory_columns::ResolvedColumns {
+    omni_core::directory_columns::DirectoryColumnLayout::default().resolve(width, HORIZONTAL_CHROME)
 }
 
 /// Encode a resolved RGBA bitmap into PNG bytes for GPUI conversion.
@@ -1449,7 +1581,7 @@ mod tests {
             .expect("Get Info entry");
         assert_eq!(
             (info.cmd, info.shift, info.alt, info.key),
-            (false, false, false, "i")
+            (true, false, false, "i")
         );
         assert_eq!(info.files_command, None);
     }

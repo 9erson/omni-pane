@@ -155,6 +155,134 @@ impl DirectoryColumnLayout {
     }
 }
 
+impl DirectoryColumnLayout {
+    /// Capture a drag-start snapshot of the current resolved layout.
+    ///
+    /// Every drag event thereafter computes its redistribution from this
+    /// snapshot rather than the live layout, so repeated pointer moves
+    /// never accumulate rounding drift (#226).
+    pub fn start_drag(&self, available_width: f32, chrome: f32) -> DragSnapshot {
+        let resolved = self.resolve(available_width, chrome);
+        DragSnapshot {
+            usable_width: (available_width - chrome).max(0.0),
+            name_width: resolved.name_width,
+            trailing: resolved
+                .visible
+                .iter()
+                .map(|c| (c.column, c.width))
+                .collect(),
+        }
+    }
+
+    /// Redistribute across the border to the right of `left` for a total
+    /// drag of `dx` pixels from the snapshot (positive drags right).
+    ///
+    /// Interior border between Name and the first visible trailing column:
+    /// the trailing column absorbs `-dx` clamped to its bounds, Name taking
+    /// the remainder; the Name floor bounds how far the border may move
+    /// left. Interior border between two trailing columns: each absorbs its
+    /// share clamped to its own bounds.
+    pub fn apply_interior_drag(
+        &self,
+        snap: &DragSnapshot,
+        left: DirectoryColumn,
+        dx: f32,
+    ) -> DirectoryColumnLayout {
+        let mut next = *self;
+        if left == DirectoryColumn::Name {
+            let Some(&(right, right_snap)) = snap.trailing.first() else {
+                return next;
+            };
+            let (min, max) = trailing_bounds(right);
+            // Name never drops below its floor: the trailing column cannot
+            // grow past what leaves Name at NAME_MIN_WIDTH.
+            let others: f32 = snap.trailing[1..].iter().map(|(_, w)| w).sum();
+            let floor_cap = snap.usable_width - NAME_MIN_WIDTH - others;
+            next.set_trailing(right, clamp(right_snap - dx, min, max.min(floor_cap)));
+            return next;
+        }
+        let Some(index) = snap.trailing.iter().position(|(c, _)| *c == left) else {
+            return next;
+        };
+        let Some(&(right, right_snap)) = snap.trailing.get(index + 1) else {
+            return next;
+        };
+        let (left_col, left_snap) = snap.trailing[index];
+        let (left_min, left_max) = trailing_bounds(left_col);
+        let (right_min, right_max) = trailing_bounds(right);
+        // The right column absorbs first, up to its own bounds; the left
+        // column takes exactly what the right one releases, clamped to its
+        // own bounds.
+        let right_new = clamp(right_snap - dx, right_min, right_max);
+        next.set_trailing(right, right_new);
+        next.set_trailing(
+            left_col,
+            clamp(left_snap + (right_snap - right_new), left_min, left_max),
+        );
+        next
+    }
+
+    /// Redistribute across the trailing boundary (the right edge of the
+    /// last visible trailing column) for a total drag of `dx` pixels from
+    /// the snapshot (positive drags right).
+    ///
+    /// The last column absorbs `dx` to its min/max and the remainder spills
+    /// into Name as the flexible remainder, with Name never dropping below
+    /// [`NAME_MIN_WIDTH`].
+    pub fn apply_boundary_drag(&self, snap: &DragSnapshot, dx: f32) -> DirectoryColumnLayout {
+        let mut next = *self;
+        let Some(&(last, last_snap)) = snap.trailing.last() else {
+            return next;
+        };
+        let (min, max) = trailing_bounds(last);
+        let others: f32 = snap.trailing[..snap.trailing.len() - 1]
+            .iter()
+            .map(|(_, w)| w)
+            .sum();
+        // Name keeps its floor: the last column cannot grow past what
+        // leaves Name at NAME_MIN_WIDTH.
+        let floor_cap = snap.usable_width - NAME_MIN_WIDTH - others;
+        next.set_trailing(last, clamp(last_snap + dx, min, max.min(floor_cap)));
+        next
+    }
+
+    /// Reset every trailing column to its default width.
+    pub fn reset_columns(&mut self) {
+        *self = Self::default();
+    }
+
+    fn set_trailing(&mut self, column: DirectoryColumn, width: f32) {
+        match column {
+            DirectoryColumn::Name => {}
+            DirectoryColumn::DateModified => self.set_date_modified(width),
+            DirectoryColumn::Size => self.set_size(width),
+            DirectoryColumn::Kind => self.set_kind(width),
+        }
+    }
+}
+
+fn trailing_bounds(column: DirectoryColumn) -> (f32, f32) {
+    match column {
+        DirectoryColumn::DateModified => (DATE_MODIFIED_MIN, DATE_MODIFIED_MAX),
+        DirectoryColumn::Size => (SIZE_MIN, SIZE_MAX),
+        DirectoryColumn::Kind => (KIND_MIN, KIND_MAX),
+        DirectoryColumn::Name => (NAME_MIN_WIDTH, f32::MAX),
+    }
+}
+
+/// Drag-start snapshot of a resolved layout (#226). All drag transitions
+/// redistribute from this snapshot so total `dx` maps directly to widths
+/// with no cumulative rounding drift. Runtime only — never persisted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DragSnapshot {
+    /// Usable width (available pane width minus chrome) at drag start.
+    pub usable_width: f32,
+    /// Resolved Name width at drag start.
+    pub name_width: f32,
+    /// Visible trailing columns in display order with snapshot widths.
+    pub trailing: Vec<(DirectoryColumn, f32)>,
+}
+
 /// A trailing column as resolved for one render pass.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedColumn {
@@ -305,6 +433,182 @@ mod tests {
         // Custom widths survived the narrow pass.
         assert_eq!(layout.preferred(DirectoryColumn::Size), 120.0);
         assert_eq!(layout.preferred(DirectoryColumn::Kind), 150.0);
+    }
+
+    // #226: drag transitions. All computations come from a drag-start
+    // snapshot, so repeated events never accumulate rounding drift.
+
+    #[test]
+    fn interior_drag_at_name_border_shrinks_right_column_and_widens_name() {
+        let layout = DirectoryColumnLayout::default();
+        // 4-column layout: Name 364, Date 148, Size 88, Kind 84.
+        let snap = layout.start_drag(700.0, CHROME);
+        assert_eq!(snap.name_width, 364.0);
+        // Drag the (Name, Date Modified) border right by 20: Date shrinks,
+        // Name widens as the remainder.
+        let next = layout.apply_interior_drag(&snap, DirectoryColumn::Name, 20.0);
+        assert_eq!(next.preferred(DirectoryColumn::DateModified), 128.0);
+        let resolved = next.resolve(700.0, CHROME);
+        assert_eq!(resolved.name_width, 384.0);
+    }
+
+    #[test]
+    fn interior_drag_at_name_border_clamps_right_column_to_its_min() {
+        let layout = DirectoryColumnLayout::default();
+        let snap = layout.start_drag(700.0, CHROME);
+        // Drag right far past Date Modified's 100px min: it clamps and the
+        // rest of the drag spills into Name.
+        let next = layout.apply_interior_drag(&snap, DirectoryColumn::Name, 200.0);
+        assert_eq!(next.preferred(DirectoryColumn::DateModified), 100.0);
+        let resolved = next.resolve(700.0, CHROME);
+        assert_eq!(resolved.name_width, 412.0);
+    }
+
+    #[test]
+    fn interior_drag_at_name_border_bounded_so_name_never_drops_below_floor() {
+        let layout = DirectoryColumnLayout::default();
+        let snap = layout.start_drag(700.0, CHROME);
+        // Name starts at 364; dragging left past Date Modified's 260 max
+        // clamps there, leaving Name above its floor.
+        let next = layout.apply_interior_drag(&snap, DirectoryColumn::Name, -300.0);
+        assert_eq!(next.preferred(DirectoryColumn::DateModified), 260.0);
+        let resolved = next.resolve(700.0, CHROME);
+        assert_eq!(resolved.name_width, 252.0);
+        // A bounded drag inside both bounds.
+        let next = layout.apply_interior_drag(&snap, DirectoryColumn::Name, -100.0);
+        assert_eq!(next.preferred(DirectoryColumn::DateModified), 248.0);
+        assert_eq!(next.resolve(700.0, CHROME).name_width, 264.0);
+    }
+
+    #[test]
+    fn interior_drag_between_trailing_columns_clamps_each_to_bounds() {
+        let layout = DirectoryColumnLayout::default();
+        let snap = layout.start_drag(700.0, CHROME);
+        // (Date Modified, Size) border right by 30: Size shrinks but clamps
+        // at 64, so only the 24 it releases land on Date.
+        let next = layout.apply_interior_drag(&snap, DirectoryColumn::DateModified, 30.0);
+        assert_eq!(next.preferred(DirectoryColumn::Size), 64.0);
+        assert_eq!(next.preferred(DirectoryColumn::DateModified), 172.0);
+        // Still bounded: the same snapshot gives the same result.
+        let next = layout.apply_interior_drag(&snap, DirectoryColumn::DateModified, 40.0);
+        assert_eq!(next.preferred(DirectoryColumn::Size), 64.0);
+        assert_eq!(next.preferred(DirectoryColumn::DateModified), 172.0);
+        // An unclamped drag inside both bounds moves both columns fully.
+        let next = layout.apply_interior_drag(&snap, DirectoryColumn::DateModified, 10.0);
+        assert_eq!(next.preferred(DirectoryColumn::Size), 78.0);
+        assert_eq!(next.preferred(DirectoryColumn::DateModified), 158.0);
+        // Dragging left grows Size to its 180 max, shrinking Date (clamped
+        // to its own 100 min).
+        let next = layout.apply_interior_drag(&snap, DirectoryColumn::DateModified, -100.0);
+        assert_eq!(next.preferred(DirectoryColumn::Size), 180.0);
+        assert_eq!(next.preferred(DirectoryColumn::DateModified), 100.0);
+        // (Size, Kind) border works the same way.
+        let next = layout.apply_interior_drag(&snap, DirectoryColumn::Size, 20.0);
+        assert_eq!(next.preferred(DirectoryColumn::Size), 108.0);
+        assert_eq!(next.preferred(DirectoryColumn::Kind), 64.0);
+    }
+
+    #[test]
+    fn boundary_drag_absorbs_into_last_column_then_spills_to_name() {
+        let layout = DirectoryColumnLayout::default();
+        let snap = layout.start_drag(700.0, CHROME);
+        // Dragging the trailing (right of Kind) border right widens Kind,
+        // Name absorbing as the remainder.
+        let next = layout.apply_boundary_drag(&snap, 30.0);
+        assert_eq!(next.preferred(DirectoryColumn::Kind), 114.0);
+        assert_eq!(next.resolve(700.0, CHROME).name_width, 334.0);
+        // Past Kind's 200 max the rest cannot land: Name keeps its floor.
+        let next = layout.apply_boundary_drag(&snap, 400.0);
+        assert_eq!(next.preferred(DirectoryColumn::Kind), 200.0);
+        let resolved = next.resolve(700.0, CHROME);
+        assert_eq!(resolved.name_width, 684.0 - 148.0 - 88.0 - 200.0);
+        // Dragging left shrinks Kind to its 64 min.
+        let next = layout.apply_boundary_drag(&snap, -40.0);
+        assert_eq!(next.preferred(DirectoryColumn::Kind), 64.0);
+        assert_eq!(next.resolve(700.0, CHROME).name_width, 384.0);
+    }
+
+    #[test]
+    fn reset_columns_returns_all_trailing_columns_to_defaults() {
+        let mut layout = DirectoryColumnLayout::default();
+        layout.set_date_modified(260.0);
+        layout.set_size(64.0);
+        layout.set_kind(200.0);
+        layout.reset_columns();
+        assert_eq!(layout, DirectoryColumnLayout::default());
+    }
+
+    #[test]
+    fn drift_free_long_drag_matches_one_total_drag() {
+        let layout = DirectoryColumnLayout::default();
+        let snap = layout.start_drag(700.0, CHROME);
+        let stepped = (0..37)
+            .fold((layout, 0.0_f32), |(acc, moved), i| {
+                // Each pointer move reports the total distance from drag
+                // start; fractional deltas never sum to a whole.
+                let moved = moved + 0.7 + i as f32 * 0.113;
+                (acc.apply_boundary_drag(&snap, moved), moved)
+            })
+            .0;
+        let total: f32 = (0..37).map(|i| 0.7 + i as f32 * 0.113).sum();
+        let one_shot = layout.apply_boundary_drag(&snap, total);
+        // Both paths compute from the same snapshot, so 37 pointer moves
+        // land exactly where one total drag does.
+        assert_eq!(stepped, one_shot);
+    }
+
+    #[test]
+    fn drags_work_for_every_visible_column_subset() {
+        let layout = DirectoryColumnLayout::default();
+        // 4-column (700), 3-column (440: no Kind), 2-column (300: Size only).
+        for available in [700.0, 440.0, 300.0] {
+            let snap = layout.start_drag(available, CHROME);
+            let before = layout.resolve(available, CHROME);
+            // Interior borders: every visible trailing column, plus Name.
+            for left in [
+                DirectoryColumn::Name,
+                DirectoryColumn::DateModified,
+                DirectoryColumn::Size,
+                DirectoryColumn::Kind,
+            ] {
+                let next = layout.apply_interior_drag(&snap, left, 10.0);
+                let resolved = next.resolve(available, CHROME);
+                assert!(
+                    resolved.name_width >= NAME_MIN_WIDTH,
+                    "{available} {left:?}"
+                );
+                // Every visible trailing column stays within its bounds and
+                // the layout still fits: Name keeps its floor and the total
+                // never exceeds the usable width. Shrinking a trailing
+                // column may legitimately re-reveal a hidden one.
+                for col in &resolved.visible {
+                    let (min, max) = (64.0, 260.0);
+                    assert!(
+                        col.width >= min && col.width <= max,
+                        "{available} {left:?} {col:?}"
+                    );
+                }
+                let total =
+                    resolved.visible.iter().map(|c| c.width).sum::<f32>() + resolved.name_width;
+                assert!(
+                    total <= (available - CHROME) + 0.001,
+                    "{available} {left:?} {total}"
+                );
+            }
+            let next = layout.apply_boundary_drag(&snap, -15.0);
+            let resolved = next.resolve(available, CHROME);
+            assert!(resolved.name_width >= NAME_MIN_WIDTH);
+            // Responsive gating may re-reveal a column freed by the shrink;
+            // only the Name floor and fit invariants matter here.
+            // A snapshot with no trailing columns drags to a no-op.
+            let empty = DirectoryColumnLayout::default().start_drag(100.0, CHROME);
+            assert_eq!(empty.trailing.len(), 0);
+            assert_eq!(layout.apply_boundary_drag(&empty, 20.0), layout);
+            assert_eq!(
+                layout.apply_interior_drag(&empty, DirectoryColumn::Name, 20.0),
+                layout
+            );
+        }
     }
 
     #[test]

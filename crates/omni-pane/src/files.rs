@@ -12,6 +12,7 @@ use gpui_component::menu::PopupMenu;
 use listing::{FsDirSource, Listing, ListingCache, Row};
 use notify::{RecursiveMode, Watcher};
 use omni_core::dir_history::DirHistory;
+use omni_core::directory_columns::DirectoryColumnLayout;
 use omni_core::explorer_state::{
     is_accessible_dir, load_explorer_state, record_visit, resolve_initial_explorer_state,
     rewrite_moved_folder, save_explorer_state,
@@ -154,6 +155,10 @@ pub struct Files {
     /// Esc was pressed during an active file drag: the next drop is a no-op
     /// with zero filesystem side effects (#295).
     drag_cancelled: bool,
+    /// Live directory column widths for directory tabs (#226): mutated by
+    /// header-border drags and double-click reset, resolved per render and
+    /// never persisted.
+    column_layout: DirectoryColumnLayout,
     /// Control-click (#304): the row menu the library context menu cannot
     /// open (it only reacts to right-click), anchored at the press point.
     ctrl_menu: Option<(Point<Pixels>, Entity<PopupMenu>)>,
@@ -248,7 +253,7 @@ impl Files {
             favorites,
             favorites_expanded,
             selected_section: RowSection::Entry,
-            history: DirHistory::new(directory),
+            history: DirHistory::new(directory.clone()),
             hidden: false,
             rows: vec![],
             selected: None,
@@ -269,6 +274,7 @@ impl Files {
             cache: Arc::new(std::sync::Mutex::new(ListingCache::default())),
             folder_sizes: Arc::new(std::sync::Mutex::new(FolderSizes::default())),
             drag_cancelled: false,
+            column_layout: DirectoryColumnLayout::default(),
             ctrl_menu: None,
             ctrl_menu_dismiss: None,
         };
@@ -554,7 +560,7 @@ impl Files {
     }
     /// Select a listing row's path, recording its section so duplicate paths
     /// across the Favorites and workspace sections keep distinct selections.
-    pub fn select(&mut self, path: &Path, section: RowSection) {
+    pub fn select(&mut self, path: &Path, section: RowSection, cx: &mut Context<Self>) {
         self.selected = Some(path.to_owned());
         self.selected_section = section;
         cx.emit(FileEvent::Selected);
