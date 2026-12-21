@@ -30,6 +30,8 @@ use std::{
 };
 
 pub const PAGE_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+/// Byte budget for the per-page text-layout LRU (separate from the bitmap LRU).
+const TEXT_LAYOUT_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGE_BITMAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PAGE_BITMAP_DIM: u32 = 4096;
 const PAGE_GAP_PX: f64 = 16.0;
@@ -270,6 +272,13 @@ enum WorkerReq {
         active_gen: Arc<AtomicU64>,
         reply: oneshot::Sender<Option<Vec<SearchMatch>>>,
     },
+    ExtractText {
+        doc_id: u64,
+        page_index: u32,
+        expected_gen: u64,
+        active_gen: Arc<AtomicU64>,
+        reply: oneshot::Sender<Option<omni_core::pdf_selection::PageTextLayout>>,
+    },
     Close {
         doc_id: u64,
     },
@@ -423,6 +432,25 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                 };
                 let matches = search_document_in_worker(doc, &query, expected_gen, &active_gen);
                 let _ = reply.send(matches);
+            }
+            WorkerReq::ExtractText {
+                doc_id,
+                page_index,
+                expected_gen,
+                active_gen,
+                reply,
+            } => {
+                if active_gen.load(Ordering::Relaxed) != expected_gen {
+                    let _ = reply.send(None);
+                    continue;
+                }
+                let result = match docs.get(&doc_id) {
+                    Some(doc) => extract_page_text_in_worker(doc, page_index),
+                    None => None,
+                };
+                if active_gen.load(Ordering::Relaxed) == expected_gen {
+                    let _ = reply.send(result);
+                }
             }
             WorkerReq::Close { doc_id } => {
                 docs.remove(&doc_id);
@@ -696,6 +724,66 @@ fn search_document_in_worker(
     }
 }
 
+/// Extract a page's text layout on the worker thread: page text in reading
+/// order plus one normalized, line-tagged rect per Unicode scalar. Rects go
+/// through the same 10k-pixel normalization path as search-match segment
+/// rects. Returns `None` when the page or its text is unreadable.
+fn extract_page_text_in_worker(
+    doc: &PdfDocument<'_>,
+    page_index: u32,
+) -> Option<omni_core::pdf_selection::PageTextLayout> {
+    use omni_core::pdf_selection::{CharBox, PageTextLayout};
+
+    let idx = u16::try_from(page_index).ok()?;
+    let page = doc.pages().get(idx).ok()?;
+    let text = page.text().ok()?;
+    let ref_cfg = PdfRenderConfig::new().set_fixed_size(10_000, 10_000);
+
+    // Line membership: pdfium text segments are line-shaped; tag each char
+    // index with its segment order.
+    let mut line_of: HashMap<usize, usize> = HashMap::new();
+    let segments = text.segments();
+    for seg_idx in 0..segments.len() {
+        let Ok(segment) = segments.get(seg_idx) else {
+            continue;
+        };
+        let chars = segment.chars().ok()?;
+        let Some(first) = chars.first_char_index() else {
+            continue;
+        };
+        let Some(last) = chars.last_char_index() else {
+            continue;
+        };
+        for char_idx in first..=last {
+            line_of.insert(char_idx, seg_idx as usize);
+        }
+    }
+
+    let mut layout = PageTextLayout::default();
+    for c in text.chars().iter() {
+        let Some(ch) = c.unicode_char() else {
+            continue;
+        };
+        let Ok(bounds) = c.loose_bounds() else {
+            continue;
+        };
+        let rect = normalize_segment_rect(&page, bounds, &ref_cfg);
+        let index = layout.text.len();
+        layout.text.push(ch);
+        layout.chars.push(CharBox {
+            index,
+            rect: omni_core::pdf_selection::SelectionRect {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+            },
+            line: line_of.get(&c.index()).copied().unwrap_or(0),
+        });
+    }
+    Some(layout)
+}
+
 fn target_raster_dimensions(
     page_w: f64,
     page_h: f64,
@@ -818,6 +906,10 @@ pub struct PdfView {
 
     page_cache: PageBitmapLru<Arc<RenderImage>>,
     in_flight: HashSet<CacheKey>,
+    /// Per-page text layouts keyed by `(page_index, 0)` under their own byte
+    /// budget; invalidated by the raster generation on document reload.
+    text_cache: PageBitmapLru<omni_core::pdf_selection::PageTextLayout>,
+    text_in_flight: HashSet<u32>,
     settled_scale_key: Option<u32>,
     settled_display_scale: Option<f64>,
     raster_generation: u64,
@@ -911,6 +1003,8 @@ impl PdfView {
             watch,
             error: None,
             page_cache: PageBitmapLru::new(PAGE_CACHE_BUDGET_BYTES),
+            text_cache: PageBitmapLru::new(TEXT_LAYOUT_BUDGET_BYTES),
+            text_in_flight: HashSet::new(),
             in_flight: HashSet::new(),
             settled_scale_key: None,
             settled_display_scale: None,
@@ -1605,6 +1699,8 @@ impl PdfView {
         for img in self.page_cache.clear() {
             cx.drop_image(img, Some(window));
         }
+        self.text_cache.clear();
+        self.text_in_flight.clear();
 
         let path = self.path.clone();
         let doc_id = NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed);
@@ -1802,6 +1898,22 @@ impl PdfView {
             }
             self.spawn_page_raster(page_ix as u32, scale_key, raster_display_scale, window, cx);
         }
+
+        // Schedule text-layout extraction for the same visible window ±1.
+        for page_ix in visible_range
+            .clone()
+            .chain(start..visible_range.start)
+            .chain(visible_range.end..end)
+        {
+            let page = page_ix as u32;
+            if page >= self.page_sizes.len() as u32
+                || self.text_cache.contains((page, 0))
+                || self.text_in_flight.contains(&page)
+            {
+                continue;
+            }
+            self.spawn_page_text_layout(page, window, cx);
+        }
     }
 
     fn spawn_page_raster(
@@ -1864,6 +1976,56 @@ impl PdfView {
                         cx.drop_image(old, Some(window));
                     }
                     cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Request a page's text layout from the worker and cache it under the
+    /// text-layout LRU. Stale results (document reload or view closed) are
+    /// dropped via the shared raster generation guard.
+    fn spawn_page_text_layout(
+        &mut self,
+        page_index: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
+            return;
+        };
+        self.text_in_flight.insert(page_index);
+
+        let generation = self.watch.generation();
+        let raster_gen = self.raster_generation;
+        let active_gen = self.active_raster_gen.clone();
+        let doc_id = doc.id;
+
+        let work = cx.background_executor().spawn(async move {
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::ExtractText {
+                    doc_id,
+                    page_index,
+                    expected_gen: raster_gen,
+                    active_gen,
+                    reply: tx,
+                })
+                .ok()?;
+            rx.await.ok().flatten()
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let outcome = work.await;
+            let _ = weak.update_in(cx, |this, _window, _cx| {
+                this.text_in_flight.remove(&page_index);
+                let fresh = this.watch.fresh(generation) && this.raster_generation == raster_gen;
+                if let (true, Some(layout)) = (fresh, outcome) {
+                    // Rough resident-size estimate: text bytes plus per-char boxes.
+                    let bytes = layout.text.len().max(1) + layout.chars.len() * 32;
+                    this.text_cache
+                        .insert((page_index, 0), (bytes / 4).max(1) as u32, 1, layout);
                 }
             });
         })
