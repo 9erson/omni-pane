@@ -177,6 +177,15 @@ const TREE_CHEVRON_X: f32 = 12.0;
 /// X on the tree row body, clear of the 10px disclosure slot at every
 /// depth (a depth-1 chevron spans x 22–32, so 30 would hit it).
 const TREE_ROW_X: f32 = 60.0;
+/// #270: X on the trailing favorite star of a tree row. The test window is
+/// 1920px wide (probed); the star (13px) sits inside the row's 8px right
+/// padding, so it spans x 1899–1912.
+const TREE_STAR_X: f32 = 1905.0;
+
+fn visible(files: &Entity<files::Files>, cx: &TestAppContext, path: &Path) -> bool {
+    cx.update(|cx| files.read(cx).row_position(path).is_some())
+}
+
 #[gpui::test]
 fn directory_tab_single_click_selects_without_navigating(cx: &mut TestAppContext) {
     let root = temp_tree("tab-single");
@@ -484,5 +493,38 @@ fn return_on_selected_folder_navigates_identically_to_double_click(cx: &mut Test
         "Return must navigate exactly once"
     );
 }
+
+#[gpui::test]
+fn star_toggle_updates_favorites_without_selecting_or_navigating(cx: &mut TestAppContext) {
+    let root = temp_tree("star-toggle");
+    let sub = root.join("sub");
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    // Roots start collapsed (#313): expand the root row before reaching `sub`.
+    let root_y = tree_row_y(&files, cx, &root);
     double_click(&window, cx, TREE_ROW_X, root_y);
     let y = tree_row_y(&files, cx, &sub);
+    // #270: the hover-reveal star toggles membership and never selects,
+    // previews or navigates — pointer-down and click stop at the star.
+    click(&window, cx, TREE_STAR_X, y, 1, false);
+    assert!(
+        cx.update(|cx| files.read(cx).is_favorite(&sub)),
+        "star click must add the folder to Favorites"
+    );
+    assert_ne!(
+        selected(&files, cx),
+        Some(sub.clone()),
+        "star click must not select the row"
+    );
+    assert_eq!(rec.borrow().nav_count(&sub), 0);
+    assert_eq!(rec.borrow().opens, vec![]);
+    // The Favorites section re-renders with the new member; whichever `sub`
+    // row is at the star position now, its star toggles the same path off.
+    let y = tree_row_y(&files, cx, &sub);
+    click(&window, cx, TREE_STAR_X, y, 1, false);
+    assert!(
+        !cx.update(|cx| files.read(cx).is_favorite(&sub)),
+        "second star click must remove the folder from Favorites"
+    );
+    assert_eq!(rec.borrow().opens, vec![]);
+}

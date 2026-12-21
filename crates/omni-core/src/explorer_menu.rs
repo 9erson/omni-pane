@@ -13,7 +13,8 @@ use crate::pane_menu::{MenuDescriptor, MenuEntry, MenuItem};
 
 /// Which Explorer surface the menu is anchored on. By construction both
 /// surfaces receive the same item set for the same inputs; the surface
-/// only feeds rules that legitimately differ (sidebar folders can pin).
+/// only feeds rules that legitimately differ (surface parity is asserted in
+/// tests; the favorite toggle applies to both surfaces since #270).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExplorerSurface {
     Sidebar,
@@ -124,8 +125,8 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::MoveToTrash => "Move to Trash",
         ExplorerMenuAction::NewFile => "New File…",
         ExplorerMenuAction::NewFolder => "New Folder…",
-        ExplorerMenuAction::Pin => "Pin to Favorites",
-        ExplorerMenuAction::Unpin => "Unpin",
+        ExplorerMenuAction::Pin => "Add to Favorites",
+        ExplorerMenuAction::Unpin => "Remove from Favorites",
         ExplorerMenuAction::RemoveFromWorkspace => "Remove from Workspace",
         ExplorerMenuAction::MoveToFolder => "Move to Folder…",
         ExplorerMenuAction::Copy => "Copy",
@@ -171,7 +172,7 @@ impl ExplorerTarget {
 /// canonical default hint and returns the displayed shortcut (or `None` to
 /// drop the hint), so live registry/table lookups can override defaults.
 pub fn build_explorer_menu(
-    surface: ExplorerSurface,
+    _surface: ExplorerSurface,
     target: &ExplorerTarget,
     flags: ExplorerMenuFlags,
     resolve: &mut dyn FnMut(ExplorerMenuAction, Option<&str>) -> Option<String>,
@@ -259,12 +260,9 @@ pub fn build_explorer_menu(
     entries.push(MenuEntry::Separator);
     item(&mut entries, ExplorerMenuAction::NewFile, true, None);
     item(&mut entries, ExplorerMenuAction::NewFolder, true, None);
-    // Pinning targets sidebar folders that are not workspace roots.
-    if surface == ExplorerSurface::Sidebar
-        && target.folder
-        && !target.workspace_root
-        && target.exists
-    {
+    // #270: the favorite toggle targets any entry that is not a workspace
+    // root, on both surfaces. Missing-on-disk favorites stay removable.
+    if !target.workspace_root && (target.exists || target.pinned) {
         let action = if target.pinned {
             ExplorerMenuAction::Unpin
         } else {
@@ -383,6 +381,8 @@ mod tests {
             ..Default::default()
         };
         let enabled_for = |surface, t: &ExplorerTarget| {
+            build_explorer_menu_default(surface, t, available)
+                .items()
                 .find(|i| i.command == ExplorerMenuAction::OpenWith)
                 .unwrap()
                 .enabled
@@ -405,6 +405,9 @@ mod tests {
         assert!(!enabled_for(ExplorerSurface::Sidebar, &missing));
         // Without the capability the placeholder stays visible, disabled.
         let d =
+            build_explorer_menu_default(ExplorerSurface::Sidebar, &target(), Default::default());
+        let item = d
+            .items()
             .find(|i| i.command == ExplorerMenuAction::OpenWith)
             .unwrap();
         assert!(!item.enabled && item.label == "Open With");
@@ -495,20 +498,51 @@ mod tests {
     }
 
     #[test]
-    fn pin_label_follows_pinned_state_on_sidebar_folders_only() {
+    fn favorite_toggle_labels_align_and_apply_to_every_entry() {
+        // #270: canonical labels match the star toggle's tooltips on both
+        // surfaces, files and folders alike; workspace roots never toggle.
+        assert_eq!(label(ExplorerMenuAction::Pin), "Add to Favorites");
+        assert_eq!(label(ExplorerMenuAction::Unpin), "Remove from Favorites");
+        let unpinned =
+            build_explorer_menu_default(ExplorerSurface::Sidebar, &target(), Default::default());
+        let pin = unpinned
+            .items()
+            .find(|i| i.command == ExplorerMenuAction::Pin)
+            .expect("files get the favorite toggle");
+        assert_eq!(pin.label, "Add to Favorites");
+        let tab = build_explorer_menu_default(
+            ExplorerSurface::DirectoryTab,
+            &target(),
+            Default::default(),
+        );
+        assert!(actions(&tab).contains(&ExplorerMenuAction::Pin));
         let mut t = target();
         t.folder = true;
-        let unpinned =
-            build_explorer_menu_default(ExplorerSurface::Sidebar, &t, Default::default());
-        assert!(actions(&unpinned).contains(&ExplorerMenuAction::Pin));
-        assert!(!actions(&unpinned).contains(&ExplorerMenuAction::Unpin));
         t.pinned = true;
-        let pinned = build_explorer_menu_default(ExplorerSurface::Sidebar, &t, Default::default());
-        assert!(actions(&pinned).contains(&ExplorerMenuAction::Unpin));
-        // Directory tabs never pin; workspace roots never pin.
-        let tab =
-            build_explorer_menu_default(ExplorerSurface::DirectoryTab, &t, Default::default());
-        assert!(!actions(&tab).contains(&ExplorerMenuAction::Unpin));
+        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
+            let d = build_explorer_menu_default(surface, &t, Default::default());
+            let item = d
+                .items()
+                .find(|i| i.command == ExplorerMenuAction::Unpin)
+                .expect("pinned targets get Remove from Favorites");
+            assert_eq!(item.label, "Remove from Favorites");
+        }
+        // A missing-on-disk favorite stays removable via the menu.
+        let mut gone = target();
+        gone.exists = false;
+        gone.pinned = true;
+        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &gone, Default::default());
+        assert!(actions(&d).contains(&ExplorerMenuAction::Unpin));
+        // A missing, unpinned path offers no toggle.
+        let mut gone_unpinned = target();
+        gone_unpinned.exists = false;
+        let d = build_explorer_menu_default(
+            ExplorerSurface::Sidebar,
+            &gone_unpinned,
+            Default::default(),
+        );
+        assert!(!actions(&d).contains(&ExplorerMenuAction::Pin));
+        // Workspace roots never toggle favorites.
         let mut root = target();
         root.folder = true;
         root.workspace_root = true;

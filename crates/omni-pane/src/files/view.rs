@@ -38,6 +38,10 @@ use omni_core::secondary_click::{
     selection_transition as secondary_selection_transition,
 };
 
+/// An internal drag: the dragged path plus whether the drag *origin* was a
+/// Favorites-section row (#271). The flag is section-aware, not the derived
+/// star flag: a workspace row living inside an expanded favorited folder
+/// still drags as a workspace item and moves, never reorders.
 #[derive(Clone)]
 struct Drag(PathBuf, bool);
 impl Render for Drag {
@@ -399,7 +403,7 @@ impl Files {
                     if self.favorites.contains(&p) {
                         "Remove from Favorites"
                     } else {
-                        "Pin to Favorites"
+                        "Add to Favorites"
                     },
                     Pin,
                 ))
@@ -602,9 +606,49 @@ impl Files {
                     .resolve(f32::from(self.width), HORIZONTAL_CHROME),
             )
         };
+        // #270: interactive favorite star. Favorited rows keep an
+        // accent-filled star visible; every other selectable entry reveals a
+        // muted outline star on row hover (group-hover). Section headers
+        // never show one.
+        let star = if !row.section.is_header() {
+            let (tip, icon) = if row.favorite {
+                (
+                    "Remove from Favorites",
+                    Icon::new(IconName::Star).text_color(cx.theme().accent),
+                )
+            } else {
+                (
+                    "Add to Favorites",
+                    Icon::new(IconName::StarOff).text_color(muted),
+                )
+            };
+            let tooltip = |text: &'static str| {
+                move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                    gpui_component::tooltip::Tooltip::new(text.to_string()).build(window, cx)
+                }
+            };
+            let star_target = p.clone();
+            Some(
+                div()
+                    .id(("fav-star", i))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .size(px(13.))
+                    .child(icon.size(px(13.)))
+                    .when(!row.favorite, |s| {
+                        s.opacity(0.).group_hover("row", |d| d.opacity(1.))
+                    })
+                    .tooltip(tooltip(tip))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_favorite(&star_target, cx);
+                        cx.stop_propagation()
+                    })),
+            )
+        } else {
+            None
+        };
         let mut line = div()
             .id(("entry", i))
             .flex()
@@ -774,6 +818,7 @@ impl Files {
                     cx.stop_propagation();
                 }),
             )
+            .on_drag(Drag(row.path.clone(), row.section.is_favorite()), {
                 // A fresh drag re-arms drops (Esc cancellation is per-drag).
                 let drag_state = cx.weak_entity();
                 move |d, _, _, cx| {
@@ -781,7 +826,13 @@ impl Files {
                     cx.new(|_| d.clone())
                 }
             });
-        if row.folder {
+        // Drop targets: folders accept transfers (and favorite-to-favorite
+        // reorders, #271); Favorites-section rows accept reorders even when
+        // they are files, so a pin can drop onto any pin. Workspace rows
+        // that merely carry the star (inside an expanded favorite) stay
+        // non-targets for reorder but folders among them still transfer.
+        let target_is_favorite = row.section.is_favorite();
+        if row.folder || target_is_favorite {
             let dest = row.path.clone();
             let target_folder = row.folder;
             let mut drop_line = line
@@ -791,7 +842,8 @@ impl Files {
                         d.0.clone(),
                         dest.clone(),
                         d.1,
-                        row.favorite,
+                        target_is_favorite,
+                        target_folder,
                         w.modifiers().alt,
                         cx,
                     );
@@ -859,8 +911,8 @@ impl Files {
             if let Some(dot) = git_dot {
                 line = line.child(dot);
             }
-            if row.favorite {
-                line = line.child(div().text_color(muted).child("★"))
+            if let Some(star) = star {
+                line = line.child(star)
             }
         } else {
             // #210: the Name group lives inside a container sized to the
@@ -878,8 +930,8 @@ impl Files {
             if let Some(dot) = git_dot {
                 name_cell = name_cell.child(dot);
             }
-            if row.favorite {
-                name_cell = name_cell.child(div().text_color(muted).child("★"));
+            if let Some(star) = star {
+                name_cell = name_cell.child(star);
             }
             line = line.child(name_cell);
         }
