@@ -1465,7 +1465,15 @@ impl PdfView {
     /// document capped at [`omni_core::media_transforms::PDF_EXPORT_PAGE_CAP`]
     /// pages. The completion (or failure) is reported in the HUD pill.
     fn export_pages(&mut self, all: bool, cx: &mut Context<Self>) {
-        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+        if !self.probed || self.error.is_some() {
+            // A failed-open tab has nothing to export; say so instead of
+            // silently no-oping.
+            self.hud_message = Some("PDF failed to open; export unavailable".to_owned());
+            self.reveal_hud_in(cx);
+            cx.notify();
+            return;
+        }
+        if self.page_sizes.is_empty() {
             return;
         }
         let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
@@ -1475,23 +1483,30 @@ impl PdfView {
             self.page_sizes.len(),
             (!all).then_some(self.current_page),
         );
-        let paths =
-            omni_core::media_transforms::pdf_page_export_paths(&self.path, plan.page_indices.len());
-        // 2x page scale: page points rounded to whole pixels, doubled.
-        let jobs: Vec<ExportJob> = plan
-            .page_indices
-            .iter()
-            .zip(paths)
-            .map(|(&page_index, path)| {
-                let (page_w, page_h) = self.page_sizes[page_index as usize];
-                ExportJob {
-                    page_index,
-                    pixel_w: (page_w * 2.0).round().max(1.0) as u32,
-                    pixel_h: (page_h * 2.0).round().max(1.0) as u32,
-                    path,
-                }
-            })
-            .collect();
+        // Per-page naming from the actual page index (1-based), so exporting
+        // page k writes `stem-page-k.png` and separate exports never collide.
+        let mut jobs = Vec::with_capacity(plan.page_indices.len());
+        for &page_index in &plan.page_indices {
+            let Some(path) = omni_core::media_transforms::output_path(
+                &self.path,
+                omni_core::media_transforms::MediaPreset::ExportPageAsPng {
+                    page: page_index as usize + 1,
+                },
+            ) else {
+                self.hud_message = Some("PNG export failed: unreadable file name".to_owned());
+                self.reveal_hud_in(cx);
+                cx.notify();
+                return;
+            };
+            let (page_w, page_h) = self.page_sizes[page_index as usize];
+            jobs.push(ExportJob {
+                page_index,
+                // 2x page scale: page points rounded to whole pixels, doubled.
+                pixel_w: (page_w * 2.0).round().max(1.0) as u32,
+                pixel_h: (page_h * 2.0).round().max(1.0) as u32,
+                path,
+            });
+        }
         let truncated = plan.truncated;
         let doc_id = doc.id;
         let out_dir = self
@@ -2904,5 +2919,155 @@ mod tests {
         );
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_exports_pages_as_png_at_double_scale_without_touching_source() {
+        let Ok(worker) = ensure_engine() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-export-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("export.pdf");
+        let pdf_bytes = build_searchable_test_pdf(&["one", "two", "three"]);
+        fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9100,
+                path: pdf_path.clone(),
+                reply: tx,
+            })
+            .unwrap();
+        let opened = smol::block_on(rx).unwrap().result.expect("PDF opens");
+        assert_eq!(opened.page_sizes.len(), 3);
+        assert_eq!(opened.page_sizes[0], (612.0, 792.0));
+
+        // Export pages 0 and 2 the way `export_pages` plans them: 2x page
+        // scale (page points rounded and doubled) and page-numbered names.
+        let jobs: Vec<ExportJob> = [0u32, 2]
+            .iter()
+            .map(|&page_index| ExportJob {
+                page_index,
+                pixel_w: (612.0f64 * 2.0).round() as u32,
+                pixel_h: (792.0f64 * 2.0).round() as u32,
+                path: dir.join(format!("export-page-{}.png", page_index + 1)),
+            })
+            .collect();
+        let (etx, erx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExportPages {
+                doc_id: 9100,
+                jobs,
+                reply: etx,
+            })
+            .unwrap();
+        let written = smol::block_on(erx).unwrap().expect("export succeeds");
+        assert_eq!(written, 2);
+
+        // Each PNG is at 2x page scale: 1224x1584 for a 612x792 page.
+        for page in [1u32, 3] {
+            let decoded = image::ImageReader::open(dir.join(format!("export-page-{page}.png")))
+                .unwrap()
+                .with_guessed_format()
+                .unwrap()
+                .decode()
+                .unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (1224, 1584));
+        }
+        // The source PDF bytes are untouched by the export.
+        assert_eq!(fs::read(&pdf_path).unwrap(), pdf_bytes);
+
+        worker.tx.send(WorkerReq::Close { doc_id: 9100 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_export_of_over_cap_document_writes_exactly_the_cap() {
+        let Ok(worker) = ensure_engine() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-cap-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // One page past the cap; jobs are kept tiny since only the count
+        // matters here.
+        let page_count = omni_core::media_transforms::PDF_EXPORT_PAGE_CAP + 1;
+        let texts: Vec<String> = (0..page_count).map(|i| format!("page {i}")).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let pdf_path = dir.join("capped.pdf");
+        fs::write(&pdf_path, build_searchable_test_pdf(&refs)).unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9200,
+                path: pdf_path,
+                reply: tx,
+            })
+            .unwrap();
+        let opened = smol::block_on(rx).unwrap().result.expect("PDF opens");
+        assert_eq!(opened.page_sizes.len(), page_count);
+
+        let plan = omni_core::media_transforms::pdf_export_plan(page_count, None);
+        assert!(plan.truncated);
+        let jobs: Vec<ExportJob> = plan
+            .page_indices
+            .iter()
+            .map(|&page_index| ExportJob {
+                page_index,
+                pixel_w: 30,
+                pixel_h: 40,
+                path: dir.join(format!("capped-page-{}.png", page_index + 1)),
+            })
+            .collect();
+        let (etx, erx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExportPages {
+                doc_id: 9200,
+                jobs,
+                reply: etx,
+            })
+            .unwrap();
+        let written = smol::block_on(erx).unwrap().expect("export succeeds");
+        assert_eq!(written, omni_core::media_transforms::PDF_EXPORT_PAGE_CAP);
+        for page in 1..=omni_core::media_transforms::PDF_EXPORT_PAGE_CAP as u32 {
+            assert!(dir.join(format!("capped-page-{page}.png")).exists());
+        }
+        assert!(
+            !dir.join(format!(
+                "capped-page-{}.png",
+                omni_core::media_transforms::PDF_EXPORT_PAGE_CAP + 1
+            ))
+            .exists()
+        );
+
+        worker.tx.send(WorkerReq::Close { doc_id: 9200 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn export_page_naming_uses_the_actual_page_index() {
+        // Exporting 0-based page 4 (page 5) must name the output after the
+        // page, not write `stem-page-1.png`, so separate exports never
+        // collide into the same `-1` sibling.
+        let source = Path::new("/tmp/doc.pdf");
+        let page_five = omni_core::media_transforms::output_path(
+            source,
+            omni_core::media_transforms::MediaPreset::ExportPageAsPng { page: 5 },
+        )
+        .unwrap();
+        assert_eq!(page_five, PathBuf::from("/tmp/doc-page-5.png"));
+        let page_one = omni_core::media_transforms::output_path(
+            source,
+            omni_core::media_transforms::MediaPreset::ExportPageAsPng { page: 1 },
+        )
+        .unwrap();
+        assert_eq!(page_one, PathBuf::from("/tmp/doc-page-1.png"));
+        assert_ne!(page_one, page_five);
     }
 }

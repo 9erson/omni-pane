@@ -362,20 +362,27 @@ pub const COMPRESS_QUALITY: u8 = 75;
 const RESIZE_FILTER: image::imageops::FilterType = image::imageops::FilterType::Lanczos3;
 
 /// Resize the raster at `source` to `scale` of its dimensions into `output`,
-/// keeping the source's format (sniffed from the bytes). Dimensions round to
-/// nearest and never collapse to zero. Never touches the source file.
+/// keeping the source's format (sniffed from the bytes). EXIF orientation is
+/// baked into the pixels so rotated photos resize upright. Dimensions round
+/// to nearest and never collapse to zero. Never touches the source file.
 pub fn resize_image(source: &Path, output: &Path, scale: f64) -> Result<(), String> {
     let format = source_format_for(source).ok_or("unsupported raster source")?;
     let decoded = decode_raster(source)?;
-    let (width, height) = image::GenericImageView::dimensions(&decoded);
+    let oriented = oriented_rgba(decoded, exif_orientation(source));
+    let (width, height) = image::GenericImageView::dimensions(&oriented);
     let new_width = ((f64::from(width)) * scale).round().max(1.0) as u32;
     let new_height = ((f64::from(height)) * scale).round().max(1.0) as u32;
-    let resized = decoded.resize_exact(new_width, new_height, RESIZE_FILTER);
-    encode_raster(&resized.to_rgba8(), output, format)
+    let resized = image::DynamicImage::ImageRgba8(oriented).resize_exact(
+        new_width,
+        new_height,
+        RESIZE_FILTER,
+    );
+    encode_raster(resized.to_rgba8(), output, format)
 }
 
 /// Re-encode the JPEG or WebP image at `source` at fixed [`COMPRESS_QUALITY`]
-/// into `output` at unchanged dimensions. Lossless sources are refused. The
+/// into `output` at unchanged dimensions, with EXIF orientation baked into
+/// the pixels. Lossless sources are refused. The
 /// `image` crate's WebP encoder is lossless-only, so WebP re-encodes without
 /// a quality parameter; JPEG uses [`COMPRESS_QUALITY`]. Never touches the
 /// source file.
@@ -387,7 +394,8 @@ pub fn compress_image(source: &Path, output: &Path) -> Result<(), String> {
         ));
     }
     let decoded = decode_raster(source)?;
-    encode_raster(&decoded.into_rgba8(), output, format)
+    let oriented = oriented_rgba(decoded, exif_orientation(source));
+    encode_raster(oriented, output, format)
 }
 
 fn decode_raster(source: &Path) -> Result<image::DynamicImage, String> {
@@ -399,22 +407,28 @@ fn decode_raster(source: &Path) -> Result<image::DynamicImage, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Write an RGBA buffer in the source's own format. JPEG flattens alpha onto
-/// white and re-encodes at [`COMPRESS_QUALITY`]; PNG, BMP, TIFF and WebP
-/// write as-is.
+/// Write an RGBA buffer in the source's own format, refusing to overwrite an
+/// existing output (exclusive create). JPEG flattens alpha onto white and
+/// re-encodes at [`COMPRESS_QUALITY`]; PNG, BMP, TIFF and WebP write as-is.
 fn encode_raster(
-    rgba: &image::RgbaImage,
+    rgba: image::RgbaImage,
     output: &Path,
     format: SourceImageFormat,
 ) -> Result<(), String> {
+    // Exclusive create: a raced second run fails here instead of overwriting
+    // the first run's output (the plan-time exists() check is TOCTOU-racy).
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| e.to_string())?;
     if format == SourceImageFormat::Jpeg {
         let mut flattened = image::RgbaImage::from_pixel(
             rgba.width(),
             rgba.height(),
             image::Rgba([255, 255, 255, 255]),
         );
-        image::imageops::overlay(&mut flattened, rgba, 0, 0);
-        let file = std::fs::File::create(output).map_err(|e| e.to_string())?;
+        image::imageops::overlay(&mut flattened, &rgba, 0, 0);
         let mut encoder =
             image::codecs::jpeg::JpegEncoder::new_with_quality(file, COMPRESS_QUALITY);
         return encoder
@@ -428,8 +442,8 @@ fn encode_raster(
         SourceImageFormat::Bmp => image::ImageFormat::Bmp,
         SourceImageFormat::Tiff => image::ImageFormat::Tiff,
     };
-    image::DynamicImage::ImageRgba8(rgba.clone())
-        .save_with_format(output, out_format)
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut std::io::BufWriter::new(file), out_format)
         .map_err(|e| e.to_string())
 }
 
@@ -900,6 +914,133 @@ mod tests {
         compress_image(&source, &dir.join("cat-compressed.jpg")).unwrap();
         assert_eq!(hash_bytes(&source), before);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A JPEG whose pixels are `left`/`right` halves with EXIF orientation
+    /// `orientation` (no kamadak writer, so the APP1 EXIF segment is built by
+    /// hand).
+    fn sideways_jpeg(left: [u8; 3], right: [u8; 3], orientation: u16) -> Vec<u8> {
+        let mut img = image::RgbaImage::new(4, 2);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let rgb = if x < 2 { left } else { right };
+            *p = image::Rgba([rgb[0], rgb[1], rgb[2], 255]);
+            let _ = y;
+        }
+        let mut base = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut base, 90)
+            .encode_image(&image::DynamicImage::ImageRgba8(img))
+            .unwrap();
+
+        // TIFF payload: II header, IFD0 with a single Orientation SHORT entry.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&(orientation as u16).to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes()); // pad entry to 12 bytes
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(b"Exif\x00\x00");
+        app1.extend_from_slice(&tiff);
+
+        let mut jpeg = base[..2].to_vec(); // SOI
+        jpeg.extend_from_slice(&[0xFF, 0xE1]); // APP1 marker
+        jpeg.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&app1);
+        jpeg.extend_from_slice(&base[2..]);
+        jpeg
+    }
+
+    #[test]
+    fn resize_and_compress_bake_exif_orientation() {
+        let dir = temp_dir("exif-rc");
+        // Orientation 6 (90 CW) on a 4x2 red|blue image yields a 2x4 output
+        // with red on top and blue below.
+        let source = dir.join("phone.jpg");
+        std::fs::write(&source, sideways_jpeg([255, 0, 0], [0, 0, 255], 6)).unwrap();
+        assert_eq!(exif_orientation(&source), 6);
+
+        let resized = dir.join("phone-resized-50.jpg");
+        resize_image(&source, &resized, 0.5).unwrap();
+        let decoded = image::ImageReader::open(&resized)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (1, 2));
+        let top: [u8; 3] = decoded.get_pixel(0, 0).0[..3].try_into().unwrap();
+        let bottom: [u8; 3] = decoded.get_pixel(0, 1).0[..3].try_into().unwrap();
+        assert!(
+            top[0] > 180 && top[1] < 60 && top[2] < 60,
+            "red on top: {top:?}"
+        );
+        assert!(
+            bottom[2] > 180 && bottom[0] < 60 && bottom[1] < 60,
+            "blue below: {bottom:?}"
+        );
+
+        let compressed = dir.join("phone-compressed.jpg");
+        compress_image(&source, &compressed).unwrap();
+        let decoded = image::ImageReader::open(&compressed)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (2, 4));
+        let top: [u8; 3] = decoded.get_pixel(0, 0).0[..3].try_into().unwrap();
+        let bottom: [u8; 3] = decoded.get_pixel(0, 3).0[..3].try_into().unwrap();
+        assert!(
+            top[0] > 180 && top[1] < 60 && top[2] < 60,
+            "red on top: {top:?}"
+        );
+        assert!(
+            bottom[2] > 180 && bottom[0] < 60 && bottom[1] < 60,
+            "blue below: {bottom:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_helpers_refuse_to_overwrite_an_existing_output() {
+        let dir = temp_dir("create-new");
+        let source = dir.join("cat.jpg");
+        image::DynamicImage::new_rgb8(4, 2)
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        // Plan-time collision numbering still hands out the numbered sibling.
+        let occupied = dir.join("cat-compressed.jpg");
+        std::fs::write(&occupied, b"stale").unwrap();
+        let planned = output_path(&source, MediaPreset::Compress).unwrap();
+        assert_eq!(planned, dir.join("cat-compressed-1.jpg"));
+        // Writing straight into the occupied path fails instead of clobbering.
+        assert!(compress_image(&source, &occupied).is_err());
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"stale");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn suffixed_outputs_get_numbered_siblings_when_occupied() {
+        let dir = std::env::temp_dir().join("omni-core-suffixed-collision");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("cat.jpg");
+        let _ = std::fs::remove_file(&dir.join("cat-compressed-1.jpg"));
+        std::fs::write(dir.join("cat-compressed.jpg"), b"x").unwrap();
+        assert_eq!(
+            output_path(&source, MediaPreset::Compress).unwrap(),
+            dir.join("cat-compressed-1.jpg")
+        );
+        std::fs::write(dir.join("cat-compressed-1.jpg"), b"x").unwrap();
+        assert_eq!(
+            output_path(&source, MediaPreset::Compress).unwrap(),
+            dir.join("cat-compressed-2.jpg")
+        );
+        let _ = std::fs::remove_file(dir.join("cat-compressed.jpg"));
+        let _ = std::fs::remove_file(dir.join("cat-compressed-1.jpg"));
     }
 
     #[test]
