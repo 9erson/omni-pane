@@ -198,7 +198,7 @@ pub fn build_explorer_menu(
     item(
         &mut entries,
         ExplorerMenuAction::OpenWith,
-        flags.open_with_available && single && !target.folder,
+        flags.open_with_available && single && !target.folder && target.exists,
         None,
     );
     entries.push(MenuEntry::Separator);
@@ -372,6 +372,42 @@ mod tests {
             let item = d.items().find(|i| i.command == action).unwrap();
             assert!(!item.enabled, "{action:?} must be visible but disabled");
         }
+    }
+
+    #[test]
+    fn open_with_enables_only_for_a_single_existing_file_when_available() {
+        // #308: the capability flag alone is not enough — the target must
+        // be a single existing non-folder row.
+        let available = ExplorerMenuFlags {
+            open_with_available: true,
+            ..Default::default()
+        };
+        let enabled_for = |surface, t: &ExplorerTarget| {
+                .find(|i| i.command == ExplorerMenuAction::OpenWith)
+                .unwrap()
+                .enabled
+        };
+        // Single existing file: enabled, on both surfaces.
+        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
+            assert!(enabled_for(surface, &target()), "{surface:?}");
+        }
+        // Folder: visible but disabled.
+        let mut folder = target();
+        folder.folder = true;
+        assert!(!enabled_for(ExplorerSurface::Sidebar, &folder));
+        // Multi-selection: visible but disabled.
+        let mut multi = target();
+        multi.selection_count = 2;
+        assert!(!enabled_for(ExplorerSurface::DirectoryTab, &multi));
+        // Missing target: visible but disabled.
+        let mut missing = target();
+        missing.exists = false;
+        assert!(!enabled_for(ExplorerSurface::Sidebar, &missing));
+        // Without the capability the placeholder stays visible, disabled.
+        let d =
+            .find(|i| i.command == ExplorerMenuAction::OpenWith)
+            .unwrap();
+        assert!(!item.enabled && item.label == "Open With");
     }
 
     #[test]

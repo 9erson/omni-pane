@@ -774,6 +774,13 @@ impl Workspace {
                 if !crate::file_target::file_target_applies(&targets) {
                     return;
                 }
+                let path = &targets[0].path;
+                if let Err(err) = omni_core::external_open::open_with_default(path) {
+                    self.report_toast(
+                        format!("Open With failed for {}: {err}", path.display()),
+                        cx,
+                    );
+                }
             }
             Command::EditMarkdownSource => {
                 let tab = self.state.tab(self.state.current());

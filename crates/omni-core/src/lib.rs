@@ -11,6 +11,7 @@ pub mod dir_history_menu;
 pub mod directory_columns;
 pub mod explorer_menu;
 pub mod explorer_state;
+pub mod external_open;
 pub mod favorites;
 pub mod json;
 pub mod languages;

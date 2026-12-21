@@ -1001,6 +1001,9 @@ impl Files {
             copy_name_available: true,
             // #309: Get Info is live — it opens and binds the Inspector.
             get_info_available: true,
+            // #308: Open With is live — a single existing file launches in
+            // its default external application through the external-open seam.
+            open_with_available: true,
             ..Default::default()
         };
         let descriptor = build_explorer_menu(surface, &target, flags, &mut |action, hint| {
@@ -1170,8 +1173,18 @@ impl Files {
                 cx.notify()
             }
             ExplorerMenuAction::OpenWith => {
-                // Visible disabled placeholder; the builder never enables
-                // these in this slice.
+                // #308: route through the workspace dispatcher like Get
+                // Info — focus this surface, select the explicit target,
+                // then dispatch; the shell resolves and launches.
+                self.selected = Some(p.to_owned());
+                w.focus(&self.focus);
+                w.dispatch_action(
+                    Box::new(crate::commands::Run {
+                        command: crate::commands::Command::OpenWith,
+                    }),
+                    cx,
+                );
+                cx.notify()
             }
         }
         cx.notify()
