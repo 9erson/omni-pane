@@ -49,8 +49,9 @@ pub(crate) enum CommandScope {
     /// Unified external handoffs (#321): a resolved handoff target exists
     /// on disk — file or folder. Evaluated from `resolve_file_targets`.
     FileOrFolderTarget,
-    /// `Open With…` only: exactly one resolved target exists and is a
-    /// file, not a folder.
+    /// `Open With…` only (#332/#336): at least one resolved target exists
+    /// and every one is an existing regular file — never a folder or a
+    /// missing item, so no partial launch.
     FileTarget,
     Viewer(ViewerKind),
 }
@@ -1886,12 +1887,22 @@ mod file_target_tests {
     }
 
     #[test]
-    fn file_scope_gates_on_a_single_existing_file_target() {
+    fn file_scope_gates_on_all_existing_regular_file_targets() {
+        // #332/#336: the gate drives batch execution — every selected
+        // item must be an existing regular file, otherwise disabled.
         let single_file = [file_target("/tmp/a.txt", false, true)];
         let single_folder = [file_target("/tmp/d", true, true)];
-        let multi = [
+        let multi_files = [
             file_target("/tmp/a.txt", false, true),
             file_target("/tmp/b.txt", false, true),
+        ];
+        let mixed = [
+            file_target("/tmp/a.txt", false, true),
+            file_target("/tmp/d", true, true),
+        ];
+        let with_missing = [
+            file_target("/tmp/a.txt", false, true),
+            file_target("/tmp/gone.txt", false, false),
         ];
         let editor = tab(Resource::Editor(1));
         assert!(command_applies(
@@ -1903,7 +1914,20 @@ mod file_target_tests {
             &single_file,
             &Command::OpenWith
         ));
-        for targets in [&single_folder as &[_], &multi as &[_]] {
+        assert!(command_applies(
+            Some(&editor),
+            None,
+            None,
+            None,
+            false,
+            &multi_files,
+            &Command::OpenWith
+        ));
+        for targets in [
+            &single_folder as &[_],
+            &mixed as &[_],
+            &with_missing as &[_],
+        ] {
             assert!(!command_applies(
                 Some(&editor),
                 None,

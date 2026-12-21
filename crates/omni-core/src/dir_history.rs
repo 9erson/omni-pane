@@ -19,6 +19,16 @@ pub struct DirHistory {
     forward: Vec<PathBuf>,
 }
 
+/// Outcome of a guarded single-step traversal (#282): a move to an existing
+/// folder, an all-stale stack (carrying the last pruned path for error
+/// reporting), or nothing to traverse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardedStep {
+    Moved(PathBuf),
+    Stale(PathBuf),
+    Empty,
+}
+
 impl DirHistory {
     pub fn new(current: Option<PathBuf>) -> Self {
         Self {
@@ -146,6 +156,45 @@ impl DirHistory {
             if let Ok(suffix) = p.strip_prefix(from) {
                 *p = to.join(suffix);
             }
+        }
+    }
+
+    /// Single-step back, skipping (pruning) entries `exists` rejects (#282).
+    /// The current folder is never touched by skipped entries; surviving
+    /// stack entries keep their order.
+    pub fn guarded_back(&mut self, exists: impl Fn(&Path) -> bool) -> GuardedStep {
+        self.guarded_step(false, exists)
+    }
+
+    /// Single-step forward, symmetric to [`DirHistory::guarded_back`].
+    pub fn guarded_forward(&mut self, exists: impl Fn(&Path) -> bool) -> GuardedStep {
+        self.guarded_step(true, exists)
+    }
+
+    fn guarded_step(&mut self, forward: bool, exists: impl Fn(&Path) -> bool) -> GuardedStep {
+        let mut last_stale = None;
+        loop {
+            let next = if forward {
+                self.peek_forward()
+            } else {
+                self.peek_back()
+            }
+            .map(Path::to_path_buf);
+            let Some(next) = next else { break };
+            if exists(&next) {
+                let landed = if forward {
+                    self.go_forward()
+                } else {
+                    self.go_back()
+                };
+                return landed.map_or(GuardedStep::Empty, GuardedStep::Moved);
+            }
+            self.prune(&next);
+            last_stale = Some(next);
+        }
+        match last_stale {
+            Some(p) => GuardedStep::Stale(p),
+            None => GuardedStep::Empty,
         }
     }
 
@@ -336,5 +385,75 @@ mod tests {
         assert_eq!(h.forward_entries(), ["/b"].map(PathBuf::from));
         assert!(h.back.is_empty());
         assert!(!h.prune(Path::new("/never-there")));
+    }
+
+    fn exists_in<'s>(set: &'s [&'s str]) -> impl Fn(&Path) -> bool + 's {
+        move |p: &Path| set.iter().any(|s| Path::new(s) == p)
+    }
+
+    #[test]
+    fn guarded_back_lands_on_existing_target() {
+        let mut h = hist(&["/a", "/b"]);
+        assert_eq!(
+            h.guarded_back(exists_in(&["/a"])),
+            GuardedStep::Moved(PathBuf::from("/a"))
+        );
+        assert_eq!(h.current(), Some(Path::new("/a")));
+        assert_eq!(h.forward_entries(), ["/b"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn guarded_forward_reports_empty_without_history() {
+        let mut h = DirHistory::new(Some(PathBuf::from("/a")));
+        assert_eq!(h.guarded_back(exists_in(&[])), GuardedStep::Empty);
+        assert_eq!(h.guarded_forward(exists_in(&[])), GuardedStep::Empty);
+        assert_eq!(h.current(), Some(Path::new("/a")));
+    }
+
+    #[test]
+    fn guarded_back_skips_stale_entries_and_preserves_order() {
+        // current /d, back (most-recent-first) [/a, /b, /gone1, /gone2].
+        let mut h = hist(&["/a", "/b", "/gone1", "/gone2", "/d"]);
+        assert_eq!(
+            h.guarded_back(exists_in(&["/a", "/b"])),
+            GuardedStep::Moved(PathBuf::from("/b"))
+        );
+        assert_eq!(h.current(), Some(Path::new("/b")));
+        assert_eq!(h.forward_entries(), ["/d"].map(PathBuf::from));
+        assert_eq!(
+            h.back_entries(),
+            ["/a"].map(PathBuf::from),
+            "survivors keep their order"
+        );
+        assert_eq!(
+            h.guarded_back(exists_in(&["/a"])),
+            GuardedStep::Moved(PathBuf::from("/a"))
+        );
+    }
+
+    #[test]
+    fn guarded_step_reports_last_stale_path_when_all_entries_are_gone() {
+        let mut h = hist(&["/a", "/gone1", "/gone2"]);
+        h.go_back();
+        // current /gone1, forward (nearest-first) [/gone2].
+        assert_eq!(
+            h.guarded_forward(exists_in(&["/a"])),
+            GuardedStep::Stale(PathBuf::from("/gone2"))
+        );
+        // Current untouched, stale entries pruned, nothing left to traverse.
+        assert_eq!(h.current(), Some(Path::new("/gone1")));
+        assert!(h.forward.is_empty());
+        assert_eq!(h.guarded_forward(exists_in(&["/a"])), GuardedStep::Empty);
+    }
+
+    #[test]
+    fn guarded_forward_lands_on_existing_target_after_stale_head() {
+        let mut h = hist(&["/a", "/gone", "/b"]);
+        h.go_back();
+        assert_eq!(
+            h.guarded_forward(exists_in(&["/b"])),
+            GuardedStep::Moved(PathBuf::from("/b"))
+        );
+        assert_eq!(h.current(), Some(Path::new("/b")));
     }
 }

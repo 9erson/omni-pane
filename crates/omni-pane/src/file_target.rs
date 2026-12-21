@@ -82,10 +82,12 @@ pub(crate) fn file_or_folder_target_applies(targets: &[FileTarget]) -> bool {
     targets.iter().any(|t| t.exists)
 }
 
-/// `Open With…` scope (`FileTarget`): exactly one resolved target exists
-/// and is a file, not a folder.
+/// `Open With…` scope (`FileTarget`, #336): at least one target resolves
+/// and every one of them is an existing regular file — a selection that
+/// mixes files and folders or includes missing items keeps the command
+/// disabled so no partial launch can happen.
 pub(crate) fn file_target_applies(targets: &[FileTarget]) -> bool {
-    matches!(targets, [t] if t.exists && !t.folder)
+    !targets.is_empty() && targets.iter().all(|t| t.exists && !t.folder)
 }
 
 #[cfg(test)]
@@ -235,6 +237,24 @@ mod tests {
         assert!(file_or_folder_target_applies(&multi));
         assert!(!file_target_applies(&multi));
 
+        // #336: an all-existing-regular-file multi-selection enables
+        // Open With; mixing in a missing item disables it end to end.
+        let f2 = file("probe2.txt");
+        let files_only = targets(vec![
+            FileTarget::probe(f.as_path()),
+            FileTarget::probe(f2.as_path()),
+        ]);
+        assert!(file_target_applies(&files_only));
+        let with_missing = targets(vec![
+            FileTarget::probe(f.as_path()),
+            FileTarget {
+                path: PathBuf::from("/gone"),
+                folder: false,
+                exists: false,
+            },
+        ]);
+        assert!(!file_target_applies(&with_missing));
+
         let missing = targets(vec![FileTarget {
             path: PathBuf::from("/gone"),
             folder: false,
@@ -244,6 +264,7 @@ mod tests {
         assert!(!file_target_applies(&missing));
 
         std::fs::remove_file(&f).unwrap();
+        std::fs::remove_file(&f2).unwrap();
         std::fs::remove_dir(&d).unwrap();
     }
 }

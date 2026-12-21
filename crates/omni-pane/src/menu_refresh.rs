@@ -1,7 +1,8 @@
 //! Native File menu refresh for the `Open With` section (#325).
 //!
 //! The submenu's discovered applications depend on the resolved target
-//! file, so the bar is re-installed only when that target changes. The
+//! files (one or several, #336), so the bar is re-installed only when
+//! that resolution changes. The
 //! dedup key, the pure update planner and the row cache are GPUI-free and
 //! unit-tested; the GPUI layer ([`crate::commands::build_menus`]) expands
 //! the cached rows, and the render loop calls [`refresh`] each frame with
@@ -15,15 +16,20 @@ use std::sync::Mutex;
 use crate::file_target::{FileTarget, file_target_applies};
 use crate::open_with::{self, SubmenuItem};
 
-/// The resolved-file key the submenu dedupes on: `Some` when exactly one
-/// existing file target resolves (the `Open With` scope applies), `None`
-/// otherwise. Purely path-identity based — typing, buffer edits and
-/// unrelated selection changes never alter it.
+/// The resolved-file key the submenu dedupes on: `Some` when every
+/// resolved target is an existing regular file (the `Open With` scope
+/// applies, #332/#336), `None` otherwise. Purely path-identity based —
+/// typing, buffer edits and unrelated selection changes never alter it.
 pub(crate) fn resolved_target_key(targets: &[FileTarget]) -> Option<String> {
     if !file_target_applies(targets) {
         return None;
     }
-    Some(targets[0].path.display().to_string())
+    let joined = targets
+        .iter()
+        .map(|t| t.path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(joined)
 }
 
 /// The cached submenu state: the key it was built for and the discovered
@@ -46,7 +52,12 @@ pub(crate) fn plan_update(prev: &Option<MenuState>, targets: &[FileTarget]) -> O
         return None;
     }
     let rows = match &key {
-        Some(_) => open_with::discover_apps(&[targets[0].path.clone()]),
+        Some(_) => {
+            // #336: discover across every selected file so the submenu
+            // lists only handlers that can open all of them.
+            let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
+            open_with::discover_apps(&files)
+        }
         None => Vec::new(),
     };
     Some(MenuState { key, rows })
@@ -113,11 +124,11 @@ mod tests {
     }
 
     #[test]
-    fn key_resolves_only_for_a_single_existing_file_target() {
+    fn key_resolves_only_for_all_existing_regular_file_targets() {
         let existing = file("key.txt");
         assert!(resolved_target_key(&one(existing.clone())).is_some());
 
-        // Folders, multi-selections and missing targets are not Open With
+        // Folders, mixed selections and missing targets are not Open With
         // targets.
         let folder = dir("key.d");
         assert_eq!(resolved_target_key(&one(folder.clone())), None);
@@ -130,6 +141,44 @@ mod tests {
         assert_eq!(resolved_target_key(&missing), None);
 
         std::fs::remove_file(&existing).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn multi_file_selections_get_a_key_and_change_it_together() {
+        // #336: an all-files multi-selection applies as one unit; the key
+        // covers every path so adding or removing a file rebuilds.
+        let a = file("multi-a.txt");
+        let b = file("multi-b.txt");
+        let mut targets = one(a.clone());
+        targets.push(FileTarget {
+            folder: false,
+            exists: true,
+            path: b.clone(),
+        });
+        let first = plan_update(&None, &targets).expect("multi-selection plans a rebuild");
+        assert!(first.key.is_some());
+        assert_eq!(first.rows.last(), Some(&SubmenuItem::Other));
+
+        let swapped = one(b.clone());
+        assert_ne!(
+            resolved_target_key(&targets),
+            resolved_target_key(&swapped),
+            "the key spans every selected path"
+        );
+
+        // Mixing in a folder clears the key — no partial launch.
+        let folder = dir("multi.d");
+        let mut mixed = targets.clone();
+        mixed.push(FileTarget {
+            folder: true,
+            exists: true,
+            path: folder.clone(),
+        });
+        assert_eq!(resolved_target_key(&mixed), None);
+
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&b).unwrap();
         std::fs::remove_dir(&folder).unwrap();
     }
 

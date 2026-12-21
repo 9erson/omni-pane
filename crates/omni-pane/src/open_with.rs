@@ -233,6 +233,15 @@ pub(crate) fn present_app_picker(_on_cancel: impl FnOnce()) -> Option<PathBuf> {
     None
 }
 
+/// Toast for a failed Open With launch (#336): concise, count-aware,
+/// never silent. One file names it; several report the count.
+pub(crate) fn failure_message(files: &[PathBuf]) -> String {
+    match files.len() {
+        1 => format!("Open With failed for {}", files[0].display()),
+        n => format!("Open With failed for {n} files"),
+    }
+}
+
 /// How the `Other…` handoff ended. `Canceled` is silent; anything else
 /// may be reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,5 +480,17 @@ mod tests {
             "TextEdit"
         );
         assert_eq!(app_name_from_bundle(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn failure_message_is_count_aware() {
+        assert_eq!(
+            failure_message(&[PathBuf::from("/tmp/a.md")]),
+            "Open With failed for /tmp/a.md"
+        );
+        assert_eq!(
+            failure_message(&[PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.md")]),
+            "Open With failed for 2 files"
+        );
     }
 }
