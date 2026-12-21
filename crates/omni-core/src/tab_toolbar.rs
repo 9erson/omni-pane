@@ -31,6 +31,8 @@ pub enum ToolbarAction {
     SpreadsheetToggleEdit,
     /// Toggle audio play/edit.
     AudioToggleEdit,
+    /// Run the current Python script (editor tabs on a `.py` path).
+    RunPython,
 }
 
 /// Lucide-equivalent icon identity, resolved by the UI layer.
@@ -175,6 +177,33 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
     }
 }
 
+/// The Run toolbar for a Python editor tab (issue #340): one always-enabled
+/// left-aligned Run item, no Views group.
+///
+/// Gating follows the language registry's path derivation and is
+/// re-evaluated from the tab's *current* path on every render: only a
+/// literal `.py` extension (case-insensitive) qualifies. Stub `.pyi` files
+/// stay edit-only even though the registry maps them to the Python
+/// language, and path-less untitled scratchpads stay chrome-free until
+/// Save As renames them to a `.py` file — at which point the toolbar picks
+/// the Run item up immediately, without reopening the tab.
+pub fn python_editor_run_toolbar(path: Option<&std::path::Path>) -> Option<TabToolbar> {
+    let is_script = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
+    is_script.then(|| TabToolbar {
+        left: vec![ToolbarButton {
+            label: "Run",
+            icon: ToolbarIcon::Play,
+            action: ToolbarAction::RunPython,
+            tooltip: "Run this Python script in a terminal",
+            enabled: true,
+        }],
+        views: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +285,32 @@ mod tests {
         assert!(!edit_views[0].active);
         assert!(edit_views[1].active);
         assert!(!edit.left_buttons()[0].enabled);
+    }
+
+    #[test]
+    fn python_editor_run_toolbar_gates_on_py_extension() {
+        let run = python_editor_run_toolbar(Some(std::path::Path::new("scripts/hello.py")))
+            .expect("run toolbar");
+        assert!(!run.is_empty());
+        assert!(run.views().is_none(), "single-view editor: no Views group");
+        let left = run.left_buttons();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].label, "Run");
+        assert_eq!(left[0].icon, ToolbarIcon::Play);
+        assert_eq!(left[0].action, ToolbarAction::RunPython);
+        assert_eq!(left[0].tooltip, "Run this Python script in a terminal");
+        assert!(left[0].enabled);
+
+        // Case-insensitive match, but stub `.pyi` stays edit-only even
+        // though the language registry maps it to Python.
+        assert!(python_editor_run_toolbar(Some(std::path::Path::new("A.PY"))).is_some());
+        assert!(python_editor_run_toolbar(Some(std::path::Path::new("stub.pyi"))).is_none());
+        // Path-less scratchpads and non-Python files keep the empty descriptor.
+        assert!(python_editor_run_toolbar(None).is_none());
+        assert!(python_editor_run_toolbar(Some(std::path::Path::new("a.txt"))).is_none());
+        // A directory literally named `x.py`-like extension on extension-less
+        // paths: no extension at all means no Run item.
+        assert!(python_editor_run_toolbar(Some(std::path::Path::new("Makefile"))).is_none());
     }
 
     #[test]

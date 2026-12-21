@@ -125,13 +125,100 @@ fn descriptor_of(
 }
 
 #[gpui::test]
-fn descriptor_hides_for_plain_tabs(cx: &mut TestAppContext) {
+fn descriptor_hides_for_plain_tabs_but_python_editors_derive_run(cx: &mut TestAppContext) {
+    // Amended for issue #340: this seam's no-toolbar rule now reads "no
+    // toolbar except Python script editors", so the plain editor case is
+    // asserted against a non-Python path and the Python sibling lives in
+    // `python_editor_tab_derives_run_toolbar`.
     let (_window, _path, workspace) = workspace_window(cx, "plain.txt", |p| {
         std::fs::write(p, "plain text").unwrap();
     });
     assert!(
         descriptor_of(&workspace, cx).is_none(),
         "no toolbar on plain editor"
+    );
+}
+
+#[gpui::test]
+fn python_editor_tab_derives_run_toolbar(cx: &mut TestAppContext) {
+    let (_window, path, workspace) = workspace_window(cx, "script.py", |p| {
+        std::fs::write(p, "print('hi')").unwrap();
+    });
+    let toolbar = descriptor_of(&workspace, cx).expect("run toolbar");
+    assert!(toolbar.views().is_none(), "editor tabs have no Views group");
+    let left = toolbar.left_buttons();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].label, "Run");
+    assert_eq!(
+        left[0].action,
+        omni_core::tab_toolbar::ToolbarAction::RunPython
+    );
+    assert!(left[0].enabled);
+    assert_eq!(path.extension().unwrap(), "py");
+}
+
+#[gpui::test]
+fn python_stub_and_scratchpad_get_no_run_toolbar(cx: &mut TestAppContext) {
+    // `.pyi` maps to the Python language but stays edit-only.
+    let (_window, _path, workspace) = workspace_window(cx, "types.pyi", |p| {
+        std::fs::write(p, "def f() -> int: ...").unwrap();
+    });
+    assert!(
+        descriptor_of(&workspace, cx).is_none(),
+        "no Run item on .pyi stub"
+    );
+}
+
+#[gpui::test]
+fn save_as_to_py_name_gains_run_toolbar_without_reopening(cx: &mut TestAppContext) {
+    // An untitled scratchpad (NewTab) starts chrome-free...
+    let (window, dir, workspace) = workspace_window(cx, "seed.txt", |p| {
+        std::fs::write(p, "seed").unwrap();
+    });
+    run(cx, &window, &workspace, Command::NewTab);
+    let scratch_id = cx.update(|cx| workspace.read(cx).state.current());
+    let scratch_is_editor = cx.update(|cx| {
+        matches!(
+            workspace
+                .read(cx)
+                .state
+                .tab(scratch_id)
+                .map(|t| &t.resource),
+            Some(omni_core::Resource::Editor(_))
+        )
+    });
+    let scratch_has_no_path = cx.update(|cx| workspace.read(cx).path(scratch_id).is_none());
+    assert!(scratch_is_editor && scratch_has_no_path, "untitled scratch");
+    assert!(
+        descriptor_of(&workspace, cx).is_none(),
+        "untitled scratchpad has no Run item"
+    );
+
+    // ...then Save As to a `.py` name flips the descriptor immediately on
+    // the same, still-open tab. The descriptor derives purely from the tab's
+    // current path, so we assert at that seam: the path commit Save As
+    // performs on success (`state.mark_doc_saved`, exactly what
+    // `write_editor` calls) must yield the Run toolbar without any reopen.
+    // The platform save dialog itself is covered by manual verification.
+    let target = dir.parent().unwrap().join("saved_script.py");
+    std::fs::write(&target, "scratch").unwrap();
+    let doc = cx.update(
+        |cx| match workspace.read(cx).state.tab(scratch_id).unwrap().resource {
+            omni_core::Resource::Editor(doc) => doc,
+            _ => panic!("scratch is an editor"),
+        },
+    );
+    cx.update(|cx| {
+        workspace.update(cx, |ws, _cx| {
+            ws.state.mark_doc_saved(doc, target.clone());
+        });
+    });
+    let same_tab = cx.update(|cx| workspace.read(cx).state.current() == scratch_id);
+    assert!(same_tab, "Save As keeps the tab open");
+    let toolbar = descriptor_of(&workspace, cx).expect("run toolbar after Save As");
+    assert_eq!(
+        toolbar.left_buttons()[0].action,
+        omni_core::tab_toolbar::ToolbarAction::RunPython
     );
 }
 

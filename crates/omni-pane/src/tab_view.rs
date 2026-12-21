@@ -823,6 +823,7 @@ impl TabView {
             ToolbarAction::AudioToggleEdit => {
                 Command::Viewer(ViewerCommand::Audio(AudioCommand::ToggleEdit))
             }
+            ToolbarAction::RunPython => Command::RunPythonScript,
         }
     }
 }

@@ -877,12 +877,24 @@ impl Workspace {
             match self.views.get(&tab).and_then(|view| view.toolbar_state(cx)) {
                 Some(state) => state,
                 None => {
-                    let markdown_source = matches!(
+                    let is_editor = matches!(
                         self.state.tab(tab).map(|t| &t.resource),
                         Some(Resource::Editor(_))
-                    ) && self.path(tab).is_some_and(|p| {
-                        omni_core::viewer::markdown_format_from_extension(p).is_some()
-                    });
+                    );
+                    let path = self.path(tab);
+                    let markdown_source = is_editor
+                        && path.is_some_and(|p| {
+                            omni_core::viewer::markdown_format_from_extension(p).is_some()
+                        });
+                    // Other editor tabs: Python scripts (`.py`) derive the
+                    // Run item directly from the current path — untitled
+                    // scratchpads gain it on Save As, `.pyi` stubs and plain
+                    // editors stay chrome-free (issue #340).
+                    if is_editor && !markdown_source {
+                        return omni_core::tab_toolbar::python_editor_run_toolbar(
+                            path.map(|p| p.as_path()),
+                        );
+                    }
                     markdown_source
                         .then(|| (ToolbarViewKind::Markdown, true, self.dirty(tab, cx)))?
                 }
