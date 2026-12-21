@@ -154,6 +154,22 @@ impl SelectionModel {
         }
     }
 
+    /// Rewrite every selected, anchor and primary path from `from` to `to`
+    /// after an internal rename or move, mirroring `history.rename_prefix`.
+    /// Paths outside the moved subtree keep pointing where they did.
+    pub fn rename_prefix(&mut self, from: &Path, to: &Path) {
+        let rewrite = |p: &Path| -> PathBuf {
+            match p.strip_prefix(from) {
+                Ok(suffix) if suffix.as_os_str().is_empty() => to.to_path_buf(),
+                Ok(suffix) => to.join(suffix),
+                Err(_) => p.to_path_buf(),
+            }
+        };
+        self.selected = self.selected.iter().map(|p| rewrite(p)).collect();
+        self.anchor = self.anchor.as_ref().map(|p| rewrite(p));
+        self.primary = self.primary.as_ref().map(|p| rewrite(p));
+    }
+
     pub fn contains(&self, path: &Path) -> bool {
         self.selected.contains(path)
     }
@@ -334,6 +350,22 @@ mod tests {
         // A fresh extend still forms a sane range from the new anchor.
         m.extend_to(&s[3], &after);
         assert_eq!(m.ordered_selected(&after), vec![s[2].clone(), s[3].clone()]);
+    }
+
+    #[test]
+    fn rename_prefix_remaps_selection_anchor_and_primary() {
+        let s = paths(["/d/old/a", "/d/old/b", "/d/keep", "/d/newdir/a"]);
+        let mut m = SelectionModel::default();
+        m.select_single(&s[0], &s);
+        m.toggle(&s[1], &s);
+        m.toggle(&s[2], &s);
+        m.rename_prefix(Path::new("/d/old"), Path::new("/d/new"));
+        let after = paths(["/d/new/a", "/d/new/b", "/d/keep"]);
+        assert_eq!(m.ordered_selected(&after), after.clone());
+        assert_eq!(m.primary(), Some(after[2].as_path()));
+        // The remapped anchor still works: extending to it collapses to it.
+        m.extend_to(&after[0], &after);
+        assert_eq!(m.ordered_selected(&after), vec![after[0].clone()]);
     }
 
     #[test]
