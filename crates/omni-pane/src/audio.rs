@@ -1,4 +1,4 @@
-use super::{Command, large_file, name};
+use super::{Command, name};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, FocusHandle, Focusable, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Render, Task, Timer, Window, canvas, div,
@@ -1495,9 +1495,27 @@ impl AudioView {
                             .child(
                                 Button::new("audio-reveal")
                                     .small()
-                                    .label("Reveal in Finder")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        large_file::reveal_in_finder(&this.path);
+                                    .label("Show in Finder")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::ShowInFinder,
+                                            }),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("audio-open-with")
+                                    .small()
+                                    .label("Open With…")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::OpenWith,
+                                            }),
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),
@@ -1604,7 +1622,6 @@ impl Focusable for AudioView {
 impl Render for AudioView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.workspace_run.clone();
-        let path_for_menu = self.path.clone();
         let context_menu =
             move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
                 use crate::viewer_commands::{AudioCommand, ViewerCommand};
@@ -1627,13 +1644,27 @@ impl Render for AudioView {
                             }),
                     );
                 }
-                let reveal_path = path_for_menu.clone();
-                menu.separator()
+                // #326: standardized unified external-handoff commands.
+                menu = menu
+                    .separator()
                     .item(
-                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
-                            large_file::reveal_in_finder(&reveal_path);
+                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                            w.dispatch_action(
+                                Box::new(crate::commands::Run {
+                                    command: Command::ShowInFinder,
+                                }),
+                                cx,
+                            );
                         }),
-                    )
+                    );
+                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: Command::OpenWith,
+                        }),
+                        cx,
+                    );
+                }))
             };
 
         let content: AnyElement = if self.editing {

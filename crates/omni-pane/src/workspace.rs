@@ -992,16 +992,26 @@ impl Workspace {
         let focused = self
             .focused_files(w, cx)
             .or_else(|| self.palette_files_focus.clone());
-        let focused_selection = focused
-            .as_ref()
-            .and_then(|files| files.read(cx).selected().map(Path::to_owned));
-        let directory_selection: Vec<PathBuf> = self
+        let directory = self
             .views
             .get(&self.state.current())
             .and_then(|v| v.as_directory())
-            .and_then(|dir| dir.read(cx).selected().map(Path::to_owned))
-            .into_iter()
-            .collect();
+            .cloned();
+        // #335: the multi-selection flows through `directory_selection`; the
+        // single-path focused slot is suppressed when it would just mirror
+        // the focused directory tab (it outranks the slice in the resolver).
+        let focused_is_directory = focused.as_ref() == directory.as_ref();
+        let focused_selection = if focused_is_directory {
+            None
+        } else {
+            focused
+                .as_ref()
+                .and_then(|files| files.read(cx).selected().map(Path::to_owned))
+        };
+        let directory_selection: Vec<PathBuf> = directory
+            .as_ref()
+            .map(|dir| dir.read(cx).selected_paths())
+            .unwrap_or_default();
         let active_path = self.copyable_active_path(self.state.current()).cloned();
         let explorer_selection = if self.state.explorer() {
             self.explorer.read(cx).selected().map(Path::to_owned)
@@ -1029,19 +1039,25 @@ impl Workspace {
         let focused = self
             .focused_files(w, cx)
             .or_else(|| self.palette_files_focus.clone());
-        let focused_selection = focused
-            .as_ref()
-            .and_then(|files| files.read(cx).selected().map(Path::to_owned));
         let directory = self
             .views
             .get(&self.state.current())
             .and_then(|v| v.as_directory())
             .cloned();
+        // #335: as in `resolve_copy_targets`, keep the single-path focused
+        // slot from mirroring the focused directory tab's multi-selection.
+        let focused_is_directory = focused.as_ref() == directory.as_ref();
+        let focused_selection = if focused_is_directory {
+            None
+        } else {
+            focused
+                .as_ref()
+                .and_then(|files| files.read(cx).selected().map(Path::to_owned))
+        };
         let directory_selection: Vec<PathBuf> = directory
             .as_ref()
-            .and_then(|dir| dir.read(cx).selected().map(Path::to_owned))
-            .into_iter()
-            .collect();
+            .map(|dir| dir.read(cx).selected_paths())
+            .unwrap_or_default();
         let directory_folder = directory.as_ref().and_then(|dir| dir.read(cx).directory());
         let active_path = self.copyable_active_path(self.state.current()).cloned();
         let explorer_selection = if self.state.explorer() {
@@ -1343,7 +1359,9 @@ impl Workspace {
         let _ = active_tab;
     }
 
-    pub(super) fn close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+    /// True when closing `id` would discard unsaved content: it is the
+    /// last view of a dirty resource.
+    fn close_dirty(&self, id: Id, cx: &App) -> bool {
         let last = self
             .state
             .tabs()
@@ -1351,7 +1369,17 @@ impl Workspace {
             .filter(|t| t.resource == self.state.tabs()[&id].resource)
             .count()
             == 1;
-        let dirty = last && self.dirty(id, cx);
+        last && self.dirty(id, cx)
+    }
+
+    /// True when closing `id` must go through a confirmation prompt: it is
+    /// the last view of a dirty resource, or it runs a busy process.
+    fn close_protected(&self, id: Id, cx: &App) -> bool {
+        self.close_dirty(id, cx) || self.views.get(&id).is_some_and(|v| v.is_busy(cx))
+    }
+
+    pub(super) fn close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let dirty = self.close_dirty(id, cx);
         let busy = self.views.get(&id).is_some_and(|v| v.is_busy(cx));
         if dirty || busy {
             let options = if dirty {
@@ -1387,6 +1415,71 @@ impl Workspace {
         } else {
             self.finish_close(id, w, cx)
         }
+    }
+
+    /// Batch close for Close Others / Close Tabs to the Right. Clean
+    /// targets close immediately; each protected target prompts one at a
+    /// time, waiting for the previous prompt's answer before presenting
+    /// the next, because two AppKit sheets on one window back-to-back
+    /// raise an exception or lose the second prompt.
+    pub(super) fn close_many(&mut self, targets: Vec<Id>, w: &mut Window, cx: &mut Context<Self>) {
+        let mut queue: std::collections::VecDeque<Id> = targets
+            .into_iter()
+            .filter(|id| self.state.tab(*id).is_some())
+            .collect();
+        while let Some(&id) = queue.front() {
+            if self.close_protected(id, cx) {
+                break;
+            }
+            queue.pop_front();
+            self.finish_close(id, w, cx);
+        }
+        if queue.is_empty() {
+            return;
+        }
+        cx.spawn_in(w, async move |weak, cx| {
+            while let Some(id) = queue.pop_front() {
+                let Ok(Some((dirty, answer))) = weak.update_in(cx, |this, w, cx| {
+                    // The tab may have been closed by another means while
+                    // an earlier prompt in this batch was answered.
+                    if this.state.tab(id).is_none() || !this.close_protected(id, cx) {
+                        return None;
+                    }
+                    let dirty = this.close_dirty(id, cx);
+                    let options = if dirty {
+                        vec!["Save", "Cancel", "Discard"]
+                    } else {
+                        vec!["Terminate", "Cancel"]
+                    };
+                    let answer = w.prompt(
+                        PromptLevel::Warning,
+                        if dirty {
+                            "Save changes before closing?"
+                        } else {
+                            "Terminate the running process?"
+                        },
+                        Some(&this.title(id, cx)),
+                        &options,
+                        cx,
+                    );
+                    Some((dirty, answer))
+                }) else {
+                    return;
+                };
+                let Ok(choice) = answer.await else { return };
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    if this.state.tab(id).is_none() {
+                        return;
+                    }
+                    match choice {
+                        0 if dirty => this.save(id, false, true, w, cx),
+                        0 | 2 => this.finish_close(id, w, cx),
+                        _ => {}
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {

@@ -120,7 +120,10 @@ pub fn submit_add_folder(
     match probe(&target) {
         Some(PathKind::Dir) => {
             let canonical = target.canonicalize().unwrap_or(target);
-            if roots.contains(&canonical) {
+            if roots
+                .iter()
+                .any(|r| r.canonicalize().ok().as_deref() == Some(canonical.as_path()))
+            {
                 AddFolderSubmit::Duplicate(canonical)
             } else {
                 AddFolderSubmit::Added(canonical)

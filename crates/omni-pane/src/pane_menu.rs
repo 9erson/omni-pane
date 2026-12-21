@@ -95,8 +95,15 @@ pub fn build_new_tab_menu(
 ) -> MenuDescriptor<Command> {
     let mut entries = Vec::with_capacity(NEW_TAB_MENU_ORDER.len());
     for command in new_tab_menu_commands() {
-        let Some(label) = command_registry::palette_label(&command) else {
-            continue;
+        // Menu-specific override: the palette keeps "New Tab", but the `+ ▾`
+        // dropdown spells out "New Scratch Tab" per the spec.
+        let label = if command == Command::NewTab {
+            "New Scratch Tab"
+        } else {
+            let Some(label) = command_registry::palette_label(&command) else {
+                continue;
+            };
+            label
         };
         let shortcut = resolve_shortcut(&command, label);
         entries.push(MenuEntry::Item(MenuItem::pane(
@@ -232,7 +239,10 @@ mod tests {
     fn new_tab_menu_lists_scratch_terminal_browser_in_order() {
         let descriptor = build_new_tab_menu(&mut no_shortcut);
         let found: Vec<_> = descriptor.items().map(|item| item.label.clone()).collect();
-        assert_eq!(found, vec!["New Tab", "New Terminal", "New Browser"]);
+        assert_eq!(
+            found,
+            vec!["New Scratch Tab", "New Terminal", "New Browser"]
+        );
     }
 
     #[test]

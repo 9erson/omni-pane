@@ -183,10 +183,10 @@ impl Workspace {
     /// the dirty-buffer prompt saves first through `save`, explicitly.
     pub(super) fn run_python_now(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         let resolved = omni_core::python_run::resolve_python(&path);
-        let command = omni_core::python_run::build_python_command(
+        let command = run_seed_command(&omni_core::python_run::build_python_command(
             &resolved.interpreter,
             &path.to_string_lossy(),
-        );
+        ));
         // Fresh tab per Run: cwd is the script's folder; the seed is
         // runtime-only on the Terminal view and never persisted —
         // session restore and reopen-closed return plain shells.
@@ -201,6 +201,18 @@ impl Workspace {
             terminal.update(cx, |terminal, cx| terminal.seed(command, cx));
         }
     }
+}
+
+/// Compose the terminal seed for a Run: the run command with a status report
+/// appended on the SAME line, so the tab shows the visible exit status
+/// (including 130 after Ctrl+C) while the shell stays open at its prompt.
+/// One line only: a second queued line would be consumed by an interactive
+/// script's `input()` as the answer instead of reaching the shell.
+fn run_seed_command(command: &str) -> String {
+    format!(
+        "{}; printf '[exit status: %s]\\n' \"$?\"\n",
+        command.trim_end_matches('\n')
+    )
 }
 
 /// What the dirty-run prompt's choice maps to. `None` (Cancel or a
@@ -224,7 +236,7 @@ fn run_choice_action(choice: usize) -> Option<RunAction> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RunAction, run_choice_action};
+    use super::{RunAction, run_choice_action, run_seed_command};
 
     #[test]
     fn run_choice_action_proceeds_only_for_save_and_run_saved() {
@@ -232,6 +244,15 @@ mod tests {
         assert_eq!(run_choice_action(1), Some(RunAction::RunSaved));
         assert_eq!(run_choice_action(2), None);
         assert_eq!(run_choice_action(3), None);
+    }
+
+    #[test]
+    fn run_seed_command_appends_a_status_report_on_the_same_line() {
+        let seed = run_seed_command("'python3' '/tmp/fail.py'\n");
+        assert_eq!(
+            seed,
+            "'python3' '/tmp/fail.py'; printf '[exit status: %s]\\n' \"$?\"\n"
+        );
     }
 }
 
@@ -730,13 +751,13 @@ impl Workspace {
                         self.state.tabs()[&id].pinned
                     }),
                 };
-                // Each close runs through the ordinary protected path, so
-                // dirty buffers and busy terminals prompt per tab.
-                for id in targets {
-                    if self.state.tab(id).is_some() {
-                        self.close(id, w, cx);
-                    }
-                }
+                // Each close runs through the ordinary protected path, but
+                // serially: clean targets close immediately and each
+                // dirty/busy target waits for the previous prompt's answer
+                // (`Workspace::close_many`), because two AppKit sheets on
+                // one window back-to-back raise an exception or lose the
+                // second prompt.
+                self.close_many(targets, w, cx);
             }
             Command::Save => self.save(self.state.current(), false, false, w, cx),
             // OS-integrated Edit verbs: forward to the focused element so the

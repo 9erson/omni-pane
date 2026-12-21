@@ -350,7 +350,9 @@ pub fn build_explorer_menu(
     item(
         &mut entries,
         ExplorerMenuAction::GetInfo,
-        flags.get_info_available && single,
+        // #331: multi-selections get the summary card, so Get Info stays
+        // enabled for any non-empty selection.
+        flags.get_info_available && target.selection_count > 0,
         None,
     );
     entries.push(MenuEntry::Separator);
@@ -632,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn get_info_enables_only_with_the_capability_and_a_single_selection() {
+    fn get_info_enables_with_the_capability_and_any_selection() {
         let flags = ExplorerMenuFlags {
             get_info_available: true,
             ..Default::default()
@@ -644,9 +646,23 @@ mod tests {
                 .unwrap()
                 .enabled
         );
+        // #331: multi-selections keep Get Info enabled (summary card).
         let mut multi = target();
         multi.selection_count = 2;
         let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &multi, flags, false, &[]);
+        assert!(
+            d.items()
+                .find(|i| i.command == ExplorerMenuAction::GetInfo)
+                .unwrap()
+                .enabled
+        );
+        let d = build_explorer_menu_default(
+            ExplorerSurface::Sidebar,
+            &target(),
+            ExplorerMenuFlags::default(),
+            false,
+            &[],
+        );
         assert!(
             !d.items()
                 .find(|i| i.command == ExplorerMenuAction::GetInfo)

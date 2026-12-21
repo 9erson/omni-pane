@@ -110,6 +110,102 @@ mod tests {
             PageLoadOutcome::Synced
         );
     }
+
+    // #221: one-shot Google-search fallback on WebKit navigation failures.
+
+    #[test]
+    fn explicit_navigate_submission_arms_pending_fallback() {
+        let mut nav = BrowserTabNav::new();
+        nav.submit_navigate("example.com", "https://example.com/".into());
+        assert!(nav.is_pending_fallback());
+        assert_eq!(nav.persisted_url(), "https://example.com/");
+    }
+
+    #[test]
+    fn programmatic_navigation_disarms_fallback() {
+        let mut nav = BrowserTabNav::new();
+        nav.submit_navigate("example.com", "https://example.com/".into());
+        nav.navigate("https://example.com/other".into());
+        assert!(!nav.is_pending_fallback());
+        assert_eq!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::NoPendingFallback
+        );
+    }
+
+    #[test]
+    fn committed_load_clears_fallback_arming() {
+        let mut nav = BrowserTabNav::new();
+        nav.submit_navigate("example.com", "https://example.com/".into());
+        nav.page_loaded("https://example.com/".into());
+        assert!(!nav.is_pending_fallback());
+        assert_eq!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::NoPendingFallback
+        );
+    }
+
+    #[test]
+    fn failure_falls_back_once_to_google_search_of_typed_string() {
+        let mut nav = BrowserTabNav::new();
+        nav.submit_navigate("  example docs  ", "https://example.com/docs".into());
+        assert_eq!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::FallbackSearch {
+                query: "example docs".into(),
+                url: "https://www.google.com/search?q=example%20docs".into(),
+            }
+        );
+        // The fallback navigation itself never re-arms.
+        assert!(!nav.is_pending_fallback());
+        assert_eq!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::NoPendingFallback
+        );
+    }
+
+    #[test]
+    fn fallback_never_re_arms_after_it_fired() {
+        let mut nav = BrowserTabNav::new();
+        nav.submit_navigate("broken.test", "https://broken.test/".into());
+        assert!(matches!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::FallbackSearch { .. }
+        ));
+        nav.submit_navigate("other.test", "https://other.test/".into());
+        assert!(!nav.is_pending_fallback());
+        assert_eq!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::NoPendingFallback
+        );
+    }
+
+    #[test]
+    fn search_submissions_do_not_arm_fallback() {
+        let mut nav = BrowserTabNav::new();
+        nav.begin_search("rust gpui", SEARCH_URL.to_string());
+        assert!(!nav.is_pending_fallback());
+        assert_eq!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::NoPendingFallback
+        );
+    }
+
+    #[test]
+    fn fallback_coexists_with_active_search_state() {
+        let mut nav = BrowserTabNav::new();
+        nav.begin_search("rust gpui", SEARCH_URL.to_string());
+        nav.submit_navigate("docs.rs", "https://docs.rs/".into());
+        assert!(!nav.is_active_search());
+        assert!(nav.is_pending_fallback());
+        assert_eq!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::FallbackSearch {
+                query: "docs.rs".into(),
+                url: "https://www.google.com/search?q=docs.rs".into(),
+            }
+        );
+    }
 }
 
 /// Whether a page-load URL update kept an active search's preserved display.
@@ -123,6 +219,15 @@ pub enum PageLoadOutcome {
 
 /// Navigation state for one browser tab: the real loaded URL plus optional
 /// active-search display state preserving the user's typed query.
+/// #221: what resolving a reported WebKit navigation failure should do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NavigationFailureOutcome {
+    /// No fallback is armed; the failure surfaces without a redirect.
+    NoPendingFallback,
+    /// The original typed address should be retried once as a Google search.
+    FallbackSearch { query: String, url: String },
+}
+
 #[derive(Debug, Default)]
 pub struct BrowserTabNav {
     loaded_url: String,
@@ -130,6 +235,11 @@ pub struct BrowserTabNav {
     /// The most recent search after its display was released; remembered so
     /// Back/Forward onto the results page re-attaches the preserved query.
     detached_search: Option<ActiveSearch>,
+    /// #221: typed string from the last explicit address-bar Navigate
+    /// submission, held until WebKit commits the load or reports a failure.
+    pending_fallback: Option<String>,
+    /// #221: set once the one-shot fallback fires; never re-arms afterwards.
+    fallback_spent: bool,
 }
 
 #[derive(Debug)]
@@ -143,11 +253,44 @@ impl BrowserTabNav {
         Self::default()
     }
 
-    /// Record a direct or programmatic navigation; any preserved query clears.
+    /// Record a direct or programmatic navigation; any preserved query clears
+    /// and #221 fallback arming disarms (only explicit address-bar Navigate
+    /// submissions arm the fallback).
     pub fn navigate(&mut self, url: String) {
         self.active_search = None;
         self.detached_search = None;
+        self.pending_fallback = None;
         self.loaded_url = url;
+    }
+
+    /// #221: record an explicit address-bar submission that classified as
+    /// Navigate. Arms the one-shot Google-search fallback with the original
+    /// typed string unless the fallback has already fired on this tab.
+    pub fn submit_navigate(&mut self, typed: &str, url: String) {
+        self.navigate(url);
+        if !self.fallback_spent {
+            self.pending_fallback = Some(typed.trim().to_string());
+        }
+    }
+
+    /// Whether a navigation failure for `url` still has a pending fallback
+    /// armed; the WebKit failure probe uses this to skip resolved loads.
+    pub fn is_pending_fallback(&self) -> bool {
+        self.pending_fallback.is_some()
+    }
+
+    /// #221: resolve a reported WebKit provisional/committed navigation
+    /// failure. Falls back once to a Google search of the original typed
+    /// string; the fallback navigation never re-arms.
+    pub fn navigation_failed(&mut self) -> NavigationFailureOutcome {
+        let Some(query) = self.pending_fallback.take() else {
+            return NavigationFailureOutcome::NoPendingFallback;
+        };
+        self.fallback_spent = true;
+        NavigationFailureOutcome::FallbackSearch {
+            url: crate::address_bar::search_url(&query),
+            query,
+        }
     }
 
     /// Record an address-bar search submission; preserves the trimmed input.
@@ -164,6 +307,8 @@ impl BrowserTabNav {
     /// Fold a page-load URL update into the state and report whether the
     /// preserved query display survives.
     pub fn page_loaded(&mut self, url: String) -> PageLoadOutcome {
+        // A committed load is a genuine navigation; #221 arming clears.
+        self.pending_fallback = None;
         let candidates = [self.active_search.as_ref(), self.detached_search.as_ref()];
         let matched = candidates
             .into_iter()

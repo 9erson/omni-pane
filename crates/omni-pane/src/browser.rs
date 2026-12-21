@@ -8,7 +8,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     webview::WebView,
 };
-use omni_core::active_search::{BrowserTabNav, PageLoadOutcome};
+use omni_core::active_search::{BrowserTabNav, NavigationFailureOutcome, PageLoadOutcome};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 pub struct NewTab(pub String);
@@ -29,6 +29,9 @@ enum Message {
     Title(String),
     NewTab(String),
     Download(String),
+    /// #221: the post-load probe found the WebKit provisional navigation
+    /// never committed for the armed submission.
+    NavigationFailed,
 }
 
 pub struct Browser {
@@ -36,6 +39,7 @@ pub struct Browser {
     web: Option<Entity<WebView>>,
     _context: WebContext,
     _events: Task<()>,
+    probe_tx: smol::channel::Sender<Message>,
     nav: BrowserTabNav,
     title: String,
     error: Option<String>,
@@ -88,6 +92,7 @@ impl Browser {
                         Message::Title(title) => this.title = title,
                         Message::NewTab(url) => cx.emit(NewTab(url)),
                         Message::Download(status) => this.download = Some(status),
+                        Message::NavigationFailed => this.resolve_navigation_failure(window, cx),
                     }
                     cx.notify();
                 });
@@ -158,6 +163,7 @@ impl Browser {
             web,
             _context: context,
             _events: events,
+            probe_tx: tx.clone(),
             nav: BrowserTabNav::new(),
             title: String::new(),
             error,
@@ -181,8 +187,9 @@ impl Browser {
             }
             omni_core::address_bar::AddressBarInput::Navigate(url) => {
                 let target = url.clone();
-                self.nav.navigate(target.clone());
+                self.nav.submit_navigate(value, target.clone());
                 self.navigate(&target, Some(url), window, cx);
+                self.schedule_failure_probe(target, cx);
             }
             omni_core::address_bar::AddressBarInput::Search(url) => {
                 self.nav.begin_search(value, url.clone());
@@ -190,6 +197,58 @@ impl Browser {
             }
         }
     }
+    /// #221: after the load window, verify WebKit actually committed the
+    /// armed navigation. lb-wry surfaces no `didFailProvisionalNavigation`
+    /// callback, so a failed provisional navigation is detected by asking the
+    /// live page for its URL: if it never became the target, the navigation
+    /// failed and the fallback resolves it. A committed load has already
+    /// cleared the arming, so the probe is skipped.
+    fn schedule_failure_probe(&mut self, target: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.nav.is_pending_fallback() {
+                    return;
+                }
+                let Some(web) = &this.web else { return };
+                let probe_tx = this.probe_tx.clone();
+                let _ = web.read(cx).raw().evaluate_script_with_callback(
+                    "window.location.href",
+                    move |result| {
+                        // The result is a JSON string literal; unwrap quotes.
+                        let actual = result.trim().trim_matches('"');
+                        if actual != target.as_str() {
+                            let _ = probe_tx.try_send(Message::NavigationFailed);
+                        }
+                    },
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// #221: resolve a reported WebKit navigation failure through the
+    /// omni-core state machine: fall back once to a Google search of the
+    /// original typed string.
+    fn resolve_navigation_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let NavigationFailureOutcome::FallbackSearch { query, url } =
+            self.nav.navigation_failed()
+        {
+            self.error = Some(format!(
+                "Couldn't reach the address. Searching Google for \u{201c}{query}\u{201d}\u{2026}"
+            ));
+            self.address
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+            let target = url.clone();
+            if let Some(web) = &self.web {
+                let _ = web.read(cx).raw().load_url(&target);
+            }
+        }
+        cx.notify();
+    }
+
     fn navigate(
         &mut self,
         value: &str,

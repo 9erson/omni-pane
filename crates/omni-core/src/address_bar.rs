@@ -174,7 +174,8 @@ fn percent_encode_query(query: &str) -> String {
     encoded
 }
 
-fn search_url(query: &str) -> String {
+/// Google search-results URL for a raw query string (#221 fallback reuse).
+pub fn search_url(query: &str) -> String {
     format!("{SEARCH_URL}?q={}", percent_encode_query(query))
 }
 

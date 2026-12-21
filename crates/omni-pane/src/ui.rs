@@ -510,8 +510,8 @@ impl Workspace {
                 };
                 let active = this.state.tab(active_tab);
                 let descriptor =
-                    crate::pane_menu::build_pane_menu(active, &mut |command, label| {
-                        Some(commands::shortcut_label(label, *command, w))
+                    crate::pane_menu::build_pane_menu(active, &mut |command, _label| {
+                        commands::resolved_shortcut(*command, w)
                     });
                 present_pane_header_menu(this, &descriptor, trigger, active_tab, w, cx);
             }
@@ -528,8 +528,8 @@ impl Workspace {
                     width: bounds.size.width.to_f64(),
                     height: bounds.size.height.to_f64(),
                 };
-                let descriptor = crate::pane_menu::build_new_tab_menu(&mut |command, label| {
-                    Some(commands::shortcut_label(label, *command, w))
+                let descriptor = crate::pane_menu::build_new_tab_menu(&mut |command, _label| {
+                    commands::resolved_shortcut(*command, w)
                 });
                 present_pane_header_menu(this, &descriptor, trigger, active_tab, w, cx);
             }

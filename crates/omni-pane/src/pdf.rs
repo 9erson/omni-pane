@@ -1,4 +1,4 @@
-use super::{Command, large_file, name};
+use super::{Command, name};
 use futures::channel::oneshot;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle,
@@ -2729,9 +2729,27 @@ impl PdfView {
                             .child(
                                 Button::new("pdf-reveal")
                                     .small()
-                                    .label("Reveal in Finder")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        large_file::reveal_in_finder(&this.path);
+                                    .label("Show in Finder")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::ShowInFinder,
+                                            }),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("pdf-open-with")
+                                    .small()
+                                    .label("Open With…")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::OpenWith,
+                                            }),
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),
@@ -2761,7 +2779,6 @@ impl Focusable for PdfView {
 impl Render for PdfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.workspace_run.clone();
-        let path_for_menu = self.path.clone();
         // #350: the context-menu Copy entry appears only while a drag text
         // selection exists (dynamic-entry precedent from the Files menu).
         let has_selection = self.selection_page.is_some()
@@ -2830,13 +2847,27 @@ impl Render for PdfView {
                             }
                         }),
                     );
-                let reveal_path = path_for_menu.clone();
-                menu.separator()
+                // #326: standardized unified external-handoff commands.
+                menu = menu
+                    .separator()
                     .item(
-                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
-                            large_file::reveal_in_finder(&reveal_path);
+                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                            w.dispatch_action(
+                                Box::new(crate::commands::Run {
+                                    command: Command::ShowInFinder,
+                                }),
+                                cx,
+                            );
                         }),
-                    )
+                    );
+                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: Command::OpenWith,
+                        }),
+                        cx,
+                    );
+                }))
             };
 
         let content: AnyElement = if let Some(reason) = self.error.clone() {

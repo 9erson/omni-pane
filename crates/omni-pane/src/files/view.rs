@@ -49,7 +49,14 @@ use omni_core::secondary_click::{
 /// an expanded favorited folder still drags as a workspace item and moves,
 /// never reorders.
 #[derive(Clone)]
-struct Drag(Vec<PathBuf>, bool);
+pub(crate) struct Drag {
+    paths: Vec<PathBuf>,
+    favorite_origin: bool,
+    /// Esc-cancellation flag (#295). Lives on the payload entity — not on
+    /// the source surface — so a drop handled by a different surface (a
+    /// directory tab, the Explorer sidebar) sees the same cancellation.
+    cancelled: bool,
+}
 
 /// #334: the ordered drag payload, pure — the whole selection in visual
 /// order when the dragged row belongs to it, else just that row.
@@ -68,10 +75,10 @@ impl Render for Drag {
                 .bg(cx.theme().popover)
                 .rounded_md()
                 .px_2()
-                .child(if self.0.len() > 1 {
-                    format!("{} items", self.0.len())
+                .child(if self.paths.len() > 1 {
+                    format!("{} items", self.paths.len())
                 } else {
-                    self.0
+                    self.paths
                         .first()
                         .map(|p| name(p))
                         .unwrap_or_else(|| String::from("(empty)"))
@@ -279,18 +286,9 @@ impl Files {
                 }
             }
             Terminal => cx.emit(FileEvent::Terminal(folder)),
-            External | Finder | QuickLook => {
-                let mut command = std::process::Command::new(if cmd == QuickLook {
-                    "/usr/bin/qlmanage"
-                } else {
-                    "/usr/bin/open"
-                });
-                if cmd == Finder {
-                    command.arg("-R");
-                } else if cmd == QuickLook {
-                    command.arg("-p");
-                }
-                command.arg(p);
+            QuickLook => {
+                let mut command = std::process::Command::new("/usr/bin/qlmanage");
+                command.arg("-p").arg(p);
                 cx.background_executor()
                     .spawn(async move {
                         let _ = command.status();
@@ -427,8 +425,11 @@ impl Files {
             }
             return;
         }
-        // Esc during an active file drag cancels it with zero filesystem
-        // side effects; the next drop is consumed by `cancel_drag` (#295).
+        // Esc during an active file drag or marquee cancels it with zero
+        // filesystem side effects (#295). The cancelled flag lives on the
+        // Drag payload entity so a cross-surface drop sees it too. With
+        // nothing in flight, Esc is *not* consumed here — it bubbles so the
+        // workspace can dismiss toasts.
         if k.key == "escape" {
             // #328: Esc mid-marquee cancels the drag and restores the exact
             // pre-drag selection.
@@ -441,9 +442,14 @@ impl Files {
                 cx.stop_propagation();
                 return;
             }
-            self.drag_cancelled = true;
-            cx.stop_propagation();
-            return;
+            // A drag that already ended releases its payload entity, so a
+            // stale weak handle upgrades to `None` and Esc stays free.
+            if let Some(drag) = self.active_drag.take().and_then(|d| d.upgrade()) {
+                let _ = drag.update(cx, |d, _| d.cancelled = true);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
         }
         // #327/#329: multi-select keyboard on both surfaces — directory tabs
         // and the sidebar tree. ⇧Up/⇧Down/⇧Home/⇧End extend or contract from
@@ -681,11 +687,7 @@ impl Files {
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
         let mut items = vec![("New File…", NewFile), ("New Folder…", NewFolder)];
         if !background {
-            items.extend([
-                ("Open in Tab", Open),
-                ("Open Externally", External),
-                ("Quick Look", QuickLook),
-            ]);
+            items.extend([("Open in Tab", Open), ("Quick Look", QuickLook)]);
             if self.roots.contains(&p) {
                 items.push(("Remove from Workspace", Remove))
             } else if folder && self.history.current().is_none() {
@@ -709,7 +711,7 @@ impl Files {
         if CLIP.with_borrow(|c| c.is_some()) {
             items.push(("Paste", Paste))
         }
-        items.extend([("Reveal in Finder", Finder), ("Terminal Here", Terminal)]);
+        items.extend([("Terminal Here", Terminal)]);
         let has_undo = !self.undo.is_empty();
         if has_undo {
             items.push(("Undo", Undo))
@@ -740,17 +742,29 @@ impl Files {
                 }))
             };
             for &(label, cmd) in &items {
-                if matches!(cmd, Open | Rename | Finder) {
+                if matches!(cmd, Open | Rename) {
                     menu = menu.separator()
-                }
-                if cmd == Finder {
-                    menu = copy_path_menu(menu, weak.clone(), p.clone());
                 }
                 let weak = weak.clone();
                 let p = p.clone();
                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
                     let _ = weak.update(cx, |this, cx| this.command(cmd, p.clone(), w, cx));
                 }));
+            }
+            // Show in Finder routes through the #322 shared reveal helper on
+            // the explicit menu target, like the unified Explorer row menu —
+            // the legacy files-private `Finder` command is gone (#326).
+            menu = copy_path_menu(menu, weak.clone(), p.clone());
+            {
+                let weak = weak.clone();
+                let target = p.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Show in Finder").on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.reveal_explicit(&target, cx);
+                        });
+                    }),
+                );
             }
             if !background {
                 let weak = weak.clone();
@@ -1056,7 +1070,9 @@ impl Files {
                     {
                         w.focus(&this.focus);
                         this.secondary_select(&p, secondary_section, cx);
-                        this.open_row_menu(&p, row.folder, e.position, w, cx);
+                        // #337: hold the menu for the mouse-up — see the
+                        // right-click handler below.
+                        this.pending_row_menu = Some((p.clone(), row.folder, e.position));
                         cx.stop_propagation();
                         return;
                     }
@@ -1177,30 +1193,53 @@ impl Files {
                     }
                 }
             }))
+            // #304: macOS Control-left-click is a secondary click, so its
+            // canonical menu also waits for the mouse-up (#337). A plain
+            // left-click leaves no pending menu and this handler is a no-op.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseUpEvent, w, cx| {
+                    this.present_pending_row_menu(w, cx);
+                }),
+            )
             // #304: right-click is a reliable secondary click: select + focus
-            // the row (preserving an existing selection) before the unified
-            // canonical menu (#306) opens at the pointer; no preview,
+            // the row (preserving an existing selection); the unified
+            // canonical menu (#306) opens at the pointer on the matching
+            // mouse-up (#337), so AppKit's tracking loop never starts inside
+            // a GPUI update or while the button is still held; no preview,
             // navigation or drag.
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
                     w.focus(&this.focus);
                     this.secondary_select(&secondary_target, secondary_section, cx);
-                    this.open_row_menu(&secondary_target, row.folder, e.position, w, cx);
+                    this.pending_row_menu =
+                        Some((secondary_target.clone(), row.folder, e.position));
                     cx.stop_propagation();
                 }),
             )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseUpEvent, w, cx| {
+                    this.present_pending_row_menu(w, cx);
+                }),
+            )
             .on_drag(
-                Drag(
-                    drag_payload(&row.path, &self.selected_paths()),
-                    row.section.is_favorite(),
-                ),
+                Drag {
+                    paths: drag_payload(&row.path, &self.selected_paths()),
+                    favorite_origin: row.section.is_favorite(),
+                    cancelled: false,
+                },
                 {
-                    // A fresh drag re-arms drops (Esc cancellation is per-drag).
+                    // Fresh drags start un-cancelled; the payload entity is
+                    // remembered so Esc can mark it cancelled (#295).
                     let drag_state = cx.weak_entity();
                     move |d, _, _, cx| {
-                        let _ = drag_state.update(cx, |this, _| this.drag_cancelled = false);
-                        cx.new(|_| d.clone())
+                        let drag = cx.new(|_| d.clone());
+                        let _ = drag_state.update(cx, |this, _| {
+                            this.active_drag = Some(drag.downgrade());
+                        });
+                        drag
                     }
                 },
             );
@@ -1216,10 +1255,15 @@ impl Files {
             let mut drop_line = line
                 .drag_over::<Drag>(|s, _, _, cx| s.bg(cx.theme().drop_target))
                 .on_drop(cx.listener(move |this, d: &Drag, w, cx| {
+                    if d.cancelled {
+                        // Esc-cancelled drag: consume the drop with no side
+                        // effects (#295); the flag travels on the payload.
+                        return;
+                    }
                     this.drag_drop(
-                        d.0.clone(),
+                        d.paths.clone(),
                         dest.clone(),
-                        d.1,
+                        d.favorite_origin,
                         target_is_favorite,
                         target_folder,
                         w.modifiers().alt,
@@ -1473,6 +1517,12 @@ impl Files {
     /// #304: apply the pure selection transition for a secondary click —
     /// replace the selection with the clicked row unless it already holds it.
     fn secondary_select(&mut self, p: &Path, section: RowSection, cx: &mut Context<Self>) {
+        // #332: a secondary click on any member of a multi-selection
+        // preserves the whole selection — the primary-only comparison in
+        // `selection_transition` would otherwise collapse it.
+        if self.selection.len() > 1 && self.selection.contains(p) {
+            return;
+        }
         let clicked = p.to_string_lossy().into_owned();
         let current = self
             .selected
@@ -1503,7 +1553,9 @@ impl Files {
         let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
         let mut target: Vec<PathBuf> = if additive { baseline.to_vec() } else { vec![] };
         for i in range {
-            if self.rows[i].section.is_header() {
+            // Headers and placeholder rows (e.g. the Empty card) never join
+            // a marquee selection — the same guard every other path uses.
+            if !super::listing::is_entry(&self.rows[i]) {
                 continue;
             }
             let p = self.rows[i].path.clone();
@@ -1524,6 +1576,15 @@ impl Files {
     /// the descriptor from the same pure builder; on macOS it is presented
     /// as a native AppKit popup anchored at the pointer (#305), elsewhere
     /// as the GPUI popup overlay with disabled items kept visible.
+    /// #337: present the canonical menu a secondary mouse-down queued, at
+    /// the pointer position recorded then. Runs on the matching mouse-up, so
+    /// a plain click or a release outside the list simply clears it.
+    fn present_pending_row_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, folder, at)) = self.pending_row_menu.take() {
+            self.open_row_menu(&path, folder, at, w, cx);
+        }
+    }
+
     fn open_row_menu(
         &mut self,
         p: &Path,
@@ -1641,37 +1702,49 @@ impl Files {
     ) {
         #[cfg(target_os = "macos")]
         {
-            let Some(ns_view) = crate::ui::native_window_view(w) else {
-                return;
-            };
-            let Some(window_ns) = ns_view.window() else {
-                return;
-            };
-            let origin =
-                omni_core::pane_menu::PopupOrigin::Pointer(omni_core::pane_menu::PointerPoint {
-                    x: at.x.to_f64(),
-                    y: at.y.to_f64(),
-                });
-            // Forward asynchronously after the nested AppKit tracking loop
-            // returns, mirroring the pane overflow menu's dismissal hygiene.
-            let selected = crate::native_menu::show_native_menu_at(&descriptor, origin, &window_ns);
-            let Some(action) = selected.and_then(|selection| match selection {
-                crate::native_menu::MenuSelection::Item(ix) => {
-                    descriptor.items().nth(ix).map(|item| item.command)
-                }
-                crate::native_menu::MenuSelection::SubItem { parent, child } => descriptor
-                    .submenus()
-                    .nth(parent)
-                    .and_then(|sub| sub.items.get(child))
-                    .map(|item| item.command),
-            }) else {
-                return;
-            };
-            let p = p.to_owned();
+            // Present the popup from a spawned task that yields once: the
+            // nested AppKit tracking loop must never run while a GPUI update
+            // holds the App borrow (synchronous presentation or a defer both
+            // still sit inside the flush, and AppKit's menu-item validation
+            // re-enters GPUI's app-menu handler, aborting the process). A
+            // spawned task with a timer tick runs after the borrow is
+            // released — the same hygiene as the `+` creation menu — and the
+            // selection forwards through the unified action runner below.
             let weak = cx.weak_entity();
-            w.defer(cx, move |w, cx| {
-                let _ = weak.update(cx, |this, cx| this.run_menu_action(action, &p, w, cx));
-            });
+            let p = p.to_owned();
+            cx.spawn_in(w, async move |weak, cx| {
+                gpui::Timer::after(std::time::Duration::from_millis(1)).await;
+                let _ = cx.update(|w, cx| {
+                    let Some(ns_view) = crate::ui::native_window_view(w) else {
+                        return;
+                    };
+                    let Some(window_ns) = ns_view.window() else {
+                        return;
+                    };
+                    let origin = omni_core::pane_menu::PopupOrigin::Pointer(
+                        omni_core::pane_menu::PointerPoint {
+                            x: at.x.to_f64(),
+                            y: at.y.to_f64(),
+                        },
+                    );
+                    let selected =
+                        crate::native_menu::show_native_menu_at(&descriptor, origin, &window_ns);
+                    let Some(action) = selected.and_then(|selection| match selection {
+                        crate::native_menu::MenuSelection::Item(ix) => {
+                            descriptor.items().nth(ix).map(|item| item.command)
+                        }
+                        crate::native_menu::MenuSelection::SubItem { parent, child } => descriptor
+                            .submenus()
+                            .nth(parent)
+                            .and_then(|sub| sub.items.get(child))
+                            .map(|item| item.command),
+                    }) else {
+                        return;
+                    };
+                    let _ = weak.update(cx, |this, cx| this.run_menu_action(action, &p, w, cx));
+                });
+            })
+            .detach();
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1742,6 +1815,28 @@ impl Files {
     /// #306: dispatch a canonical menu action end to end. Placeholder
     /// actions (Open With, Get Info) stay disabled in the builder, so no
     /// dispatch path exists until their slices land.
+    /// Reveal an explicit path (or the preserved multi-selection it
+    /// belongs to) through the #322 shared reveal helper, without
+    /// re-deriving focus through the workspace dispatcher (#324/#326).
+    fn reveal_explicit(&mut self, p: &Path, cx: &mut Context<Self>) {
+        let paths = self.menu_targets(p);
+        let targets: Vec<crate::file_target::FileTarget> = paths
+            .iter()
+            .map(|path| crate::file_target::FileTarget {
+                path: path.clone(),
+                folder: path.is_dir(),
+                exists: path.exists(),
+            })
+            .collect();
+        if !crate::file_target::file_or_folder_target_applies(&targets) {
+            return;
+        }
+        if !crate::finder_reveal::reveal_in_finder(&targets) {
+            let existing = crate::finder_reveal::existing_reveal_paths(&targets).len();
+            self.error = Some(crate::finder_reveal::reveal_failure_message(existing));
+        }
+    }
+
     fn run_menu_action(
         &mut self,
         action: ExplorerMenuAction,
@@ -1751,6 +1846,13 @@ impl Files {
     ) {
         match action {
             ExplorerMenuAction::Open => {
+                // #335: a multi-selection opens as one batch through the
+                // same seam the keyboard and command paths use; single-item
+                // falls through to the ordinary open.
+                if self.batch_open(p, cx) {
+                    cx.notify();
+                    return;
+                }
                 if p.is_dir() {
                     if self.history.current().is_none() {
                         // Sidebar folder: expand and enter like a
@@ -1770,28 +1872,23 @@ impl Files {
                     cx.emit(FileEvent::Open(p.to_owned(), false))
                 }
             }
-            ExplorerMenuAction::ShowInFinder => {
-                // #324: reveal the explicit row target (or the preserved
-                // multi-selection it belongs to) directly, without
-                // re-deriving focus through the workspace dispatcher.
-                let paths = self.menu_targets(p);
-                let targets: Vec<crate::file_target::FileTarget> = paths
-                    .iter()
-                    .map(|path| crate::file_target::FileTarget {
-                        path: path.clone(),
-                        folder: path.is_dir(),
-                        exists: path.exists(),
-                    })
-                    .collect();
-                if !crate::file_target::file_or_folder_target_applies(&targets) {
+            ExplorerMenuAction::ShowInFinder => self.reveal_explicit(p, cx),
+            ExplorerMenuAction::CopyPath => {
+                // #335: a multi-selection copies the whole slice through the
+                // menu targets; the single-item dispatch stays as-is.
+                let targets = self.menu_targets(p);
+                if targets.len() > 1 {
+                    let strs: Vec<String> = targets
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    let refs: Vec<&str> = strs.iter().map(String::as_str).collect();
+                    if let Some(text) = omni_core::copy_path::format_paths(&refs) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                    cx.notify();
                     return;
                 }
-                if !crate::finder_reveal::reveal_in_finder(&targets) {
-                    let existing = crate::finder_reveal::existing_reveal_paths(&targets).len();
-                    self.error = Some(crate::finder_reveal::reveal_failure_message(existing));
-                }
-            }
-            ExplorerMenuAction::CopyPath => {
                 self.selected = Some(p.to_owned());
                 w.focus(&self.focus);
                 w.dispatch_action(
@@ -1804,6 +1901,20 @@ impl Files {
             }
             ExplorerMenuAction::CopyPosixPath => {
                 // #320: same dispatch pattern as Copy Path, POSIX-quoted.
+                // #335: multi-selection copies the whole menu-target slice.
+                let targets = self.menu_targets(p);
+                if targets.len() > 1 {
+                    let strs: Vec<String> = targets
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    let refs: Vec<&str> = strs.iter().map(String::as_str).collect();
+                    if let Some(text) = omni_core::copy_path::format_posix_paths(&refs) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                    cx.notify();
+                    return;
+                }
                 self.selected = Some(p.to_owned());
                 w.focus(&self.focus);
                 w.dispatch_action(
@@ -1816,6 +1927,15 @@ impl Files {
             }
             ExplorerMenuAction::CopyName => {
                 // #307: same dispatch pattern as Copy Path, names only.
+                // #335: multi-selection copies the whole menu-target slice.
+                let targets = self.menu_targets(p);
+                if targets.len() > 1 {
+                    if let Some(text) = omni_core::copy_name::format_names(&targets) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                    cx.notify();
+                    return;
+                }
                 self.selected = Some(p.to_owned());
                 w.focus(&self.focus);
                 w.dispatch_action(
@@ -1925,15 +2045,6 @@ impl Files {
             vec![p.to_owned()]
         }
     }
-    /// Esc during an active file drag cancels it: the next drop is consumed
-    /// with zero filesystem side effects (#295).
-    fn cancel_drag(&mut self, cx: &mut Context<Self>) -> bool {
-        let cancelled = std::mem::take(&mut self.drag_cancelled);
-        if cancelled {
-            cx.notify()
-        }
-        cancelled
-    }
     /// Drop point for an internal file drag (#295, #271, #334). The payload
     /// carries one path or the whole ordered selection: a single path keeps
     /// the original semantics — favorite-to-favorite is a pure pin reorder,
@@ -1953,9 +2064,6 @@ impl Files {
         alt: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.cancel_drag(cx) {
-            return;
-        }
         if let [source] = sources.as_slice() {
             let source = source.clone();
             if source_is_favorite && target_is_favorite {
@@ -2559,8 +2667,19 @@ impl Render for Files {
                 cx.stop_propagation()
             }))
             .on_drop(cx.listener(move |this, d: &Drag, w, cx| {
+                if d.cancelled {
+                    return;
+                }
                 if let Some(p) = target.clone() {
-                    this.drag_drop(d.0.clone(), p, d.1, false, true, w.modifiers().alt, cx)
+                    this.drag_drop(
+                        d.paths.clone(),
+                        p,
+                        d.favorite_origin,
+                        false,
+                        true,
+                        w.modifiers().alt,
+                        cx,
+                    )
                 }
             }))
             .child(
@@ -2884,6 +3003,18 @@ impl Render for Files {
                     this.marquee = None;
                     cx.notify();
                 }))
+                // #328: a release outside the list (over another pane) never
+                // reaches `on_drop`/`on_mouse_up`, which would leave the
+                // marquee stuck active and let the next Esc revert the
+                // committed selection. Commit whatever is on screen instead.
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                        if this.marquee.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseUpEvent, _, cx| {

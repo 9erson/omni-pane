@@ -1,4 +1,4 @@
-use super::{Command, large_file, name};
+use super::{Command, name};
 use exif::{In, Reader as ExifReader, Tag};
 use futures::FutureExt;
 use gpui::{
@@ -985,9 +985,27 @@ impl ImageView {
                             .child(
                                 Button::new("image-reveal")
                                     .small()
-                                    .label("Reveal in Finder")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        large_file::reveal_in_finder(&this.path);
+                                    .label("Show in Finder")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::ShowInFinder,
+                                            }),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("image-open-with")
+                                    .small()
+                                    .label("Open With…")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: Command::OpenWith,
+                                            }),
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),
@@ -1039,7 +1057,6 @@ impl Render for ImageView {
         .inset_0();
 
         let run_cb = self.workspace_run.clone();
-        let path_for_menu = self.path.clone();
         let context_menu =
             move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
                 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
@@ -1060,13 +1077,29 @@ impl Render for ImageView {
                             }),
                     );
                 }
-                let reveal_path = path_for_menu.clone();
-                menu.separator()
+                // #326: external handoff standardizes on the unified
+                // `Show in Finder` / `Open With…` commands; the viewer's own
+                // path rides the workspace's active-tab resolution.
+                menu = menu
+                    .separator()
                     .item(
-                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
-                            large_file::reveal_in_finder(&reveal_path);
+                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                            w.dispatch_action(
+                                Box::new(crate::commands::Run {
+                                    command: Command::ShowInFinder,
+                                }),
+                                cx,
+                            );
                         }),
-                    )
+                    );
+                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: Command::OpenWith,
+                        }),
+                        cx,
+                    );
+                }))
             };
 
         let content: gpui::AnyElement = if let Some(reason) = self.error.clone() {

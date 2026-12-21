@@ -103,7 +103,7 @@ pub(crate) fn build_tab_menu(
     if file_backed {
         let mut rename_item = MenuItem::pane(
             "Rename".to_owned(),
-            resolve_shortcut(&Command::Pin, "Rename"),
+            resolve_shortcut(&Command::RenameTab(target), "Rename"),
             Command::RenameTab(target),
         );
         rename_item.activates_target = false;
@@ -116,11 +116,7 @@ pub(crate) fn build_tab_menu(
         ("Close Tabs to the Right", Command::CloseTabsToRight(target)),
     ];
     for (label, command) in closes {
-        let mut item = MenuItem::pane(
-            label.to_owned(),
-            resolve_shortcut(&Command::Close, label),
-            command,
-        );
+        let mut item = MenuItem::pane(label.to_owned(), resolve_shortcut(&command, label), command);
         item.activates_target = tab_menu_activates(&item.command);
         entries.push(MenuEntry::Item(item));
     }

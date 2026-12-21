@@ -99,6 +99,15 @@ fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 use crate::name;
+/// Process-wide undo-entry id counter. Ids must be unique across every
+/// Files instance — explorer sidebar and all directory tabs receive each
+/// `FileEvent::Trashed` toast action, and only the owning surface's entry
+/// matches the id — so per-instance counters (both starting at 0) would let
+/// one surface undo another's operation.
+static UNDO_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn next_undo_id() -> u64 {
+    UNDO_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
 fn pins_file() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_STATE_FILE.with(|slot| slot.borrow().clone()) {
@@ -163,8 +172,6 @@ pub(crate) enum Command {
     Paste,
     Undo,
     Terminal,
-    Finder,
-    External,
     QuickLook,
     Pin,
     Remove,
@@ -219,6 +226,13 @@ pub struct Files {
     /// set plus a fixed anchor and primary row. `selected` mirrors the
     /// primary so every single-path consumer keeps working.
     selection: omni_core::selection_model::SelectionModel,
+    /// A secondary click whose canonical menu is waiting for the matching
+    /// mouse-up (#337): the targeted path, whether it is a folder, and the
+    /// pointer position recorded at mouse-down. The menu is presented from
+    /// the mouse-up handler so AppKit's tracking loop never opens inside a
+    /// GPUI update (which aborts through menu-item validation re-entry) nor
+    /// while the button is still held. Ephemeral; cleared when presented.
+    pending_row_menu: Option<(PathBuf, bool, gpui::Point<gpui::Pixels>)>,
     scroll: UniformListScrollHandle,
     /// Converted GPUI images for finished icon keys, bounded by the same
     /// capacity as the bitmap cache (#263).
@@ -232,7 +246,6 @@ pub struct Files {
     /// Undoable operations newest-last, each tagged with a unique id so
     /// toast actions can undo a specific entry.
     undo: Vec<(u64, Undo)>,
-    undo_next: u64,
     busy: bool,
     watcher: Option<notify::RecommendedWatcher>,
     watched: HashSet<PathBuf>,
@@ -254,9 +267,11 @@ pub struct Files {
     /// In-memory bounded folder item-count cache for collapsed sidebar
     /// folders and directory-tab subfolder rows (#268). Never persisted.
     folder_counts: Arc<std::sync::Mutex<FolderCounts>>,
-    /// Esc was pressed during an active file drag: the next drop is a no-op
-    /// with zero filesystem side effects (#295).
-    drag_cancelled: bool,
+    /// The in-flight internal drag payload, if any (#295): Esc upgrades the
+    /// weak handle and marks the payload cancelled, and the flag travels on
+    /// the entity so a cross-surface drop sees the cancellation. A drag that
+    /// ended releases its entity, so a stale handle reads as no drag.
+    active_drag: Option<WeakEntity<view::Drag>>,
     /// Live directory column widths for directory tabs (#226): mutated by
     /// header-border drags and double-click reset, resolved per render and
     /// never persisted.
@@ -428,6 +443,7 @@ impl Files {
             add_input,
             add_dialog: None,
             creation_menu: CreationMenuHighlight::default(),
+            pending_row_menu: None,
             edit: None,
             expanded: HashSet::new(),
             roots,
@@ -445,7 +461,6 @@ impl Files {
             icon_source: Arc::new(icons::NativeIconSource),
             error: None,
             undo: vec![],
-            undo_next: 0,
             busy: false,
             watcher,
             watched: HashSet::new(),
@@ -457,7 +472,7 @@ impl Files {
             cache: Arc::new(std::sync::Mutex::new(ListingCache::default())),
             folder_sizes: Arc::new(std::sync::Mutex::new(FolderSizes::default())),
             folder_counts: Arc::new(std::sync::Mutex::new(FolderCounts::default())),
-            drag_cancelled: false,
+            active_drag: None,
             column_layout: DirectoryColumnLayout::default(),
             ctrl_menu: None,
             ctrl_menu_dismiss: None,
@@ -664,7 +679,11 @@ impl Files {
         }
         // Adding a workspace root is an intentional folder visit (#314).
         self.record_visited(&path, cx);
-        if !self.roots.contains(&path) {
+        if !self
+            .roots
+            .iter()
+            .any(|r| r.canonicalize().ok().as_deref() == Some(path.as_path()))
+        {
             self.roots.push(path.clone());
             cx.emit(FileEvent::Changed)
         }
@@ -1186,8 +1205,7 @@ impl Files {
                         if let Some(id) = undo_id {
                             this.undo.retain(|(entry_id, _)| *entry_id != id);
                         } else if let Some(u) = inverse {
-                            this.undo_next += 1;
-                            this.undo.push((this.undo_next, u));
+                            this.undo.push((next_undo_id(), u));
                         }
                         let (selection, trashed) = this.apply_op_effects(&op, cx);
                         if let Operation::Trash(p) = &op {
@@ -1335,9 +1353,8 @@ impl Files {
                     return;
                 }
                 if !outcome.inverses.is_empty() {
-                    this.undo_next += 1;
                     let entry = (
-                        this.undo_next,
+                        next_undo_id(),
                         operations::Undo::compound(std::mem::take(&mut outcome.inverses)),
                     );
                     this.undo.push(entry);
@@ -1386,6 +1403,15 @@ impl Files {
     /// operation. A selected ancestor folder subsumes its selected
     /// descendants first; same-stem items get distinct copy names.
     pub fn duplicate_many(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        // Workspace roots cannot be duplicated: skip them instead of
+        // failing the whole batch.
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| !self.roots.contains(p))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
         let paths = operations::prune_descendants(&paths);
         match operations::duplicate_batch(&paths) {
             Ok(ops) => self.run_batch(ops, cx),
@@ -1410,9 +1436,10 @@ impl Files {
         let mut ops = Vec::new();
         for source in sources {
             let mut cut = cut;
-            match operations::validate_drop(&source, &folder, &self.roots, false, false, false) {
+            match operations::validate_drop(&source, &folder, &self.roots, false, false, cut, false)
+            {
                 operations::DropDecision::Reject(reason) => {
-                    self.error = Some(reason.to_string());
+                    cx.emit(FileEvent::Error(reason.to_string()));
                     cx.notify();
                     return;
                 }
@@ -1476,10 +1503,15 @@ impl Files {
             input.focus(w, cx);
         });
         // Pre-filled and fully selected: the input context owns ⌘A, deferred
-        // so the dispatch never draws re-entrantly.
+        // so the dispatch never draws re-entrantly. The focus may have moved
+        // on by the time the deferred keystroke runs; select only if the
+        // path input still holds it.
         if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+            let path_input = self.path_input.read(cx).focus_handle(cx);
             w.defer(cx, move |w, cx| {
-                w.dispatch_keystroke(select_all, cx);
+                if path_input.is_focused(w) {
+                    w.dispatch_keystroke(select_all, cx);
+                }
             });
         }
         cx.notify();
@@ -2049,10 +2081,13 @@ impl Files {
             &self.roots,
             source_is_favorite,
             target_is_favorite,
+            cut && !alt,
             alt,
         ) {
             operations::DropDecision::Reject(reason) => {
-                self.error = Some(reason.to_string());
+                // Surface as a toast through the shared Error path instead of
+                // an inline banner so rejections read like other file reports.
+                cx.emit(FileEvent::Error(reason.to_string()));
                 cx.notify();
                 return;
             }

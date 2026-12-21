@@ -714,6 +714,10 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         Command::DeleteFile,
         KEY_CTX_FILES_NON_INPUT,
     ),
+    // #335: ⌘A select-all is routed through the registry too, so palette
+    // and shortcut plumbing see it uniformly; the Explorer's own key
+    // handler still claims the keystroke first (stop_propagation).
+    ("cmd-a", Command::SelectAll, KEY_CTX_FILES_NON_INPUT),
     // Browser tab surface (#218): strictly context-scoped to the Browser
     // view's key context, so ⌘R (Reload) and ⌘[ / ⌘] / ⌘L never shadow
     // editors, directory tabs or other viewers. ⌘L stays live inside the

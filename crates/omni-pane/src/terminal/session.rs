@@ -254,4 +254,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(seen, "seeded command output never appeared");
     }
+
+    /// The single-line status-report seed (as composed by
+    /// `commands::run_seed_command`) must survive an interactive `input()`:
+    /// the answer typed by the user reaches the script and the status report
+    /// prints only after the script exits — never stealing the answer slot.
+    #[test]
+    fn single_line_seed_keeps_input_and_reports_status() {
+        let root = std::env::temp_dir().join(format!("omni-pane-seed-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp root");
+        let script = root.join("ask.py");
+        std::fs::write(&script, "print(input('name: '))\n").expect("script");
+
+        let seed = "'python3' '{}'; printf '[exit status: %s]\\n' \"$?\"\n"
+            .replace("{}", &script.to_string_lossy());
+        let size = Size(WindowSize {
+            num_lines: 24,
+            num_cols: 80,
+            cell_width: 8,
+            cell_height: 18,
+        });
+        let (session, _events) = Session::start(&root, "/bin/sh", size).unwrap();
+        session.write(seed);
+        // The user's typed answer arrives after the prompt is up.
+        std::thread::sleep(Duration::from_millis(1500));
+        session.write("Gerson\r".into());
+        let seen = wait_for_text(&session, &["Gerson", "[exit status: 0]"], 10);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen, "interactive answer or status report never appeared");
+    }
+
+    /// Ctrl+C (0x03 on the PTY, exactly what the terminal's key handler
+    /// writes) interrupts the running script and the same-line status report
+    /// still prints, with the interrupted exit status.
+    #[test]
+    fn ctrl_c_interrupts_the_run_and_reports_status() {
+        let root = std::env::temp_dir().join(format!("omni-pane-seed-cc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp root");
+        let script = root.join("loop.py");
+        std::fs::write(
+            &script,
+            "import time\nwhile True:\n    print('tick', flush=True)\n    time.sleep(1)\n",
+        )
+        .expect("script");
+
+        let seed = "'python3' '{}'; printf '[exit status: %s]\\n' \"$?\"\n"
+            .replace("{}", &script.to_string_lossy());
+        let size = Size(WindowSize {
+            num_lines: 24,
+            num_cols: 80,
+            cell_width: 8,
+            cell_height: 18,
+        });
+        let (session, _events) = Session::start(&root, "/bin/sh", size).unwrap();
+        session.write(seed);
+        let _ = wait_for_text(&session, &["tick"], 10);
+        session.write("\u{3}".into());
+        let seen = wait_for_text(&session, &["[exit status: 130]"], 10);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(seen, "interrupted run never reported its exit status");
+    }
+
+    /// Poll the rendered grid until every marker appears, or give up.
+    fn wait_for_text(session: &Session, markers: &[&str], secs: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            let grid = session.grid.lock();
+            let text: String = grid
+                .renderable_content()
+                .display_iter
+                .map(|item| item.c)
+                .collect();
+            drop(grid);
+            if markers.iter().all(|m| text.contains(m)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
 }

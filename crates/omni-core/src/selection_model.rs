@@ -88,12 +88,9 @@ impl SelectionModel {
     /// view is the caller's job (it owns the scroll handle).
     pub fn extend_step(&mut self, delta: isize, selectable: &[PathBuf]) {
         let Some(primary) = self.primary.clone() else {
-            // No primary yet: treat like starting a range at the edge row.
-            let fallback = if delta < 0 {
-                selectable.first()
-            } else {
-                selectable.last()
-            };
+            // No primary yet: start the range at the first row regardless of
+            // direction, matching Finder's Shift+arrow behavior.
+            let fallback = selectable.first();
             if let Some(p) = fallback {
                 self.select_single(p, selectable);
             }
@@ -121,7 +118,9 @@ impl SelectionModel {
             .primary
             .clone()
             .filter(|p| self.selected.contains(p))
-            .or_else(|| selectable.last().cloned());
+            // ⌘A keeps the old primary when possible; a fresh selection
+            // anchors the primary at the FIRST entry, not the last.
+            .or_else(|| selectable.first().cloned());
     }
 
     /// Collapse the selection back to one row (plain Up/Down/Home/End).
@@ -145,7 +144,13 @@ impl SelectionModel {
         if let Some(primary) = &self.primary
             && !self.selected.contains(primary)
         {
-            self.primary = self.selected.iter().next().cloned();
+            // Repair the primary deterministically from `present` order (the
+            // last surviving row) — HashSet iteration order is arbitrary.
+            self.primary = present
+                .iter()
+                .rev()
+                .find(|q| self.selected.contains(*q))
+                .cloned();
         }
         if let Some(anchor) = &self.anchor
             && !self.selected.contains(anchor)
@@ -294,11 +299,11 @@ mod tests {
     }
 
     #[test]
-    fn extend_step_with_no_primary_starts_at_the_moved_edge() {
+    fn extend_step_with_no_primary_starts_at_the_first_row() {
         let s = paths(["/d/a", "/d/b", "/d/c"]);
         let mut m = SelectionModel::default();
         m.extend_step(1, &s);
-        assert_eq!(m.ordered_selected(&s), vec![s[2].clone()]);
+        assert_eq!(m.ordered_selected(&s), vec![s[0].clone()]);
         let mut m = SelectionModel::default();
         m.extend_step(-1, &s);
         assert_eq!(m.ordered_selected(&s), vec![s[0].clone()]);

@@ -1,4 +1,4 @@
-use super::{large_file, name};
+use super::name;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render,
     UnderlineStyle, Window, div, hash, img, prelude::*, px, relative,
@@ -1505,9 +1505,27 @@ impl DocxView {
                             .child(
                                 Button::new("doc-reveal")
                                     .small()
-                                    .label("Reveal in Finder")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        large_file::reveal_in_finder(&this.path);
+                                    .label("Show in Finder")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: crate::commands::Command::ShowInFinder,
+                                            }),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("doc-open-with")
+                                    .small()
+                                    .label("Open With…")
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        w.dispatch_action(
+                                            Box::new(crate::commands::Run {
+                                                command: crate::commands::Command::OpenWith,
+                                            }),
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),
@@ -1656,12 +1674,10 @@ impl Render for DocxView {
                 .into_any_element()
         };
 
-        let path_for_menu = self.path.clone();
         let weak_for_menu = cx.weak_entity();
         let is_editing = self.editing;
         let context_menu =
             move |mut menu: PopupMenu, _w: &mut Window, _: &mut Context<PopupMenu>| {
-                let reveal_path = path_for_menu.clone();
                 let weak_toggle = weak_for_menu.clone();
                 let weak_save = weak_for_menu.clone();
                 let toggle_label = if is_editing {
@@ -1681,14 +1697,27 @@ impl Render for DocxView {
                         },
                     ));
                 }
+                // #326: standardized unified external-handoff commands.
                 menu = menu
                     .separator()
                     .item(
-                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, _| {
-                            large_file::reveal_in_finder(&reveal_path);
+                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                            w.dispatch_action(
+                                Box::new(crate::commands::Run {
+                                    command: crate::commands::Command::ShowInFinder,
+                                }),
+                                cx,
+                            );
                         }),
                     );
-                menu
+                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: crate::commands::Command::OpenWith,
+                        }),
+                        cx,
+                    );
+                }))
             };
 
         let surface = div()

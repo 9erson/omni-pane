@@ -20,23 +20,29 @@ pub(super) enum DropDecision {
 
 /// Pure drop-validation seam (#295). Blocks destructive moves before any
 /// filesystem work happens: `$HOME`, any registered Explorer root, or a
-/// folder dropped into itself or one of its descendants.
+/// folder dropped into itself or one of its descendants. `is_move` carries
+/// the copy-vs-move intent: the home and root guards protect against
+/// *removing* those folders, so a ⌥ copy of a root or of `$HOME` into a
+/// writable destination is allowed while the same move is rejected.
 pub(super) fn validate_drop(
     source: &Path,
     target: &Path,
     roots: &[PathBuf],
     source_is_favorite: bool,
     target_is_favorite: bool,
+    is_move: bool,
     alt: bool,
 ) -> DropDecision {
     if source_is_favorite && target_is_favorite {
         return DropDecision::Reorder;
     }
-    if source == home_dir() {
-        return DropDecision::Reject("Can't move the home folder");
-    }
-    if roots.iter().any(|r| r == source) {
-        return DropDecision::Reject("Can't move a registered root folder");
+    if is_move {
+        if source == home_dir() {
+            return DropDecision::Reject("Can't move the home folder");
+        }
+        if roots.iter().any(|r| r == source) {
+            return DropDecision::Reject("Can't move a registered root folder");
+        }
     }
     if target.starts_with(source) {
         return DropDecision::Reject("Can't move a folder into itself");
@@ -356,48 +362,69 @@ mod tests {
         let file = root.join("site/report.txt");
         let target_is_favorite = |d: DropDecision| d == DropDecision::Reorder;
 
-        // $HOME is never movable.
+        // $HOME is never movable — but ⌥ copying it out is allowed.
         assert_eq!(
-            validate_drop(&home, root, &roots, false, false, false),
+            validate_drop(&home, root, &roots, false, false, true, false),
             DropDecision::Reject("Can't move the home folder")
         );
-        // Registered roots are never movable, favorite or not.
         assert_eq!(
-            validate_drop(root, &nested, &roots, false, false, false),
+            validate_drop(&home, root, &roots, false, false, false, true),
+            DropDecision::Copy
+        );
+        // Registered roots are never movable, favorite or not — copies pass.
+        assert_eq!(
+            validate_drop(root, &nested, &roots, false, false, true, false),
             DropDecision::Reject("Can't move a registered root folder")
         );
-        // A folder into itself or any descendant is rejected.
+        // A root copy into a foreign folder is allowed; into its own
+        // descendant the ancestor guard still applies.
         assert_eq!(
-            validate_drop(&folder, &folder, &roots, false, false, false),
+            validate_drop(root, &roots[1], &roots, false, false, false, true),
+            DropDecision::Copy
+        );
+        // A folder into itself or any descendant is rejected, move or copy.
+        assert_eq!(
+            validate_drop(&folder, &folder, &roots, false, false, true, false),
             DropDecision::Reject("Can't move a folder into itself")
         );
         assert_eq!(
-            validate_drop(&folder, &nested, &roots, false, false, false),
+            validate_drop(&folder, &nested, &roots, false, false, false, true),
             DropDecision::Reject("Can't move a folder into itself")
         );
         // Normal files and folders move, and ⌥ copies instead.
         assert_eq!(
-            validate_drop(&file, &nested, &roots, false, false, false),
+            validate_drop(&file, &nested, &roots, false, false, true, false),
             DropDecision::Move
         );
         assert_eq!(
-            validate_drop(&file, &nested, &roots, false, false, true),
+            validate_drop(&file, &nested, &roots, false, false, false, true),
             DropDecision::Copy
         );
         assert_eq!(
-            validate_drop(&folder, root, &roots, false, false, false),
+            validate_drop(&folder, root, &roots, false, false, true, false),
             DropDecision::Move
         );
         // Favorite-to-favorite is a pure ordering decision.
         assert!(target_is_favorite(validate_drop(
-            &home, &nested, &roots, true, true, false
+            &home, &nested, &roots, true, true, true, false
         )));
         // A favorite source moving into a non-favorite folder still gets
         // validated and can move.
         assert_eq!(
-            validate_drop(root, &nested, &roots, true, false, false),
+            validate_drop(root, &nested, &roots, true, false, true, false),
             DropDecision::Reject("Can't move a registered root folder")
         );
+    }
+
+    #[test]
+    fn undo_entry_ids_are_process_unique() {
+        // Undo ids come from a process-wide counter, never a per-instance
+        // one: every Files surface receives toast undo actions, and two
+        // instances both starting at 0 would let one surface undo another's
+        // operation. Monotonic ids guarantee only the owner matches.
+        let first = crate::files::next_undo_id();
+        let second = crate::files::next_undo_id();
+        assert!(second > first, "ids must be unique and increasing");
     }
 
     #[test]

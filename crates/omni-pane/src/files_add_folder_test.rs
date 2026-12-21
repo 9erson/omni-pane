@@ -277,9 +277,9 @@ fn escape_and_cancel_close_without_mutating_roots(cx: &mut TestAppContext) {
         .unwrap();
     window
         .update(cx, |_, window, cx| {
-            // Route Escape through the Explorer key handler: hand focus to
-            // the Explorer surface first, as the real flow does.
-            let focus = files.read(cx).focus_handle(cx);
+            // Route Escape through the dialog input's real focus path: the
+            // opened dialog keeps the add input focused.
+            let focus = files.read(cx).add_input_focus_handle_for_test(cx);
             window.focus(&focus);
         })
         .unwrap();
