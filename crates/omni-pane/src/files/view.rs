@@ -28,6 +28,7 @@ use omni_core::directory_columns::{
 };
 use omni_core::explorer_menu::{
     ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
+    build_explorer_menu_multi,
 };
 use omni_core::favorites::RowSection;
 use omni_core::marquee::{marquee_drag_started, marquee_row_range};
@@ -1194,13 +1195,38 @@ impl Files {
         } else {
             ExplorerSurface::DirectoryTab
         };
-        let target = ExplorerTarget::for_path(
-            p,
-            folder,
-            self.roots.contains(&p.to_owned()),
-            self.favorites.contains(p),
-        );
-        let descriptor = build_explorer_menu(
+        // #332: a secondary click inside the selection preserves it, so the
+        // descriptor receives the whole ordered slice with per-item
+        // metadata; an unselected row was already collapsed to itself by
+        // `secondary_select`, yielding a single-member slice.
+        let ordered: Vec<PathBuf> = if self.selection.contains(p) {
+            let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+            self.selection.ordered_selected(&selectable)
+        } else {
+            vec![p.to_path_buf()]
+        };
+        let targets: Vec<ExplorerTarget> = ordered
+            .iter()
+            .map(|path| {
+                let is_folder = path.is_dir();
+                ExplorerTarget::for_path(
+                    path,
+                    is_folder,
+                    self.roots.contains(path),
+                    self.favorites.contains(path),
+                )
+            })
+            .collect();
+        // #324: the Open With submenu rows are discovered across the whole
+        // slice, intersected so only handlers for every member list.
+        let open_with_apps: Vec<String> = crate::open_with::discover_apps(&ordered)
+            .iter()
+            .filter_map(|row| match row {
+                crate::open_with::SubmenuItem::App { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+            .collect();
+        let descriptor = build_explorer_menu_multi(
             surface,
             &target,
             self.explorer_menu_flags(),
@@ -1453,6 +1479,18 @@ impl Files {
             }
         }
         cx.notify()
+    }
+    /// #324: the explicit targets a context-menu invocation acts on: the
+    /// preserved multi-selection when the right-clicked row belongs to it,
+    /// else the row alone. Callers pass these straight into the shared
+    /// reveal/open helpers instead of re-deriving focus.
+    fn menu_targets(&self, p: &Path) -> Vec<PathBuf> {
+        if self.selection.len() > 1 && self.selection.contains(p) {
+            let selectable = super::listing::selectable_paths(&self.rows);
+            self.selection.ordered_selected(&selectable)
+        } else {
+            vec![p.to_owned()]
+        }
     }
     /// Esc during an active file drag cancels it: the next drop is consumed
     /// with zero filesystem side effects (#295).

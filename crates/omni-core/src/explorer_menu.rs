@@ -325,17 +325,19 @@ pub fn build_explorer_menu(
             None,
         );
     }
+    // #332: batch move/copy actions also disable on a protected member or
+    // an unwritable parent anywhere in the slice.
     item(
         &mut entries,
         ExplorerMenuAction::MoveToFolder,
-        target.exists && !target.filesystem_root,
+        target.exists && !protected && target.parent_writable,
         None,
     );
     item(&mut entries, ExplorerMenuAction::Copy, target.exists, None);
     item(
         &mut entries,
         ExplorerMenuAction::Cut,
-        target.exists && !protected,
+        target.exists && !protected && target.parent_writable,
         None,
     );
     if flags.clipboard_occupied {
@@ -356,6 +358,51 @@ pub fn build_explorer_menu(
         item(&mut entries, ExplorerMenuAction::Undo, true, None);
     }
     MenuDescriptor::new(entries)
+}
+
+/// #332: aggregate the ordered multi-selection slice into one
+/// [`ExplorerTarget`] whose rules read as "any"/"all" over the members: a
+/// folder, workspace root, filesystem root, missing or unwritable member
+/// anywhere disables the corresponding batch gating, and the count drives
+/// the Rename/Quick Look single-only rules. An empty slice yields an
+/// existing-less target, so every row action stays visible but disabled.
+pub fn aggregate_selection(targets: &[ExplorerTarget]) -> ExplorerTarget {
+    let empty = || ExplorerTarget {
+        folder: false,
+        workspace_root: false,
+        filesystem_root: false,
+        exists: false,
+        parent_writable: false,
+        pinned: false,
+        selection_count: 0,
+    };
+    let Some(first) = targets.first() else {
+        return empty();
+    };
+    ExplorerTarget {
+        folder: targets.iter().any(|t| t.folder),
+        workspace_root: targets.iter().any(|t| t.workspace_root),
+        filesystem_root: targets.iter().any(|t| t.filesystem_root),
+        exists: targets.iter().all(|t| t.exists),
+        parent_writable: targets.iter().all(|t| t.parent_writable),
+        pinned: first.pinned,
+        selection_count: targets.len(),
+    }
+}
+
+/// #332: build the descriptor for a whole ordered selection slice. The
+/// caller probes each member's filesystem metadata once and passes the
+/// slice in; the aggregated gating then reads exactly as the single-target
+/// rules with any/all semantics over the members.
+pub fn build_explorer_menu_multi(
+    surface: ExplorerSurface,
+    targets: &[ExplorerTarget],
+    flags: ExplorerMenuFlags,
+    open_with_apps: &[String],
+    resolve: &mut dyn FnMut(ExplorerMenuAction, Option<&str>) -> Option<String>,
+) -> MenuDescriptor<ExplorerMenuAction> {
+    let aggregated = aggregate_selection(targets);
+    build_explorer_menu(surface, &aggregated, flags, false, open_with_apps, resolve)
 }
 
 /// Convenience wrapper: build with the canonical default hints unchanged.
@@ -447,10 +494,6 @@ mod tests {
         let mut folder = target();
         folder.folder = true;
         assert!(!enabled_for(ExplorerSurface::Sidebar, &folder));
-        // Multi-selection: visible but disabled.
-        let mut multi = target();
-        multi.selection_count = 2;
-        assert!(!enabled_for(ExplorerSurface::DirectoryTab, &multi));
         // Missing target: visible but disabled.
         let mut missing = target();
         missing.exists = false;
@@ -484,7 +527,7 @@ mod tests {
         );
         let mut multi = target();
         multi.selection_count = 2;
-        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &multi, flags, false);
+        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &multi, flags, false, &[]);
         assert!(
             !d.items()
                 .find(|i| i.command == ExplorerMenuAction::GetInfo)
@@ -705,7 +748,8 @@ mod tests {
         // A multi-selection still copies: names join with newlines.
         let mut multi = target();
         multi.selection_count = 3;
-        let d = build_explorer_menu_default(ExplorerSurface::DirectoryTab, &multi, enabled, false);
+        let d =
+            build_explorer_menu_default(ExplorerSurface::DirectoryTab, &multi, enabled, false, &[]);
         assert!(
             d.items()
                 .find(|i| i.command == ExplorerMenuAction::CopyName)
@@ -922,5 +966,201 @@ mod tests {
         for item in d.items() {
             assert!(item.enabled, "{:?}", item.command);
         }
+    }
+
+    fn multi(members: &[ExplorerTarget]) -> MenuDescriptor<ExplorerMenuAction> {
+        build_explorer_menu_multi(
+            ExplorerSurface::DirectoryTab,
+            members,
+            ExplorerMenuFlags {
+                open_with_available: true,
+                copy_name_available: true,
+                get_info_available: true,
+                ..Default::default()
+            },
+            &[],
+            &mut |_, hint| hint.map(str::to_string),
+        )
+    }
+
+    fn enabled(d: &MenuDescriptor<ExplorerMenuAction>, action: ExplorerMenuAction) -> bool {
+        d.items().find(|i| i.command == action).unwrap().enabled
+    }
+
+    #[test]
+    fn multi_open_with_enables_only_on_all_regular_file_selections() {
+        // #332: an all-existing-regular-file selection enables Open With.
+        let header_enabled = |d: &MenuDescriptor<ExplorerMenuAction>| {
+            d.submenus()
+                .find(|s| s.label == "Open With")
+                .unwrap()
+                .enabled
+        };
+        let files = vec![target(), target()];
+        assert!(header_enabled(&multi(&files)));
+        // A folder member greys it out.
+        let mut f = target();
+        f.folder = true;
+        let mixed = vec![target(), f];
+        let d = multi(&mixed);
+        let header = d.submenus().find(|s| s.label == "Open With").unwrap();
+        assert!(!header.enabled && header.label == "Open With");
+        // A missing member greys it out too.
+        let mut gone = target();
+        gone.exists = false;
+        let d = multi(&[target(), gone]);
+        assert!(!header_enabled(&d));
+    }
+
+    #[test]
+    fn multi_rename_and_quick_look_stay_visible_but_disabled() {
+        // #332: 2+ members keep the canonical slots but grey the single-only
+        // actions.
+        let d = multi(&[target(), target(), target()]);
+        for action in [ExplorerMenuAction::Rename, ExplorerMenuAction::QuickLook] {
+            let item = d.items().find(|i| i.command == action).unwrap();
+            assert!(!item.enabled, "{action:?} must stay visible but disabled");
+        }
+        // A single-member slice (the collapsed transition) re-enables both.
+        let d = multi(&[target()]);
+        for action in [ExplorerMenuAction::Rename, ExplorerMenuAction::QuickLook] {
+            assert!(enabled(&d, action), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn multi_protected_members_disable_destructive_and_move_copy_batch_actions() {
+        // #332: one workspace root or filesystem root anywhere in the slice
+        // disables Move to Trash, Duplicate, Move to Folder and Cut; reads
+        // and copies stay available.
+        let mut root = target();
+        root.workspace_root = true;
+        let mut fs = target();
+        fs.filesystem_root = true;
+        for protected_member in [root, fs] {
+            let d = multi(&[target(), protected_member]);
+            for action in [
+                ExplorerMenuAction::MoveToTrash,
+                ExplorerMenuAction::Duplicate,
+                ExplorerMenuAction::MoveToFolder,
+                ExplorerMenuAction::Cut,
+            ] {
+                assert!(
+                    !enabled(&d, action),
+                    "{action:?} must disable with a protected member"
+                );
+            }
+            for action in [
+                ExplorerMenuAction::Open,
+                ExplorerMenuAction::ShowInFinder,
+                ExplorerMenuAction::CopyPath,
+                ExplorerMenuAction::CopyName,
+                ExplorerMenuAction::Copy,
+            ] {
+                assert!(
+                    enabled(&d, action),
+                    "{action:?} must stay enabled alongside a protected member"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_missing_or_unwritable_members_disable_batch_actions() {
+        // #332: a missing member or one in an unwritable parent disables the
+        // destructive batch actions.
+        let mut gone = target();
+        gone.exists = false;
+        let d = multi(&[target(), gone]);
+        for action in [
+            ExplorerMenuAction::MoveToTrash,
+            ExplorerMenuAction::Duplicate,
+            ExplorerMenuAction::MoveToFolder,
+            ExplorerMenuAction::Cut,
+            ExplorerMenuAction::Open,
+        ] {
+            assert!(!enabled(&d, action), "{action:?}");
+        }
+        let mut ro = target();
+        ro.parent_writable = false;
+        let d = multi(&[target(), ro]);
+        for action in [
+            ExplorerMenuAction::MoveToTrash,
+            ExplorerMenuAction::Duplicate,
+            ExplorerMenuAction::Cut,
+        ] {
+            assert!(!enabled(&d, action), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn multi_batch_actions_enable_on_a_clean_selection() {
+        // #332: with every member existing, unprotected and writable, the
+        // whole applicability set stays enabled.
+        let d = multi(&[target(), target()]);
+        for action in [
+            ExplorerMenuAction::MoveToTrash,
+            ExplorerMenuAction::Duplicate,
+            ExplorerMenuAction::MoveToFolder,
+            ExplorerMenuAction::Cut,
+            ExplorerMenuAction::Copy,
+        ] {
+            assert!(enabled(&d, action), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn secondary_click_transition_decides_preserve_vs_collapse_slice() {
+        // #332: the descriptor sees the full slice only when the clicked row
+        // was already selected (#304's transition). Preserve → multi slice
+        // (Rename greyed); Replace → single slice (Rename live).
+        let clicked = target();
+        let members = vec![target(), target(), clicked.clone()];
+        let current = std::path::Path::new("/tmp/clicked")
+            .to_string_lossy()
+            .into_owned();
+        let preserve = crate::secondary_click::selection_transition(Some(&current), "/tmp/clicked")
+            == crate::secondary_click::SelectionTransition::Preserve;
+        assert!(preserve, "secondary click inside the selection preserves");
+        let d = if preserve {
+            multi(&members)
+        } else {
+            multi(std::slice::from_ref(&clicked))
+        };
+        assert!(!enabled(&d, ExplorerMenuAction::Rename));
+        // An unselected row replaces the selection first: single slice.
+        let replace = crate::secondary_click::selection_transition(Some(&current), "/tmp/other")
+            == crate::secondary_click::SelectionTransition::Preserve;
+        assert!(!replace);
+        let d = multi(std::slice::from_ref(&clicked));
+        assert!(enabled(&d, ExplorerMenuAction::Rename));
+    }
+
+    #[test]
+    fn multi_hides_favorite_and_workspace_root_entries_and_aggregation_is_any_all() {
+        // #332: Pin/Unpin and Remove from Workspace act on one row only.
+        let mut root = target();
+        root.workspace_root = true;
+        let mut f = target();
+        f.folder = true;
+        let d = multi(&[target(), root, f]);
+        let all: Vec<_> = actions(&d);
+        assert!(!all.contains(&ExplorerMenuAction::Pin));
+        assert!(!all.contains(&ExplorerMenuAction::Unpin));
+        assert!(!all.contains(&ExplorerMenuAction::RemoveFromWorkspace));
+        // Aggregation: any-folder/all-exists drives Open and Copy Name.
+        let mut gone = target();
+        gone.exists = false;
+        let d = multi(&[target(), gone]);
+        assert!(!enabled(&d, ExplorerMenuAction::Open));
+        assert!(enabled(&d, ExplorerMenuAction::CopyName));
+        // Empty slice: every row action visible but disabled.
+        let d = multi(&[]);
+        assert!(
+            !d.items()
+                .find(|i| i.command == ExplorerMenuAction::Open)
+                .unwrap()
+                .enabled
+        );
     }
 }
