@@ -20,6 +20,8 @@ mod file_target;
 mod file_watch;
 mod files;
 #[cfg(test)]
+mod files_add_folder_test;
+#[cfg(test)]
 mod files_click_test;
 mod find_roots;
 #[cfg(test)]

@@ -1632,6 +1632,67 @@ impl Files {
             }
         }
     }
+    /// The Add Folder dialog card (#273): the "Add folder" label (never
+    /// "Path"), the pre-filled input with the descriptive placeholder, the
+    /// inline validation error directly beneath the field, and the Add
+    /// (primary) / Cancel buttons. Sized to narrow sidebar widths: column
+    /// flex with `min_w_0` + `truncate`, no horizontal overflow.
+    fn add_folder_card(&self, cx: &mut Context<Self>) -> Div {
+        let Some(dialog) = self.add_dialog.as_ref() else {
+            return div();
+        };
+        let mut card = div()
+            .mx_2()
+            .my_1()
+            .p_2()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(dialog.label()),
+            )
+            .child(Input::new(&self.add_input).small());
+        if let Some(err) = &dialog.error {
+            card = card.child(
+                div()
+                    .id("add-folder-error")
+                    .truncate()
+                    .text_color(cx.theme().danger)
+                    .child(err.clone()),
+            );
+        }
+        card.child(
+            div()
+                .flex()
+                .gap_1()
+                .child(
+                    Button::new("add-folder-add")
+                        .small()
+                        .primary()
+                        .label("Add")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            let value = this.add_input.read(cx).value().to_string();
+                            this.submit_add_dialog(&value, w, cx);
+                        })),
+                )
+                .child(
+                    Button::new("add-folder-cancel")
+                        .small()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, w, cx| this.cancel_add_dialog(w, cx))),
+                ),
+        )
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
@@ -1832,6 +1893,25 @@ impl Render for Files {
                 .h(px(0.)),
             )
             .child(self.toolbar(cx));
+        // #273: the dedicated Add Folder dialog card sits directly beneath
+        // the Explorer header: label, pre-filled input, inline validation
+        // error, and Add / Cancel buttons.
+        if self.add_dialog.is_some() {
+            root = root.child(self.add_folder_card(cx));
+        }
+        // #275: the path bar's inline validation error sits directly
+        // beneath the path input, in the theme's danger color, and is
+        // separate from general file-operation errors (`self.error`).
+        if let Some(err) = self.path_edit.as_ref().and_then(|e| e.error.clone()) {
+            root = root.child(
+                div()
+                    .id("path-error")
+                    .px_2()
+                    .text_color(cx.theme().danger)
+                    .truncate()
+                    .child(err),
+            );
+        }
         let inline_slot = inline_new_folder_slot(
             self.edit.as_ref(),
             self.history.current().is_none(),

@@ -15,6 +15,10 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::PopupMenu;
 use listing::{FsDirSource, Listing, ListingCache, Row};
 use notify::{RecursiveMode, Watcher};
+use omni_core::add_folder::{
+    ADD_FOLDER_PLACEHOLDER, AddFolderDialog, AddFolderSubmit, resolve_add_folder_target,
+    submit_add_folder,
+};
 use omni_core::dir_history::DirHistory;
 use omni_core::directory_columns::DirectoryColumnLayout;
 use omni_core::explorer_state::{
@@ -156,6 +160,11 @@ pub(crate) enum Command {
 pub struct Files {
     focus: FocusHandle,
     input: Entity<InputState>,
+    add_input: Entity<InputState>,
+    /// Ephemeral Add Folder dialog state (#273): pre-filled value, inline
+    /// error, and the initial full-selection flag. `None` renders no card;
+    /// never persisted.
+    add_dialog: Option<AddFolderDialog>,
     edit: Option<(Command, PathBuf)>,
     roots: Vec<PathBuf>,
     /// Favorited files and folders with local JSON persistence (#269).
@@ -238,6 +247,34 @@ impl Files {
             }
         })
         .detach();
+        let add_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(ADD_FOLDER_PLACEHOLDER));
+        cx.subscribe_in(
+            &add_input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let value = input.read(cx).value().to_string();
+                    this.submit_add_dialog(&value, window, cx);
+                }
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    // Ignore echo of our own programmatic pre-fill: only a
+                    // genuinely new value releases the initial selection and
+                    // clears a stale error.
+                    if let Some(dialog) = this.add_dialog.as_mut() {
+                        if dialog.value != value {
+                            dialog.set_value(value);
+                            cx.notify();
+                        }
+                    }
+                }
+                // Blurring the field keeps the dialog open so the Add and
+                // Cancel buttons stay clickable.
+                InputEvent::Blur | InputEvent::Focus => {}
+            },
+        )
+        .detach();
         let favorites = Favorites::load(&pins_file(), &home());
         let persisted = load_explorer_state(&explorer_state_file());
         let favorites_expanded = persisted.favorites_expanded;
@@ -304,6 +341,10 @@ impl Files {
         let mut this = Self {
             focus: cx.focus_handle(),
             input,
+            path_input,
+            path_edit: None,
+            add_input,
+            add_dialog: None,
             edit: None,
             expanded: HashSet::new(),
             roots,
@@ -362,6 +403,39 @@ impl Files {
     #[cfg(test)]
     pub(crate) fn expanded_dirs(&self) -> &HashSet<PathBuf> {
         &self.expanded
+    }
+    /// Windowed-test accessor for the Add Folder dialog (#273): whether it
+    /// is open, its inline error, its draft value, and the initial
+    /// full-selection flag.
+    #[cfg(test)]
+    pub(crate) fn add_dialog_state_for_test(&self) -> (bool, Option<String>, String, bool) {
+        match &self.add_dialog {
+            Some(d) => (true, d.error.clone(), d.value.clone(), d.select_all),
+            None => (false, None, String::new(), false),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn submit_add_dialog_for_test(
+        &mut self,
+        value: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_add_dialog(value, w, cx)
+    }
+    #[cfg(test)]
+    pub(crate) fn add_input_focus_handle_for_test(&self, cx: &App) -> FocusHandle {
+        self.add_input.read(cx).focus_handle(cx)
+    }
+    #[cfg(test)]
+    pub(crate) fn add_input_set_value_for_test(
+        &mut self,
+        value: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_input
+            .update(cx, |input, cx| input.set_value(value.to_string(), w, cx));
     }
     /// Current selected path in this explorer surface (tree or directory tab).
     pub fn selected(&self) -> Option<&Path> {
@@ -911,6 +985,67 @@ impl Files {
         .detach();
         cx.notify()
     }
+        let initial = resolve_add_folder_target(selected, &self.roots, &home());
+        let initial = initial.display().to_string();
+        // Set the text before the dialog state exists so the Change
+        // subscriber cannot clear the initial full-selection flag.
+        self.add_input
+            .update(cx, |input, cx| input.set_value(initial.clone(), w, cx));
+        self.add_dialog = Some(AddFolderDialog::open(initial));
+        self.add_input.update(cx, |input, cx| input.focus(w, cx));
+        // Defer the select-all keystroke: dispatching inside this update
+        // would draw the window re-entrantly and double-lease the Root.
+        if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+            w.defer(cx, move |w, cx| {
+                w.dispatch_keystroke(select_all, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Escape or Cancel: close the dialog without touching roots, clear the
+    /// draft, and hand keyboard focus back to the Explorer.
+    pub(crate) fn cancel_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.add_dialog.take().is_some() {
+            self.add_input
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            self.add_input.update(cx, |input, cx| input.unselect(w, cx));
+            w.focus(&self.focus);
+            cx.notify();
+        }
+    }
+
+    /// Return or the Add button (#273). Pure classification lives in
+    /// `omni_core::add_folder`; a valid directory routes through the
+    /// existing root-addition transition (`add_root`: append + expand +
+    /// refresh + `Changed` for session persistence; duplicates expand and
+    /// refresh idempotently). Invalid input keeps the dialog open with the
+    /// user's text and an inline error beneath the field.
+    fn submit_add_dialog(&mut self, value: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.add_dialog.is_none() {
+            return;
+        }
+        let probe = |p: &Path| {
+            if p.is_dir() {
+        match submit_add_folder(value, &home(), &self.roots, probe) {
+            AddFolderSubmit::Invalid(msg) => {
+                if let Some(dialog) = self.add_dialog.as_mut() {
+                    dialog.fail(msg);
+                }
+                cx.notify();
+            }
+            AddFolderSubmit::Added(path) | AddFolderSubmit::Duplicate(path) => {
+                self.add_dialog = None;
+                self.add_input
+                    .update(cx, |input, cx| input.set_value("", w, cx));
+                self.add_root(path, cx);
+                w.focus(&self.focus);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Return on a path-bar submission (#275). Pure classification lives in
     fn submit(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
         use Command::*;
         let Some((cmd, p)) = self.edit.clone() else {

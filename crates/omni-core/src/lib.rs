@@ -1,4 +1,5 @@
 pub mod active_search;
+pub mod add_folder;
 pub mod address_bar;
 pub mod audio_edit;
 pub mod browser_visibility;
