@@ -29,6 +29,19 @@ impl Workspace {
             self.editor_history(redo, w, cx);
         }
     }
+    /// Current Inspector section collapse snapshot (runtime-only state).
+    pub(super) fn inspector_sections(&self) -> crate::inspector::InspectorSections {
+        self.inspector_sections
+    }
+
+    /// Toggle one Inspector section, returning the new expanded flag.
+    pub(super) fn toggle_inspector_section(
+        &mut self,
+        section: crate::inspector::InspectorSection,
+    ) -> bool {
+        self.inspector_sections.toggle(section)
+    }
+
     pub(super) fn new(
         id: i64,
         state: Session,
@@ -57,6 +70,7 @@ impl Workspace {
             command_mru: Default::default(),
             toasts: Default::default(),
             inline_rename: None,
+            inspector_sections: Default::default(),
         };
         cx.observe_window_appearance(w, |_, w, cx| {
             crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);

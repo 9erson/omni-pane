@@ -669,15 +669,59 @@ impl Render for Workspace {
                             .as_ref()
                             .filter(|r| r.target == crate::RenameTarget::Inspector(current_id))
                             .map(|r| r.input.clone());
+                        // Tab-aware transforms descriptor: the same registry
+                        // guards the palette uses, so Inspector buttons and
+                        // ⌘K always offer the same verbs for this tab.
+                        let tab = self.state.tab(current_id);
                         let (sniffed_json_language, pathed_json_language) =
                             match tab.map(|t| &t.resource) {
                                 Some(Resource::Editor(doc)) => self.json_gate_languages(*doc),
                                 _ => (String::new(), String::new()),
                             };
+                        let transforms = crate::inspector::inspector_transforms(
+                            tab,
                             Some(sniffed_json_language.as_str()),
                             Some(pathed_json_language.as_str()),
                             active_path,
                         );
+                        let sections = self.inspector_sections;
+                        let title_el = if let Some(input) = editing_inspector {
+                            div()
+                                .mt_2()
+                                .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
+                                    if e.keystroke.key == "escape" {
+                                        cx.stop_propagation();
+                                        this.finish_inline_rename(
+                                            crate::files::rename::InlineEditEvent::CancelEsc,
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(gpui_component::Sizable::xsmall(
+                                    gpui_component::input::Input::new(&input),
+                                ))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .mt_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(self.title(current_id, cx)),
+                                )
+                                .when_some(inspector_path, |d, rename_path| {
+                                    d.child(
+                                        div()
+                                            .id("rename-inspector")
+                                            .px_1()
+                                            .cursor_pointer()
+                                            .child("✎")
                                             .tooltip(move |window, cx| {
                                                 Tooltip::new(crate::tooltip::format_tooltip(
                                                     "Rename", None,
@@ -686,64 +730,57 @@ impl Render for Workspace {
                                             })
                                             .on_click(cx.listener(move |this, _, w, cx| {
                                                 this.start_inline_rename(
+                                                    crate::RenameTarget::Inspector(current_id),
+                                                    rename_path.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .into_any_element()
+                        };
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
                                 .w(px(self.state.right()))
                                 .p_3()
                                 .child("Inspector")
-                                .children(preview_el)
-                                .child(if let Some(input) = editing_inspector {
-                                    div()
-                                        .mt_2()
-                                        .on_key_down(cx.listener(
-                                            |this, e: &gpui::KeyDownEvent, w, cx| {
-                                                if e.keystroke.key == "escape" {
-                                                    cx.stop_propagation();
-                                                    this.finish_inline_rename(
-                                                        crate::files::rename::InlineEditEvent::CancelEsc,
-                                                        w,
-                                                        cx,
-                                                    );
-                                                }
-                                            },
-                                        ))
-                                        .child(gpui_component::Sizable::xsmall(
-                                            gpui_component::input::Input::new(&input),
-                                        ))
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .mt_2()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .child(self.title(current_id, cx)),
-                                        )
-                                        .when_some(inspector_path, |d, rename_path| {
-                                            d.child(
-                                                div()
-                                                    .id("rename-inspector")
-                                                    .px_1()
-                                                    .cursor_pointer()
-                                                    .child("✎")
-                                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                                        this.start_inline_rename(
-                                                            crate::RenameTarget::Inspector(
-                                                                current_id,
-                                                            ),
-                                                            rename_path.clone(),
-                                                            w,
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                        })
-                                        .into_any_element()
+                                // Preview section: typed preview card plus the
+                                // inline-renamable tab title.
+                                .child(self.inspector_section_header(
+                                    "preview",
+                                    "Preview",
+                                    sections.preview,
+                                    crate::inspector::InspectorSection::Preview,
+                                    cx,
+                                ))
+                                .when(sections.preview, |d| d.children(preview_el).child(title_el))
+                                // Transforms section: rendered only when the
+                                // descriptor offers at least one verb; buttons
+                                // dispatch through the unified command runner.
+                                .when(!transforms.is_empty(), |d| {
+                                    d.child(self.inspector_section_header(
+                                        "transforms",
+                                        "Transforms",
+                                        sections.transforms,
+                                        crate::inspector::InspectorSection::Transforms,
+                                        cx,
+                                    ))
+                                    .when(
+                                        sections.transforms,
+                                        |d| {
+                                            d.children(transforms.into_iter().map(
+                                                |(label, command)| {
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "inspector-transform-{label}"
+                                                        )))
+                                                        .mt_1()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(cx.theme().border)
                                                         .bg(cx.theme().popover)
                                                         .text_size(px(12.))
                                                         .cursor_pointer()
@@ -759,9 +796,19 @@ impl Render for Workspace {
                                         },
                                     )
                                 })
-                                .children(metadata.into_iter().map(|(label, value)| {
-                                    div().mt_2().flex().flex_col().child(label).child(value)
-                                })),
+                                // Metadata section: existing key-value rows.
+                                .child(self.inspector_section_header(
+                                    "metadata",
+                                    "Metadata",
+                                    sections.metadata,
+                                    crate::inspector::InspectorSection::Metadata,
+                                    cx,
+                                ))
+                                .when(sections.metadata, |d| {
+                                    d.children(metadata.into_iter().map(|(label, value)| {
+                                        div().mt_2().flex().flex_col().child(label).child(value)
+                                    }))
+                                }),
                         )
                     }),
             )
@@ -771,6 +818,42 @@ impl Render for Workspace {
 }
 
 impl Workspace {
+    /// A collapsible Inspector section header: chevron plus label, clicking
+    /// anywhere on it toggles the section. Collapse state lives on the
+    /// window's Workspace (runtime-only) — it never reaches the session
+    /// store.
+    fn inspector_section_header(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        expanded: bool,
+        section: crate::inspector::InspectorSection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(SharedString::from(format!("inspector-header-{id}")))
+            .mt_3()
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(12.)),
+            )
+            .child(div().text_size(px(11.)).child(label))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.inspector_sections.toggle(section);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     /// The floating toast pill stack at the bottom edge of the window:
     /// oldest to newest, one calm pill style, clicking dismisses. Fades in
     /// unless reduced motion is on.
@@ -880,7 +963,7 @@ impl Workspace {
             .child(
                 div()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.sidebar_toggle_button("title-strip-inspector", false, cx)),
+                    .child(self.sidebar_toggle_button("title-strip-inspector", false, w, cx)),
             )
             .into_any_element()
     }
@@ -938,6 +1021,8 @@ impl Workspace {
         let action = if explorer {
             "Toggle Explorer"
         } else {
+            "Toggle Inspector"
+        };
         Button::new(id)
             .compact()
             .icon(Icon::new(icon).size(px(14.)))

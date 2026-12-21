@@ -20,6 +20,9 @@ mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;
 mod gestures;
+mod inspector;
+#[cfg(test)]
+mod inspector_dispatch_test;
 mod json_tree;
 mod large_file;
 mod markdown;
@@ -112,6 +115,9 @@ struct Workspace {
     toasts: omni_core::ToastStack,
     /// Active inline rename editor for either the active tab title or the inspector.
     inline_rename: Option<InlineRename>,
+    /// Per-window Inspector section collapse state (Preview, Transforms,
+    /// Metadata). Defaults expanded; runtime-only, never persisted.
+    inspector_sections: inspector::InspectorSections,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
