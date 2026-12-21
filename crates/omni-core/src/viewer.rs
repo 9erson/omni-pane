@@ -725,6 +725,114 @@ pub fn detect_kind(path: &Path) -> Option<ViewerKind> {
     detect_kind_from_bytes(path, head.as_deref())
 }
 
+/// Byte cap for directory-tab content sniffing: magic signatures and text
+/// heuristics never need more than this head.
+pub const SNIFF_READ_CAP: u64 = 4096;
+
+/// Generic label reported for files with no recognizable content type.
+pub const SNIFF_FALLBACK_LABEL: &str = "File";
+
+/// Pure content classifier for extensionless files: deterministic magic-byte
+/// precedence via `infer`, then a text/script heuristic. Never touches the
+/// filesystem, so it is testable in isolation and safe on any thread.
+pub fn sniff_kind_label_from_bytes(bytes: &[u8]) -> &'static str {
+    if let Some(ty) = infer::get(bytes) {
+        let label = magic_label(ty.mime_type());
+        if label.is_some() {
+            return label.unwrap();
+        }
+        // A matched-but-unlisted type falls through to the text heuristic;
+        // binary containers fail it and land on the generic fallback below.
+    }
+    if !bytes.is_empty() && looks_like_text(bytes) {
+        return if bytes.starts_with(b"#!") {
+            "Script"
+        } else {
+            "Text"
+        };
+    }
+    SNIFF_FALLBACK_LABEL
+}
+
+/// Deterministic magic-byte precedence for the Kind column.
+fn magic_label(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "application/pdf" => "PDF",
+        "image/png" => "PNG",
+        "image/jpeg" => "JPEG",
+        "image/gif" => "GIF",
+        "image/webp" => "WebP",
+        "image/bmp" => "BMP",
+        "image/tiff" => "TIFF",
+        m if m.starts_with("image/") => "Image",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "DOCX",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "XLSX",
+        "application/vnd.ms-excel" => "XLS",
+        "application/zip" => "ZIP",
+        "application/gzip" => "GZIP",
+        "application/x-tar" => "TAR",
+        "application/x-7z-compressed" => "7Z",
+        "application/vnd.rar" => "RAR",
+        "audio/mpeg" => "MP3",
+        "audio/x-wav" => "WAV",
+        "audio/x-flac" => "FLAC",
+        "audio/ogg" => "OGG",
+        "audio/opus" => "OPUS",
+        "audio/m4a" => "M4A",
+        "audio/aac" => "AAC",
+        m if m.starts_with("audio/") => "Audio",
+        m if m.starts_with("video/") => "Video",
+        "application/x-mach-binary"
+        | "application/x-executable"
+        | "application/vnd.microsoft.portable-executable" => "Executable",
+        "application/wasm" => "WASM",
+        _ => return None,
+    })
+}
+
+/// Text/script heuristic: reject NUL bytes and excessive control bytes, then
+/// require UTF-8 (tolerating an incomplete trailing multi-byte sequence
+/// truncated at the [`SNIFF_READ_CAP`] boundary).
+fn looks_like_text(bytes: &[u8]) -> bool {
+    const ALLOWED_CONTROL: &[u8] = &[b'\t', b'\n', b'\r', 0x0b, 0x0c];
+    if bytes.contains(&0u8) {
+        return false;
+    }
+    let control = bytes
+        .iter()
+        .filter(|&&b| b < 0x20 && !ALLOWED_CONTROL.contains(&b) || b == 0x7f)
+        .count();
+    // More than 2% disallowed control bytes marks binary content.
+    if control * 50 > bytes.len() {
+        return false;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(e) if e.error_len().is_none() => true, // truncated tail at the cap
+        Err(_) => false,
+    }
+}
+
+/// Bounded filesystem wrapper around [`sniff_kind_label_from_bytes`]: inspects
+/// metadata before opening, reads only regular files, caps the read at
+/// [`SNIFF_READ_CAP`] bytes, and returns the generic fallback label on any I/O
+/// error or non-regular entry (directories, broken symlinks, FIFOs, sockets,
+/// devices).
+pub fn sniff_file_kind(path: &Path) -> &'static str {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return SNIFF_FALLBACK_LABEL;
+    };
+    if !meta.is_file() {
+        return SNIFF_FALLBACK_LABEL;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return SNIFF_FALLBACK_LABEL;
+    };
+    let mut buf = Vec::with_capacity(SNIFF_READ_CAP as usize);
+    let _ = (&mut file).take(SNIFF_READ_CAP).read_to_end(&mut buf);
+    sniff_kind_label_from_bytes(&buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1763,5 +1871,122 @@ mod tests {
         assert!((px_up - (0.1_f64).exp()).abs() < 1e-9);
         let px_down = zoom_factor_from_scroll(false, -10.0).expect("px down");
         assert!(px_down < 1.0);
+    }
+
+    // #262 directory-tab content sniffing.
+    fn padded(head: &[u8]) -> Vec<u8> {
+        let mut v = head.to_vec();
+        v.resize(300, b'A');
+        v
+    }
+
+    #[test]
+    fn sniff_magic_labels_match_deterministic_precedence() {
+        let mach = {
+            let mut v = vec![0xce, 0xfa, 0xed, 0xfe];
+            v.extend_from_slice(b"rest");
+            v
+        };
+        let mut tar = vec![0u8; 257];
+        tar.extend_from_slice(b"ustar\x000000\x00");
+        let tar_name = &tar[..];
+        let zip = padded(b"PK\x03\x04rest");
+        let zip_name = &zip[..];
+        let opus = {
+            let mut v = padded(b"OggS\x00\x02\x00\x00rest");
+            v[28..36].copy_from_slice(b"OpusHead");
+            v
+        };
+        let mp3 = padded(b"ID3\x04\x00\x00\x00\x00\x00\x00");
+        let wav = padded(b"RIFF\x24\x00\x00\x00WAVEfmt ");
+        let flac = padded(b"fLaC\x00\x00\x00\x22");
+        let mut webm = b"\x1aE\xdf\xa3\x42\x82\x84webm".to_vec();
+        webm.resize(300, b'A');
+        let ogg = padded(b"OggS\x00\x02\x00\x00rest");
+        let elf = padded(b"\x7fELF\x02\x01\x01\x00rest");
+        let xlsx = xlsx_head();
+        let docx = docx_head();
+        let cases: &[(&[u8], &str)] = &[
+            (b"%PDF-1.7\n1 0 obj\n", "PDF"),
+            (PNG_HEAD, "PNG"),
+            (JPEG_HEAD, "JPEG"),
+            (GIF_HEAD, "GIF"),
+            (WEBP_HEAD, "WebP"),
+            (BMP_HEAD, "BMP"),
+            (TIFF_LE_HEAD, "TIFF"),
+            (HEIC_HEAD, "Image"),
+            (&xlsx, "XLSX"),
+            (&docx, "DOCX"),
+            (b"\x1f\x8b\x08\x00rest", "GZIP"),
+            (b"Rar!\x1a\x07\x01\x00rest", "RAR"),
+            (b"7z\xbc\xaf\x27\x1crest", "7Z"),
+            (tar_name, "TAR"),
+            (zip_name, "ZIP"),
+            (&elf, "Executable"),
+            (&mach, "Executable"),
+            (b"\x00asm\x01\x00\x00\x00", "WASM"),
+            (&ogg, "OGG"),
+            (&opus, "OPUS"),
+            (&mp3, "MP3"),
+            (&wav, "WAV"),
+            (&flac, "FLAC"),
+            (&webm, "Video"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(sniff_kind_label_from_bytes(bytes), *expected);
+        }
+    }
+
+    #[test]
+    fn sniff_text_heuristic_script_and_binary_fallback() {
+        assert_eq!(
+            sniff_kind_label_from_bytes(b"#!/bin/sh\necho hi\n"),
+            "Script"
+        );
+        assert_eq!(sniff_kind_label_from_bytes(b"plain text\n"), "Text");
+        assert_eq!(sniff_kind_label_from_bytes(b""), "File");
+        // NUL marks binary.
+        assert_eq!(sniff_kind_label_from_bytes(b"hello\x00world"), "File");
+        // Excessive control bytes mark binary.
+        assert_eq!(
+            sniff_kind_label_from_bytes(&[1u8, 2, 3, 4].repeat(20)),
+            "File"
+        );
+        // A few stray control bytes stay text.
+        assert_eq!(sniff_kind_label_from_bytes(b"a\x0bb\x0cc\n"), "Text");
+        // Invalid UTF-8 (not just an incomplete tail) is binary.
+        assert_eq!(sniff_kind_label_from_bytes(&[0xc3, 0x28, b'a']), "File");
+        // Incomplete trailing multi-byte sequence truncated at the cap is text.
+        assert_eq!(sniff_kind_label_from_bytes(&[b'a', 0xc3]), "Text");
+        assert_eq!(sniff_kind_label_from_bytes(&[0xe2, 0x82]), "Text");
+    }
+
+    #[test]
+    fn sniff_file_kind_wrapper_is_bounded_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("omni-sniff-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        // Regular file with PNG magic sniffs by content.
+        let png = dir.join("extensionless");
+        std::fs::write(&png, PNG_HEAD).unwrap();
+        assert_eq!(sniff_file_kind(&png), "PNG");
+
+        // Read cap: a script with NULs only after the 4 KiB boundary is text.
+        let big = dir.join("truncated_tail");
+        let mut body = b"#!/bin/sh\n".to_vec();
+        body.resize(SNIFF_READ_CAP as usize, b'a');
+        body.extend_from_slice(&[0u8; 64]); // beyond the cap, never read
+        std::fs::write(&big, &body).unwrap();
+        assert_eq!(sniff_file_kind(&big), "Script");
+
+        // Directory returns the fallback without opening.
+        assert_eq!(sniff_file_kind(&dir), "File");
+        // Broken symlink returns the fallback.
+        let broken = dir.join("broken_link");
+        let _ = std::fs::remove_file(&broken);
+        std::os::unix::fs::symlink(dir.join("missing-target"), &broken).unwrap();
+        assert_eq!(sniff_file_kind(&broken), "File");
+        // Missing path returns the fallback.
+        assert_eq!(sniff_file_kind(&dir.join("nope")), "File");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -19,55 +19,84 @@ pub(super) fn kind_label(path: &Path, folder: bool) -> String {
         _ => "File".to_owned(),
     }
 }
-/// Default OS filesystem implementation of [`DirSource`].
-pub(super) struct FsDirSource;
 
-impl DirSource for FsDirSource {
-    fn read_dir(&self, path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, String> {
-        read_dir_rows(path, hidden, details)
+/// Max extensionless regular files content-sniffed per folder read; the rest
+/// fall back to the generic "File" label.
+const SNIFF_BUDGET_PER_READ: usize = 256;
+
+/// Shared directory-tab row construction: zero-I/O extension Kind label plus
+/// bounded content sniffing for extensionless regular files (`details` mode
+/// only; the sidebar tree never sniffs).
+fn row_from_entry(
+    entry: std::fs::DirEntry,
+    folder: bool,
+    details: bool,
+    sniff_budget: &mut usize,
+) -> Row {
+    let path = entry.path();
+    let mut kind = kind_label(&path, folder);
+    // Sniff only when the extension yields nothing: extension-bearing names
+    // (including dotfiles with a secondary extension like `.env.local`) never
+    // read bytes. Symlinks (incl. broken ones) are skipped via `is_file`.
+    if details
+        && !folder
+        && kind == "File"
+        && entry.file_type().is_ok_and(|t| t.is_file())
+        && *sniff_budget > 0
+    {
+        *sniff_budget -= 1;
+        kind = omni_core::viewer::sniff_file_kind(&path).to_owned();
     }
+    let mut row = Row {
+        path: path.clone(),
+        folder,
+        depth: 0,
+        favorite: false,
+        kind,
+        size: String::new(),
+        date: String::new(),
+    };
+    if details && let Ok(m) = entry.metadata() {
+        if !folder {
+            row.size = size(m.len())
+        }
+        let time = m.mtime();
+        // localtime_r initializes the caller-owned tm on success.
+        let mut tm = std::mem::MaybeUninit::uninit();
+        if !unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
+            let t = unsafe { tm.assume_init() };
+            row.date = format!(
+                "{:04}-{:02}-{:02}  {:02}:{:02}",
+                t.tm_year + 1900,
+                t.tm_mon + 1,
+                t.tm_mday,
+                t.tm_hour,
+                t.tm_min
+            )
+        }
+    }
+    row
 }
 
-fn read_dir_rows(path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, String> {
+/// One directory read shared by the cached directory-source and the fallback
+/// listing path: builds rows and natural-sorts them (folders first).
+fn read_entries(
+    path: &Path,
+    hidden: bool,
+    details: bool,
+) -> Result<Vec<(objc2::rc::Retained<NSString>, Row)>, String> {
     let entries = std::fs::read_dir(path).map_err(|e| format!("{} · {e}", name(path)))?;
+    let mut sniff_budget = SNIFF_BUDGET_PER_READ;
     let mut rows = Vec::new();
     for entry in entries.flatten() {
         let label = entry.file_name();
         if !hidden && label.as_encoded_bytes().starts_with(b".") {
             continue;
         }
-        let path = entry.path();
         let folder = entry
             .file_type()
-            .is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir()));
-        let mut row = Row {
-            path: path.clone(),
-            folder,
-            depth: 0,
-            favorite: false,
-            kind: kind_label(&path, folder),
-            size: String::new(),
-            date: String::new(),
-        };
-        if details && let Ok(m) = entry.metadata() {
-            if !folder {
-                row.size = size(m.len())
-            }
-            let time = m.mtime();
-            // localtime_r initializes the caller-owned tm on success.
-            let mut tm = std::mem::MaybeUninit::uninit();
-            if !unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
-                let t = unsafe { tm.assume_init() };
-                row.date = format!(
-                    "{:04}-{:02}-{:02}  {:02}:{:02}",
-                    t.tm_year + 1900,
-                    t.tm_mon + 1,
-                    t.tm_mday,
-                    t.tm_hour,
-                    t.tm_min
-                )
-            }
-        }
+            .is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()));
+        let row = row_from_entry(entry, folder, details, &mut sniff_budget);
         rows.push((NSString::from_str(&label.to_string_lossy()), row));
     }
     rows.sort_by(|(a, x), (b, y)| {
@@ -75,7 +104,19 @@ fn read_dir_rows(path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, S
             .cmp(&x.folder)
             .then_with(|| a.localizedStandardCompare(b).into())
     });
-    Ok(rows.into_iter().map(|(_, row)| row).collect())
+    Ok(rows)
+}
+
+/// Default OS filesystem implementation of [`DirSource`].
+pub(super) struct FsDirSource;
+
+impl DirSource for FsDirSource {
+    fn read_dir(&self, path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, String> {
+        Ok(read_entries(path, hidden, details)?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect())
+    }
 }
 
 /// Per-directory listing cache: stores direct children for currently expanded
@@ -240,59 +281,15 @@ impl Listing {
         details: bool,
     ) {
         self.watched.insert(path.to_owned());
-        let entries = match std::fs::read_dir(path) {
+        let rows = match read_entries(path, hidden, details) {
             Ok(v) => v,
             Err(e) => {
-                self.error = Some(format!("{} · {e}", name(path)));
+                self.error = Some(e);
                 return;
             }
         };
-        let mut rows = Vec::new();
-        for entry in entries.flatten() {
-            let label = entry.file_name();
-            if !hidden && label.as_encoded_bytes().starts_with(b".") {
-                continue;
-            }
-            let path = entry.path();
-            let folder = entry
-                .file_type()
-                .is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir()));
-            let mut row = Row {
-                path: path.clone(),
-                folder,
-                depth,
-                favorite: false,
-                kind: kind_label(&path, folder),
-                size: String::new(),
-                date: String::new(),
-            };
-            if details && let Ok(m) = entry.metadata() {
-                if !folder {
-                    row.size = size(m.len())
-                }
-                let time = m.mtime();
-                // localtime_r initializes the caller-owned tm on success.
-                let mut tm = std::mem::MaybeUninit::uninit();
-                if !unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
-                    let t = unsafe { tm.assume_init() };
-                    row.date = format!(
-                        "{:04}-{:02}-{:02}  {:02}:{:02}",
-                        t.tm_year + 1900,
-                        t.tm_mon + 1,
-                        t.tm_mday,
-                        t.tm_hour,
-                        t.tm_min
-                    )
-                }
-            }
-            rows.push((NSString::from_str(&label.to_string_lossy()), row));
-        }
-        rows.sort_by(|(a, x), (b, y)| {
-            y.folder
-                .cmp(&x.folder)
-                .then_with(|| a.localizedStandardCompare(b).into())
-        });
-        for (_, row) in rows {
+        for (_, mut row) in rows {
+            row.depth = depth;
             let recurse = (row.folder && expanded.contains(&row.path)).then(|| row.path.clone());
             self.rows.push(row);
             if let Some(child) = recurse {
@@ -315,6 +312,153 @@ fn size(bytes: u64) -> String {
     }
     unreachable!()
 }
+// #262 directory-tab content sniffing for extensionless files.
+#[cfg(test)]
+mod sniff_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const PNG_HEAD: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("omni-list-sniff-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn kinds(dir: &Path, details: bool) -> Vec<(String, String)> {
+        FsDirSource
+            .read_dir(dir, true, details)
+            .unwrap()
+            .into_iter()
+            .map(|r| (name(&r.path), r.kind))
+            .collect()
+    }
+
+    #[test]
+    fn extensionless_files_sniff_by_content_in_details_mode_only() {
+        let dir = scratch("content");
+        std::fs::write(dir.join("image_noext"), PNG_HEAD).unwrap();
+        std::fs::write(dir.join("script_noext"), "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::write(dir.join("plain_noext"), "plain text\n").unwrap();
+        std::fs::write(dir.join("binary_noext"), b"ab\x00cd".as_slice()).unwrap();
+        std::fs::write(dir.join("named.png"), PNG_HEAD).unwrap();
+        std::fs::write(dir.join(".env.local"), "x=1\n").unwrap();
+
+        let by_name = |rows: Vec<_>| rows.into_iter().collect::<HashMap<_, _>>();
+        // Directory tab (details): content decides for extensionless names.
+        let details = by_name(kinds(&dir, true));
+        assert_eq!(details["image_noext"], "PNG");
+        assert_eq!(details["script_noext"], "Script");
+        assert_eq!(details["plain_noext"], "Text");
+        assert_eq!(details["binary_noext"], "File");
+        // Named and dotfiles with a secondary extension keep zero-I/O
+        // extension labels; the Name column keeps every full filename.
+        assert_eq!(details["named.png"], "PNG");
+        assert_eq!(details[".env.local"], "LOCAL");
+        assert!(details.contains_key("named.png"));
+
+        // Sidebar tree (no details): no sniffing at all.
+        let tree = by_name(kinds(&dir, false));
+        assert_eq!(tree["image_noext"], "File");
+        assert_eq!(tree["script_noext"], "File");
+        assert_eq!(tree["named.png"], "PNG");
+        assert_eq!(tree[".env.local"], "LOCAL");
+
+        // Name invariant: every surface shows the full filename including
+        // extension, and directory-tab kind labels never alter names.
+        for rows in [kinds(&dir, true), kinds(&dir, false)] {
+            for (name_shown, _) in rows {
+                assert!(
+                    [
+                        "image_noext",
+                        "script_noext",
+                        "plain_noext",
+                        "binary_noext",
+                        "named.png",
+                        ".env.local"
+                    ]
+                    .contains(&name_shown.as_str())
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sniff_budget_caps_at_256_per_folder_read_and_cache_holds_kinds() {
+        let dir = scratch("budget");
+        // 260 extensionless scripts: the first 256 sniff, the rest fall back.
+        for i in 0..260usize {
+            std::fs::write(dir.join(format!("s{i:03}")), "#!/bin/sh\n").unwrap();
+        }
+        let scripts = FsDirSource
+            .read_dir(&dir, true, true)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == "Script")
+            .count();
+        assert_eq!(scripts, SNIFF_BUDGET_PER_READ);
+        let files = FsDirSource
+            .read_dir(&dir, true, true)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.name_shown_is_file_fallback())
+            .count();
+        assert_eq!(files, 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Helper placed on Row via the test module to express the "File" fallback
+    // count without stringly-typed duplication in assertions.
+    impl Row {
+        fn name_shown_is_file_fallback(&self) -> bool {
+            self.kind == "File"
+        }
+    }
+
+    #[test]
+    fn fallback_fallback_path_sniffs_extensionless_rows_too() {
+        // The non-cached Listing::load path shares row construction.
+        let dir = scratch("fallback");
+        std::fs::write(dir.join("image_noext"), PNG_HEAD).unwrap();
+        let list = Listing::load(
+            vec![dir.clone()],
+            vec![],
+            Some(dir.clone()),
+            HashSet::new(),
+            true,
+        );
+        let row = list.rows.iter().find(|r| !r.folder).unwrap();
+        assert_eq!(row.kind, "PNG");
+        assert_eq!(name(&row.path), "image_noext");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn broken_symlink_and_folders_never_sniff() {
+        let dir = scratch("nonregular");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(dir.join("broken"));
+            std::os::unix::fs::symlink(dir.join("missing"), dir.join("broken")).unwrap();
+        }
+        let rows: HashMap<String, String> = FsDirSource
+            .read_dir(&dir, true, true)
+            .unwrap()
+            .into_iter()
+            .map(|r| (name(&r.path), r.kind))
+            .collect();
+        assert_eq!(rows["sub"], "Folder");
+        #[cfg(unix)]
+        assert_eq!(rows["broken"], "File");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[test]
 fn lazy_tree_and_natural_sort() {
     let dir = std::env::temp_dir().join(format!("omni-list-{}", std::process::id()));

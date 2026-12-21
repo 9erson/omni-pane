@@ -598,6 +598,15 @@ impl Render for Workspace {
                             .as_ref()
                             .filter(|r| r.target == crate::RenameTarget::Inspector(current_id))
                             .map(|r| r.input.clone());
+                        let (sniffed_json_language, pathed_json_language) =
+                            match tab.map(|t| &t.resource) {
+                                Some(Resource::Editor(doc)) => self.json_gate_languages(*doc),
+                                _ => (String::new(), String::new()),
+                            };
+                            Some(sniffed_json_language.as_str()),
+                            Some(pathed_json_language.as_str()),
+                            active_path,
+                        );
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
                                 .w(px(self.state.right()))
