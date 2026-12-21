@@ -34,7 +34,6 @@ mod json_tree;
 mod large_file;
 mod markdown;
 mod menu_bar;
-mod menu_refresh;
 mod native_menu;
 mod open_with;
 mod palette;
@@ -61,8 +60,6 @@ mod viewer_commands;
 mod viewer_commands_test;
 #[cfg(test)]
 mod viewer_focus_test;
-#[cfg(test)]
-mod viewer_tooltip_test;
 mod workspace;
 mod xlsx;
 

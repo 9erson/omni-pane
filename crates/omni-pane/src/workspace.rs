@@ -105,6 +105,7 @@ impl Workspace {
             inline_rename: None,
             inspector_sections: Default::default(),
             inspected: None,
+            inspected_multi: None,
             open_popovers: Default::default(),
             pane_menu_popover: None,
         };
@@ -185,7 +186,10 @@ impl Workspace {
                 FileEvent::Error(msg) => this.report_toast(msg.clone(), cx),
                 // #309: a selection change anywhere drops the ephemeral
                 // Get Info override so the Inspector follows the context.
-                FileEvent::Selected => this.inspected = None,
+                FileEvent::Selected => {
+                    this.inspected = None;
+                    this.inspected_multi = None;
+                }
                 FileEvent::Changed => {}
             }
             this.changed(cx);
@@ -484,6 +488,7 @@ impl Workspace {
         // #309: activating another tab drops the ephemeral Get Info
         // override so the Inspector falls back to the now-active tab.
         self.inspected = None;
+        self.inspected_multi = None;
         if let Some(p) = self
             .state
             .layout()

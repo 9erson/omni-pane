@@ -61,6 +61,114 @@ pub(crate) fn inspector_target<'a>(
     inspected_override.or(active_tab_path)
 }
 
+/// #331: one inspected item feeding the multi-selection summary card.
+/// `bytes` is `None` when the item is unsized — a folder (size still
+/// calculating, never aggregated) or an item whose metadata is unreadable.
+pub(crate) struct SummaryEntry {
+    pub(crate) is_dir: bool,
+    pub(crate) bytes: Option<u64>,
+}
+
+/// Pure multi-selection summary projection (#331): GPUI-free, backed by
+/// the shared omni-core byte formatter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MultiItemSummary {
+    pub(crate) count: usize,
+    pub(crate) files: usize,
+    pub(crate) folders: usize,
+    /// Combined size of the sized items only.
+    pub(crate) total_bytes: u64,
+    /// Items excluded from the total (unsized or still-calculating).
+    pub(crate) excluded: usize,
+}
+
+impl MultiItemSummary {
+    pub(crate) fn heading(&self) -> String {
+        format!("{} items selected", self.count)
+    }
+
+    pub(crate) fn breakdown(&self) -> String {
+        format!(
+            "{} file{}, {} folder{}",
+            self.files,
+            if self.files == 1 { "" } else { "s" },
+            self.folders,
+            if self.folders == 1 { "" } else { "s" },
+        )
+    }
+
+    pub(crate) fn total_label(&self) -> String {
+        let total = omni_core::tab_footer::format_bytes(self.total_bytes);
+        if self.excluded == 0 {
+            format!("Total: {total}")
+        } else {
+            format!(
+                "Total: {total} ({}/{}, {} item{} excluded)",
+                self.count - self.excluded,
+                self.count,
+                self.excluded,
+                if self.excluded == 1 { "" } else { "s" },
+            )
+        }
+    }
+}
+
+/// #331: the summary card applies from two selected items up; below that
+/// the Inspector keeps its standard single-item view.
+pub(crate) fn inspector_multi_summary(entries: &[SummaryEntry]) -> Option<MultiItemSummary> {
+    if entries.len() < 2 {
+        return None;
+    }
+    let mut summary = MultiItemSummary {
+        count: entries.len(),
+        files: 0,
+        folders: 0,
+        total_bytes: 0,
+        excluded: 0,
+    };
+    for entry in entries {
+        if entry.is_dir {
+            summary.folders += 1;
+        } else {
+            summary.files += 1;
+        }
+        match entry.bytes {
+            Some(bytes) => summary.total_bytes += bytes,
+            None => summary.excluded += 1,
+        }
+    }
+    Some(summary)
+}
+
+/// Filesystem snapshot of a multi-selection into summary entries. Folders
+/// and unreadable items are unsized (`None`); plain files report their
+/// byte length.
+pub(crate) fn summary_entries(paths: &[std::path::PathBuf]) -> Vec<SummaryEntry> {
+    paths
+        .iter()
+        .map(|path| match fs::metadata(path) {
+            Ok(meta) => SummaryEntry {
+                is_dir: meta.is_dir(),
+                bytes: meta.is_file().then_some(meta.len()),
+            },
+            Err(_) => SummaryEntry {
+                is_dir: false,
+                bytes: None,
+            },
+        })
+        .collect()
+}
+
+/// Metadata rows for the multi-selection summary card, when active.
+pub(crate) fn summary_rows(summary: &MultiItemSummary) -> Vec<(String, String)> {
+    vec![
+        (summary.heading(), String::new()),
+        ("Files".to_string(), summary.files.to_string()),
+        ("Folders".to_string(), summary.folders.to_string()),
+        ("Combined Size".to_string(), summary.total_label()),
+    ]
+}
+
 /// Filesystem metadata rows for an Inspector bound to an arbitrary path
 /// via the Get Info override (#309). Pure std, no GPUI; missing paths
 /// still produce the identity rows so the section never goes blank.
@@ -464,6 +572,94 @@ mod tests {
         let a = Path::new("/tmp/active.md");
         assert_eq!(inspector_target(None, Some(a)), Some(a));
         assert_eq!(inspector_target(None, None), None);
+    }
+
+    fn entry(is_dir: bool, bytes: Option<u64>) -> SummaryEntry {
+        SummaryEntry { is_dir, bytes }
+    }
+
+    #[test]
+    fn multi_summary_below_two_items_is_suppressed() {
+        assert_eq!(inspector_multi_summary(&[]), None);
+        assert_eq!(inspector_multi_summary(&[entry(false, Some(10))]), None);
+    }
+
+    #[test]
+    fn multi_summary_all_files_combines_sizes() {
+        let s = inspector_multi_summary(&[entry(false, Some(100)), entry(false, Some(24))])
+            .expect("2 files");
+        assert_eq!(s.count, 2);
+        assert_eq!(s.files, 2);
+        assert_eq!(s.folders, 0);
+        assert_eq!(s.total_bytes, 124);
+        assert_eq!(s.excluded, 0);
+    }
+
+    #[test]
+    fn multi_summary_all_folders_excludes_every_size() {
+        let s = inspector_multi_summary(&[entry(true, None), entry(true, None), entry(true, None)])
+            .expect("3 folders");
+        assert_eq!(
+            s,
+            MultiItemSummary {
+                count: 3,
+                files: 0,
+                folders: 3,
+                total_bytes: 0,
+                excluded: 3,
+            }
+        );
+        assert!(s.total_label().contains("excluded"));
+    }
+
+    #[test]
+    fn multi_summary_mixed_breakdown_and_totals() {
+        let s = inspector_multi_summary(&[
+            entry(false, Some(1024)),
+            entry(true, None),
+            entry(false, Some(1024)),
+            entry(false, None),
+        ])
+        .expect("mixed 4");
+        assert_eq!(s.count, 4);
+        assert_eq!(s.files, 3);
+        assert_eq!(s.folders, 1);
+        assert_eq!(s.total_bytes, 2048);
+        assert_eq!(s.excluded, 2);
+        assert_eq!(s.heading(), "4 items selected");
+        assert_eq!(s.breakdown(), "3 files, 1 folder");
+    }
+
+    #[test]
+    fn multi_summary_labels_use_the_shared_byte_formatter() {
+        let s = inspector_multi_summary(&[entry(false, Some(512)), entry(false, Some(512))])
+            .expect("2 files");
+        assert_eq!(s.total_label(), "Total: 1.0 KB");
+        let s = inspector_multi_summary(&[entry(false, Some(5)), entry(false, None)])
+            .expect("1 sized of 2");
+        assert_eq!(s.total_label(), "Total: 5 B (1/2, 1 item excluded)");
+    }
+
+    #[test]
+    fn summary_entries_snapshot_sizes_files_and_flags_folders() {
+        let dir = std::env::temp_dir().join(format!("omni-summary-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        fs::write(&file, b"12345").unwrap();
+        let entries = summary_entries(&[file.clone(), dir.clone(), dir.join("gone.txt")]);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].is_dir, false);
+        assert_eq!(entries[0].bytes, Some(5));
+        assert_eq!(entries[1].is_dir, true);
+        assert_eq!(entries[1].bytes, None, "folders are never aggregated");
+        assert_eq!(entries[2].bytes, None, "missing items are unsized");
+        assert_eq!(entries[2].is_dir, false);
+        assert!(
+            summary_rows(&inspector_multi_summary(&entries).unwrap())
+                .iter()
+                .any(|(l, _)| l == "Combined Size")
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

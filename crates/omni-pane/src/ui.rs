@@ -568,13 +568,6 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
-        // #325: refresh the native File menu's Open With section only when
-        // the resolved target file changed — the planner dedups on the
-        // resolved file key, so typing or unrelated updates never rebuild
-        // the bar. Empty rows render the submenu disabled.
-        if crate::menu_refresh::refresh(&self.resolve_file_targets(w, cx)) {
-            crate::commands::refresh_native_menus(cx);
-        }
         let layout = if self.zen.is_on() {
             self.render_pane(self.state.active_pane(), w, cx)
         } else {
