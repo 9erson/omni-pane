@@ -20,6 +20,7 @@ mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;
 mod gestures;
+mod icons;
 mod inspector;
 #[cfg(test)]
 mod inspector_dispatch_test;

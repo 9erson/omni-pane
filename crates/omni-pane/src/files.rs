@@ -4,6 +4,7 @@ mod listing;
 mod operations;
 pub(crate) mod rename;
 mod view;
+use crate::icons;
 use folder_sizes::{FolderSizes, FsSizeSource, apply_folder_size};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
@@ -115,7 +116,14 @@ pub struct Files {
     /// and a workspace root resolves to the row the user clicked (#269).
     selected_section: RowSection,
     scroll: UniformListScrollHandle,
-    icons: HashMap<PathBuf, Arc<Image>>,
+    /// Converted GPUI images for finished icon keys, bounded by the same
+    /// capacity as the bitmap cache (#263).
+    icons: HashMap<icons::IconKey, Arc<Image>>,
+    /// Bounded icon bitmap cache with per-key in-flight dedup; shared
+    /// across the sidebar tree and directory tabs (#263).
+    icon_cache: Arc<std::sync::Mutex<icons::IconCache>>,
+    /// Native icon resolution seam; runs off the main thread only.
+    icon_source: Arc<dyn icons::IconSource>,
     error: Option<String>,
     /// Undoable operations newest-last, each tagged with a unique id so
     /// toast actions can undo a specific entry.
@@ -227,6 +235,8 @@ impl Files {
             selected: None,
             scroll: UniformListScrollHandle::new(),
             icons: HashMap::new(),
+            icon_cache: Arc::new(std::sync::Mutex::new(icons::IconCache::default())),
+            icon_source: Arc::new(icons::NativeIconSource),
             error: None,
             undo: vec![],
             undo_next: 0,

@@ -6,6 +6,7 @@ use super::Command;
 use super::Command::*;
 use super::operations::{Operation, duplicate};
 use super::{CLIP, FileEvent, Files, containing, git_status, home, listing::Row, name};
+use crate::icons;
 use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
@@ -396,28 +397,59 @@ impl Files {
             menu
         }
     }
-    fn icon(&mut self, row: &Row) -> Option<Arc<Image>> {
-        let key = if row.depth == 0 && self.history.current().is_none()
-            || row.path.extension().is_some_and(|s| s == "app")
-        {
-            row.path.clone()
-        } else if row.folder {
-            PathBuf::from("/")
-        } else {
-            PathBuf::from(row.path.extension().unwrap_or_default())
-        };
+    /// Look up the icon for a row, requesting an asynchronous native
+    /// resolution on first sight (#263). Cached hits render immediately;
+    /// misses render the reserved 16pt slot and fill in when the
+    /// background task lands, so layout never shifts during load.
+    fn icon(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        let key = icons::icon_key(&row.path, row.folder, &icons::home_dir());
         if let Some(image) = self.icons.get(&key) {
             return Some(image.clone());
         }
-        let icon =
-            NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(row.path.to_str()?));
-        let data = icon.TIFFRepresentation()?;
-        let image = Arc::new(Image::from_bytes(ImageFormat::Tiff, data.to_vec()));
-        if self.icons.len() > 256 {
-            self.icons.clear()
+        // Negative cache: a previously failed lookup never retries.
+        let cached = self.icon_cache.lock().ok().and_then(|c| c.get(&key));
+        if cached.is_some() {
+            return None;
         }
-        self.icons.insert(key, image.clone());
-        Some(image)
+        let claimed = self
+            .icon_cache
+            .lock()
+            .map(|mut c| c.begin(key.clone()))
+            .unwrap_or(false);
+        if !claimed {
+            return None;
+        }
+        let source = self.icon_source.clone();
+        let fetch_key = key.clone();
+        let work = cx.background_executor().spawn(async move {
+            source.resolve(&fetch_key).map(|bitmap| {
+                let png = to_gpui_png(&bitmap);
+                (bitmap, png)
+            })
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Ok(mut cache) = this.icon_cache.lock() {
+                    cache.complete(
+                        key.clone(),
+                        result.as_ref().map(|(bitmap, _)| bitmap.clone()),
+                    );
+                }
+                if let Some((_, Some(png))) = result.as_ref() {
+                    let image = Arc::new(Image::from_bytes(ImageFormat::Png, png.clone()));
+                    if this.icons.len() > icons::CACHE_CAPACITY
+                        && let Some(oldest) = this.icons.keys().next().cloned()
+                    {
+                        this.icons.remove(&oldest);
+                    }
+                    this.icons.insert(key.clone(), image);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        None
     }
 }
 
@@ -465,7 +497,7 @@ impl Files {
         let selected = self.selected.as_ref() == Some(&p);
         let tree = self.history.current().is_none();
         let expanded = self.expanded.contains(&p);
-        let icon = self.icon(&row);
+        let icon = self.icon(&row, cx);
         let muted = cx.theme().muted_foreground;
         let hover = cx.theme().list_hover;
         let active = cx.theme().list_active;
@@ -651,10 +683,15 @@ impl Files {
             };
             line = line.child(chevron);
         }
+        // The 16pt slot is always reserved so async icon arrival (#263)
+        // never shifts layout mid-load.
         line = line
-            .when_some(icon, |s, icon| {
-                s.child(img(icon).size(px(16.)).flex_shrink_0())
-            })
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex_shrink_0()
+                    .when_some(icon, |s, icon| s.child(img(icon).size(px(16.)))),
+            )
             .child(div().flex_1().min_w_0().truncate().child(name(&row.path)));
         // Git status dot: one color for modified, another for untracked;
         // clean files render nothing.
@@ -1068,6 +1105,17 @@ impl Render for Files {
 /// `(show_date, show_size, show_kind)`.
 fn visible_columns(width: f32) -> (bool, bool, bool) {
     (width > 470.0, width > 280.0, width > 560.0)
+}
+
+/// Encode a resolved RGBA bitmap into PNG bytes for GPUI conversion.
+fn to_gpui_png(bitmap: &crate::icons::IconBitmap) -> Option<Vec<u8>> {
+    let raw =
+        image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.rgba.as_ref().to_vec())?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(raw)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .ok()?;
+    Some(out.into_inner())
 }
 
 #[cfg(test)]
