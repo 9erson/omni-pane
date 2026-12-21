@@ -1,5 +1,5 @@
 // Targeted imports (replacing the crate-root glob).
-use std::{fs, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 
 use super::commands::Command;
 use super::{Workspace, commands, drag};
@@ -13,7 +13,7 @@ use gpui::{
     ease_out_quint, px, relative,
 };
 use gpui_component::{ActiveTheme, Icon, IconName, button::Button, tooltip::Tooltip};
-use omni_core::pane_menu::TriggerRect;
+use omni_core::pane_menu::{MenuDescriptor, TriggerRect};
 use omni_core::{Id, Layout, Pane, Resource};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -294,23 +294,17 @@ impl Workspace {
         } else {
             None
         };
-        #[cfg(target_os = "macos")]
-        let weak = cx.weak_entity();
-        // The pane overflow menu renders from the shared GPUI-free
-        // descriptor (`pane_menu`): one source of truth for order,
-        // conditional Markdown entries and the activation rule. The `⋯`
-        // trigger captures its live window-relative bounds at paint time and
-        // presents the shared descriptor through the native AppKit popup
-        // presenter on macOS, which layers above embedded browser/terminal
-        // child views. On non-macOS platforms the same descriptor is
-        // presented as a GPU-rendered controlled popover (`pane_popover`)
-        // whose lifecycle notifies the workspace shell's open-popover guard,
-        // keeping browser views hidden beneath it. Every selection still
-        // dispatches through the unified command runner with the shared
-        // activation-before-dispatch rule.
-        let active = self.state.tab(active_tab);
-        let flags =
-            crate::pane_menu::markdown_flags(active, self.path(active_tab).map(|p| p.as_path()));
+        // Both pane-header menus render from shared GPUI-free descriptors
+        // (`pane_menu`): the tab-lifecycle `⋯` overflow and the `+ ▾` New
+        // Tab dropdown. Each trigger captures its live window-relative
+        // bounds at paint time and presents its descriptor through the
+        // native AppKit popup presenter on macOS, which layers above
+        // embedded browser/terminal child views. On non-macOS platforms the
+        // same descriptors are presented as GPU-rendered controlled
+        // popovers (`pane_popover`) whose lifecycle notifies the workspace
+        // shell's open-popover guard, keeping browser views hidden beneath
+        // them. Every selection still dispatches through the unified
+        // command runner with the shared activation-before-dispatch rule.
         let trigger_bounds: Rc<Cell<Bounds<Pixels>>> =
             Rc::new(Cell::new(Bounds::new(Point::default(), Size::default())));
         let show_overflow = cx.listener({
@@ -323,53 +317,30 @@ impl Workspace {
                     width: bounds.size.width.to_f64(),
                     height: bounds.size.height.to_f64(),
                 };
+                let active = this.state.tab(active_tab);
                 let descriptor =
-                    crate::pane_menu::build_pane_menu_with_flags(flags, &mut |command, label| {
+                    crate::pane_menu::build_pane_menu(active, &mut |command, label| {
                         Some(commands::shortcut_label(label, *command, w))
                     });
-                #[cfg(target_os = "macos")]
-                {
-                    let Some(ns_view) = native_window_view(w) else {
-                        return;
-                    };
-                    let Some(window_ns) = ns_view.window() else {
-                        return;
-                    };
-                    let selected =
-                        crate::native_menu::show_native_menu(&descriptor, trigger, &window_ns);
-                    let Some(command) = selected
-                        .and_then(|ix| descriptor.items().nth(ix))
-                        .map(|item| item.command)
-                    else {
-                        return;
-                    };
-                    // Forward asynchronously: Escape/outside-click dismissals
-                    // are clean no-ops and the web page stays interactive
-                    // underneath.
-                    let weak = weak.clone();
-                    w.defer(cx, move |w, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            if crate::pane_menu::pane_menu_activates(&command) {
-                                this.activate(active_tab, w, cx);
-                            }
-                            this.run(command, w, cx);
-                        });
-                    });
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    // Open the controlled popover: the shell's open-popover
-                    // guard hides browser views for the popover's whole
-                    // lifecycle (open, close, dismissal, teardown).
-                    let size = w.viewport_size();
-                    this.pane_menu_popover = Some(crate::pane_popover::PaneMenuPopover::open(
-                        &descriptor,
-                        trigger,
-                        (size.width.to_f64(), size.height.to_f64()),
-                        |command| command,
-                    ));
-                    this.popover_opened(w, cx);
-                }
+                present_pane_header_menu(this, &descriptor, trigger, active_tab, w, cx);
+            }
+        });
+        let new_tab_trigger_bounds: Rc<Cell<Bounds<Pixels>>> =
+            Rc::new(Cell::new(Bounds::new(Point::default(), Size::default())));
+        let show_new_tab_menu = cx.listener({
+            let new_tab_trigger_bounds = new_tab_trigger_bounds.clone();
+            move |this, _, w, cx| {
+                let bounds = new_tab_trigger_bounds.get();
+                let trigger = TriggerRect {
+                    x: bounds.origin.x.to_f64(),
+                    y: bounds.origin.y.to_f64(),
+                    width: bounds.size.width.to_f64(),
+                    height: bounds.size.height.to_f64(),
+                };
+                let descriptor = crate::pane_menu::build_new_tab_menu(&mut |command, label| {
+                    Some(commands::shortcut_label(label, *command, w))
+                });
+                present_pane_header_menu(this, &descriptor, trigger, active_tab, w, cx);
             }
         });
         let strip = self.tab_strip_drop(
@@ -413,6 +384,32 @@ impl Workspace {
                             .child(
                                 // Capture the trigger button's live
                                 // window-relative bounds at paint time so the
+                                // New Tab menu anchors beneath it even after
+                                // window resizes or moves.
+                                canvas(
+                                    {
+                                        let new_tab_trigger_bounds = new_tab_trigger_bounds.clone();
+                                        move |bounds, _, _| new_tab_trigger_bounds.set(bounds)
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(
+                                Button::new(("new-tab-menu", pane.id))
+                                    .label("▾")
+                                    .tooltip(crate::tooltip::format_tooltip("New Tab Menu", None))
+                                    .on_click(show_new_tab_menu),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(
+                                // Capture the trigger button's live
+                                // window-relative bounds at paint time so the
                                 // native popup anchors beneath it even after
                                 // window resizes or moves.
                                 canvas(
@@ -428,7 +425,7 @@ impl Workspace {
                             .child(
                                 Button::new(("more", pane.id))
                                     .label("⋯")
-                                    .tooltip(crate::tooltip::format_tooltip("Pane Actions", None))
+                                    .tooltip(crate::tooltip::format_tooltip("Tab Actions", None))
                                     .on_click(show_overflow),
                             ),
                     ),
@@ -472,7 +469,69 @@ impl Workspace {
             pane_el.into_any_element()
         }
     }
+}
 
+/// Present one pane-header menu descriptor (`⋯` tab-lifecycle overflow or
+/// the `+ ▾` New Tab dropdown) through the layered popup presenter: native
+/// AppKit popup on macOS, controlled popover elsewhere, then dispatch the
+/// selected command through the unified runner with
+/// activation-before-dispatch on the triggering pane.
+fn present_pane_header_menu(
+    _this: &mut Workspace,
+    descriptor: &MenuDescriptor<crate::commands::Command>,
+    trigger: TriggerRect,
+    active_tab: Id,
+    w: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(ns_view) = native_window_view(w) else {
+            return;
+        };
+        let Some(window_ns) = ns_view.window() else {
+            return;
+        };
+        let selected = crate::native_menu::show_native_menu(descriptor, trigger, &window_ns);
+        // Pane menus carry no submenus; only the top-level slot maps.
+        let command = match selected {
+            Some(crate::native_menu::MenuSelection::Item(ix)) => {
+                descriptor.items().nth(ix).map(|item| item.command)
+            }
+            _ => None,
+        };
+        let Some(command) = command else {
+            return;
+        };
+        // Forward asynchronously: Escape/outside-click dismissals are clean
+        // no-ops and the web page stays interactive underneath.
+        let weak = cx.weak_entity();
+        w.defer(cx, move |w, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if crate::pane_menu::pane_menu_activates(&command) {
+                    this.activate(active_tab, w, cx);
+                }
+                this.run(command, w, cx);
+            });
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Open the controlled popover: the shell's open-popover guard hides
+        // browser views for the popover's whole lifecycle (open, close,
+        // dismissal, teardown).
+        let size = w.viewport_size();
+        this.pane_menu_popover = Some(crate::pane_popover::PaneMenuPopover::open(
+            descriptor,
+            trigger,
+            (size.width.to_f64(), size.height.to_f64()),
+            |command| command,
+        ));
+        this.popover_opened(w, cx);
+    }
+}
+
+impl Workspace {
     fn render_layout(&self, layout: &Layout, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         match layout {
             Layout::Leaf(pane) => self.render_pane(pane, w, cx),
@@ -509,6 +568,13 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
+        // #325: refresh the native File menu's Open With section only when
+        // the resolved target file changed — the planner dedups on the
+        // resolved file key, so typing or unrelated updates never rebuild
+        // the bar. Empty rows render the submenu disabled.
+        if crate::menu_refresh::refresh(&self.resolve_file_targets(w, cx)) {
+            crate::commands::refresh_native_menus(cx);
+        }
         let layout = if self.zen.is_on() {
             self.render_pane(self.state.active_pane(), w, cx)
         } else {
@@ -519,6 +585,35 @@ impl Render for Workspace {
         // metadata to the selected item instead of the active tab, without
         // opening it as a tab. Runtime-only; never persisted.
         let inspected = self.inspected.clone();
+        // #331: multi-selection summary. The Get Info override wins while
+        // it holds two or more present paths; otherwise the live selection
+        // of the active directory tab (or the Explorer sidebar) drives the
+        // card directly.
+        let summary = if self.state.inspector() {
+            let paths: Option<Vec<PathBuf>> = if let Some(paths) = self.inspected_multi.clone() {
+                let present: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+                (present.len() >= 2).then_some(present)
+            } else {
+                let mut live = self
+                    .views
+                    .get(&current)
+                    .and_then(|v| v.as_directory())
+                    .map(|files| files.read(cx).selected_paths())
+                    .unwrap_or_default();
+                if live.len() < 2 && self.state.explorer() {
+                    let explorer_paths = self.explorer.read(cx).selected_paths();
+                    if explorer_paths.len() >= 2 {
+                        live = explorer_paths;
+                    }
+                }
+                (live.len() >= 2).then_some(live)
+            };
+            paths
+                .map(|p| crate::inspector::summary_entries(&p))
+                .and_then(|entries| crate::inspector::inspector_multi_summary(&entries))
+        } else {
+            None
+        };
         let mut metadata = if self.state.inspector() {
             if let Some(path) = inspected.as_deref() {
                 crate::inspector::inspector_file_metadata(path)
@@ -581,6 +676,11 @@ impl Render for Workspace {
                 }
                 _ => {}
             }
+        }
+        // #331: the summary card replaces the standard metadata rows while
+        // two or more items are selected.
+        if let Some(current_summary) = &summary {
+            metadata = crate::inspector::summary_rows(current_summary);
         }
         div()
             .size_full()
@@ -717,10 +817,15 @@ impl Render for Workspace {
                         // guards the palette uses, so Inspector buttons and
                         // ⌘K always offer the same verbs for this tab.
                         let tab = self.state.tab(current_id);
-                        // #309: while a Get Info override binds the
-                        // Inspector, transform verbs (active-tab scoped)
-                        // hide; metadata-only display.
-                        let transforms_tab = if inspected.is_some() { None } else { tab };
+                        // #309/#331: while a Get Info override (or a live
+                        // multi-selection summary) binds the Inspector,
+                        // transform verbs (active-tab scoped) hide;
+                        // metadata-only display.
+                        let transforms_tab = if inspected.is_some() || summary.is_some() {
+                            None
+                        } else {
+                            tab
+                        };
                         let (sniffed_json_language, pathed_json_language) =
                             match tab.map(|t| &t.resource) {
                                 Some(Resource::Editor(doc)) => self.json_gate_languages(*doc),
@@ -733,7 +838,41 @@ impl Render for Workspace {
                             active_path,
                         );
                         let sections = self.inspector_sections;
-                        let title_el = if let Some(input) = editing_inspector {
+                        let title_el = if let Some(current_summary) = &summary {
+                            // #331: the dedicated summary card replaces the
+                            // title and its inline rename control while a
+                            // multi-selection drives the Inspector.
+                            div()
+                                .mt_2()
+                                .w_full()
+                                .p_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().muted)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(current_summary.heading()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(current_summary.breakdown()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(current_summary.total_label()),
+                                )
+                                .into_any_element()
+                        } else if let Some(input) = editing_inspector {
                             div()
                                 .mt_2()
                                 .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
