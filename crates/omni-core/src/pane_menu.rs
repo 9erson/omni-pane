@@ -174,11 +174,28 @@ pub fn entry_is_interactable(enabled: bool) -> bool {
     enabled
 }
 
-/// A menu layer: actionable items and visual separators.
+/// A submenu header: one level of nested items opened beneath the row
+/// (#324). The header itself is not directly invokable — AppKit presents
+/// the nested menu on hover; the host dispatches only the child commands.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuSubmenu<T> {
+    /// Display label for the header row.
+    pub label: String,
+    /// Optional resolved shortcut hint shown after the label.
+    pub shortcut: Option<String>,
+    /// Whether the submenu opens at all; a disabled header greys out in
+    /// place and never presents its children.
+    pub enabled: bool,
+    /// The nested items in display order (single level; no nesting).
+    pub items: Vec<MenuItem<T>>,
+}
+
+/// A menu layer: actionable items, visual separators and submenu headers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuEntry<T> {
     Item(MenuItem<T>),
     Separator,
+    Submenu(MenuSubmenu<T>),
 }
 
 /// UI-independent menu descriptor reused by any menu surface.
@@ -201,11 +218,19 @@ impl<T> MenuDescriptor<T> {
         Self { entries }
     }
 
-    /// The actionable items in order, skipping separators.
+    /// The actionable items in order, skipping separators and submenus.
     pub fn items(&self) -> impl Iterator<Item = &MenuItem<T>> {
         self.entries.iter().filter_map(|entry| match entry {
             MenuEntry::Item(item) => Some(item),
-            MenuEntry::Separator => None,
+            _ => None,
+        })
+    }
+
+    /// The submenu headers in display order, skipping other entries.
+    pub fn submenus(&self) -> impl Iterator<Item = &MenuSubmenu<T>> {
+        self.entries.iter().filter_map(|entry| match entry {
+            MenuEntry::Submenu(sub) => Some(sub),
+            _ => None,
         })
     }
 }

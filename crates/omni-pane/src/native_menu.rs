@@ -12,15 +12,47 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{NSEventModifierFlags, NSMenu, NSMenuItem, NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSString};
 
-use omni_core::pane_menu::{ContentRect, MenuDescriptor, PopupOrigin, TriggerRect, anchor_for};
+use omni_core::pane_menu::{
+    ContentRect, MenuDescriptor, MenuEntry, PopupOrigin, TriggerRect, anchor_for,
+};
 use std::cell::Cell;
+
+/// Which entry a native menu selection resolved to (#324). Top-level items
+/// keep their `descriptor.items()` index; submenu children identify the
+/// parent submenu (its index among `descriptor.submenus()`) and the child
+/// (its index inside the submenu's items).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuSelection {
+    Item(usize),
+    SubItem { parent: usize, child: usize },
+}
+
+/// Tag space: top-level item indices stay below this; submenu child tags
+/// encode `(parent + 1) << TAG_SHIFT | child`. Real menus hold far fewer
+/// than 2^20 rows.
+const TAG_SHIFT: usize = 20;
+
+fn child_tag(parent: usize, child: usize) -> isize {
+    (((parent + 1) << TAG_SHIFT) | child) as isize
+}
+
+fn decode_tag(raw: isize) -> MenuSelection {
+    if raw < 0 || (raw as usize) < (1 << TAG_SHIFT) {
+        MenuSelection::Item(raw.max(0) as usize)
+    } else {
+        MenuSelection::SubItem {
+            parent: ((raw as usize) >> TAG_SHIFT) - 1,
+            child: (raw as usize) & ((1 << TAG_SHIFT) - 1),
+        }
+    }
+}
 
 /// Ivars for the dispatch target: records which item was selected. The
 /// AppKit action fires while `popUpMenuPositioningItem…` runs its nested
 /// tracking loop; the caller reads the recorded index after the popup
 /// returns and forwards the command through the unified command runner.
 struct MenuSelectionSinkIvars {
-    selected: Cell<Option<usize>>,
+    selected: Cell<Option<isize>>,
 }
 
 define_class!(
@@ -35,9 +67,7 @@ define_class!(
     impl MenuSelectionSink {
         #[unsafe(method(omniPaneMenuItemSelected:))]
         fn __omni_pane_menu_item_selected(&self, sender: &NSMenuItem) {
-            self.ivars()
-                .selected
-                .set(Some(sender.tag().max(0) as usize));
+            self.ivars().selected.set(Some(sender.tag()));
         }
     }
 );
@@ -88,13 +118,12 @@ pub fn parse_shortcut_hint(hint: &str) -> Option<(NSEventModifierFlags, String)>
 /// Present `descriptor` as a native AppKit popup anchored directly beneath
 /// `trigger` (top-left-origin window bounds, GPUI element bounds on macOS).
 /// Queries the host window's content view flippedness and bounds at click
-/// time. Returns the selected entry's index in `descriptor.items()` order,
-/// or `None` when the menu was dismissed.
+/// time. Returns the selected entry, or `None` when the menu was dismissed.
 pub fn show_native_menu<T>(
     descriptor: &MenuDescriptor<T>,
     trigger: TriggerRect,
     window: &NSWindow,
-) -> Option<usize> {
+) -> Option<MenuSelection> {
     show_native_menu_at(descriptor, PopupOrigin::Trigger(trigger), window)
 }
 
@@ -104,29 +133,33 @@ pub fn show_native_menu<T>(
 /// embedded browser views and clamps it on screen at scrolled or
 /// edge-adjacent locations, so no clipping occurs. Disabled entries are
 /// added with `setEnabled(false)`: AppKit greys them out in place and
-/// routes no clicks to their action. Returns the selected entry's index in
-/// `descriptor.items()` order, or `None` when the menu was dismissed.
+/// routes no clicks to their action. Submenu headers (#324) attach a
+/// native nested `NSMenu`; a disabled header greys out and never opens.
+/// Returns the selected entry, or `None` when the menu was dismissed.
 pub fn show_native_menu_at<T>(
     descriptor: &MenuDescriptor<T>,
     origin: PopupOrigin,
     window: &NSWindow,
-) -> Option<usize> {
+) -> Option<MenuSelection> {
     let mtm = MainThreadMarker::new()?;
     let content = window.contentView()?;
     let anchor = anchor_in_content_view(origin, &content, window);
 
     let menu = NSMenu::new(mtm);
     let sink = MenuSelectionSink::new(mtm);
-    for (ix, item) in descriptor.items().enumerate() {
-        // Shortcut hints flow into AppKit's right-aligned key-equivalent
-        // slot when they parse to modifier flags + one key; otherwise the
-        // hint rides along in the title.
-        let (title, shortcut) = match item.shortcut.as_deref().and_then(parse_shortcut_hint) {
-            Some((flags, key)) => (item.label.clone(), Some((flags, key))),
+    let target = unsafe { Retained::cast_unchecked::<AnyObject>(sink.clone()) };
+    // Build one AppKit item from a descriptor row: shortcut hints flow into
+    // AppKit's right-aligned key-equivalent slot when they parse to
+    // modifier flags + one key; otherwise the hint rides along in the
+    // title. Disabled rows stay visible in position, greyed out,
+    // unclickable (AppKit routes no action for disabled items).
+    let make_item = |label: &str, shortcut: Option<&str>, enabled: bool| -> Retained<NSMenuItem> {
+        let (title, shortcut) = match shortcut.and_then(parse_shortcut_hint) {
+            Some((flags, key)) => (label.to_string(), Some((flags, key))),
             None => (
-                match &item.shortcut {
-                    Some(hint) => format!("{}  {}", item.label, hint),
-                    None => item.label.clone(),
+                match shortcut {
+                    Some(hint) => format!("{}  {}", label, hint),
+                    None => label.to_string(),
                 },
                 None,
             ),
@@ -137,20 +170,43 @@ pub fn show_native_menu_at<T>(
             menu_item.setKeyEquivalent(&NSString::from_str(&key));
             menu_item.setKeyEquivalentModifierMask(flags);
         }
-        // Shared disabled-entry rule: visible in position, greyed out,
-        // unclickable (AppKit routes no action for disabled items).
-        menu_item.setEnabled(omni_core::pane_menu::entry_is_interactable(item.enabled));
+        menu_item.setEnabled(omni_core::pane_menu::entry_is_interactable(enabled));
         if menu_item.isEnabled() {
             unsafe {
                 menu_item.setAction(Some(sel!(omniPaneMenuItemSelected:)));
             }
         }
-        menu_item.setTag(ix as isize);
-        let target = unsafe { Retained::cast_unchecked::<AnyObject>(sink.clone()) };
+        let owned = unsafe { Retained::cast_unchecked::<AnyObject>(sink.clone()) };
         unsafe {
-            menu_item.setTarget(Some(&target));
+            menu_item.setTarget(Some(&owned));
         }
-        menu.addItem(&menu_item);
+        menu_item
+    };
+    let mut item_ix = 0usize;
+    let mut submenu_ix = 0usize;
+    for entry in &descriptor.entries {
+        match entry {
+            MenuEntry::Separator => {}
+            MenuEntry::Item(item) => {
+                let menu_item = make_item(&item.label, item.shortcut.as_deref(), item.enabled);
+                menu_item.setTag(item_ix as isize);
+                item_ix += 1;
+                menu.addItem(&menu_item);
+            }
+            MenuEntry::Submenu(sub) => {
+                let parent = submenu_ix;
+                submenu_ix += 1;
+                let menu_item = make_item(&sub.label, sub.shortcut.as_deref(), sub.enabled);
+                let nested = NSMenu::new(mtm);
+                for (child, item) in sub.items.iter().enumerate() {
+                    let child_item = make_item(&item.label, item.shortcut.as_deref(), item.enabled);
+                    child_item.setTag(child_tag(parent, child));
+                    nested.addItem(&child_item);
+                }
+                menu_item.setSubmenu(Some(&nested));
+                menu.addItem(&menu_item);
+            }
+        }
     }
 
     let popped =
@@ -158,7 +214,7 @@ pub fn show_native_menu_at<T>(
     if !popped {
         return None;
     }
-    sink.ivars().selected.get()
+    sink.ivars().selected.get().map(decode_tag)
 }
 
 /// Map the origin's top-left-origin window coordinates (trigger bounds or
@@ -216,5 +272,29 @@ mod tests {
     fn multi_character_keys_are_not_key_equivalents() {
         assert!(parse_shortcut_hint("⌘⇧T⇧B").is_none());
         assert!(parse_shortcut_hint("").is_none());
+    }
+
+    #[test]
+    fn child_tags_round_trip_through_the_selection_decode() {
+        // #324: top-level rows decode as items; submenu children decode to
+        // their (parent, child) pair without colliding with item indices.
+        assert_eq!(decode_tag(0), MenuSelection::Item(0));
+        assert_eq!(decode_tag(41), MenuSelection::Item(41));
+        assert_eq!(
+            decode_tag(child_tag(0, 3)),
+            MenuSelection::SubItem {
+                parent: 0,
+                child: 3
+            }
+        );
+        assert_eq!(
+            decode_tag(child_tag(2, 7)),
+            MenuSelection::SubItem {
+                parent: 2,
+                child: 7
+            }
+        );
+        // Encoded children never alias a top-level index in real range.
+        assert!((child_tag(0, 0) as usize) >= 1 << TAG_SHIFT);
     }
 }

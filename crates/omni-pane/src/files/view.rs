@@ -1228,9 +1228,9 @@ impl Files {
             .collect();
         let descriptor = build_explorer_menu_multi(
             surface,
-            &target,
+            &targets,
             self.explorer_menu_flags(),
-            false,
+            &open_with_apps,
             &mut |action, hint| explorer_menu_hint(action, hint, w),
         );
         self.present_explorer_menu(descriptor, p, at, w, cx);
@@ -1281,6 +1281,7 @@ impl Files {
             &target,
             self.explorer_menu_flags(),
             true,
+            &[],
             &mut |action, hint| explorer_menu_hint(action, hint, w),
         );
         self.present_explorer_menu(descriptor, &dir, at, w, cx);
@@ -1312,10 +1313,16 @@ impl Files {
             // Forward asynchronously after the nested AppKit tracking loop
             // returns, mirroring the pane overflow menu's dismissal hygiene.
             let selected = crate::native_menu::show_native_menu_at(&descriptor, origin, &window_ns);
-            let Some(action) = selected
-                .and_then(|ix| descriptor.items().nth(ix))
-                .map(|item| item.command)
-            else {
+            let Some(action) = selected.and_then(|selection| match selection {
+                crate::native_menu::MenuSelection::Item(ix) => {
+                    descriptor.items().nth(ix).map(|item| item.command)
+                }
+                crate::native_menu::MenuSelection::SubItem { parent, child } => descriptor
+                    .submenus()
+                    .nth(parent)
+                    .and_then(|sub| sub.items.get(child))
+                    .map(|item| item.command),
+            }) else {
                 return;
             };
             let p = p.to_owned();
@@ -1328,7 +1335,10 @@ impl Files {
         {
             let weak = cx.weak_entity();
             let target = p.to_owned();
-            let builder = move |mut menu: PopupMenu, _, _: &mut Context<PopupMenu>| -> PopupMenu {
+            let builder = move |mut menu: PopupMenu,
+                                w: &mut Window,
+                                cx: &mut Context<PopupMenu>|
+                  -> PopupMenu {
                 for entry in &descriptor.entries {
                     menu = match entry {
                         MenuEntry::Separator => menu.separator(),
@@ -1349,6 +1359,27 @@ impl Files {
                                         });
                                     }),
                             )
+                        }
+                        // #324: the Open With submenu; a disabled header
+                        // greys in place and never presents its children.
+                        MenuEntry::Submenu(sub) => {
+                            let rows = sub.items.clone();
+                            menu.submenu(sub.label.clone(), w, cx, move |sub_menu, _, _| {
+                                let mut m = sub_menu;
+                                for item in &rows {
+                                    let action = item.command;
+                                    let p = target.clone();
+                                    let weak = weak.clone();
+                                    m = m.item(PopupMenuItem::new(item.label.clone()).on_click(
+                                        move |_, w, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.run_menu_action(action, &p, w, cx)
+                                            });
+                                        },
+                                    ));
+                                }
+                                m
+                            })
                         }
                     };
                 }
@@ -1397,7 +1428,27 @@ impl Files {
                     cx.emit(FileEvent::Open(p.to_owned(), false))
                 }
             }
-            ExplorerMenuAction::ShowInFinder => self.command(Finder, p.to_owned(), w, cx),
+            ExplorerMenuAction::ShowInFinder => {
+                // #324: reveal the explicit row target (or the preserved
+                // multi-selection it belongs to) directly, without
+                // re-deriving focus through the workspace dispatcher.
+                let paths = self.menu_targets(p);
+                let targets: Vec<crate::file_target::FileTarget> = paths
+                    .iter()
+                    .map(|path| crate::file_target::FileTarget {
+                        path: path.clone(),
+                        folder: path.is_dir(),
+                        exists: path.exists(),
+                    })
+                    .collect();
+                if !crate::file_target::file_or_folder_target_applies(&targets) {
+                    return;
+                }
+                if !crate::finder_reveal::reveal_in_finder(&targets) {
+                    let existing = crate::finder_reveal::existing_reveal_paths(&targets).len();
+                    self.error = Some(crate::finder_reveal::reveal_failure_message(existing));
+                }
+            }
             ExplorerMenuAction::CopyPath => {
                 self.selected = Some(p.to_owned());
                 w.focus(&self.focus);
@@ -1464,19 +1515,43 @@ impl Files {
                 cx.notify()
             }
             ExplorerMenuAction::OpenWith => {
-                // #308: route through the workspace dispatcher like Get
-                // Info — focus this surface, select the explicit target,
-                // then dispatch; the shell resolves and launches.
-                self.selected = Some(p.to_owned());
-                w.focus(&self.focus);
-                w.dispatch_action(
-                    Box::new(crate::commands::Run {
-                        command: crate::commands::Command::OpenWith,
-                    }),
-                    cx,
-                );
-                cx.notify()
+                // #324: the flat slot became the submenu header — the
+                // builder never emits it as an invokable item, so this arm
+                // is unreachable on any dispatch path.
             }
+            ExplorerMenuAction::OpenWithApp(ix) => {
+                // #324: launch the chosen submenu application with the
+                // explicit row target (or preserved multi-selection). The
+                // discovery list re-resolves at dispatch time; the modal
+                // menu means the registry cannot have changed meaningfully.
+                let files = self.menu_targets(p);
+                let app = crate::open_with::discover_apps(&files)
+                    .iter()
+                    .filter_map(|row| match row {
+                        crate::open_with::SubmenuItem::App { app, .. } => Some(app.clone()),
+                        _ => None,
+                    })
+                    .nth(ix);
+                let Some(app) = app else { return };
+                if !crate::open_with::launch_with_app(&app.bundle_path, &files) {
+                    self.error = Some(format!("Open With failed for {}", app.name));
+                }
+            }
+            ExplorerMenuAction::OpenWithOther => {
+                // #324: the `Other…` row drives #323's native picker flow
+                // with the explicit targets.
+                let files = self.menu_targets(p);
+                match crate::open_with::pick_and_launch(&files) {
+                    crate::open_with::PickerOutcome::Canceled
+                    | crate::open_with::PickerOutcome::Launched => {}
+                    crate::open_with::PickerOutcome::Failed => {
+                        self.error = Some(format!("Open With failed for {}", files[0].display()));
+                    }
+                }
+            }
+            // #324/#332: the Open With submenu header itself never
+            // dispatches — the native layer resolves only child rows.
+            ExplorerMenuAction::OpenWith => {}
         }
         cx.notify()
     }
