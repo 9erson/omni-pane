@@ -17,6 +17,7 @@ pub mod json;
 pub mod languages;
 mod layout;
 pub mod markdown;
+pub mod marquee;
 pub mod media_transforms;
 pub mod observability;
 pub mod pane_menu;

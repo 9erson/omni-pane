@@ -208,6 +208,9 @@ pub struct Files {
     ctrl_menu: Option<(Point<Pixels>, Entity<PopupMenu>)>,
     /// Dismissal subscription for [`Self::ctrl_menu`]; dropped on replace.
     ctrl_menu_dismiss: Option<Subscription>,
+    /// Empty-space marquee drag in a directory tab (#328): pending press or
+    /// live drag state; `None` on the sidebar tree.
+    marquee: Option<view::MarqueeState>,
 }
 
 impl Files {
@@ -322,6 +325,7 @@ impl Files {
             column_layout: DirectoryColumnLayout::default(),
             ctrl_menu: None,
             ctrl_menu_dismiss: None,
+            marquee: None,
         };
         // A directory tab opened from the tree (or a session-restored tab
         // the user previously opened) records its folder as visited (#314);
@@ -731,6 +735,7 @@ impl Files {
         self.selected = None;
         self.selection.clear();
         self.rows.clear();
+        self.marquee = None;
         self.scroll = UniformListScrollHandle::new();
         self.refresh(cx);
         cx.emit(FileEvent::Changed)

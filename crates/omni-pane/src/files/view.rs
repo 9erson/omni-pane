@@ -12,10 +12,11 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, Div, DragMoveEvent,
-    ExternalPaths, Focusable as _, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton,
-    MouseDownEvent, Pixels, Point, Render, ScrollStrategy, Stateful, Window, anchored, canvas,
-    deferred, div, img, px, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DismissEvent, Div,
+    DragMoveEvent, ExternalPaths, Focusable as _, FontWeight, Hsla, Image, ImageFormat,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollStrategy,
+    Stateful, UniformListDecoration, Window, anchored, canvas, deferred, div, img, px,
+    uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable as _,
@@ -29,7 +30,8 @@ use omni_core::explorer_menu::{
     ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
 };
 use omni_core::favorites::RowSection;
-use omni_core::pane_menu::MenuEntry;
+use omni_core::marquee::{marquee_drag_started, marquee_row_range};
+use omni_core::pane_menu::{MenuDescriptor, MenuEntry};
 use omni_core::row_click::{
     ClickPhase, RowClickOutcome, RowKind, RowModifiers, RowSurface, row_click_outcome,
 };
@@ -61,6 +63,73 @@ impl Render for Drag {
             );
         }
         ghost
+    }
+}
+
+/// Directory-tab row height in px; the marquee geometry and the uniform
+/// list share it (#328).
+pub(crate) const ROW_HEIGHT_PX: f32 = 24.0;
+
+/// Live empty-space marquee state in a directory tab (#328). `start_*` and
+/// `current_*` are viewport-relative px; `viewport_top` is the window y of
+/// the list viewport captured at press. `active` flips once the press
+/// passes the drag threshold; before that, a release is a plain empty-space
+/// click that clears the selection.
+#[derive(Clone)]
+pub(crate) struct MarqueeState {
+    start_y: f32,
+    current_y: f32,
+    start_x: f32,
+    current_x: f32,
+    viewport_top: f32,
+    /// ⌘ or ⇧ at press: union with the pre-drag selection instead of
+    /// replacing it.
+    additive: bool,
+    /// Selection snapshot at press — the additive base and the Esc restore.
+    baseline: Vec<PathBuf>,
+    active: bool,
+}
+
+/// Drag payload that lets an empty-space press become a marquee; the state
+/// itself lives on [`Files::marquee`], the payload only carries the gesture.
+struct MarqueeDrag;
+impl Render for MarqueeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Translucent accent marquee rectangle drawn as a uniform-list decoration,
+/// positioned in content coordinates and clipped to the list viewport by
+/// the list's own content mask (#328).
+struct MarqueeOverlay {
+    top_content: f32,
+    height: f32,
+    color: Hsla,
+}
+
+impl UniformListDecoration for MarqueeOverlay {
+    fn compute(
+        &self,
+        _: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: Point<Pixels>,
+        _: Pixels,
+        _: usize,
+        _: &mut Window,
+        _: &mut App,
+    ) -> AnyElement {
+        if self.height <= 0.0 {
+            return div().into_any_element();
+        }
+        div()
+            .absolute()
+            .left(px(0.))
+            .w(bounds.size.width)
+            .top(px(self.top_content))
+            .h(px(self.height))
+            .bg(self.color)
+            .into_any_element()
     }
 }
 
@@ -219,6 +288,17 @@ impl Files {
         // Esc during an active file drag cancels it with zero filesystem
         // side effects; the next drop is consumed by `cancel_drag` (#295).
         if k.key == "escape" {
+            // #328: Esc mid-marquee cancels the drag and restores the exact
+            // pre-drag selection.
+            if let Some(m) = self.marquee.take() {
+                if m.active {
+                    let baseline = m.baseline.clone();
+                    self.apply_marquee(0..0, &baseline, true, cx);
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             self.drag_cancelled = true;
             cx.stop_propagation();
             return;
@@ -1068,6 +1148,38 @@ impl Files {
         cx.notify();
     }
 
+    /// #328: set the directory-tab selection to the marquee's intersected
+    /// rows — replaced outright, or unioned with `baseline` when the press
+    /// carried ⌘/⇧. Non-entry rows (headers) are filtered out before the
+    /// update, so they never join the selection. Also restores the pre-drag
+    /// snapshot on Esc: passing an empty range with `additive` yields
+    /// exactly `baseline`.
+    fn apply_marquee(
+        &mut self,
+        range: std::ops::Range<usize>,
+        baseline: &[PathBuf],
+        additive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let selectable: Vec<PathBuf> = self.rows.iter().map(|r| r.path.clone()).collect();
+        let mut target: Vec<PathBuf> = if additive { baseline.to_vec() } else { vec![] };
+        for i in range {
+            if self.rows[i].section.is_header() {
+                continue;
+            }
+            let p = self.rows[i].path.clone();
+            if !target.contains(&p) {
+                target.push(p);
+            }
+        }
+        self.selection.clear();
+        for p in &target {
+            self.selection.toggle(p, &selectable);
+        }
+        self.selected = self.selection.primary().map(Path::to_path_buf);
+        cx.emit(FileEvent::Selected);
+    }
+
     /// #306: present the unified canonical Explorer context menu at the
     /// press point. Both surfaces (sidebar tree and directory tab) build
     /// the descriptor from the same pure builder; on macOS it is presented
@@ -1700,7 +1812,22 @@ impl Render for Files {
             root = root.child(header.context_menu(self.menu(dir, true, true, cx)));
         }
         let total_rows = self.rows.len() + usize::from(inline_slot.is_some());
-        let list = uniform_list(
+        let dir_tab = self.history.current().is_some();
+        // #328: the live marquee rectangle in content coordinates, drawn as
+        // a decoration so the list's content mask clips it to the viewport.
+        let marquee_overlay = self.marquee.as_ref().filter(|m| m.active).map(|m| {
+            let scroll_top = -f32::from(self.scroll.0.borrow().base_handle.offset().y);
+            let lo = m.start_y.min(m.current_y) + scroll_top;
+            let hi = m.start_y.max(m.current_y) + scroll_top;
+            let mut color = cx.theme().accent;
+            color.a = 0.25;
+            MarqueeOverlay {
+                top_content: lo,
+                height: hi - lo,
+                color,
+            }
+        });
+        let mut list = uniform_list(
             "files-list",
             total_rows,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
@@ -1758,7 +1885,114 @@ impl Render for Files {
             }),
         );
         if dir_tab {
+            list = list.when_some(marquee_overlay, |l, o| l.with_decoration(o));
+        }
+        // #328: the marquee gesture lives on a stateful wrapper — plain
+        // mouse-down/up/move handlers are carried by the wrapper's bubbling,
+        // while `on_drag` needs a stateful element. A press that lands inside
+        // the rendered rows is a row press that bubbled up — it never starts
+        // a marquee, keeping row clicks and drag-and-drop untouched.
+        // ⌃-click is a secondary click: the background menu above owns it,
+        // not the marquee.
+        let list_area = div()
+            .id("files-list-area")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
             .child(list)
+            .when(dir_tab, |a| {
+                a.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, e: &MouseDownEvent, w, cx| {
+                        let pointer_mods = PointerModifiers {
+                            control: e.modifiers.control,
+                            shift: e.modifiers.shift,
+                            alt: e.modifiers.alt,
+                            platform: e.modifiers.platform,
+                        };
+                        if classify_secondary_click(PointerButton::Left, pointer_mods)
+                            == SecondaryClick::Yes
+                        {
+                            return;
+                        }
+                        let scroll = this.scroll.0.borrow();
+                        let b = scroll.base_handle.bounds();
+                        let scroll_top = -f32::from(scroll.base_handle.offset().y);
+                        let viewport_top = f32::from(b.top());
+                        let content_y = f32::from(e.position.y) - viewport_top + scroll_top;
+                        if content_y < this.rows.len() as f32 * ROW_HEIGHT_PX {
+                            return;
+                        }
+                        let selectable: Vec<PathBuf> =
+                            this.rows.iter().map(|r| r.path.clone()).collect();
+                        w.focus(&this.focus);
+                        this.marquee = Some(MarqueeState {
+                            start_y: f32::from(e.position.y) - viewport_top,
+                            current_y: f32::from(e.position.y) - viewport_top,
+                            start_x: f32::from(e.position.x - b.left()),
+                            current_x: f32::from(e.position.x - b.left()),
+                            viewport_top,
+                            additive: e.modifiers.platform || e.modifiers.shift,
+                            baseline: this.selection.ordered_selected(&selectable),
+                            active: false,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .on_drag(MarqueeDrag, |_, _, _, cx| cx.new(|_| MarqueeDrag))
+                .on_drag_move(cx.listener(|this, e: &DragMoveEvent<MarqueeDrag>, _, cx| {
+                    let Some(m) = this.marquee.as_mut() else {
+                        return;
+                    };
+                    let viewport_left =
+                        f32::from(this.scroll.0.borrow().base_handle.bounds().left());
+                    let y = f32::from(e.event.position.y) - m.viewport_top;
+                    let x = f32::from(e.event.position.x) - viewport_left;
+                    if !m.active {
+                        if !marquee_drag_started(x - m.start_x, y - m.start_y) {
+                            return;
+                        }
+                        m.active = true;
+                    }
+                    m.current_y = y;
+                    m.current_x = x;
+                    let scroll_top = -f32::from(this.scroll.0.borrow().base_handle.offset().y);
+                    let range = marquee_row_range(
+                        m.start_y,
+                        m.current_y,
+                        scroll_top,
+                        ROW_HEIGHT_PX,
+                        this.rows.len(),
+                    );
+                    let baseline = m.baseline.clone();
+                    let additive = m.additive;
+                    this.apply_marquee(range, &baseline, additive, cx);
+                    cx.notify();
+                }))
+                .on_drop(cx.listener(|this, _: &MarqueeDrag, _, cx| {
+                    this.marquee = None;
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                        // A release before the drag threshold is a plain
+                        // empty-space click: clear the selection (#328).
+                        if let Some(m) = this.marquee.take() {
+                            if !m.active && this.history.current().is_some() {
+                                this.selection.clear();
+                                this.selected = None;
+                                cx.emit(FileEvent::Selected);
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )
+            });
+        root = root
+            .child(list_area)
             .when(self.busy, |s| s.child(div().px_2().child("Working…")));
         // #304: the Control-click row menu, anchored at the press point.
         if let Some((at, menu)) = self.ctrl_menu.clone() {
