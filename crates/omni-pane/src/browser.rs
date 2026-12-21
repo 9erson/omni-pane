@@ -14,6 +14,16 @@ use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 pub struct NewTab(pub String);
 impl EventEmitter<NewTab> for Browser {}
 
+/// #218: browser navigation verbs shared by the toolbar, the Browser key
+/// context (⌘[ ⌘] ⌘R ⌘L) and the palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum BrowserCommand {
+    Back,
+    Forward,
+    Reload,
+    FocusAddressBar,
+}
+
 enum Message {
     Url(String),
     Title(String),
@@ -223,6 +233,36 @@ impl Browser {
     pub fn url(&self) -> String {
         self.nav.persisted_url()
     }
+    /// #218: single dispatch seam for the unified browser verbs. The
+    /// navigation verbs drive the WebView's session history; the address-bar
+    /// verb focuses the input and selects its full URL for overtyping.
+    pub(crate) fn run_command(
+        &mut self,
+        cmd: BrowserCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            BrowserCommand::Back => self.run_script("history.back()", cx),
+            BrowserCommand::Forward => self.run_script("history.forward()", cx),
+            BrowserCommand::Reload => self.run_script("location.reload()", cx),
+            BrowserCommand::FocusAddressBar => {
+                self.address.update(cx, |input, cx| input.focus(window, cx));
+                // Select the whole URL so typing replaces it, browser-style.
+                if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+                    window.dispatch_keystroke(select_all, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_script(&mut self, script: &str, cx: &mut Context<Self>) {
+        if let Some(web) = &self.web {
+            let _ = web.read(cx).raw().evaluate_script(script);
+        }
+    }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if let Some(web) = &self.web {
             web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
@@ -237,6 +277,11 @@ impl Focusable for Browser {
 impl Render for Browser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            // #218: Browser key context (⌘[ ⌘] ⌘R ⌘L). It sits on the focus
+            // path only while a browser tab is the active view, so the
+            // bindings can never shadow editors, directory tabs or other
+            // viewers.
+            .key_context(crate::command_registry::KEY_CTX_BROWSER)
             .size_full()
             .flex()
             .flex_col()

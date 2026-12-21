@@ -2,6 +2,7 @@
 //! (typed with [`omni_core::ViewerKind`]), shared key-context constants,
 //! global default shortcuts, and viewer context bindings.
 
+use crate::browser::BrowserCommand;
 use crate::commands::Command;
 use crate::viewer_commands::{
     AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
@@ -9,6 +10,9 @@ use crate::viewer_commands::{
 use omni_core::{MediaState, Resource, Tab, ViewerKind};
 use std::path::Path;
 
+/// #218: browser tab surface. Attached only by the Browser view, so its
+/// bindings never shadow editors, directory tabs or other viewers.
+pub(crate) const KEY_CTX_BROWSER: &str = "Browser";
 pub(crate) const KEY_CTX_IMAGE: &str = "ImageViewer";
 pub(crate) const KEY_CTX_PDF: &str = "PdfViewer";
 pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
@@ -53,6 +57,8 @@ pub(crate) enum CommandScope {
     /// and every one is an existing regular file — never a folder or a
     /// missing item, so no partial launch.
     FileTarget,
+    /// Browser navigation verbs (#218): the active tab is a browser tab.
+    Browser,
     Viewer(ViewerKind),
 }
 
@@ -79,6 +85,9 @@ const fn audio(c: AudioCommand) -> Command {
 const fn doc(c: DocCommand) -> Command {
     Command::Viewer(ViewerCommand::Doc(c))
 }
+const fn bnav(c: BrowserCommand) -> Command {
+    Command::BrowserNav(c)
+}
 
 const fn spec(label: &'static str, command: Command, scope: CommandScope) -> CommandSpec {
     CommandSpec {
@@ -99,6 +108,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec("Save As", Command::SaveAs, CommandScope::Editor),
     spec("New Terminal", Command::Terminal, CommandScope::Always),
     spec("New Browser", Command::Browser, CommandScope::Always),
+    spec(
+        "Browser Back",
+        bnav(BrowserCommand::Back),
+        CommandScope::Browser,
+    ),
+    spec(
+        "Browser Forward",
+        bnav(BrowserCommand::Forward),
+        CommandScope::Browser,
+    ),
+    spec(
+        "Browser Reload",
+        bnav(BrowserCommand::Reload),
+        CommandScope::Browser,
+    ),
+    spec(
+        "Focus Address Bar",
+        bnav(BrowserCommand::FocusAddressBar),
+        CommandScope::Browser,
+    ),
     spec("Split Right", Command::SplitRight, CommandScope::Always),
     spec("Split Down", Command::SplitDown, CommandScope::Always),
     spec("Split Left", Command::SplitLeft, CommandScope::Always),
@@ -685,6 +714,18 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         Command::DeleteFile,
         KEY_CTX_FILES_NON_INPUT,
     ),
+    // Browser tab surface (#218): strictly context-scoped to the Browser
+    // view's key context, so ⌘R (Reload) and ⌘[ / ⌘] / ⌘L never shadow
+    // editors, directory tabs or other viewers. ⌘L stays live inside the
+    // address input itself (re-focus + select-the-URL is idempotent there).
+    ("cmd-[", bnav(BrowserCommand::Back), KEY_CTX_BROWSER),
+    ("cmd-]", bnav(BrowserCommand::Forward), KEY_CTX_BROWSER),
+    ("cmd-r", bnav(BrowserCommand::Reload), KEY_CTX_BROWSER),
+    (
+        "cmd-l",
+        bnav(BrowserCommand::FocusAddressBar),
+        KEY_CTX_BROWSER,
+    ),
     // #294: ⌘D duplicates the selection through the unified dispatcher so it
     // can never shadow text-editor shortcuts (context-gated like Delete).
     ("cmd-d", Command::Duplicate, KEY_CTX_FILES_NON_INPUT),
@@ -727,6 +768,7 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::DeleteFile => Some(KEY_CTX_FILES),
         Command::Duplicate => Some(KEY_CTX_FILES),
         Command::GetInfo => Some(KEY_CTX_FILES),
+        Command::BrowserNav(_) => Some(KEY_CTX_BROWSER),
         _ => None,
     }
 }
@@ -789,6 +831,13 @@ pub(crate) fn scope_applies(
             crate::file_target::file_or_folder_target_applies(file_targets)
         }
         CommandScope::FileTarget => crate::file_target::file_target_applies(file_targets),
+        CommandScope::Browser => matches!(
+            tab,
+            Some(Tab {
+                resource: Resource::Browser(_),
+                ..
+            })
+        ),
         CommandScope::Viewer(kind) => matches!(
             tab,
             Some(Tab {
@@ -907,6 +956,7 @@ mod tests {
             KEY_CTX_SHEET,
             KEY_CTX_AUDIO,
             KEY_CTX_DOC,
+            KEY_CTX_BROWSER,
             KEY_CTX_FIND_ROOTS,
             KEY_CTX_FILES,
         ] {
@@ -1947,5 +1997,135 @@ mod file_target_tests {
             &[],
             &Command::OpenWith
         ));
+    }
+}
+
+#[cfg(test)]
+mod browser_nav_tests {
+    use super::*;
+    use crate::commands::Command;
+    use gpui::KeyContext;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    fn browser_tab() -> Tab {
+        Tab {
+            resource: Resource::Browser(String::new()),
+            pinned: false,
+            preview: false,
+        }
+    }
+
+    fn nav(cmd: BrowserCommand) -> Command {
+        Command::BrowserNav(cmd)
+    }
+
+    #[test]
+    fn browser_nav_commands_apply_only_on_browser_tabs() {
+        // #218: every unified browser verb is scoped to browser tabs so the
+        // palette and dispatcher can never route it to an editor, directory
+        // tab or another viewer.
+        let editor = Tab {
+            resource: Resource::Editor(1),
+            pinned: false,
+            preview: false,
+        };
+        let directory = Tab {
+            resource: Resource::Directory(PathBuf::from("/tmp/src")),
+            pinned: false,
+            preview: false,
+        };
+        let image = Tab {
+            resource: Resource::Media {
+                path: PathBuf::from("/tmp/a.png"),
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        for cmd in [
+            nav(BrowserCommand::Back),
+            nav(BrowserCommand::Forward),
+            nav(BrowserCommand::Reload),
+            nav(BrowserCommand::FocusAddressBar),
+        ] {
+            assert!(command_applies(
+                Some(&browser_tab()),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &cmd
+            ));
+            for tab in [&editor, &directory, &image] {
+                assert!(!command_applies(
+                    Some(tab),
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &cmd
+                ));
+            }
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
+            assert_eq!(palette_label(&cmd).is_some(), true);
+            assert_eq!(label_context(&cmd), Some(KEY_CTX_BROWSER));
+        }
+    }
+
+    #[test]
+    fn browser_shortcuts_resolve_only_inside_the_browser_context() {
+        // ⌘[ ⌘] ⌘R ⌘L must resolve only when the Browser key context is on
+        // the focus path — never for editors, directory tabs or other viewers
+        // (and ⌘R stays untouched globally per #321).
+        let mut keymap = gpui::Keymap::default();
+        for &(key, command, ctx) in CONTEXT_BINDINGS {
+            if ctx == KEY_CTX_BROWSER {
+                keymap.add_bindings([gpui::KeyBinding::new(
+                    key,
+                    crate::commands::Run { command },
+                    Some(ctx),
+                )]);
+            }
+        }
+        let browser_ctx = [KeyContext::parse(KEY_CTX_BROWSER).expect("browser ctx")];
+        let expected = [
+            ("cmd-[", BrowserCommand::Back),
+            ("cmd-]", BrowserCommand::Forward),
+            ("cmd-r", BrowserCommand::Reload),
+            ("cmd-l", BrowserCommand::FocusAddressBar),
+        ];
+        for (key, cmd) in expected {
+            let stroke = [gpui::Keystroke::parse(key).expect("stroke")];
+            let matched = keymap.bindings_for_input(&stroke, &browser_ctx).0;
+            assert_eq!(
+                matched
+                    .first()
+                    .and_then(|b| b.action().as_any().downcast_ref::<crate::commands::Run>())
+                    .map(|r| r.command),
+                Some(nav(cmd)),
+                "{key} must resolve in the Browser context"
+            );
+            // Without the Browser context (any other surface): no match.
+            assert!(
+                keymap.bindings_for_input(&stroke, &[]).0.is_empty(),
+                "{key} must not resolve outside the Browser context"
+            );
+        }
+        // No duplicate keys within the Browser context.
+        let mut seen = HashSet::new();
+        for &(key, _, ctx) in CONTEXT_BINDINGS {
+            if ctx == KEY_CTX_BROWSER {
+                assert!(seen.insert(key), "duplicate browser binding {key}");
+            }
+        }
+        assert!(
+            !GLOBAL_SHORTCUTS
+                .iter()
+                .any(|&(key, _, _)| matches!(key, "cmd-r" | "cmd-l" | "cmd-[" | "cmd-]")),
+            "browser shortcuts stay out of the global table"
+        );
     }
 }
