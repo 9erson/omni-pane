@@ -344,8 +344,18 @@ pub(crate) fn px_f64(value: Pixels) -> f64 {
 pub(crate) const DOC_ZOOM_MIN: f64 = 0.5;
 pub(crate) const DOC_ZOOM_MAX: f64 = 3.0;
 
+/// GPUI-free modifier decision: ⌘/Ctrl, ⌥ (alt), or platform zoom pinch
+/// modifiers all request zoom; anything else is a plain scroll (pan).
+pub(crate) fn wheel_zoom_requested(platform: bool, control: bool, alt: bool) -> bool {
+    platform || control || alt
+}
+
 pub(crate) fn scroll_zoom_factor(event: &ScrollWheelEvent) -> Option<f64> {
-    if !event.modifiers.platform && !event.modifiers.control {
+    if !wheel_zoom_requested(
+        event.modifiers.platform,
+        event.modifiers.control,
+        event.modifiers.alt,
+    ) {
         return None;
     }
     match event.delta {
@@ -862,7 +872,11 @@ impl ImageView {
             cx.notify();
             return;
         }
-        if event.modifiers.platform || event.modifiers.control {
+        if wheel_zoom_requested(
+            event.modifiers.platform,
+            event.modifiers.control,
+            event.modifiers.alt,
+        ) {
             return;
         }
         // Bare two-finger scroll pans instead of zooming.
@@ -1234,5 +1248,49 @@ mod tests {
         assert_eq!(rotated.size(0).height.0, 8);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn wheel_event(control: bool, alt: bool, platform: bool, dy: f64) -> ScrollWheelEvent {
+        use gpui::{Modifiers, TouchPhase, point};
+        ScrollWheelEvent {
+            position: point(px(0.0), px(0.0)),
+            delta: ScrollDelta::Lines(point(0.0, dy as f32)),
+            modifiers: Modifiers {
+                control,
+                alt,
+                platform,
+                ..Modifiers::default()
+            },
+            touch_phase: TouchPhase::Moved,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn wheel_zoom_requested_accepts_cmd_ctrl_alt_and_rejects_plain_scroll() {
+        assert!(wheel_zoom_requested(false, true, false)); // Ctrl
+        assert!(wheel_zoom_requested(true, false, false)); // ⌘ / platform
+        assert!(wheel_zoom_requested(false, false, true)); // ⌥ Option
+        assert!(wheel_zoom_requested(true, true, true)); // combined
+        assert!(!wheel_zoom_requested(false, false, false)); // plain scroll pans
+    }
+
+    #[::core::prelude::v1::test]
+    fn scroll_zoom_factor_accepts_alt_cmd_and_ctrl_wheel_events() {
+        // ⌥ + scroll zooms (scroll up zooms in).
+        let alt = wheel_event(false, true, false, 1.0);
+        let alt_factor = scroll_zoom_factor(&alt).expect("alt+scroll should zoom");
+        assert!(alt_factor > 1.0);
+
+        // ⌘/Ctrl + scroll still zooms.
+        assert!(scroll_zoom_factor(&wheel_event(true, false, false, 1.0)).is_some());
+        assert!(scroll_zoom_factor(&wheel_event(false, false, true, 1.0)).is_some());
+
+        // Scroll down zooms out under ⌥.
+        let alt_out = scroll_zoom_factor(&wheel_event(false, true, false, -1.0))
+            .expect("alt+scroll should zoom");
+        assert!(alt_out < 1.0);
+
+        // No modifiers -> no zoom (pan path).
+        assert!(scroll_zoom_factor(&wheel_event(false, false, false, 1.0)).is_none());
     }
 }
