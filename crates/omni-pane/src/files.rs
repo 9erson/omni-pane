@@ -1,4 +1,6 @@
 pub(crate) use operations::delete_confirmation;
+#[cfg(test)]
+mod batch_open_test;
 mod folder_sizes;
 #[cfg(test)]
 mod footer_summary_test;

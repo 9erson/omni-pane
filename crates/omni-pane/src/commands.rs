@@ -852,7 +852,8 @@ impl Workspace {
                     return;
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.report_toast(omni_core::copy_name::name_toast_message(), cx);
+                // #335: the count toast reflects the whole selection.
+                self.report_toast(omni_core::copy_name::name_toast_message(targets.len()), cx);
             }
             Command::ShowInFinder => {
                 // #322: reveal the resolved targets in Finder with items

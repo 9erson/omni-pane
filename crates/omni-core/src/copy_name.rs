@@ -24,9 +24,13 @@ pub fn format_names<P: AsRef<Path>>(paths: &[P]) -> Option<String> {
     Some(names.join("\n"))
 }
 
-/// Toast message: always `Name copied`, regardless of the selection size.
-pub fn name_toast_message() -> String {
-    "Name copied".to_string()
+/// Toast message: `Name copied` for a single item, `N names copied` for a
+/// multi-selection (#335).
+pub fn name_toast_message(count: usize) -> String {
+    match count {
+        1 => "Name copied".to_string(),
+        n => format!("{n} names copied"),
+    }
 }
 
 #[cfg(test)]
@@ -98,7 +102,12 @@ mod tests {
     }
 
     #[test]
-    fn toast_always_says_name_copied() {
-        assert_eq!(name_toast_message(), "Name copied");
+    fn toast_says_name_copied_for_a_single_item() {
+        assert_eq!(name_toast_message(1), "Name copied");
+    }
+
+    #[test]
+    fn toast_counts_a_multi_selection() {
+        assert_eq!(name_toast_message(3), "3 names copied");
     }
 }

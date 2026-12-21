@@ -160,6 +160,43 @@ impl UniformListDecoration for MarqueeOverlay {
 }
 
 impl Files {
+    /// #335: batch open of a multi-selection. Applies only when `p` belongs
+    /// to a selection of two or more items; returning false lets single-item
+    /// callers keep their ordinary path. Every selected item is handled in
+    /// visual order: files open as kept (non-preview) tabs, folders expand
+    /// in place in the sidebar tree or open as directory tabs in a
+    /// directory-tab surface.
+    pub(crate) fn batch_open(&mut self, p: &Path, cx: &mut Context<Self>) -> bool {
+        if !self.selection.contains(p) || self.selection.len() < 2 {
+            return false;
+        }
+        let paths = self.selected_paths();
+        let tree = self.history.current().is_none();
+        let mut expanded = false;
+        for path in &paths {
+            let folder = match self.rows.iter().find(|r| &r.path == path) {
+                Some(row) => row.folder,
+                None => path.is_dir(),
+            };
+            match (tree, folder) {
+                // Sidebar tree: files open as kept tabs, folders expand.
+                (true, true) => {
+                    if self.expanded.insert(path.clone()) {
+                        expanded = true;
+                    }
+                }
+                (true, false) => cx.emit(FileEvent::SidebarOpen(path.clone())),
+                // Directory tab: files open as kept tabs, folders open as
+                // directory tabs.
+                (false, _) => cx.emit(FileEvent::Open(path.clone(), false)),
+            }
+        }
+        if expanded {
+            self.refresh(cx);
+        }
+        true
+    }
+
     /// #333 windowed-test seam: dispatch an Explorer command exactly as the
     /// shortcut table, menus and toolbar do.
     #[cfg(test)]
@@ -231,7 +268,8 @@ impl Files {
             // #228: a sidebar-originated open keeps Explorer focus and skips
             // the reveal; directory tabs keep the ordinary open policies.
             Open => {
-                if self.history.current().is_none() {
+                if !self.batch_open(&p, cx) {
+                    if self.history.current().is_none() {
                     cx.emit(FileEvent::SidebarOpen(p))
                 } else {
                     cx.emit(FileEvent::Open(p, false))
@@ -592,6 +630,12 @@ impl Files {
                     }
                 }
                 NavDecision::OpenFile(p) => {
+                    // #335: Enter on a file inside a multi-selection opens
+                    // the whole selection as one batch.
+                    if self.batch_open(&p, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     // Enter/⌘Down on a file: permanent open-and-focus.
                     // #228: the sidebar goes through the non-focus-stealing
                     // seam.
