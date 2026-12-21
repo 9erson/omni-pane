@@ -2163,7 +2163,7 @@ impl PdfView {
             .into_any_element()
     }
 
-    fn render_hud_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_hud_overlay(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         if (!self.hud_visible && !self.search_open)
             || !self.probed
             || self.error.is_some()
@@ -2194,6 +2194,21 @@ impl PdfView {
             crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(c))
         };
 
+        // #303: HUD controls carry the shared "Action (shortcut)" tooltip
+        // with the shortcut resolved live from the keymap, so Settings
+        // overrides appear automatically. The page and match navigators and
+        // the find-close control are the command-backed HUD verbs.
+        let prev_page_tip =
+            crate::commands::tooltip_text("Previous Page", cmd(PdfCommand::PreviousPage), w);
+        let next_page_tip =
+            crate::commands::tooltip_text("Next Page", cmd(PdfCommand::NextPage), w);
+        let match_prev_tip =
+            crate::commands::tooltip_text("Previous Match", cmd(PdfCommand::FindPrevious), w);
+        let match_next_tip =
+            crate::commands::tooltip_text("Next Match", cmd(PdfCommand::FindNext), w);
+        let find_close_tip =
+            crate::commands::tooltip_text("Close Find", cmd(PdfCommand::CloseFind), w);
+
         let mut pill = div()
             .id("pdf-hud-pill")
             .occlude()
@@ -2216,6 +2231,7 @@ impl PdfView {
                     .xsmall()
                     .label("‹")
                     .disabled(at_first)
+                    .tooltip(prev_page_tip)
                     .on_click(run(cmd(PdfCommand::PreviousPage))),
             )
             .child(if page_editing {
@@ -2239,6 +2255,7 @@ impl PdfView {
                     .xsmall()
                     .label("›")
                     .disabled(at_last)
+                    .tooltip(next_page_tip)
                     .on_click(run(cmd(PdfCommand::NextPage))),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
@@ -2335,6 +2352,7 @@ impl PdfView {
                         .xsmall()
                         .label("‹")
                         .disabled(!has_matches)
+                        .tooltip(match_prev_tip)
                         .on_click(move |_, w, cx| {
                             if let Some(run) = &run_find_prev {
                                 run(
@@ -2354,6 +2372,7 @@ impl PdfView {
                         .xsmall()
                         .label("›")
                         .disabled(!has_matches)
+                        .tooltip(match_next_tip)
                         .on_click(move |_, w, cx| {
                             if let Some(run) = &run_find_next {
                                 run(
@@ -2372,6 +2391,7 @@ impl PdfView {
                     Button::new("pdf-search-close")
                         .xsmall()
                         .label("×")
+                        .tooltip(find_close_tip)
                         .on_click(move |_, w, cx| {
                             if let Some(run) = &run_close {
                                 run(
@@ -2483,7 +2503,7 @@ impl Focusable for PdfView {
 }
 
 impl Render for PdfView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.workspace_run.clone();
         let path_for_menu = self.path.clone();
         let context_menu =
@@ -2578,7 +2598,7 @@ impl Render for PdfView {
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .child(content)
-            .child(self.render_hud_overlay(cx));
+            .child(self.render_hud_overlay(window, cx));
 
         div()
             .id("pdf-viewer-menu")

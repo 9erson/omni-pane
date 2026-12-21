@@ -1,6 +1,6 @@
 use gpui::{App, Context, FontWeight, KeyDownEvent, Window, div, prelude::*, px, relative, rgb};
 use gpui_component::input::Input;
-use gpui_component::{ActiveTheme, Theme, ThemeConfig, ThemeMode};
+use gpui_component::{ActiveTheme, Theme, ThemeConfig, ThemeMode, tooltip::Tooltip};
 use omni_core::{Appearance, DarkTheme, LightTheme, Settings};
 use std::rc::Rc;
 
@@ -618,21 +618,44 @@ pub(crate) fn render_overlay_settings(
                 div()
                     .flex()
                     .gap_2()
-                    .child(div().id("font-smaller").child("−").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let mut settings = this.settings().clone();
-                            settings.font_size = settings.font_size.saturating_sub(1).max(9);
-                            this.update_preferences(settings, cx);
-                        },
-                    )))
+                    .child(
+                        div()
+                            .id("font-smaller")
+                            .child("−")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut settings = this.settings().clone();
+                                settings.font_size = settings.font_size.saturating_sub(1).max(9);
+                                this.update_preferences(settings, cx);
+                            }))
+                            .tooltip(|window, cx| {
+                                // #303: concise labels in the shared tooltip format;
+                                // these steppers have no command surface, so no
+                                // shortcut is resolved.
+                                Tooltip::new(crate::tooltip::format_tooltip(
+                                    "Decrease Font Size",
+                                    None,
+                                ))
+                                .build(window, cx)
+                            }),
+                    )
                     .child(format!("Font size: {}", settings.font_size))
-                    .child(div().id("font-larger").child("+").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let mut settings = this.settings().clone();
-                            settings.font_size = settings.font_size.saturating_add(1).min(36);
-                            this.update_preferences(settings, cx);
-                        },
-                    ))),
+                    .child(
+                        div()
+                            .id("font-larger")
+                            .child("+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut settings = this.settings().clone();
+                                settings.font_size = settings.font_size.saturating_add(1).min(36);
+                                this.update_preferences(settings, cx);
+                            }))
+                            .tooltip(|window, cx| {
+                                Tooltip::new(crate::tooltip::format_tooltip(
+                                    "Increase Font Size",
+                                    None,
+                                ))
+                                .build(window, cx)
+                            }),
+                    ),
             )
         })
         .child("Shortcuts (restart required)")

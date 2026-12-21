@@ -61,6 +61,8 @@ mod viewer_commands;
 mod viewer_commands_test;
 #[cfg(test)]
 mod viewer_focus_test;
+#[cfg(test)]
+mod viewer_tooltip_test;
 mod workspace;
 mod xlsx;
 

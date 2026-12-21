@@ -1310,7 +1310,7 @@ impl AudioView {
             .into_any_element()
     }
 
-    fn render_transport(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_transport(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.error.is_some() || !self.probed || self.player.is_none() {
             return div().into_any_element();
         }
@@ -1352,6 +1352,18 @@ impl AudioView {
         .inset_0();
 
         let run_play = self.workspace_run.clone();
+        // #303: the transport joins the shared tooltip convention. Play/pause
+        // names its click-action for the current state and resolves the live
+        // `Space` binding; speed and volume have no command surface, so they
+        // render the bare action label through the same formatter.
+        let play_command =
+            crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
+                crate::viewer_commands::AudioCommand::PlayPause,
+            ));
+        let play_action = crate::tooltip::toggle_action(playing, "Play", "Pause");
+        let play_tip = crate::commands::tooltip_text(play_action, play_command, w);
+        let speed_tip = crate::tooltip::format_tooltip("Playback Speed", None);
+        let volume_tip = crate::tooltip::format_tooltip("Volume", None);
         let time_text = if duration_ms > 0 {
             format!(
                 "{} / {}",
@@ -1382,6 +1394,7 @@ impl AudioView {
                 Button::new("audio-play-pause")
                     .xsmall()
                     .label(if playing { "⏸" } else { "▶" })
+                    .tooltip(play_tip)
                     .on_click(move |_, w, cx| {
                         if let Some(run) = &run_play {
                             run(
@@ -1416,12 +1429,14 @@ impl AudioView {
                 Button::new("audio-speed")
                     .xsmall()
                     .label(speed_label(self.speed))
+                    .tooltip(speed_tip)
                     .on_click(cx.listener(|this, _, w, cx| this.cycle_speed(w, cx))),
             )
             .child(
                 Button::new("audio-volume")
                     .xsmall()
                     .label(volume_label(self.volume))
+                    .tooltip(volume_tip)
                     .on_click(cx.listener(|this, _, w, cx| this.cycle_volume(w, cx))),
             )
             .with_animation(
@@ -1587,7 +1602,7 @@ impl Focusable for AudioView {
 }
 
 impl Render for AudioView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.workspace_run.clone();
         let path_for_menu = self.path.clone();
         let context_menu =
@@ -1641,7 +1656,7 @@ impl Render for AudioView {
             .bg(cx.theme().background)
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .child(content)
-            .child(self.render_transport(cx));
+            .child(self.render_transport(window, cx));
 
         div()
             .id("audio-viewer-menu")
