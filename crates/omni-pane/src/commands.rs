@@ -7,8 +7,8 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    Action, App, AppContext as _, AsKeystroke as _, Context, Entity, KeyBinding, KeyContext,
-    Keystroke, PathPromptOptions, Window, div, px, relative,
+    Action, App, AppContext as _, AsKeystroke as _, ClipboardItem, Context, Entity, KeyBinding,
+    KeyContext, Keystroke, PathPromptOptions, Window, div, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Root,
@@ -66,6 +66,11 @@ pub(super) enum Command {
     Zen,
     Explorer,
     DeleteFile,
+    /// Unified Copy Path: copy the resolved target's raw path and raise a
+    /// toast. Dispatched from shortcuts, palette and the Explorer menu.
+    CopyPath,
+    /// Unified Copy POSIX Path: same resolution, POSIX single-quoted output.
+    CopyPosixPath,
     Inspector,
     Palette,
     FindFile,
@@ -478,6 +483,28 @@ impl Workspace {
                     cx,
                 );
             }
+            Command::CopyPath | Command::CopyPosixPath => {
+                let posix = cmd == Command::CopyPosixPath;
+                let targets = self.resolve_copy_targets(w, cx);
+                if targets.is_empty() {
+                    return;
+                }
+                let strs: Vec<String> = targets
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let refs: Vec<&str> = strs.iter().map(String::as_str).collect();
+                let formatted = if posix {
+                    omni_core::copy_path::format_posix_paths(&refs)
+                } else {
+                    omni_core::copy_path::format_paths(&refs)
+                };
+                let Some(text) = formatted else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.report_toast(omni_core::copy_path::copy_toast_message(targets.len()), cx);
+            }
             Command::EditMarkdownSource => {
                 let tab = self.state.tab(self.state.current());
                 if crate::command_registry::command_applies(tab, None, None, None, false, &cmd) {
@@ -500,6 +527,13 @@ impl Workspace {
             }
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
             Command::Palette | Command::FindFile | Command::Settings => {
+                // Preserve which Explorer surface (sidebar or directory tab)
+                // holds focus when the palette opens: palette execution moves
+                // focus to the palette input, and Copy Path must still
+                // resolve the Explorer-focused selection.
+                if !matches!(cmd, Command::Settings) {
+                    self.palette_files_focus = self.focused_files(w, cx);
+                }
                 self.overlay = Some(if !matches!(cmd, Command::Settings) {
                     let input = cx.new(|cx| {
                         let mut field =
@@ -862,8 +896,11 @@ impl Workspace {
             self.overlay = None;
             self.run(cmd, w, cx);
         }
-        if self.overlay.is_none() && !matches!(cmd, Command::Quit) {
-            self.focus_current(w, cx);
+        if self.overlay.is_none() {
+            self.palette_files_focus = None;
+            if !matches!(cmd, Command::Quit) {
+                self.focus_current(w, cx);
+            }
         }
     }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -933,6 +970,7 @@ impl Workspace {
                             .child("Close")
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.overlay = None;
+                                this.palette_files_focus = None;
                                 this.focus_current(w, cx);
                             })),
                     ),
@@ -958,7 +996,8 @@ impl Workspace {
                 active,
                 Some(sniffed_json_language.as_str()),
                 Some(pathed_json_language.as_str()),
-                self.path(self.state.current()).map(|p| p.as_path()),
+                self.copyable_active_path(self.state.current())
+                    .map(|p| p.as_path()),
                 explorer_selection,
                 command,
             )

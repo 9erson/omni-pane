@@ -44,6 +44,7 @@ impl Workspace {
             views: HashMap::new(),
             buffers: omni_core::buffers::DocumentBuffers::new(),
             explorer,
+            palette_files_focus: None,
             focus: cx.focus_handle(),
             zen: Default::default(),
             overlay: None,
@@ -407,6 +408,7 @@ impl Workspace {
 
     pub(super) fn dismiss_overlay(&mut self) {
         self.overlay = None;
+        self.palette_files_focus = None;
     }
 
     pub(super) fn overlay(&self) -> Option<&crate::Overlay> {
@@ -645,6 +647,65 @@ impl Workspace {
             Resource::Directory(p) | Resource::File(p) | Resource::Media { path: p, .. } => Some(p),
             _ => None,
         }
+    }
+
+    /// The active tab's filesystem path for Copy Path purposes: a terminal
+    /// tab is pathless even though its shell has a working directory.
+    pub(super) fn copyable_active_path(&self, id: Id) -> Option<&PathBuf> {
+        match &self.state.tabs()[&id].resource {
+            Resource::Terminal(_) => None,
+            _ => self.path(id),
+        }
+    }
+
+    /// The Explorer surface currently holding keyboard focus: the active
+    /// directory tab's Files view, else the sidebar tree when visible.
+    pub(super) fn focused_files(&self, w: &Window, cx: &App) -> Option<Entity<Files>> {
+        if let Some(dir) = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_directory())
+            .cloned()
+            && gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w)
+        {
+            return Some(dir);
+        }
+        if self.state.explorer()
+            && gpui::Focusable::focus_handle(self.explorer.read(cx), cx).is_focused(w)
+        {
+            return Some(self.explorer.clone());
+        }
+        None
+    }
+
+    /// Gather the live copy-path inputs and run the GPUI-free resolver.
+    pub(super) fn resolve_copy_targets(&self, w: &Window, cx: &App) -> Vec<PathBuf> {
+        let focused = self
+            .focused_files(w, cx)
+            .or_else(|| self.palette_files_focus.clone());
+        let focused_selection = focused
+            .as_ref()
+            .and_then(|files| files.read(cx).selected().map(Path::to_owned));
+        let directory_selection: Vec<PathBuf> = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_directory())
+            .and_then(|dir| dir.read(cx).selected().map(Path::to_owned))
+            .into_iter()
+            .collect();
+        let active_path = self.copyable_active_path(self.state.current()).cloned();
+        let explorer_selection = if self.state.explorer() {
+            self.explorer.read(cx).selected().map(Path::to_owned)
+        } else {
+            None
+        };
+        crate::copy_target::resolve_copy_targets(crate::copy_target::CopyTargetInput {
+            explicit: None,
+            focused_selection: focused_selection.as_deref(),
+            directory_selection: &directory_selection,
+            active_path: active_path.as_deref(),
+            explorer_selection: explorer_selection.as_deref(),
+        })
     }
 
     pub(super) fn cwd(&self, cx: &App) -> PathBuf {

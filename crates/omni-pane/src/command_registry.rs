@@ -40,6 +40,10 @@ pub(crate) enum CommandScope {
     MarkdownSource,
     /// Explorer commands gated on explorer visibility and a current selection.
     ExplorerSelection,
+    /// Copy Path / Copy POSIX Path: a copyable path target exists — the
+    /// active tab exposes a filesystem path, or a visible Explorer holds a
+    /// selection. Target resolution decides what actually copies.
+    CopyPathTarget,
     Viewer(ViewerKind),
 }
 
@@ -168,6 +172,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         "Delete File",
         Command::DeleteFile,
         CommandScope::ExplorerSelection,
+    ),
+    spec("Copy Path", Command::CopyPath, CommandScope::CopyPathTarget),
+    spec(
+        "Copy POSIX Path",
+        Command::CopyPosixPath,
+        CommandScope::CopyPathTarget,
     ),
     spec("Toggle Inspector", Command::Inspector, CommandScope::Always),
     spec("Settings", Command::Settings, CommandScope::Always),
@@ -399,6 +409,8 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("ctrl-alt-right", Command::FocusNextPane, true),
     ("ctrl-alt-left", Command::FocusPreviousPane, true),
     ("cmd-b", Command::Explorer, false),
+    ("cmd-alt-c", Command::CopyPath, false),
+    ("cmd-alt-shift-c", Command::CopyPosixPath, false),
     ("cmd-alt-b", Command::Inspector, false),
     ("cmd-j", Command::Terminal, false),
     ("cmd-shift-b", Command::Browser, false),
@@ -644,6 +656,9 @@ pub(crate) fn scope_applies(
                 })
         }
         CommandScope::ExplorerSelection => explorer_selection,
+        CommandScope::CopyPathTarget => {
+            crate::copy_target::copy_target_applies(active_path, explorer_selection)
+        }
         CommandScope::Viewer(kind) => matches!(
             tab,
             Some(Tab {
@@ -1181,6 +1196,83 @@ mod tests {
             ));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+mod copy_path_tests {
+    use super::*;
+    use crate::commands::Command;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    fn tab(resource: Resource) -> Tab {
+        Tab {
+            resource,
+            pinned: false,
+            preview: false,
+        }
+    }
+
+    #[test]
+    fn copy_path_shortcuts_are_registered_parse_and_are_unique() {
+        let mut globals = HashSet::new();
+        for &(key, _, _) in GLOBAL_SHORTCUTS {
+            assert!(globals.insert(key), "duplicate global shortcut {key}");
+        }
+        for (key, command, _) in [
+            ("cmd-alt-c", Command::CopyPath, false),
+            ("cmd-alt-shift-c", Command::CopyPosixPath, false),
+        ] {
+            assert!(crate::commands::valid_shortcut(key), "invalid {key}");
+            assert!(globals.contains(key), "{key} missing from GLOBAL_SHORTCUTS");
+            assert_eq!(palette_label(&command).is_some(), true);
+        }
+        assert_eq!(palette_label(&Command::CopyPath), Some("Copy Path"));
+        assert_eq!(
+            palette_label(&Command::CopyPosixPath),
+            Some("Copy POSIX Path")
+        );
+    }
+
+    #[test]
+    fn copy_path_commands_gate_on_a_copyable_target() {
+        let pathed = |p: &str| {
+            tab(Resource::Media {
+                path: PathBuf::from(p),
+                state: MediaState::for_kind(ViewerKind::Image),
+            })
+        };
+        // Directory tab, saved editor (pathed), media viewer, legacy paged file.
+        let directory = tab(Resource::Directory(PathBuf::from("/tmp/src")));
+        let saved_editor = tab(Resource::Editor(1));
+        let paged = tab(Resource::File(PathBuf::from("/tmp/legacy.log")));
+        for t in [pathed("/tmp/a.png"), directory, saved_editor, paged] {
+            assert!(
+                command_applies(
+                    Some(&t),
+                    None,
+                    None,
+                    Some(Path::new("/tmp/x")),
+                    false,
+                    &Command::CopyPath
+                ),
+                "{:?} must apply with a path",
+                t.resource
+            );
+        }
+        // Pathless tabs: untitled scratchpad, browser, terminal — omitted
+        // unless a visible Explorer holds a selection.
+        let scratch = tab(Resource::Editor(2));
+        let browser = tab(Resource::Browser(String::new()));
+        let terminal = tab(Resource::Terminal(PathBuf::from("/tmp")));
+        for t in [scratch, browser, terminal] {
+            for cmd in [Command::CopyPath, Command::CopyPosixPath] {
+                assert!(!command_applies(Some(&t), None, None, None, false, &cmd));
+                assert!(command_applies(Some(&t), None, None, None, true, &cmd));
+            }
+        }
+        // Media viewer with no path passed and no explorer selection: omitted.
+        for cmd in [Command::CopyPath, Command::CopyPosixPath] {
+            assert!(!command_applies(None, None, None, None, false, &cmd));
+        }
     }
 }
 

@@ -3,6 +3,7 @@ mod browser;
 mod command_registry;
 mod commands;
 mod completions;
+mod copy_target;
 mod docx;
 mod docx_edit;
 mod drag;
@@ -81,6 +82,11 @@ struct Workspace {
     views: HashMap<Id, TabView>,
     buffers: omni_core::buffers::DocumentBuffers,
     explorer: Entity<Files>,
+    /// Explorer surface focused when the palette opened (sidebar or a
+    /// directory tab), captured so palette-dispatched Copy Path still
+    /// resolves the Explorer-focused selection after focus moves to the
+    /// palette input. Cleared whenever the overlay dismisses.
+    palette_files_focus: Option<Entity<Files>>,
     focus: FocusHandle,
     zen: omni_core::ZenSidebar,
     overlay: Option<Overlay>,
