@@ -36,6 +36,7 @@ pub struct Buffer {
     metrics: crate::tab_footer::TextMetrics,
     text: String,
     saved: String,
+    baseline_revision: u64,
     scratch: bool,
     undo: Vec<String>,
     redo: Vec<String>,
@@ -47,6 +48,7 @@ impl Buffer {
             metrics: crate::tab_footer::TextMetrics::from_text(&text),
             text,
             saved,
+            baseline_revision: 1,
             scratch,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -59,6 +61,11 @@ impl Buffer {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Session-local generation of the last loaded or saved baseline.
+    pub fn baseline_revision(&self) -> u64 {
+        self.baseline_revision
     }
 
     pub fn saved(&self) -> &str {
@@ -121,6 +128,7 @@ impl Buffer {
     /// Replace both text and saved baseline with reloaded disk content and
     /// clear undo/redo history.
     pub fn apply_reload(&mut self, disk: &str) {
+        self.baseline_revision += 1;
         self.saved = disk.to_owned();
         self.text = disk.to_owned();
         self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
@@ -130,6 +138,7 @@ impl Buffer {
 
     /// Record the current buffer text as saved on disk.
     pub fn mark_saved(&mut self) {
+        self.baseline_revision += 1;
         self.saved = self.text.clone();
         self.scratch = false;
     }
@@ -268,6 +277,16 @@ impl DocumentBuffers {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn baseline_revision_only_advances_on_save_and_reload() {
+        let mut b = Buffer::new("a".into(), "a".into(), false);
+        b.apply_edit("b".into());
+        assert_eq!(b.baseline_revision(), 1);
+        b.mark_saved();
+        b.apply_reload("c");
+        assert_eq!(b.baseline_revision(), 3);
+    }
 
     #[test]
     fn edit_undo_redo_and_noop_semantics() {

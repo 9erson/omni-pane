@@ -1,5 +1,5 @@
 // Targeted imports (replacing the crate-root glob).
-use std::{fs, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use super::commands::Command;
 use super::{Workspace, commands, drag};
@@ -933,13 +933,13 @@ impl Render for Workspace {
         // opening it as a tab. Runtime-only; never persisted.
         let inspected = self.inspected.clone();
         // #331: multi-selection summary. The Get Info override wins while
-        // it holds two or more present paths; otherwise the live selection
+        // it holds two or more paths; otherwise the live selection
         // of the active directory tab (or the Explorer sidebar) drives the
         // card directly.
-        let summary = if self.state.inspector() {
+        let mut selection_rows = Vec::new();
+        let summary = if self.state.inspector() && inspected.is_none() {
             let paths: Option<Vec<PathBuf>> = if let Some(paths) = self.inspected_multi.clone() {
-                let present: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
-                (present.len() >= 2).then_some(present)
+                (paths.len() >= 2).then_some(paths)
             } else {
                 let mut live = self
                     .views
@@ -956,78 +956,106 @@ impl Render for Workspace {
                 (live.len() >= 2).then_some(live)
             };
             paths
-                .map(|p| crate::inspector::summary_entries(&p))
+                .map(|p| {
+                    let (entries, rows) = crate::inspector::summary_entries(&p);
+                    selection_rows = rows;
+                    entries
+                })
                 .and_then(|entries| crate::inspector::inspector_multi_summary(&entries))
         } else {
             None
         };
-        let mut metadata = if self.state.inspector() {
-            if let Some(path) = inspected.as_deref() {
-                crate::inspector::inspector_file_metadata(path)
+        let mut metadata = Vec::new();
+        if self.state.inspector() && self.inspector_sections.metadata {
+            if let Some(summary) = &summary {
+                metadata = crate::inspector::summary_rows(summary);
+                metadata.extend(selection_rows);
             } else {
-                self.views
-                    .get(&current)
-                    .map(|view| view.inspector_metadata(cx))
-                    .unwrap_or_default()
-            }
-        } else {
-            Vec::new()
-        };
-        if self.state.inspector() && inspected.is_none() {
-            match &self.state.tabs()[&current].resource {
-                Resource::Editor(id) if !self.views.get(&current).is_some_and(|v| v.is_large()) => {
-                    let doc = &self.state.docs()[id];
-                    metadata.push((
-                        "Path".into(),
-                        doc.path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "Untitled".into()),
-                    ));
-                    if let Some(input) = self.views.get(&current).and_then(|v| v.as_editor()) {
-                        let text = input.read(cx).value();
-                        metadata.push(("Size".into(), format!("{} bytes", text.len())));
-                        metadata.push(("Lines".into(), format!("{}", text.lines().count().max(1))));
-                        metadata.push(("Encoding".into(), "UTF-8".into()));
+                let view = self.views.get(&current);
+                let path = inspected.as_ref().or_else(|| self.path(current)).cloned();
+                if let Some(path) = &path {
+                    metadata = crate::inspector::inspector_file_metadata(path);
+                    let git = self.explorer.read(cx).git_label(path).or_else(|| {
+                        view.and_then(|v| v.as_directory())
+                            .and_then(|d| d.read(cx).git_label(path))
+                    });
+                    if let Some(status) = git {
+                        metadata.push(("Git".into(), status));
                     }
-                    if let Some(modified) = doc
-                        .path
-                        .as_ref()
-                        .and_then(|p| fs::metadata(p).ok())
-                        .and_then(|m| m.modified().ok())
-                    {
-                        let seconds = modified
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs() as libc::time_t;
-                        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-                        let mut buf = [0u8; 64];
-                        unsafe {
-                            if !libc::localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
-                                let len = libc::strftime(
-                                    buf.as_mut_ptr().cast(),
-                                    buf.len(),
-                                    c"%Y-%m-%d %H:%M".as_ptr(),
-                                    tm.as_ptr(),
-                                );
-                                metadata.push((
-                                    "Modified".into(),
-                                    String::from_utf8_lossy(&buf[..len]).into_owned(),
-                                ));
-                            }
+                    metadata.extend(self.inspector_kind.detect(path));
+                }
+                if inspected.is_none()
+                    && let Some(view) = view
+                {
+                    metadata.extend(
+                        view.inspector_metadata(cx)
+                            .into_iter()
+                            .filter(|(key, _)| key != "Path" && !(path.is_some() && key == "Size")),
+                    );
+                    if let Some(files) = view.as_directory() {
+                        let files = files.read(cx);
+                        let (count, hidden) = files.directory_counts();
+                        metadata.push((
+                            "Listed".into(),
+                            format!("{count} items · {hidden} hidden entries shown"),
+                        ));
+                        if count > 0 {
+                            metadata.push(("Visible kinds".into(), files.visible_kinds()));
                         }
                     }
+                    if let Resource::Editor(id) = &self.state.tabs()[&current].resource
+                        && let Some(input) = view.as_editor()
+                        && let Some(buffer) = self.buffers.get(*id)
+                    {
+                        use gpui::EntityInputHandler;
+                        let pos = input.read(cx).cursor_position();
+                        metadata.push((
+                            "Cursor".into(),
+                            format!("Line {}, column {}", pos.line + 1, pos.character + 1),
+                        ));
+                        if let Some(range) = input
+                            .update(cx, |input, cx| input.selected_text_range(true, w, cx))
+                            .map(|s| s.range)
+                            .filter(|r| !r.is_empty())
+                        {
+                            metadata.push((
+                                "Selection".into(),
+                                format!("{} UTF-16 units", range.len()),
+                            ));
+                        }
+                        let text = buffer.text();
+                        let language = self.editor_language(*id);
+                        metadata.push(("Language".into(), language.clone()));
+                        metadata.push(("Draft size".into(), format!("{} bytes", text.len())));
+                        if path.is_some() {
+                            metadata.push((
+                                "Loaded baseline".into(),
+                                format!(
+                                    "Revision {} · {} bytes",
+                                    buffer.baseline_revision(),
+                                    buffer.saved().len()
+                                ),
+                            ));
+                        } else {
+                            metadata.push((
+                                "Recovery".into(),
+                                if text.is_empty() {
+                                    "Empty scratch"
+                                } else {
+                                    "Local session draft"
+                                }
+                                .into(),
+                            ));
+                            if omni_core::buffers::json_content_sniffs(
+                                &text[..text.floor_char_boundary(text.len().min(4096))],
+                            ) {
+                                metadata.push(("Possible type".into(), "JSON".into()));
+                            }
+                        }
+                        metadata.extend(self.source_info.rows(&language, text));
+                    }
                 }
-                Resource::Directory(path) | Resource::File(path) => {
-                    metadata.push(("Path".into(), path.display().to_string()))
-                }
-                _ => {}
             }
-        }
-        // #331: the summary card replaces the standard metadata rows while
-        // two or more items are selected.
-        if let Some(current_summary) = &summary {
-            metadata = crate::inspector::summary_rows(current_summary);
         }
         div()
             .size_full()
@@ -1089,7 +1117,26 @@ impl Render for Workspace {
                         let preview = self
                             .views
                             .get(&current_id)
-                            .map(|view| view.inspector_preview(active_path, cx));
+                            .filter(|_| {
+                                self.inspector_sections.preview
+                                    && inspected.is_none()
+                                    && summary.is_none()
+                            })
+                            .map(|view| {
+                                if let Resource::Editor(doc) =
+                                    &self.state.tabs()[&current_id].resource
+                                    && view.as_editor().is_some()
+                                    && let Some(text) = self.buffers.text(*doc)
+                                    && text.len() > 64 * 1024
+                                {
+                                    return crate::tab_view::InspectorPreview::Card {
+                                        icon: IconName::File,
+                                        badge: self.editor_language(*doc),
+                                        subtitle: format!("{} bytes", text.len()),
+                                    };
+                                }
+                                view.inspector_preview(active_path, cx)
+                            });
                         let preview_el = preview.map(|p| match p {
                             crate::tab_view::InspectorPreview::Image { path, subtitle } => div()
                                 .mt_2()
@@ -1223,6 +1270,17 @@ impl Render for Workspace {
                                         .child(current_summary.total_label()),
                                 )
                                 .into_any_element()
+                        } else if let Some(target) = &inspected {
+                            div()
+                                .mt_2()
+                                .child(
+                                    target
+                                        .file_name()
+                                        .unwrap_or(target.as_os_str())
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                )
+                                .into_any_element()
                         } else if let Some(input) = editing_inspector {
                             div()
                                 .mt_2()
@@ -1280,6 +1338,9 @@ impl Render for Workspace {
                         };
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
+                                .id("inspector-scroll")
+                                .h_full()
+                                .overflow_y_scroll()
                                 .w(px(self.state.right()))
                                 .p_3()
                                 .child("Inspector")

@@ -114,6 +114,9 @@ impl Session {
         let _ = self.sender.send(Msg::Resize(size.0));
     }
 
+    pub(super) fn pid(&self) -> libc::pid_t {
+        self.pid
+    }
     pub fn busy(&self) -> bool {
         // SAFETY: self retains this descriptor until after the call.
         let foreground = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };

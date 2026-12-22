@@ -143,20 +143,88 @@ pub(crate) fn inspector_multi_summary(entries: &[SummaryEntry]) -> Option<MultiI
 /// Filesystem snapshot of a multi-selection into summary entries. Folders
 /// and unreadable items are unsized (`None`); plain files report their
 /// byte length.
-pub(crate) fn summary_entries(paths: &[std::path::PathBuf]) -> Vec<SummaryEntry> {
-    paths
+pub(crate) fn summary_entries(
+    paths: &[std::path::PathBuf],
+) -> (Vec<SummaryEntry>, Vec<(String, String)>) {
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut dates = Vec::new();
+    let mut unreadable = 0;
+    let mut modes = std::collections::BTreeSet::new();
+    let entries = paths
         .iter()
         .map(|path| match fs::metadata(path) {
-            Ok(meta) => SummaryEntry {
-                is_dir: meta.is_dir(),
-                bytes: meta.is_file().then_some(meta.len()),
-            },
-            Err(_) => SummaryEntry {
-                is_dir: false,
-                bytes: None,
-            },
+            Ok(meta) => {
+                kinds.insert(if meta.is_dir() {
+                    "Folder".into()
+                } else {
+                    path.extension()
+                        .map(|s| s.to_string_lossy().to_uppercase())
+                        .unwrap_or_else(|| "File".into())
+                });
+                modes.insert(if meta.permissions().readonly() {
+                    "Read only"
+                } else {
+                    "Write bits set"
+                });
+                dates.extend(meta.modified());
+                SummaryEntry {
+                    is_dir: meta.is_dir(),
+                    bytes: meta.is_file().then_some(meta.len()),
+                }
+            }
+            Err(_) => {
+                unreadable += 1;
+                SummaryEntry {
+                    is_dir: false,
+                    bytes: None,
+                }
+            }
         })
-        .collect()
+        .collect();
+    let mut rows = vec![("Unreadable metadata".into(), unreadable.to_string())];
+    if let Some(parent) = paths.first().and_then(|p| p.parent()) {
+        rows.push((
+            "Parent".into(),
+            if paths.iter().all(|p| p.parent() == Some(parent)) {
+                parent.display().to_string()
+            } else {
+                "Mixed".into()
+            },
+        ));
+    }
+    if let Some(kind) = kinds.first() {
+        rows.push((
+            "Kind".into(),
+            if kinds.len() == 1 {
+                kind.clone()
+            } else {
+                "Mixed".into()
+            },
+        ));
+    }
+    if let Some(mode) = modes.first() {
+        rows.push((
+            "Permissions".into(),
+            if modes.len() == 1 {
+                (*mode).into()
+            } else {
+                "Mixed".into()
+            },
+        ));
+    }
+    if let (Some(min), Some(max)) = (dates.iter().min(), dates.iter().max()) {
+        if let (Some(first), Some(last)) = (local_time(*min), local_time(*max)) {
+            rows.push((
+                "Modified".into(),
+                if first == last {
+                    first
+                } else {
+                    format!("{first} – {last}")
+                },
+            ));
+        }
+    }
+    (entries, rows)
 }
 
 /// Metadata rows for the multi-selection summary card, when active.
@@ -167,6 +235,123 @@ pub(crate) fn summary_rows(summary: &MultiItemSummary) -> Vec<(String, String)> 
         ("Folders".to_string(), summary.folders.to_string()),
         ("Combined Size".to_string(), summary.total_label()),
     ]
+}
+
+/// Reuse bounded magic-byte detection until the disk stamp changes.
+#[derive(Default)]
+pub(crate) struct DetectedKind {
+    stamp: Option<(std::path::PathBuf, std::time::SystemTime, u64)>,
+    rows: Vec<(String, String)>,
+}
+impl DetectedKind {
+    pub(crate) fn detect(&mut self, path: &Path) -> Vec<(String, String)> {
+        let Ok(meta) = fs::metadata(path) else {
+            return vec![];
+        };
+        if !meta.is_file() {
+            return vec![];
+        }
+        let Ok(modified) = meta.modified() else {
+            return vec![];
+        };
+        let stamp = (path.to_owned(), modified, meta.len());
+        if self.stamp.as_ref() != Some(&stamp) {
+            self.stamp = Some(stamp);
+            self.rows = project_rows(path);
+            let label = omni_core::viewer::sniff_file_kind(path);
+            if label != omni_core::viewer::SNIFF_FALLBACK_LABEL {
+                self.rows.insert(0, ("Detected type".into(), label.into()));
+            }
+        }
+        self.rows.clone()
+    }
+}
+
+fn project_rows(path: &Path) -> Vec<(String, String)> {
+    use std::io::Read;
+    let mut rows = Vec::new();
+    let Some(dir) = path.parent() else {
+        return rows;
+    };
+    let ext = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let filename = match ext.as_str() {
+        "py" => {
+            let resolved = omni_core::python_run::resolve_python(path);
+            rows.push(("Interpreter".into(), resolved.interpreter));
+            rows.push((
+                "Environment".into(),
+                match resolved.source {
+                    omni_core::python_run::InterpreterSource::Path => "PATH".into(),
+                    omni_core::python_run::InterpreterSource::Virtualenv(_) => {
+                        "Virtual environment".into()
+                    }
+                },
+            ));
+            rows.push(("Run directory".into(), dir.display().to_string()));
+            return rows;
+        }
+        "pyi" => {
+            let pair = path.with_extension("py");
+            if pair.is_file() {
+                rows.push(("Implementation".into(), pair.display().to_string()));
+            }
+            return rows;
+        }
+        "rs" => "Cargo.toml",
+        "ts" => "tsconfig.json",
+        "js" => "package.json",
+        _ => return rows,
+    };
+    let Some(config) = dir
+        .ancestors()
+        .take(32)
+        .map(|p| p.join(filename))
+        .find(|p| p.is_file())
+    else {
+        return rows;
+    };
+    rows.push((filename.into(), config.display().to_string()));
+    if ext == "rs"
+        && let Some(root) = config.parent()
+        && let Ok(relative) = path.strip_prefix(root)
+    {
+        rows.push((
+            "Package-relative source".into(),
+            relative.display().to_string(),
+        ));
+    }
+    let mut raw = String::new();
+    let Ok(file) = fs::File::open(config) else {
+        return rows;
+    };
+    if file.take(65537).read_to_string(&mut raw).is_err() || raw.len() > 65536 {
+        return rows;
+    }
+    if ext == "rs" {
+        if let Ok(manifest) = toml::from_str::<toml::Value>(&raw)
+            && let Some(name) = manifest
+                .get("package")
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str())
+        {
+            rows.push(("Package".into(), name.into()));
+        }
+    } else if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+        for (label, key) in [
+            ("Module kind", "/type"),
+            ("Target", "/compilerOptions/target"),
+            ("Module system", "/compilerOptions/module"),
+        ] {
+            if let Some(value) = json.pointer(key).and_then(|v| v.as_str()) {
+                rows.push((label.into(), value.into()));
+            }
+        }
+    }
+    rows
 }
 
 /// Filesystem metadata rows for an Inspector bound to an arbitrary path
@@ -191,36 +376,86 @@ pub(crate) fn inspector_file_metadata(path: &Path) -> Vec<(String, String)> {
         ),
     ];
     if let Some(len) = meta.as_ref().ok().filter(|m| m.is_file()).map(|m| m.len()) {
-        rows.push(("Size".to_string(), format!("{} bytes", len)));
+        rows.push(("Disk size".to_string(), format!("{} bytes", len)));
     }
     rows.push(("Path".to_string(), path.display().to_string()));
-    if let Some(modified) = meta.as_ref().ok().and_then(|m| m.modified().ok()) {
-        let seconds = modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as libc::time_t;
-        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-        let mut buf = [0u8; 64];
-        unsafe {
-            if !libc::localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
-                let len = libc::strftime(
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                    c"%Y-%m-%d %H:%M".as_ptr(),
-                    tm.as_mut_ptr(),
-                );
-                if len > 0 {
+    if let Ok(meta) = meta {
+        for (key, date) in [("Modified", meta.modified()), ("Created", meta.created())] {
+            if let Some(value) = date.ok().and_then(local_time) {
+                rows.push((key.into(), value));
+            }
+        }
+        #[cfg(unix)]
+        if let Ok(name) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+            // access checks the current user's permissions, including ACLs.
+            rows.push((
+                "Writable".into(),
+                if unsafe { libc::access(name.as_ptr(), libc::W_OK) } == 0 {
+                    "Yes"
+                } else {
+                    "No"
+                }
+                .into(),
+            ));
+            if meta.is_dir() {
+                let mut space = std::mem::MaybeUninit::uninit();
+                if unsafe { libc::statvfs(name.as_ptr(), space.as_mut_ptr()) } == 0 {
+                    let space = unsafe { space.assume_init() };
                     rows.push((
-                        "Modified".to_string(),
-                        std::str::from_utf8(&buf[..len as usize])
-                            .unwrap_or_default()
-                            .to_string(),
+                        "Available".into(),
+                        omni_core::tab_footer::format_bytes(
+                            (space.f_bavail as u64).saturating_mul(space.f_frsize as u64),
+                        ),
                     ));
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    let mut stat = std::mem::MaybeUninit::uninit();
+                    if unsafe { libc::statfs(name.as_ptr(), stat.as_mut_ptr()) } == 0 {
+                        let stat = unsafe { stat.assume_init() };
+                        let mount = unsafe { std::ffi::CStr::from_ptr(stat.f_mntonname.as_ptr()) };
+                        rows.push(("Volume".into(), mount.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
+            {
+                rows.push((
+                    "Executable".into(),
+                    if unsafe { libc::access(name.as_ptr(), libc::X_OK) } == 0 {
+                        "Yes"
+                    } else {
+                        "No"
+                    }
+                    .into(),
+                ));
             }
         }
     }
+    if let Ok(target) = fs::read_link(path) {
+        rows.push(("Link destination".into(), target.display().to_string()));
+    }
     rows
+}
+
+fn local_time(time: std::time::SystemTime) -> Option<String> {
+    let seconds = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    let mut buf = [0u8; 64];
+    unsafe {
+        if libc::localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
+            return None;
+        }
+        let len = libc::strftime(
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            c"%Y-%m-%d %H:%M".as_ptr(),
+            tm.as_ptr(),
+        );
+        (len > 0).then(|| String::from_utf8_lossy(&buf[..len]).into_owned())
+    }
 }
 
 #[cfg(test)]
@@ -659,7 +894,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.txt");
         fs::write(&file, b"12345").unwrap();
-        let entries = summary_entries(&[file.clone(), dir.clone(), dir.join("gone.txt")]);
+        let (entries, rows) = summary_entries(&[file.clone(), dir.clone(), dir.join("gone.txt")]);
+        assert!(rows.contains(&("Unreadable metadata".into(), "1".into())));
+        assert!(rows.contains(&("Kind".into(), "Mixed".into())));
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].is_dir, false);
         assert_eq!(entries[0].bytes, Some(5));
@@ -676,6 +913,23 @@ mod tests {
     }
 
     #[test]
+    fn project_rows_read_only_small_local_configuration() {
+        let dir = std::env::temp_dir().join(format!("omni-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("tsconfig.json"),
+            r#"{"compilerOptions":{"target":"ES2022"}}"#,
+        )
+        .unwrap();
+        assert!(
+            project_rows(&dir.join("example.ts")).contains(&("Target".into(), "ES2022".into()))
+        );
+        fs::write(dir.join("tsconfig.json"), " ".repeat(65537)).unwrap();
+        assert_eq!(project_rows(&dir.join("example.ts")).len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn file_metadata_rows_describe_the_bound_path() {
         let dir = std::env::temp_dir().join(format!("omni-inspector-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -685,17 +939,28 @@ mod tests {
             .into_iter()
             .map(|(l, _)| l)
             .collect();
-        assert_eq!(labels, ["Name", "Kind", "Size", "Path", "Modified"]);
+        assert_eq!(
+            &labels[..5],
+            ["Name", "Kind", "Disk size", "Path", "Modified"]
+        );
         let rows = inspector_file_metadata(&file);
         assert_eq!(rows[0].1, "info.txt");
         assert_eq!(rows[1].1, "File");
         assert_eq!(rows[2].1, "5 bytes");
         assert!(rows[3].1.ends_with("info.txt"));
         assert!(!rows[4].1.is_empty());
+        #[cfg(unix)]
+        {
+            let link = dir.join("linked.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            let rows = inspector_file_metadata(&link);
+            assert!(rows.contains(&("Link destination".into(), file.display().to_string())));
+            assert!(rows.iter().any(|(label, _)| label == "Writable"));
+        }
         // Folders omit the Size row and report the Folder kind.
         let rows = inspector_file_metadata(&dir);
         assert_eq!(rows[1].1, "Folder");
-        assert!(!rows.iter().any(|(l, _)| l == "Size"));
+        assert!(!rows.iter().any(|(l, _)| l == "Disk size"));
         // A missing path still yields identity rows (never blank).
         let missing = dir.join("gone.txt");
         let rows = inspector_file_metadata(&missing);

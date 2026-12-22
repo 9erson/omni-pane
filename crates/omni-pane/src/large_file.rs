@@ -62,6 +62,7 @@ pub struct LargeFile {
     start: u64,
     end: u64,
     size: u64,
+    longest: Option<usize>,
     error: Option<String>,
     generation: u64,
     offset: u64,
@@ -84,6 +85,7 @@ impl LargeFile {
             start: 0,
             end: 0,
             size: 0,
+            longest: None,
             error: None,
             generation: 0,
             offset: 0,
@@ -113,13 +115,25 @@ impl LargeFile {
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
+        if let Some(error) = &self.error {
+            return vec![(
+                "Read error".into(),
+                format!("Byte {} · {error}", self.offset),
+            )];
+        }
+        let Some(longest) = self.longest else {
+            return vec![("Page".into(), "Loading".into())];
+        };
         vec![
-            ("Path".into(), self.path.display().to_string()),
-            ("Size".into(), format!("{} bytes", self.size)),
             (
-                "Type".into(),
-                self.error.clone().unwrap_or_else(|| "UTF-8 text".into()),
+                "Loaded bytes".into(),
+                format!("{}..{} of {}", self.start, self.end, self.size),
             ),
+            (
+                "Encoding evidence".into(),
+                "Valid UTF-8 in loaded page".into(),
+            ),
+            ("Longest page line".into(), format!("{longest} characters")),
         ]
     }
     fn load(&mut self, offset: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -143,6 +157,13 @@ impl LargeFile {
                         this.start = page.start;
                         this.end = page.end;
                         this.size = page.size;
+                        this.longest = Some(
+                            page.text
+                                .lines()
+                                .map(|line| line.chars().count())
+                                .max()
+                                .unwrap_or(0),
+                        );
                         this.text = page.text;
                         this.error = None;
                         let text = this.text.clone();

@@ -301,6 +301,7 @@ pub struct Files {
     /// summary, fingerprint-guarded like [`Self::selectable_cache`] (purely
     /// derived from entry/placeholder flags and dot-prefixed names; folder
     /// sizes and item-count badges never change them).
+    kind_counts: RefCell<Option<((usize, usize), String)>>,
     entry_counts: std::cell::RefCell<((usize, usize), (usize, usize))>,
 }
 
@@ -492,6 +493,7 @@ impl Files {
             nav_clock: 0,
             marquee: None,
             selectable_cache: std::cell::RefCell::new(None),
+            kind_counts: Default::default(),
             entry_counts: std::cell::RefCell::new(((usize::MAX, 0), (0, 0))),
         };
         // A directory tab opened from the tree (or a session-restored tab
@@ -699,6 +701,36 @@ impl Files {
     pub fn shows_hidden(&self) -> bool {
         self.hidden
     }
+    pub(crate) fn git_label(&self, path: &Path) -> Option<String> {
+        self.git_badges.get(path).map(|badge| format!("{badge:?}"))
+    }
+
+    pub(crate) fn visible_kinds(&self) -> String {
+        let key = self.rows_fingerprint();
+        if let Some((old, label)) = &*self.kind_counts.borrow()
+            && *old == key
+        {
+            return label.clone();
+        }
+        let mut counts = std::collections::BTreeMap::new();
+        for row in self.rows.iter().filter(|r| listing::is_entry(r)) {
+            *counts.entry(row.kind.as_str()).or_insert(0usize) += 1;
+        }
+        let mut kinds = counts.into_iter().collect::<Vec<_>>();
+        kinds.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        let mut labels = kinds
+            .iter()
+            .take(12)
+            .map(|(k, n)| format!("{k} × {n}"))
+            .collect::<Vec<_>>();
+        if kinds.len() > 12 {
+            labels.push(format!("{} other kinds", kinds.len() - 12));
+        }
+        let label = labels.join(", ");
+        *self.kind_counts.borrow_mut() = Some((key, label.clone()));
+        label
+    }
+
     /// Live footer counts for the active directory: total visible items and
     /// visible dot-prefixed hidden entries. Derived from the current rows
     /// with zero extra filesystem reads; cached per listing generation

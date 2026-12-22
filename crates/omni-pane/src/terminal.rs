@@ -29,6 +29,7 @@ pub struct Terminal {
     title: String,
     busy: bool,
     exit: Option<String>,
+    started: std::time::Instant,
     bounds: Bounds<Pixels>,
     cell: Size<Pixels>,
     size: GridSize,
@@ -60,6 +61,7 @@ impl Terminal {
             title: String::new(),
             busy: false,
             exit: None,
+            started: std::time::Instant::now(),
             bounds: Bounds::default(),
             cell: size(px(8.), px(18.)),
             size: GridSize(WindowSize {
@@ -87,7 +89,7 @@ impl Terminal {
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
-        vec![
+        let mut rows = vec![
             ("Shell".into(), self.shell.clone()),
             ("Directory".into(), self.cwd.display().to_string()),
             (
@@ -100,7 +102,18 @@ impl Terminal {
                     .clone()
                     .unwrap_or_else(|| if self.busy() { "Running" } else { "Ready" }.into()),
             ),
-        ]
+        ];
+        if self.exit.is_none()
+            && let Some(session) = &self.session
+        {
+            let secs = self.started.elapsed().as_secs();
+            rows.push((
+                "Session age".into(),
+                format!("{}m {}s", secs / 60, secs % 60),
+            ));
+            rows.push(("Shell PID".into(), session.pid().to_string()));
+        }
+        rows
     }
 
     pub fn cwd(&self) -> PathBuf {
@@ -123,6 +136,7 @@ impl Terminal {
         self.busy = false;
         self.scroll = 0.;
         self.exit = None;
+        self.started = std::time::Instant::now();
         self.pending_seed = None;
         self.prompt_seen = false;
         let (session, rx) = match Session::start(&self.cwd, &self.shell, self.size) {

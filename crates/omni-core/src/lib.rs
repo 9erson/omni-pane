@@ -38,6 +38,7 @@ pub mod secondary_click;
 pub mod selection_model;
 pub mod settings;
 pub mod sheet_edit;
+pub mod source_info;
 pub mod store;
 pub mod tab_close_slot;
 pub mod tab_footer;

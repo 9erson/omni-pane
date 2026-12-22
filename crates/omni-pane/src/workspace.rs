@@ -136,6 +136,8 @@ impl Workspace {
             command_mru: Default::default(),
             toasts: Default::default(),
             inline_rename: None,
+            inspector_kind: Default::default(),
+            source_info: Default::default(),
             inspector_sections: Default::default(),
             inspected: None,
             inspected_multi: None,

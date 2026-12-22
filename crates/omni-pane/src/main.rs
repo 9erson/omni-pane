@@ -168,6 +168,8 @@ struct Workspace {
     inline_rename: Option<InlineRename>,
     /// Per-window Inspector section collapse state (Preview, Transforms,
     /// Metadata). Defaults expanded; runtime-only, never persisted.
+    inspector_kind: inspector::DetectedKind,
+    source_info: omni_core::source_info::SourceInfo,
     inspector_sections: inspector::InspectorSections,
     /// Ephemeral Get Info inspected-path override (#309): populated by
     /// ⌘I / the Explorer menu's Get Info so the Inspector's metadata binds

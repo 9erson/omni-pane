@@ -25,7 +25,7 @@ pub(crate) enum BrowserCommand {
 }
 
 enum Message {
-    Url(String),
+    Url(String, bool),
     Title(String),
     NewTab(String),
     Download(String),
@@ -42,6 +42,7 @@ pub struct Browser {
     probe_tx: smol::channel::Sender<Message>,
     nav: BrowserTabNav,
     title: String,
+    loading: bool,
     error: Option<String>,
     download: Option<String>,
 }
@@ -81,7 +82,11 @@ impl Browser {
             while let Ok(event) = rx.recv().await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     match event {
-                        Message::Url(url) => {
+                        Message::Url(url, loading) => {
+                            this.loading = loading;
+                            if loading {
+                                this.title.clear();
+                            }
                             let display = match this.nav.page_loaded(url.clone()) {
                                 PageLoadOutcome::PreservedSearch => this.nav.display_url(),
                                 PageLoadOutcome::Synced => url.clone(),
@@ -141,8 +146,11 @@ impl Browser {
                 };
                 let _ = completed_tx.try_send(Message::Download(format!("{status}: {url}")));
             })
-            .with_on_page_load_handler(move |_, url| {
-                let _ = nav.try_send(Message::Url(url));
+            .with_on_page_load_handler(move |event, url| {
+                let _ = nav.try_send(Message::Url(
+                    url,
+                    matches!(event, wry::PageLoadEvent::Started),
+                ));
             })
             .with_document_title_changed_handler(move |title| {
                 let _ = title_tx.try_send(Message::Title(title));
@@ -166,6 +174,7 @@ impl Browser {
             probe_tx: tx.clone(),
             nav: BrowserTabNav::new(),
             title: String::new(),
+            loading: false,
             error,
             download: None,
         };
@@ -287,7 +296,30 @@ impl Browser {
         }
     }
     pub fn metadata(&self) -> Vec<(String, String)> {
-        vec![("URL".into(), self.nav.persisted_url())]
+        let url = self.nav.persisted_url();
+        let mut rows = vec![("URL".into(), url.clone())];
+        if !self.title.is_empty() {
+            rows.push(("Page title".into(), self.title.clone()));
+        }
+        if let Ok(parsed) = url::Url::parse(&url)
+            && matches!(parsed.scheme(), "http" | "https")
+        {
+            rows.push(("Origin".into(), parsed.origin().ascii_serialization()));
+        }
+        rows.push((
+            "Load state".into(),
+            if self.web.is_none() {
+                "Unavailable"
+            } else if self.loading {
+                "Loading"
+            } else if url.is_empty() {
+                "Idle"
+            } else {
+                "Finished"
+            }
+            .into(),
+        ));
+        rows
     }
     pub fn url(&self) -> String {
         self.nav.persisted_url()
