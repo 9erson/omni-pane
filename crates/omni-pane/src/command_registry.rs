@@ -34,6 +34,8 @@ pub(crate) const KEY_CTX_FILES_NON_INPUT: &str = "Files && !Input";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CommandScope {
     Always,
+    Directory,
+    Terminal,
     Editor,
     /// JSON rewrite/validate verbs: accept JSON-sniffing scratchpads.
     JsonEditor,
@@ -121,6 +123,31 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Editor,
     ),
     spec("Save As", Command::SaveAs, CommandScope::Editor),
+    spec(
+        "Export Folder Listing as CSV…",
+        Command::FolderManifest(false),
+        CommandScope::Directory,
+    ),
+    spec(
+        "Export Folder Listing as JSON…",
+        Command::FolderManifest(true),
+        CommandScope::Directory,
+    ),
+    spec(
+        "Export Terminal Selection as Text…",
+        Command::TerminalExport(false),
+        CommandScope::Terminal,
+    ),
+    spec(
+        "Export Terminal Selection as Markdown…",
+        Command::TerminalExport(true),
+        CommandScope::Terminal,
+    ),
+    spec(
+        "Print Page or Save as PDF…",
+        bnav(BrowserCommand::Print),
+        CommandScope::Browser,
+    ),
     spec("New Terminal", Command::Terminal, CommandScope::Always),
     spec("New Browser", Command::Browser, CommandScope::Always),
     spec(
@@ -892,6 +919,8 @@ pub(crate) fn scope_applies(
     );
     match scope {
         CommandScope::Always => true,
+        CommandScope::Directory => matches!(tab.map(|t| &t.resource), Some(Resource::Directory(_))),
+        CommandScope::Terminal => matches!(tab.map(|t| &t.resource), Some(Resource::Terminal(_))),
         CommandScope::Editor => is_editor,
         CommandScope::JsonEditor => {
             let json = omni_core::languages::language_by_id("json").map(|l| l.id);

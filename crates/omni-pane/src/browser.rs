@@ -22,6 +22,7 @@ pub(crate) enum BrowserCommand {
     Forward,
     Reload,
     FocusAddressBar,
+    Print,
 }
 
 enum Message {
@@ -334,6 +335,13 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         match cmd {
+            BrowserCommand::Print => {
+                if let Some(web) = &self.web
+                    && let Err(e) = web.read(cx).raw().print()
+                {
+                    self.error = Some(format!("Print failed — {e}"));
+                }
+            }
             BrowserCommand::Back => self.run_script("history.back()", cx),
             BrowserCommand::Forward => self.run_script("history.forward()", cx),
             BrowserCommand::Reload => self.run_script("location.reload()", cx),

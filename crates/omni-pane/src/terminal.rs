@@ -116,6 +116,15 @@ impl Terminal {
         rows
     }
 
+    pub(super) fn selected_output(&self) -> Option<String> {
+        self.session
+            .as_ref()?
+            .grid
+            .lock()
+            .selection_to_string()
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn cwd(&self) -> PathBuf {
         self.cwd.clone()
     }

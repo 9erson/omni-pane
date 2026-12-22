@@ -281,3 +281,47 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+/// Export exactly the displayed entries. Avoid following links or persisting absolute paths.
+pub fn manifest(paths: &[std::path::PathBuf], json: bool) -> Result<Vec<u8>> {
+    let mut entries = Vec::new();
+    let mut rows = vec![vec![
+        "Name".to_string(),
+        "Kind".to_string(),
+        "Bytes".to_string(),
+    ]];
+    for path in paths {
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .context("A filename cannot be represented as UTF-8")?;
+        let meta = path.symlink_metadata()?;
+        let kind = if meta.is_symlink() {
+            "Link"
+        } else if meta.is_dir() {
+            "Folder"
+        } else {
+            "File"
+        };
+        let bytes = meta.is_file().then_some(meta.len());
+        if json {
+            entries.push(serde_json::json!({"name":name,"kind":kind,"bytes":bytes}));
+        } else {
+            let name = if name.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                format!("'{name}")
+            } else {
+                name.to_owned()
+            };
+            rows.push(vec![
+                name,
+                kind.to_owned(),
+                bytes.map(|b| b.to_string()).unwrap_or_default(),
+            ]);
+        }
+    }
+    if json {
+        Ok(serde_json::to_vec_pretty(&entries)?)
+    } else {
+        Ok(crate::csv::serialize_delimited(&rows, ',').into_bytes())
+    }
+}

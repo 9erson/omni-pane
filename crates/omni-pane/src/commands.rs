@@ -145,6 +145,8 @@ pub(super) enum Command {
     File(usize),
     MoveTab,
     MoveTo(Id),
+    FolderManifest(bool),
+    TerminalExport(bool),
     ReadingView,
     CompareSaved,
     CloseReading,
@@ -162,6 +164,38 @@ pub(super) enum Command {
 }
 
 impl Workspace {
+    fn export_snapshot(
+        &self,
+        directory: PathBuf,
+        suggested: &str,
+        convert: impl FnOnce() -> anyhow::Result<Vec<u8>> + Send + 'static,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = cx.prompt_for_new_path(&directory, Some(suggested));
+        cx.spawn_in(w, async move |weak, cx| {
+            let Ok(Ok(Some(path))) = answer.await else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    convert()
+                        .and_then(|bytes| omni_core::export::write_copy(&path, &bytes))
+                        .map(|_| path)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let message = match result {
+                    Ok(path) => format!("Exported {}", path.display()),
+                    Err(e) => format!("Export failed — {e:#}"),
+                };
+                this.report_toast(message, cx);
+            });
+        })
+        .detach();
+    }
+
     /// Rewrite a JSON buffer through `transform`, reporting the outcome on the
     /// transient message surface. A parse failure leaves the buffer untouched.
     fn rewrite_json(
@@ -629,6 +663,51 @@ impl Workspace {
             // workspace persist its layout through its on_app_quit callback.
             Command::Quit => cx.quit(),
             Command::SaveAs => self.save(self.state.current(), true, false, w, cx),
+            Command::FolderManifest(json) => {
+                let Some(files) = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_directory())
+                else {
+                    return;
+                };
+                let files = files.read(cx);
+                let Some(dir) = files.directory() else { return };
+                let paths = files.selectable_snapshot();
+                self.export_snapshot(
+                    dir,
+                    if json { "listing.json" } else { "listing.csv" },
+                    move || omni_core::export::manifest(&paths, json),
+                    w,
+                    cx,
+                );
+            }
+            Command::TerminalExport(markdown) => {
+                let Some(view) = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_terminal())
+                else {
+                    return;
+                };
+                let Some(text) = view.read(cx).selected_output() else {
+                    self.report_toast("Select terminal output first", cx);
+                    return;
+                };
+                self.export_snapshot(
+                    view.read(cx).cwd(),
+                    if markdown { "output.md" } else { "output.txt" },
+                    move || {
+                        if markdown {
+                            omni_core::export::Export::Markdown.convert("text", &text)
+                        } else {
+                            Ok(text.into_bytes())
+                        }
+                    },
+                    w,
+                    cx,
+                );
+            }
             Command::ReadingView | Command::CompareSaved => {
                 self.show_reading(cmd == Command::CompareSaved, w, cx)
             }
@@ -674,29 +753,13 @@ impl Workspace {
                     .and_then(|p| p.parent())
                     .map(|p| p.to_owned())
                     .unwrap_or_else(crate::home);
-                let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
-                cx.spawn_in(w, async move |weak, cx| {
-                    let Ok(Ok(Some(path))) = answer.await else {
-                        return;
-                    };
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            target
-                                .convert(&ext, &snapshot)
-                                .and_then(|bytes| omni_core::export::write_copy(&path, &bytes))
-                                .map(|_| path)
-                        })
-                        .await;
-                    let _ = weak.update(cx, |this, cx| {
-                        let message = match result {
-                            Ok(path) => format!("Exported {}", path.display()),
-                            Err(e) => format!("Export failed — {e:#}"),
-                        };
-                        this.report_toast(message, cx);
-                    });
-                })
-                .detach();
+                self.export_snapshot(
+                    directory,
+                    &suggested,
+                    move || target.convert(&ext, &snapshot),
+                    w,
+                    cx,
+                );
             }
             Command::NewTab => {
                 let resource = self.scratch();

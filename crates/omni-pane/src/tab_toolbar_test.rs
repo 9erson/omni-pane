@@ -517,3 +517,46 @@ fn json_toolbar_actions_dispatch_through_unified_runner(cx: &mut TestAppContext)
     });
     assert_eq!(count, 1, "ShowJsonTree reactivates instead of duplicating");
 }
+
+#[gpui::test]
+fn snapshot_refresh_and_compare_leave_draft_and_original_alone(cx: &mut TestAppContext) {
+    let (window, path, workspace) =
+        workspace_window(cx, "snapshot.jsonl", |p| std::fs::write(p, "{}\n").unwrap());
+    let tab = cx.update(|cx| workspace.read(cx).state.current());
+    for command in [
+        Command::ReadingView,
+        Command::CompareSaved,
+        Command::ReadingView,
+    ] {
+        run(cx, &window, &workspace, command);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.state.current(), tab);
+            assert!(ws.readings.contains_key(&tab));
+            assert!(!ws.dirty(tab, cx));
+        });
+    }
+    run(cx, &window, &workspace, Command::CloseReading);
+    cx.update(|cx| assert!(workspace.read(cx).readings.is_empty()));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "{}\n");
+}
+
+#[gpui::test]
+fn json_rewrite_protects_duplicate_keys(cx: &mut TestAppContext) {
+    let original = r#"{"x":1, "x":2}"#;
+    let (window, _, workspace) = workspace_window(cx, "duplicate.json", |p| {
+        std::fs::write(p, original).unwrap()
+    });
+    for command in [Command::MinifyJson, Command::FormatJson] {
+        run(cx, &window, &workspace, command);
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            let omni_core::Resource::Editor(doc) = ws.state.tabs()[&ws.state.current()].resource
+            else {
+                panic!()
+            };
+            assert_eq!(ws.editor_text(doc).as_deref(), Some(original));
+        });
+    }
+}

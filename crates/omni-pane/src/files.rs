@@ -759,7 +759,7 @@ impl Files {
     /// Rebuilt lazily per rows generation; shared across the selection
     /// retention, the copy/file-target resolvers and the footer summary so
     /// per-frame callers never re-snapshot the full listing.
-    fn selectable_snapshot(&self) -> std::sync::Arc<Vec<PathBuf>> {
+    pub(crate) fn selectable_snapshot(&self) -> std::sync::Arc<Vec<PathBuf>> {
         let fingerprint = self.rows_fingerprint();
         if let Some((cached_fp, snapshot)) = self.selectable_cache.borrow().as_ref()
             && *cached_fp == fingerprint
