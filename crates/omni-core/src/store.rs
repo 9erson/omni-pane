@@ -7,6 +7,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub struct Store {
@@ -14,44 +15,103 @@ pub struct Store {
     fallback: Option<PathBuf>,
 }
 
+/// Whether any document carries non-empty recovery drafts — unsaved text a
+/// failed DB UPDATE would lose. The second tuple element is the saved
+/// baseline and never counts as content.
+fn has_recovery_content(session: &Session) -> bool {
+    session.docs.values().any(|d| {
+        d.recovery
+            .as_ref()
+            .is_some_and(|(text, _)| !text.is_empty())
+    })
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let memory = path == Path::new(":memory:");
         let fallback = (!memory).then(|| path.with_extension("recovery"));
-        let opened = (|| -> Result<Connection> {
-            #[cfg(unix)]
-            if !memory {
-                use std::os::unix::fs::OpenOptionsExt;
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .mode(0o600)
-                    .open(path)?;
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-            }
-            let db = Connection::open(path)?;
-            db.execute_batch(
-                "CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY, session TEXT NOT NULL)",
-            )?;
-            Ok(db)
-        })();
-        match opened {
+        match Self::open_connection(path, memory) {
             Ok(db) => Ok(Self {
                 db: Some(db),
                 fallback,
             }),
-            Err(e) if fallback.as_ref().is_some_and(|p| p.is_dir()) => {
-                observability::error(
-                    "omni_core::store",
-                    "open_db_fallback",
-                    format!("Cannot open session database: {e}"),
-                    None,
-                );
-                Ok(Self { db: None, fallback })
+            Err(e) if memory => Err(e),
+            Err(first) => {
+                // A hard database failure must not silently disable recovery
+                // persistence. Quarantine the unreadable file (rename, never
+                // delete) and retry once; if the retry also fails, degrade to
+                // an in-memory database while keeping the file recovery
+                // fallback so unsaved drafts still survive to the next launch.
+                Self::quarantine(path);
+                match Self::open_connection(path, false) {
+                    Ok(db) => Ok(Self {
+                        db: Some(db),
+                        fallback,
+                    }),
+                    Err(_) => {
+                        observability::warn(
+                            "omni_core::store",
+                            "db_degraded_recovery_only",
+                            format!(
+                                "Session database unusable ({first}); sessions continue in memory and recovery drafts persist via {}",
+                                fallback
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default()
+                            ),
+                            None,
+                        );
+                        let db = Connection::open_in_memory()?;
+                        db.execute_batch(
+                            "CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY, session TEXT NOT NULL)",
+                        )?;
+                        Ok(Self {
+                            db: Some(db),
+                            fallback,
+                        })
+                    }
+                }
             }
-            Err(e) => Err(e),
         }
+    }
+
+    fn open_connection(path: &Path, memory: bool) -> Result<Connection> {
+        #[cfg(unix)]
+        if !memory {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .open(path)?;
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        let db = Connection::open(path)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY, session TEXT NOT NULL)",
+        )?;
+        Ok(db)
+    }
+
+    /// Move an unusable database file aside — rename, never delete — so a
+    /// fresh one can be created: `session.sqlite3` becomes
+    /// `session.sqlite3.corrupt-<unixtime>`. A failed rename is left in
+    /// place for the retry to report.
+    fn quarantine(path: &Path) {
+        if !path.exists() {
+            return;
+        }
+        let unixtime = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let Some(name) = path.file_name() else {
+            return;
+        };
+        let quarantined =
+            path.with_file_name(format!("{}.corrupt-{unixtime}", name.to_string_lossy()));
+        let _ = fs::rename(path, quarantined);
     }
 
     fn fallback_path(&self, id: i64) -> Option<PathBuf> {
@@ -136,18 +196,33 @@ impl Store {
                     else {
                         continue;
                     };
-                    if path.extension().and_then(|s| s.to_str()) != Some("json")
-                        || result.contains_key(&id)
-                    {
+                    if path.extension().and_then(|s| s.to_str()) != Some("json") {
                         continue;
                     }
-                    if let Ok(data) = fs::read(&path) {
-                        if let Ok((1, session)) = serde_json::from_slice::<(u32, Session)>(&data) {
-                            if session.validate().is_ok() {
-                                result.insert(id, session);
-                            }
-                        }
+                    let fallback = fs::read(&path)
+                        .ok()
+                        .and_then(|data| serde_json::from_slice::<(u32, Session)>(&data).ok())
+                        .filter(|(version, _)| *version == 1)
+                        .map(|(_, session)| session)
+                        .filter(|session| session.validate().is_ok());
+                    let Some(fallback) = fallback else {
+                        continue;
+                    };
+                    // Prefer the fallback record when the DB row carries no
+                    // recovery drafts but the fallback does: the fallback was
+                    // written just before the DB UPDATE that never landed, so
+                    // it is the only copy of that unsaved content. Recovery
+                    // records carry no timestamps, so when BOTH sides hold
+                    // non-empty drafts their order cannot be determined and
+                    // the committed DB row stays authoritative (residual
+                    // rule); an empty or unparseable fallback never overwrites
+                    // a non-empty DB row either.
+                    if result.get(&id).is_some_and(|db| {
+                        has_recovery_content(db) || !has_recovery_content(&fallback)
+                    }) {
+                        continue;
                     }
+                    result.insert(id, fallback);
                 }
             }
         }
@@ -239,4 +314,210 @@ pub fn save_text(path: &Path, expected: Option<&str>, text: &str) -> Result<()> 
     })();
     let _ = fs::remove_file(temp);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            // The counter keeps parallel tests off each other's directories
+            // even when the clock's nanoseconds coincide.
+            static DIRS: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "omni-store-test-{}-{}-{}",
+                std::process::id(),
+                DIRS.fetch_add(1, Ordering::Relaxed),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The default session with one non-empty unsaved draft on its scratch
+    /// document (doc 3 in the default layout).
+    fn drafted(text: &str) -> Session {
+        let mut session = Session::default();
+        session.set_doc_recovery(3, Some((text.to_string(), String::new())));
+        session
+    }
+
+    /// The draft text of the first recovered document, if any.
+    fn draft_of(session: &Session) -> Option<&str> {
+        session
+            .docs
+            .values()
+            .find_map(|d| d.recovery.as_ref().map(|(text, _)| text.as_str()))
+    }
+
+    #[test]
+    fn save_load_roundtrip_keeps_recovery_drafts() {
+        let tmp = TempDir::new();
+        let store = Store::open(&tmp.path().join("session.sqlite3")).unwrap();
+        let mut session = drafted("unsaved draft");
+        let id = store.insert(&session).unwrap();
+        session.set_doc_recovery(3, Some(("edited draft".into(), String::new())));
+        store.save(id, &session).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, id);
+        assert_eq!(draft_of(&loaded[0].1), Some("edited draft"));
+    }
+
+    #[test]
+    fn fallback_wins_when_db_row_lacks_recovery_drafts() {
+        let tmp = TempDir::new();
+        let db_path = tmp.path().join("session.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+        let id = store.insert(&Session::default()).unwrap();
+        // Saving the drafts writes the fallback file and then updates the DB
+        // row; a failure or crash between the two leaves the committed row
+        // draft-less while the newer fallback file holds the drafts.
+        store.save(id, &drafted("newest draft")).unwrap();
+        // Rewind the committed row to that draft-less state by hand, keeping
+        // the newer fallback file in place.
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute(
+            "UPDATE windows SET session=?2 WHERE id=?1",
+            (id, serde_json::to_string(&Session::default()).unwrap()),
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(draft_of(&loaded[0].1), Some("newest draft"));
+    }
+
+    #[test]
+    fn db_row_wins_when_both_records_hold_drafts() {
+        let tmp = TempDir::new();
+        let db_path = tmp.path().join("session.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+        let id = store.insert(&Session::default()).unwrap();
+        store.save(id, &drafted("older draft")).unwrap();
+        store.save(id, &drafted("newer draft")).unwrap();
+        // Rewind the committed row to the previous drafts, as a failed later
+        // UPDATE would leave it. Without timestamps the order of two
+        // draft-bearing records is unknowable, so the committed DB row stays
+        // authoritative.
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute(
+            "UPDATE windows SET session=?2 WHERE id=?1",
+            (id, serde_json::to_string(&drafted("older draft")).unwrap()),
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(draft_of(&loaded[0].1), Some("older draft"));
+    }
+
+    #[test]
+    fn corrupt_db_row_skipped_without_dropping_other_rows() {
+        let tmp = TempDir::new();
+        let db_path = tmp.path().join("session.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+        let first = store.insert(&Session::default()).unwrap();
+        let second = store.insert(&drafted("second window")).unwrap();
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute("UPDATE windows SET session='not json' WHERE id=?1", [first])
+            .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, second);
+        assert_eq!(draft_of(&loaded[0].1), Some("second window"));
+    }
+
+    #[test]
+    fn corrupt_fallback_file_ignored_when_db_row_is_good() {
+        let tmp = TempDir::new();
+        let store = Store::open(&tmp.path().join("session.sqlite3")).unwrap();
+        let id = store.insert(&Session::default()).unwrap();
+        store.save(id, &drafted("from the db")).unwrap();
+        let fallback = tmp
+            .path()
+            .join("session.recovery")
+            .join(format!("{id}.json"));
+        fs::write(&fallback, b"not a recovery record").unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(draft_of(&loaded[0].1), Some("from the db"));
+    }
+
+    #[test]
+    fn corrupt_fallback_file_ignored_when_it_is_the_only_record() {
+        let tmp = TempDir::new();
+        let store = Store::open(&tmp.path().join("session.sqlite3")).unwrap();
+        let dir = tmp.path().join("session.recovery");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("7.json"), b"not a recovery record").unwrap();
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn corrupt_db_file_is_quarantined_and_store_recovers() {
+        let tmp = TempDir::new();
+        let db_path = tmp.path().join("session.sqlite3");
+        fs::write(&db_path, b"definitely not a sqlite database").unwrap();
+        // Opening must quarantine the unreadable file and succeed with a
+        // fresh database, never fail hard or delete data.
+        let store = Store::open(&db_path).unwrap();
+        let quarantined = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .starts_with("session.sqlite3.corrupt-")
+                })
+            })
+            .expect("quarantined copy of the corrupt database");
+        assert_eq!(
+            fs::read(&quarantined).unwrap(),
+            b"definitely not a sqlite database"
+        );
+        // The fresh store works and the recovery fallback still writes.
+        let session = drafted("kept draft");
+        let id = store.insert(&session).unwrap();
+        store.save(id, &session).unwrap();
+        assert!(
+            tmp.path()
+                .join("session.recovery")
+                .join(format!("{id}.json"))
+                .exists()
+        );
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(draft_of(&loaded[0].1), Some("kept draft"));
+    }
+
+    #[test]
+    fn open_degrades_to_in_memory_db_with_recovery_fallback_when_path_is_unusable() {
+        let tmp = TempDir::new();
+        // A regular file where the database's parent directory should be:
+        // both open attempts fail, and opening the store must still succeed
+        // with sessions continuing in memory.
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, b"x").unwrap();
+        let db_path = blocker.join("nested").join("session.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+        let id = store.insert(&Session::default()).unwrap();
+        store.save(id, &Session::default()).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, id);
+    }
 }
