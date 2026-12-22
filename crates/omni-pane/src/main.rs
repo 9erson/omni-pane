@@ -13,6 +13,8 @@ mod editor_apply_test;
 #[cfg(test)]
 mod editor_token_test;
 #[cfg(test)]
+mod editor_watch_test;
+#[cfg(test)]
 mod explorer_focus_test;
 #[cfg(test)]
 mod favorites_expansion_test;
