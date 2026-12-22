@@ -628,6 +628,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::Export(omni_core::export::Export::BinaryPlist),
         CommandScope::Editor,
     ),
+    spec(
+        "Validate Against Local JSON Schema…",
+        Command::CheckSchema,
+        CommandScope::JsonEditor,
+    ),
     spec("Format JSON", Command::FormatJson, CommandScope::JsonEditor),
     spec("Minify JSON", Command::MinifyJson, CommandScope::JsonEditor),
     spec(

@@ -229,3 +229,39 @@ mod tests {
         assert!(compare("a\n", "b\n").contains("+b"));
     }
 }
+
+/// The schema is chosen explicitly and jsonschema is built without HTTP or filesystem resolvers.
+pub fn validate_schema(text: &str, schema_text: &str) -> Result<String> {
+    let instance: Value =
+        serde_json::from_str(text).map_err(|e| anyhow::anyhow!("JSON syntax error — {e}"))?;
+    let schema: Value = serde_json::from_str(schema_text)
+        .map_err(|e| anyhow::anyhow!("Schema syntax error — {e}"))?;
+    let validator = jsonschema::validator_for(&schema)
+        .map_err(|e| anyhow::anyhow!("Invalid or unresolved schema — {e}"))?;
+    let mut errors = validator.iter_errors(&instance);
+    if let Some(error) = errors.next() {
+        let path = error.instance_path().to_string();
+        let field = if path.is_empty() { "Root" } else { &path };
+        return Ok(format!(
+            "Schema mismatch at {field} · rule {}",
+            error.schema_path()
+        ));
+    }
+    Ok("Matches the selected JSON schema".into())
+}
+
+#[test]
+fn schema_validation_is_local_and_reports_paths() {
+    let schema = r#"{"type":"object","properties":{"n":{"type":"number"}}}"#;
+    assert!(
+        validate_schema(r#"{"n":3}"#, schema)
+            .unwrap()
+            .starts_with("Matches")
+    );
+    assert!(
+        validate_schema(r#"{"n":false}"#, schema)
+            .unwrap()
+            .contains("/n")
+    );
+    assert!(validate_schema("{}", r#"{"$ref":"https://example.invalid/schema"}"#).is_err());
+}

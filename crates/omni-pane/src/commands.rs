@@ -153,6 +153,7 @@ pub(super) enum Command {
     FormatJson,
     MinifyJson,
     ValidateJson,
+    CheckSchema,
     ShowJsonTree,
     EditMarkdownSource,
     PreviewMarkdown,
@@ -1362,6 +1363,56 @@ impl Workspace {
                     if let Ok(Ok(Some(paths))) = response.await {
                         let _ = weak.update_in(cx, |this, w, cx| this.open_paths(paths, w, cx));
                     }
+                })
+                .detach();
+            }
+            Command::CheckSchema => {
+                let tab = self.state.current();
+                let Some(active) = self.state.tab(tab) else {
+                    return;
+                };
+                let Resource::Editor(doc) = active.resource else {
+                    return;
+                };
+                let Some(buffer) = self.buffers.get(doc) else {
+                    return;
+                };
+                let (language, _) = self.json_gate_languages(doc);
+                if language != "json" {
+                    return;
+                }
+                let revision = buffer.revision();
+                let text = buffer.text().to_owned();
+                let answer = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Choose JSON Schema".into()),
+                });
+                cx.spawn_in(w, async move |weak, cx| {
+                    let Ok(Ok(Some(paths))) = answer.await else {
+                        return;
+                    };
+                    let Some(schema) = paths.into_iter().next() else {
+                        return;
+                    };
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let schema_text = omni_core::read_text(&schema)?;
+                            omni_core::reading::validate_schema(&text, &schema_text)
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.state.current() == tab
+                            && this
+                                .buffers
+                                .get(doc)
+                                .is_some_and(|b| b.revision() == revision)
+                        {
+                            this.report_toast(result.unwrap_or_else(|e| e.to_string()), cx);
+                        }
+                    });
                 })
                 .detach();
             }

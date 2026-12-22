@@ -514,6 +514,7 @@ pub(crate) fn inspector_transforms(
                         | Command::ConvertTimestamp
                         | Command::FormatJson
                         | Command::MinifyJson
+                        | Command::CheckSchema
                         | Command::ValidateJson
                 )
                 || matches!(
@@ -610,7 +611,12 @@ mod tests {
                     "Export JSON as TOML…"
                 ],
                 &TEXT_TRANSFORMS[9..],
-                &["Format JSON", "Minify JSON", "Validate JSON"]
+                &[
+                    "Validate Against Local JSON Schema…",
+                    "Format JSON",
+                    "Minify JSON",
+                    "Validate JSON"
+                ]
             ]
             .concat()
         );
@@ -628,7 +634,7 @@ mod tests {
         assert!(labels.contains(&"Format JSON"));
         assert!(labels.contains(&"Minify JSON"));
         assert!(labels.contains(&"Validate JSON"));
-        assert_eq!(labels.len(), TEXT_TRANSFORMS.len() + 8);
+        assert_eq!(labels.len(), TEXT_TRANSFORMS.len() + 9);
     }
 
     #[test]
