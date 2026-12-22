@@ -1124,15 +1124,16 @@ impl Workspace {
             Resource::Editor(doc)
         } else if path.is_dir() {
             Resource::Directory(path)
-        } else if recovery.is_none() && omni_core::viewer::opens_in_pager(&path) {
-            Resource::File(path)
-        } else if let Some(kind) = omni_core::viewer::detect_kind(&path) {
-            Resource::Media {
-                path,
-                state: MediaState::for_kind(kind),
-            }
         } else {
-            Resource::Editor(self.state.create_document(path))
+            use omni_core::viewer::{FileRoute, file_route};
+            match file_route(&path) {
+                FileRoute::Paged => Resource::File(path),
+                FileRoute::Viewer(kind) => Resource::Media {
+                    path,
+                    state: MediaState::for_kind(kind),
+                },
+                FileRoute::Editor => Resource::Editor(self.state.create_document(path)),
+            }
         };
         let current = self.state.current();
         // The emptiness judgment (live buffer inspection) stays in the

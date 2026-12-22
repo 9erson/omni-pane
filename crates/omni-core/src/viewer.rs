@@ -735,10 +735,27 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     }
 }
 
-pub fn opens_in_pager(path: &Path) -> bool {
-    read_magic_head(path).ok().flatten().is_some_and(|head|{
-        crate::pager::is_container(&head) && !matches!(detect_kind_from_bytes(path,Some(&head)),Some(ViewerKind::Doc|ViewerKind::Sheet) if !matches!(spreadsheet_format_from_extension(path),Some("CSV"|"TSV")))
-    })
+/// Decide once from a bounded header, keeping OOXML out of the archive browser.
+pub enum FileRoute {
+    Paged,
+    Viewer(ViewerKind),
+    Editor,
+}
+pub fn file_route(path: &Path) -> FileRoute {
+    let Ok(head) = read_magic_head(path) else {
+        return FileRoute::Editor;
+    };
+    let kind = detect_kind_from_bytes(path, head.as_deref());
+    let package = matches!(kind, Some(ViewerKind::Doc | ViewerKind::Sheet))
+        && !matches!(spreadsheet_format_from_extension(path), Some("CSV" | "TSV"));
+    if !package
+        && head
+            .as_deref()
+            .is_some_and(|b| crate::pager::is_container(b) || b.starts_with(b"bplist00"))
+    {
+        return FileRoute::Paged;
+    }
+    kind.map_or(FileRoute::Editor, FileRoute::Viewer)
 }
 
 pub fn detect_kind(path: &Path) -> Option<ViewerKind> {

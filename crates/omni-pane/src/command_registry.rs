@@ -920,10 +920,9 @@ pub(crate) fn requires_loaded_view(command: &Command) -> bool {
                 s.scope,
                 CommandScope::Editor
                     | CommandScope::JsonEditor
-                    | CommandScope::JsonFile
                     | CommandScope::PythonEditor
                     | CommandScope::MarkdownSource
-                    | CommandScope::MarkdownPreview
+                    | CommandScope::Markdown
                     | CommandScope::Viewer(_)
             )
     })
