@@ -262,6 +262,17 @@ mod tests {
 pub(super) struct Run {
     pub command: Command,
 }
+
+/// A context-menu dispatch carrying the menu's explicit targets: the same
+/// [`Command`] runs through the identical unified path (gate, toast, MRU)
+/// as the shortcuts and palette, with the menu's own resolution riding the
+/// action instead of being re-derived from focus (#306/#321).
+#[derive(Clone, Debug, Deserialize, PartialEq, Action)]
+#[action(namespace = omni, no_json)]
+pub(super) struct RunExplicit {
+    pub command: Command,
+    pub targets: Vec<PathBuf>,
+}
 pub(super) enum Overlay {
     Palette {
         input: Entity<InputState>,
@@ -330,6 +341,28 @@ pub(super) fn install(cx: &mut App) {
                     && let Ok(workspace) = view.read(cx).view().clone().downcast::<Workspace>()
                 {
                     workspace.update(cx, |this, cx| this.run(command, w, cx));
+                }
+            });
+        });
+    });
+    // Menu-sourced dispatch lands in the same runner; the explicit targets
+    // ride the action payload so the deferred execution resolves exactly
+    // what the menu displayed.
+    cx.on_action(|action: &RunExplicit, cx| {
+        let Some(window) = cx.active_window() else {
+            cx.propagate();
+            return;
+        };
+        let command = action.command;
+        let targets = action.targets.clone();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, w, cx| {
+                if let Some(view) = w.root::<Root>().flatten()
+                    && let Ok(workspace) = view.read(cx).view().clone().downcast::<Workspace>()
+                {
+                    workspace.update(cx, |this, cx| {
+                        this.run_with_targets(command, Some(targets), w, cx)
+                    });
                 }
             });
         });
@@ -492,7 +525,28 @@ impl Workspace {
     pub(super) fn on_run(&mut self, action: &Run, w: &mut Window, cx: &mut Context<Self>) {
         self.run(action.command, w, cx);
     }
+    pub(super) fn on_run_explicit(
+        &mut self,
+        action: &RunExplicit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_with_targets(action.command, Some(action.targets.clone()), w, cx);
+    }
     pub(super) fn run(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
+        self.run_with_targets(cmd, None, w, cx)
+    }
+    /// The single command funnel. `explicit` carries a context menu's own
+    /// target resolution (`RunExplicit`): every arm still gates, formats,
+    /// reports and records MRU identically to the shortcut and palette
+    /// sources — only the target derivation is skipped (#306/#321).
+    pub(super) fn run_with_targets(
+        &mut self,
+        cmd: Command,
+        explicit: Option<Vec<PathBuf>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Zero-allocation MRU lookup against the static command registry.
         if let Some(name) = palette_label(&cmd) {
             self.command_mru.record(name);
@@ -815,13 +869,8 @@ impl Workspace {
             Command::DeleteFile => {
                 // If a directory tab's Files view holds focus, delete its selection;
                 // otherwise fall back to the sidebar explorer (palette path).
-                let target_files = self
-                    .views
-                    .get(&self.state.current())
-                    .and_then(|v| v.as_directory())
-                    .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
-                    .cloned()
-                    .or_else(|| self.state.explorer().then(|| self.explorer.clone()));
+                // The same resolution feeds the palette gate (#306).
+                let target_files = self.selection_files(w, cx);
                 let Some(files) = target_files.clone() else {
                     return;
                 };
@@ -859,14 +908,9 @@ impl Workspace {
             Command::Duplicate => {
                 // Mirrors DeleteFile: a focused directory tab's Files view
                 // owns the command; otherwise the visible sidebar Explorer's
-                // selection duplicates (#294).
-                let target_files = self
-                    .views
-                    .get(&self.state.current())
-                    .and_then(|v| v.as_directory())
-                    .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
-                    .cloned()
-                    .or_else(|| self.state.explorer().then(|| self.explorer.clone()));
+                // selection duplicates (#294). The same resolution feeds the
+                // palette gate (#306).
+                let target_files = self.selection_files(w, cx);
                 let Some(files) = target_files else {
                     return;
                 };
@@ -889,14 +933,9 @@ impl Workspace {
                 // owns the command; otherwise the visible sidebar Explorer's
                 // selection (#309). The Inspector opens if closed and the
                 // ephemeral inspected-path override binds its metadata to
-                // the selection without opening a tab.
-                let target_files = self
-                    .views
-                    .get(&self.state.current())
-                    .and_then(|v| v.as_directory())
-                    .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
-                    .cloned()
-                    .or_else(|| self.state.explorer().then(|| self.explorer.clone()));
+                // the selection without opening a tab. The same resolution
+                // feeds the palette gate (#306).
+                let target_files = self.selection_files(w, cx);
                 let Some(files) = target_files else {
                     return;
                 };
@@ -918,7 +957,9 @@ impl Workspace {
             }
             Command::CopyPath | Command::CopyPosixPath => {
                 let posix = cmd == Command::CopyPosixPath;
-                let targets = self.resolve_copy_targets(w, cx);
+                // An explicit menu dispatch resolves exactly what the menu
+                // displayed; every other source resolves from live focus.
+                let targets = explicit.unwrap_or_else(|| self.resolve_copy_targets(w, cx));
                 if targets.is_empty() {
                     return;
                 }
@@ -940,7 +981,7 @@ impl Workspace {
             }
             Command::CopyName => {
                 // #307: same target resolution as Copy Path, names only.
-                let targets = self.resolve_copy_targets(w, cx);
+                let targets = explicit.unwrap_or_else(|| self.resolve_copy_targets(w, cx));
                 let Some(text) = omni_core::copy_name::format_names(&targets) else {
                     return;
                 };
@@ -952,8 +993,13 @@ impl Workspace {
                 // #322: reveal the resolved targets in Finder with items
                 // highlighted (one window for multi-selections). At least
                 // one existing target must resolve; failure reports a
-                // transient toast, never silent.
-                let targets = self.resolve_file_targets(w, cx);
+                // transient toast, never silent. An explicit menu dispatch
+                // hands over the menu's own targets, probed once like
+                // resolver output.
+                let targets = match explicit {
+                    Some(paths) => crate::file_target::probe_paths(&paths),
+                    None => self.resolve_file_targets(w, cx),
+                };
                 if !crate::file_target::file_or_folder_target_applies(&targets) {
                     return;
                 }
@@ -1616,8 +1662,13 @@ impl Workspace {
                 _ => None,
             })
             .unwrap_or_default();
-        let explorer_selection =
-            self.state.explorer() && self.explorer.read(cx).selected().is_some();
+        // The ExplorerSelection gate resolves exactly what the DeleteFile /
+        // Duplicate / GetInfo dispatch arms act on — a focused directory
+        // tab's selection first, else the visible sidebar's — so palette
+        // rows and dispatch can never disagree about applicability (#306).
+        let explorer_selection = self
+            .selection_files(w, cx)
+            .is_some_and(|files| !files.read(cx).selected_paths().is_empty());
         let file_targets = self.resolve_file_targets(w, cx);
         let gate = |command: &Command| {
             command_applies(

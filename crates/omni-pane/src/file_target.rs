@@ -76,6 +76,13 @@ pub(crate) fn resolve_file_targets(input: FileTargetInput<'_>) -> Vec<FileTarget
     chosen.iter().map(|p| FileTarget::probe(p)).collect()
 }
 
+/// Probe explicit menu-target paths once: a context-menu dispatch hands its
+/// own resolution to the unified `Show in Finder` arm, probed exactly like
+/// resolver output (#321).
+pub(crate) fn probe_paths(paths: &[PathBuf]) -> Vec<FileTarget> {
+    paths.iter().map(|p| FileTarget::probe(p)).collect()
+}
+
 /// `Show in Finder` scope (`FileOrFolderTarget`): at least one resolved
 /// target exists on disk — file or folder.
 pub(crate) fn file_or_folder_target_applies(targets: &[FileTarget]) -> bool {
