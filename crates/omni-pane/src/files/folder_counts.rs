@@ -47,8 +47,7 @@ pub(super) struct FsCountSource;
 impl CountSource for FsCountSource {
     fn stamp(&self, dir: &Path) -> Stamp {
         let meta = std::fs::metadata(dir).ok();
-        let tuple = meta.and_then(|m| Some((m.modified().ok()?, m.len())));
-        Stamp::from_tuple(tuple)
+        meta.as_ref().map(Stamp::from_metadata).unwrap_or_default()
     }
 
     fn count_visible(&self, dir: &Path, hidden: bool) -> Result<Option<ItemCount>, ()> {
@@ -213,7 +212,7 @@ mod tests {
         }
 
         fn set_stamp(&self, path: &Path, secs: u64, len: u64) {
-            let stamp = Stamp::from_tuple(Some((UNIX_EPOCH + Duration::from_secs(secs), len)));
+            let stamp = Stamp::synthetic(Some(UNIX_EPOCH + Duration::from_secs(secs)), len);
             self.stamps.lock().unwrap().insert(path.to_owned(), stamp);
         }
 
@@ -233,7 +232,7 @@ mod tests {
                 .unwrap()
                 .get(dir)
                 .copied()
-                .unwrap_or_else(|| Stamp::from_tuple(Some((UNIX_EPOCH, 0))))
+                .unwrap_or_else(|| Stamp::synthetic(Some(UNIX_EPOCH), 0))
         }
 
         fn count_visible(&self, dir: &Path, hidden: bool) -> Result<Option<ItemCount>, ()> {
@@ -338,7 +337,7 @@ mod tests {
     #[test]
     fn cache_evicts_oldest_entries_past_512() {
         let mut cache = FolderCounts::default();
-        let stamp = Stamp::from_tuple(Some((UNIX_EPOCH, 0)));
+        let stamp = Stamp::synthetic(Some(UNIX_EPOCH), 0);
         let src = FakeSource::new(HashMap::new());
         for i in 1..=(MAX_ENTRIES + 10) {
             let p = PathBuf::from(format!("/d/{i}"));
@@ -358,7 +357,7 @@ mod tests {
     #[test]
     fn invalidate_drops_both_hidden_keys_and_prefix() {
         let mut cache = FolderCounts::default();
-        let stamp = Stamp::from_tuple(Some((UNIX_EPOCH, 0)));
+        let stamp = Stamp::synthetic(Some(UNIX_EPOCH), 0);
         let d = PathBuf::from("/w/d");
         cache.insert(d.clone(), true, stamp, Some(ItemCount::Exact(1)));
         cache.insert(d.clone(), false, stamp, Some(ItemCount::Exact(2)));

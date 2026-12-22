@@ -27,9 +27,9 @@ use gpui::{Context, Timer, Window};
 /// `cp -p`, `rsync --times`, `touch -r`) are still detected. It is
 /// in-memory only — never persisted — so std's `DefaultHasher` suffices.
 /// A `None` fingerprint means the content could not be read (vanished
-/// between the metadata stat and the open, permissions) or the stamp came
-/// from the legacy tuple seam; comparison then degrades to the old
-/// (mtime, size) behavior. Residual window: a same-size rewrite whose
+/// between the metadata stat and the open, permissions) or the stamp was
+/// built without a content read (`from_metadata`, `synthetic`);
+/// comparison then degrades to the (mtime, size) behavior. Residual window: a same-size rewrite whose
 /// head and tail 4 KiB both match, e.g. a purely interior edit, still
 /// compares unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -40,7 +40,8 @@ pub struct Stamp {
     pub exists: bool,
     /// [`std::collections::hash_map::DefaultHasher`] hash of the head and,
     /// for files larger than one window, tail 4 KiB. `None` when the
-    /// content could not be read or was not captured (legacy tuples).
+    /// content could not be read or the stamp was built without a
+    /// content read; comparison then degrades to (mtime, size, existence).
     pub fingerprint: Option<u64>,
 }
 
@@ -48,18 +49,28 @@ pub struct Stamp {
 const FINGERPRINT_WINDOW: u64 = 4 * 1024;
 
 impl Stamp {
-    /// The viewers' legacy tuple stamp, converted at the migration seam.
-    /// The legacy tuple carries no content fingerprint, so the comparison
-    /// degrades to (mtime, size) for stamps built this way.
-    pub fn from_tuple(stamp: Option<(SystemTime, u64)>) -> Self {
-        match stamp {
-            Some((modified, len)) => Self {
-                modified: Some(modified),
-                len,
-                exists: true,
-                fingerprint: None,
-            },
-            None => Self::default(),
+    /// A metadata-only stamp for a file known to exist, without a content
+    /// fingerprint. For sources that hold a directory entry but not the
+    /// file's bytes; comparison degrades to (mtime, size).
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            exists: true,
+            fingerprint: None,
+        }
+    }
+
+    /// A stamp with a synthesized modification time for cache entries that
+    /// stand in for a real file stamp (bounded folder-size/count caches).
+    /// Test-only: production sources stamp through `read` or `from_metadata`.
+    #[cfg(test)]
+    pub fn synthetic(modified: Option<SystemTime>, len: u64) -> Self {
+        Self {
+            modified,
+            len,
+            exists: modified.is_some(),
+            fingerprint: None,
         }
     }
 
@@ -86,8 +97,8 @@ impl Stamp {
 
     /// Whether the stamp differs in any compared component. Fingerprints
     /// count only when both stamps carry one; a `None` on either side
-    /// (unreadable content, legacy tuple) leaves the decision to mtime,
-    /// size and existence.
+    /// (unreadable content, metadata-only construction) leaves the
+    /// decision to mtime, size and existence.
     pub fn changed_from(&self, other: &Stamp) -> bool {
         self.modified != other.modified
             || self.len != other.len
@@ -380,7 +391,7 @@ mod tests {
         let a = stamped(4096, 0x1234);
         assert!(!a.changed_from(&stamped(4096, 0x1234)));
         // The fingerprint compares only against another fingerprint: a
-        // stamp without one (legacy tuple, unreadable content) falls back
+        // stamp without one (metadata-only, unreadable content) falls back
         // to the (mtime, size, exists) comparison.
         assert!(!stamped(4096, 0x1234).changed_from(&stamp(4096)));
         assert!(!stamp(4096).changed_from(&stamped(4096, 0x1234)));

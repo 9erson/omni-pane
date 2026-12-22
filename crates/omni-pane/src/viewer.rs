@@ -1,4 +1,6 @@
 use super::{Command, name};
+
+use crate::file_watch::Stamp;
 use exif::{In, Reader as ExifReader, Tag};
 use futures::FutureExt;
 use gpui::{
@@ -33,7 +35,7 @@ use std::{
     io::{BufReader, Cursor},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 const LARGE_IMAGE_LIMIT: u32 = 8192;
@@ -41,16 +43,6 @@ const MAX_TAB_CACHE_ENTRIES: usize = 1;
 const PAN_STEP_PX: f64 = 40.0;
 const SVG_RASTER_SCALE: f32 = 2.0;
 const MAX_SVG_SPLIT_BYTES: u64 = 2 * 1024 * 1024;
-
-type FileStamp = Option<(SystemTime, u64)>;
-
-fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
-    crate::file_watch::Stamp::from_tuple(stamp)
-}
-
-fn short_error(raw: &str) -> String {
-    crate::file_watch::short_error(raw, "Unable to decode image")
-}
 
 /// Per-tab bounded GPUI `ImageCache` so decoded textures are capped per tab and
 /// evicted from all windows as soon as the tab closes or reloads.
@@ -173,7 +165,7 @@ struct ExifMetadata {
 }
 
 struct ProbeOutcome {
-    stamp: FileStamp,
+    stamp: Stamp,
     file_size: u64,
     format: String,
     exif: ExifMetadata,
@@ -282,11 +274,11 @@ fn load_downscaled_render_image(
     target_h: u32,
 ) -> Result<Arc<RenderImage>, String> {
     let decoded = ImageReader::open(path)
-        .map_err(|e| short_error(&e.to_string()))?
+        .map_err(|e| crate::file_watch::short_error(&e.to_string(), "Unable to decode image"))?
         .with_guessed_format()
-        .map_err(|e| short_error(&e.to_string()))?
+        .map_err(|e| crate::file_watch::short_error(&e.to_string(), "Unable to decode image"))?
         .decode()
-        .map_err(|e| short_error(&e.to_string()))?;
+        .map_err(|e| crate::file_watch::short_error(&e.to_string(), "Unable to decode image"))?;
     let (tw, th) = if orientation >= 5 {
         (target_h.max(1), target_w.max(1))
     } else {
@@ -450,7 +442,7 @@ fn downscale_target_for_bounds(bounds: Bounds<Pixels>) -> (u32, u32) {
 
 fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
     let format = detect_image_format(path).unwrap_or("Image").to_owned();
-    let empty_outcome = |stamp, file_size, format, exif, result| ProbeOutcome {
+    let empty_outcome = |stamp: Stamp, file_size, format, exif, result| ProbeOutcome {
         stamp,
         file_size,
         format,
@@ -465,20 +457,23 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         Ok(meta) => meta,
         Err(err) => {
             return empty_outcome(
-                None,
+                Stamp::default(),
                 0,
                 format,
                 ExifMetadata {
                     orientation: 1,
                     rows: Vec::new(),
                 },
-                Err(short_error(&err.to_string())),
+                Err(crate::file_watch::short_error(
+                    &err.to_string(),
+                    "Unable to decode image",
+                )),
             );
         }
     };
     if !meta.is_file() {
         return empty_outcome(
-            None,
+            Stamp::default(),
             0,
             format,
             ExifMetadata {
@@ -489,7 +484,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         );
     }
     let file_size = meta.len();
-    let stamp = meta.modified().ok().map(|m| (m, file_size));
+    let stamp = Stamp::read(path);
     if file_size == 0 {
         return empty_outcome(
             stamp,
@@ -572,7 +567,10 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 native_info: None,
                 svg_info: None,
                 svg_text: None,
-                result: Err(short_error(&err.to_string())),
+                result: Err(crate::file_watch::short_error(
+                    &err.to_string(),
+                    "Unable to decode image",
+                )),
             };
         }
     };
@@ -589,7 +587,10 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 native_info: None,
                 svg_info: None,
                 svg_text: None,
-                result: Err(short_error(&err.to_string())),
+                result: Err(crate::file_watch::short_error(
+                    &err.to_string(),
+                    "Unable to decode image",
+                )),
             };
         }
     };
@@ -1032,7 +1033,9 @@ impl ImageView {
                 .spawn(async move {
                     gpui::Image::from_bytes(gpui::ImageFormat::Svg, text.into_bytes())
                         .to_image_data(renderer)
-                        .map_err(|e| short_error(&e.to_string()))
+                        .map_err(|e| {
+                            crate::file_watch::short_error(&e.to_string(), "Unable to decode image")
+                        })
                 })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
@@ -1112,7 +1115,7 @@ impl ImageView {
                     }
                     return;
                 }
-                this.watch.observe(shared_stamp(outcome.stamp));
+                this.watch.observe(outcome.stamp);
                 this.file_size = outcome.file_size;
                 this.format = outcome.format;
                 let orientation = outcome.exif.orientation;
@@ -1251,7 +1254,10 @@ impl ImageView {
             }
             Some(Err(err)) => {
                 self.dimensions = None;
-                self.error = Some(short_error(&err.to_string()));
+                self.error = Some(crate::file_watch::short_error(
+                    &err.to_string(),
+                    "Unable to decode image",
+                ));
             }
             None => {}
         }

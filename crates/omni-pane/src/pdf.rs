@@ -32,7 +32,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 pub const PAGE_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
@@ -46,8 +46,6 @@ const ZOOM_DEBOUNCE_MS: u64 = 400;
 const HUD_FADE_DELAY_MS: u64 = 2000;
 const ENGINE_NOT_FOUND_REASON: &str = "PDF engine not found";
 const ENCRYPTED_REASON: &str = "Locked PDF. Enter the document password to view it.";
-
-type FileStamp = Option<(SystemTime, u64)>;
 
 /// Map a content-space pointer position to a page-relative normalized point
 /// inside the page card for page row `row`. Pure layout math shared by the
@@ -86,13 +84,6 @@ fn page_point_in_card(
     Some((rx as f32, ry as f32))
 }
 
-fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
-    crate::file_watch::Stamp::from_tuple(stamp)
-}
-
-fn short_io_error(err: &std::io::Error) -> String {
-    crate::file_watch::short_error(&err.to_string(), "Unable to read PDF")
-}
 type CacheKey = (u32, u32);
 
 struct LruEntry<V> {
@@ -297,7 +288,7 @@ struct OpenedPdf {
 }
 
 struct OpenOutcome {
-    stamp: FileStamp,
+    stamp: Stamp,
     file_size: u64,
     result: Result<OpenedPdf, String>,
 }
@@ -440,7 +431,9 @@ fn format_pdfium_open_error(err: PdfiumError) -> String {
         PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PageError) => {
             "Corrupt PDF page data".to_owned()
         }
-        PdfiumError::IoError(io) => short_io_error(&io),
+        PdfiumError::IoError(io) => {
+            crate::file_watch::short_error(&io.to_string(), "Unable to read PDF")
+        }
         PdfiumError::NoPagesInDocument => "PDF contains no pages".to_owned(),
         _ => "Unable to open PDF document".to_owned(),
     }
@@ -565,21 +558,26 @@ fn open_document_in_worker<'a>(
         Ok(meta) => meta,
         Err(err) => {
             return OpenOutcome {
-                stamp: None,
+                stamp: Stamp::default(),
                 file_size: 0,
-                result: Err(short_io_error(&err)),
+                result: Err(crate::file_watch::short_error(
+                    &err.to_string(),
+                    "Unable to read PDF",
+                )),
             };
         }
     };
     if !meta.is_file() {
         return OpenOutcome {
-            stamp: None,
+            stamp: Stamp::default(),
             file_size: 0,
             result: Err("Not a regular file".to_owned()),
         };
     }
     let file_size = meta.len();
-    let stamp = meta.modified().ok().map(|m| (m, file_size));
+    // One fingerprinted stamp for every outcome: the success path stores it
+    // in `DocumentInfo`, failure paths observe it directly.
+    let stamp = Stamp::read(path);
     if file_size == 0 {
         return OpenOutcome {
             stamp,
@@ -588,7 +586,6 @@ fn open_document_in_worker<'a>(
         };
     }
 
-    let baseline = Stamp::read(path);
     // The file-backed constructor ties the password to the document lifetime.
     // Use PDFium's owned buffer for explicit unlocks so no password is retained.
     let loaded = if let Some(password) = password {
@@ -667,7 +664,7 @@ fn open_document_in_worker<'a>(
 
     let title = clean_meta_value(&doc, PdfDocumentMetadataTagType::Title);
     let author = clean_meta_value(&doc, PdfDocumentMetadataTagType::Author);
-    if baseline.changed_from(&Stamp::read(path)) {
+    if stamp.changed_from(&Stamp::read(path)) {
         return OpenOutcome {
             stamp,
             file_size,
@@ -733,7 +730,7 @@ fn open_document_in_worker<'a>(
         })
         .collect();
     let info = DocumentInfo {
-        stamp: baseline,
+        stamp,
         protected,
         fields,
         bookmarks,
@@ -2361,7 +2358,7 @@ impl PdfView {
                 Err(reason) => {
                     let meta = fs::metadata(&path).ok();
                     let file_size = meta.as_ref().map_or(0, fs::Metadata::len);
-                    let stamp = meta.and_then(|m| Some((m.modified().ok()?, file_size)));
+                    let stamp = meta.as_ref().map(Stamp::from_metadata).unwrap_or_default();
                     return (
                         None,
                         OpenOutcome {
@@ -2390,7 +2387,7 @@ impl PdfView {
                 return (
                     None,
                     OpenOutcome {
-                        stamp: None,
+                        stamp: Stamp::default(),
                         file_size: 0,
                         result: Err("PDF worker unavailable".to_owned()),
                     },
@@ -2401,7 +2398,7 @@ impl PdfView {
                 Err(_) => (
                     None,
                     OpenOutcome {
-                        stamp: None,
+                        stamp: Stamp::default(),
                         file_size: 0,
                         result: Err("PDF worker disconnected".to_owned()),
                     },
@@ -2420,7 +2417,7 @@ impl PdfView {
                     .result
                     .as_ref()
                     .map(|opened| opened.info.stamp)
-                    .unwrap_or_else(|_| shared_stamp(outcome.stamp));
+                    .unwrap_or(outcome.stamp);
                 this.watch.observe(observed);
                 this.file_size = outcome.file_size;
                 this.probed = true;

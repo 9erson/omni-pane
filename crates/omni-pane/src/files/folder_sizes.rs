@@ -46,8 +46,7 @@ pub(super) struct FsSizeSource;
 impl SizeSource for FsSizeSource {
     fn stamp(&self, dir: &Path) -> Stamp {
         let meta = std::fs::metadata(dir).ok();
-        let tuple = meta.and_then(|m| Some((m.modified().ok()?, m.len())));
-        Stamp::from_tuple(tuple)
+        meta.as_ref().map(Stamp::from_metadata).unwrap_or_default()
     }
 
     fn read_entries(&self, dir: &Path) -> Result<Vec<DirEntryInfo>, ()> {
@@ -194,7 +193,7 @@ mod tests {
         }
 
         fn set_stamp(&self, path: &Path, secs: u64, len: u64) {
-            let stamp = Stamp::from_tuple(Some((UNIX_EPOCH + Duration::from_secs(secs), len)));
+            let stamp = Stamp::synthetic(Some(UNIX_EPOCH + Duration::from_secs(secs)), len);
             self.stamps.lock().unwrap().insert(path.to_owned(), stamp);
         }
 
@@ -214,7 +213,7 @@ mod tests {
                 .unwrap()
                 .get(dir)
                 .copied()
-                .unwrap_or_else(|| Stamp::from_tuple(Some((UNIX_EPOCH, 0))))
+                .unwrap_or_else(|| Stamp::synthetic(Some(UNIX_EPOCH), 0))
         }
 
         fn read_entries(&self, dir: &Path) -> Result<Vec<DirEntryInfo>, ()> {
@@ -331,7 +330,7 @@ mod tests {
     #[test]
     fn cache_evicts_oldest_entries_past_cap() {
         let mut cache = FolderSizes::default();
-        let stamp = Stamp::from_tuple(Some((UNIX_EPOCH, 0)));
+        let stamp = Stamp::synthetic(Some(UNIX_EPOCH), 0);
         for i in 0..(MAX_ENTRIES + 10) {
             cache.insert(
                 PathBuf::from(format!("/d/{i}")),

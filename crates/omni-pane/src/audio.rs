@@ -110,13 +110,11 @@ struct ProbeOutcome {
     result: Result<AudioMeta, String>,
 }
 
-fn short_io_error(err: &std::io::Error) -> String {
-    crate::file_watch::short_error(&err.to_string(), "Unable to read audio")
-}
-
 fn format_symphonia_error(err: &SymphoniaError) -> String {
     match err {
-        SymphoniaError::IoError(io) => short_io_error(io),
+        SymphoniaError::IoError(io) => {
+            crate::file_watch::short_error(&io.to_string(), "Unable to read audio")
+        }
         SymphoniaError::DecodeError(msg) => format!("Corrupt audio data ({msg})"),
         SymphoniaError::SeekError(_) => "Unsupported seek in audio file".to_owned(),
         SymphoniaError::Unsupported(_) => "Unsupported audio format".to_owned(),
@@ -347,7 +345,10 @@ fn probe_audio(path: &Path) -> ProbeOutcome {
         Ok(meta) => meta,
         Err(err) => {
             return ProbeOutcome {
-                result: Err(short_io_error(&err)),
+                result: Err(crate::file_watch::short_error(
+                    &err.to_string(),
+                    "Unable to read audio",
+                )),
             };
         }
     };
@@ -418,7 +419,8 @@ fn open_track(
     ),
     String,
 > {
-    let file = fs::File::open(path).map_err(|err| short_io_error(&err))?;
+    let file = fs::File::open(path)
+        .map_err(|err| crate::file_watch::short_error(&err.to_string(), "Unable to read audio"))?;
     let mss = MediaSourceStream::new(
         Box::new(file) as Box<dyn symphonia::core::io::MediaSource>,
         Default::default(),
@@ -856,7 +858,8 @@ fn native_wav_copy(
 /// Opens a fresh decoder on the background executor (used by playback restart
 /// after the track ended and by seek-after-end re-arming).
 fn open_decoder(path: PathBuf) -> Result<Decoder<std::io::BufReader<std::fs::File>>, String> {
-    let file = fs::File::open(&path).map_err(|err| short_io_error(&err))?;
+    let file = fs::File::open(&path)
+        .map_err(|err| crate::file_watch::short_error(&err.to_string(), "Unable to read audio"))?;
     Decoder::try_from(file).map_err(format_decoder_error)
 }
 

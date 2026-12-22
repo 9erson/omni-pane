@@ -1,4 +1,6 @@
 use super::{Command, name};
+
+use crate::file_watch::Stamp;
 use calamine::{Data, Reader, open_workbook_auto};
 use chrono::{Datelike, Timelike};
 use gpui::{
@@ -23,7 +25,6 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::SystemTime,
 };
 
 const ROW_HEIGHT: f64 = 22.0;
@@ -39,11 +40,6 @@ const MAX_SHEET_CELLS: u64 = 2_000_000;
 const COL_WINDOW_MARGIN: usize = 2;
 const MAX_SHEET_TABS_SHOWN: usize = 5;
 
-type FileStamp = Option<(SystemTime, u64)>;
-
-fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
-    crate::file_watch::Stamp::from_tuple(stamp)
-}
 /// Absolute sheet cell coordinates, `(row, col)`, zero-based.
 type CellRef = (u32, u32);
 
@@ -202,16 +198,12 @@ impl LoadError {
 }
 
 struct LoadOutcome {
-    stamp: FileStamp,
+    stamp: Stamp,
     file_size: u64,
     result: Result<(u32, Arc<LoadedSheet>), LoadError>,
 }
 
 use crate::viewer::px_f64;
-
-fn short_error(raw: &str) -> String {
-    crate::file_watch::short_error(raw, "Unable to open spreadsheet")
-}
 
 /// Rendered spreadsheet column letters for a zero-based index: A..Z, AA..ZZ, ...
 fn column_label(mut index: u32) -> String {
@@ -300,20 +292,26 @@ fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
 }
 
 fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char>) -> LoadOutcome {
-    let fail = |stamp: FileStamp, size: u64, reason: String| LoadOutcome {
+    let fail = |stamp: Stamp, size: u64, reason: String| LoadOutcome {
         stamp,
         file_size: size,
         result: Err(LoadError::Failed(reason)),
     };
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
-        Err(err) => return fail(None, 0, short_error(&err.to_string())),
+        Err(err) => {
+            return fail(
+                Stamp::default(),
+                0,
+                crate::file_watch::short_error(&err.to_string(), "Unable to open spreadsheet"),
+            );
+        }
     };
     if !meta.is_file() {
-        return fail(None, 0, "Not a regular file".to_owned());
+        return fail(Stamp::default(), 0, "Not a regular file".to_owned());
     }
     let file_size = meta.len();
-    let stamp = meta.modified().ok().map(|m| (m, file_size));
+    let stamp = Stamp::read(path);
     if file_size == 0 {
         return fail(stamp, file_size, "File is empty".to_owned());
     }
@@ -330,7 +328,8 @@ fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char
     let mut workbook = match open_workbook_auto(path) {
         Ok(workbook) => workbook,
         Err(err) => {
-            let reason = short_error(&err.to_string());
+            let reason =
+                crate::file_watch::short_error(&err.to_string(), "Unable to open spreadsheet");
             let reason = if reason == "Cannot detect file format" {
                 "Not a valid spreadsheet".to_owned()
             } else {
@@ -352,7 +351,13 @@ fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char
     let active_sheet = requested_sheet.min((sheet_names.len() - 1) as u32);
     let range = match workbook.worksheet_range_at(active_sheet as usize) {
         Some(Ok(range)) => range,
-        Some(Err(err)) => return fail(stamp, file_size, short_error(&err.to_string())),
+        Some(Err(err)) => {
+            return fail(
+                stamp,
+                file_size,
+                crate::file_watch::short_error(&err.to_string(), "Unable to open spreadsheet"),
+            );
+        }
         None => return fail(stamp, file_size, "Worksheet not found".to_owned()),
     };
 
@@ -470,7 +475,7 @@ fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char
 /// same too-large outcome.
 fn load_delimited_sheet(
     path: &Path,
-    stamp: FileStamp,
+    stamp: Stamp,
     file_size: u64,
     delimiter: Option<char>,
 ) -> LoadOutcome {
@@ -481,7 +486,12 @@ fn load_delimited_sheet(
     };
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(err) => return fail(short_error(&err.to_string())),
+        Err(err) => {
+            return fail(crate::file_watch::short_error(
+                &err.to_string(),
+                "Unable to open spreadsheet",
+            ));
+        }
     };
     match omni_core::csv::parse_with_delimiter(&text, MAX_SHEET_CELLS, delimiter) {
         omni_core::csv::CsvParse::TooLarge { cells } => LoadOutcome {
@@ -1830,8 +1840,9 @@ impl SheetView {
                 if !this.watch.fresh(generation) {
                     return;
                 }
-                this.loaded_stamp = Some(shared_stamp(outcome.stamp));
-                this.watch.observe(shared_stamp(outcome.stamp));
+                let observed = outcome.stamp;
+                this.loaded_stamp = Some(observed);
+                this.watch.observe(observed);
                 this.file_size = outcome.file_size;
                 this.probed = true;
                 match outcome.result {
@@ -3228,7 +3239,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("exports.csv");
         fs::write(&path, "Name,Qty\nWidget,4\nGadget,\n").unwrap();
-        let stamp: FileStamp = None;
+        let stamp = Stamp::default();
         let outcome = load_delimited_sheet(&path, stamp, 0, None);
         // The stale sheet index clamps to the single sheet.
         let (sheet, loaded) = match outcome.result {
@@ -3264,7 +3275,7 @@ mod tests {
             text.push_str("1,2,3\n");
         }
         fs::write(&path, text).unwrap();
-        let outcome = load_delimited_sheet(&path, None, 0, None);
+        let outcome = load_delimited_sheet(&path, Stamp::default(), 0, None);
         match outcome.result {
             Err(LoadError::TooLarge { cells }) => assert!(cells > MAX_SHEET_CELLS),
             _ => panic!("past the cap must reject"),
@@ -3394,7 +3405,7 @@ mod tests {
         fs::write(&corrupt, b"definitely not a zip archive").unwrap();
         let outcome = load_workbook_sheet(&corrupt, 0);
         assert!(outcome.result.is_err());
-        assert!(outcome.stamp.is_some());
+        assert!(outcome.stamp.exists);
 
         let empty = dir.join("empty.xlsx");
         fs::write(&empty, b"").unwrap();
@@ -3407,7 +3418,7 @@ mod tests {
         let missing = dir.join("missing.xlsx");
         let outcome = load_workbook_sheet(&missing, 0);
         assert!(outcome.result.is_err());
-        assert_eq!(outcome.stamp, None);
+        assert!(!outcome.stamp.exists);
 
         // A valid workbook with an entirely blank sheet still opens.
         let blank = dir.join("blank.xlsx");

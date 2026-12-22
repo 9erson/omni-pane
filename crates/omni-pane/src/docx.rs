@@ -1012,14 +1012,12 @@ impl Parser {
     }
 }
 
-fn short_error(raw: &str) -> String {
-    crate::file_watch::short_error(raw, "Unable to open document")
-}
-
 /// Parses a docx file into a reading-view document. Runs on the background
 /// executor; contains no GPUI types.
 pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
-    let meta = fs::metadata(path).map_err(|err| short_error(&err.to_string()))?;
+    let meta = fs::metadata(path).map_err(|err| {
+        crate::file_watch::short_error(&err.to_string(), "Unable to open document")
+    })?;
     if !meta.is_file() {
         return Err("Not a regular file".into());
     }
@@ -1027,11 +1025,13 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
         return Err("File is empty".into());
     }
     let stamp = Stamp::read(path);
-    let file = fs::File::open(path).map_err(|err| short_error(&err.to_string()))?;
+    let file = fs::File::open(path).map_err(|err| {
+        crate::file_watch::short_error(&err.to_string(), "Unable to open document")
+    })?;
     let mut archive =
         zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|err| match err {
             zip::result::ZipError::InvalidArchive(_) => "Not a valid DOCX archive".to_owned(),
-            _ => short_error(&err.to_string()),
+            _ => crate::file_watch::short_error(&err.to_string(), "Unable to open document"),
         })?;
 
     let document = read_part(&mut archive, "word/document.xml")
@@ -1104,7 +1104,7 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
             Err(err) => {
                 return Err(format!(
                     "Malformed document.xml: {}",
-                    short_error(&err.to_string())
+                    crate::file_watch::short_error(&err.to_string(), "Unable to open document")
                 ));
             }
         };
