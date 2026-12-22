@@ -113,6 +113,8 @@ impl Workspace {
         // The one apply function makes the fresh view consistent with the
         // language, exactly as Save As will later.
         apply_language(&input, &language, cx);
+        // Cursor and selection changes do not emit InputEvent::Change.
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&input, w, move |this, source, event: &InputEvent, w, cx| {
             // Re-derive Python-ness from the document's current path so Save
             // As refreshes gating on live views without rebuilding them.

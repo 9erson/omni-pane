@@ -92,6 +92,14 @@ impl LargeFile {
         result.load(0, window, cx);
         result
     }
+    pub(super) fn footer_range(&self) -> String {
+        omni_core::tab_footer::TabFooterInfo::byte_range(self.start, self.end, self.size)
+    }
+
+    pub(super) fn footer_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
         omni_core::tab_footer::TabSummary::LargeFile {
             file_size: self.size,

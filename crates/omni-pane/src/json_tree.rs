@@ -111,6 +111,22 @@ impl JsonTreeView {
         }
     }
 
+    pub(super) fn footer_selection(&self, cx: &gpui::App) -> Option<String> {
+        Some(
+            self.tree_state
+                .as_ref()?
+                .read(cx)
+                .selected_entry()?
+                .item()
+                .label
+                .to_string(),
+        )
+    }
+
+    pub(super) fn footer_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
         omni_core::tab_footer::TabSummary::JsonTree {
             truncated: self.tree.as_ref().map(|t| t.truncated),

@@ -548,6 +548,25 @@ impl AudioView {
         self.playing
     }
 
+    pub(super) fn footer_edit_range(&self) -> Option<String> {
+        let buffer = self.edit_buffer.as_ref().filter(|_| self.editing)?;
+        let (start, end) = self.edit_frame_range();
+        let rate = u64::from(buffer.sample_rate()).max(1);
+        Some(format!(
+            "{} ms selected · {}",
+            (end - start) as u64 * 1000 / rate,
+            format_audio_time(buffer.duration_ms())
+        ))
+    }
+
+    pub(super) fn footer_time(&self) -> String {
+        format_audio_time(self.position_ms)
+    }
+
+    pub(super) fn footer_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
         let duration = (self.probed && self.error.is_none() && self.meta.duration_ms > 0)
             .then(|| format_audio_time(self.meta.duration_ms));

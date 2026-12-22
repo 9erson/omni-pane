@@ -1142,6 +1142,15 @@ impl PdfView {
         }
     }
 
+    pub(super) fn footer_page(&self) -> Option<usize> {
+        (self.probed && !self.page_sizes.is_empty())
+            .then(|| (self.current_page as usize + 1).min(self.page_sizes.len()))
+    }
+
+    pub(super) fn footer_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
         omni_core::tab_footer::TabSummary::Pdf {
             pages: (self.probed && self.error.is_none()).then_some(self.page_sizes.len()),

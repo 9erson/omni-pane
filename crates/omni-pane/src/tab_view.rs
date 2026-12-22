@@ -638,9 +638,136 @@ impl TabView {
     pub(super) fn footer_info(
         &self,
         path: Option<&std::path::Path>,
-        cx: &App,
+        buffer: Option<&omni_core::buffers::Buffer>,
+        w: &mut Window,
+        cx: &mut App,
     ) -> omni_core::tab_footer::TabFooterInfo {
-        omni_core::tab_footer::TabFooterInfo::from_summary(&self.summary(path, cx))
+        use gpui::EntityInputHandler;
+        use omni_core::tab_footer::{TabFooterInfo, TabSummary};
+
+        if let (Self::Editor(input), Some(buffer)) = (self, buffer) {
+            let (position, selected) = input.update(cx, |input, cx| {
+                let selected = input
+                    .selected_text_range(true, w, cx)
+                    .map(|s| s.range)
+                    .unwrap_or_default();
+                // Bound per-frame work for Select All on a large buffer.
+                let count = (selected.len() <= 65536).then(|| {
+                    let text = input.text();
+                    text.slice(
+                        text.utf16_to_byte_idx(selected.start)
+                            ..text.utf16_to_byte_idx(selected.end),
+                    )
+                    .chars()
+                    .count()
+                });
+                (input.cursor_position(), count)
+            });
+            let mut info = TabFooterInfo::editor(
+                &crate::editor::language_for_path(path),
+                buffer.metrics(),
+                position.line,
+                position.character,
+                selected,
+            );
+            if path.is_none() {
+                info.prepend("Unsaved");
+            }
+            return info;
+        }
+
+        let summary = self.summary(path, cx);
+        let mut info = TabFooterInfo::from_summary(&summary);
+        let error = match self {
+            Self::Pdf(view) => {
+                let pdf = view.read(cx);
+                if let (
+                    Some(page),
+                    TabSummary::Pdf {
+                        pages: Some(total),
+                        zoom_label,
+                        ..
+                    },
+                ) = (pdf.footer_page(), &summary)
+                {
+                    info.left = format!("Page {page}/{total} · {zoom_label}");
+                }
+                pdf.footer_error()
+            }
+            Self::Sheet(view) => {
+                let sheet = view.read(cx);
+                if let Some(address) = sheet.footer_selection() {
+                    info.prepend(&address);
+                }
+                sheet.footer_error()
+            }
+            Self::Audio(view) => {
+                let audio = view.read(cx);
+                if let Some(range) = audio.footer_edit_range() {
+                    info.left = range;
+                } else if let TabSummary::Audio {
+                    duration,
+                    speed_label,
+                    ..
+                } = &summary
+                {
+                    let time = audio.footer_time();
+                    info.left = match duration {
+                        Some(total) => format!("{time} / {total} · {speed_label}"),
+                        None => format!("{time} · {speed_label}"),
+                    };
+                }
+                audio.footer_error()
+            }
+            Self::Large(view) => {
+                let file = view.read(cx);
+                info.left = file.footer_range();
+                file.footer_error()
+            }
+            Self::JsonTree(view) => {
+                let tree = view.read(cx);
+                if let Some(label) = tree.footer_selection(cx) {
+                    info.left = if matches!(
+                        summary,
+                        TabSummary::JsonTree {
+                            truncated: Some(true),
+                            ..
+                        }
+                    ) {
+                        format!("Truncated · {label}")
+                    } else {
+                        label
+                    };
+                }
+                tree.footer_error()
+            }
+            Self::Doc(view) => {
+                let doc = view.read(cx);
+                info.prepend(if doc.is_editing() { "Edit" } else { "View" });
+                doc.footer_error()
+            }
+            Self::Image(view) => view.read(cx).footer_error(),
+            Self::Terminal(view) => {
+                if let Some(status) = view.read(cx).footer_status() {
+                    info.prepend(status);
+                }
+                None
+            }
+            Self::Browser(_) => {
+                if let Ok(url) = url::Url::parse(&info.left)
+                    && let Some(host) = url.host_str()
+                {
+                    info.left = host.to_owned();
+                }
+                None
+            }
+            Self::Error(message) => Some(message.as_str()),
+            Self::Markdown(_) | Self::Editor(_) | Self::Directory(_) => None,
+        };
+        if let Some(message) = error {
+            info.left = message.lines().next().unwrap_or("Unavailable").to_owned();
+        }
+        info
     }
 
     pub(super) fn render(&self) -> AnyElement {

@@ -107,6 +107,10 @@ impl Terminal {
         self.cwd.clone()
     }
 
+    pub(super) fn footer_status(&self) -> Option<&str> {
+        self.exit.as_deref().or(self.busy.then_some("Running"))
+    }
+
     pub fn busy(&self) -> bool {
         self.exit.is_none() && self.session.as_ref().is_some_and(Session::busy)
     }

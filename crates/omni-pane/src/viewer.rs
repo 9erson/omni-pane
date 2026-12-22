@@ -635,6 +635,10 @@ impl ImageView {
         }
     }
 
+    pub(super) fn footer_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
         omni_core::tab_footer::TabSummary::Image {
             format: self.format.clone(),

@@ -1154,6 +1154,10 @@ impl DocxView {
         })
     }
 
+    pub(super) fn footer_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
         let (paragraphs, tables, images) = if let Some(doc) = &self.doc {
             (

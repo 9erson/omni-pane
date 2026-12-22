@@ -181,7 +181,36 @@ impl TabFooterInfo {
         )
     }
 
-    /// Build a footer from a typed [`TabSummary`] without scraping display labels.
+    pub fn prepend(&mut self, label: &str) {
+        self.left = format!("{label} · {}", self.left);
+    }
+
+    pub fn editor(
+        language: &str,
+        metrics: TextMetrics,
+        line: u32,
+        column: u32,
+        selected: Option<usize>,
+    ) -> Self {
+        let mut info = Self::for_metrics(language, metrics);
+        info.prepend(&format!("Ln {}, Col {}", line + 1, column + 1));
+        match selected {
+            Some(0) => (),
+            Some(count) => info.prepend(&format!("{count} selected")),
+            None => info.prepend("Selection"),
+        }
+        info
+    }
+
+    pub fn byte_range(start: u64, end: u64, size: u64) -> String {
+        let percent = end
+            .saturating_mul(100)
+            .checked_div(size)
+            .unwrap_or(0)
+            .min(100);
+        format!("{start}–{end} / {size} bytes · {percent}%")
+    }
+
     pub fn from_summary(summary: &TabSummary) -> Self {
         let mut left_parts: Vec<String> = Vec::new();
         let mut right_parts: Vec<String> = Vec::new();
@@ -299,10 +328,10 @@ impl TabFooterInfo {
                 truncated,
                 file_size,
             } => {
-                left_parts.push(format!("{blocks} blocks"));
                 if *truncated {
                     left_parts.push("Truncated".to_owned());
                 }
+                left_parts.push(format!("{blocks} blocks"));
                 right_parts.push("Markdown".to_owned());
                 right_parts.push(format_bytes(*file_size));
             }
@@ -314,7 +343,14 @@ impl TabFooterInfo {
                 if *truncated == Some(true) {
                     left_parts.push("Truncated".to_owned());
                 } else {
-                    left_parts.push("JSON Tree".to_owned());
+                    left_parts.push(
+                        if truncated.is_some() {
+                            "Root"
+                        } else {
+                            "Loading…"
+                        }
+                        .to_owned(),
+                    );
                 }
                 right_parts.push("JSON Tree".to_owned());
                 if *has_size {
@@ -471,6 +507,29 @@ mod tests {
         assert_eq!(uni.lines, 2);
         assert_eq!(uni.words, 3);
         assert!(uni.bytes > uni.chars);
+    }
+
+    #[test]
+    fn footer_tracks_edits_history_and_reload() {
+        let mut buffer = crate::buffers::Buffer::new(String::new(), String::new(), true);
+        buffer.apply_edit("a\nb".into());
+        let info = TabFooterInfo::editor("Rust", buffer.metrics(), 1, 0, Some(2));
+        assert_eq!(info.left, "2 selected · Ln 2, Col 1 · 2 lines · 2 words");
+        buffer.undo();
+        assert_eq!(buffer.metrics().words, 0);
+        buffer.redo();
+        assert_eq!(buffer.metrics().words, 2);
+        buffer.apply_reload("disk");
+        assert_eq!(buffer.metrics(), TextMetrics::from_text("disk"));
+    }
+
+    #[test]
+    fn page_progress_handles_empty_and_final_page() {
+        assert_eq!(TabFooterInfo::byte_range(0, 0, 0), "0–0 / 0 bytes · 0%");
+        assert_eq!(
+            TabFooterInfo::byte_range(64, 90, 90),
+            "64–90 / 90 bytes · 100%"
+        );
     }
 
     #[test]

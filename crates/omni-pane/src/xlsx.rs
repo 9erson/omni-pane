@@ -604,6 +604,20 @@ impl SheetView {
         }
     }
 
+    pub(super) fn footer_selection(&self) -> Option<String> {
+        let (a, b) = self.selection?;
+        let start = format!("{}{}", column_label(a.1.min(b.1)), a.0.min(b.0) + 1);
+        Some(if a == b {
+            start
+        } else {
+            format!("{start}:{}{}", column_label(a.1.max(b.1)), a.0.max(b.0) + 1)
+        })
+    }
+
+    pub(super) fn footer_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
         let format = spreadsheet_format_from_extension(&self.path)
             .unwrap_or("Sheet")

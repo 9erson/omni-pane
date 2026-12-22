@@ -89,7 +89,7 @@ impl Workspace {
         (icon, title, pinned, dirty)
     }
 
-    fn render_pane(&self, pane: &Pane, w: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pane(&self, pane: &Pane, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let dragging_tab = self.drag_target.map(|(id, _)| id);
         let reduce_motion = drag::reduce_motion();
         let gap_slot = self.tab_gap_slot(pane.id, &pane.tabs, cx);
@@ -660,7 +660,11 @@ impl Workspace {
         pane_el = pane_el.child(body);
         if !zen_single_tab && let Some(view) = self.views.get(&pane.active) {
             let active_path = self.path(pane.active).map(|p| p.as_path());
-            let info = view.footer_info(active_path, cx);
+            let buffer = match &self.state.tabs()[&pane.active].resource {
+                Resource::Editor(doc) => self.buffers.get(*doc),
+                _ => None,
+            };
+            let info = view.footer_info(active_path, buffer, w, cx);
             pane_el = pane_el.child(
                 div()
                     .h(px(22.))
@@ -874,7 +878,7 @@ fn present_tab_menu(
 }
 
 impl Workspace {
-    fn render_layout(&self, layout: &Layout, w: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_layout(&self, layout: &Layout, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match layout {
             Layout::Leaf(pane) => self.render_pane(pane, w, cx),
             Layout::Split {

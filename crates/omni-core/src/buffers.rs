@@ -33,6 +33,7 @@ pub fn utf16_offset_to_byte(text: &str, utf16: usize) -> usize {
 /// In-memory text and undo/redo history for one open document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Buffer {
+    metrics: crate::tab_footer::TextMetrics,
     text: String,
     saved: String,
     scratch: bool,
@@ -43,12 +44,17 @@ pub struct Buffer {
 impl Buffer {
     pub fn new(text: String, saved: String, scratch: bool) -> Self {
         Self {
+            metrics: crate::tab_footer::TextMetrics::from_text(&text),
             text,
             saved,
             scratch,
             undo: Vec::new(),
             redo: Vec::new(),
         }
+    }
+
+    pub fn metrics(&self) -> crate::tab_footer::TextMetrics {
+        self.metrics
     }
 
     pub fn text(&self) -> &str {
@@ -91,6 +97,7 @@ impl Buffer {
             return false;
         }
         self.undo.push(std::mem::replace(&mut self.text, text));
+        self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
         self.redo.clear();
         true
     }
@@ -99,6 +106,7 @@ impl Buffer {
     pub fn undo(&mut self) -> Option<&str> {
         let previous = self.undo.pop()?;
         self.redo.push(std::mem::replace(&mut self.text, previous));
+        self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
         Some(&self.text)
     }
 
@@ -106,6 +114,7 @@ impl Buffer {
     pub fn redo(&mut self) -> Option<&str> {
         let next = self.redo.pop()?;
         self.undo.push(std::mem::replace(&mut self.text, next));
+        self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
         Some(&self.text)
     }
 
@@ -114,6 +123,7 @@ impl Buffer {
     pub fn apply_reload(&mut self, disk: &str) {
         self.saved = disk.to_owned();
         self.text = disk.to_owned();
+        self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
         self.undo.clear();
         self.redo.clear();
     }
