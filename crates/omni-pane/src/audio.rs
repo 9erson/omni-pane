@@ -1,4 +1,6 @@
 use super::{Command, name};
+use crate::file_watch::Stamp;
+use crate::viewer_commands::{AudioCommand, ViewerCommand};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, FocusHandle, Focusable, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Render, Task, Timer, Window, canvas, div,
@@ -7,7 +9,12 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Sizable,
     button::Button,
+    input::{Input, InputState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+};
+use omni_core::audio_edit::{
+    AudioBuffer, MAX_EDIT_BYTES, WavInfo,
+    convert::{self, Conversion, Stage, Target},
 };
 use omni_core::{
     MediaState, Resource,
@@ -21,14 +28,14 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::{
     cell::Cell,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 use symphonia::{
     core::{
@@ -57,12 +64,6 @@ const POSITION_TICK_MS: u64 = 200;
 const SEEK_STEP_MS: u64 = 5000;
 const HUD_FADE_DELAY_MS: u64 = 2000;
 const AUDIO_OUTPUT_UNAVAILABLE: &str = "Audio output unavailable";
-
-type FileStamp = Option<(SystemTime, u64)>;
-
-fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
-    crate::file_watch::Stamp::from_tuple(stamp)
-}
 
 // ---- Shared audio output engine -------------------------------------------
 
@@ -96,11 +97,16 @@ struct AudioMeta {
     channels: Option<u32>,
     /// Approximate rate derived from size/duration; `None` when unknown.
     bitrate_kbps: Option<u32>,
+    details: Vec<(String, String)>,
+    report: Option<serde_json::Value>,
+    streams: usize,
+    bits: u32,
+    markers: Vec<(u64, String)>,
+    edit_refusal: Option<String>,
+    artwork: bool,
 }
 
 struct ProbeOutcome {
-    stamp: FileStamp,
-    file_size: u64,
     result: Result<AudioMeta, String>,
 }
 
@@ -147,35 +153,219 @@ fn codec_label(codec: CodecType, bits_per_sample: Option<u32>) -> String {
     }
 }
 
+fn bitrate(file_size: u64, duration_ms: u64) -> Option<u32> {
+    (duration_ms > 0).then(|| {
+        (u128::from(file_size) * 8 / u128::from(duration_ms)).clamp(1, u32::MAX as u128) as u32
+    })
+}
+
+fn editable_info(path: &Path) -> anyhow::Result<WavInfo> {
+    let meta = fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        meta.is_file() && !meta.permissions().readonly(),
+        "In-place editing requires a writable regular file"
+    );
+    let info = WavInfo::inspect(fs::File::open(path)?)?;
+    info.check_edit(meta.len())?;
+    Ok(info)
+}
+
+fn inspect_source(path: &Path, meta: &mut AudioMeta, stream: usize, cancelled: &dyn Fn() -> bool) {
+    meta.edit_refusal = editable_info(path).err().map(|e| e.to_string());
+    if let Ok(info) = fs::File::open(path)
+        .map_err(anyhow::Error::from)
+        .and_then(WavInfo::inspect)
+    {
+        if !info.extras.is_empty() {
+            meta.details
+                .push(("RIFF chunks".into(), info.extras.join(", ")));
+        }
+        if info.fixed_timeline {
+            meta.details.push((
+                "Timeline".into(),
+                "Fixed to preserve cues or extra chunks".into(),
+            ));
+        }
+        for (id, frame) in info.cues {
+            meta.markers.push((
+                frame as u64 * 1000 / info.sample_rate.max(1) as u64,
+                format!("Cue {id}"),
+            ));
+        }
+    }
+    let mut bytes = vec![];
+    if let Ok(file) = fs::File::open(path) {
+        let _ = file.take(8192).read_to_end(&mut bytes);
+        if bytes.starts_with(b"ID3") && bytes.len() >= 5 {
+            meta.details
+                .push(("ID3".into(), format!("v2.{}.{}", bytes[3], bytes[4])));
+        }
+        if meta.codec.as_deref() == Some("MP3") {
+            if bytes.windows(4).any(|b| b == b"Xing" || b == b"VBRI") {
+                meta.details.push(("Bitrate mode".into(), "VBR".into()));
+            } else if bytes.windows(4).any(|b| b == b"Info") {
+                meta.details.push(("Bitrate mode".into(), "CBR".into()));
+            }
+        }
+        if bytes.starts_with(b"OggS")
+            && let Some(i) = bytes.windows(8).position(|b| b == b"OpusHead")
+            && let Some(h) = bytes.get(i..i + 19)
+        {
+            meta.details.push((
+                "Pre-skip".into(),
+                format!("{} samples", u16::from_le_bytes([h[10], h[11]])),
+            ));
+            let rate = u32::from_le_bytes([h[12], h[13], h[14], h[15]]);
+            if rate > 0 {
+                meta.details
+                    .push(("Original rate".into(), format!("{rate} Hz")));
+            }
+            meta.details
+                .push(("Mapping family".into(), h[18].to_string()));
+            meta.details.push((
+                "Output gain".into(),
+                format!(
+                    "{:.2} dB",
+                    i16::from_le_bytes([h[16], h[17]]) as f32 / 256.0
+                ),
+            ));
+        }
+    }
+    let Ok(report) = convert::probe(path, cancelled) else {
+        return;
+    };
+    let Some(streams) = report["streams"].as_array() else {
+        return;
+    };
+    let audio: Vec<_> = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "audio")
+        .collect();
+    let Some(track) = audio.get(stream) else {
+        return;
+    };
+    meta.streams = audio.len();
+    meta.artwork |= streams
+        .iter()
+        .any(|s| s["disposition"]["attached_pic"] == 1);
+    let format = &report["format"];
+    for (label, value) in [
+        ("Container", &format["format_name"]),
+        ("Profile", &track["profile"]),
+        ("Layout", &track["channel_layout"]),
+        ("Sample type", &track["sample_fmt"]),
+        ("Frames", &track["nb_frames"]),
+    ] {
+        if let Some(v) = value.as_str() {
+            meta.details.push((label.into(), v.into()));
+        }
+    }
+    if let Some(codec) = track["codec_name"].as_str() {
+        meta.codec = Some(codec.to_ascii_uppercase());
+        if codec == "aac" && format["format_name"] == "aac" {
+            meta.details
+                .push(("Transport".into(), "ADTS · estimated duration".into()));
+        }
+    }
+    if let Some(rate) = track["sample_rate"].as_str().and_then(|r| r.parse().ok()) {
+        meta.sample_rate = Some(rate);
+    }
+    if let Some(ch) = track["channels"].as_u64() {
+        meta.channels = Some(ch as u32);
+    }
+    if let Some(bits) = track["bits_per_raw_sample"]
+        .as_str()
+        .and_then(|r| r.parse().ok())
+        .or_else(|| track["bits_per_sample"].as_u64().map(|v| v as u32))
+        .filter(|&b| b > 0)
+    {
+        meta.bits = bits;
+    }
+    if let Some(duration) = track["duration"]
+        .as_str()
+        .or_else(|| format["duration"].as_str())
+        .and_then(|r| r.parse::<f64>().ok())
+    {
+        meta.duration_ms = (1000. * duration).round() as u64;
+    }
+    if let Some(size) = format["size"].as_str().and_then(|r| r.parse().ok()) {
+        meta.bitrate_kbps = bitrate(size, meta.duration_ms);
+        if meta.codec.as_deref() == Some("FLAC")
+            && meta.bits > 0
+            && let (Some(ch), Some(rate), Some(kbps)) =
+                (meta.channels, meta.sample_rate, meta.bitrate_kbps)
+        {
+            meta.details.push((
+                "PCM / FLAC".into(),
+                format!(
+                    "{:.2}×",
+                    ch as f64 * rate as f64 * meta.bits as f64 / (kbps as f64 * 1000.)
+                ),
+            ));
+        }
+    }
+    for tags in [&format["tags"], &track["tags"]] {
+        if let Some(tags) = tags.as_object() {
+            for (key, value) in tags.iter().take(64) {
+                if let Some(v) = value.as_str()
+                    && !meta
+                        .details
+                        .iter()
+                        .any(|(k, text)| k.eq_ignore_ascii_case(key) && text == v)
+                {
+                    meta.details.push((
+                        key.chars().take(80).collect(),
+                        v.chars().take(512).collect(),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(chapters) = report["chapters"].as_array() {
+        for chapter in chapters.iter().take(256) {
+            if let Some(at) = chapter["start_time"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                meta.markers.push((
+                    (at * 1000.) as u64,
+                    chapter["tags"]["title"]
+                        .as_str()
+                        .unwrap_or("Chapter")
+                        .chars()
+                        .take(100)
+                        .collect(),
+                ));
+            }
+        }
+    }
+    meta.report = Some(report);
+}
+
 fn probe_audio(path: &Path) -> ProbeOutcome {
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) => {
             return ProbeOutcome {
-                stamp: None,
-                file_size: 0,
                 result: Err(short_io_error(&err)),
             };
         }
     };
     if !meta.is_file() {
         return ProbeOutcome {
-            stamp: None,
-            file_size: 0,
             result: Err("Not a regular file".to_owned()),
         };
     }
     let file_size = meta.len();
-    let stamp = meta.modified().ok().map(|m| (m, file_size));
+
     if file_size == 0 {
         return ProbeOutcome {
-            stamp,
-            file_size,
             result: Err("File is empty".to_owned()),
         };
     }
 
-    match open_track(path) {
+    let mut native = AudioMeta::default();
+    match open_track(path, Some(&mut native)) {
         Ok((_, params)) => {
             let params = &params;
             let duration_ms = params
@@ -188,31 +378,28 @@ fn probe_audio(path: &Path) -> ProbeOutcome {
                 .unwrap_or(0);
             // symphonia 0.5 does not expose container bitrate; derive an
             // approximate average from file size and duration (bits/sec → kbps).
-            let bitrate_kbps = if duration_ms > 0 {
-                let seconds = (duration_ms / 1000).max(1);
-                Some(
-                    (((file_size * 8) / seconds) / 1000)
-                        .max(1)
-                        .min(u32::MAX as u64) as u32,
-                )
-            } else {
-                None
-            };
+            let bitrate_kbps = bitrate(file_size, duration_ms);
+            let mut details = std::mem::take(&mut native.details);
+            if let Some(delay) = params.delay {
+                details.push(("Encoder delay".into(), format!("{delay} samples")));
+            }
+            if let Some(padding) = params.padding {
+                details.push(("End padding".into(), format!("{padding} samples")));
+            }
             ProbeOutcome {
-                stamp,
-                file_size,
                 result: Ok(AudioMeta {
                     duration_ms,
                     codec: Some(codec_label(params.codec, params.bits_per_sample)),
                     sample_rate: params.sample_rate,
                     channels: params.channels.map(|c| c.count() as u32),
                     bitrate_kbps,
+                    details,
+                    bits: params.bits_per_sample.unwrap_or_default(),
+                    ..native
                 }),
             }
         }
         Err(reason) => ProbeOutcome {
-            stamp,
-            file_size,
             result: Err(reason),
         },
     }
@@ -223,6 +410,7 @@ fn probe_audio(path: &Path) -> ProbeOutcome {
 /// audio data is decoded.
 fn open_track(
     path: &Path,
+    metadata: Option<&mut AudioMeta>,
 ) -> Result<
     (
         Box<dyn symphonia::core::formats::FormatReader>,
@@ -235,7 +423,7 @@ fn open_track(
         Box::new(file) as Box<dyn symphonia::core::io::MediaSource>,
         Default::default(),
     );
-    let probed = get_probe()
+    let mut probed = get_probe()
         .format(
             &Hint::new(),
             mss,
@@ -243,9 +431,56 @@ fn open_track(
                 enable_gapless: true,
                 ..Default::default()
             },
-            &MetadataOptions::default(),
+            &MetadataOptions {
+                limit_metadata_bytes: symphonia::core::meta::Limit::Maximum(1024 * 1024),
+                limit_visual_bytes: symphonia::core::meta::Limit::Maximum(8 * 1024 * 1024),
+            },
         )
         .map_err(|err| format_symphonia_error(&err))?;
+    if let Some(meta) = metadata {
+        meta.streams = probed.format.tracks().len();
+        if let Some(track) = probed.format.default_track()
+            && track.codec_params.codec == CODEC_TYPE_FLAC
+            && let Some(rate) = track.codec_params.sample_rate.filter(|r| *r > 0)
+        {
+            for cue in probed.format.cues().iter().take(256) {
+                if track
+                    .codec_params
+                    .n_frames
+                    .is_some_and(|n| cue.start_ts >= n)
+                {
+                    continue;
+                }
+                meta.markers.push((
+                    cue.start_ts.saturating_mul(1000) / u64::from(rate),
+                    format!("Track {}", cue.index),
+                ));
+            }
+        }
+        let mut append = |revision: &symphonia::core::meta::MetadataRevision| {
+            meta.artwork |= !revision.visuals().is_empty();
+            for tag in revision.tags().iter().take(64) {
+                use symphonia::core::meta::Value;
+                if let Value::String(value) = &tag.value {
+                    let label = tag
+                        .std_key
+                        .as_ref()
+                        .map(|k| format!("{k:?}"))
+                        .unwrap_or_else(|| tag.key.chars().take(80).collect());
+                    meta.details
+                        .push((label, value.chars().take(512).collect()));
+                }
+            }
+        };
+        if let Some(container) = probed.metadata.get()
+            && let Some(revision) = container.current()
+        {
+            append(revision);
+        }
+        if let Some(revision) = probed.format.metadata().current() {
+            append(revision);
+        }
+    }
     let track = probed
         .format
         .default_track()
@@ -256,81 +491,122 @@ fn open_track(
 
 // ---- Waveform peaks (streaming, cancellable) -------------------------------
 
-/// Decodes the file streaming with symphonia and accumulates min/max peaks into
-/// `WAVEFORM_BUCKETS` fixed buckets. Returns `None` when cancelled by a newer
-/// generation; peaks may be empty when the container reports no length or the
-/// codec cannot be decoded. Decode caps at `WAVEFORM_MAX_DECODE_SECS`.
-fn decode_peaks(path: &Path, expected_gen: u64, active_gen: &AtomicU64) -> Option<Vec<f32>> {
-    let (mut track, params) = open_track(path).ok()?;
-    let Some(frames_total) = params.n_frames else {
-        return Some(Vec::new());
-    };
-    if frames_total == 0 {
-        return Some(Vec::new());
-    }
-    let channels = params.channels.map(|c| c.count().max(1)).unwrap_or(1);
-    let sample_rate = params.sample_rate.unwrap_or(48_000).max(1) as u64;
-    let cap_frames = WAVEFORM_MAX_DECODE_SECS.saturating_mul(sample_rate);
-    let mut decoder = match get_codecs().make(&params, &Default::default()) {
-        Ok(decoder) => decoder,
-        // Unsupported codec (e.g. Opus): no waveform, playback shows the error card.
-        Err(_) => return Some(Vec::new()),
-    };
+#[derive(Default)]
+struct Waveform {
+    peaks: Vec<f32>,
+    channels: Vec<Vec<f32>>,
+    spectrum: Vec<[f32; 24]>,
+    peak: f32,
+    rms: f64,
+    clipped: u64,
+    coverage: f64,
+}
 
-    let mut peaks = vec![0.0_f32; WAVEFORM_BUCKETS];
-    let samples_per_bucket = (frames_total as usize / WAVEFORM_BUCKETS).max(1);
-    let mut bucket = 0usize;
-    let mut next_boundary = samples_per_bucket as u64;
-    let mut frame_index: u64 = 0;
+// A short Hann-windowed spectrum sampled at each timeline bucket, low to high.
+fn spectrum(samples: &[f32]) -> [f32; 24] {
+    std::array::from_fn(|band| {
+        let mut re = 0.;
+        let mut im = 0.;
+        for (i, &v) in samples.iter().enumerate() {
+            let t = std::f32::consts::TAU * i as f32 / 64.;
+            let x = v * (0.5 - 0.5 * t.cos());
+            let (s, c) = (t * (band + 1) as f32).sin_cos();
+            re += x * c;
+            im += x * s;
+        }
+        ((re.hypot(im) / 16.).max(1e-4).log10() / 4. + 1.).clamp(0., 1.)
+    })
+}
+
+fn decode_peaks(path: &Path, expected_gen: u64, active_gen: &AtomicU64) -> Option<Waveform> {
+    let (mut track, params) = open_track(path, None).ok()?;
+    let id = track.default_track()?.id;
+    let total = params.n_frames.filter(|&n| n > 0)?;
+    let cap = WAVEFORM_MAX_DECODE_SECS * u64::from(params.sample_rate?);
+    let mut decoder = get_codecs().make(&params, &Default::default()).ok()?;
+    let count = usize::try_from(total.min(WAVEFORM_BUCKETS as u64)).ok()?;
+    let mut wave = Waveform {
+        peaks: vec![0.; count],
+        spectrum: vec![[0.; 24]; count],
+        ..Default::default()
+    };
+    let mut frames = 0u64;
+    let mut n = 0u64;
+    let mut energy = 0.;
+    let mut window = Vec::with_capacity(64);
+    let mut previous = 0;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
-
-    loop {
+    while frames < cap.min(total) {
         if active_gen.load(Ordering::Relaxed) != expected_gen {
             return None;
         }
-        if frame_index >= cap_frames {
+        let Ok(packet) = track.next_packet() else {
             break;
-        }
-        let packet = match track.next_packet() {
-            Ok(packet) => packet,
-            // symphonia signals EOF (and unrecoverable states) via errors.
-            Err(_) => break,
         };
-        let Ok(decoded) = decoder.decode(&packet) else {
-            // Skip malformed packets; keep demuxing the rest of the stream.
+        if packet.track_id() != id {
             continue;
+        }
+        let Ok(decoded) = decoder.decode(&packet) else {
+            break;
         };
         let spec = *decoded.spec();
-        let frames = decoded.frames() as u64;
-        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::new(frames.max(1), spec));
-        if buf.capacity() < (frames * channels.max(1) as u64) as usize {
-            *buf = SampleBuffer::new(frames.max(1), spec);
+        let channels = spec.channels.count();
+        if channels == 0 {
+            break;
+        }
+        if wave.channels.is_empty() {
+            wave.channels = vec![vec![0.; count]; channels.min(8)];
+        }
+        let len = decoded.frames().max(1);
+        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::new(len as u64, spec));
+        if buf.capacity() < len * channels {
+            *buf = SampleBuffer::new(len as u64, spec);
         }
         buf.copy_interleaved_ref(decoded);
-        for chunk in buf.samples().chunks(channels) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let peak = chunk.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
-            if frame_index >= next_boundary && bucket + 1 < WAVEFORM_BUCKETS {
-                bucket += 1;
-                next_boundary += samples_per_bucket as u64;
-            }
-            peaks[bucket] = peaks[bucket].max(peak);
-            frame_index += 1;
-            if frame_index >= cap_frames {
+        for frame in buf.samples().chunks_exact(channels) {
+            if frames >= cap.min(total) {
                 break;
             }
+            let b = (frames as u128 * count as u128 / total as u128) as usize;
+            if b != previous {
+                wave.spectrum[previous] = spectrum(&window);
+                previous = b;
+                window.clear();
+            }
+            if window.len() < 64 {
+                window.push(frame[0]);
+            }
+            for (i, &sample) in frame.iter().enumerate() {
+                let v = sample.abs();
+                if !v.is_finite() {
+                    continue;
+                }
+                if let Some(channel) = wave.channels.get_mut(i) {
+                    channel[b] = channel[b].max(v);
+                }
+                wave.peaks[b] = wave.peaks[b].max(v);
+                wave.peak = wave.peak.max(v);
+                wave.clipped += u64::from(v >= 32767. / 32768.);
+                energy += f64::from(v).powi(2);
+                n += 1;
+            }
+            frames += 1;
         }
     }
-
-    let max_peak = peaks.iter().fold(0.0_f32, |m, &p| m.max(p));
-    if max_peak > 1e-6 {
-        for peak in &mut peaks {
-            *peak /= max_peak;
+    if frames == 0 {
+        return None;
+    }
+    wave.spectrum[previous] = spectrum(&window);
+    wave.coverage = frames as f64 / total as f64;
+    wave.rms = (energy / n.max(1) as f64).sqrt();
+    for lane in std::iter::once(&mut wave.peaks).chain(wave.channels.iter_mut()) {
+        lane.truncate(previous + 1);
+        for peak in lane {
+            *peak /= wave.peak.max(1e-6);
         }
     }
-    Some(peaks)
+    wave.spectrum.truncate(previous + 1);
+    Some(wave)
 }
 
 /// Downsamples fixed buckets into visible bars, taking the max of each range so
@@ -349,6 +625,41 @@ fn visible_bar_peaks(peaks: &[f32], bar_count: usize) -> Vec<f32> {
 }
 
 // ---- Pure display helpers --------------------------------------------------
+
+fn chapter_range(
+    boundaries: impl Iterator<Item = u64>,
+    position: u64,
+    duration: u64,
+) -> Option<(u64, u64)> {
+    let mut start = None;
+    let mut end = duration;
+    for at in boundaries {
+        if at <= position {
+            start = Some(at.max(start.unwrap_or(0)));
+        } else {
+            end = end.min(at);
+        }
+    }
+    start.filter(|a| *a < end).map(|a| (a, end))
+}
+
+fn dbfs(value: f64) -> String {
+    if value > 0. {
+        format!("{:.1} dBFS", 20. * value.log10())
+    } else {
+        "−∞ dBFS".into()
+    }
+}
+fn coverage_label(fraction: f64) -> String {
+    if fraction < 1. {
+        format!(
+            "{:.1}% analyzed · tail unavailable",
+            (fraction * 100.).min(99.9)
+        )
+    } else {
+        "Complete".into()
+    }
+}
 
 fn speed_label(speed: f32) -> String {
     format!("{}×", clamp_audio_speed(speed))
@@ -422,14 +733,124 @@ fn file_to_progress_ms(file_ms: u64, speed: f32) -> Duration {
 // ---- View ------------------------------------------------------------------
 
 struct OpenOutcome {
-    stamp: FileStamp,
-    file_size: u64,
-    result: Result<OpenedAudio, String>,
+    stamp: Stamp,
+    meta: AudioMeta,
+    play_path: PathBuf,
+    stage: Option<Arc<Stage>>,
+    player: Result<Arc<Player>, String>,
 }
 
-struct OpenedAudio {
-    player: Arc<Player>,
-    meta: AudioMeta,
+fn playback(
+    path: &Path,
+    stream: usize,
+    solo: Option<usize>,
+    speed: f32,
+    volume: f32,
+    resume_ms: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> OpenOutcome {
+    let stamp = Stamp::read(path);
+    let probe = probe_audio(path);
+    let mut meta = probe.result.clone().unwrap_or_default();
+    if stamp.exists && stamp.len > 0 && path.is_file() {
+        inspect_source(path, &mut meta, stream, cancelled);
+    }
+    let mut play_path = path.to_owned();
+    let mut stage = None;
+    let player = (|| {
+        if cancelled() {
+            return Err("Cancelled".to_owned());
+        }
+        if meta.report.is_none()
+            && let Err(reason) = probe.result
+        {
+            return Err(reason);
+        }
+        let fallback = stream != 0
+            || solo.is_some()
+            || matches!(meta.codec.as_deref(), Some("OPUS" | "ALAC" | "Opus"))
+            || (meta.report.is_some()
+                && (meta.duration_ms == 0 || detect_audio_format(path) == Some("AAC")));
+        let native = if fallback {
+            None
+        } else {
+            open_decoder(path.to_owned()).ok()
+        };
+        let decoder = if let Some(decoder) = native {
+            decoder
+        } else {
+            let temp = Arc::new(Stage::new(&std::env::temp_dir()).map_err(|e| e.to_string())?);
+            let job = Conversion {
+                target: Target::Wav(16),
+                stream,
+                solo,
+                range_ms: None,
+                tags: None,
+            };
+            play_path = job
+                .execute(path, &temp, cancelled)
+                .map_err(|e| format!("Decoder unavailable · {e}"))?;
+            stage = Some(temp);
+            if let Ok(decoded) = probe_audio(&play_path).result {
+                meta.duration_ms = decoded.duration_ms;
+                meta.bitrate_kbps = bitrate(stamp.len, meta.duration_ms);
+            }
+            open_decoder(play_path.clone())?
+        };
+        let mixer = ensure_output()?;
+        let (player, source) = Player::new();
+        player.pause();
+        player.append(decoder);
+        mixer.add(source);
+        player.set_speed(speed);
+        player.set_volume(volume);
+        let _ = player.try_seek(file_to_progress_ms(
+            clamp_audio_position(resume_ms, meta.duration_ms),
+            speed,
+        ));
+        Ok(Arc::new(player))
+    })();
+    OpenOutcome {
+        stamp,
+        meta,
+        play_path,
+        stage,
+        player,
+    }
+}
+
+/// The built-in playback codecs can always produce an editable copy without
+/// requiring an external encoder. Refuse partial output on limit or cancellation.
+fn native_wav_copy(
+    path: &Path,
+    range_ms: Option<(u64, u64)>,
+    cancelled: &dyn Fn() -> bool,
+) -> anyhow::Result<Vec<u8>> {
+    use rodio::Source;
+    let mut source = open_decoder(path.to_owned()).map_err(anyhow::Error::msg)?;
+    let rate = source.sample_rate().get();
+    let channels = source.channels().get();
+    let mut samples = Vec::new();
+    let (start, end) = range_ms.unwrap_or((0, u64::MAX));
+    if start > 0 {
+        source
+            .try_seek(Duration::from_millis(start))
+            .map_err(|e| anyhow::anyhow!("Cannot seek · {e}"))?;
+    }
+    let count = ((end.saturating_sub(start) as u128 * rate as u128) / 1000 * channels as u128)
+        .min(usize::MAX as u128) as usize;
+    for sample in source.take(count) {
+        if samples.len() % 8192 == 0 {
+            anyhow::ensure!(!cancelled(), "Export cancelled");
+        }
+        anyhow::ensure!(
+            samples.len() < ((MAX_EDIT_BYTES - 44) / 2) as usize,
+            "WAV exceeds the 128 MiB edit limit"
+        );
+        samples.push(sample);
+    }
+    anyhow::ensure!(!samples.is_empty(), "No decoded samples");
+    AudioBuffer::new(rate, channels, samples).encode_wav_pcm16()
 }
 
 /// Opens a fresh decoder on the background executor (used by playback restart
@@ -437,6 +858,20 @@ struct OpenedAudio {
 fn open_decoder(path: PathBuf) -> Result<Decoder<std::io::BufReader<std::fs::File>>, String> {
     let file = fs::File::open(&path).map_err(|err| short_io_error(&err))?;
     Decoder::try_from(file).map_err(format_decoder_error)
+}
+
+#[derive(Clone, Copy)]
+enum EditAction {
+    Cut,
+    Copy,
+    Paste,
+    Trim,
+    Normalize,
+    FadeIn,
+    FadeOut,
+    Undo,
+    Redo,
+    SelectAll,
 }
 
 pub struct AudioView {
@@ -455,7 +890,26 @@ pub struct AudioView {
     volume: f32,
     playing: bool,
 
-    peaks: Option<Arc<Vec<f32>>>,
+    peaks: Option<Arc<Waveform>>,
+    play_path: PathBuf,
+    stage: Option<Arc<Stage>>,
+    workspace: gpui::WeakEntity<crate::Workspace>,
+    stream: usize,
+    solo: Option<usize>,
+    loop_start: Option<u64>,
+    loop_end: Option<u64>,
+    markers: Vec<u64>,
+    spectrum: bool,
+    exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
+    saving: bool,
+    refresh_after_save: bool,
+    edit_baseline: Option<(Stamp, u64)>,
+    edit_peaks: Vec<f32>,
+    edit_bounds: Rc<Cell<Bounds<Pixels>>>,
+    edit_dragging: bool,
+    tag_fields: Option<[gpui::Entity<InputState>; 3]>,
+    show_tags: bool,
+
     peaks_generation: u64,
     active_peaks_gen: Arc<AtomicU64>,
 
@@ -481,6 +935,7 @@ impl AudioView {
         position_ms: u64,
         speed: f32,
         on_command: Arc<dyn Fn(Command, &mut Window, &mut App)>,
+        workspace: gpui::WeakEntity<crate::Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -501,6 +956,24 @@ impl AudioView {
             volume: 1.0,
             playing: false,
             peaks: None,
+            play_path: PathBuf::new(),
+            stage: None,
+            workspace,
+            stream: 0,
+            solo: None,
+            loop_start: None,
+            loop_end: None,
+            markers: vec![],
+            spectrum: false,
+            exporting: None,
+            saving: false,
+            refresh_after_save: false,
+            edit_baseline: None,
+            edit_peaks: vec![],
+            edit_bounds: Rc::new(Cell::new(Bounds::default())),
+            edit_dragging: false,
+            tag_fields: None,
+            show_tags: false,
             peaks_generation: 1,
             active_peaks_gen: Arc::new(AtomicU64::new(1)),
             hud_visible: false,
@@ -514,6 +987,10 @@ impl AudioView {
             workspace_run: Some(on_command),
         };
         cx.on_release(|this, _| {
+            this.bump_peaks_generation();
+            if let Some(cancel) = this.exporting.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
             // Dropping the Player stops its source on the audio thread.
             this.player = None;
             this.playing = false;
@@ -521,12 +998,13 @@ impl AudioView {
         .detach();
         this.reload(window, cx);
         crate::file_watch::poll_loop(window, cx);
-        this.start_position_ticker(cx);
+        this.start_position_ticker(window, cx);
         this
     }
 
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
+            self.format = detect_audio_format(&path).unwrap_or("Audio").into();
             self.path = path;
             self.watch.set_path(self.path.clone());
             self.reload(window, cx);
@@ -586,7 +1064,42 @@ impl AudioView {
             ("Name".into(), name(&self.path)),
             ("Format".into(), self.format.clone()),
         ];
-        if self.probed && self.error.is_none() {
+        if self.probed {
+            if let Some(reason) = &self.error {
+                rows.push(("Playback".into(), reason.clone()));
+            }
+            rows.push((
+                "Edit".into(),
+                self.meta
+                    .edit_refusal
+                    .clone()
+                    .unwrap_or_else(|| "PCM16 WAV".into()),
+            ));
+            if self.meta.streams > 0 {
+                rows.push((
+                    "Audio stream".into(),
+                    format!("{} of {}", self.stream + 1, self.meta.streams),
+                ));
+            }
+            if self.meta.bits > 0 {
+                rows.push(("Depth".into(), format!("{} bit", self.meta.bits)));
+            }
+            if self.meta.artwork {
+                rows.push(("Cover".into(), "Embedded · export as PNG".into()));
+            }
+            if let Some(wave) = &self.peaks {
+                rows.push(("Waveform".into(), coverage_label(wave.coverage)));
+                rows.push(("Peak".into(), dbfs(wave.peak as f64)));
+                rows.push(("RMS".into(), dbfs(wave.rms)));
+                rows.push(("Full-scale samples".into(), wave.clipped.to_string()));
+            }
+            rows.extend(self.meta.details.iter().cloned());
+            for (time, title) in &self.meta.markers {
+                rows.push((title.clone(), format_audio_time(*time)));
+            }
+            for (i, time) in self.markers.iter().enumerate() {
+                rows.push((format!("Marker {}", i + 1), format_audio_time(*time)));
+            }
             if self.meta.duration_ms > 0 {
                 rows.push(("Duration".into(), format_audio_time(self.meta.duration_ms)));
             }
@@ -623,6 +1136,149 @@ impl AudioView {
         self.peaks_generation
     }
 
+    fn export(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting.is_some() {
+            self.edit_status = Some("An export is already running".into());
+            cx.notify();
+            return;
+        }
+        let raw = matches!(target, Target::ExtractAac | Target::RemuxM4a);
+        if raw
+            && (self.meta.codec.as_deref() != Some("AAC")
+                || self.format
+                    != if target == Target::ExtractAac {
+                        "M4A"
+                    } else {
+                        "AAC"
+                    })
+        {
+            self.edit_status =
+                Some("Requires an AAC stream in the matching source container".into());
+            cx.notify();
+            return;
+        }
+        if target == Target::Artwork && !self.meta.artwork {
+            self.edit_status = Some("No embedded cover found".into());
+            cx.notify();
+            return;
+        }
+        let source = self.path.clone();
+        let expected = self.watch.observed();
+        let disk_only = raw || matches!(target, Target::Artwork | Target::Json);
+        let mut clip = None;
+        if !disk_only && (self.editing || self.is_dirty()) {
+            let (a, b) = self.edit_frame_range();
+            clip = self.edit_buffer.as_ref().and_then(|buf| {
+                if self.editing {
+                    buf.clip(a, b)
+                } else {
+                    buf.clip(0, buf.frame_count())
+                }
+            });
+            if clip.is_none() {
+                self.edit_status = Some("Select audio to export".into());
+                cx.notify();
+                return;
+            }
+        }
+        let report = if target == Target::Json {
+            self.meta
+                .report
+                .clone()
+                .or_else(|| Some(serde_json::json!(self.metadata())))
+        } else {
+            None
+        };
+        let range_ms = if disk_only || clip.is_some() {
+            None
+        } else {
+            self.loop_start.zip(self.loop_end)
+        };
+        let job = Conversion {
+            target,
+            stream: if clip.is_some() { 0 } else { self.stream },
+            solo: None,
+            range_ms,
+            tags: if target == Target::TaggedFlac {
+                self.tag_fields
+                    .as_ref()
+                    .map(|fields| std::array::from_fn(|i| fields[i].read(cx).value().to_string()))
+            } else {
+                None
+            },
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.exporting = Some(cancel.clone());
+        self.edit_status = Some("Exporting a sibling copy…".into());
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            let cancelled = || cancel.load(Ordering::Relaxed);
+            let stage = Stage::new(
+                source
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("Missing folder"))?,
+            )?;
+            let check = || {
+                crate::file_watch::check_save_conflict(&source, expected)
+                    .map_err(anyhow::Error::msg)
+            };
+            if clip.is_none() {
+                check()?;
+            }
+            let staged = if let Some(report) = report {
+                stage.write("tags.json", &serde_json::to_vec_pretty(&report)?)?
+            } else if let Some(clip) = &clip {
+                let wav = stage.write("selection.wav", &clip.encode_wav_pcm16()?)?;
+                if matches!(target, Target::EditWav | Target::Wav(_)) {
+                    wav
+                } else {
+                    job.execute(&wav, &stage, &cancelled)?
+                }
+            } else if matches!(target, Target::EditWav | Target::Wav(16))
+                && job.stream == 0
+                && !convert::available()
+            {
+                let bytes = native_wav_copy(&source, range_ms, &cancelled)?;
+                stage.write("decoded.wav", &bytes)?
+            } else {
+                job.execute(&source, &stage, &cancelled)?
+            };
+            if clip.is_none() {
+                check()?;
+            }
+            anyhow::ensure!(!cancelled(), "Export cancelled");
+            convert::publish(&staged, &source, target)
+        });
+        let workspace = self.workspace.clone();
+        let source_for_open = self.path.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = work.await;
+            let opened = weak.update(cx, |this, cx| {
+                this.exporting = None;
+                this.edit_status = Some(match &result {
+                    Ok(path) => format!("Created {}", name(path)),
+                    Err(e) => format!("Export failed · {e}"),
+                });
+                cx.notify();
+                result
+                    .ok()
+                    .filter(|_| target == Target::EditWav && this.path == source_for_open)
+            });
+            if let Ok(Some(path)) = opened {
+                let _ = workspace.update_in(cx, |ws, w, cx| {
+                    ws.open_path(path.clone(), false, w, cx);
+                    if let Some(crate::tab_view::TabView::Audio(view)) = ws.active_view()
+                        && view.read(cx).path == path
+                        && !view.read(cx).editing
+                    {
+                        view.update(cx, |v, cx| v.toggle_edit(w, cx));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// The audio player's own command surface, matched exhaustively over
     /// its sub-enum — no wildcard fallthrough over foreign viewer verbs.
     pub fn apply_audio_command(
@@ -631,8 +1287,154 @@ impl AudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::viewer_commands::AudioCommand;
+        use AudioCommand::*;
+        if self.editing
+            && matches!(
+                cmd,
+                PlayPause
+                    | SeekBackward
+                    | SeekForward
+                    | GoToStart
+                    | GoToEnd
+                    | SetLoop
+                    | NextChannel
+                    | NextTrack
+                    | LoopChapter
+                    | NextMarker
+                    | AddMarker
+                    | ToggleSpectrum
+            )
+        {
+            self.edit_status = Some("Switch to Play to use playback controls".into());
+            cx.notify();
+            return;
+        }
         match cmd {
+            EditWavCopy => self.export(Target::EditWav, window, cx),
+            ExportWav => self.export(Target::Wav(self.meta.bits.max(16)), window, cx),
+            ExportFlac => self.export(Target::Flac, window, cx),
+            ExportAac => self.export(Target::Aac, window, cx),
+            ExportMp3 => self.export(Target::Mp3, window, cx),
+            ExportOpus => self.export(Target::Opus, window, cx),
+            ExportArtwork => self.export(Target::Artwork, window, cx),
+            ExportTags => self.export(Target::Json, window, cx),
+            EditTags | ExportTaggedFlac => {
+                if self.tag_fields.is_none() {
+                    self.tag_fields = Some(["Title", "Artist", "Album"].map(|key| {
+                        let text = self
+                            .meta
+                            .details
+                            .iter()
+                            .find(|(label, _)| label.eq_ignore_ascii_case(key))
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        cx.new(|cx| {
+                            InputState::new(window, cx)
+                                .placeholder(key)
+                                .default_value(text)
+                        })
+                    }));
+                }
+                if cmd == ExportTaggedFlac && self.show_tags {
+                    self.export(Target::TaggedFlac, window, cx);
+                } else {
+                    self.show_tags = !self.show_tags;
+                }
+                cx.notify();
+            }
+            ExtractAac => self.export(Target::ExtractAac, window, cx),
+            RemuxM4a => self.export(Target::RemuxM4a, window, cx),
+            CancelExport => {
+                if let Some(cancel) = &self.exporting {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            CopyDetails => {
+                let text = self
+                    .metadata()
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}\t{v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.edit_status = Some("Copied technical details".into());
+                cx.notify();
+            }
+            NextTrack | NextChannel => {
+                if cmd == NextTrack && self.meta.streams > 1 {
+                    self.stream = (self.stream + 1) % self.meta.streams;
+                    self.solo = None;
+                } else if cmd == NextChannel && self.meta.channels.unwrap_or(0) > 1 {
+                    let next = self.solo.map_or(0, |c| c + 1);
+                    self.solo =
+                        (next < self.meta.channels.unwrap_or_default() as usize).then_some(next);
+                } else {
+                    self.edit_status = Some("No additional streams or channels".into());
+                    cx.notify();
+                    return;
+                }
+                self.refresh_playback(window, cx);
+            }
+            SetLoop => {
+                match (self.loop_start, self.loop_end) {
+                    (Some(_), Some(_)) => {
+                        self.loop_start = None;
+                        self.loop_end = None;
+                    }
+                    (Some(a), None) if self.position_ms > a => {
+                        self.loop_end = Some(self.position_ms);
+                        self.seek_to_ms(a, window, cx);
+                    }
+                    _ => self.loop_start = Some(self.position_ms),
+                }
+                cx.notify();
+            }
+            AddMarker => {
+                self.markers.push(self.position_ms);
+                self.markers.sort_unstable();
+                self.markers.dedup();
+                cx.notify();
+            }
+            LoopChapter => {
+                let boundaries = self
+                    .meta
+                    .markers
+                    .iter()
+                    .map(|(at, _)| *at)
+                    .chain(self.markers.iter().copied());
+                if let Some((a, b)) =
+                    chapter_range(boundaries, self.position_ms, self.duration_ms())
+                {
+                    self.loop_start = Some(a);
+                    self.loop_end = Some(b);
+                    self.seek_to_ms(a, window, cx);
+                    self.edit_status =
+                        Some("Chapter selected · audio exports use this range".into());
+                } else {
+                    self.edit_status = Some("No chapter or cue at this position".into());
+                }
+                cx.notify();
+            }
+            NextMarker => {
+                let times = self
+                    .markers
+                    .iter()
+                    .copied()
+                    .chain(self.meta.markers.iter().map(|m| m.0));
+                if let Some(at) = times
+                    .clone()
+                    .filter(|&t| t > self.position_ms)
+                    .min()
+                    .or_else(|| times.min())
+                {
+                    self.seek_to_ms(at, window, cx);
+                }
+            }
+            ToggleSpectrum => {
+                self.spectrum = !self.spectrum;
+                cx.notify();
+            }
+
             AudioCommand::PlayPause => self.toggle_play(window, cx),
             AudioCommand::SeekBackward => {
                 self.seek_to_ms(
@@ -660,32 +1462,70 @@ impl AudioView {
     }
 
     fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing {
+        if self.saving {
+            return;
+        }
+        if self.editing {
+            self.editing = false;
+            self.edit_status = self
+                .is_dirty()
+                .then(|| "Playing saved audio · unsaved edits retained".into());
+            if !self.is_dirty() {
+                self.refresh_playback(window, cx);
+            }
+        } else if self.edit_buffer.is_some() {
             if self.playing {
                 self.toggle_play(window, cx);
             }
-            if self.edit_buffer.is_none() {
-                match fs::read(&self.path)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|bytes| omni_core::audio_edit::AudioBuffer::decode_wav_pcm16(&bytes))
-                {
-                    Ok(buf) => {
-                        self.edit_buffer = Some(buf);
-                        self.edit_sel = (0.0, 1.0);
-                        self.edit_status = Some("WAV loaded for editing".into());
-                    }
-                    Err(err) => {
-                        self.edit_status =
-                            Some(format!("Edit save supports 16-bit PCM WAV ({err})"));
-                    }
-                }
-            }
-        } else if self.is_dirty() {
-            self.edit_status = Some("Unsaved WAV edits kept in memory".into());
+            self.editing = true;
+            self.edit_status = None;
         } else {
-            self.reload(window, cx);
+            let path = self.path.clone();
+            let generation = self.watch.generation();
+            let expected = self.watch.observed();
+            if fs::metadata(&path).is_ok_and(|m| m.len() <= 1024 * 1024) {
+                self.finish_edit_load(load_edit(&path, expected), window, cx);
+            } else {
+                self.edit_status = Some("Checking WAV for editing…".into());
+                let work = cx
+                    .background_executor()
+                    .spawn(async move { load_edit(&path, expected) });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let result = work.await;
+                    let _ = weak.update_in(cx, |this, w, cx| {
+                        if this.watch.fresh(generation) && this.edit_buffer.is_none() {
+                            this.finish_edit_load(result, w, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
         }
-        self.editing = !self.editing;
+        cx.notify();
+    }
+
+    fn finish_edit_load(
+        &mut self,
+        result: anyhow::Result<(AudioBuffer, (Stamp, u64))>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok((buf, revision)) => {
+                if self.playing {
+                    self.toggle_play(window, cx);
+                }
+                self.edit_baseline = Some(revision);
+                self.edit_peaks = buf.peaks(96);
+                self.edit_buffer = Some(buf);
+                self.edit_sel = (0., 1.);
+                self.editing = true;
+                self.edit_status = None;
+            }
+            Err(e) => {
+                self.edit_status = Some(format!("Cannot edit in place · {e}. Try Edit a WAV Copy."))
+            }
+        }
         cx.notify();
     }
 
@@ -712,61 +1552,86 @@ impl AudioView {
     }
 
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
-        let Some(buf) = self.edit_buffer.as_ref() else {
-            let msg = "Only 16-bit PCM WAV files can be overwritten in place".to_owned();
-            self.edit_status = Some(msg.clone());
+        let (Some(buf), Some(expected)) = (&self.edit_buffer, self.edit_baseline) else {
+            let reason = "Open a writable 16-bit PCM WAV in Edit before saving".to_owned();
+            self.edit_status = Some(reason.clone());
             cx.notify();
-            return gpui::Task::ready(Err(msg));
+            return Task::ready(Err(reason));
         };
+        if self.saving {
+            return Task::ready(Err("WAV save already in progress".into()));
+        }
+        if !buf.is_dirty() {
+            return Task::ready(Ok(()));
+        }
+        self.saving = true;
+        let snapshot = buf.snapshot();
         let path = self.path.clone();
-        let expected = self.watch.loaded();
-        let snapshot = buf.clone();
+        let destination = path.clone();
         let work = cx.background_executor().spawn(async move {
-            crate::file_watch::check_save_conflict(&path, expected)?;
-            let bytes = snapshot.encode_wav_pcm16();
-            save_via_unique_temp(&path, "wav", &bytes).map_err(|err| format!("{err}"))?;
-            Ok::<_, String>((crate::file_watch::Stamp::read(&path), snapshot))
+            let bytes = snapshot.encode_wav_pcm16().map_err(|e| e.to_string())?;
+            save_via_unique_temp(&destination, "wav", &bytes, Some(expected))
+                .map_err(|err| err.to_string())?;
+            Ok::<_, String>((Stamp::read(&destination), fingerprint(&bytes)))
         });
         cx.spawn(async move |weak, cx| {
             let result = work.await;
-            let _ = weak.update(cx, |this, cx| match &result {
-                Ok((stamp, snapshot)) => {
-                    this.watch.observe(*stamp);
-                    this.file_size = stamp.len;
-                    if let Some(buf) = this.edit_buffer.as_mut()
-                        && buf.samples() == snapshot.samples()
-                    {
-                        buf.clear_dirty();
+            weak.update(cx, |this, cx| {
+                this.saving = false;
+                cx.notify();
+                match result {
+                    Ok(revision) if this.path == path && this.edit_baseline == Some(expected) => {
+                        this.watch.observe(revision.0);
+                        this.file_size = revision.0.len;
+                        this.edit_baseline = Some(revision);
+                        if let Some(buf) = this.edit_buffer.as_mut() {
+                            buf.clear_dirty();
+                        }
+                        this.refresh_after_save = !this.editing;
+                        this.edit_status = Some("Saved WAV".into());
+                        Ok(())
                     }
-                    this.edit_status = Some("Saved WAV".into());
-                    cx.notify();
+                    other => {
+                        let reason = other
+                            .err()
+                            .unwrap_or_else(|| "Audio changed during save".into());
+                        this.edit_status = Some(format!("Save failed · {reason}"));
+                        Err(reason)
+                    }
                 }
-                Err(err) => {
-                    omni_core::observability::error(
-                        "omni_pane::audio",
-                        "save_error",
-                        format!("Failed to save WAV: {err}"),
-                        Some(serde_json::json!({ "path": this.path.display().to_string() })),
-                    );
-                    this.edit_status = Some(format!("Save failed: {err}"));
-                    cx.notify();
-                }
-            });
-            result.map(|_| ())
+            })
+            .map_err(|e| e.to_string())?
         })
     }
 
-    fn render_edit_mode(&self, cx: &mut Context<Self>) -> AnyElement {
-        let peaks: Vec<f32> = self
-            .edit_buffer
-            .as_ref()
-            .map(|b| b.peaks(96))
-            .or_else(|| {
-                self.peaks
-                    .as_ref()
-                    .map(|p| p.iter().copied().take(96).collect())
+    fn command_button(&self, id: &'static str, label: &'static str, cmd: AudioCommand) -> Button {
+        let run = self.workspace_run.clone();
+        Button::new(id)
+            .small()
+            .label(label)
+            .on_click(move |_, w, cx| {
+                if let Some(run) = &run {
+                    run(Command::Viewer(ViewerCommand::Audio(cmd)), w, cx);
+                }
             })
-            .unwrap_or_default();
+    }
+
+    fn selection_fraction(&self, x: Pixels) -> f32 {
+        let bounds = self.edit_bounds.get();
+        ((px_f64(x) - px_f64(bounds.origin.x)) / px_f64(bounds.size.width).max(1.)).clamp(0., 1.)
+            as f32
+    }
+
+    fn selected_ms(&self) -> u64 {
+        let (a, b) = self.edit_frame_range();
+        self.edit_buffer
+            .as_ref()
+            .map_or(0, |buf| (b - a) as u64 * 1000 / buf.sample_rate() as u64)
+    }
+
+    fn render_edit_mode(&self, cx: &mut Context<Self>) -> AnyElement {
+        let peaks = self.edit_peaks.clone();
+        let bounds = self.edit_bounds.clone();
         let status = self
             .edit_status
             .clone()
@@ -777,6 +1642,36 @@ impl AudioView {
         );
         let bar_count = peaks.len().max(1);
         let waveform = div()
+            .id("audio-edit-selection")
+            .relative()
+            .child(
+                canvas(move |rect, _, _| bounds.set(rect), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let x = this.selection_fraction(event.position.x);
+                    this.edit_sel = (x, x);
+                    this.edit_dragging = true;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.edit_dragging && event.dragging() {
+                    this.edit_sel.1 = this.selection_fraction(event.position.x);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.edit_dragging = false),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.edit_dragging = false),
+            )
             .w_full()
             .h(px(120.))
             .px_2()
@@ -798,128 +1693,109 @@ impl AudioView {
                 })
             }));
 
-        let btn = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_size(px(12.))
-                .bg(cx.theme().background)
-                .border_1()
-                .border_color(cx.theme().border)
-                .cursor_pointer()
-                .child(label)
-        };
-
+        use EditAction::*;
+        let fixed = self
+            .edit_buffer
+            .as_ref()
+            .is_some_and(AudioBuffer::fixed_timeline);
+        let buttons = [
+            ("audio-cut", "Cut", Cut),
+            ("audio-copy", "Copy", Copy),
+            ("audio-paste", "Paste", Paste),
+            ("audio-trim", "Trim", Trim),
+            ("audio-normalize", "Normalize", Normalize),
+            ("fade-in", "Fade In", FadeIn),
+            ("fade-out", "Fade Out", FadeOut),
+            ("audio-undo", "Undo", Undo),
+            ("audio-redo", "Redo", Redo),
+            ("audio-select-all", "Select All", SelectAll),
+        ];
+        let controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .children(
+                buttons
+                    .into_iter()
+                    .filter(move |(_, _, action)| !fixed || !matches!(action, Cut | Trim | Paste))
+                    .map(|(id, label, action)| {
+                        Button::new(id).small().label(label).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if this.saving {
+                                    return;
+                                }
+                                let (a, b) = this.edit_frame_range();
+                                let Some(buf) = this.edit_buffer.as_mut() else {
+                                    return;
+                                };
+                                let done = match action {
+                                    Cut => buf.cut(a, b),
+                                    Copy => buf.copy(a, b),
+                                    Paste => buf.paste(a),
+                                    Trim => buf.trim(a, b),
+                                    Normalize => buf.normalize(a, b),
+                                    FadeIn => buf.fade(a, b, true),
+                                    FadeOut => buf.fade(a, b, false),
+                                    Undo => buf.undo(),
+                                    Redo => buf.redo(),
+                                    SelectAll => true,
+                                };
+                                if done && matches!(action, Trim | SelectAll) {
+                                    this.edit_sel = (0., 1.);
+                                }
+                                if done && !matches!(action, Copy | SelectAll) {
+                                    this.edit_peaks = buf.peaks(96);
+                                }
+                                this.edit_status = Some(if done {
+                                    label.to_owned()
+                                } else {
+                                    format!("{label} unavailable for this selection")
+                                });
+                                cx.notify();
+                            },
+                        ))
+                    }),
+            )
+            .child(self.command_button(
+                "audio-clip",
+                "Export selection to WAV",
+                AudioCommand::ExportWav,
+            ));
+        let lock_reason =
+            "Length locked to preserve cues or extra chunks. Export a selection to change length.";
+        let selection = format!(
+            "{} ms · {}%–{}% · {}",
+            self.selected_ms(),
+            (sel_start * 100.).round() as i32,
+            (sel_end * 100.).round() as i32,
+            status
+        );
         div()
+            .id("audio-edit-view")
             .size_full()
+            .overflow_y_scroll()
             .p_4()
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        btn("audio-cut", "Cut").on_click(cx.listener(|this, _, _, cx| {
-                            let (a, b) = this.edit_frame_range();
-                            if let Some(buf) = this.edit_buffer.as_mut()
-                                && buf.cut(a, b)
-                            {
-                                this.edit_status = Some("Cut selection".into());
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(
-                        btn("audio-copy", "Copy").on_click(cx.listener(|this, _, _, cx| {
-                            let (a, b) = this.edit_frame_range();
-                            if let Some(buf) = this.edit_buffer.as_mut()
-                                && buf.copy(a, b)
-                            {
-                                this.edit_status = Some("Copied selection".into());
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(
-                        btn("audio-paste", "Paste").on_click(cx.listener(|this, _, _, cx| {
-                            let (a, _) = this.edit_frame_range();
-                            if let Some(buf) = this.edit_buffer.as_mut()
-                                && buf.paste(a)
-                            {
-                                this.edit_status = Some("Pasted".into());
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(
-                        btn("audio-trim", "Trim").on_click(cx.listener(|this, _, _, cx| {
-                            let (a, b) = this.edit_frame_range();
-                            if let Some(buf) = this.edit_buffer.as_mut()
-                                && buf.trim(a, b)
-                            {
-                                this.edit_sel = (0.0, 1.0);
-                                this.edit_status = Some("Trimmed".into());
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(btn("audio-normalize", "Normalize").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let (a, b) = this.edit_frame_range();
-                            if let Some(buf) = this.edit_buffer.as_mut()
-                                && buf.normalize(a, b)
-                            {
-                                this.edit_status = Some("Normalized".into());
-                                cx.notify();
-                            }
-                        },
-                    )))
-                    .child(
-                        btn("audio-undo", "Undo").on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(buf) = this.edit_buffer.as_mut()
-                                && buf.undo()
-                            {
-                                this.edit_status = Some("Undid edit".into());
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(
-                        btn("audio-redo", "Redo").on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(buf) = this.edit_buffer.as_mut()
-                                && buf.redo()
-                            {
-                                this.edit_status = Some("Redid edit".into());
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(btn("audio-save", "Save WAV").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.save_edits(cx).detach();
-                        },
-                    ))),
-            )
+            .child(controls)
+            .child(self.render_tags())
+            .when(self.exporting.is_some(), |el| {
+                el.child(self.command_button(
+                    "audio-cancel",
+                    "Cancel export",
+                    AudioCommand::CancelExport,
+                ))
+            })
+            .when(fixed, |el| el.child(lock_reason))
+            .child("Drag to select · exports omit original tags, cues and artwork")
             .child(waveform)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "Selection: {}%–{}% · {}",
-                        (sel_start * 100.0).round() as i32,
-                        (sel_end * 100.0).round() as i32,
-                        status
-                    )),
+                    .child(selection),
             )
             .into_any_element()
     }
@@ -1031,15 +1907,17 @@ impl AudioView {
         let Some(player) = self.player.clone() else {
             return;
         };
-        let path = self.path.clone();
+        let path = self.play_path.clone();
+        let stage = self.stage.clone();
         let generation = self.watch.generation();
         let duration = self.duration_ms();
         let target = clamp_audio_position(target_ms, duration);
         let volume = self.volume;
         let speed = self.speed;
-        let work = cx
-            .background_executor()
-            .spawn(async move { open_decoder(path) });
+        let work = cx.background_executor().spawn(async move {
+            let _keep = stage;
+            open_decoder(path)
+        });
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, _, cx| {
@@ -1077,11 +1955,11 @@ impl AudioView {
         .detach();
     }
 
-    fn start_position_ticker(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |weak, cx| {
+    fn start_position_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |weak, cx| {
             loop {
                 Timer::after(Duration::from_millis(POSITION_TICK_MS)).await;
-                let Ok(()) = weak.update(cx, |this, cx| this.tick(cx)) else {
+                let Ok(()) = weak.update_in(cx, |this, w, cx| this.tick(w, cx)) else {
                     break;
                 };
             }
@@ -1091,7 +1969,11 @@ impl AudioView {
 
     /// Polls the shared `Player` into `position_ms`/`playing` so the transport,
     /// tab indicator and session persistence stay current.
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.refresh_after_save) {
+            self.refresh_playback(window, cx);
+            return;
+        }
         let Some(player) = self.player.clone() else {
             return;
         };
@@ -1104,6 +1986,12 @@ impl AudioView {
             self.playing = playing_now;
             changed = true;
             if !playing_now && empty {
+                if let (Some(a), Some(_)) = (self.loop_start, self.loop_end)
+                    && !self.editing
+                {
+                    self.rearm(a, true, window, cx);
+                    return;
+                }
                 // Natural track end: stop state at (known) duration.
                 let duration = self.duration_ms();
                 if duration > 0 {
@@ -1113,6 +2001,18 @@ impl AudioView {
         }
         if playing_now {
             let pos = progress_to_file_ms(player.get_pos(), self.speed);
+            if let (Some(a), Some(b)) = (self.loop_start, self.loop_end)
+                && pos >= b
+            {
+                if player.try_seek(file_to_progress_ms(a, self.speed)).is_ok() {
+                    self.position_ms = a;
+                } else {
+                    self.loop_start = None;
+                    self.loop_end = None;
+                }
+                cx.notify();
+                return;
+            }
             if pos != self.position_ms {
                 self.position_ms = pos;
                 changed = true;
@@ -1124,123 +2024,85 @@ impl AudioView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_dirty() && !self.saving {
+            self.edit_buffer = None;
+            self.tag_fields = None;
+            self.show_tags = false;
+            self.edit_baseline = None;
+            self.editing = false;
+            self.edit_peaks.clear();
+        }
+        self.stream = 0;
+        self.solo = None;
+        self.loop_start = None;
+        self.loop_end = None;
+        self.markers.clear();
+        self.refresh_playback(window, cx);
+    }
+
+    fn refresh_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.watch.bump();
         let generation = self.watch.generation();
         self.probed = false;
         self.error = None;
-        // Stopping playback on reload is deliberate: a changed file must never
-        // keep sounding, and restored tabs resume paused at the saved position.
         self.player = None;
         self.playing = false;
         self.peaks = None;
-        let peaks_gen = self.bump_peaks_generation();
-        let active_peaks_gen = self.active_peaks_gen.clone();
-
+        self.stage = None;
+        let expected = self.bump_peaks_generation();
+        let active = self.active_peaks_gen.clone();
         let path = self.path.clone();
-        let resume_ms = self.position_ms;
-        let speed = self.speed;
-        let volume = self.volume;
+        let (stream, solo, speed, volume, resume) = (
+            self.stream,
+            self.solo,
+            self.speed,
+            self.volume,
+            self.position_ms,
+        );
         let work = cx.background_executor().spawn(async move {
-            let probe = probe_audio(&path);
-            let (stamp, file_size) = (probe.stamp, probe.file_size);
-            let meta = match probe.result {
-                Ok(meta) => meta,
-                Err(reason) => {
-                    return OpenOutcome {
-                        stamp,
-                        file_size,
-                        result: Err(reason),
-                    };
-                }
-            };
-            let mixer = match ensure_output() {
-                Ok(mixer) => mixer,
-                Err(reason) => {
-                    return OpenOutcome {
-                        stamp,
-                        file_size,
-                        result: Err(reason),
-                    };
-                }
-            };
-            let decoder = match open_decoder(path) {
-                Ok(decoder) => decoder,
-                Err(reason) => {
-                    return OpenOutcome {
-                        stamp,
-                        file_size,
-                        result: Err(reason),
-                    };
-                }
-            };
-            // Never auto-play: construct paused, seek to the clamped resume
-            // position, then hand the source to the shared mixer. set_speed
-            // lands before the seek so rodio's Speed::try_seek scales the
-            // converted target by the restored factor.
-            let speed = clamp_audio_speed(speed);
-            let (player, source) = Player::new();
-            player.pause();
-            player.append(decoder);
-            mixer.add(source);
-            player.set_speed(speed);
-            player.set_volume(volume);
-            let _ = player.try_seek(file_to_progress_ms(
-                clamp_audio_position(resume_ms, meta.duration_ms),
-                speed,
-            ));
-            OpenOutcome {
-                stamp,
-                file_size,
-                result: Ok(OpenedAudio {
-                    player: Arc::new(player),
-                    meta,
-                }),
-            }
+            playback(&path, stream, solo, speed, volume, resume, &|| {
+                active.load(Ordering::Relaxed) != expected
+            })
         });
-
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, _, cx| {
                 if !this.watch.fresh(generation) {
                     return;
                 }
-                this.watch.observe(shared_stamp(outcome.stamp));
-                this.file_size = outcome.file_size;
+                this.watch.observe(outcome.stamp);
+                this.file_size = outcome.stamp.len;
                 this.probed = true;
-                match outcome.result {
-                    Ok(opened) => {
-                        this.player = Some(opened.player);
-                        let duration = opened.meta.duration_ms;
-                        this.meta = opened.meta;
-                        this.position_ms = clamp_audio_position(this.position_ms, duration);
-                        this.error = None;
-                    }
-                    Err(reason) => {
-                        this.player = None;
-                        this.meta = AudioMeta::default();
-                        this.error = Some(reason);
-                    }
+                this.meta = outcome.meta;
+                this.play_path = outcome.play_path;
+                this.stage = outcome.stage;
+                this.position_ms = clamp_audio_position(this.position_ms, this.duration_ms());
+                match outcome.player {
+                    Ok(player) => this.player = Some(player),
+                    Err(reason) => this.error = Some(reason),
                 }
+                let active = this.active_peaks_gen.clone();
+                let path = this.play_path.clone();
+                let stage = this.stage.clone();
+                let work = cx.background_executor().spawn(async move {
+                    let _keep = stage;
+                    decode_peaks(&path, expected, &active)
+                });
+                cx.spawn(async move |weak, cx| {
+                    let wave = work.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.peaks_generation == expected {
+                            this.peaks = wave.map(Arc::new);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
                 cx.notify();
             });
         })
         .detach();
-
-        let peaks_path = self.path.clone();
-        let peaks_work = cx
-            .background_executor()
-            .spawn(async move { decode_peaks(&peaks_path, peaks_gen, &active_peaks_gen) });
-        cx.spawn_in(window, async move |weak, cx| {
-            let peaks = peaks_work.await;
-            let _ = weak.update(cx, |this, cx| {
-                if !this.watch.fresh(generation) || this.peaks_generation != peaks_gen {
-                    return;
-                }
-                this.peaks = peaks.map(Arc::new);
-                cx.notify();
-            });
-        })
-        .detach();
+        cx.notify();
     }
 
     fn reveal_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1264,7 +2126,7 @@ impl AudioView {
     }
 
     fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.probed && self.error.is_none() {
+        if !self.editing && self.probed && self.error.is_none() {
             self.reveal_hud(window, cx);
         }
     }
@@ -1288,6 +2150,129 @@ impl AudioView {
         cx.stop_propagation();
     }
 
+    fn render_analysis(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(wave) = self.peaks.clone() else {
+            return div().into_any_element();
+        };
+        let spectrum = self.spectrum;
+        let muted = cx.theme().muted_foreground;
+        let accent = cx.theme().accent;
+        let duration = self.duration_ms().max(1);
+        let position = self.position_ms as f32 / duration as f32;
+        let marks: Vec<_> = self
+            .markers
+            .iter()
+            .copied()
+            .chain(self.meta.markers.iter().map(|v| v.0))
+            .chain(self.loop_start)
+            .chain(self.loop_end)
+            .collect();
+        let bounds = self.edit_bounds.clone();
+        let chart = canvas(
+            move |rect, _, _| bounds.set(rect),
+            move |rect, _, window, _| {
+                let width = px_f64(rect.size.width) as f32;
+                let height = px_f64(rect.size.height) as f32;
+                let mut paint = |x: f32, y: f32, w: f32, h: f32, color| {
+                    window.paint_quad(fill(
+                        Bounds {
+                            origin: gpui::point(rect.origin.x + px(x), rect.origin.y + px(y)),
+                            size: gpui::size(px(w), px(h)),
+                        },
+                        color,
+                    ))
+                };
+                let covered = width * wave.coverage as f32;
+                if spectrum {
+                    let cols = (covered / 3.).ceil().clamp(1., 360.) as usize;
+                    for i in 0..cols {
+                        let bins = &wave.spectrum[i * wave.spectrum.len() / cols];
+                        let w = covered / cols as f32;
+                        let h = height / bins.len() as f32;
+                        for (j, &v) in bins.iter().rev().enumerate() {
+                            if v > 0.04 {
+                                paint(i as f32 * w, j as f32 * h, w, h, accent.opacity(v));
+                            }
+                        }
+                    }
+                } else {
+                    let h = height / wave.channels.len().max(1) as f32;
+                    let count = (covered / 3.).ceil().clamp(1., 1000.) as usize;
+                    let pitch = covered / count as f32;
+                    for (row, channel) in wave.channels.iter().enumerate() {
+                        for (i, v) in visible_bar_peaks(channel, count).into_iter().enumerate() {
+                            let x = i as f32 * pitch;
+                            let bar = (v * h * 0.9).max(1.);
+                            paint(
+                                x,
+                                (row as f32 + 0.5) * h - bar / 2.,
+                                (pitch - 1.).max(1.),
+                                bar,
+                                if x <= position * width { accent } else { muted },
+                            );
+                        }
+                    }
+                }
+                for at in marks {
+                    paint(at as f32 / duration as f32 * width, 0., 1., height, muted);
+                }
+                paint(position * width, 0., 2., height, accent);
+            },
+        )
+        .absolute()
+        .inset_0();
+        div()
+            .id("audio-analysis")
+            .relative()
+            .w_full()
+            .h(px(132.))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(cx.theme().muted)
+            .rounded_md()
+            .cursor_pointer()
+            .child(chart)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, w, cx| {
+                    let target = (this.selection_fraction(event.position.x) as f64
+                        * this.duration_ms() as f64) as u64;
+                    this.seek_to_ms(target, w, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_tags(&self) -> AnyElement {
+        let Some(fields) = self.tag_fields.as_ref().filter(|_| self.show_tags) else {
+            return div().into_any_element();
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child("Tags for a new FLAC copy · other tags and artwork omitted")
+            .children(
+                ["Title", "Artist", "Album"]
+                    .into_iter()
+                    .zip(fields)
+                    .map(|(label, field)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().w(px(64.)).child(label))
+                            .child(Input::new(field))
+                    }),
+            )
+            .child(self.command_button(
+                "audio-tag-export",
+                "Export tagged FLAC",
+                AudioCommand::ExportTaggedFlac,
+            ))
+            .into_any_element()
+    }
+
     fn render_summary(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut parts: Vec<String> = Vec::new();
         if let Some(codec) = &self.meta.codec {
@@ -1299,18 +2284,121 @@ impl AudioView {
         if let Some(channels) = channels_label(self.meta.channels) {
             parts.push(channels);
         }
-        let subtitle = if parts.is_empty() {
-            "Press space to play".to_owned()
-        } else {
-            parts.join(" · ")
+        if self.meta.streams > 1 {
+            parts.push(format!("Stream {}/{}", self.stream + 1, self.meta.streams));
+        }
+        if let Some(solo) = self.solo {
+            parts.push(format!("Solo channel {}", solo + 1));
+        }
+        if let Some(a) = self.loop_start {
+            let b = self
+                .loop_end
+                .map(format_audio_time)
+                .unwrap_or_else(|| "…".into());
+            parts.push(format!("A/B {}–{b}", format_audio_time(a)));
+        }
+        if !self.markers.is_empty() {
+            parts.push(format!("{} markers", self.markers.len()));
+        }
+        if let Some(wave) = &self.peaks
+            && wave.coverage < 1.
+        {
+            parts.push(coverage_label(wave.coverage));
+        }
+        if self.spectrum {
+            parts.push("Spectrogram · first channel".into());
+        }
+        let subtitle = parts.join(" · ");
+        let loop_label = match (self.loop_start, self.loop_end) {
+            (None, _) => "Set A",
+            (_, None) => "Set B",
+            _ => "Clear loop",
         };
+        let controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(self.command_button("audio-loop", loop_label, AudioCommand::SetLoop))
+            .child(self.command_button("audio-marker", "Add marker", AudioCommand::AddMarker))
+            .when(
+                !self.markers.is_empty() || !self.meta.markers.is_empty(),
+                |el| {
+                    el.child(self.command_button(
+                        "audio-next-marker",
+                        "Next marker",
+                        AudioCommand::NextMarker,
+                    ))
+                },
+            )
+            .when(
+                !self.meta.markers.is_empty() || !self.markers.is_empty(),
+                |el| {
+                    el.child(self.command_button(
+                        "audio-chapter",
+                        "Loop chapter",
+                        AudioCommand::LoopChapter,
+                    ))
+                },
+            )
+            .when(self.meta.streams > 1, |el| {
+                el.child(self.command_button("audio-track", "Next stream", AudioCommand::NextTrack))
+            })
+            .when(self.meta.channels.unwrap_or_default() > 1, |el| {
+                el.child(self.command_button("audio-solo", "Cycle solo", AudioCommand::NextChannel))
+            })
+            .child(self.command_button(
+                "audio-spectrum",
+                if self.spectrum {
+                    "Waveform"
+                } else {
+                    "Spectrogram"
+                },
+                AudioCommand::ToggleSpectrum,
+            ));
+        let mut actions = div()
+            .flex()
+            .gap_2()
+            .flex_wrap()
+            .child(self.command_button(
+                "audio-wav-copy",
+                "Edit a WAV Copy",
+                AudioCommand::EditWavCopy,
+            ))
+            .child(self.command_button("audio-report", "Copy details", AudioCommand::CopyDetails))
+            .child(self.command_button(
+                "audio-tags",
+                if self.show_tags {
+                    "Hide tags"
+                } else {
+                    "Edit tags for copy"
+                },
+                AudioCommand::EditTags,
+            ));
+        if self.meta.artwork {
+            actions = actions.child(self.command_button(
+                "audio-cover",
+                "Export cover PNG",
+                AudioCommand::ExportArtwork,
+            ));
+        }
+        if self.exporting.is_some() {
+            actions = actions.child(self.command_button(
+                "audio-cancel",
+                "Cancel export",
+                AudioCommand::CancelExport,
+            ));
+        }
+        let export_note = "Copies use the current stream or A/B range. Edit copies use 16-bit PCM. Audio exports omit original tags, cues and artwork. Lossless conversion cannot recover lost detail.";
         div()
+            .id("audio-summary")
             .size_full()
+            .overflow_y_scroll()
+            .p_4()
+            .pb(px(60.))
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_1()
+            .gap_2()
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1323,11 +2411,29 @@ impl AudioView {
                     .text_color(cx.theme().muted_foreground)
                     .child(subtitle),
             )
+            .child(self.render_analysis(cx))
+            .child(controls)
+            .when_some(self.meta.edit_refusal.clone(), |el, reason| {
+                el.child(
+                    div()
+                        .text_size(px(12.))
+                        .child(format!("In-place editing unavailable · {reason}")),
+                )
+            })
+            .child(actions)
+            .child(self.render_tags())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(export_note),
+            )
+            .when_some(self.edit_status.clone(), |el, status| el.child(status))
             .into_any_element()
     }
 
     fn render_transport(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.error.is_some() || !self.probed || self.player.is_none() {
+        if self.editing || self.error.is_some() || !self.probed || self.player.is_none() {
             return div().into_any_element();
         }
         // Deliberate exception to the 2s fade: while playing the transport
@@ -1356,7 +2462,8 @@ impl AudioView {
                 paint_seek_bar(
                     bounds,
                     fraction,
-                    &peaks,
+                    &peaks.peaks,
+                    peaks.coverage,
                     accent,
                     track_color,
                     bar_color,
@@ -1496,6 +2603,7 @@ impl AudioView {
                             .child(format!("Format: {}", self.format)),
                     )
                     .child(div().text_color(cx.theme().danger).child(reason.to_owned()))
+                    .when_some(self.edit_status.clone(), |el, status| el.child(status))
                     .child(
                         div()
                             .mt_1()
@@ -1538,6 +2646,7 @@ fn paint_seek_bar(
     bounds: Bounds<Pixels>,
     fraction: f64,
     peaks: &[f32],
+    coverage: f64,
     accent: gpui::Hsla,
     track_color: gpui::Hsla,
     bar_color: gpui::Hsla,
@@ -1578,19 +2687,19 @@ fn paint_seek_bar(
 
     // Waveform bars overlay once peaks are ready, downsampled to visible bars.
     let bar_w = 3.0_f64;
-    let bar_count = ((width / bar_w).floor() as usize)
+    let bar_count = ((width * coverage / bar_w).floor() as usize)
         .min(WAVEFORM_BUCKETS)
         .max(1);
     let bars = visible_bar_peaks(peaks, bar_count);
     if bars.is_empty() {
         return;
     }
-    let bar_pitch = width / bars.len() as f64;
+    let bar_pitch = width * coverage / bars.len() as f64;
     let max_h = (height - 8.0).max(4.0);
     let mut muted = bar_color;
     muted.a *= 0.6;
     for (ix, &peak) in bars.iter().enumerate() {
-        let played = (ix as f64 + 0.5) / bars.len() as f64 <= fraction;
+        let played = (ix as f64 + 0.5) * coverage / bars.len() as f64 <= fraction;
         let bar_h = (2.0 + peak as f64 * max_h).max(2.0);
         let x = px_f64(bounds.origin.x) + ix as f64 * bar_pitch;
         window.paint_quad(fill(
@@ -1615,7 +2724,7 @@ impl crate::file_watch::Watched for AudioView {
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.is_dirty() {
             self.edit_status =
-                Some("File changed on disk — save or discard edits before reloading".into());
+                Some("File changed on disk · export a WAV copy to keep both versions".into());
             cx.notify();
             return;
         }
@@ -1643,6 +2752,16 @@ impl Render for AudioView {
                     ("Go to Audio Start", audio(AudioCommand::GoToStart)),
                     ("Go to Audio End", audio(AudioCommand::GoToEnd)),
                     ("Edit / Play Audio", audio(AudioCommand::ToggleEdit)),
+                    ("Edit a WAV Copy", audio(AudioCommand::EditWavCopy)),
+                    ("Export Audio to WAV", audio(AudioCommand::ExportWav)),
+                    ("Export Audio to FLAC", audio(AudioCommand::ExportFlac)),
+                    ("Export Audio to AAC in M4A", audio(AudioCommand::ExportAac)),
+                    ("Export Audio to MP3", audio(AudioCommand::ExportMp3)),
+                    ("Export Audio Tags as JSON", audio(AudioCommand::ExportTags)),
+                    (
+                        "Copy Audio Technical Details",
+                        audio(AudioCommand::CopyDetails),
+                    ),
                 ] {
                     let run_cb = run_cb.clone();
                     menu = menu.item(
@@ -1706,6 +2825,32 @@ impl Render for AudioView {
     }
 }
 
+fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut h = DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
+}
+
+fn read_edit_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = vec![];
+    fs::File::open(path)?
+        .take(MAX_EDIT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX_EDIT_BYTES, "File too large");
+    Ok(bytes)
+}
+
+fn load_edit(path: &Path, expected: Option<Stamp>) -> anyhow::Result<(AudioBuffer, (Stamp, u64))> {
+    editable_info(path)?;
+    let stamp = Stamp::read(path);
+    crate::file_watch::check_save_conflict(path, expected).map_err(anyhow::Error::msg)?;
+    let bytes = read_edit_bytes(path)?;
+    let buf = AudioBuffer::decode_wav_pcm16(&bytes)?;
+    crate::file_watch::check_save_conflict(path, Some(stamp)).map_err(anyhow::Error::msg)?;
+    Ok((buf, (stamp, fingerprint(&bytes))))
+}
+
 /// Unique temp path beside `path` for an atomic save: pid plus an invocation
 /// counter, mirroring `omni_core::store::save_text`, so overlapping saves
 /// never share (and truncate) one deterministic temp file.
@@ -1721,15 +2866,43 @@ fn unique_temp_path(path: &Path, label: &str) -> PathBuf {
 /// Write `bytes` to `path` atomically: create a unique temp file exclusively
 /// (no-clobber), write, then rename over `path`. The temp is removed if any
 /// step fails.
-fn save_via_unique_temp(path: &Path, label: &str, bytes: &[u8]) -> std::io::Result<()> {
+fn save_via_unique_temp(
+    path: &Path,
+    label: &str,
+    bytes: &[u8],
+    expected: Option<(Stamp, u64)>,
+) -> anyhow::Result<()> {
     let tmp = unique_temp_path(path, label);
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.write(true).create_new(true).open(&tmp)?;
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_EDIT_BYTES,
+            "Edited WAV exceeds the 128 MiB limit"
+        );
         file.write_all(bytes)?;
-        fs::rename(&tmp, path)
+        if expected.is_some() {
+            file.set_permissions(fs::metadata(path)?.permissions())?;
+        }
+        file.sync_all()?;
+        if let Some((stamp, hash)) = expected {
+            editable_info(path)?;
+            crate::file_watch::check_save_conflict(path, Some(stamp))
+                .map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                fingerprint(&read_edit_bytes(path)?) == hash,
+                "WAV changed on disk. Export a copy to keep both versions."
+            );
+            crate::file_watch::check_save_conflict(path, Some(stamp))
+                .map_err(anyhow::Error::msg)?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -1752,12 +2925,79 @@ mod tests {
             unique_temp_path(&path, "wav"),
             unique_temp_path(&path, "wav")
         );
-        save_via_unique_temp(&path, "wav", b"first").unwrap();
-        save_via_unique_temp(&path, "wav", b"second").unwrap();
+        save_via_unique_temp(&path, "wav", b"first", None).unwrap();
+        save_via_unique_temp(&path, "wav", b"second", None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second");
         let leftovers = fs::read_dir(&dir).unwrap().count();
         assert_eq!(leftovers, 1, "temp files must not outlive the save");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn built_in_decoder_clips_pcm16_and_obeys_cancellation() {
+        let stage = Stage::new(&std::env::temp_dir()).unwrap();
+        let input = stage.write("sine.wav", &rising_sine_wav_bytes()).unwrap();
+        let wav = native_wav_copy(&input, Some((0, 100)), &|| false).unwrap();
+        let clip = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
+        assert_eq!(clip.frame_count(), 4410);
+        assert!(native_wav_copy(&input, None, &|| true).is_err());
+    }
+
+    #[test]
+    fn audio_edit_guard_rejects_mislabeled_and_read_only_inputs() {
+        let dir = Stage::new(&std::env::temp_dir()).unwrap();
+        let wrong = dir.write("bad.wav", b"ID3 invalid bytes").unwrap();
+        assert!(load_edit(&wrong, None).is_err());
+        let file = dir.write("audio.mp3", &rising_sine_wav_bytes()).unwrap();
+        assert!(load_edit(&file, None).is_ok(), "actual PCM16 matters");
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+        assert!(load_edit(&file, None).is_err());
+    }
+
+    #[test]
+    fn poll_does_not_authorize_saving_over_external_changes() {
+        let dir = Stage::new(&std::env::temp_dir()).unwrap();
+        let mut original = rising_sine_wav_bytes();
+        let path = dir.write("edit.wav", &original).unwrap();
+        let (mut buffer, baseline) = load_edit(&path, None).unwrap();
+        assert!(buffer.fade(0, 100, true));
+        original[10000] ^= 1;
+        fs::write(&path, &original).unwrap();
+        let mut watch = crate::file_watch::FileWatch::for_path(path.clone());
+        watch.observe(Stamp::read(&path));
+        let encoded = buffer.encode_wav_pcm16().unwrap();
+        assert!(save_via_unique_temp(&path, "wav", &encoded, Some(baseline)).is_err());
+        // Even a matching mtime and head/tail fingerprint cannot hide an interior change.
+        let same_metadata = (Stamp::read(&path), baseline.1);
+        assert!(save_via_unique_temp(&path, "wav", &encoded, Some(same_metadata)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(buffer.is_dirty());
+    }
+
+    #[test]
+    fn chapter_loop_uses_the_next_distinct_cue_and_clamps_to_end() {
+        let range = |position| chapter_range([100, 300, 100, 200].into_iter(), position, 350);
+        assert_eq!(range(99), None);
+        assert_eq!(range(100), Some((100, 200)));
+        assert_eq!(range(299), Some((200, 300)));
+        assert_eq!(range(300), Some((300, 350)));
+    }
+
+    #[test]
+    fn short_audio_bitrate_and_partial_waveform_labels_are_honest() {
+        assert_eq!(bitrate(8000, 500), Some(128));
+        assert_eq!(bitrate(24000, 1500), Some(128));
+        assert_eq!(bitrate(u64::MAX, 1), Some(u32::MAX));
+        assert_eq!(bitrate(0, 0), None);
+        assert!(coverage_label(0.99999).contains("tail unavailable"));
+        assert_eq!(coverage_label(1.), "Complete");
+        let tone = (0..64)
+            .map(|i| (std::f32::consts::TAU * i as f32 * 4. / 64.).sin())
+            .collect::<Vec<_>>();
+        let bands = spectrum(&tone);
+        assert!(bands[3] > bands[1] && bands[3] > bands[6]);
     }
 
     #[::core::prelude::v1::test]
@@ -1859,7 +3099,11 @@ mod tests {
         fs::write(&path, rising_sine_wav_bytes()).unwrap();
 
         let active = Arc::new(AtomicU64::new(1));
-        let peaks = decode_peaks(&path, 1, &active).expect("peaks task not cancelled");
+        let wave = decode_peaks(&path, 1, &active).expect("peaks task not cancelled");
+        assert_eq!(wave.coverage, 1.);
+        assert!(wave.peak > 0.9 && wave.rms > 0.);
+        assert_eq!(wave.channels.len(), 1);
+        let peaks = wave.peaks;
         assert_eq!(peaks.len(), WAVEFORM_BUCKETS);
         let max = peaks.iter().fold(0.0_f32, |m, &p| m.max(p));
         assert!(

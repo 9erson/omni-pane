@@ -479,7 +479,8 @@ mod sections_tests {
 /// on JSON editors (`.json` by path or JSON-sniffed content), the image
 /// transform presets on Image tabs (`convert_preset_applies` per source
 /// format, so no convert-to-self and no Compress on PNG) and the two PDF
-/// export presets on PDF tabs — one button per media preset from
+/// export presets on PDF tabs, and audio copies and reports on Audio tabs.
+/// Static raster and PDF buttons correspond to the presets from
 /// `omni_core::media_transforms::presets_for`. An empty list for every
 /// other tab kind hides the Transforms section entirely.
 pub(crate) fn inspector_transforms(
@@ -529,6 +530,14 @@ pub(crate) fn inspector_transforms(
                     )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
                         crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng
                             | crate::viewer_commands::PdfCommand::ExportAllPagesAsPng
+                    )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
+                        crate::viewer_commands::AudioCommand::EditWavCopy
+                            | crate::viewer_commands::AudioCommand::ExportWav
+                            | crate::viewer_commands::AudioCommand::ExportFlac
+                            | crate::viewer_commands::AudioCommand::ExportAac
+                            | crate::viewer_commands::AudioCommand::ExportMp3
+                            | crate::viewer_commands::AudioCommand::ExportTags
+                            | crate::viewer_commands::AudioCommand::CopyDetails
                     ))
                 )
         })
@@ -646,7 +655,6 @@ mod tests {
         };
         for tab in [
             media("/tmp/s.csv", ViewerKind::Sheet),
-            media("/tmp/a.mp3", ViewerKind::Audio),
             media("/tmp/a.docx", ViewerKind::Doc),
             directory,
         ] {
@@ -657,6 +665,21 @@ mod tests {
             );
         }
         assert!(inspector_transforms(None, Some("json"), Some("json"), None).is_empty());
+    }
+
+    #[test]
+    fn audio_exports_share_the_palette_commands() {
+        use crate::viewer_commands::{AudioCommand, ViewerCommand};
+        let tab = media("/tmp/a.mp3", ViewerKind::Audio);
+        let rows = inspector_transforms(Some(&tab), None, None, None);
+        assert!(rows.contains(&(
+            "Edit a WAV Copy",
+            Command::Viewer(ViewerCommand::Audio(AudioCommand::EditWavCopy))
+        )));
+        assert!(
+            rows.iter()
+                .all(|(_, command)| matches!(command, Command::Viewer(ViewerCommand::Audio(_))))
+        );
     }
 
     #[test]

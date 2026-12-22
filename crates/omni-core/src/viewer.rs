@@ -539,6 +539,13 @@ pub fn audio_format_from_extension(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("wav") {
         Some("WAV")
+    } else if ext.eq_ignore_ascii_case("aif")
+        || ext.eq_ignore_ascii_case("aiff")
+        || ext.eq_ignore_ascii_case("aifc")
+    {
+        Some("AIFF")
+    } else if ext.eq_ignore_ascii_case("caf") {
+        Some("CAF")
     } else if ext.eq_ignore_ascii_case("mp3") {
         Some("MP3")
     } else if ext.eq_ignore_ascii_case("flac") {
@@ -571,6 +578,7 @@ fn is_audio_mime(mime: &str) -> bool {
         mime,
         "audio/mpeg"
             | "audio/x-wav"
+            | "audio/x-aiff"
             | "audio/x-flac"
             | "audio/ogg"
             | "audio/opus"
@@ -587,10 +595,14 @@ pub fn detect_audio_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Optio
     let Some(buf) = head else {
         return ext_format;
     };
+    if buf.starts_with(b"caff\0\x01") {
+        return Some("CAF");
+    }
     match infer::get(buf) {
         Some(ty) => match ty.mime_type() {
             "audio/mpeg" => Some("MP3"),
             "audio/x-wav" => Some("WAV"),
+            "audio/x-aiff" => Some("AIFF"),
             "audio/x-flac" => Some("FLAC"),
             "audio/ogg" => Some("OGG"),
             "audio/opus" => Some("OPUS"),
@@ -698,6 +710,9 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     let Some(buf) = head else {
         return ext_kind;
     };
+    if buf.starts_with(b"caff\0\x01") {
+        return Some(ViewerKind::Audio);
+    }
     match infer::get(buf) {
         Some(ty) if ty.mime_type() == "application/pdf" => Some(ViewerKind::Pdf),
         Some(ty)
@@ -1290,6 +1305,24 @@ mod tests {
         let restored: MediaState =
             serde_json::from_str(&serde_json::to_string(&fit_pdf).unwrap()).unwrap();
         assert_eq!(restored, fit_pdf);
+    }
+
+    #[test]
+    fn audio_extensions_and_container_signatures() {
+        for (file, head, label) in [
+            ("clip.AiF", &b"FORM\0\0\x10\0AIFF"[..], "AIFF"),
+            ("clip.caf", &b"caff\0\x01\0\0"[..], "CAF"),
+        ] {
+            assert_eq!(audio_format_from_extension(Path::new(file)), Some(label));
+            assert_eq!(
+                detect_kind_from_bytes(Path::new("wrong.png"), Some(head)),
+                Some(ViewerKind::Audio)
+            );
+            assert_eq!(
+                detect_audio_format_from_bytes(Path::new("wrong.png"), Some(head)),
+                Some(label)
+            );
+        }
     }
 
     #[test]

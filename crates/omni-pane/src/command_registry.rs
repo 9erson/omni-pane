@@ -539,6 +539,111 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Audio),
     ),
     spec(
+        "Edit a WAV Copy",
+        audio(AudioCommand::EditWavCopy),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Export Audio to WAV",
+        audio(AudioCommand::ExportWav),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Export Audio to FLAC",
+        audio(AudioCommand::ExportFlac),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Export Audio to AAC in M4A",
+        audio(AudioCommand::ExportAac),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Export Audio to MP3",
+        audio(AudioCommand::ExportMp3),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Export Audio to Opus",
+        audio(AudioCommand::ExportOpus),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Extract AAC Stream",
+        audio(AudioCommand::ExtractAac),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Remux AAC to M4A",
+        audio(AudioCommand::RemuxM4a),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Edit Audio Tags for Copy",
+        audio(AudioCommand::EditTags),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Export Tagged FLAC Copy",
+        audio(AudioCommand::ExportTaggedFlac),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Export Audio Tags as JSON",
+        audio(AudioCommand::ExportTags),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Export Cover as PNG",
+        audio(AudioCommand::ExportArtwork),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Copy Audio Technical Details",
+        audio(AudioCommand::CopyDetails),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Next Audio Stream",
+        audio(AudioCommand::NextTrack),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Solo Next Audio Channel",
+        audio(AudioCommand::NextChannel),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Set A/B Loop or Clear",
+        audio(AudioCommand::SetLoop),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Add Audio Marker",
+        audio(AudioCommand::AddMarker),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Loop Current Chapter or Cue",
+        audio(AudioCommand::LoopChapter),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Next Audio Marker or Chapter",
+        audio(AudioCommand::NextMarker),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Toggle Audio Spectrogram",
+        audio(AudioCommand::ToggleSpectrum),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Cancel Audio Export",
+        audio(AudioCommand::CancelExport),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
         "Seek Audio Backward",
         audio(AudioCommand::SeekBackward),
         CommandScope::Viewer(ViewerKind::Audio),

@@ -298,7 +298,9 @@ impl TabView {
         cx: &mut Context<Workspace>,
     ) -> Self {
         let on_command = command_callback(cx.weak_entity(), tab);
-        let view = cx.new(|cx| AudioView::new(path, position_ms, speed, on_command, w, cx));
+        let workspace = cx.weak_entity();
+        let view =
+            cx.new(|cx| AudioView::new(path, position_ms, speed, on_command, workspace, w, cx));
         observe_changed(&view, cx);
         Self::Audio(view)
     }
