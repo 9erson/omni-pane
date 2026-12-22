@@ -37,6 +37,38 @@ pub(crate) enum OpenRevealPolicy {
     Skip,
 }
 
+/// The open a refused dirty-preview replacement defers to the close prompt:
+/// the original append (with its policies), or the JSON-tree command's own
+/// entry path, re-run once consent resolves.
+pub(super) enum PendingOpen {
+    Add {
+        resource: Resource,
+        focus: OpenFocusPolicy,
+        reveal: OpenRevealPolicy,
+    },
+    JsonTree(PathBuf),
+}
+
+/// GPUI-free classification of a file-backed closed-stack entry's current
+/// readability: the disk text, a genuinely missing file, or a file that
+/// exists but cannot be read as text (over the editor cap, non-UTF-8 or
+/// binary content, permissions). Only a missing file justifies dropping the
+/// entry; an unreadable one must not destroy a kept draft.
+#[derive(Debug)]
+enum ReopenRead {
+    Text(String),
+    Missing,
+    Unreadable,
+}
+
+fn classify_reopen_read(path: &Path) -> ReopenRead {
+    match omni_core::read_text(path) {
+        Ok(text) => ReopenRead::Text(text),
+        Err(_) if !path.exists() => ReopenRead::Missing,
+        Err(_) => ReopenRead::Unreadable,
+    }
+}
+
 impl Workspace {
     pub(super) fn route_editor_history(
         &mut self,
@@ -712,8 +744,29 @@ impl Workspace {
         );
     }
 
+    /// The active pane's tabs whose close would discard unsaved content —
+    /// the shell's live-buffer judgment (a dirty editor buffer or an
+    /// editable viewer with unsaved edits), gathered before a model
+    /// transition that may remove one of them so a preview replacement
+    /// refuses to drop such a tab silently.
+    pub(super) fn active_pane_dirty_tabs(&self, cx: &App) -> Vec<Id> {
+        self.state
+            .layout()
+            .pane(self.state.active())
+            .tabs
+            .iter()
+            .copied()
+            .filter(|&id| self.close_dirty(id, cx))
+            .collect()
+    }
+
     /// Tab insertion with the caller's focus and reveal policies (#228);
-    /// preview-replacement semantics stay in the model.
+    /// preview-replacement semantics stay in the model. When the model
+    /// refuses the replacement because the doomed preview tab is dirty
+    /// (unsaved viewer edits — the same judgment the close prompt protects),
+    /// the open is diverted to that prompt: Save or Discard close the tab
+    /// exactly like an ordinary close and then run the open, Cancel
+    /// abandons it with the tab and its edits untouched.
     fn add_with_policies(
         &mut self,
         resource: Resource,
@@ -723,13 +776,137 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The model owns preview-replacement semantics; the shell applies
-        // the verdict by dropping the replaced tab's view.
-        let (_id, replaced) = self.state.append_to_active(resource, preview);
-        if let Some((old_tab, verdict)) = replaced {
-            self.apply_removed_verdict(Some(old_tab), verdict);
+        // The model owns preview-replacement semantics and refuses to drop
+        // a dirty preview silently; the shell answers the refusal with the
+        // ordinary close prompt and applies verdicts only for consenting
+        // closes. The dirty set is captured before the call; the closure
+        // must not borrow `self` across the model mutation.
+        let dirty = if preview {
+            self.active_pane_dirty_tabs(cx)
+        } else {
+            Vec::new()
+        };
+        match self
+            .state
+            .try_append_to_active(resource.clone(), preview, &|id| dirty.contains(&id))
+        {
+            Ok((_id, replaced)) => {
+                if let Some((old_tab, verdict)) = replaced {
+                    self.apply_removed_verdict(Some(old_tab), verdict);
+                }
+            }
+            Err(doomed) => {
+                self.prompt_replace_dirty_preview(
+                    doomed,
+                    PendingOpen::Add {
+                        resource,
+                        focus,
+                        reveal,
+                    },
+                    w,
+                    cx,
+                );
+                return;
+            }
         }
         self.focus_current_inner(focus, reveal, w, cx);
+    }
+
+    /// Re-run the open a refused dirty-preview replacement deferred to the
+    /// close prompt. Both shapes re-enter their guarded entry path, so a
+    /// consented close that still leaves another dirty preview prompts again
+    /// instead of dropping it.
+    fn run_pending_open(&mut self, pending: PendingOpen, w: &mut Window, cx: &mut Context<Self>) {
+        match pending {
+            PendingOpen::Add {
+                resource,
+                focus,
+                reveal,
+            } => {
+                // A refusal only happens for preview opens; re-add as one.
+                self.add_with_policies(resource, true, focus, reveal, w, cx);
+            }
+            PendingOpen::JsonTree(path) => self.open_json_tree_tab(path, w, cx),
+        }
+    }
+
+    /// The model refused to replace the pane's dirty preview tab (unsaved
+    /// viewer edits). Run the ordinary close prompt for it: Save or Discard
+    /// close the tab exactly like an ordinary close (closed-tab capture
+    /// included) and then run the deferred open; Cancel abandons the open
+    /// with the tab and its edits untouched.
+    pub(super) fn prompt_replace_dirty_preview(
+        &mut self,
+        doomed: Id,
+        pending: PendingOpen,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = w.prompt(
+            PromptLevel::Warning,
+            "Save changes before closing?",
+            Some(&self.title(doomed, cx)),
+            &["Save", "Cancel", "Discard"],
+            cx,
+        );
+        cx.spawn_in(w, async move |weak, cx| {
+            let Ok(choice) = answer.await else {
+                return;
+            };
+            let _ = weak.update_in(cx, |this, w, cx| {
+                if this.state.tab(doomed).is_none() {
+                    // Closed by other means while the prompt was up.
+                    this.run_pending_open(pending, w, cx);
+                    return;
+                }
+                match choice {
+                    0 => this.save_doomed_then_open(doomed, pending, w, cx),
+                    2 => {
+                        this.finish_close(doomed, w, cx);
+                        this.run_pending_open(pending, w, cx);
+                    }
+                    _ => {} // Cancel: keep the tab and its unsaved edits.
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The Save arm of the refused-replacement prompt. Editable viewers save
+    /// through `TabView::save_edits` (the write runs on the background
+    /// executor): close only on Ok — exactly like the ordinary close prompt —
+    /// then run the deferred open; a failed write (already reported as a
+    /// toast) keeps the tab and abandons the open. Editors save
+    /// synchronously through `save`, so save, close and open run inline; a
+    /// failed save keeps the tab and abandons the open the same way.
+    fn save_doomed_then_open(
+        &mut self,
+        doomed: Id,
+        pending: PendingOpen,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(task) = self.views.get(&doomed).and_then(|v| v.save_edits(cx)) {
+            cx.spawn_in(w, async move |weak, cx| {
+                let result = task.await;
+                let _ = weak.update_in(cx, |this, w, cx| match result {
+                    Ok(()) => {
+                        if this.state.tab(doomed).is_some() {
+                            this.finish_close(doomed, w, cx);
+                        }
+                        this.run_pending_open(pending, w, cx);
+                    }
+                    Err(error) => this.report_toast(error, cx),
+                });
+            })
+            .detach();
+            return;
+        }
+        self.save(doomed, false, false, w, cx);
+        if !self.dirty(doomed, cx) {
+            self.finish_close(doomed, w, cx);
+            self.run_pending_open(pending, w, cx);
+        }
     }
 
     pub(super) fn open_paths(
@@ -1530,24 +1707,83 @@ impl Workspace {
 
     /// ⌘⇧T / Reopen Closed Tab: restore the most recent entry into the
     /// active pane through the ordinary insertion path. Repeated presses
-    /// walk down the stack; an empty stack is a no-op; a file-backed entry
-    /// whose file is gone reports a transient message and is dropped so
-    /// the next reopen reaches older entries.
+    /// walk down the stack; an empty stack is a no-op. A file-backed entry
+    /// whose file is gone reports a transient message and is dropped so the
+    /// next reopen reaches older entries. A file that exists but cannot be
+    /// read as text (over the editor cap, non-UTF-8 or binary content,
+    /// permissions) is not gone: with a discarded-dirty draft the tab is
+    /// restored from the draft alone, and without one the tab is rebuilt
+    /// through the ordinary open with the entry pushed back so a later
+    /// reopen can still restore it. A file already open in another tab is
+    /// activated, and when its entry carries a draft the entry is pushed
+    /// back and reported — the draft only lives there.
     pub(super) fn reopen_closed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         while let Some(entry) = self.state.pop_closed() {
             use omni_core::ClosedTabDescriptor;
             match entry.descriptor {
                 ClosedTabDescriptor::File(path) => {
-                    let Ok(disk) = omni_core::read_text(&path) else {
-                        self.report_toast(
-                            format!("Cannot reopen {}: the file is gone", path.display()),
-                            cx,
-                        );
-                        continue;
-                    };
-                    let recovery = entry.draft.map(|draft| (draft, disk));
-                    self.open_path_with_recovery(path, false, recovery, w, cx);
-                    return;
+                    // Already open elsewhere: activate instead of stacking a
+                    // duplicate. A discarded-dirty draft only lives on this
+                    // entry, so the entry goes back with a report; a
+                    // draftless entry loses nothing by being consumed.
+                    let draft = entry.draft;
+                    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    if self.state.tab_for_path(&canonical).is_some() {
+                        if draft.is_some() {
+                            self.state.push_closed(omni_core::ClosedTab {
+                                descriptor: ClosedTabDescriptor::File(path.clone()),
+                                draft,
+                            });
+                            self.report_toast("Already open — draft kept in Reopen Closed Tab", cx);
+                        }
+                        self.open_path(path, false, w, cx);
+                        return;
+                    }
+                    match classify_reopen_read(&path) {
+                        ReopenRead::Text(disk) => {
+                            let recovery = draft.map(|draft| (draft, disk));
+                            self.open_path_with_recovery(path, false, recovery, w, cx);
+                            return;
+                        }
+                        ReopenRead::Missing => {
+                            self.report_toast(
+                                format!("Cannot reopen {}: the file is gone", path.display()),
+                                cx,
+                            );
+                            continue;
+                        }
+                        ReopenRead::Unreadable if draft.is_some() => {
+                            // The file exists but its text is not readable;
+                            // the discarded edits are the only content at
+                            // risk, so restore the tab from the draft alone
+                            // as unsaved, recovery-protected buffer content.
+                            self.open_path_with_recovery(
+                                path,
+                                false,
+                                Some((draft.unwrap_or_default(), String::new())),
+                                w,
+                                cx,
+                            );
+                            return;
+                        }
+                        ReopenRead::Unreadable => {
+                            // Nothing was discarded, so no content is at
+                            // risk: rebuild the tab through the ordinary
+                            // open (the viewer's own load shows the file's
+                            // current state or its error card) and keep the
+                            // entry for a later reopen.
+                            self.state.push_closed(omni_core::ClosedTab {
+                                descriptor: ClosedTabDescriptor::File(path.clone()),
+                                draft,
+                            });
+                            self.report_toast(
+                                format!("{} kept in Reopen Closed Tab", path.display()),
+                                cx,
+                            );
+                            self.open_path(path, false, w, cx);
+                            return;
+                        }
+                    }
                 }
                 ClosedTabDescriptor::Scratch { number } => {
                     let doc = self
@@ -1713,6 +1949,34 @@ mod closed_entry_tests {
         assert_eq!(entry.draft, None);
     }
 
+    #[test]
+    fn reopen_read_classifies_text_missing_and_unreadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "omni-reopen-read-{}-{}",
+            std::process::id(),
+            crate::epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let text_path = dir.join("text.txt");
+        std::fs::write(&text_path, "hello").expect("write text");
+        let binary_path = dir.join("blob.bin");
+        std::fs::write(&binary_path, b"\x00binary").expect("write binary");
+        let missing_path = dir.join("gone.txt");
+        match classify_reopen_read(&text_path) {
+            ReopenRead::Text(text) => assert_eq!(text, "hello"),
+            other => panic!("readable text classified as {other:?}"),
+        }
+        assert!(
+            matches!(classify_reopen_read(&binary_path), ReopenRead::Unreadable),
+            "an existing but non-text file is unreadable, not missing"
+        );
+        assert!(
+            matches!(classify_reopen_read(&missing_path), ReopenRead::Missing),
+            "a vanished file is missing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[gpui::test]
     fn capture_closed_reads_live_directory_before_debounce_flushes(cx: &mut gpui::TestAppContext) {
         let unique = format!(
@@ -1775,6 +2039,180 @@ mod closed_entry_tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// Shared harness for the reopen_closed windowed tests: one workspace
+    /// rooted at a unique temp directory.
+    fn reopen_test_workspace(
+        cx: &mut gpui::TestAppContext,
+        unique: &str,
+    ) -> (gpui::WindowHandle<gpui_component::Root>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "omni-reopen-{}-{}-{}",
+            unique,
+            std::process::id(),
+            crate::epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = dir.canonicalize().expect("canonical temp dir");
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Preferences(Default::default()));
+            cx.set_global(Database(
+                omni_core::Store::open(Path::new(":memory:")).expect("store"),
+            ));
+            crate::commands::install(cx);
+        });
+        let root_dir = dir.clone();
+        let window = cx.add_window(move |window, cx| {
+            let workspace = cx.new(|cx| {
+                Workspace::new(1, Session::default(), vec![root_dir.clone()], window, cx)
+            });
+            gpui_component::Root::new(workspace, window, cx)
+        });
+        (window, dir)
+    }
+
+    fn file_entry(path: &Path, draft: Option<&str>) -> omni_core::ClosedTab {
+        omni_core::ClosedTab {
+            descriptor: ClosedTabDescriptor::File(path.to_path_buf()),
+            draft: draft.map(str::to_owned),
+        }
+    }
+
+    #[gpui::test]
+    fn reopening_a_file_already_open_keeps_a_discarded_draft_on_the_stack(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, dir) = reopen_test_workspace(cx, "already-open");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "disk text").expect("write file");
+
+        window
+            .update(cx, |root: &mut gpui_component::Root, window, cx| {
+                let entity = root
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .expect("workspace");
+                entity.update(cx, |workspace, cx| {
+                    workspace.open_path(file.clone(), false, window, cx);
+                    let opened = workspace
+                        .state
+                        .tab_for_path(&file)
+                        .expect("the file opened as an editor");
+                    workspace
+                        .state
+                        .push_closed(file_entry(&file, Some("discarded edits")));
+
+                    workspace.reopen_closed(window, cx);
+
+                    // The existing tab was activated, not duplicated, and the
+                    // entry came back with its draft so a later reopen can
+                    // still restore the discarded text.
+                    assert_eq!(workspace.state.current(), opened);
+                    let editors_of_path = workspace
+                        .state
+                        .tabs()
+                        .keys()
+                        .filter(|&id| workspace.path(*id) == Some(&file))
+                        .count();
+                    assert_eq!(editors_of_path, 1, "no duplicate editor tab");
+                    let restored = workspace.state.closed().first().expect("entry kept");
+                    assert_eq!(restored.descriptor, ClosedTabDescriptor::File(file.clone()));
+                    assert_eq!(restored.draft.as_deref(), Some("discarded edits"));
+                    assert!(workspace.toasts.toasts().iter().any(|t| {
+                        t.text
+                            .contains("Already open — draft kept in Reopen Closed Tab")
+                    }));
+                });
+            })
+            .expect("window update");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn reopening_an_unreadable_file_restores_a_discarded_draft_alone(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, dir) = reopen_test_workspace(cx, "unreadable");
+        // Exists, but cannot be read as text: the draft is the only content
+        // at risk and must come back as unsaved recovery-protected text.
+        let file = dir.join("blob.bin");
+        std::fs::write(&file, b"\x00not text").expect("write file");
+
+        window
+            .update(cx, |root: &mut gpui_component::Root, window, cx| {
+                let entity = root
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .expect("workspace");
+                entity.update(cx, |workspace, cx| {
+                    workspace
+                        .state
+                        .push_closed(file_entry(&file, Some("draft edits")));
+
+                    workspace.reopen_closed(window, cx);
+
+                    let id = workspace
+                        .state
+                        .tab_for_path(&file)
+                        .expect("the tab was rebuilt");
+                    let Resource::Editor(doc) = workspace.state.tabs()[&id].resource else {
+                        panic!("the rebuilt tab is an editor");
+                    };
+                    assert_eq!(
+                        workspace.state.docs()[&doc].recovery,
+                        Some(("draft edits".to_owned(), String::new())),
+                        "the draft is restored as recovery-protected content"
+                    );
+                    assert!(
+                        workspace.state.closed().is_empty(),
+                        "the entry is consumed once its content is restored"
+                    );
+                });
+            })
+            .expect("window update");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn reopening_a_missing_file_still_reports_and_drops_the_entry(cx: &mut gpui::TestAppContext) {
+        let (window, dir) = reopen_test_workspace(cx, "missing");
+        let file = dir.join("gone.txt");
+
+        window
+            .update(cx, |root: &mut gpui_component::Root, window, cx| {
+                let entity = root
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .expect("workspace");
+                entity.update(cx, |workspace, cx| {
+                    let tabs_before = workspace.state.tabs().len();
+                    workspace
+                        .state
+                        .push_closed(file_entry(&file, Some("orphaned draft")));
+
+                    workspace.reopen_closed(window, cx);
+
+                    assert_eq!(workspace.state.tabs().len(), tabs_before, "no tab built");
+                    assert!(workspace.state.closed().is_empty(), "the entry is dropped");
+                    assert!(
+                        workspace
+                            .toasts
+                            .toasts()
+                            .iter()
+                            .any(|t| t.text.contains("the file is gone"))
+                    );
+                });
+            })
+            .expect("window update");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
