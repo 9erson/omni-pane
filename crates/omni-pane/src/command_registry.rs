@@ -105,6 +105,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec("Previous Tab", Command::PreviousTab, CommandScope::Always),
     spec("New Window", Command::NewWindow, CommandScope::Always),
     spec("Quit", Command::Quit, CommandScope::Always),
+    spec(
+        "Show Reading Snapshot Beside Source",
+        Command::ReadingView,
+        CommandScope::Editor,
+    ),
+    spec(
+        "Compare Draft with Saved Version",
+        Command::CompareSaved,
+        CommandScope::Editor,
+    ),
+    spec(
+        "Close Reading Snapshot",
+        Command::CloseReading,
+        CommandScope::Editor,
+    ),
     spec("Save As", Command::SaveAs, CommandScope::Editor),
     spec("New Terminal", Command::Terminal, CommandScope::Always),
     spec("New Browser", Command::Browser, CommandScope::Always),

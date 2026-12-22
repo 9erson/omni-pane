@@ -120,6 +120,7 @@ impl Workspace {
             id,
             state,
             views: HashMap::new(),
+            readings: HashMap::new(),
             buffers: omni_core::buffers::DocumentBuffers::new(),
             explorer,
             palette_files_focus: None,
@@ -625,6 +626,7 @@ impl Workspace {
         verdict: omni_core::CloseVerdict,
     ) {
         if let Some(tab) = removed_tab {
+            self.readings.remove(&tab);
             self.views.remove(&tab);
         }
         for doc in verdict.orphaned_docs {

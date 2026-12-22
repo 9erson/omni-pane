@@ -393,7 +393,7 @@ mod tests {
         assert!(labels.contains(&"Format JSON"));
         assert!(labels.contains(&"Minify JSON"));
         assert!(labels.contains(&"Validate JSON"));
-        assert_eq!(labels.len(), 11);
+        assert_eq!(labels.len(), TEXT_TRANSFORMS.len() + 8);
     }
 
     #[test]

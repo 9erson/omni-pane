@@ -16,3 +16,6 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 image.workspace = true
 kamadak-exif.workspace = true
 serde_yaml = "0.9"
+roxmltree = "0.21"
+similar = "2"
+plist = "1"

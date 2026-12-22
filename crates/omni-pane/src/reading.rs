@@ -1,0 +1,169 @@
+//! A snapshot beside the editor leaves the real document in charge of Save and Undo.
+use crate::{Workspace, commands::Command};
+use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
+use gpui_component::{
+    ActiveTheme, Disableable,
+    input::{Input, InputState},
+};
+use omni_core::{Id, Resource};
+use std::rc::Rc;
+
+pub(super) struct Snapshot {
+    generation: Rc<()>,
+    compare: bool,
+    input: Option<Entity<InputState>>,
+}
+
+impl Workspace {
+    pub(super) fn show_reading(&mut self, compare: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.state.current();
+        let Resource::Editor(doc) = self.state.tabs()[&tab].resource else {
+            return;
+        };
+        let Some(buffer) = self.buffers.get(doc) else {
+            return;
+        };
+        let draft = buffer.text().to_owned();
+        let saved = compare.then(|| buffer.saved().to_owned());
+        let path = self.path(tab);
+        let ext = if path.is_some_and(|p| p.file_name().is_some_and(|name| name == ".env")) {
+            "env".to_owned()
+        } else {
+            path.and_then(|p| p.extension()?.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let generation = Rc::new(());
+        self.readings.insert(
+            tab,
+            Snapshot {
+                generation: generation.clone(),
+                compare,
+                input: None,
+            },
+        );
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let mut output = if let Some(saved) = saved {
+                omni_core::reading::compare(&saved, &draft)
+            } else {
+                omni_core::reading::read(&ext, &draft)
+                    .unwrap_or_else(|e| format!("Cannot render this snapshot\n\n{e}"))
+            };
+            if output.len() > 2_000_000 {
+                let mut end = 2_000_000;
+                while !output.is_char_boundary(end) {
+                    end -= 1
+                }
+                output.truncate(end);
+                output.push_str("\n… snapshot truncated");
+            }
+            output
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let output = task.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                let Some(snapshot) = this.readings.get_mut(&tab) else {
+                    return;
+                };
+                if !Rc::ptr_eq(&snapshot.generation, &generation) {
+                    return;
+                }
+                snapshot.input = Some(cx.new(|cx| {
+                    let mut input = InputState::new(w, cx).multi_line(true);
+                    input.set_value(output, w, cx);
+                    input
+                }));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn with_reading(
+        &self,
+        tab: Id,
+        editor: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(snapshot) = self.readings.get(&tab) else {
+            return editor;
+        };
+        if !self
+            .views
+            .get(&tab)
+            .is_some_and(|v| v.as_editor().is_some())
+        {
+            return editor;
+        }
+        let compare = snapshot.compare;
+        let mut side = div()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .h(px(28.))
+                    .child(div().flex_1().truncate().child(if compare {
+                        "Saved ↔ Draft · Snapshot"
+                    } else {
+                        "Reading snapshot"
+                    }))
+                    .child(
+                        div()
+                            .id(("refresh-reading", tab))
+                            .cursor_pointer()
+                            .child("Refresh")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.activate(tab, w, cx);
+                                this.run(
+                                    if compare {
+                                        Command::CompareSaved
+                                    } else {
+                                        Command::ReadingView
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("close-reading", tab))
+                            .cursor_pointer()
+                            .child("Close")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.activate(tab, w, cx);
+                                this.run(Command::CloseReading, w, cx);
+                            })),
+                    ),
+            );
+        if let Some(input) = &snapshot.input {
+            side = side.child(
+                div().flex_1().min_h_0().child(
+                    Input::new(input)
+                        .disabled(true)
+                        .appearance(false)
+                        .bordered(false)
+                        .h_full(),
+                ),
+            );
+        } else {
+            side = side.child("Preparing snapshot…")
+        }
+        div()
+            .flex()
+            .size_full()
+            .child(div().flex_1().min_w_0().h_full().child(editor))
+            .child(side)
+            .into_any_element()
+    }
+}

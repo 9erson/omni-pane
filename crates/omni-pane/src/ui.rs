@@ -437,6 +437,7 @@ impl Workspace {
             .get(&pane.active)
             .map(|view| view.render())
             .unwrap_or_else(|| div().into_any_element());
+        let content = self.with_reading(pane.active, content, cx);
         let pane_id = pane.id;
         let active_tab = pane.active;
         let drop_overlay = self.pane_drop_preview(pane_id, cx).map(|split| {

@@ -145,6 +145,9 @@ pub(super) enum Command {
     File(usize),
     MoveTab,
     MoveTo(Id),
+    ReadingView,
+    CompareSaved,
+    CloseReading,
     Export(omni_core::export::Export),
     FormatJson,
     MinifyJson,
@@ -626,6 +629,13 @@ impl Workspace {
             // workspace persist its layout through its on_app_quit callback.
             Command::Quit => cx.quit(),
             Command::SaveAs => self.save(self.state.current(), true, false, w, cx),
+            Command::ReadingView | Command::CompareSaved => {
+                self.show_reading(cmd == Command::CompareSaved, w, cx)
+            }
+            Command::CloseReading => {
+                self.readings.remove(&self.state.current());
+                cx.notify();
+            }
             Command::Export(target) => {
                 let Some(active) = self.state.tab(self.state.current()) else {
                     return;
@@ -1766,7 +1776,8 @@ impl Workspace {
             .get(&self.state.current())
             .is_some_and(|v| v.is_large());
         let gate = |command: &Command| {
-            !(paged && crate::command_registry::requires_loaded_view(command))
+            (*command != Command::CloseReading || self.readings.contains_key(&self.state.current()))
+                && !(paged && crate::command_registry::requires_loaded_view(command))
                 && command_applies(
                     active,
                     Some(sniffed_json_language.as_str()),

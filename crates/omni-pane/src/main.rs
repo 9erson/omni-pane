@@ -63,6 +63,7 @@ mod palette_gate_test;
 mod pane_menu;
 mod pane_popover;
 mod pdf;
+mod reading;
 mod settings_panel;
 mod shortcuts_sheet;
 #[cfg(test)]
@@ -139,6 +140,7 @@ struct Workspace {
     id: i64,
     state: Session,
     views: HashMap<Id, TabView>,
+    readings: HashMap<Id, reading::Snapshot>,
     buffers: omni_core::buffers::DocumentBuffers,
     explorer: Entity<Files>,
     /// Explorer surface focused when the palette opened (sidebar or a
