@@ -1,8 +1,8 @@
 //! Scan/replace engine and `FindRootsPanel` overlay behind "Find & Replace Across Roots".
 //!
-//! Walks the workspace's explorer roots under the same constraints as the
-//! file finder (entry and file caps, `.git`/`node_modules`/`target` skip
-//! list), extracts text through [`omni_core::read_text`] so exactly the
+//! Walks the workspace's explorer roots and favorites under the file
+//! finder's constraints (entry and file caps, `.git`/`node_modules`/`target`
+//! skip list), extracts text through [`omni_core::read_text`] so exactly the
 //! files the editor can open are searched, prefers live buffer text over
 //! disk text, and returns capped, path-ordered line matches. The scan/replace
 //! engine functions are pure and GPUI-free; [`FindRootsPanel`] owns the
@@ -61,6 +61,10 @@ pub struct ScanOutcome {
     pub truncated: bool,
     /// A walk cap (visited entries or files) stopped the walk early.
     pub walk_capped: bool,
+    /// How many distinct roots the scan actually covered. Zero means the
+    /// scan searched nothing at all — reported distinctly, not as "No
+    /// results".
+    pub roots_searched: usize,
     /// Integrity stamps for every file that yielded matches, captured when
     /// the scan read it. Replace All re-checks them before staging so a
     /// file that changed on disk since the scan is skipped as stale.
@@ -70,6 +74,30 @@ pub struct ScanOutcome {
 /// Directories the walk never descends into.
 fn skipped_dir(name: &str) -> bool {
     matches!(name, ".git" | "node_modules" | "target")
+}
+
+/// The scan's root set: every explorer root, then every favorite not
+/// already covered, so a folder the user added to the sidebar — as a
+/// workspace root or as a favorite — is searched exactly once. Paths are
+/// compared through canonicalization (with a stored-path fallback), so an
+/// alias of an existing root (macOS `/tmp` vs `/private/tmp`) never walks
+/// the same tree twice.
+pub fn search_roots(roots: &[PathBuf], favorites: &[PathBuf]) -> Vec<PathBuf> {
+    // One canonicalization per candidate: a path is a duplicate when it is
+    // literally kept already or resolves to an already-kept canonical path.
+    let identity = |p: &Path| -> PathBuf { p.canonicalize().unwrap_or_else(|_| p.to_owned()) };
+    let mut kept: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(roots.len() + favorites.len());
+    for path in roots.iter().chain(favorites.iter()) {
+        let canon = identity(path);
+        if kept
+            .iter()
+            .any(|(kept_path, kept_canon)| kept_path == path || *kept_canon == canon)
+        {
+            continue;
+        }
+        kept.push((path.clone(), canon));
+    }
+    kept.into_iter().map(|(path, _)| path).collect()
 }
 
 /// Collect searchable files under `roots` with the file finder's caps and
@@ -177,6 +205,7 @@ pub fn scan_roots(
     let (files, walk_capped) = walk_files(roots, limits);
     let mut outcome = ScanOutcome {
         walk_capped,
+        roots_searched: roots.len(),
         ..ScanOutcome::default()
     };
     for path in files {
@@ -210,6 +239,22 @@ pub fn scan_roots(
         }
     }
     outcome
+}
+
+/// The plain state line a finished scan with no matches shows. Zero roots
+/// means the scan searched nothing at all — the explicit not-scanned state,
+/// never a bare "No results"; a walk cap that stopped the walk before the
+/// query could be checked everywhere is called out; otherwise the plain
+/// no-results line. Pure so the panel's empty states stay testable without
+/// GPUI.
+pub fn empty_scan_message(outcome: &ScanOutcome) -> &'static str {
+    if outcome.roots_searched == 0 {
+        "No roots to search"
+    } else if outcome.walk_capped {
+        "No results — the walk stopped early at a cap, so some folders were never searched"
+    } else {
+        "No results"
+    }
 }
 
 /// Why Replace All left one file untouched.
@@ -452,7 +497,12 @@ impl FindRootsPanel {
             text,
             exact_case: panel.case_sensitive,
         };
-        let roots = workspace.explorer.read(cx).roots();
+        // The scan covers the sidebar's whole searchable set — explorer
+        // roots and favorites — deduplicated through canonicalization.
+        let roots = {
+            let explorer = workspace.explorer.read(cx);
+            search_roots(&explorer.roots(), &explorer.favorite_paths())
+        };
         let live: HashMap<PathBuf, String> = workspace.buffer_texts_by_path().into_iter().collect();
         if let Some(crate::commands::Overlay::FindRoots(panel)) = workspace.overlay_mut() {
             panel.searching = true;
@@ -461,11 +511,22 @@ impl FindRootsPanel {
             panel.selected = 0;
         }
         cx.notify();
+        let pattern = query.text.clone();
         let work = cx
             .background_executor()
             .spawn(async move { scan_roots(&roots, &live, &query, &ScanLimits::default()) });
         cx.spawn(async move |weak, cx| {
             let outcome = work.await;
+            omni_core::observability::info(
+                "omni_pane::find_roots",
+                "scan_summary",
+                "Cross-root scan finished",
+                Some(serde_json::json!({
+                    "pattern": pattern,
+                    "roots": outcome.roots_searched,
+                    "matches": outcome.matches.len(),
+                })),
+            );
             let _ = weak.update(cx, |this, cx| {
                 if let Some(crate::commands::Overlay::FindRoots(panel)) = this.overlay_mut() {
                     panel.searching = false;
@@ -700,7 +761,7 @@ impl FindRootsPanel {
                 div().child("Searching…").into_any_element()
             } else if let Some(outcome) = &self.results {
                 if outcome.matches.is_empty() {
-                    div().child("No results").into_any_element()
+                    div().child(empty_scan_message(outcome)).into_any_element()
                 } else {
                     let groups = group_matches(
                         outcome
@@ -1141,6 +1202,123 @@ mod tests {
         altered.len += 1;
         assert!(altered.changed_from(stamp));
         assert!(crate::file_watch::Stamp::default().changed_from(stamp));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn search_roots_keeps_roots_then_uncovered_favorites_in_order() {
+        let root = temp_tree("search-roots");
+        let fav_a = root.join("a");
+        let fav_b = root.join("b");
+        fs::create_dir_all(&fav_a).expect("fav a");
+        fs::create_dir_all(&fav_b).expect("fav b");
+        let set = search_roots(
+            &[root.clone()],
+            &[fav_a.clone(), fav_a.clone(), fav_b.clone()],
+        );
+        assert_eq!(set, vec![root.clone(), fav_a, fav_b]);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn search_roots_deduplicates_canonical_aliases() {
+        let root = temp_tree("alias");
+        let real = root.join("real");
+        fs::create_dir_all(&real).expect("real dir");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        // A favorite aliasing a root never walks the same tree twice,
+        // whichever spelling comes first (macOS /tmp vs /private/tmp).
+        assert_eq!(
+            search_roots(&[real.clone()], &[link.clone()]),
+            vec![real.clone()]
+        );
+        assert_eq!(search_roots(&[link.clone()], &[real.clone()]), vec![link]);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scan_covers_nested_root_level_and_crlf_files() {
+        let root = temp_tree("crlf");
+        write(&root.join("nested/deep/doc.txt"), "needle\n");
+        write(&root.join("top.txt"), "needle\n");
+        write(&root.join("windows.txt"), "first\r\nneedle here\r\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        let paths: Vec<&Path> = outcome.matches.iter().map(|m| m.path.as_path()).collect();
+        assert_eq!(paths.len(), 3, "all three text files match");
+        assert!(paths.contains(&root.join("nested/deep/doc.txt").as_path()));
+        assert!(paths.contains(&root.join("top.txt").as_path()));
+        assert!(paths.contains(&root.join("windows.txt").as_path()));
+        // CRLF line endings still report the right line number and preview.
+        let crlf = outcome
+            .matches
+            .iter()
+            .find(|m| m.path.ends_with("windows.txt"))
+            .expect("crlf file matched");
+        assert_eq!(crlf.line, 2);
+        assert_eq!(crlf.preview, "needle here");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn empty_roots_scan_reports_the_not_scanned_state() {
+        let outcome = scan_roots(
+            &[],
+            &HashMap::new(),
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        assert!(outcome.matches.is_empty());
+        assert_eq!(outcome.roots_searched, 0);
+        assert!(!outcome.walk_capped);
+        assert_eq!(empty_scan_message(&outcome), "No roots to search");
+    }
+
+    #[test]
+    fn capped_empty_scan_says_the_walk_stopped_early() {
+        let root = temp_tree("capped-empty");
+        for i in 0..8 {
+            write(&root.join(format!("f{i}.txt")), "plain text\n");
+        }
+        let limits = ScanLimits {
+            max_visited: 2,
+            max_files: 100,
+            max_matches: 1000,
+        };
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("zzz-none"),
+            &limits,
+        );
+        assert!(outcome.matches.is_empty());
+        assert!(outcome.walk_capped);
+        assert_eq!(outcome.roots_searched, 1);
+        assert_eq!(
+            empty_scan_message(&outcome),
+            "No results — the walk stopped early at a cap, so some folders were never searched"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn empty_scan_message_is_plain_no_results_when_the_walk_finished() {
+        let root = temp_tree("plain-empty");
+        write(&root.join("doc.txt"), "other\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        assert_eq!(outcome.roots_searched, 1);
+        assert_eq!(empty_scan_message(&outcome), "No results");
         fs::remove_dir_all(&root).ok();
     }
 }
