@@ -48,10 +48,14 @@ mod json_tree;
 mod large_file;
 mod markdown;
 mod menu_bar;
+#[cfg(test)]
+mod menu_dispatch_test;
 mod menu_refresh;
 mod native_menu;
 mod open_with;
 mod palette;
+#[cfg(test)]
+mod palette_gate_test;
 mod pane_menu;
 mod pane_popover;
 mod pdf;

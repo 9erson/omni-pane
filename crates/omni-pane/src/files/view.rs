@@ -751,17 +751,24 @@ impl Files {
                     let _ = weak.update(cx, |this, cx| this.command(cmd, p.clone(), w, cx));
                 }));
             }
-            // Show in Finder routes through the #322 shared reveal helper on
-            // the explicit menu target, like the unified Explorer row menu —
+            // Show in Finder dispatches the unified #322 command on the
+            // explicit menu target (the same `RunExplicit` pattern the row
+            // menu uses), so the MRU record and the transient failure toast
+            // match the shortcut, palette and row-menu sources exactly —
             // the legacy files-private `Finder` command is gone (#326).
             menu = copy_path_menu(menu, weak.clone(), p.clone());
             {
                 let weak = weak.clone();
                 let target = p.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Show in Finder").on_click(move |_, _, cx| {
+                    PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            this.reveal_explicit(&target, cx);
+                            this.dispatch_explicit(
+                                crate::commands::Command::ShowInFinder,
+                                this.menu_targets(&target),
+                                w,
+                                cx,
+                            );
                         });
                     }),
                 );
@@ -1812,31 +1819,28 @@ impl Files {
             cx.notify();
         }
     }
+    /// Dispatch a unified workspace command carrying the menu's explicit
+    /// targets: the identical `Workspace::run` path the shortcuts and
+    /// palette use — same clipboard format, same transient toast, same MRU
+    /// record — with the context menu's own resolution riding the action
+    /// instead of being re-derived from focus (#306/#321).
+    fn dispatch_explicit(
+        &mut self,
+        command: crate::commands::Command,
+        targets: Vec<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        w.dispatch_action(
+            Box::new(crate::commands::RunExplicit { command, targets }),
+            cx,
+        );
+        cx.notify()
+    }
+
     /// #306: dispatch a canonical menu action end to end. Placeholder
     /// actions (Open With, Get Info) stay disabled in the builder, so no
     /// dispatch path exists until their slices land.
-    /// Reveal an explicit path (or the preserved multi-selection it
-    /// belongs to) through the #322 shared reveal helper, without
-    /// re-deriving focus through the workspace dispatcher (#324/#326).
-    fn reveal_explicit(&mut self, p: &Path, cx: &mut Context<Self>) {
-        let paths = self.menu_targets(p);
-        let targets: Vec<crate::file_target::FileTarget> = paths
-            .iter()
-            .map(|path| crate::file_target::FileTarget {
-                path: path.clone(),
-                folder: path.is_dir(),
-                exists: path.exists(),
-            })
-            .collect();
-        if !crate::file_target::file_or_folder_target_applies(&targets) {
-            return;
-        }
-        if !crate::finder_reveal::reveal_in_finder(&targets) {
-            let existing = crate::finder_reveal::existing_reveal_paths(&targets).len();
-            self.error = Some(crate::finder_reveal::reveal_failure_message(existing));
-        }
-    }
-
     fn run_menu_action(
         &mut self,
         action: ExplorerMenuAction,
@@ -1872,79 +1876,46 @@ impl Files {
                     cx.emit(FileEvent::Open(p.to_owned(), false))
                 }
             }
-            ExplorerMenuAction::ShowInFinder => self.reveal_explicit(p, cx),
-            ExplorerMenuAction::CopyPath => {
-                // #335: a multi-selection copies the whole slice through the
-                // menu targets; the single-item dispatch stays as-is.
-                let targets = self.menu_targets(p);
-                if targets.len() > 1 {
-                    let strs: Vec<String> = targets
-                        .iter()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .collect();
-                    let refs: Vec<&str> = strs.iter().map(String::as_str).collect();
-                    if let Some(text) = omni_core::copy_path::format_paths(&refs) {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                    }
-                    cx.notify();
-                    return;
-                }
-                self.selected = Some(p.to_owned());
-                w.focus(&self.focus);
-                w.dispatch_action(
-                    Box::new(crate::commands::Run {
-                        command: crate::commands::Command::CopyPath,
-                    }),
+            ExplorerMenuAction::ShowInFinder => {
+                // #322: the unified command reports failure through the
+                // transient toast and records the same MRU entry as the
+                // shortcut and palette — never the inline error banner.
+                self.dispatch_explicit(
+                    crate::commands::Command::ShowInFinder,
+                    self.menu_targets(p),
+                    w,
                     cx,
-                );
-                cx.notify()
+                )
+            }
+            ExplorerMenuAction::CopyPath => {
+                // #319/#335: the whole menu-target slice — a single row or a
+                // preserved multi-selection — rides the unified dispatch, so
+                // the clipboard format, the `N paths copied` pill and the
+                // MRU match the shortcut and palette exactly.
+                self.dispatch_explicit(
+                    crate::commands::Command::CopyPath,
+                    self.menu_targets(p),
+                    w,
+                    cx,
+                )
             }
             ExplorerMenuAction::CopyPosixPath => {
-                // #320: same dispatch pattern as Copy Path, POSIX-quoted.
-                // #335: multi-selection copies the whole menu-target slice.
-                let targets = self.menu_targets(p);
-                if targets.len() > 1 {
-                    let strs: Vec<String> = targets
-                        .iter()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .collect();
-                    let refs: Vec<&str> = strs.iter().map(String::as_str).collect();
-                    if let Some(text) = omni_core::copy_path::format_posix_paths(&refs) {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                    }
-                    cx.notify();
-                    return;
-                }
-                self.selected = Some(p.to_owned());
-                w.focus(&self.focus);
-                w.dispatch_action(
-                    Box::new(crate::commands::Run {
-                        command: crate::commands::Command::CopyPosixPath,
-                    }),
+                // #320/#335: same unified dispatch as Copy Path, POSIX-quoted.
+                self.dispatch_explicit(
+                    crate::commands::Command::CopyPosixPath,
+                    self.menu_targets(p),
+                    w,
                     cx,
-                );
-                cx.notify()
+                )
             }
             ExplorerMenuAction::CopyName => {
-                // #307: same dispatch pattern as Copy Path, names only.
-                // #335: multi-selection copies the whole menu-target slice.
-                let targets = self.menu_targets(p);
-                if targets.len() > 1 {
-                    if let Some(text) = omni_core::copy_name::format_names(&targets) {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                    }
-                    cx.notify();
-                    return;
-                }
-                self.selected = Some(p.to_owned());
-                w.focus(&self.focus);
-                w.dispatch_action(
-                    Box::new(crate::commands::Run {
-                        command: crate::commands::Command::CopyName,
-                    }),
+                // #307/#335: same unified dispatch as Copy Path, names only.
+                self.dispatch_explicit(
+                    crate::commands::Command::CopyName,
+                    self.menu_targets(p),
+                    w,
                     cx,
-                );
-                cx.notify()
+                )
             }
             ExplorerMenuAction::MoveToTrash => {
                 self.selected = Some(p.to_owned());
@@ -1989,9 +1960,10 @@ impl Files {
                 cx.notify()
             }
             ExplorerMenuAction::OpenWith => {
-                // #324: the flat slot became the submenu header — the
-                // builder never emits it as an invokable item, so this arm
-                // is unreachable on any dispatch path.
+                // #324/#332: the flat slot became the submenu header — the
+                // builder never emits it as an invokable item and the native
+                // layer resolves only child rows, so this arm is unreachable
+                // on any dispatch path.
             }
             ExplorerMenuAction::OpenWithApp(ix) => {
                 // #324: launch the chosen submenu application with the
@@ -2027,9 +1999,6 @@ impl Files {
                     }
                 }
             }
-            // #324/#332: the Open With submenu header itself never
-            // dispatches — the native layer resolves only child rows.
-            ExplorerMenuAction::OpenWith => {}
         }
         cx.notify()
     }

@@ -987,6 +987,20 @@ impl Workspace {
         None
     }
 
+    /// The Files surface the `ExplorerSelection` commands act on, resolving
+    /// exactly what the dispatch arms do: a focused directory tab's Files
+    /// view first, else the visible sidebar Explorer. Shared verbatim by
+    /// dispatch (`DeleteFile`, `Duplicate`, `GetInfo`) and the palette gate
+    /// so the two can never drift.
+    pub(super) fn selection_files(&self, w: &Window, cx: &App) -> Option<Entity<Files>> {
+        self.views
+            .get(&self.state.current())
+            .and_then(|v| v.as_directory())
+            .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
+            .cloned()
+            .or_else(|| self.state.explorer().then(|| self.explorer.clone()))
+    }
+
     /// Gather the live copy-path inputs and run the GPUI-free resolver.
     pub(super) fn resolve_copy_targets(&self, w: &Window, cx: &App) -> Vec<PathBuf> {
         let focused = self

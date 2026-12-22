@@ -1,0 +1,241 @@
+//! Windowed tests for the `ExplorerSelection` palette gate (#306): the gate
+//! resolves exactly what the `DeleteFile` / `Duplicate` / `GetInfo` dispatch
+//! arms act on — a focused directory tab's selection first, else the visible
+//! sidebar's — so palette rows and dispatch can never disagree. Pinned for:
+//! directory selection only, sidebar selection only, a stale sidebar
+//! selection alongside a focused directory tab, and neither.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::{AppContext as _, Entity, TestAppContext};
+use gpui_component::Root;
+use omni_core::Store;
+
+use crate::commands::Command;
+use crate::{Database, Preferences, Workspace, files};
+
+type WorkspaceSlot = Rc<RefCell<Option<Entity<Workspace>>>>;
+
+struct Fixture {
+    window: gpui::WindowHandle<Root>,
+    workspace: Entity<Workspace>,
+    root: PathBuf,
+    a: PathBuf,
+    b: PathBuf,
+}
+
+fn setup(cx: &mut TestAppContext) -> Fixture {
+    let dir = std::env::temp_dir().join(format!(
+        "omni-palette-gate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, b"a").unwrap();
+    std::fs::write(&b, b"b").unwrap();
+    let root = dir.canonicalize().unwrap();
+    let a = a.canonicalize().unwrap();
+    let b = b.canonicalize().unwrap();
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        cx.set_global(Database(db));
+        crate::commands::install(cx);
+    });
+    let slot: WorkspaceSlot = Default::default();
+    let slot_for_window = slot.clone();
+    let window = cx.add_window(move |window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, omni_core::Session::default(), Vec::new(), window, cx));
+        *slot_for_window.borrow_mut() = Some(workspace.clone());
+        Root::new(workspace, window, cx)
+    });
+    let workspace = slot.borrow().clone().expect("workspace captured");
+    cx.run_until_parked();
+
+    // Seed the sidebar tree with the fixture folder so the sidebar surface
+    // has a selectable root row.
+    let root_for_sidebar = root.clone();
+    cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.sidebar()
+                .update(cx, |files, cx| files.add_root(root_for_sidebar, cx));
+        });
+    });
+    cx.run_until_parked();
+
+    // Open the fixture folder as a directory tab (the active tab from here
+    // on) and let its listing load.
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.open_path(root.clone(), false, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    Fixture {
+        window,
+        workspace,
+        root,
+        a,
+        b,
+    }
+}
+
+/// The palette's Commands-mode rows with no overlay open (empty query):
+/// every gated command in the static registry.
+fn palette_labels(f: &Fixture, cx: &mut TestAppContext) -> Vec<String> {
+    f.window
+        .update(cx, |_, w, cx| {
+            f.workspace.update(cx, |ws, cx| {
+                ws.palette_matches(w, cx)
+                    .into_iter()
+                    .map(|(label, _)| label)
+                    .collect::<Vec<_>>()
+            })
+        })
+        .unwrap()
+}
+
+fn has_row(labels: &[String], label: &str) -> bool {
+    labels.iter().any(|l| l == label)
+}
+
+/// The active directory tab's Files view.
+fn dir_files(f: &Fixture, cx: &gpui::App) -> Entity<files::Files> {
+    let ws = f.workspace.read(cx);
+    let current = ws.state.current();
+    ws.views
+        .get(&current)
+        .and_then(|v| v.as_directory())
+        .cloned()
+        .expect("directory tab view")
+}
+
+#[gpui::test]
+fn directory_selection_alone_shows_the_selection_rows(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    // Read the directory view before entering the workspace update (the
+    // entity borrow must not nest).
+    let dir = cx.update(|cx| dir_files(&f, cx));
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, cx| {
+                // Sidebar hidden: the gate must come from the directory tab.
+                ws.state.set_explorer(false);
+                let a = f.a.clone();
+                let b = f.b.clone();
+                dir.update(cx, |files, cx| files.select_paths_for_test(&[a, b]));
+                let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
+                window.focus(&handle);
+            });
+        })
+        .unwrap();
+    let labels = palette_labels(&f, cx);
+    assert!(
+        has_row(&labels, "Delete File")
+            && has_row(&labels, "Duplicate")
+            && has_row(&labels, "Get Info"),
+        "a focused directory tab's selection must gate the rows in: {labels:?}"
+    );
+}
+
+#[gpui::test]
+fn sidebar_selection_alone_shows_the_selection_rows(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, cx| {
+                ws.state.set_explorer(true);
+                // Directory tab stays active but hands keyboard focus to the
+                // visible sidebar.
+                let explorer_focus = ws.explorer_focus(cx);
+                window.focus(&explorer_focus);
+                let root = f.root.clone();
+                ws.sidebar()
+                    .update(cx, |files, cx| files.select_paths_for_test(&[root]));
+            });
+        })
+        .unwrap();
+    let labels = palette_labels(&f, cx);
+    assert!(
+        has_row(&labels, "Delete File")
+            && has_row(&labels, "Duplicate")
+            && has_row(&labels, "Get Info"),
+        "a visible sidebar's selection must gate the rows in: {labels:?}"
+    );
+}
+
+#[gpui::test]
+fn stale_sidebar_with_focused_directory_shows_rows_and_acts_on_the_directory(
+    cx: &mut TestAppContext,
+) {
+    let f = setup(cx);
+    let dir = cx.update(|cx| dir_files(&f, cx));
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, cx| {
+                ws.state.set_explorer(true);
+                // Stale sidebar selection (a) + focused directory selection
+                // (b): rows appear and dispatch must act on the directory.
+                let a = f.a.clone();
+                ws.sidebar()
+                    .update(cx, |files, cx| files.select_paths_for_test(&[a]));
+                let b = f.b.clone();
+                dir.update(cx, |files, cx| files.select_paths_for_test(&[b]));
+                let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
+                window.focus(&handle);
+            });
+        })
+        .unwrap();
+    assert!(
+        has_row(&palette_labels(&f, cx), "Delete File"),
+        "the focused directory selection keeps the rows visible"
+    );
+
+    // The palette-gated dispatch deletes the directory tab's selection (b),
+    // never the stale sidebar selection (a).
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace
+                .update(cx, |ws, cx| ws.run(Command::DeleteFile, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!f.b.exists(), "directory selection b must be trashed");
+    assert!(f.a.exists(), "stale sidebar selection a must survive");
+}
+
+#[gpui::test]
+fn no_selection_anywhere_hides_the_rows(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = cx.update(|cx| dir_files(&f, cx));
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, cx| {
+                ws.state.set_explorer(true);
+                dir.update(cx, |files, cx| files.select_paths_for_test(&[]));
+                ws.sidebar()
+                    .update(cx, |files, cx| files.select_paths_for_test(&[]));
+                let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
+                window.focus(&handle);
+            });
+        })
+        .unwrap();
+    let labels = palette_labels(&f, cx);
+    assert!(
+        !has_row(&labels, "Delete File")
+            && !has_row(&labels, "Duplicate")
+            && !has_row(&labels, "Get Info"),
+        "no selection on any surface must hide the rows: {labels:?}"
+    );
+}

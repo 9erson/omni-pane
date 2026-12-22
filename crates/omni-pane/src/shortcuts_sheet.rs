@@ -303,6 +303,17 @@ pub(crate) fn lookup_explorer_shortcut(
     })
 }
 
+/// The unified registry command whose Settings override a shared-table row
+/// displays: rows dispatched by the workspace global registry resolve their
+/// hint live from the overrides (#321), exactly like the GLOBAL_SHORTCUTS
+/// cheatsheet rows. `None` rows keep the declarative table's static hint.
+fn explorer_row_override(entry: &ExplorerShortcut) -> Option<Command> {
+    match (entry.action, entry.files_command) {
+        ("Copy Path", None) => Some(Command::CopyPath),
+        _ => None,
+    }
+}
+
 /// Glyph string for a shared-table action (`Go Back` → `⌘[`), honoring the
 /// canonical display override. `None` when the action is not in the table.
 pub(crate) fn explorer_shortcut_glyph(action: &str) -> Option<String> {
@@ -469,10 +480,24 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
         .expect("explorer section exists");
     for entry in EXPLORER_SHORTCUTS {
         let spec = entry.spec();
-        let shortcut = entry
+        // The declarative table stays the source of the action rows (#300);
+        // only the rendered hint resolves live: a row dispatched by a
+        // unified registry command (Copy Path's ⌥⌘C, #321) shows its
+        // Settings override exactly like the GLOBAL_SHORTCUTS rows above,
+        // so the cross-section dedup below collapses on the active binding.
+        let static_hint = entry
             .display
             .map(str::to_owned)
             .unwrap_or_else(|| format_key(&spec));
+        let shortcut = explorer_row_override(entry)
+            .and_then(|command| {
+                let name = format!("{command:?}");
+                overrides
+                    .get(&name)
+                    .filter(|key| crate::commands::valid_shortcut(key))
+                    .map(|key| format_key(key))
+            })
+            .unwrap_or(static_hint);
         if existing
             .iter()
             .any(|(action, seen)| action == entry.action && seen == &shortcut)
@@ -796,6 +821,50 @@ mod tests {
 
         let invalid = build_cheatsheet(&overrides(&[("NewWindow", "")]));
         assert_eq!(new_window(&invalid), "⌘N", "invalid override falls back");
+    }
+
+    /// Every "Copy Path" row with its section, across the whole sheet.
+    fn copy_path_rows(sheet: &[ShortcutSection]) -> Vec<(ShortcutCategory, String)> {
+        sheet
+            .iter()
+            .flat_map(|section| {
+                section
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.action == "Copy Path")
+                    .map(move |entry| (section.category, entry.shortcut.clone()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn copy_path_override_shows_exactly_one_live_row() {
+        // Defaults: Copy Path appears exactly once — the General & Menus row
+        // from the global registry; the Explorer-table row dedups away.
+        let default_sheet = build_cheatsheet(&BTreeMap::new());
+        assert_eq!(
+            copy_path_rows(&default_sheet),
+            vec![(ShortcutCategory::GeneralMenus, "⌥⌘C".to_owned())],
+            "default sheet shows one Copy Path row with the static binding"
+        );
+
+        // A Settings override collapses the dedup on the active binding:
+        // exactly one Copy Path row remains, showing the override — never a
+        // stale second row with the dead default.
+        let custom = build_cheatsheet(&overrides(&[("CopyPath", "cmd-alt-p")]));
+        assert_eq!(
+            copy_path_rows(&custom),
+            vec![(ShortcutCategory::GeneralMenus, "⌥⌘P".to_owned())],
+            "overridden sheet shows one Copy Path row with the live binding"
+        );
+
+        // An invalid override falls back to the default binding everywhere.
+        let invalid = build_cheatsheet(&overrides(&[("CopyPath", "")]));
+        assert_eq!(
+            copy_path_rows(&invalid),
+            vec![(ShortcutCategory::GeneralMenus, "⌥⌘C".to_owned())],
+            "invalid override falls back to one default Copy Path row"
+        );
     }
 
     #[test]

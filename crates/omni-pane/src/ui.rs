@@ -971,6 +971,7 @@ impl Render for Workspace {
                 this.route_editor_history(true, w, cx);
             }))
             .on_action(cx.listener(Self::on_run))
+            .on_action(cx.listener(Self::on_run_explicit))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                 // Toasts sit at the bottom of the Esc order: they dismiss
                 // only when no overlay is open and no editor input holds
