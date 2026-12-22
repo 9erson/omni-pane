@@ -144,11 +144,25 @@ impl InspectorPreview {
             TabSummary::LargeFile {
                 file_size,
                 file_type,
-            } => Self::Card {
-                icon: IconName::Frame,
-                badge: "Large File".into(),
-                subtitle: join(vec![format_bytes(*file_size), file_type.clone()]),
-            },
+            } => {
+                let badge = if file_type.starts_with("MP4")
+                    || file_type.starts_with("MOV")
+                    || file_type.starts_with("M4V")
+                    || file_type.starts_with("MKV")
+                    || file_type.starts_with("WebM")
+                {
+                    "Video"
+                } else if file_type.starts_with("EPUB") {
+                    "EPUB"
+                } else {
+                    "Large File"
+                };
+                Self::Card {
+                    icon: IconName::Frame,
+                    badge: badge.into(),
+                    subtitle: join(vec![format_bytes(*file_size), file_type.clone()]),
+                }
+            }
             TabSummary::Editor { language, metrics } => Self::Card {
                 icon: IconName::File,
                 badge: if language.is_empty() {
@@ -1083,6 +1097,29 @@ mod tests {
                 assert_eq!(badge, "Directory");
                 assert_eq!(subtitle, "project");
             }
+            InspectorPreview::Image { .. } => panic!("expected card preview"),
+        }
+
+        let video = omni_core::tab_footer::TabSummary::LargeFile {
+            file_size: 2048,
+            file_type: "MP4 · 1920×1080 · 1:05".into(),
+        };
+        match InspectorPreview::from_summary(None, &video) {
+            InspectorPreview::Card {
+                badge, subtitle, ..
+            } => {
+                assert_eq!(badge, "Video");
+                assert!(subtitle.contains("MP4 · 1920×1080"));
+            }
+            InspectorPreview::Image { .. } => panic!("expected card preview"),
+        }
+
+        let epub = omni_core::tab_footer::TabSummary::LargeFile {
+            file_size: 4096,
+            file_type: "EPUB · Pocket Rust · 2 chapters".into(),
+        };
+        match InspectorPreview::from_summary(None, &epub) {
+            InspectorPreview::Card { badge, .. } => assert_eq!(badge, "EPUB"),
             InspectorPreview::Image { .. } => panic!("expected card preview"),
         }
     }

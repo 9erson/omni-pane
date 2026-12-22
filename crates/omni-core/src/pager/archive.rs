@@ -1,4 +1,4 @@
-use super::{Encoding, Mode, PAGE, Preview, Request, page};
+use super::{Encoding, Mode, PAGE, Preview, Request, epub, page};
 use anyhow::{Result, ensure};
 use flate2::read::MultiGzDecoder;
 use serde::Serialize;
@@ -127,7 +127,11 @@ fn zip_count(file: &mut File) -> Result<usize> {
     Ok(entries)
 }
 
-fn zip_index(mut file: File, member: Option<&str>, cancelled: &AtomicBool) -> Result<Index> {
+fn zip_index(
+    mut file: File,
+    member: Option<&str>,
+    cancelled: &AtomicBool,
+) -> Result<(Index, ZipArchive<File>)> {
     let count = zip_count(&mut file)?;
     let mut zip = ZipArchive::new(file)?;
     ensure!(zip.len() == count, "Duplicate or inconsistent ZIP entries");
@@ -156,7 +160,7 @@ fn zip_index(mut file: File, member: Option<&str>, cancelled: &AtomicBool) -> Re
             index.select(zip.by_index(i)?, size)?;
         }
     }
-    Ok(index)
+    Ok((index, zip))
 }
 
 fn tar_index(reader: impl Read, member: Option<&str>, cancelled: &AtomicBool) -> Result<Index> {
@@ -237,13 +241,31 @@ pub(super) fn browse(
     ensure!(packed <= PACKED, "Archive exceeds 128 MiB on disk");
     file.rewind()?;
     let selected = member.as_deref();
-    let (format, index) = if is_zip(head) {
-        ("ZIP", zip_index(file, selected, cancelled)?)
+    let (format, index, mut zip_archive) = if is_zip(head) {
+        let (index, zip) = zip_index(file, selected, cancelled)?;
+        ("ZIP", index, Some(zip))
     } else if is_tar(head) {
-        ("TAR", tar_index(file, selected, cancelled)?)
+        ("TAR", tar_index(file, selected, cancelled)?, None)
     } else {
         ensure!(head.starts_with(&[0x1f, 0x8b]), "Archive type changed");
-        gzip_index(file, selected, cancelled)?
+        let (fmt, index) = gzip_index(file, selected, cancelled)?;
+        (fmt, index, None)
+    };
+    let epub_book = if let Some(zip) = zip_archive.as_mut() {
+        let enabled: HashSet<&str> = index
+            .entries
+            .iter()
+            .filter(|e| e.enabled())
+            .map(|e| e.name.as_str())
+            .collect();
+        if epub::is_epub_archive(extension, zip, &enabled) {
+            let ordered: Vec<&str> = index.entries.iter().map(|e| e.name.as_str()).collect();
+            Some(epub::parse_package(zip, &enabled, &ordered, cancelled)?)
+        } else {
+            None
+        }
+    } else {
+        None
     };
     let body = |name: &str| match extension {
         "odt" | "odp" => name == "content.xml",
@@ -251,34 +273,39 @@ pub(super) fn browse(
             .strip_prefix("ppt/slides/slide")
             .and_then(|s| s.strip_suffix(".xml"))
             .is_some_and(|n| n.parse::<usize>().is_ok()),
-        "epub" => name.ends_with(".xhtml") || name.ends_with(".html"),
+        "epub" => name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".htm"),
         _ => false,
     };
+    let mut metadata = epub_book
+        .as_ref()
+        .map(epub::EpubBook::metadata_rows)
+        .unwrap_or_default();
+    metadata.extend([
+        ("Container".into(), format.into()),
+        ("Packed".into(), packed.to_string()),
+        ("Expanded".into(), index.expanded.to_string()),
+        (
+            "Encrypted".into(),
+            index
+                .entries
+                .iter()
+                .filter(|e| e.encrypted)
+                .count()
+                .to_string(),
+        ),
+        (
+            "Unsafe paths".into(),
+            index
+                .entries
+                .iter()
+                .filter(|e| e.unsafe_path)
+                .count()
+                .to_string(),
+        ),
+    ]);
     let mut view = Preview {
         mode: Mode::Archive(member.clone()),
-        metadata: vec![
-            ("Container".into(), format.into()),
-            ("Packed".into(), packed.to_string()),
-            ("Expanded".into(), index.expanded.to_string()),
-            (
-                "Encrypted".into(),
-                index
-                    .entries
-                    .iter()
-                    .filter(|e| e.encrypted)
-                    .count()
-                    .to_string(),
-            ),
-            (
-                "Unsafe paths".into(),
-                index
-                    .entries
-                    .iter()
-                    .filter(|e| e.unsafe_path)
-                    .count()
-                    .to_string(),
-            ),
-        ],
+        metadata,
         ..Preview::default()
     };
     if let Some(name) = selected {
@@ -309,7 +336,38 @@ pub(super) fn browse(
                 ""
             }
         ));
-        if body(name)
+        if let Some(book) = &epub_book
+            && (book.chapter_for_path(name).is_some()
+                || name.ends_with(".xhtml")
+                || name.ends_with(".html")
+                || name.ends_with(".htm"))
+            && let Ok((plain, md)) = epub::extract_chapter(&data)
+        {
+            let words = plain.split_whitespace().count();
+            if let Some(chapter) = book.chapter_for_path(name) {
+                view.summary = format!(
+                    "EPUB · Ch {}/{} · {} · {words} words",
+                    chapter.number,
+                    book.chapters.len(),
+                    chapter.title
+                );
+                view.metadata.push((
+                    "Chapter".into(),
+                    format!(
+                        "{} of {} · {}",
+                        chapter.number,
+                        book.chapters.len(),
+                        chapter.title
+                    ),
+                ));
+            } else {
+                view.summary = format!("EPUB · {name} · {words} words");
+            }
+            view.warning = Some("Text extraction · layout and embedded objects omitted".into());
+            view.text = plain.clone();
+            view.output("Export text", "chapter.txt", plain.into_bytes());
+            view.output("Export Markdown", "chapter.md", md.into_bytes());
+        } else if body(name)
             && let Ok(text) = document_text(&data)
         {
             view.summary = format!(
@@ -322,6 +380,71 @@ pub(super) fn browse(
             view.output("Export text", "body.txt", text.into_bytes());
         }
         view.output("Extract copy", "member.bin", data);
+    } else if let Some(book) = &epub_book {
+        let filter_lower = req.filter.to_ascii_lowercase();
+        let chapter_paths: HashSet<&str> = book.chapters.iter().map(|c| c.path.as_str()).collect();
+        let mut entries = Vec::new();
+        for ch in &book.chapters {
+            if filter_lower.is_empty()
+                || ch.title.to_ascii_lowercase().contains(&filter_lower)
+                || ch.path.to_ascii_lowercase().contains(&filter_lower)
+            {
+                let label = format!("Ch {} · {} · {}", ch.number, ch.title, ch.path);
+                entries.push((label, ch.path.clone()));
+            }
+        }
+        for entry in &index.entries {
+            if chapter_paths.contains(entry.name.as_str()) {
+                continue;
+            }
+            if !filter_lower.is_empty() && !entry.name.to_ascii_lowercase().contains(&filter_lower)
+            {
+                continue;
+            }
+            let status = if entry.unsafe_path {
+                "Unsafe path"
+            } else if entry.encrypted {
+                "Encrypted"
+            } else if !entry.regular {
+                "Folder/link"
+            } else if entry.size > MEMBER {
+                "Over 8 MiB"
+            } else {
+                &entry.method
+            };
+            let label = format!(
+                "{} · {} B · {status}",
+                entry.name.escape_debug(),
+                entry.size
+            );
+            entries.push((
+                label,
+                if entry.enabled() {
+                    entry.name.clone()
+                } else {
+                    String::new()
+                },
+            ));
+        }
+        view.summary = book.summary_line(index.entries.len());
+        view.text = book.outline_text();
+        if book.unsafe_links > 0 {
+            view.warning = Some(format!(
+                "Ignored {} unsafe or out-of-archive EPUB path reference(s)",
+                book.unsafe_links
+            ));
+        }
+        view.list(entries, req.offset);
+        view.output(
+            "Export outline",
+            "outline.md",
+            book.outline_markdown().into_bytes(),
+        );
+        view.output(
+            "Manifest",
+            "manifest.json",
+            serde_json::to_vec_pretty(&index.entries)?,
+        );
     } else {
         let mut entries = index
             .entries

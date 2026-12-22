@@ -262,6 +262,15 @@ impl DetectedKind {
             if label != omni_core::viewer::SNIFF_FALLBACK_LABEL {
                 self.rows.insert(0, ("Detected type".into(), label.into()));
             }
+            if (label == "Video" || omni_core::viewer::video_format_from_extension(path).is_some())
+                && let Some(video_rows) = omni_core::pager::video::quick_metadata_rows(path)
+            {
+                if label == omni_core::viewer::SNIFF_FALLBACK_LABEL {
+                    self.rows
+                        .insert(0, ("Detected type".into(), "Video".into()));
+                }
+                self.rows.extend(video_rows);
+            }
         }
         self.rows.clone()
     }
@@ -1018,6 +1027,22 @@ mod tests {
         let rows = inspector_file_metadata(&missing);
         assert_eq!(rows[0].1, "gone.txt");
         assert_eq!(rows[1].1, "File");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn detected_kind_includes_bounded_video_metadata() {
+        let dir = std::env::temp_dir().join(format!("omni-inspector-video-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("clip.mp4");
+        fs::write(&mp4, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomiso2").unwrap();
+        let mut kind = DetectedKind::default();
+        let rows = kind.detect(&mp4);
+        assert!(rows.contains(&("Detected type".into(), "Video".into())));
+        assert!(
+            rows.iter()
+                .any(|(k, v)| k == "Container" && v.contains("MP4"))
+        );
         fs::remove_dir_all(&dir).ok();
     }
 }

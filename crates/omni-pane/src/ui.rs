@@ -992,11 +992,13 @@ impl Render for Workspace {
                 if inspected.is_none()
                     && let Some(view) = view
                 {
-                    metadata.extend(
-                        view.inspector_metadata(cx)
-                            .into_iter()
-                            .filter(|(key, _)| key != "Path" && !(path.is_some() && key == "Size")),
-                    );
+                    let extra: Vec<_> = view
+                        .inspector_metadata(cx)
+                        .into_iter()
+                        .filter(|(key, _)| key != "Path" && !(path.is_some() && key == "Size"))
+                        .collect();
+                    metadata.retain(|(key, _)| !extra.iter().any(|(k, _)| k == key));
+                    metadata.extend(extra);
                     if let Some(preview) = self.previews.get(&current) {
                         metadata.extend(preview.metadata());
                     }

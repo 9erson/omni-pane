@@ -155,6 +155,7 @@ pub fn read(ext: &str, text: &str) -> Result<String> {
         "md" | "markdown" => {
             out = String::from_utf8(crate::export::Export::Plain.convert(ext, text)?)?
         }
+        "srt" | "vtt" => out = crate::subtitles::parse(ext, text)?.format_snapshot(),
         "env" => {
             for line in text.lines() {
                 if let Some((key, _)) = line.split_once('=') {
@@ -226,6 +227,12 @@ mod tests {
             .contains("print(42)")
         );
         assert!(!read("env", "TOKEN=private").unwrap().contains("private"));
+        let srt = read("srt", "1\n00:00:01,000 --> 00:00:03,000\n<i>Hello</i>\n").unwrap();
+        assert!(srt.contains("SubRip (SRT) · 1 cue"));
+        assert!(srt.contains("Hello"));
+        let vtt = read("vtt", "WEBVTT\n\n00:01.000 --> 00:02.500\n<v Ana>Hi</v>\n").unwrap();
+        assert!(vtt.contains("WebVTT · 1 cue"));
+        assert!(vtt.contains("Ana: Hi"));
         assert!(compare("a\n", "b\n").contains("+b"));
     }
 }

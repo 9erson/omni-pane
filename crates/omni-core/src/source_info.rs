@@ -119,6 +119,11 @@ fn analyze(language: &str, sample: &str, partial: bool) -> Rows {
             format!("~{} min", text.split_whitespace().count().div_ceil(200)),
         ),
     ]);
+    if (language.eq_ignore_ascii_case("srt") || language.eq_ignore_ascii_case("vtt"))
+        && let Ok(subs) = crate::subtitles::parse(&language.to_ascii_lowercase(), text)
+    {
+        rows.extend(subs.metadata_rows());
+    }
     outline(language, text, &mut rows);
     rows
 }
@@ -299,5 +304,18 @@ mod tests {
             assert!(!format!("{rows:?}").contains("fake"));
             assert!(!format!("{rows:?}").contains("secret"));
         }
+    }
+    #[test]
+    fn subtitle_sources_report_cue_metadata() {
+        let srt = "1\n00:00:01,000 --> 00:00:04,000\nLine one\n\n2\n00:00:05,000 --> 00:00:09,000\nLine two\n";
+        let rows = SourceInfo::default().rows("srt", srt);
+        assert!(rows.contains(&("Subtitle format".into(), "SubRip (SRT)".into())));
+        assert!(rows.contains(&("Cues".into(), "2".into())));
+        assert!(rows.contains(&("Time span".into(), "0:01–0:09".into())));
+
+        let vtt = "WEBVTT\n\n00:02.000 --> 00:06.000\nHello\n";
+        let rows = SourceInfo::default().rows("vtt", vtt);
+        assert!(rows.contains(&("Subtitle format".into(), "WebVTT".into())));
+        assert!(rows.contains(&("Cues".into(), "1".into())));
     }
 }

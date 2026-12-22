@@ -1,7 +1,9 @@
 //! Local, read-only previews. Every export belongs to the displayed snapshot.
 //! File offsets are zero-based, with an exclusive end.
 mod archive;
+mod epub;
 mod sqlite;
+pub mod video;
 
 use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -54,6 +56,7 @@ pub enum Mode {
     Bytes(Encoding),
     Archive(Option<String>),
     Sqlite(Option<String>),
+    Video,
 }
 
 #[derive(Clone, Debug)]
@@ -186,10 +189,20 @@ pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Resul
     let mode = match &request.mode {
         Mode::Detect if head.starts_with(b"SQLite format 3\0") => Mode::Sqlite(None),
         Mode::Detect if archive::recognized(&head) => Mode::Archive(None),
+        Mode::Detect
+            if crate::viewer::detect_video_format_from_bytes(path, Some(&head)).is_some() =>
+        {
+            Mode::Video
+        }
         Mode::Detect => Mode::Bytes(Encoding::Auto),
         other => other.clone(),
     };
     match mode {
+        Mode::Video => {
+            let format =
+                crate::viewer::detect_video_format_from_bytes(path, Some(&head)).unwrap_or("Video");
+            video::inspect(format, file, size, &cancelled)
+        }
         Mode::Sqlite(table) => sqlite::browse(path, table, request, cancelled),
         Mode::Archive(member) => archive::browse(
             &path

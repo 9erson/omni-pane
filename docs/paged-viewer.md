@@ -20,3 +20,15 @@ Limits are 128 MiB on disk, 64 MiB expanded, 2,048 entries, 32 path components a
 The catalog pairs ordinary tables with the schema SQL. Views, shadow tables and virtual tables are excluded from data browsing. Select a table to see 50 rows per page. A literal case-sensitive filter searches across columns. The Inspector shows journal mode, columns and foreign keys. Each page uses its own read-only transaction, including committed WAL data. Refresh for changes in the WAL. Concurrent updates can shift rows between pages.
 
 Export schema SQL from the catalog or export the displayed rows as CSV or JSON Lines. JSON Lines preserves nulls and represents blobs with a Base64 object. CSV renders nulls as blank fields and prefixes formula-like text with an apostrophe. The reader limits schema size and page outputs to 2 MiB, visible columns to 128, and schema objects to 2,048. A progress callback stops long queries after roughly three seconds. No user SQL is executed.
+
+## EPUB packages
+
+EPUB archives (`.epub` or ZIP containers with `mimetype` `application/epub+zip`) parse `META-INF/container.xml`, the OPF metadata/manifest/spine, and EPUB 3 navigation (`nav`) or EPUB 2 NCX (`toc.ncx`) tables of contents under the same archive caps. Chapters list in spine reading order alongside a readable outline preview and **Export outline** (`outline.md`). Selecting a chapter extracts plain reading text (stripping `<head>`, `<script>`, `<style>` and DTD declarations) with **Export text** (`chapter.txt`) and **Export Markdown** (`chapter.md`). Every package and TOC reference is percent-decoded and normalized against zip-slip escapes before matching an enabled archive entry; unsafe links are ignored and reported.
+
+## Video containers
+
+MP4, M4V, MOV, MKV and WebM files classify by container signature (keeping M4A audio and HEIC/AVIF images on their own paths, with extension fallback for damaged headers) and open as a read-only metadata card without editing or clobbering the source. Bounded pure-Rust ISO-BMFF and EBML walkers (capped at 2 MiB of metadata reads, skipping media payloads) summarize container brand/DocType, dimensions, duration, frame rate, rotation, video/audio codecs, track counts, languages and approximate bitrate in the card, pane footer and Inspector (including Get Info). **Open With…**, **Show in Finder**, **Copy details**, **Metadata JSON** (no-clobber export) and **Inspect Hex** stay available on the card.
+
+## Subtitles
+
+SubRip (`.srt`) and WebVTT (`.vtt`) files edit as ordinary UTF-8 text. **Show Reading Snapshot Beside Source** renders a bounded cue timeline (capped at 5,000 cues) with cleaned inline formatting, WebVTT voice labels, malformed-block counts and time span; Inspector reports subtitle format, cue count, duration and span; and plain-text export writes the cleaned cue transcript to a new file.

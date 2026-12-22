@@ -166,11 +166,12 @@ impl LargeFile {
         let work = cx.background_executor().spawn(async move {
             let stamp = Stamp::read(&path);
             let result = pager::read(&path, &req, cancelled).map_err(|e| {
-                let location = if matches!(req.mode, Mode::Sqlite(_) | Mode::Archive(_)) {
-                    "offset"
-                } else {
-                    "byte"
-                };
+                let location =
+                    if matches!(req.mode, Mode::Sqlite(_) | Mode::Archive(_) | Mode::Video) {
+                        "offset"
+                    } else {
+                        "byte"
+                    };
                 format!("At {location} {} · {e}", req.offset)
             });
             (stamp, result)
@@ -327,6 +328,12 @@ fn bar(id: &'static str) -> impl IntoElement + ParentElement {
 impl Render for LargeFile {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.preview.as_ref();
+        if let Some(view) = view
+            && view.mode == Mode::Video
+        {
+            return self.render_video_card(view, cx);
+        }
+        let has_text = !self.input.read(cx).value().is_empty();
         let mut nav = bar("page-controls");
         if let Some(view) = view {
             if matches!(view.mode, Mode::Sqlite(Some(_)) | Mode::Archive(Some(_))) {
@@ -376,7 +383,7 @@ impl Render for LargeFile {
                     },
                 ));
             }
-            if !matches!(view.mode, Mode::Archive(None)) {
+            if !matches!(view.mode, Mode::Archive(None)) || has_text {
                 nav = nav.child(button("Copy view", cx, |this, _, cx| {
                     let text = this.input.read(cx).value().to_string();
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -604,7 +611,7 @@ impl Render for LargeFile {
                 }
                 body = body.child(list);
             }
-            if !matches!(view.mode, Mode::Archive(None)) {
+            if !matches!(view.mode, Mode::Archive(None)) || has_text {
                 body = body.child(
                     div()
                         .flex_1()
@@ -620,6 +627,164 @@ impl Render for LargeFile {
                     .child(self.error.clone().unwrap_or_else(|| "Loading…".into())),
             );
         }
+        if let Some(message) = &self.notice {
+            body = body.child(div().px_2().truncate().child(message.clone()));
+        }
+        body
+    }
+}
+
+impl LargeFile {
+    fn render_video_card(&self, view: &Preview, cx: &mut Context<Self>) -> gpui::Div {
+        let mut nav = bar("video-controls")
+            .child(button("Open With…", cx, |this, w, cx| {
+                if let Some(run) = &this.workspace_run {
+                    run(crate::commands::Command::OpenWith, w, cx);
+                }
+            }))
+            .child(button("Show in Finder", cx, |this, w, cx| {
+                if let Some(run) = &this.workspace_run {
+                    run(crate::commands::Command::ShowInFinder, w, cx);
+                }
+            }))
+            .child(button("Copy details", cx, |this, _, cx| {
+                let text = this.input.read(cx).value().to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }));
+        for (i, out) in view.outputs.iter().enumerate() {
+            nav = nav.child(
+                button(out.label, cx, move |this, w, cx| this.export(i, w, cx))
+                    .tooltip(format!("Export {} bytes to a new file", out.data.len())),
+            );
+        }
+        nav = nav
+            .child(button("Inspect Hex", cx, |this, w, cx| {
+                this.load(
+                    Request {
+                        mode: Mode::Bytes(Encoding::Hex),
+                        offset: 0,
+                        ..Request::default()
+                    },
+                    w,
+                    cx,
+                );
+            }))
+            .child(button("Refresh", cx, |this, w, cx| {
+                this.load(this.request.clone(), w, cx);
+            }));
+
+        let filename = self
+            .watch
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.watch.path().display().to_string());
+        let mut card = div()
+            .w_full()
+            .max_w(px(560.))
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(filename),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().background)
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Read-only"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child(format!(
+                        "{} · {}",
+                        view.summary,
+                        omni_core::tab_footer::format_bytes(self.size)
+                    )),
+            );
+
+        if let Some(warning) = &view.warning {
+            card = card.child(
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .p_2()
+                    .text_size(px(12.))
+                    .child(warning.clone()),
+            );
+        }
+
+        let mut rows = div().flex().flex_col().gap_1();
+        for (key, value) in &view.metadata {
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .flex_shrink_0()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(key.clone()),
+                    )
+                    .child(div().min_w_0().flex_1().truncate().child(value.clone())),
+            );
+        }
+        card = card.child(rows).child(
+            div()
+                .text_size(px(12.))
+                .text_color(cx.theme().muted_foreground)
+                .child("Read-only container preview — original file is never modified."),
+        );
+
+        let mut body = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_size(px(13.))
+            .overflow_hidden()
+            .child(nav)
+            .child(
+                div()
+                    .id(("video-card-scroll", self.watch.generation()))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .child(card),
+            );
         if let Some(message) = &self.notice {
             body = body.child(div().px_2().truncate().child(message.clone()));
         }

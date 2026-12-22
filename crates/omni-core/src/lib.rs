@@ -43,6 +43,7 @@ pub mod sheet_edit;
 pub mod source_info;
 pub mod source_preview;
 pub mod store;
+pub mod subtitles;
 pub mod tab_close_slot;
 pub mod tab_footer;
 pub mod tab_reveal;

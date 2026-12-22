@@ -279,3 +279,366 @@ fn binary_property_list_exposes_xml_copy() -> Result<()> {
     assert_eq!(view.outputs[0].data.as_ref(), view.text.as_bytes());
     Ok(())
 }
+
+fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn synthetic_mp4(brand: &[u8; 4], rotate_90: bool, trailing_moov: bool) -> Vec<u8> {
+    // ftyp
+    let mut ftyp_payload = Vec::new();
+    ftyp_payload.extend_from_slice(brand);
+    ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+    ftyp_payload.extend_from_slice(b"isommp42");
+    let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+
+    // mvhd v0: timescale 1000, duration 65000 ms (1:05)
+    let mut mvhd_payload = vec![0u8; 20];
+    mvhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd_payload[16..20].copy_from_slice(&65_000u32.to_be_bytes());
+    let mvhd = mp4_box(b"mvhd", &mvhd_payload);
+
+    // Video trak: tkhd (1920x1080 + optional 90 deg rotation) + mdia(mdhd/hdlr/minf/stbl/stsd/stts)
+    let mut tkhd_payload = vec![0u8; 84];
+    if rotate_90 {
+        // a=0, b=1 (16.16)
+        tkhd_payload[40..44].copy_from_slice(&0i32.to_be_bytes());
+        tkhd_payload[44..48].copy_from_slice(&(1i32 << 16).to_be_bytes());
+    } else {
+        tkhd_payload[40..44].copy_from_slice(&(1i32 << 16).to_be_bytes());
+    }
+    tkhd_payload[76..80].copy_from_slice(&(1920u32 << 16).to_be_bytes());
+    tkhd_payload[80..84].copy_from_slice(&(1080u32 << 16).to_be_bytes());
+    let tkhd = mp4_box(b"tkhd", &tkhd_payload);
+
+    // mdhd v0: timescale 30000, duration 1950000, lang "eng"
+    let mut mdhd_payload = vec![0u8; 24];
+    mdhd_payload[12..16].copy_from_slice(&30_000u32.to_be_bytes());
+    mdhd_payload[16..20].copy_from_slice(&1_950_000u32.to_be_bytes());
+    let eng_bits: u16 =
+        (((b'e' - 0x60) as u16) << 10) | (((b'n' - 0x60) as u16) << 5) | ((b'g' - 0x60) as u16);
+    mdhd_payload[20..22].copy_from_slice(&eng_bits.to_be_bytes());
+    let mdhd = mp4_box(b"mdhd", &mdhd_payload);
+
+    let mut hdlr_payload = vec![0u8; 16];
+    hdlr_payload[8..12].copy_from_slice(b"vide");
+    let hdlr = mp4_box(b"hdlr", &hdlr_payload);
+
+    let mut stsd_entry = vec![0u8; 36];
+    stsd_entry[0..4].copy_from_slice(&36u32.to_be_bytes());
+    stsd_entry[4..8].copy_from_slice(b"avc1");
+    stsd_entry[32..34].copy_from_slice(&1920u16.to_be_bytes());
+    stsd_entry[34..36].copy_from_slice(&1080u16.to_be_bytes());
+    let mut stsd_payload = vec![0u8; 8];
+    stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd_payload.extend_from_slice(&stsd_entry);
+    let stsd = mp4_box(b"stsd", &stsd_payload);
+
+    // stts: 1950 frames, delta 1000 => 30 fps
+    let mut stts_payload = vec![0u8; 16];
+    stts_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts_payload[8..12].copy_from_slice(&1950u32.to_be_bytes());
+    stts_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    let stts = mp4_box(b"stts", &stts_payload);
+
+    let stbl = mp4_box(b"stbl", &[stsd, stts].concat());
+    let minf = mp4_box(b"minf", &stbl);
+    let mdia = mp4_box(b"mdia", &[mdhd, hdlr, minf].concat());
+    let video_trak = mp4_box(b"trak", &[tkhd, mdia].concat());
+
+    // Audio trak: AAC stereo 48 kHz
+    let mut ahdlr_payload = vec![0u8; 16];
+    ahdlr_payload[8..12].copy_from_slice(b"soun");
+    let ahdlr = mp4_box(b"hdlr", &ahdlr_payload);
+    let mut astsd_entry = vec![0u8; 36];
+    astsd_entry[0..4].copy_from_slice(&36u32.to_be_bytes());
+    astsd_entry[4..8].copy_from_slice(b"mp4a");
+    astsd_entry[24..26].copy_from_slice(&2u16.to_be_bytes());
+    astsd_entry[32..34].copy_from_slice(&48_000u16.to_be_bytes());
+    let mut astsd_payload = vec![0u8; 8];
+    astsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+    astsd_payload.extend_from_slice(&astsd_entry);
+    let astbl = mp4_box(b"stbl", &mp4_box(b"stsd", &astsd_payload));
+    let aminf = mp4_box(b"minf", &astbl);
+    let amdia = mp4_box(b"mdia", &[ahdlr, aminf].concat());
+    let audio_trak = mp4_box(b"trak", &amdia);
+
+    let moov = mp4_box(b"moov", &[mvhd, video_trak, audio_trak].concat());
+    let mdat = mp4_box(b"mdat", &[0u8; 256]);
+    if trailing_moov {
+        [ftyp, mdat, moov].concat()
+    } else {
+        [ftyp, moov, mdat].concat()
+    }
+}
+
+fn ebml_elem(id: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = id.to_vec();
+    let len = data.len();
+    assert!(len < 127);
+    out.push(0x80 | (len as u8));
+    out.extend_from_slice(data);
+    out
+}
+
+fn synthetic_ebml_video(doc_type: &[u8], codec_id: &[u8]) -> Vec<u8> {
+    let ebml = ebml_elem(
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        &ebml_elem(&[0x42, 0x82], doc_type),
+    );
+    let scale = ebml_elem(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes());
+    let dur = ebml_elem(&[0x44, 0x89], &12_500.0f32.to_be_bytes());
+    let title = ebml_elem(&[0x7B, 0xA9], b"Sample Clip");
+    let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &[scale, dur, title].concat());
+
+    let ttype = ebml_elem(&[0x83], &[1]);
+    let codec = ebml_elem(&[0x86], codec_id);
+    let w = ebml_elem(&[0xB0], &1280u16.to_be_bytes());
+    let h = ebml_elem(&[0xBA], &720u16.to_be_bytes());
+    let vsettings = ebml_elem(&[0xE0], &[w, h].concat());
+    let track = ebml_elem(&[0xAE], &[ttype, codec, vsettings].concat());
+    let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &track);
+    let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &[info, tracks].concat());
+    [ebml, segment].concat()
+}
+
+#[test]
+fn video_containers_parse_metadata_read_only_without_clobbering() -> Result<()> {
+    let dir = tempdir()?;
+
+    // MP4 with trailing moov, 90° rotation, H.264 + AAC, eng language.
+    let mp4_path = dir.path().join("phone.mp4");
+    let mp4_bytes = synthetic_mp4(b"isom", true, true);
+    fs::write(&mp4_path, &mp4_bytes)?;
+    let view = preview(&mp4_path, Request::default())?;
+    assert_eq!(view.mode, Mode::Video);
+    assert!(view.summary.contains("MP4"));
+    assert!(view.summary.contains("1920×1080"));
+    assert!(view.summary.contains("1:05"));
+    assert!(view.summary.contains("H.264 / AVC"));
+    assert!(
+        view.metadata
+            .contains(&("Dimensions".into(), "1920 × 1080 px".into()))
+    );
+    assert!(view.metadata.contains(&("Rotation".into(), "90°".into())));
+    assert!(
+        view.metadata
+            .contains(&("Frame rate".into(), "30 fps".into()))
+    );
+    assert!(view.metadata.contains(&("Languages".into(), "eng".into())));
+    assert!(
+        view.metadata
+            .iter()
+            .any(|(k, v)| k == "Audio codec" && v.contains("AAC") && v.contains("Stereo"))
+    );
+    let json: serde_json::Value = serde_json::from_slice(&view.outputs[0].data)?;
+    assert_eq!(json["width"], 1920);
+    assert_eq!(json["height"], 1080);
+    assert_eq!(fs::read(&mp4_path)?, mp4_bytes);
+
+    // QuickTime MOV container.
+    let mov_path = dir.path().join("camera.mov");
+    fs::write(&mov_path, synthetic_mp4(b"qt  ", false, false))?;
+    let mov_view = preview(&mov_path, Request::default())?;
+    assert_eq!(mov_view.mode, Mode::Video);
+    assert!(mov_view.summary.starts_with("MOV"));
+
+    // WebM & MKV EBML containers.
+    let webm_path = dir.path().join("demo.webm");
+    fs::write(&webm_path, synthetic_ebml_video(b"webm", b"V_VP9"))?;
+    let webm_view = preview(&webm_path, Request::default())?;
+    assert_eq!(webm_view.mode, Mode::Video);
+    assert!(webm_view.summary.contains("WebM"));
+    assert!(webm_view.summary.contains("1280×720"));
+    assert!(webm_view.summary.contains("VP9"));
+    assert!(
+        webm_view
+            .metadata
+            .contains(&("Title".into(), "Sample Clip".into()))
+    );
+
+    let mkv_path = dir.path().join("episode.mkv");
+    fs::write(&mkv_path, synthetic_ebml_video(b"matroska", b"V_AV1"))?;
+    let mkv_view = preview(&mkv_path, Request::default())?;
+    assert_eq!(mkv_view.mode, Mode::Video);
+    assert!(mkv_view.summary.contains("MKV"));
+    assert!(mkv_view.summary.contains("AV1"));
+
+    // Corrupt MP4 yields a safe read-only warning card instead of panicking or modifying bytes.
+    let broken_path = dir.path().join("broken.mp4");
+    fs::write(&broken_path, b"corrupt-mp4-data")?;
+    let broken_view = preview(&broken_path, Request::default())?;
+    assert_eq!(broken_view.mode, Mode::Video);
+    assert!(broken_view.warning.is_some());
+    assert_eq!(fs::read(&broken_path)?, b"corrupt-mp4-data");
+
+    // Inspector quick_metadata_rows works for video and returns None for non-video.
+    assert!(video::quick_metadata_rows(&mp4_path).is_some());
+    let txt_path = dir.path().join("plain.txt");
+    fs::write(&txt_path, b"hello")?;
+    assert!(video::quick_metadata_rows(&txt_path).is_none());
+
+    // Cancellation stops inspection cleanly.
+    assert!(
+        read(
+            &mp4_path,
+            &Request::default(),
+            Arc::new(AtomicBool::new(true))
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn epub_extracts_metadata_spine_outline_chapters_and_blocks_zip_slip() -> Result<()> {
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let dir = tempdir()?;
+    let path = dir.path().join("handbook.epub");
+    let mut zip = ZipWriter::new(File::create(&path)?);
+    let opts = SimpleFileOptions::default();
+
+    zip.start_file("mimetype", opts)?;
+    zip.write_all(b"application/epub+zip")?;
+
+    zip.start_file("META-INF/container.xml", opts)?;
+    zip.write_all(
+        br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+    )?;
+
+    // Intentionally put ch2 before ch1 in ZIP order to verify spine reading order wins.
+    zip.start_file("OEBPS/ch2.xhtml", opts)?;
+    zip.write_all(b"<html xmlns='http://www.w3.org/1999/xhtml'><body><h1>Second</h1><p>Body two.</p></body></html>")?;
+
+    zip.start_file("OEBPS/ch1.xhtml", opts)?;
+    zip.write_all(b"<!DOCTYPE html><html xmlns='http://www.w3.org/1999/xhtml'><head><title>Ignored</title></head><body><h1>First</h1><p>Hello&nbsp;reader&mdash;welcome!</p><script>evil()</script></body></html>")?;
+
+    zip.start_file("OEBPS/nav.xhtml", opts)?;
+    zip.write_all(
+        br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav epub:type="toc">
+    <ol>
+      <li><a href="ch1.xhtml">Getting Started</a></li>
+      <li><a href="ch2.xhtml#top">Deep Dive</a></li>
+      <li><a href="../../etc/passwd">Evil Escape</a></li>
+    </ol>
+  </nav>
+</body>
+</html>"#,
+    )?;
+
+    zip.start_file("OEBPS/content.opf", opts)?;
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Pocket Rust</dc:title>
+    <dc:creator>Ada Lovelace</dc:creator>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="evil" href="../../escape.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="c1"/>
+    <itemref idref="c2"/>
+    <itemref idref="evil"/>
+  </spine>
+</package>"#,
+    )?;
+
+    // Also include a zip-slip archive entry to ensure it remains disabled.
+    zip.start_file("../outside.xhtml", opts)?;
+    zip.write_all(b"<p>nope</p>")?;
+    zip.finish()?;
+
+    let original = fs::read(&path)?;
+    let overview = preview(&path, Request::default())?;
+    assert!(overview.summary.contains("EPUB"));
+    assert!(overview.summary.contains("Pocket Rust"));
+    assert!(overview.summary.contains("2 chapters"));
+    assert!(
+        overview
+            .metadata
+            .contains(&("Title".into(), "Pocket Rust".into()))
+    );
+    assert!(
+        overview
+            .metadata
+            .contains(&("Author".into(), "Ada Lovelace".into()))
+    );
+    assert!(
+        overview
+            .metadata
+            .contains(&("Language".into(), "en".into()))
+    );
+    assert!(overview.text.contains("Pocket Rust"));
+    assert!(overview.text.contains("Getting Started"));
+    assert!(overview.text.contains("Deep Dive"));
+    assert!(
+        overview
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("unsafe"))
+    );
+    // First two choices must follow spine reading order (ch1 then ch2), not ZIP order.
+    assert_eq!(overview.choices[0].1, "OEBPS/ch1.xhtml");
+    assert!(overview.choices[0].0.contains("Ch 1 · Getting Started"));
+    assert_eq!(overview.choices[1].1, "OEBPS/ch2.xhtml");
+    assert!(overview.choices[1].0.contains("Ch 2 · Deep Dive"));
+    // Unsafe zip entry must remain unselectable.
+    assert!(
+        overview
+            .choices
+            .iter()
+            .all(|(_, key)| key != "../outside.xhtml")
+    );
+    // Outline Markdown export is present.
+    assert_eq!(overview.outputs[0].filename, "outline.md");
+    assert!(std::str::from_utf8(&overview.outputs[0].data)?.contains("# Pocket Rust"));
+
+    // Selecting chapter 1 extracts clean text + Markdown without scripts.
+    let ch1 = preview(
+        &path,
+        Request {
+            mode: Mode::Archive(Some("OEBPS/ch1.xhtml".into())),
+            ..Request::default()
+        },
+    )?;
+    assert!(ch1.summary.contains("Ch 1/2"));
+    assert!(ch1.summary.contains("Getting Started"));
+    assert!(ch1.text.contains("First"));
+    assert!(ch1.text.contains("Hello reader\u{2014}welcome!"));
+    assert!(!ch1.text.contains("evil()"));
+    assert!(!ch1.text.contains("Ignored"));
+    assert_eq!(ch1.outputs[0].filename, "chapter.txt");
+    assert_eq!(ch1.outputs[1].filename, "chapter.md");
+    assert!(std::str::from_utf8(&ch1.outputs[1].data)?.contains("# First"));
+
+    // Attempting to select the zip-slip entry fails cleanly.
+    assert!(
+        preview(
+            &path,
+            Request {
+                mode: Mode::Archive(Some("../outside.xhtml".into())),
+                ..Request::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&path)?, original);
+    Ok(())
+}

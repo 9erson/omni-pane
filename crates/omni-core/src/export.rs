@@ -43,7 +43,8 @@ impl Export {
 
     pub fn applies(self, ext: &str, json: bool) -> bool {
         match self {
-            Self::Html | Self::Plain => matches!(ext, "md" | "markdown"),
+            Self::Html => matches!(ext, "md" | "markdown"),
+            Self::Plain => matches!(ext, "md" | "markdown" | "srt" | "vtt"),
             Self::Markdown => !matches!(ext, "md" | "markdown"),
             Self::BinaryPlist => ext == "plist",
             Self::Notebook => ext == "py",
@@ -92,6 +93,9 @@ impl Export {
                 "nbformat":4,"nbformat_minor":4,"metadata":{},
                 "cells":[{"cell_type":"code","metadata":{},"source":text,"execution_count":null,"outputs":[]}]
             }))?,
+            Self::Plain if matches!(ext, "srt" | "vtt") => {
+                crate::subtitles::parse(ext, text)?.plain_transcript()
+            }
             Self::Html | Self::Plain => markdown(text, self == Self::Html),
             target => {
                 let value = match ext {
@@ -283,6 +287,18 @@ mod tests {
         )
         .unwrap();
         assert!(html.contains("<h1>Heading</h1>") && !html.contains("<script>"));
+        assert!(Export::Plain.applies("srt", false));
+        assert!(Export::Plain.applies("vtt", false));
+        assert!(!Export::Plain.applies("txt", false));
+        assert_eq!(
+            String::from_utf8(
+                Export::Plain
+                    .convert("srt", "1\n00:00:01,000 --> 00:00:02,000\n<i>Hi</i>\n")
+                    .unwrap()
+            )
+            .unwrap(),
+            "Hi\n"
+        );
         let path = std::env::temp_dir().join(format!("omni-export-{}", std::process::id()));
         write_copy(&path, b"source").unwrap();
         assert!(write_copy(&path, b"copy").is_err());

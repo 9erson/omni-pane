@@ -750,7 +750,100 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     }
 }
 
+/// Video container label used by classification and read-only inspection, from
+/// the extension only.
+pub fn video_format_from_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("mp4") {
+        Some("MP4")
+    } else if ext.eq_ignore_ascii_case("m4v") {
+        Some("M4V")
+    } else if ext.eq_ignore_ascii_case("mov") {
+        Some("MOV")
+    } else if ext.eq_ignore_ascii_case("mkv") {
+        Some("MKV")
+    } else if ext.eq_ignore_ascii_case("webm") {
+        Some("WebM")
+    } else {
+        None
+    }
+}
+
+/// Classify a supported video container (`MP4`, `M4V`, `MOV`, `MKV`, `WebM`)
+/// from magic bytes first so content overrides misnamed extensions, falling
+/// back to the extension when bytes are unavailable or unrecognized (so corrupt
+/// video files still open their read-only card instead of an editor).
+/// Non-video containers (M4A audio, HEIC/AVIF images, PNG, PDF, archives)
+/// return `None`.
+pub fn detect_video_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<&'static str> {
+    let ext_format = video_format_from_extension(path);
+    let Some(buf) = head else {
+        return ext_format;
+    };
+    // Explicit ISO-BMFF ftyp brand inspection keeps MOV/MP4/M4V distinct and
+    // never steals M4A audio or HEIC/AVIF image brands.
+    if buf.len() >= 12 && &buf[4..8] == b"ftyp" {
+        return match &buf[8..12] {
+            b"qt  " => Some("MOV"),
+            b"M4V " | b"m4v " => Some("M4V"),
+            b"M4A " | b"M4B " | b"M4P " | b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1"
+            | b"msf1" | b"avif" | b"avis" => None,
+            b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42"
+            | b"avc1" | b"mp71" | b"dash" | b"msdh" | b"msix" | b"3gp4" | b"3gp5" | b"3gp6"
+            | b"f4v " => Some(match ext_format {
+                Some("M4V") => "M4V",
+                Some("MOV") => "MOV",
+                _ => "MP4",
+            }),
+            _ => match infer::get(buf).map(|t| t.mime_type()) {
+                Some("video/quicktime") => Some("MOV"),
+                Some("video/x-m4v") => Some("M4V"),
+                Some("video/mp4") => Some(if ext_format == Some("M4V") {
+                    "M4V"
+                } else {
+                    "MP4"
+                }),
+                Some(_) => None,
+                None => ext_format,
+            },
+        };
+    }
+    // Explicit EBML header inspection distinguishes WebM from Matroska (MKV).
+    if buf.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let scan = &buf[..buf.len().min(256)];
+        if scan.windows(4).any(|w| w == b"webm") {
+            return Some("WebM");
+        }
+        if scan.windows(8).any(|w| w == b"matroska") {
+            return Some("MKV");
+        }
+        return ext_format.or(Some("MKV"));
+    }
+    match infer::get(buf) {
+        Some(ty) => match ty.mime_type() {
+            "video/mp4" => Some(if ext_format == Some("M4V") {
+                "M4V"
+            } else {
+                "MP4"
+            }),
+            "video/x-m4v" => Some("M4V"),
+            "video/quicktime" => Some("MOV"),
+            "video/x-matroska" => Some("MKV"),
+            "video/webm" => Some("WebM"),
+            // Known non-video types keep their own classification.
+            _ => None,
+        },
+        None => ext_format,
+    }
+}
+
+pub fn detect_video_format(path: &Path) -> Option<&'static str> {
+    let head = read_magic_head(path).ok()?;
+    detect_video_format_from_bytes(path, head.as_deref())
+}
+
 /// Decide once from a bounded header, keeping OOXML out of the archive browser.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum FileRoute {
     Paged,
     Viewer(ViewerKind),
@@ -768,6 +861,9 @@ pub fn file_route(path: &Path) -> FileRoute {
             .as_deref()
             .is_some_and(|b| crate::pager::is_container(b) || b.starts_with(b"bplist00"))
     {
+        return FileRoute::Paged;
+    }
+    if kind.is_none() && detect_video_format_from_bytes(path, head.as_deref()).is_some() {
         return FileRoute::Paged;
     }
     kind.map_or(FileRoute::Editor, FileRoute::Viewer)
@@ -2139,6 +2235,80 @@ mod tests {
         // The `meta.is_file()` gate must reject the FIFO without opening it
         // (opening would block forever waiting for a writer).
         assert_eq!(sniff_file_kind(&fifo), "File");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn video_container_classification_and_routing() {
+        const MP4_HEAD: &[u8] = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomiso2";
+        const MOV_HEAD: &[u8] = b"\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  ";
+        const M4V_HEAD: &[u8] = b"\x00\x00\x00\x18ftypM4V \x00\x00\x00\x00M4V mp42";
+        const M4A_HEAD: &[u8] = b"\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00M4A mp42";
+        const WEBM_HEAD: &[u8] = b"\x1a\x45\xdf\xa3\x93\x42\x82\x84webm";
+        const MKV_HEAD: &[u8] = b"\x1a\x45\xdf\xa3\x9f\x42\x82\x88matroska";
+
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("clip.mp4"), Some(MP4_HEAD)),
+            Some("MP4")
+        );
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("clip.mov"), Some(MOV_HEAD)),
+            Some("MOV")
+        );
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("clip.m4v"), Some(M4V_HEAD)),
+            Some("M4V")
+        );
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("clip.webm"), Some(WEBM_HEAD)),
+            Some("WebM")
+        );
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("clip.mkv"), Some(MKV_HEAD)),
+            Some("MKV")
+        );
+        // Misnamed binary still classifies by container magic.
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("clip.bin"), Some(MP4_HEAD)),
+            Some("MP4")
+        );
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("clip.dat"), Some(WEBM_HEAD)),
+            Some("WebM")
+        );
+        // Non-video types never classify as video, even with a video suffix.
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("audio.mp4"), Some(M4A_HEAD)),
+            None
+        );
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("photo.mp4"), Some(HEIC_HEAD)),
+            None
+        );
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("fake.mp4"), Some(PNG_HEAD)),
+            None
+        );
+        // Corrupt video keeps extension fallback so it opens the read-only card.
+        assert_eq!(
+            detect_video_format_from_bytes(Path::new("broken.mkv"), Some(b"damaged-header")),
+            Some("MKV")
+        );
+
+        let dir = std::env::temp_dir().join(format!("omni-video-route-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("movie.mp4");
+        std::fs::write(&mp4, MP4_HEAD).unwrap();
+        assert_eq!(file_route(&mp4), FileRoute::Paged);
+        let corrupt = dir.join("broken.webm");
+        std::fs::write(&corrupt, b"not-ebml").unwrap();
+        assert_eq!(file_route(&corrupt), FileRoute::Paged);
+        let png_as_mp4 = dir.join("fake.mp4");
+        std::fs::write(&png_as_mp4, PNG_HEAD).unwrap();
+        assert_eq!(
+            file_route(&png_as_mp4),
+            FileRoute::Viewer(ViewerKind::Image)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
