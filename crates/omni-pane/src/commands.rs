@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use super::{Preferences, Workspace, open_window, settings_file};
+use crate::workspace::PendingOpen;
 use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
@@ -1256,13 +1257,10 @@ impl Workspace {
                 };
                 // An existing JSON tree tab for the same file is reactivated
                 // instead of stacked; otherwise open as a preview tab, which
-                // the next preview replaces until pinned.
-                let (id, _reactivated, replaced) = self.state.open_json_tree(path);
-                if let Some((old_tab, verdict)) = replaced {
-                    self.apply_removed_verdict(Some(old_tab), verdict);
-                }
-                self.activate(id, w, cx);
-                cx.notify();
+                // the next preview replaces until pinned — and which the
+                // close prompt protects when that preview holds unsaved
+                // edits.
+                self.open_json_tree_tab(path, w, cx);
             }
             Command::Viewer(
                 viewer_command @ crate::viewer_commands::ViewerCommand::Image(
@@ -1311,6 +1309,33 @@ impl Workspace {
                 if let Some(view) = self.views.get(&current) {
                     view.dispatch_viewer_command(viewer_command, w, cx);
                 }
+            }
+        }
+    }
+    /// Open (or reactivate) the JSON tree tab for `path`. When the model
+    /// refuses the preview replacement because the active pane's preview tab
+    /// is dirty (unsaved viewer edits), divert to the ordinary close prompt
+    /// and re-enter this path on consent.
+    pub(super) fn open_json_tree_tab(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dirty = self.active_pane_dirty_tabs(cx);
+        match self
+            .state
+            .open_json_tree(path.clone(), &|id| dirty.contains(&id))
+        {
+            Ok((id, _reactivated, replaced)) => {
+                if let Some((old_tab, verdict)) = replaced {
+                    self.apply_removed_verdict(Some(old_tab), verdict);
+                }
+                self.activate(id, w, cx);
+                cx.notify();
+            }
+            Err(doomed) => {
+                self.prompt_replace_dirty_preview(doomed, PendingOpen::JsonTree(path), w, cx);
             }
         }
     }

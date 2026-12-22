@@ -510,8 +510,14 @@ impl Session {
 
     /// Open a read-only JSON tree viewer for `path`, reactivating an existing
     /// tree tab for the same path when one is already open. Returns
-    /// `(tab_id, reactivated, replaced_preview)`.
-    pub fn open_json_tree(&mut self, path: PathBuf) -> (Id, bool, Option<(Id, CloseVerdict)>) {
+    /// `(tab_id, reactivated, replaced_preview)`, or `Err(blocked_tab)` when
+    /// the preview replacement would remove a tab the shell protects (see
+    /// [`Session::try_append_to_active`]) — the session is untouched.
+    pub fn open_json_tree(
+        &mut self,
+        path: PathBuf,
+        dirty: &dyn Fn(Id) -> bool,
+    ) -> Result<(Id, bool, Option<(Id, CloseVerdict)>), Id> {
         if let Some(id) = self.tabs.iter().find_map(|(&id, tab)| {
             matches!(
                 &tab.resource,
@@ -531,16 +537,17 @@ impl Session {
             {
                 self.activate(pane.id, id);
             }
-            return (id, true, None);
+            return Ok((id, true, None));
         }
-        let (id, replaced) = self.append_to_active(
+        let (id, replaced) = self.try_append_to_active(
             Resource::Media {
                 path,
                 state: MediaState::Json {},
             },
             true,
-        );
-        (id, false, replaced)
+            dirty,
+        )?;
+        Ok((id, false, replaced))
     }
 
     /// Build a closed-tab stack entry from a resource and optional editor
@@ -786,24 +793,42 @@ impl Session {
         resource: Resource,
         preview: bool,
     ) -> (Id, Option<(Id, CloseVerdict)>) {
-        let id = self.insert_tab(resource, preview);
+        self.try_append_to_active(resource, preview, &|_| false)
+            .expect("append_to_active carries no dirty protection")
+    }
+
+    /// Like [`Session::append_to_active`], but refuses to remove a preview
+    /// tab for which `dirty` returns true — the shell's live-buffer judgment
+    /// that the ordinary close path prompts for. A refusal returns
+    /// `Err(blocked_tab)` with the session untouched, so a preview
+    /// replacement never drops unsaved content silently; the shell maps the
+    /// refusal onto its close-prompt flow, and only a consenting close
+    /// (capture included) precedes the retried append.
+    pub fn try_append_to_active(
+        &mut self,
+        resource: Resource,
+        preview: bool,
+        dirty: &dyn Fn(Id) -> bool,
+    ) -> Result<(Id, Option<(Id, CloseVerdict)>), Id> {
         let replaced = if preview {
             self.layout
                 .pane(self.active)
                 .tabs
                 .iter()
                 .copied()
-                .find(|&existing| {
-                    existing != id && self.tabs.get(&existing).is_some_and(|t| t.preview)
-                })
+                .find(|&existing| self.tabs.get(&existing).is_some_and(|t| t.preview))
         } else {
             None
         };
+        if let Some(old) = replaced.filter(|&old| dirty(old)) {
+            return Err(old);
+        }
+        let id = self.insert_tab(resource, preview);
         let replaced = replaced.map(|old| (old, self.close_tab(old)));
         let pane = self.layout.pane_mut(self.active);
         pane.tabs.push(id);
         pane.active = id;
-        (id, replaced)
+        Ok((id, replaced))
     }
 
     /// The tab currently viewing `path`, if any (editors compare paths).
@@ -1541,10 +1566,14 @@ mod tests {
 
         // JSON tree open deduplicates by path and clears preview.
         let json_path = PathBuf::from("/root/data.json");
-        let (tree_id, reactivated, _) = session.open_json_tree(json_path.clone());
+        let (tree_id, reactivated, _) = session
+            .open_json_tree(json_path.clone(), &|_| false)
+            .expect("no dirty protection requested");
         assert!(!reactivated);
         assert_eq!(session.current(), tree_id);
-        let (tree_again, reactivated_again, _) = session.open_json_tree(json_path);
+        let (tree_again, reactivated_again, _) = session
+            .open_json_tree(json_path, &|_| false)
+            .expect("no dirty protection requested");
         assert!(reactivated_again);
         assert_eq!(tree_id, tree_again);
         assert_eq!(session.current(), tree_id);
@@ -2037,6 +2066,98 @@ mod tab_lifecycle_tests {
         assert!(replaced2.is_none(), "no preview replacement for plain tabs");
         assert!(s.tabs.contains_key(&preview), "the preview survives");
         assert_eq!(s.layout.pane(s.active).active, plain);
+    }
+
+    #[test]
+    fn preview_replacement_refuses_a_dirty_preview_and_leaves_the_session_untouched() {
+        let mut s = Session::default();
+        let doc = s.create_document(PathBuf::from("/tmp/dirty.txt"));
+        let (preview, _) = s.append_to_active(Resource::Editor(doc), true);
+        let pane_tabs_before = s.layout.pane(s.active).tabs.clone();
+        let tabs_before = s.tabs.len();
+        let docs_before = s.docs.len();
+        // The shell's live-buffer judgment: this preview tab is dirty.
+        let dirty = |id: Id| id == preview;
+        let blocked = s.try_append_to_active(Resource::Editor(12), true, &dirty);
+        assert_eq!(
+            blocked.err(),
+            Some(preview),
+            "the dirty preview's replacement is refused with its id"
+        );
+        assert!(
+            s.tabs.contains_key(&preview),
+            "the dirty preview tab survives the refusal"
+        );
+        assert!(
+            s.docs.contains_key(&doc),
+            "the dirty preview's document survives the refusal"
+        );
+        assert_eq!(s.tabs.len(), tabs_before, "no tab was inserted");
+        assert_eq!(s.docs.len(), docs_before, "no document was created");
+        assert_eq!(
+            s.layout.pane(s.active).tabs,
+            pane_tabs_before,
+            "the pane's tabs are unchanged"
+        );
+        assert_eq!(
+            s.layout.pane(s.active).active,
+            preview,
+            "the dirty preview stays active and untouched"
+        );
+        // Consent path: once the dirty tab is closed by the shell, the same
+        // append succeeds and replaces nothing (the pane has no preview).
+        s.close_tab(preview);
+        let (id, replaced) = s
+            .try_append_to_active(Resource::Editor(12), true, &dirty)
+            .expect("consenting close clears the refusal");
+        assert!(replaced.is_none());
+        assert_eq!(s.layout.pane(s.active).active, id);
+    }
+
+    #[test]
+    fn preview_replacement_still_replaces_a_clean_preview_under_dirty_protection() {
+        let mut s = Session::default();
+        let doc = s.create_document(PathBuf::from("/tmp/clean.txt"));
+        let (preview, _) = s.append_to_active(Resource::Editor(doc), true);
+        // Dirtiness elsewhere (the non-preview scratch) must not block the
+        // replacement: only the doomed tab's own judgment guards the close.
+        let dirty = |id: Id| id != preview;
+        let (id, replaced) = s
+            .try_append_to_active(Resource::Editor(12), true, &dirty)
+            .expect("a clean preview still replaces");
+        let (old_tab, verdict) = replaced.expect("replacing preview returns a verdict");
+        assert_eq!(old_tab, preview);
+        assert!(!s.tabs.contains_key(&preview));
+        assert!(
+            verdict.orphaned_docs.contains(&doc),
+            "the replaced preview's doc orphans when it was the last view"
+        );
+        assert_eq!(s.layout.pane(s.active).active, id);
+    }
+
+    #[test]
+    fn json_tree_open_refuses_to_replace_a_dirty_preview_then_succeeds() {
+        let mut s = Session::default();
+        let doc = s.create_document(PathBuf::from("/tmp/dirty.txt"));
+        let (preview, _) = s.append_to_active(Resource::Editor(doc), true);
+        let dirty = |id: Id| id == preview;
+        let blocked = s.open_json_tree(PathBuf::from("/root/data.json"), &dirty);
+        assert_eq!(blocked.err(), Some(preview), "the tree open is refused");
+        assert!(
+            !s.tabs.values().any(|t| matches!(
+                &t.resource,
+                Resource::Media {
+                    state: MediaState::Json {},
+                    ..
+                }
+            )),
+            "no tree tab was inserted by the refusal"
+        );
+        let (id, reactivated, _) = s
+            .open_json_tree(PathBuf::from("/root/data.json"), &|_| false)
+            .expect("retry without protection opens the tree");
+        assert!(!reactivated);
+        assert_eq!(s.layout.pane(s.active).active, id);
     }
 
     #[test]
