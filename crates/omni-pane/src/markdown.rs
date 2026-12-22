@@ -66,7 +66,13 @@ impl MarkdownView {
             open_url,
         };
         this.reload(window, cx);
-        crate::file_watch::poll_loop(window, cx);
+        crate::file_watch::poll_loop(
+            window,
+            cx,
+            |this| &this.watch,
+            |this| &mut this.watch,
+            |this, w, cx| this.reload(w, cx),
+        );
         this
     }
 
@@ -366,18 +372,6 @@ impl MarkdownView {
                     .into_any_element()
             }
         }
-    }
-}
-
-impl crate::file_watch::Watched for MarkdownView {
-    fn watch(&self) -> &crate::file_watch::FileWatch {
-        &self.watch
-    }
-    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
-        &mut self.watch
-    }
-    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.reload(w, cx);
     }
 }
 

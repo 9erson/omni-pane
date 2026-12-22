@@ -993,7 +993,22 @@ impl AudioView {
         })
         .detach();
         this.reload(window, cx);
-        crate::file_watch::poll_loop(window, cx);
+        crate::file_watch::poll_loop(
+            window,
+            cx,
+            |this| &this.shell.watch,
+            |this| &mut this.shell.watch,
+            |this, w, cx| {
+                if this.is_dirty() {
+                    this.edit_status = Some(
+                        "File changed on disk · export a WAV copy to keep both versions".into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                this.reload(w, cx);
+            },
+        );
         this.start_position_ticker(window, cx);
         this
     }
@@ -2638,24 +2653,6 @@ fn paint_seek_bar(
 }
 
 use crate::viewer::px_f64;
-
-impl crate::file_watch::Watched for AudioView {
-    fn watch(&self) -> &crate::file_watch::FileWatch {
-        &self.shell.watch
-    }
-    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
-        &mut self.shell.watch
-    }
-    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.is_dirty() {
-            self.edit_status =
-                Some("File changed on disk · export a WAV copy to keep both versions".into());
-            cx.notify();
-            return;
-        }
-        self.reload(w, cx);
-    }
-}
 
 impl Focusable for AudioView {
     fn focus_handle(&self, _: &App) -> FocusHandle {

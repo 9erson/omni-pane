@@ -7,8 +7,8 @@
 //! lifecycle for a newly opened or newly targeted file, leaving no residue
 //! from the previous file.
 //!
-//! Adapter shape: a viewer embeds [`FileWatch`] (through [`Watched`]) and
-//! supplies only its change-detected step to [`poll_loop`]; stamping,
+//! Adapter shape: a viewer embeds [`FileWatch`] and supplies its watch
+//! getter and change-detected step to [`poll_loop`]; stamping,
 //! polling, staleness handling and reset are this module's job. The stamp
 //! state machine and the formatters carry no GPUI types.
 
@@ -237,29 +237,27 @@ impl FileWatch {
     }
 }
 
-/// The viewer side of the adapter: embed a [`FileWatch`] and expose it.
-pub trait Watched {
-    fn watch(&self) -> &FileWatch;
-    fn watch_mut(&mut self) -> &mut FileWatch;
-    /// The change-detected step: re-decode, re-render, re-read. Stamping,
-    /// staleness and reset are the module's job.
-    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>)
-    where
-        Self: Sized;
-}
-
 /// The roughly one-second background poll loop: stats the watched file,
 /// compares stamps, and runs the viewer's change-detected step exactly when
-/// the stamp changed and the completion is still current.
-pub fn poll_loop<V: Watched + 'static>(window: &mut Window, cx: &mut Context<V>) {
+/// the stamp changed and the completion is still current. `watch` /
+/// `watch_mut` reach the viewer's embedded [`FileWatch`]; `changed_on_disk`
+/// is the change-detected step (re-decode, re-render, re-read) — stamping,
+/// staleness and reset are this module's job.
+pub fn poll_loop<V: 'static>(
+    window: &mut Window,
+    cx: &mut Context<V>,
+    watch: impl Fn(&V) -> &FileWatch + 'static,
+    watch_mut: impl Fn(&mut V) -> &mut FileWatch + 'static,
+    changed_on_disk: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) {
     cx.spawn_in(window, async move |weak, cx| {
         loop {
             Timer::after(Duration::from_secs(1)).await;
             let Ok((path, previous, generation)) = weak.update(cx, |this, _| {
                 (
-                    this.watch().path().to_path_buf(),
-                    this.watch().observed(),
-                    this.watch().generation(),
+                    watch(this).path().to_path_buf(),
+                    watch(this).observed(),
+                    watch(this).generation(),
                 )
             }) else {
                 break;
@@ -279,7 +277,7 @@ pub fn poll_loop<V: Watched + 'static>(window: &mut Window, cx: &mut Context<V>)
                 continue;
             }
             if let Err(error) = weak.update_in(cx, |this, w, cx| {
-                if this.watch().applies(&path, previous) && this.watch().fresh(generation) {
+                if watch(this).applies(&path, previous) && watch(this).fresh(generation) {
                     omni_core::observability::info(
                         "omni_pane::file_watch",
                         "file_changed",
@@ -290,8 +288,8 @@ pub fn poll_loop<V: Watched + 'static>(window: &mut Window, cx: &mut Context<V>)
                             "exists": current.exists,
                         })),
                     );
-                    this.watch_mut().observed = Some(current);
-                    this.changed_on_disk(w, cx);
+                    watch_mut(this).observed = Some(current);
+                    changed_on_disk(this, w, cx);
                 }
             }) {
                 omni_core::observability::warn(

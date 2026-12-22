@@ -1551,7 +1551,23 @@ impl DocxView {
         })
         .detach();
         this.reload(window, cx);
-        crate::file_watch::poll_loop(window, cx);
+        crate::file_watch::poll_loop(
+            window,
+            cx,
+            |this| &this.shell.watch,
+            |this| &mut this.shell.watch,
+            |this, w, cx| {
+                if this.is_dirty(cx) {
+                    this.save_status = Some(
+                        "Disk change detected. Your draft is kept. Export it before reloading."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                this.reload(w, cx);
+            },
+        );
         this
     }
 
@@ -2230,25 +2246,6 @@ impl DocxView {
             table = table.child(row_element);
         }
         table.into_any_element()
-    }
-}
-
-impl crate::file_watch::Watched for DocxView {
-    fn watch(&self) -> &crate::file_watch::FileWatch {
-        &self.shell.watch
-    }
-    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
-        &mut self.shell.watch
-    }
-    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.is_dirty(cx) {
-            self.save_status = Some(
-                "Disk change detected. Your draft is kept. Export it before reloading.".into(),
-            );
-            cx.notify();
-            return;
-        }
-        self.reload(w, cx);
     }
 }
 
@@ -3112,7 +3109,16 @@ mod tests {
         let external = fs::read(&path).unwrap();
         update(cx, |v, w, cx| {
             v.shell.watch.observe(Stamp::read(&v.path));
-            crate::file_watch::Watched::changed_on_disk(v, w, cx);
+            // The same change-detected step `poll_loop` runs for the
+            // document viewer.
+            if v.is_dirty(cx) {
+                v.save_status = Some(
+                    "Disk change detected. Your draft is kept. Export it before reloading.".into(),
+                );
+                cx.notify();
+            } else {
+                v.reload(w, cx);
+            }
             v.apply_doc_command(DocCommand::SaveEdits, w, cx);
         });
         assert_eq!(fs::read(&path).unwrap(), external);

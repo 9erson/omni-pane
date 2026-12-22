@@ -1068,7 +1068,21 @@ impl SheetView {
             selection_cache: Default::default(),
         };
         this.reload(window, cx);
-        crate::file_watch::poll_loop(window, cx);
+        crate::file_watch::poll_loop(
+            window,
+            cx,
+            |this| &this.shell.watch,
+            |this| &mut this.shell.watch,
+            |this, w, cx| {
+                if this.edits.is_dirty() || this.saving {
+                    this.save_status =
+                        Some("File changed on disk · export a copy to retain edits".into());
+                    cx.notify();
+                    return;
+                }
+                this.reload(w, cx);
+            },
+        );
         this
     }
 
@@ -2246,23 +2260,6 @@ impl SheetView {
             );
         }
         strip.into_any_element()
-    }
-}
-
-impl crate::file_watch::Watched for SheetView {
-    fn watch(&self) -> &crate::file_watch::FileWatch {
-        &self.shell.watch
-    }
-    fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
-        &mut self.shell.watch
-    }
-    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.edits.is_dirty() || self.saving {
-            self.save_status = Some("File changed on disk · export a copy to retain edits".into());
-            cx.notify();
-            return;
-        }
-        self.reload(w, cx);
     }
 }
 

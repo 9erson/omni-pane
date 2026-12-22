@@ -1,4 +1,4 @@
-use crate::file_watch::{FileWatch, Stamp, Watched};
+use crate::file_watch::{FileWatch, Stamp};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Render, Window,
     div, prelude::*, px,
@@ -39,23 +39,6 @@ impl Drop for LargeFile {
     }
 }
 
-impl Watched for LargeFile {
-    fn watch(&self) -> &FileWatch {
-        &self.watch
-    }
-    fn watch_mut(&mut self) -> &mut FileWatch {
-        &mut self.watch
-    }
-    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.request.tail {
-            self.load(self.request.clone(), w, cx);
-        } else {
-            self.notice = Some("File changed · refresh to load the new version".into());
-            cx.notify();
-        }
-    }
-}
-
 impl LargeFile {
     pub fn new(
         path: PathBuf,
@@ -84,7 +67,21 @@ impl LargeFile {
             workspace_run: Some(on_command),
         };
         result.load(Request::default(), window, cx);
-        crate::file_watch::poll_loop(window, cx);
+        crate::file_watch::poll_loop(
+            window,
+            cx,
+            |this| &this.watch,
+            |this| &mut this.watch,
+            |this, w, cx| {
+                if this.request.tail {
+                    let request = this.request.clone();
+                    this.load(request, w, cx);
+                } else {
+                    this.notice = Some("File changed · refresh to load the new version".into());
+                    cx.notify();
+                }
+            },
+        );
         result
     }
 
