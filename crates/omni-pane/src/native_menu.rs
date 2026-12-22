@@ -6,6 +6,7 @@
 //! The presenter holds no persisted state; appearance follows the system
 //! (System/Light/Dark) automatically.
 
+use gpui::{Context, Timer, Window};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -217,6 +218,60 @@ pub fn show_native_menu_at<T>(
         return None;
     }
     sink.ivars().selected.get().map(decode_tag)
+}
+
+/// Present `descriptor` as a native AppKit popup from a spawned task that
+/// yields one tick, runs `popUpMenuPositioningItem…` with NO App borrow
+/// held, and forwards the resolved command (or `None` on dismissal) to
+/// `on_select` inside a fresh update.
+///
+/// The re-entry hazard lives in the tracking loop: `popUpMenuPositioningItem`
+/// runs an `NSContextMenuTrackingSession` that spins a nested run loop and
+/// services the main dispatch queue while the menu is open, so any pending
+/// foreground task — a live terminal's PTY pump, a monitor tick — may poll
+/// during it. Each such poll updates its entity through
+/// `AsyncApp::update_entity`, whose `AppCell::borrow_mut` aborts the process
+/// (`RefCell already borrowed`, un-unwindable) when any other borrow of the
+/// app is alive — the same #337 shape as AppKit menu validation re-entering
+/// GPUI. Presenting synchronously inside a GPUI update (the pre-fix tab-menu
+/// shape, proven by crash reports) or inside the presenting task's own
+/// `cx.update` both hold that borrow across the whole tracking loop.
+/// Capturing the `NSWindow` up front and popping up outside any `cx.update`
+/// keeps the borrow free while the menu tracks, so those task polls simply
+/// take it in turn; the selection dispatch then borrows fresh, after the
+/// popup returns.
+pub fn present_deferred<T, E, F>(
+    descriptor: MenuDescriptor<T>,
+    origin: PopupOrigin,
+    window_ns: Retained<NSWindow>,
+    w: &mut Window,
+    cx: &mut Context<E>,
+    on_select: F,
+) where
+    T: Clone + 'static,
+    E: 'static,
+    F: FnOnce(&mut E, Option<T>, &mut Window, &mut Context<E>) + 'static,
+{
+    cx.spawn_in(w, async move |weak, cx| {
+        // One-tick yield so this poll is a fresh main-queue block: the
+        // presenting update's borrow is already released, and any pending
+        // highlight frame paints before the tracking loop blocks the main
+        // thread (the established #274/#337 hygiene).
+        Timer::after(std::time::Duration::from_millis(1)).await;
+        let selected = show_native_menu_at(&descriptor, origin, &window_ns);
+        let command = selected.and_then(|selection| match selection {
+            MenuSelection::Item(ix) => descriptor.items().nth(ix).map(|item| item.command.clone()),
+            MenuSelection::SubItem { parent, child } => descriptor
+                .submenus()
+                .nth(parent)
+                .and_then(|sub| sub.items.get(child))
+                .map(|item| item.command.clone()),
+        });
+        let _ = cx.update(move |w, cx| {
+            let _ = weak.update(cx, |this, cx| on_select(this, command, w, cx));
+        });
+    })
+    .detach();
 }
 
 /// Map the origin's top-left-origin window coordinates (trigger bounds or
