@@ -12,7 +12,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Sizable,
     button::Button,
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::sheet_edit::SheetEdits;
 use omni_core::{MediaState, Resource, viewer::spreadsheet_format_from_extension};
@@ -880,7 +880,7 @@ impl SheetView {
         let edits = self.edits.snapshot();
         let order = self.order.clone();
         let header = self.header;
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         let stamp = self.loaded_stamp;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.exporting = Some(cancel.clone());
@@ -966,7 +966,7 @@ impl SheetView {
             let (revision, msg) = work.await;
             let _ = weak.update(cx, |this, cx| {
                 this.exporting = None;
-                if this.watch.fresh(generation) {
+                if this.shell.watch.fresh(generation) {
                     this.exported_revision = revision;
                     this.save_status = Some(msg);
                 }
@@ -984,14 +984,13 @@ pub struct SheetView {
     path: PathBuf,
     sheet: u32,
     zoom: omni_core::ZoomState,
-    focus: FocusHandle,
+    pub(crate) shell: crate::viewer_shell::ViewerShell,
     scroll: UniformListScrollHandle,
     viewport_bounds: Bounds<Pixels>,
     scroll_offset: Point<Pixels>,
     loaded: Option<Arc<LoadedSheet>>,
     probed: bool,
     error: Option<String>,
-    watch: crate::file_watch::FileWatch,
     file_size: u64,
     /// Selection in visual order, offset by the used-range origin. Always
     /// resolve through `order` before reading or writing the source grid.
@@ -1016,9 +1015,6 @@ pub struct SheetView {
     export: Export,
     paste: Vec<Vec<String>>,
     selection_cache: std::cell::RefCell<Option<((CellRef, CellRef), u64, String)>>,
-    /// The owning tab's dispatch path: activation-before-dispatch on this
-    /// tab, so surface menus act on their own tab in background panes.
-    pub(crate) workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
 
 impl SheetView {
@@ -1030,20 +1026,19 @@ impl SheetView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let edit_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx));
+        let shell = crate::viewer_shell::ViewerShell::new(&path, on_command, cx);
         let mut this = Self {
             path,
             sheet,
             zoom,
-            focus: cx.focus_handle(),
+            shell,
             scroll: UniformListScrollHandle::new(),
             viewport_bounds: Bounds::default(),
             scroll_offset: Point::default(),
             loaded: None,
             probed: false,
             error: None,
-            watch,
             file_size: 0,
             selection: None,
             drag_last: None,
@@ -1071,7 +1066,6 @@ impl SheetView {
             export: Export::default(),
             paste: Vec::new(),
             selection_cache: Default::default(),
-            workspace_run: Some(on_command),
         };
         this.reload(window, cx);
         crate::file_watch::poll_loop(window, cx);
@@ -1082,7 +1076,7 @@ impl SheetView {
         if self.path != path {
             self.path = path;
             self.delimiter = None;
-            self.watch.set_path(self.path.clone());
+            self.shell.watch.set_path(self.path.clone());
             self.reload(window, cx);
         }
     }
@@ -1563,7 +1557,7 @@ impl SheetView {
         let snapshot = self.edits.snapshot();
         let revision = snapshot.revision();
         let sheet = self.sheet;
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         self.saving = true;
         let work = cx.background_executor().spawn(async move {
             let bytes = save_checked(&path, &loaded, &snapshot, sheet, &expected)?;
@@ -1575,8 +1569,8 @@ impl SheetView {
                 this.saving = false;
                 cx.notify();
                 let status = match result {
-                    Ok((bytes, stamp)) if this.watch.fresh(generation) => {
-                        this.watch.observe(stamp);
+                    Ok((bytes, stamp)) if this.shell.watch.fresh(generation) => {
+                        this.shell.watch.observe(stamp);
                         this.file_size = bytes.len() as u64;
                         this.disk_source = Some(bytes);
                         if this.edits.mark_saved(revision) {
@@ -1814,8 +1808,8 @@ impl SheetView {
         self.selection_cache.take();
         self.panel = Panel::None;
         self.save_status = None;
-        self.watch.bump();
-        let generation = self.watch.generation();
+        self.shell.watch.bump();
+        let generation = self.shell.watch.generation();
         self.probed = false;
         self.error = None;
         self.selection = None;
@@ -1837,12 +1831,12 @@ impl SheetView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                if !this.watch.fresh(generation) {
+                if !this.shell.watch.fresh(generation) {
                     return;
                 }
                 let observed = outcome.stamp;
                 this.loaded_stamp = Some(observed);
-                this.watch.observe(observed);
+                this.shell.watch.observe(observed);
                 this.file_size = outcome.file_size;
                 this.probed = true;
                 match outcome.result {
@@ -2008,7 +2002,7 @@ impl SheetView {
         let Some(cell) = self.cell_at(event.position) else {
             return;
         };
-        window.focus(&self.focus);
+        window.focus(&self.shell.focus);
         if event.modifiers.shift
             && let Some((anchor, _)) = self.selection
         {
@@ -2253,82 +2247,14 @@ impl SheetView {
         }
         strip.into_any_element()
     }
-
-    fn render_error_card(&self, reason: &str, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let card_bg = cx.theme().muted;
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .child(
-                div()
-                    .max_w(px(420.))
-                    .p_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(name(&self.path)),
-                    )
-                    .child(div().text_size(px(12.)).text_color(muted).child(format!(
-                        "Format: {}",
-                        spreadsheet_format_from_extension(&self.path).unwrap_or("Sheet")
-                    )))
-                    .child(div().text_color(cx.theme().danger).child(reason.to_owned()))
-                    .child(
-                        div()
-                            .mt_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("sheet-retry")
-                                    .small()
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
-                            )
-                            .child(
-                                Button::new("sheet-reveal")
-                                    .small()
-                                    .label("Show in Finder")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(run) = &this.workspace_run {
-                                            run(Command::ShowInFinder, w, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("sheet-open-with")
-                                    .small()
-                                    .label("Open With…")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(run) = &this.workspace_run {
-                                            run(Command::OpenWith, w, cx);
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
 }
 
 impl crate::file_watch::Watched for SheetView {
     fn watch(&self) -> &crate::file_watch::FileWatch {
-        &self.watch
+        &self.shell.watch
     }
     fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
-        &mut self.watch
+        &mut self.shell.watch
     }
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.edits.is_dirty() || self.saving {
@@ -2342,7 +2268,7 @@ impl crate::file_watch::Watched for SheetView {
 
 impl Focusable for SheetView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+        self.shell.focus.clone()
     }
 }
 
@@ -2932,100 +2858,54 @@ impl SheetView {
 impl Render for SheetView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bind_editor(window, cx);
-        let run_cb = self.workspace_run.clone();
+        let run_cb = self.shell.workspace_run.clone();
         let is_editing = self.editing;
         let export_only = self
             .loaded
             .as_ref()
             .is_some_and(|sheet| sheet.refusal(&self.path).is_some());
-        let context_menu = move |mut menu: PopupMenu,
-                                 w: &mut Window,
-                                 _: &mut Context<PopupMenu>| {
-            let run_copy = run_cb.clone();
-            let run_edit = run_cb.clone();
-            let run_save = run_cb.clone();
-            menu = menu.item(
-                PopupMenuItem::new(super::commands::shortcut_label(
-                    "Copy Selection",
-                    crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(
-                        crate::viewer_commands::SheetCommand::CopySelection,
-                    )),
-                    w,
-                ))
-                .on_click(move |_, w, cx| {
-                    if let Some(run) = &run_copy {
-                        run(
-                            crate::commands::Command::Viewer(
-                                crate::viewer_commands::ViewerCommand::Sheet(
-                                    crate::viewer_commands::SheetCommand::CopySelection,
-                                ),
-                            ),
-                            w,
-                            cx,
-                        );
-                    }
-                }),
-            );
-            let edit_label = if is_editing {
-                "View Spreadsheet"
-            } else if export_only {
-                "Edit Values Copy"
-            } else {
-                "Edit Spreadsheet"
-            };
-            menu = menu
-                .item(PopupMenuItem::new(edit_label).on_click(move |_, w, cx| {
-                    if let Some(run) = &run_edit {
-                        run(
-                            crate::commands::Command::Viewer(
-                                crate::viewer_commands::ViewerCommand::Sheet(
-                                    crate::viewer_commands::SheetCommand::ToggleEdit,
-                                ),
-                            ),
-                            w,
-                            cx,
-                        );
-                    }
-                }))
-                .item(
-                    PopupMenuItem::new("Save Spreadsheet").on_click(move |_, w, cx| {
-                        if let Some(run) = &run_save {
-                            run(
-                                crate::commands::Command::Viewer(
-                                    crate::viewer_commands::ViewerCommand::Sheet(
-                                        crate::viewer_commands::SheetCommand::SaveEdits,
-                                    ),
-                                ),
-                                w,
-                                cx,
-                            );
-                        }
-                    }),
-                );
-            // #326: standardized unified external-handoff commands; every
-            // item rides the owning tab's dispatch path
-            // (activation-before-dispatch) so a background pane's menu
-            // acts on its own tab.
-            let run_reveal = run_cb.clone();
-            let run_open_with = run_cb.clone();
-            menu = menu
-                .separator()
-                .item(
-                    PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                        if let Some(run) = &run_reveal {
-                            run(Command::ShowInFinder, w, cx);
-                        }
-                    }),
-                );
-            menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                if let Some(run) = &run_open_with {
-                    run(Command::OpenWith, w, cx);
-                }
-            }))
+        // The context menu is generated once per open from the registry
+        // rows the palette and shortcuts already show, plus the shared
+        // #326 tail (ViewerShell); the Edit/View row keeps its
+        // state-dependent label through `label_for`.
+        let edit_label = if is_editing {
+            "View Spreadsheet".to_owned()
+        } else if export_only {
+            "Edit Values Copy".to_owned()
+        } else {
+            "Edit Spreadsheet".to_owned()
+        };
+        let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+            matches!(
+                c,
+                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(_))
+            )
+        })
+        .label_for(
+            crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(
+                crate::viewer_commands::SheetCommand::ToggleEdit,
+            )),
+            edit_label,
+        )
+        .build();
+        let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
+            crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
         };
 
         let content: AnyElement = if let Some(reason) = self.error.clone() {
-            self.render_error_card(&reason, cx)
+            crate::viewer_shell::render_error_card(
+                &name(&self.path),
+                &[format!(
+                    "Format: {}",
+                    spreadsheet_format_from_extension(&self.path).unwrap_or("Sheet")
+                )],
+                None,
+                None,
+                &reason,
+                |this, w, cx| this.reload(w, cx),
+                &self.shell,
+                cx,
+            )
         } else if !self.probed {
             div().size_full().into_any_element()
         } else {
@@ -3033,7 +2913,7 @@ impl Render for SheetView {
             let weak = cx.weak_entity();
             let empty = self.loaded.as_ref().is_some_and(|s| s.is_empty());
             let list = uniform_list(
-                ("sheet-rows", self.watch.generation()),
+                ("sheet-rows", self.shell.watch.generation()),
                 row_count,
                 cx.processor(|this, range: Range<usize>, _, cx| {
                     range
@@ -3075,10 +2955,12 @@ impl Render for SheetView {
             body.into_any_element()
         };
 
-        let surface = div()
-            .id("sheet-viewer-surface")
-            .key_context(crate::command_registry::KEY_CTX_SHEET)
-            .track_focus(&self.focus)
+        let surface = self
+            .shell
+            .surface(
+                "sheet-viewer-surface",
+                crate::command_registry::KEY_CTX_SHEET,
+            )
             .size_full()
             .flex()
             .flex_col()

@@ -76,14 +76,14 @@ impl ViewerShell {
 
 /// One generated menu row: the registry's label paired with its command.
 /// Plain data, so menu generation is unit-testable without GPUI.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ViewerMenuRow {
-    pub(crate) label: &'static str,
+    pub(crate) label: String,
     pub(crate) command: Command,
 }
 
 /// One slot in a generated menu: a row or a group separator.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ViewerMenuEntry {
     Row(ViewerMenuRow),
     Separator,
@@ -110,7 +110,7 @@ impl ViewerMenuBuilder {
                 .filter(|spec| filter(&spec.command))
                 .map(|spec| {
                     ViewerMenuEntry::Row(ViewerMenuRow {
-                        label: spec.label,
+                        label: spec.label.to_owned(),
                         command: spec.command,
                     })
                 })
@@ -121,8 +121,25 @@ impl ViewerMenuBuilder {
 
     /// A viewer-supplied row for a command that has no palette row.
     pub(crate) fn row(mut self, label: &'static str, command: Command) -> Self {
-        self.entries
-            .push(ViewerMenuEntry::Row(ViewerMenuRow { label, command }));
+        self.entries.push(ViewerMenuEntry::Row(ViewerMenuRow {
+            label: label.to_owned(),
+            command,
+        }));
+        self
+    }
+
+    /// Replace a registry row's label with a state-dependent one (the
+    /// spreadsheet's Edit/View toggle). A no-op when the command has no
+    /// row.
+    pub(crate) fn label_for(mut self, command: Command, label: String) -> Self {
+        for entry in &mut self.entries {
+            if let ViewerMenuEntry::Row(row) = entry
+                && row.command == command
+            {
+                row.label = label;
+                break;
+            }
+        }
         self
     }
 
@@ -144,7 +161,8 @@ impl ViewerMenuBuilder {
                         Command::ShowInFinder => "Show in Finder",
                         Command::OpenWith => "Open With…",
                         _ => unreachable!("tail is fixed"),
-                    },
+                    }
+                    .to_owned(),
                     command,
                 }));
             }
@@ -167,7 +185,7 @@ pub(crate) fn fill_popup_menu(
 ) -> PopupMenu {
     let mut pending_separator = false;
     for entry in entries {
-        match *entry {
+        match entry {
             ViewerMenuEntry::Separator => pending_separator = !menu_is_empty(&menu),
             ViewerMenuEntry::Row(row) => {
                 if pending_separator {
@@ -178,7 +196,7 @@ pub(crate) fn fill_popup_menu(
                 let command = row.command;
                 menu = menu.item(
                     PopupMenuItem::new(crate::commands::shortcut_label(
-                        row.label,
+                        &row.label,
                         row.command,
                         window,
                     ))
@@ -325,7 +343,7 @@ mod tests {
         entries
             .iter()
             .filter_map(|entry| match entry {
-                ViewerMenuEntry::Row(row) => Some(*row),
+                ViewerMenuEntry::Row(row) => Some(row.clone()),
                 ViewerMenuEntry::Separator => None,
             })
             .collect()
@@ -347,7 +365,7 @@ mod tests {
             .filter(|spec| matches!(spec.command, Command::Viewer(ViewerCommand::Audio(_))))
             .map(|spec| spec.label);
         for row in &rows[..registry_audio_count] {
-            assert_eq!(Some(row.label), registry_labels.next());
+            assert_eq!(Some(row.label.as_str()), registry_labels.next());
         }
         // The tail closes the menu, after exactly one separator.
         let entries = ViewerMenuBuilder::registry(is_audio).build();
