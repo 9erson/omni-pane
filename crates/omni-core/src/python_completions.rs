@@ -83,35 +83,46 @@ pub fn word_before(text: &str, offset: usize) -> Option<&str> {
     if word.is_empty() { None } else { Some(word) }
 }
 
-/// Identifiers in the document with how often each occurs.
-fn identifier_frequencies(text: &str) -> Vec<(&str, usize)> {
-    let mut frequencies = Vec::new();
-    let mut current: Option<(&str, usize)> = None;
-    for (index, c) in text.char_indices() {
-        if is_word_char(c) {
-            current = Some(match current {
-                Some((_, start)) => (text, start),
-                None => (text, index),
-            });
-        } else if let Some((_, start)) = current.take() {
-            count_word(&mut frequencies, &text[start..index]);
+/// Identifiers in the document that extend `word` (a strict-prefix match,
+/// never the whole query, never a pure number), with how often each occurs.
+///
+/// Single byte scan: [`is_word_char`] is ASCII-only, so a multi-byte scalar's
+/// bytes are all non-word bytes and byte boundaries coincide exactly with the
+/// char boundaries a `char_indices` walk would find. Only prefix-matching
+/// words enter the map, which keeps it small on real queries.
+fn matching_identifier_frequencies<'a>(text: &'a str, word: &str) -> Vec<(&'a str, usize)> {
+    let bytes = text.as_bytes();
+    let mut frequencies = std::collections::HashMap::new();
+    let mut start: Option<usize> = None;
+    for (index, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            if start.is_none() {
+                start = Some(index);
+            }
+        } else if let Some(from) = start.take() {
+            count_matching_word(&mut frequencies, &text[from..index], word);
         }
     }
-    if let Some((_, start)) = current {
-        count_word(&mut frequencies, &text[start..]);
+    if let Some(from) = start {
+        count_matching_word(&mut frequencies, &text[from..], word);
     }
-    frequencies
+    frequencies.into_iter().collect()
 }
 
-fn count_word<'a>(frequencies: &mut Vec<(&'a str, usize)>, word: &'a str) {
-    // Skip pure numbers; they are not identifiers to complete.
-    if word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return;
-    }
-    if let Some(entry) = frequencies.iter_mut().find(|(w, _)| *w == word) {
-        entry.1 += 1;
-    } else {
-        frequencies.push((word, 1));
+fn count_matching_word<'a>(
+    frequencies: &mut std::collections::HashMap<&'a str, usize>,
+    word: &'a str,
+    query: &str,
+) {
+    // Skip pure numbers; they are not identifiers to complete. Candidates
+    // must extend the query (strict prefix), so filtering here is exactly
+    // the old collect-all-then-filter behavior for the candidate set and
+    // their frequencies.
+    if word.starts_with(query)
+        && word != query
+        && !word.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        *frequencies.entry(word).or_insert(0) += 1;
     }
 }
 
@@ -125,14 +136,10 @@ pub fn completions(text: &str, word: &str) -> Vec<String> {
     if word.chars().count() < MIN_QUERY_LEN {
         return Vec::new();
     }
-    let mut candidates: Vec<(String, usize)> = identifier_frequencies(text)
-        .into_iter()
-        .filter(|(candidate, _)| candidate.starts_with(word) && *candidate != word)
-        .map(|(candidate, frequency)| (candidate.to_string(), frequency))
-        .collect();
+    let mut candidates: Vec<(&str, usize)> = matching_identifier_frequencies(text, word);
     for entry in VOCABULARY {
         if entry.starts_with(word) && *entry != word {
-            let candidate = (*entry).to_string();
+            let candidate = *entry;
             if !candidates
                 .iter()
                 .any(|(existing, _)| *existing == candidate)
@@ -141,7 +148,7 @@ pub fn completions(text: &str, word: &str) -> Vec<String> {
             }
         }
     }
-    candidates.sort_by(|a, b| {
+    candidates.sort_unstable_by(|a, b| {
         b.1.cmp(&a.1)
             .then(a.0.len().cmp(&b.0.len()))
             .then(a.0.cmp(&b.0))
@@ -149,7 +156,7 @@ pub fn completions(text: &str, word: &str) -> Vec<String> {
     candidates.truncate(MAX_CANDIDATES);
     candidates
         .into_iter()
-        .map(|(candidate, _)| candidate)
+        .map(|(candidate, _)| candidate.to_string())
         .collect()
 }
 

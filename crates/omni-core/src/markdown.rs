@@ -81,9 +81,11 @@ enum Style {
     Strikethrough,
 }
 
-/// Streaming recursive-descent parser over pulldown-cmark events.
+/// Streaming recursive-descent parser over pulldown-cmark events. The
+/// parser drives pulldown lazily — events are consumed as produced, never
+/// materialized into an intermediate Vec.
 struct State<'a> {
-    events: std::vec::IntoIter<pulldown_cmark::Event<'a>>,
+    events: pulldown_cmark::Parser<'a>,
     /// An event consumed early (by a sub-collector that stopped at a block
     /// boundary) and handed back to the enclosing loop.
     pending: Option<pulldown_cmark::Event<'a>>,
@@ -425,9 +427,8 @@ impl<'a> State<'a> {
 /// parse like LF; malformed constructs render best-effort.
 pub fn parse(text: &str) -> Document {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    let events: Vec<_> = Parser::new_ext(text, options).collect();
     let mut state = State {
-        events: events.into_iter(),
+        events: Parser::new_ext(text, options),
         pending: None,
         budget: 0,
         truncated: false,
