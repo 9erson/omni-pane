@@ -94,6 +94,7 @@ mod viewer_commands_test;
 mod viewer_focus_test;
 #[cfg(test)]
 mod viewer_menu_dispatch_test;
+mod viewer_shell;
 #[cfg(test)]
 mod viewer_tooltip_test;
 mod workspace;

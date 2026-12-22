@@ -10,7 +10,7 @@ use gpui_component::{
     ActiveTheme, Sizable,
     button::Button,
     input::{Input, InputState},
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::audio_edit::{
     AudioBuffer, MAX_EDIT_BYTES, WavInfo,
@@ -880,11 +880,10 @@ enum EditAction {
 pub struct AudioView {
     path: PathBuf,
     format: String,
-    focus: FocusHandle,
+    shell: crate::viewer_shell::ViewerShell,
     file_size: u64,
     meta: AudioMeta,
     probed: bool,
-    watch: crate::file_watch::FileWatch,
     error: Option<String>,
 
     player: Option<Arc<Player>>,
@@ -926,10 +925,6 @@ pub struct AudioView {
     edit_buffer: Option<omni_core::audio_edit::AudioBuffer>,
     edit_sel: (f32, f32),
     edit_status: Option<String>,
-
-    /// The owning tab's dispatch path: activation-before-dispatch on this
-    /// tab, so surface menus act on their own tab in background panes.
-    pub(crate) workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
 
 impl AudioView {
@@ -943,15 +938,14 @@ impl AudioView {
         cx: &mut Context<Self>,
     ) -> Self {
         let format = detect_audio_format(&path).unwrap_or("Audio").to_owned();
-        let watch = crate::file_watch::FileWatch::for_path(path.clone());
+        let shell = crate::viewer_shell::ViewerShell::new(&path, on_command, cx);
         let mut this = Self {
             path,
             format,
-            focus: cx.focus_handle(),
+            shell,
             file_size: 0,
             meta: AudioMeta::default(),
             probed: false,
-            watch,
             error: None,
             player: None,
             position_ms,
@@ -987,7 +981,6 @@ impl AudioView {
             edit_buffer: None,
             edit_sel: (0.0, 1.0),
             edit_status: None,
-            workspace_run: Some(on_command),
         };
         cx.on_release(|this, _| {
             this.bump_peaks_generation();
@@ -1009,7 +1002,7 @@ impl AudioView {
         if self.path != path {
             self.format = detect_audio_format(&path).unwrap_or("Audio").into();
             self.path = path;
-            self.watch.set_path(self.path.clone());
+            self.shell.watch.set_path(self.path.clone());
             self.reload(window, cx);
         }
     }
@@ -1166,7 +1159,7 @@ impl AudioView {
             return;
         }
         let source = self.path.clone();
-        let expected = self.watch.observed();
+        let expected = self.shell.watch.observed();
         let disk_only = raw || matches!(target, Target::Artwork | Target::Json);
         let mut clip = None;
         if !disk_only && (self.editing || self.is_dirty()) {
@@ -1484,8 +1477,8 @@ impl AudioView {
             self.edit_status = None;
         } else {
             let path = self.path.clone();
-            let generation = self.watch.generation();
-            let expected = self.watch.observed();
+            let generation = self.shell.watch.generation();
+            let expected = self.shell.watch.observed();
             if fs::metadata(&path).is_ok_and(|m| m.len() <= 1024 * 1024) {
                 self.finish_edit_load(load_edit(&path, expected), window, cx);
             } else {
@@ -1496,7 +1489,7 @@ impl AudioView {
                 cx.spawn_in(window, async move |weak, cx| {
                     let result = work.await;
                     let _ = weak.update_in(cx, |this, w, cx| {
-                        if this.watch.fresh(generation) && this.edit_buffer.is_none() {
+                        if this.shell.watch.fresh(generation) && this.edit_buffer.is_none() {
                             this.finish_edit_load(result, w, cx);
                         }
                     });
@@ -1584,7 +1577,7 @@ impl AudioView {
                 cx.notify();
                 match result {
                     Ok(revision) if this.path == path && this.edit_baseline == Some(expected) => {
-                        this.watch.observe(revision.0);
+                        this.shell.watch.observe(revision.0);
                         this.file_size = revision.0.len;
                         this.edit_baseline = Some(revision);
                         if let Some(buf) = this.edit_buffer.as_mut() {
@@ -1608,7 +1601,7 @@ impl AudioView {
     }
 
     fn command_button(&self, id: &'static str, label: &'static str, cmd: AudioCommand) -> Button {
-        let run = self.workspace_run.clone();
+        let run = self.shell.workspace_run.clone();
         Button::new(id)
             .small()
             .label(label)
@@ -1912,7 +1905,7 @@ impl AudioView {
         };
         let path = self.play_path.clone();
         let stage = self.stage.clone();
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         let duration = self.duration_ms();
         let target = clamp_audio_position(target_ms, duration);
         let volume = self.volume;
@@ -1924,7 +1917,7 @@ impl AudioView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                if !this.watch.fresh(generation) {
+                if !this.shell.watch.fresh(generation) {
                     return;
                 }
                 match outcome {
@@ -2044,8 +2037,8 @@ impl AudioView {
     }
 
     fn refresh_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.watch.bump();
-        let generation = self.watch.generation();
+        self.shell.watch.bump();
+        let generation = self.shell.watch.generation();
         self.probed = false;
         self.error = None;
         self.player = None;
@@ -2070,10 +2063,10 @@ impl AudioView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                if !this.watch.fresh(generation) {
+                if !this.shell.watch.fresh(generation) {
                     return;
                 }
-                this.watch.observe(outcome.stamp);
+                this.shell.watch.observe(outcome.stamp);
                 this.file_size = outcome.stamp.len;
                 this.probed = true;
                 this.meta = outcome.meta;
@@ -2477,7 +2470,7 @@ impl AudioView {
         .absolute()
         .inset_0();
 
-        let run_play = self.workspace_run.clone();
+        let run_play = self.shell.workspace_run.clone();
         // #303: the transport joins the shared tooltip convention. Play/pause
         // names its click-action for the current state and resolves the live
         // `Space` binding; speed and volume have no command surface, so they
@@ -2572,77 +2565,6 @@ impl AudioView {
             )
             .into_any_element()
     }
-
-    fn render_error_card(&self, reason: &str, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let card_bg = cx.theme().muted;
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .child(
-                div()
-                    .max_w(px(420.))
-                    .p_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(name(&self.path)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(muted)
-                            .child(format!("Format: {}", self.format)),
-                    )
-                    .child(div().text_color(cx.theme().danger).child(reason.to_owned()))
-                    .when_some(self.edit_status.clone(), |el, status| el.child(status))
-                    .child(
-                        div()
-                            .mt_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("audio-retry")
-                                    .small()
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
-                            )
-                            .child(
-                                Button::new("audio-reveal")
-                                    .small()
-                                    .label("Show in Finder")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(run) = &this.workspace_run {
-                                            run(Command::ShowInFinder, w, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("audio-open-with")
-                                    .small()
-                                    .label("Open With…")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(run) = &this.workspace_run {
-                                            run(Command::OpenWith, w, cx);
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
 }
 
 fn paint_seek_bar(
@@ -2719,10 +2641,10 @@ use crate::viewer::px_f64;
 
 impl crate::file_watch::Watched for AudioView {
     fn watch(&self) -> &crate::file_watch::FileWatch {
-        &self.watch
+        &self.shell.watch
     }
     fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
-        &mut self.watch
+        &mut self.shell.watch
     }
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.is_dirty() {
@@ -2737,82 +2659,50 @@ impl crate::file_watch::Watched for AudioView {
 
 impl Focusable for AudioView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+        self.shell.focus.clone()
     }
 }
 
 impl Render for AudioView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let run_cb = self.workspace_run.clone();
-        let context_menu =
-            move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
-                use crate::viewer_commands::{AudioCommand, ViewerCommand};
-                let audio = |c| Command::Viewer(ViewerCommand::Audio(c));
-                for (label, cmd) in [
-                    ("Play/Pause Audio", audio(AudioCommand::PlayPause)),
-                    ("Seek Audio Backward", audio(AudioCommand::SeekBackward)),
-                    ("Seek Audio Forward", audio(AudioCommand::SeekForward)),
-                    ("Go to Audio Start", audio(AudioCommand::GoToStart)),
-                    ("Go to Audio End", audio(AudioCommand::GoToEnd)),
-                    ("Edit / Play Audio", audio(AudioCommand::ToggleEdit)),
-                    ("Edit a WAV Copy", audio(AudioCommand::EditWavCopy)),
-                    ("Export Audio to WAV", audio(AudioCommand::ExportWav)),
-                    ("Export Audio to FLAC", audio(AudioCommand::ExportFlac)),
-                    ("Export Audio to AAC in M4A", audio(AudioCommand::ExportAac)),
-                    ("Export Audio to MP3", audio(AudioCommand::ExportMp3)),
-                    ("Export Audio Tags as JSON", audio(AudioCommand::ExportTags)),
-                    (
-                        "Copy Audio Technical Details",
-                        audio(AudioCommand::CopyDetails),
-                    ),
-                ] {
-                    let run_cb = run_cb.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(super::commands::shortcut_label(label, cmd, w))
-                            .on_click(move |_, w, cx| {
-                                if let Some(run) = &run_cb {
-                                    run(cmd, w, cx);
-                                }
-                            }),
-                    );
-                }
-                // #326: standardized unified external-handoff commands; every
-                // item rides the owning tab's dispatch path
-                // (activation-before-dispatch) so a background pane's menu
-                // acts on its own tab.
-                let run_reveal = run_cb.clone();
-                let run_open_with = run_cb.clone();
-                menu = menu
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                            if let Some(run) = &run_reveal {
-                                run(Command::ShowInFinder, w, cx);
-                            }
-                        }),
-                    );
-                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                    if let Some(run) = &run_open_with {
-                        run(Command::OpenWith, w, cx);
-                    }
-                }))
-            };
+        // The context menu is generated from the registry rows the palette
+        // and shortcuts already show, plus the shared #326 tail — palette,
+        // shortcuts and right-click menu share one truth (ViewerShell).
+        let run_cb = self.shell.workspace_run.clone();
+        let menu_rows = crate::viewer_shell::viewer_menu_rows(|c| {
+            matches!(
+                c,
+                Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(_))
+            )
+        });
+        let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
+            crate::viewer_shell::fill_popup_menu(menu, &menu_rows, &run_cb, w)
+        };
 
         let content: AnyElement = if self.editing {
             self.render_edit_mode(cx)
         } else if let Some(reason) = self.error.clone() {
-            self.render_error_card(&reason, cx)
+            crate::viewer_shell::render_error_card(
+                &name(&self.path),
+                &[format!("Format: {}", self.format)],
+                self.edit_status.clone(),
+                &reason,
+                |this, w, cx| this.reload(w, cx),
+                &self.shell,
+                cx,
+            )
         } else if !self.probed {
             div().size_full().into_any_element()
         } else {
             self.render_summary(cx)
         };
 
-        let surface = div()
-            .id("audio-viewer-surface")
-            .key_context(crate::command_registry::KEY_CTX_AUDIO)
-            .track_focus(&self.focus)
-            .size_full()
+        let surface = self
+            .shell
+            .surface(
+                "audio-viewer-surface",
+                crate::command_registry::KEY_CTX_AUDIO,
+            )
             .relative()
             .overflow_hidden()
             .bg(cx.theme().background)

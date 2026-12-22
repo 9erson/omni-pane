@@ -1,0 +1,296 @@
+//! The shared viewer frame: the per-viewer state every media viewer
+//! embeds (focus handle, file watch, the owning tab's dispatch callback),
+//! plus the frame pieces that were previously hand-copied per viewer —
+//! the surface wrapper, the load-failure error card and the context
+//! menu. Context menus are generated from [`crate::command_registry::PALETTE_COMMANDS`]
+//! rows (the same rows the palette and shortcuts show), so palette,
+//! shortcuts and right-click menus share one ordering and labeling truth
+//! and cannot drift apart; the #326 `Show in Finder` / `Open With…`
+//! external-handoff tail is appended here, once.
+//!
+//! Menu generation is GPUI-free: [`viewer_menu_rows`] emits a plain
+//! descriptor and [`fill_popup_menu`] is the only GPUI-touching step,
+//! mirroring the descriptor/presenter split the pane and explorer menus
+//! use.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use gpui::{App, Context, Div, FocusHandle, Window, div, prelude::*};
+use gpui_component::{
+    ActiveTheme, Sizable,
+    button::Button,
+    menu::{PopupMenu, PopupMenuItem},
+};
+
+use crate::commands::Command;
+use crate::file_watch::FileWatch;
+
+/// The embedded per-viewer frame state. Viewers keep their own content
+/// and behavior; everything shared across viewer surfaces lives here.
+pub(crate) struct ViewerShell {
+    /// The surface's focus handle, tracked by [`ViewerShell::surface`].
+    pub(crate) focus: FocusHandle,
+    /// The watched-file lifecycle for the viewer's document.
+    pub(crate) watch: FileWatch,
+    /// The owning tab's dispatch path: activation-before-dispatch on this
+    /// tab, so surface menus act on their own tab in background panes.
+    pub(crate) workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
+}
+
+impl ViewerShell {
+    pub(crate) fn new<V: 'static>(
+        path: &Path,
+        on_command: Arc<dyn Fn(Command, &mut Window, &mut App)>,
+        cx: &mut Context<V>,
+    ) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            watch: FileWatch::for_path(path.to_path_buf()),
+            workspace_run: Some(on_command),
+        }
+    }
+
+    /// The base surface element: stable element id, the viewer's key
+    /// context and the tracked focus handle. Viewers chain their own
+    /// listeners, styling and children onto the returned element.
+    pub(crate) fn surface(
+        &self,
+        id: &'static str,
+        key_context: &'static str,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(id)
+            .key_context(key_context)
+            .track_focus(&self.focus)
+            .size_full()
+    }
+}
+
+/// One generated menu row: the registry's label paired with its command.
+/// Plain data, so menu generation is unit-testable without GPUI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ViewerMenuRow {
+    pub(crate) label: &'static str,
+    pub(crate) command: Command,
+}
+
+/// The #326 external-handoff rows every viewer context menu appends.
+pub(crate) const EXTERNAL_HANDOFF_TAIL: [Command; 2] = [Command::ShowInFinder, Command::OpenWith];
+
+/// The viewer's context-menu descriptor: the `PALETTE_COMMANDS` rows the
+/// filter admits, in registry order, followed by the external-handoff
+/// tail. The filter is the viewer's own sub-enum match, so the menu can
+/// never list a command that does not dispatch to this viewer.
+pub(crate) fn viewer_menu_rows(filter: impl Fn(&Command) -> bool) -> Vec<ViewerMenuRow> {
+    let mut rows: Vec<ViewerMenuRow> = crate::command_registry::PALETTE_COMMANDS
+        .iter()
+        .filter(|spec| filter(&spec.command))
+        .map(|spec| ViewerMenuRow {
+            label: spec.label,
+            command: spec.command,
+        })
+        .collect();
+    for command in EXTERNAL_HANDOFF_TAIL {
+        rows.push(ViewerMenuRow {
+            label: match command {
+                Command::ShowInFinder => "Show in Finder",
+                Command::OpenWith => "Open With…",
+                _ => unreachable!("tail is fixed"),
+            },
+            command,
+        });
+    }
+    rows
+}
+
+/// The presenter: turn the descriptor into a real popup menu, resolving
+/// shortcut hints live from the keymap and dispatching every row through
+/// the owning tab's activation-before-dispatch callback.
+pub(crate) fn fill_popup_menu(
+    mut menu: PopupMenu,
+    rows: &[ViewerMenuRow],
+    run: &Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
+    window: &mut Window,
+) -> PopupMenu {
+    for (index, row) in rows.iter().enumerate() {
+        if rows.len() > EXTERNAL_HANDOFF_TAIL.len()
+            && index + 1 == rows.len() - EXTERNAL_HANDOFF_TAIL.len()
+        {
+            menu = menu.separator();
+        }
+        let run = run.clone();
+        let command = row.command;
+        menu = menu.item(
+            PopupMenuItem::new(crate::commands::shortcut_label(
+                row.label,
+                row.command,
+                window,
+            ))
+            .on_click(move |_, window, cx| {
+                if let Some(run) = &run {
+                    run(command, window, cx);
+                }
+            }),
+        );
+    }
+    menu
+}
+
+/// The shared load-failure card: document name, metadata lines, the
+/// failure reason in the theme's danger color, an optional edit-status
+/// line, and the #326 Retry / Show in Finder / Open With… triple.
+/// Generic over the owning view so the retry closure stays a plain
+/// listener; the layout and button wiring are the shell's, not the
+/// viewer's.
+pub(crate) fn render_error_card<V: 'static>(
+    title: &str,
+    meta_lines: &[String],
+    status: Option<String>,
+    reason: &str,
+    retry: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    shell: &ViewerShell,
+    cx: &mut Context<V>,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let retry = Arc::new(retry);
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(
+            div()
+                .max_w(gpui::px(420.))
+                .p_4()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.muted)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(title.to_owned()),
+                )
+                .children(meta_lines.iter().map(|line| {
+                    div()
+                        .text_size(gpui::px(12.))
+                        .text_color(theme.muted_foreground)
+                        .child(line.clone())
+                }))
+                .child(div().text_color(theme.danger).child(reason.to_owned()))
+                .when_some(status, |el, status| el.child(status))
+                .child(
+                    div()
+                        .mt_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Button::new("viewer-retry").small().label("Retry").on_click(
+                            cx.listener({
+                                let retry = retry.clone();
+                                move |this, _, window, cx| retry(this, window, cx)
+                            }),
+                        ))
+                        .child(
+                            Button::new("viewer-reveal")
+                                .small()
+                                .label("Show in Finder")
+                                .on_click(cx.listener({
+                                    let run = shell.workspace_run.clone();
+                                    move |_, _, window, cx| {
+                                        ViewerShell::run_for_listener(
+                                            &run,
+                                            Command::ShowInFinder,
+                                            window,
+                                            cx,
+                                        )
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("viewer-open-with")
+                                .small()
+                                .label("Open With…")
+                                .on_click(cx.listener({
+                                    let run = shell.workspace_run.clone();
+                                    move |_, _, window, cx| {
+                                        ViewerShell::run_for_listener(
+                                            &run,
+                                            Command::OpenWith,
+                                            window,
+                                            cx,
+                                        )
+                                    }
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+impl ViewerShell {
+    /// Bridge from a GPUI listener context (`&mut App`) to the dispatch
+    /// callback, for the error card's fixed buttons.
+    fn run_for_listener(
+        run: &Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
+        command: Command,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(run) = run {
+            run(command, window, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewer_commands::{AudioCommand, ViewerCommand};
+
+    fn is_audio(command: &Command) -> bool {
+        matches!(command, Command::Viewer(ViewerCommand::Audio(_)))
+    }
+
+    #[test]
+    fn rows_come_in_registry_order_with_the_tail_last() {
+        let rows = viewer_menu_rows(is_audio);
+        // Every registry audio row plus the two tail rows.
+        let registry_audio_count = crate::command_registry::PALETTE_COMMANDS
+            .iter()
+            .filter(|spec| matches!(spec.command, Command::Viewer(ViewerCommand::Audio(_))))
+            .count();
+        assert_eq!(rows.len(), registry_audio_count + 2);
+        // Registry order: the audio rows appear in the same relative order
+        // as the registry lists them.
+        let mut registry_labels = crate::command_registry::PALETTE_COMMANDS
+            .iter()
+            .filter(|spec| matches!(spec.command, Command::Viewer(ViewerCommand::Audio(_))))
+            .map(|spec| spec.label);
+        for row in &rows[..registry_audio_count] {
+            assert_eq!(Some(row.label), registry_labels.next());
+        }
+        // The tail closes the menu.
+        assert_eq!(rows[rows.len() - 2].command, Command::ShowInFinder);
+        assert_eq!(rows[rows.len() - 1].command, Command::OpenWith);
+    }
+
+    #[test]
+    fn the_filter_admits_only_its_own_viewer() {
+        // The viewer's own verbs pass, so the menu can never list a
+        // command that dispatches to a different viewer.
+        assert!(is_audio(&Command::Viewer(ViewerCommand::Audio(
+            AudioCommand::ExportWav
+        ))));
+        assert!(!is_audio(&Command::Viewer(
+            crate::viewer_commands::ViewerCommand::Pdf(
+                crate::viewer_commands::PdfCommand::NextPage
+            )
+        )));
+    }
+}
