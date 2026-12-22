@@ -93,6 +93,8 @@ pub(crate) enum DocCommand {
     ZoomActual,
     /// Toggle between the rendered preview and the plain-text edit surface.
     ToggleEdit,
+    Review(crate::docx::DocPanel),
+    Export(crate::docx::DocExport),
     /// Save edit-buffer changes back to the .docx file atomically.
     SaveEdits,
 }

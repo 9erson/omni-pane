@@ -1,4 +1,7 @@
 use super::name;
+use crate::docx_edit::{self, EditMode};
+use crate::file_watch::Stamp;
+use crate::viewer_commands::{DocCommand, ViewerCommand};
 use gpui::{
     App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render,
     UnderlineStyle, Window, div, hash, img, prelude::*, px, relative,
@@ -14,13 +17,13 @@ use quick_xml::{
     events::{BytesStart, Event},
     name::LocalName,
 };
+use std::io::Write as _;
 use std::{
     collections::HashMap,
     fs,
     io::Read as _,
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
 };
 
 // ---------------------------------------------------------------------------
@@ -117,6 +120,10 @@ pub(crate) enum Block {
 
 pub(crate) struct DocxDocument {
     pub blocks: Vec<Block>,
+    pub text: String,
+    pub(crate) words: usize,
+    pub(crate) mode: EditMode,
+    review: Review,
     /// Decoded inline images, in document order; moved into the view layer.
     pub images: Vec<image::RgbaImage>,
     pub title: Option<String>,
@@ -355,61 +362,221 @@ fn parse_numbering(xml: &[u8]) -> Numbering {
     numbering
 }
 
-/// Extracts `dc:title` and `dc:creator` from `docProps/core.xml`.
-fn parse_core_properties(xml: &[u8]) -> (Option<String>, Option<String>) {
-    let mut title = None;
-    let mut creator = None;
+#[derive(Default)]
+struct Review {
+    properties: Vec<(String, String)>,
+    outline: Vec<String>,
+    comments: Vec<String>,
+    revisions: Vec<String>,
+    assets: Vec<(String, u64)>,
+    objects: Vec<(String, u64)>,
+    omitted: Vec<String>,
+    language: Option<String>,
+}
+
+impl Review {
+    fn omit(&mut self, label: &str) {
+        if !self.omitted.iter().any(|v| v == label) {
+            self.omitted.push(label.to_owned());
+        }
+    }
+
+    fn read_notes(&mut self, xml: &[u8], comments: bool) {
+        let mut reader = Reader::from_reader(xml);
+        reader.config_mut().expand_empty_elements = true;
+        let decoder = reader.decoder();
+        let mut current: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut text = false;
+        let rows = if comments {
+            &mut self.comments
+        } else {
+            &mut self.revisions
+        };
+        while let Ok(event) = reader.read_event() {
+            match event {
+                Event::Start(ref tag) => {
+                    let local = local_name(tag);
+                    let kind = match local.as_ref() {
+                        b"comment" if comments => "Comment",
+                        b"ins" if !comments => "Inserted",
+                        b"del" if !comments => "Deleted",
+                        b"moveFrom" if !comments => "Moved from",
+                        b"moveTo" if !comments => "Moved to",
+                        b"pPrChange" | b"rPrChange" | b"sectPrChange" | b"tblPrChange"
+                        | b"trPrChange" | b"tcPrChange"
+                            if !comments =>
+                        {
+                            "Formatting"
+                        }
+                        b"t" | b"delText" => {
+                            text = true;
+                            continue;
+                        }
+                        b"p" => {
+                            if let Some((_, index)) = current.last() {
+                                let line: &mut String = &mut rows[*index];
+                                line.push('\n');
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    if rows.len() >= MAX_BLOCKS {
+                        self.omit("Review list truncated");
+                        return;
+                    }
+                    let author = attr(decoder, tag, b"author").unwrap_or_default();
+                    let date = attr(decoder, tag, b"date").unwrap_or_default();
+                    current.push((local.as_ref().to_vec(), rows.len()));
+                    rows.push(format!("{kind} · {author} {date} — "));
+                }
+                Event::Text(value) if text => {
+                    if let Some((_, index)) = current.last()
+                        && let Ok(value) = value.unescape()
+                    {
+                        rows[*index].push_str(&value);
+                    }
+                }
+                Event::End(ref tag) => {
+                    let local = end_local_name(tag);
+                    if matches!(local.as_ref(), b"t" | b"delText") {
+                        text = false;
+                    }
+                    if current
+                        .last()
+                        .is_some_and(|(name, _)| name == local.as_ref())
+                    {
+                        current.pop();
+                    }
+                }
+                Event::Eof => return,
+                _ => {}
+            }
+        }
+        self.omit("Unreadable review data");
+    }
+}
+
+impl Paragraph {
+    fn text(&self) -> String {
+        self.runs.iter().map(|r| r.text.as_str()).collect()
+    }
+}
+
+impl Cell {
+    fn text(&self) -> String {
+        self.paragraphs
+            .iter()
+            .map(Paragraph::text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+impl DocxDocument {
+    fn collect_text(&mut self) {
+        let mut paragraphs = Vec::new();
+        for block in &self.blocks {
+            match block {
+                Block::Paragraph(p) => {
+                    let text = p.text();
+                    if let Some(heading) = p.heading {
+                        let depth = match heading {
+                            Heading::Title => 0,
+                            Heading::H(n) => n,
+                        };
+                        self.review.outline.push(format!(
+                            "{}{}",
+                            "  ".repeat(depth as usize),
+                            text
+                        ));
+                    }
+                    paragraphs.push(text);
+                }
+                Block::Table { rows } => {
+                    for row in rows {
+                        paragraphs.push(row.iter().map(Cell::text).collect::<Vec<_>>().join("\t"));
+                    }
+                }
+                Block::Image { .. } => {}
+            }
+        }
+        self.text = paragraphs.join("\n\n");
+        self.words = self.text.split_whitespace().count();
+    }
+
+    fn notice(&self) -> String {
+        let mut notes = Vec::new();
+        if self.truncated {
+            notes
+                .push("Preview truncated. Text editing and body exports are disabled.".to_string());
+        }
+        if !self.review.revisions.is_empty() {
+            notes.push("Revision preview includes insertions and move destinations, hides deletions and move sources. Formatting and table changes are approximate.".into());
+        }
+        if !self.review.omitted.is_empty() {
+            notes.push(format!(
+                "Omitted from body preview and text exports — {}",
+                self.review.omitted.join(", ")
+            ));
+        }
+        notes.join(" ")
+    }
+}
+
+fn parse_core_properties(doc: &mut DocxDocument, xml: &[u8]) {
     let mut reader = Reader::from_reader(xml);
-    let mut current: Option<bool> = None; // Some(is_title)
+    let mut current = None;
     while let Ok(event) = reader.read_event() {
         match event {
-            Event::Start(ref start) => match local_name(start).as_ref() {
-                b"title" => current = Some(true),
-                b"creator" => current = Some(false),
-                _ => {}
-            },
-            Event::Text(text) => {
-                let Some(is_title) = current else {
-                    continue;
-                };
-                let Ok(value) = text.unescape() else {
-                    continue;
-                };
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if is_title {
-                    title = Some(trimmed.to_owned());
-                } else {
-                    creator = Some(trimmed.to_owned());
+            Event::Start(ref tag) => {
+                current = match local_name(tag).as_ref() {
+                    b"title" => Some("Title"),
+                    b"creator" => Some("Creator"),
+                    b"lastModifiedBy" => Some("Last editor"),
+                    b"created" => Some("Created in Word"),
+                    b"modified" => Some("Modified in Word"),
+                    b"language" => Some("Language"),
+                    _ => None,
                 }
             }
-            Event::End(ref end) => {
-                let local = end_local_name(end);
-                if local.as_ref() == b"title" || local.as_ref() == b"creator" {
-                    current = None;
+            Event::Text(value) => {
+                if let Some(label) = current
+                    && let Ok(value) = value.unescape()
+                {
+                    let value = value.trim().to_owned();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    match label {
+                        "Title" => doc.title = Some(value),
+                        "Creator" => doc.creator = Some(value),
+                        "Language" => doc.review.language = Some(value),
+                        _ => doc.review.properties.push((label.into(), value)),
+                    }
                 }
             }
+            Event::End(_) => current = None,
             Event::Eof => break,
             _ => {}
         }
     }
-    (title, creator)
 }
 
 /// Reads a zip part into a bounded byte buffer.
-fn read_part<R: std::io::Read + std::io::Seek>(
+pub(crate) fn read_part<R: std::io::Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     part: &str,
 ) -> Option<Vec<u8>> {
-    let mut file = archive.by_name(part).ok()?;
+    let file = archive.by_name(part).ok()?;
     if file.size() > MAX_MEDIA_ENTRY_BYTES {
         return None;
     }
     let mut bytes = Vec::with_capacity(file.size().min(8 * 1024 * 1024) as usize);
-    file.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    file.take(MAX_MEDIA_ENTRY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_MEDIA_ENTRY_BYTES).then_some(bytes)
 }
 
 struct ParaDraft {
@@ -499,6 +666,10 @@ impl Parser {
         Self {
             doc: DocxDocument {
                 blocks: Vec::new(),
+                words: 0,
+                text: String::new(),
+                mode: EditMode::CopyOnly,
+                review: Review::default(),
                 images: Vec::new(),
                 title: None,
                 creator: None,
@@ -741,6 +912,10 @@ impl Parser {
                     })
                 });
             }
+            b"lang" if self.doc.review.language.is_none() => {
+                self.doc.review.language = attr(decoder, start, b"val");
+            }
+            b"moveFrom" => self.skip_until = Some((b"moveFrom", 1)),
             b"del" => {
                 // Tracked deletion: skip the whole subtree.
                 self.skip_until = Some((b"del", 1));
@@ -749,6 +924,7 @@ impl Parser {
                 self.frames.push(Frame::Table);
             }
             b"tbl" => {
+                self.doc.review.omit("Nested tables");
                 // Nested tables are out of scope; skip their content.
                 self.skip_until = Some((b"tbl", 1));
             }
@@ -769,10 +945,24 @@ impl Parser {
                     && !self.in_cell()
                     && let Some(embed) = attr(decoder, start, b"embed")
                 {
+                    let shown = self.doc.images_shown;
                     self.push_image(&embed, archive);
+                    if shown == self.doc.images_shown {
+                        self.doc.review.omit("Unavailable images");
+                    }
+                } else {
+                    self.doc.review.omit("Linked or table images");
                 }
             }
+            b"object" => {
+                self.doc.review.omit("Embedded objects");
+                self.skip_until = Some((b"object", 1));
+            }
+            b"altChunk" => self.doc.review.omit("Imported content"),
             b"sectPr" | b"pict" => {
+                if local_name(start).as_ref() == b"pict" {
+                    self.doc.review.omit("VML shapes");
+                }
                 // Section formatting and VML shapes are out of scope.
                 self.skip_until = Some((
                     if local_name(start).as_ref() == b"sectPr" {
@@ -828,15 +1018,15 @@ fn short_error(raw: &str) -> String {
 
 /// Parses a docx file into a reading-view document. Runs on the background
 /// executor; contains no GPUI types.
-pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, FileStamp), String> {
+pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
     let meta = fs::metadata(path).map_err(|err| short_error(&err.to_string()))?;
-    let stamp: FileStamp = meta.modified().ok().map(|modified| (modified, meta.len()));
     if !meta.is_file() {
         return Err("Not a regular file".into());
     }
     if meta.len() == 0 {
         return Err("File is empty".into());
     }
+    let stamp = Stamp::read(path);
     let file = fs::File::open(path).map_err(|err| short_error(&err.to_string()))?;
     let mut archive =
         zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|err| match err {
@@ -855,15 +1045,56 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, FileStamp), String
     let numbering = read_part(&mut archive, "word/numbering.xml")
         .map(|bytes| parse_numbering(&bytes))
         .unwrap_or_default();
-    let (title, creator) = read_part(&mut archive, "docProps/core.xml")
-        .map(|bytes| parse_core_properties(&bytes))
-        .unwrap_or((None, None));
-
     let mut parser = Parser::new(styles, numbering, rels);
-    parser.doc.title = title;
-    parser.doc.creator = creator;
-
+    if let Some(bytes) = read_part(&mut archive, "docProps/core.xml") {
+        parse_core_properties(&mut parser.doc, &bytes);
+    }
+    let protected = docx_edit::protected_package(&mut archive);
+    let review = &mut parser.doc.review;
+    for i in 0..archive.len() {
+        let Some(part_name) = archive.name_for_index(i) else {
+            continue;
+        };
+        if !part_name.ends_with('/')
+            && (part_name.starts_with("word/media/") || part_name.starts_with("word/embeddings/"))
+        {
+            let target = if part_name.starts_with("word/media/") {
+                &mut review.assets
+            } else {
+                &mut review.objects
+            };
+            let part = archive.by_index_raw(i).map_err(|e| e.to_string())?;
+            target.push((part.name().to_owned(), part.size()));
+            if part.name().starts_with("word/embeddings/") {
+                review.omit("Embedded objects");
+            }
+            continue;
+        }
+        for (prefix, label) in [
+            ("word/header", "Headers"),
+            ("word/footer", "Footers"),
+            ("word/footnotes", "Footnotes"),
+            ("word/endnotes", "Endnotes"),
+            ("word/embeddings/", "Embedded objects"),
+        ] {
+            if part_name.starts_with(prefix) {
+                review.omit(label);
+            }
+        }
+    }
+    if archive.file_names().any(|key| key == "word/comments.xml") {
+        if let Some(bytes) = read_part(&mut archive, "word/comments.xml") {
+            review.read_notes(&bytes, true);
+        } else {
+            review.omit("Unreadable comments");
+        }
+    }
+    review.read_notes(&document, false);
     let mut reader = Reader::from_reader(&document[..]);
+    reader.config_mut().expand_empty_elements = true;
+    let mut depth = 0usize;
+    let mut root = false;
+    let mut body = false;
     loop {
         if parser.halt {
             break;
@@ -877,6 +1108,25 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, FileStamp), String
                 ));
             }
         };
+        match &event {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    if root || local_name(tag).as_ref() != b"document" {
+                        return Err("Malformed document.xml root".into());
+                    }
+                    root = true;
+                } else if depth == 1 && local_name(tag).as_ref() == b"body" {
+                    if body {
+                        return Err("Malformed document.xml body".into());
+                    }
+                    body = true;
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof if !body || depth != 0 => return Err("Malformed document.xml body".into()),
+            _ => {}
+        }
         // While skipping a subtree, only track same-name nesting.
         if let Some((tag, depth)) = parser.skip_until {
             match event {
@@ -908,8 +1158,7 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, FileStamp), String
                 {
                     let value = text
                         .unescape()
-                        .map(|v| v.into_owned())
-                        .unwrap_or_else(|_| String::from_utf8_lossy(text).into_owned());
+                        .map_err(|e| format!("Malformed document.xml text: {e}"))?;
                     run.text.push_str(&value);
                 }
             }
@@ -927,7 +1176,18 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, FileStamp), String
         }
     }
 
-    let doc = parser.doc;
+    let mut doc = parser.doc;
+    doc.collect_text();
+    if !protected
+        && !doc.truncated
+        && doc.review.omitted.is_empty()
+        && doc.review.revisions.is_empty()
+        && doc.review.comments.is_empty()
+        && doc.review.assets.is_empty()
+    {
+        doc.mode = docx_edit::edit_mode(&document, &doc.text);
+    }
+    crate::file_watch::check_save_conflict(path, Some(stamp))?;
     Ok((doc, stamp))
 }
 
@@ -935,11 +1195,6 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, FileStamp), String
 // Reading view
 // ---------------------------------------------------------------------------
 
-type FileStamp = Option<(SystemTime, u64)>;
-
-fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
-    crate::file_watch::Stamp::from_tuple(stamp)
-}
 /// Wider text column keeps lines readable at 13px.
 const CONTENT_MAX_WIDTH: f32 = 760.;
 const BODY_SIZE: f32 = 13.;
@@ -947,6 +1202,275 @@ const BODY_LINE_HEIGHT: f32 = 1.55;
 const IMAGE_MAX_HEIGHT: f32 = 480.;
 const LIST_LEVEL_INDENT: f32 = 20.;
 const LIST_MARKER_WIDTH: f32 = 26.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum DocPanel {
+    Outline,
+    Comments,
+    Revisions,
+    Assets,
+    Compare,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum DocExport {
+    Text,
+    Simplified,
+    Markdown,
+    Html,
+    Csv,
+    Media,
+}
+
+impl EditMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "Plain paragraphs · blank lines start new paragraphs",
+            Self::Styled => "Styled text · keep paragraph boundaries and spacing",
+            Self::CopyOnly => "Simplified editing only · export a copy to keep your changes",
+        }
+    }
+}
+
+impl DocExport {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Text => "txt",
+            Self::Simplified => "docx",
+            Self::Markdown => "md",
+            Self::Html => "html",
+            Self::Csv => "csv",
+            Self::Media => "zip",
+        }
+    }
+
+    fn warning(self, doc: &DocxDocument, dirty: bool) -> Result<String, &'static str> {
+        if self == Self::Media {
+            if doc.review.assets.is_empty() {
+                return Err("No embedded media to export.");
+            }
+            return Ok(format!(
+                "Export all {} original media files, including unused or hidden media. The ZIP may contain private metadata.",
+                doc.review.assets.len()
+            ));
+        }
+        if doc.truncated {
+            return Err("Cannot export text from a truncated Word preview.");
+        }
+        if self == Self::Csv && doc.tables == 0 {
+            return Err("No tables to export.");
+        }
+        let source = if dirty {
+            "Current text draft"
+        } else {
+            "Loaded body"
+        };
+        let scope = match self {
+            Self::Csv => {
+                "Loaded tables only, separated by blank rows. Draft changes are excluded. Merges are flattened and formula-like cells are prefixed with an apostrophe."
+            }
+            Self::Markdown | Self::Html if !dirty => {
+                "Approximate headings, lists, emphasis, links and simple tables. Page layout and images are excluded."
+            }
+            _ => {
+                "Text only. Formatting, links, images and layout are dropped. Tables become tab-separated text."
+            }
+        };
+        let source = if self == Self::Csv {
+            "Saved body"
+        } else {
+            source
+        };
+        Ok(format!(
+            "{source}. {scope} Comments and revision history are excluded. {} The original and draft stay unchanged.",
+            doc.notice()
+        ))
+    }
+
+    fn write(
+        self,
+        file: &mut fs::File,
+        doc: &DocxDocument,
+        draft: Option<&str>,
+        source: &Path,
+        stamp: Stamp,
+    ) -> anyhow::Result<()> {
+        let text = draft.unwrap_or(&doc.text);
+        match self {
+            Self::Text => file.write_all(text.as_bytes())?,
+            Self::Simplified => docx_edit::simplified_copy(file, text)?,
+            Self::Csv => file.write_all(doc.csv().as_bytes())?,
+            Self::Markdown | Self::Html => {
+                file.write_all(doc.markup(self == Self::Html, draft).as_bytes())?
+            }
+            Self::Media => {
+                let check = || {
+                    crate::file_watch::check_save_conflict(source, Some(stamp))
+                        .map_err(anyhow::Error::msg)
+                };
+                check()?;
+                let mut archive = zip::ZipArchive::new(fs::File::open(source)?)?;
+                let mut writer = zip::ZipWriter::new(file);
+                let mut budget = 256 * 1024 * 1024u64;
+                for (i, (name, size)) in doc.review.assets.iter().enumerate() {
+                    anyhow::ensure!(*size <= budget, "Embedded media exceeds 256 MiB");
+                    let entry = archive.by_name(name)?;
+                    // Never turn an untrusted archive member into a filesystem path.
+                    let leaf = name.rsplit('/').next().unwrap_or_default();
+                    let safe: String = leaf
+                        .chars()
+                        .map(|ch| {
+                            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                                ch
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    writer.start_file(
+                        format!("{}-{safe}", i + 1),
+                        zip::write::SimpleFileOptions::default(),
+                    )?;
+                    let copied = std::io::copy(&mut entry.take(*size + 1), &mut writer)?;
+                    anyhow::ensure!(copied == *size, "Unexpected media size");
+                    budget -= copied;
+                }
+                writer.finish()?;
+                check()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DocxDocument {
+    fn csv(&self) -> String {
+        let mut out = String::new();
+        for block in &self.blocks {
+            let Block::Table { rows } = block else {
+                continue;
+            };
+            if !out.is_empty() {
+                out.push_str("\r\n");
+            }
+            for row in rows {
+                for (i, cell) in row.iter().enumerate() {
+                    if i != 0 {
+                        out.push(',');
+                    }
+                    let text = cell.text();
+                    out.push('"');
+                    if text.trim_start().starts_with(['=', '+', '-', '@'])
+                        || text.starts_with(['\t', '\r', '\n'])
+                    {
+                        out.push('\'');
+                    }
+                    out.push_str(&text.replace('"', "\"\""));
+                    out.push('"');
+                }
+                out.push_str("\r\n");
+            }
+        }
+        out
+    }
+
+    fn markup(&self, html: bool, draft: Option<&str>) -> String {
+        use docx_edit::escape_xml;
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        if html {
+            out.push_str("<!doctype html><meta charset=\"utf-8\"><title>Word export</title>\n");
+        }
+        // Escape user text before adding any generated markup. Markdown
+        // supports inline HTML and HTML tables, even with uneven rows.
+        let escape = |text: &str| {
+            let mut escaped = escape_xml(text).replace('\n', "<br>");
+            if !html {
+                for ch in [
+                    '\\', '`', '*', '_', '[', ']', '#', '!', '|', '~', '-', '+', '.',
+                ] {
+                    escaped = escaped.replace(ch, &format!("\\{ch}"));
+                }
+            }
+            escaped
+        };
+        if let Some(draft) = draft {
+            for paragraph in draft.split("\n\n") {
+                let value = escape(paragraph);
+                if html {
+                    let _ = writeln!(out, "<p>{value}</p>");
+                } else {
+                    let _ = writeln!(out, "{value}\n");
+                }
+            }
+            return out;
+        }
+        for block in &self.blocks {
+            match block {
+                Block::Paragraph(p) => {
+                    let level = p.heading.map(|h| match h {
+                        Heading::Title => 1,
+                        Heading::H(n) => n,
+                    });
+                    let tag = level.map(|n| format!("h{n}")).unwrap_or_else(|| "p".into());
+                    if html {
+                        let _ = write!(out, "<{tag}>");
+                    } else if let Some(depth) = level {
+                        let _ = write!(out, "{} ", "#".repeat(depth as usize));
+                    }
+                    if let Some((kind, depth, number)) = p.list {
+                        let prefix = if kind == ListKind::Ordered {
+                            format!("{number}.")
+                        } else if html {
+                            "•".into()
+                        } else {
+                            "-".into()
+                        };
+                        let _ = write!(out, "{}{prefix} ", "  ".repeat(depth as usize));
+                    }
+                    for run in &p.runs {
+                        let mut value = escape(&run.text);
+                        for (enabled, style) in [
+                            (run.bold, "strong"),
+                            (run.italic, "em"),
+                            (run.underline, "u"),
+                        ] {
+                            if enabled {
+                                value = format!("<{style}>{value}</{style}>");
+                            }
+                        }
+                        if let Some(link) = &run.link {
+                            value = format!("<a href=\"{}\">{value}</a>", escape_xml(link));
+                        }
+                        out.push_str(&value);
+                    }
+                    if html {
+                        let _ = write!(out, "</{tag}>");
+                    }
+                    out.push_str("\n\n");
+                }
+                Block::Table { rows } => {
+                    out.push_str("<table>\n");
+                    for row in rows {
+                        out.push_str("<tr>");
+                        for cell in row {
+                            let _ = write!(
+                                out,
+                                "<td colspan=\"{}\">{}</td>",
+                                cell.colspan,
+                                escape_xml(&cell.text()).replace('\n', "<br>")
+                            );
+                        }
+                        out.push_str("</tr>\n");
+                    }
+                    out.push_str("</table>\n\n");
+                }
+                Block::Image { .. } => {}
+            }
+        }
+        out
+    }
+}
 
 pub struct DocxView {
     path: PathBuf,
@@ -961,7 +1485,9 @@ pub struct DocxView {
     editing: bool,
     editor: gpui::Entity<gpui_component::input::InputState>,
     edit_loaded: bool,
-    edit_baseline: Option<String>,
+    loaded_stamp: Option<Stamp>,
+    saving: bool,
+    panel: Option<DocPanel>,
     _editor_sub: gpui::Subscription,
     save_status: Option<String>,
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
@@ -971,6 +1497,27 @@ pub struct DocxView {
 }
 
 impl DocxView {
+    fn make_editor(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        gpui::Entity<gpui_component::input::InputState>,
+        gpui::Subscription,
+    ) {
+        let editor =
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).multi_line(true));
+        let _editor_sub = cx.subscribe(&editor, |this, _, event, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                if this.save_status.as_deref() == Some("Saved") {
+                    this.save_status = None;
+                }
+                cx.notify();
+            }
+        });
+
+        (editor, _editor_sub)
+    }
+
     pub fn new(
         path: PathBuf,
         zoom: omni_core::ZoomState,
@@ -980,13 +1527,7 @@ impl DocxView {
         cx: &mut Context<Self>,
     ) -> Self {
         let watch = crate::file_watch::FileWatch::for_path(path.clone());
-        let editor =
-            cx.new(|cx| gpui_component::input::InputState::new(window, cx).multi_line(true));
-        let _editor_sub = cx.subscribe(&editor, |_, _, event, cx| {
-            if matches!(event, gpui_component::input::InputEvent::Change) {
-                cx.notify();
-            }
-        });
+        let (editor, _editor_sub) = Self::make_editor(window, cx);
         let mut this = Self {
             path,
             zoom,
@@ -1000,7 +1541,9 @@ impl DocxView {
             editing: false,
             editor,
             edit_loaded: false,
-            edit_baseline: None,
+            loaded_stamp: None,
+            saving: false,
+            panel: None,
             _editor_sub,
             save_status: None,
             open_url,
@@ -1043,7 +1586,6 @@ impl DocxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::viewer_commands::DocCommand;
         match cmd {
             DocCommand::ZoomIn => {
                 crate::viewer::step_doc_zoom(&mut self.zoom, true);
@@ -1062,6 +1604,16 @@ impl DocxView {
                 self.zoom.set_actual_size();
                 cx.notify();
             }
+            DocCommand::Review(panel) => {
+                if self.doc.is_some() {
+                    self.editing = false;
+                    self.panel = (self.panel != Some(panel)).then_some(panel);
+                    cx.notify();
+                } else {
+                    self.status("Load a Word document before reviewing it.", cx);
+                }
+            }
+            DocCommand::Export(format) => self.export(format, window, cx),
             DocCommand::ToggleEdit => self.toggle_edit(window, cx),
             DocCommand::SaveEdits => self.save_edits(cx).detach(),
         }
@@ -1080,77 +1632,113 @@ impl DocxView {
     }
 
     pub fn is_dirty(&self, cx: &App) -> bool {
-        self.edit_baseline
-            .as_deref()
-            .is_some_and(|baseline| self.editor.read(cx).value().as_ref() != baseline)
+        self.saving
+            || (self.edit_loaded
+                && self
+                    .doc
+                    .as_ref()
+                    .is_some_and(|doc| self.editor.read(cx).value().as_ref() != doc.text.as_str()))
     }
 
-    /// True while the document shows its plain-text edit surface
-    /// (Preview|Edit toolbar segment and Save button reflect this).
     pub fn is_editing(&self) -> bool {
         self.editing
     }
 
+    fn status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.save_status = Some(message.into());
+        cx.notify();
+    }
+
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel = None;
         if !self.editing && !self.edit_loaded {
-            match crate::docx_edit::extract_docx_text(&self.path) {
-                Ok(text) => {
-                    self.edit_baseline = Some(text.clone());
-                    self.editor.update(cx, |input, cx| {
-                        input.set_value(text, window, cx);
-                    });
-                    self.edit_loaded = true;
-                    self.save_status = None;
-                }
-                Err(err) => {
-                    self.save_status = Some(format!("Load failed: {err}"));
-                }
+            let Some(doc) = &self.doc else {
+                self.status(
+                    "Cannot edit until the Word document loads successfully.",
+                    cx,
+                );
+                return;
+            };
+            if doc.truncated {
+                self.status("Cannot edit a truncated preview.", cx);
+                return;
             }
+            let value = doc.text.clone();
+            self.editor
+                .update(cx, |input, cx| input.set_value(value, window, cx));
+            if self.editor.read(cx).value().as_ref() != doc.text.as_str() {
+                self.status("Could not load the complete text into the editor.", cx);
+                return;
+            }
+            self.edit_loaded = true;
         }
         self.editing = !self.editing;
-        if !self.editing {
-            if self.is_dirty(cx) {
-                self.save_status = Some("Unsaved changes kept in edit buffer".into());
-            } else {
-                self.reload(window, cx);
-            }
-        }
+        self.save_status = None;
         cx.notify();
     }
 
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        let failure = if self.saving {
+            Some("A Word save is already in progress.")
+        } else if !self.edit_loaded || self.doc.is_none() || self.loaded_stamp.is_none() {
+            Some("Load the document in Edit before saving.")
+        } else if !self.is_dirty(cx) {
+            self.status("No unsaved changes.", cx);
+            return gpui::Task::ready(Ok(()));
+        } else if self
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.mode == EditMode::CopyOnly)
+        {
+            Some("Cannot replace this Word document. Use Save Simplified Copy or Extract Text.")
+        } else {
+            None
+        };
+        if let Some(message) = failure {
+            self.status(message, cx);
+            return gpui::Task::ready(Err(message.into()));
+        }
         let path = self.path.clone();
-        let expected = self.watch.loaded();
+        let generation = self.watch.generation();
+        let expected = self.loaded_stamp.unwrap();
+        let doc = self.doc.clone().unwrap();
         let text = self.editor.read(cx).value().to_string();
-        let text_for_write = text.clone();
+        self.saving = true;
+        self.status("Saving…", cx);
         let work = cx.background_executor().spawn(async move {
-            crate::file_watch::check_save_conflict(&path, expected)?;
-            crate::docx_edit::save_docx_atomic(&path, &text_for_write)
-                .map_err(|err| format!("{err}"))?;
-            Ok::<_, String>(crate::file_watch::Stamp::read(&path))
+            docx_edit::save_docx_atomic(&path, expected, &doc.text, &text)
+                .map_err(|err| format!("Save failed: {err}"))
         });
         cx.spawn(async move |weak, cx| {
             let result = work.await;
-            let _ = weak.update(cx, |this, cx| match &result {
-                Ok(stamp) => {
-                    this.watch.observe(*stamp);
+            weak.update(cx, |this, cx| {
+                this.saving = false;
+                let result = result.and_then(|(doc, stamp)| {
+                    if !this.watch.fresh(generation) {
+                        return Err(
+                            "Word path changed during save. Check the original and draft.".into(),
+                        );
+                    }
+                    this.watch.observe(stamp);
+                    this.loaded_stamp = Some(stamp);
                     this.file_size = stamp.len;
-                    this.edit_baseline = Some(text);
-                    this.save_status = Some("Saved".into());
-                    cx.notify();
-                }
-                Err(err) => {
-                    omni_core::observability::error(
-                        "omni_pane::docx",
-                        "save_error",
-                        format!("Failed to save docx: {err}"),
-                        Some(serde_json::json!({ "path": this.path.display().to_string() })),
-                    );
-                    this.save_status = Some(format!("Save failed: {err}"));
-                    cx.notify();
-                }
-            });
-            result.map(|_| ())
+                    this.doc = Some(Arc::new(doc));
+                    if this.is_dirty(cx) {
+                        return Err("Earlier edits saved. Newer changes are still unsaved.".into());
+                    }
+                    Ok(())
+                });
+                this.status(
+                    result
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .unwrap_or_else(|| "Saved".into()),
+                    cx,
+                );
+                result
+            })
+            .unwrap_or_else(|_| Err("Word viewer closed during save".into()))
         })
     }
 
@@ -1205,6 +1793,28 @@ impl DocxView {
             if let Some(creator) = &doc.creator {
                 rows.push(("Creator".into(), creator.clone()));
             }
+            rows.extend(doc.review.properties.iter().cloned());
+            if let Some(language) = &doc.review.language {
+                rows.push(("Language".into(), language.clone()));
+            }
+            rows.push(("Words in preview".into(), doc.words.to_string()));
+            rows.push(("Editing".into(), doc.mode.label().into()));
+            rows.push(("Comments".into(), doc.review.comments.len().to_string()));
+            rows.push((
+                "Tracked changes".into(),
+                doc.review.revisions.len().to_string(),
+            ));
+            rows.push(("Embedded media".into(), doc.review.assets.len().to_string()));
+            rows.push(("Headings".into(), doc.review.outline.len().to_string()));
+            for heading in doc.review.outline.iter().take(12) {
+                rows.push(("Outline".into(), heading.clone()));
+            }
+            if doc.review.outline.len() > 12 {
+                rows.push(("Outline".into(), "See Word Outline for all headings".into()));
+            }
+            if !doc.notice().is_empty() {
+                rows.push(("Preview limits".into(), doc.notice()));
+            }
             rows.push(("Paragraphs".into(), doc.paragraphs.to_string()));
             rows.push(("Tables".into(), doc.tables.to_string()));
             rows.push(("Images".into(), doc.images_shown.to_string()));
@@ -1221,7 +1831,24 @@ impl DocxView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_dirty(cx) {
+            self.status(
+                "Disk change detected. Your draft is kept. Export it before reloading.",
+                cx,
+            );
+            return;
+        }
         self.watch.bump();
+        if self.edit_loaded {
+            // A new editor also drops the stale undo history.
+            (self.editor, self._editor_sub) = Self::make_editor(window, cx);
+        }
+        self.edit_loaded = false;
+        self.editing = false;
+        self.panel = None;
+        self.loaded_stamp = None;
+        self.save_status = None;
+        self.file_size = 0;
         let generation = self.watch.generation();
         self.probed = false;
         self.error = None;
@@ -1257,10 +1884,9 @@ impl DocxView {
                 // The stamp arrives from the background probe; the reading
                 // view never stats on the main thread.
                 if let Ok((_, _, stamp)) = &outcome {
-                    this.watch.observe(shared_stamp(*stamp));
-                    if let Some((_, size)) = stamp {
-                        this.file_size = *size;
-                    }
+                    this.watch.observe(*stamp);
+                    this.loaded_stamp = Some(*stamp);
+                    this.file_size = stamp.len;
                 }
                 match outcome {
                     Ok((doc, images, _)) => {
@@ -1277,6 +1903,150 @@ impl DocxView {
             });
         })
         .detach();
+    }
+
+    fn export(&mut self, format: DocExport, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(doc), Some(stamp)) = (self.doc.clone(), self.loaded_stamp) else {
+            self.status("Wait for the Word document to load before exporting.", cx);
+            return;
+        };
+        let dirty = self.is_dirty(cx);
+        let warning = match format.warning(&doc, dirty) {
+            Ok(warning) => warning,
+            Err(reason) => {
+                self.status(reason, cx);
+                return;
+            }
+        };
+        let draft = dirty.then(|| self.editor.read(cx).value().to_string());
+        let source = self.path.clone();
+        let extension = format.extension();
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        let suggested = format!("{stem}-copy.{extension}");
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Export a new file?",
+            Some(&warning),
+            &["Choose Location…", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |weak, cx| {
+            if !matches!(answer.await, Ok(0)) {
+                return;
+            }
+            let Ok(choice) = cx.update(|cx| {
+                cx.prompt_for_new_path(source.parent().unwrap_or(Path::new(".")), Some(&suggested))
+            }) else {
+                return;
+            };
+            let result = match choice.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            docx_edit::export_new(&path, extension, |file| {
+                                format.write(file, &doc, draft.as_deref(), &source, stamp)
+                            })
+                            .map(|_| {
+                                format!(
+                                    "Exported {}. The original and draft are unchanged.",
+                                    name(&path)
+                                )
+                            })
+                        })
+                        .await
+                }
+                Ok(Err(error)) => Err(error),
+                _ => return,
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.status(result.unwrap_or_else(|e| format!("Export failed: {e}")), cx)
+            });
+        })
+        .detach();
+    }
+
+    fn review_view(
+        &self,
+        panel: DocPanel,
+        doc: &DocxDocument,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (title, lines) = match panel {
+            DocPanel::Outline => ("Outline", doc.review.outline.clone()),
+            DocPanel::Comments => ("Comments", doc.review.comments.clone()),
+            DocPanel::Revisions => ("Tracked changes", doc.review.revisions.clone()),
+            DocPanel::Assets => (
+                "Embedded media and objects",
+                doc.review
+                    .assets
+                    .iter()
+                    .chain(doc.review.objects.iter())
+                    .map(|(path, bytes)| {
+                        format!(
+                            "{path} · {}",
+                            omni_core::tab_footer::format_bytes_verbose(*bytes)
+                        )
+                    })
+                    .collect(),
+            ),
+            DocPanel::Compare => {
+                let draft = if self.edit_loaded {
+                    self.editor.read(cx).value().to_string()
+                } else {
+                    doc.text.clone()
+                };
+                let mut loaded = doc.text.split("\n\n");
+                let mut edited = draft.split("\n\n");
+                let mut differences = Vec::new();
+                for i in 1.. {
+                    let (before, after) = (loaded.next(), edited.next());
+                    if before.is_none() && after.is_none() {
+                        break;
+                    }
+                    if before != after {
+                        differences.push(format!(
+                            "Paragraph {i}\n− {}\n+ {}",
+                            before.unwrap_or("(absent)"),
+                            after.unwrap_or("(absent)")
+                        ));
+                    }
+                }
+                ("Loaded text (−) and draft (+) by paragraph", differences)
+            }
+        };
+        let mut column = div()
+            .id("docx-review")
+            .size_full()
+            .overflow_y_scroll()
+            .p_4()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title));
+        if lines.is_empty() {
+            column = column.child("No entries");
+        }
+        for line in lines {
+            column = column.child(
+                div()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(line),
+            );
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                Button::new("docx-back")
+                    .label("Back to Document")
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.panel = None;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1().min_h_0().child(column))
+            .into_any_element()
     }
 
     fn run_text(
@@ -1329,7 +2099,7 @@ impl DocxView {
 
         let text_style = gpui::TextStyle {
             color,
-            font_size: px(size).into(),
+            font_size: px(size * self.zoom_scale() as f32).into(),
             line_height: relative(line_height),
             ..Default::default()
         };
@@ -1413,9 +2183,9 @@ impl DocxView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let border = cx.theme().border;
-        let total: u32 = rows
+        let total: u64 = rows
             .first()
-            .map(|row| row.iter().map(|cell| cell.colspan.max(1)).sum())
+            .map(|row| row.iter().map(|cell| u64::from(cell.colspan.max(1))).sum())
             .filter(|total| *total > 0)
             .unwrap_or(1);
         let mut table = div()
@@ -1546,8 +2316,9 @@ impl crate::file_watch::Watched for DocxView {
     }
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.is_dirty(cx) {
-            self.save_status =
-                Some("File changed on disk — save or discard edits before reloading".into());
+            self.save_status = Some(
+                "Disk change detected. Your draft is kept. Export it before reloading.".into(),
+            );
             cx.notify();
             return;
         }
@@ -1563,165 +2334,174 @@ impl Focusable for DocxView {
 
 impl Render for DocxView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content: gpui::AnyElement = if self.editing {
-            // Edit mode body only: Save and Preview live in the pane's
-            // contextual tab toolbar (issue #254). Save status stays visible
-            // as a slim footer so feedback is not lost with the old 34px bar.
-            let status = self
-                .save_status
-                .clone()
-                .unwrap_or_else(|| "Edit mode".into());
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(
-                    div().flex_1().min_h_0().child(
-                        gpui_component::input::Input::new(&self.editor)
-                            .h_full()
-                            .appearance(false)
-                            .bordered(false),
-                    ),
-                )
-                .child(
-                    div()
-                        .h(px(22.))
-                        .flex_shrink_0()
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(status),
-                )
-                .into_any_element()
-        } else if let Some(reason) = self.error.clone() {
-            self.render_error_card(&reason, cx)
-        } else if !self.probed {
-            div().size_full().into_any_element()
-        } else {
-            let doc = self.doc.clone().expect("probed without a parsed document");
-            let empty = doc.blocks.is_empty();
-            let mut column = div()
-                .w_full()
-                .max_w(px(CONTENT_MAX_WIDTH))
-                .flex()
-                .flex_col();
-            let mut image_index = 0usize;
-            for (index, block) in doc.blocks.iter().enumerate() {
-                match block {
-                    Block::Paragraph(para) => {
-                        column = column.child(self.paragraph_element(para, index, cx));
-                    }
-                    Block::Table { rows } => {
-                        column = column.child(self.table_element(rows, index, cx));
-                    }
-                    Block::Image { image, .. } => {
-                        let Some(render) = self.images.get(*image) else {
-                            continue;
-                        };
-                        column = column.child(
-                            div().w_full().flex().justify_center().py(px(6.)).child(
-                                img(render.clone())
-                                    .id(("docx-image", image_index))
-                                    .object_fit(ObjectFit::Contain)
-                                    .max_w_full()
-                                    .max_h(px(IMAGE_MAX_HEIGHT)),
-                            ),
-                        );
-                        image_index += 1;
+        let content: gpui::AnyElement =
+            if let (Some(panel), Some(doc)) = (self.panel, self.doc.as_ref()) {
+                self.review_view(panel, doc, cx)
+            } else if self.editing {
+                gpui_component::input::Input::new(&self.editor)
+                    .h_full()
+                    .appearance(false)
+                    .bordered(false)
+                    .into_any_element()
+            } else if let Some(reason) = self.error.clone() {
+                self.render_error_card(&reason, cx)
+            } else if !self.probed {
+                div().size_full().into_any_element()
+            } else {
+                let doc = self.doc.clone().expect("probed without a parsed document");
+                let empty = doc.blocks.is_empty();
+                let mut column = div()
+                    .w_full()
+                    .max_w(px(CONTENT_MAX_WIDTH))
+                    .flex()
+                    .flex_col();
+                let mut image_index = 0usize;
+                for (index, block) in doc.blocks.iter().enumerate() {
+                    match block {
+                        Block::Paragraph(para) => {
+                            column = column.child(self.paragraph_element(para, index, cx));
+                        }
+                        Block::Table { rows } => {
+                            column = column.child(self.table_element(rows, index, cx));
+                        }
+                        Block::Image { image, .. } => {
+                            let Some(render) = self.images.get(*image) else {
+                                continue;
+                            };
+                            column = column.child(
+                                div().w_full().flex().justify_center().py(px(6.)).child(
+                                    img(render.clone())
+                                        .id(("docx-image", image_index))
+                                        .object_fit(ObjectFit::Contain)
+                                        .max_w_full()
+                                        .max_h(px(IMAGE_MAX_HEIGHT)),
+                                ),
+                            );
+                            image_index += 1;
+                        }
                     }
                 }
-            }
-            if doc.truncated {
-                column = column.child(
-                    div()
-                        .mt(px(10.))
-                        .text_size(px(12.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Document truncated for preview"),
-                );
-            }
-            if empty {
-                column = column.child(
-                    div()
-                        .w_full()
-                        .py(px(32.))
-                        .flex()
-                        .justify_center()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Empty document"),
-                );
-            }
-
-            // Definite widths down the chain: the scroll container stretches
-            // its column child, which centers the reading column capped at
-            // CONTENT_MAX_WIDTH; percentage widths against a flex-row parent
-            // resolve indefinite and collapse text to one character per line.
-            div()
-                .id(("docx-scroll", self.watch.generation()))
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .px(px(16.))
-                        .py(px(24.))
-                        .child(column),
-                )
-                .into_any_element()
-        };
-
-        let weak_for_menu = cx.weak_entity();
-        let run_cb = self.workspace_run.clone();
-        let is_editing = self.editing;
-        let context_menu =
-            move |mut menu: PopupMenu, _w: &mut Window, _: &mut Context<PopupMenu>| {
-                let weak_toggle = weak_for_menu.clone();
-                let weak_save = weak_for_menu.clone();
-                let toggle_label = if is_editing {
-                    "Preview Document"
-                } else {
-                    "Edit Document"
-                };
-                menu = menu.item(PopupMenuItem::new(toggle_label).on_click(move |_, w, cx| {
-                    let _ = weak_toggle.update(cx, |this, cx| this.toggle_edit(w, cx));
-                }));
-                if is_editing {
-                    menu = menu.item(PopupMenuItem::new("Save Document").on_click(
-                        move |_, _, cx| {
-                            let _ = weak_save.update(cx, |this, cx| {
-                                this.save_edits(cx).detach();
-                            });
-                        },
-                    ));
-                }
-                // #326: standardized unified external-handoff commands; every
-                // item rides the owning tab's dispatch path
-                // (activation-before-dispatch) so a background pane's menu
-                // acts on its own tab.
-                let run_reveal = run_cb.clone();
-                let run_open_with = run_cb.clone();
-                menu = menu
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                            if let Some(run) = &run_reveal {
-                                run(crate::commands::Command::ShowInFinder, w, cx);
-                            }
-                        }),
+                if doc.truncated {
+                    column = column.child(
+                        div()
+                            .mt(px(10.))
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Document truncated for preview"),
                     );
-                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                    if let Some(run) = &run_open_with {
-                        run(crate::commands::Command::OpenWith, w, cx);
-                    }
-                }))
+                }
+                if empty {
+                    column = column.child(
+                        div()
+                            .w_full()
+                            .py(px(32.))
+                            .flex()
+                            .justify_center()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Empty document"),
+                    );
+                }
+
+                // Definite widths down the chain: the scroll container stretches
+                // its column child, which centers the reading column capped at
+                // CONTENT_MAX_WIDTH; percentage widths against a flex-row parent
+                // resolve indefinite and collapse text to one character per line.
+                div()
+                    .id(("docx-scroll", self.watch.generation()))
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .px(px(16.))
+                            .py(px(24.))
+                            .child(column),
+                    )
+                    .into_any_element()
             };
+
+        let mut messages = Vec::new();
+        if let Some(message) = &self.save_status {
+            messages.push(message.clone());
+        }
+        if let Some(doc) = &self.doc {
+            if self.editing {
+                messages.push(doc.mode.label().to_string());
+            } else if self.is_dirty(cx) && self.panel != Some(DocPanel::Compare) {
+                messages.push("Showing the loaded version. Unsaved edits remain in Edit.".into());
+            }
+            let notice = doc.notice();
+            if !notice.is_empty() {
+                messages.push(notice);
+            }
+        }
+        let mut body = div().size_full().flex().flex_col();
+        if !messages.is_empty() {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.))
+                    .bg(cx.theme().muted)
+                    .child(messages.join(" ")),
+            );
+        }
+        body = body.child(div().flex_1().min_h_0().child(content));
+        let run_cb = self.workspace_run.clone();
+        let editing = self.editing;
+        let context_menu = move |mut menu: PopupMenu,
+                                 _w: &mut Window,
+                                 _: &mut Context<PopupMenu>| {
+            for spec in crate::command_registry::PALETTE_COMMANDS {
+                let crate::commands::Command::Viewer(ViewerCommand::Doc(cmd)) = spec.command else {
+                    continue;
+                };
+                let label = match cmd {
+                    DocCommand::ToggleEdit if editing => "Preview Document",
+                    DocCommand::ToggleEdit => "Edit Document",
+                    DocCommand::Review(DocPanel::Outline) | DocCommand::Export(DocExport::Text) => {
+                        menu = menu.separator();
+                        spec.label
+                    }
+                    DocCommand::Review(_) | DocCommand::Export(_) | DocCommand::SaveEdits => {
+                        spec.label
+                    }
+                    _ => continue,
+                };
+                let run = run_cb.clone();
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                    if let Some(run) = &run {
+                        run(spec.command, w, cx);
+                    }
+                }));
+            }
+            // #326: standardized unified external-handoff commands; every
+            // item rides the owning tab's dispatch path
+            // (activation-before-dispatch) so a background pane's menu
+            // acts on its own tab.
+            let run_reveal = run_cb.clone();
+            let run_open_with = run_cb.clone();
+            menu = menu
+                .separator()
+                .item(
+                    PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                        if let Some(run) = &run_reveal {
+                            run(crate::commands::Command::ShowInFinder, w, cx);
+                        }
+                    }),
+                );
+            menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+                if let Some(run) = &run_open_with {
+                    run(crate::commands::Command::OpenWith, w, cx);
+                }
+            }))
+        };
 
         let surface = div()
             .id("docx-viewer-surface")
@@ -1732,7 +2512,7 @@ impl Render for DocxView {
             .bg(cx.theme().background)
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .text_size(px(BODY_SIZE * self.zoom_scale() as f32))
-            .child(content);
+            .child(body);
 
         div()
             .id("docx-viewer-menu")
@@ -2113,6 +2893,8 @@ mod tests {
         let doc = load_ok(&path);
         assert!(doc.truncated);
         assert_eq!(doc.blocks.len(), MAX_BLOCKS);
+        assert!(DocExport::Text.warning(&doc, false).is_err());
+        assert_eq!(doc.mode, EditMode::CopyOnly);
 
         // Images: the 51st flips the truncated flag without a block.
         let path = dir.join("many-images.docx");
@@ -2214,6 +2996,204 @@ mod tests {
         assert_eq!(para_text(paras[0]), "text");
         assert_eq!(paras[0].runs[0].link, None);
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rich_document_is_copy_only_and_exports_loaded_content() {
+        let dir = std::env::temp_dir().join(format!("omni-docx-copy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rich.docx");
+        write_full_fixture(&path);
+        let bytes = fs::read(&path).unwrap();
+        let (doc, stamp) = load_docx(&path).unwrap();
+        assert_eq!(doc.mode, EditMode::CopyOnly);
+        assert!(docx_edit::save_docx_atomic(&path, stamp, &doc.text, "replace").is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(doc.review.outline.len(), 2);
+        assert_eq!(doc.review.revisions.len(), 2);
+        assert!(doc.review.revisions[1].contains("would delete"));
+        assert!(doc.text.contains("inserted keeps tail"));
+        assert!(!doc.text.contains("would delete"));
+        assert!(
+            DocExport::Text
+                .warning(&doc, false)
+                .unwrap()
+                .contains("hides deletions")
+        );
+        assert!(doc.markup(false, None).contains("# Annual Report"));
+        assert!(
+            doc.markup(true, None)
+                .contains("<a href=\"https://example.com/docs\">")
+        );
+        assert!(!doc.markup(true, Some("<script>")).contains("<script>"));
+        assert_eq!(doc.csv(), "\"wide header\"\r\n\"alpha\",\"beta\"\r\n");
+        let media = dir.join("media.zip");
+        docx_edit::export_new(&media, "zip", |file| {
+            DocExport::Media.write(file, &doc, None, &path, stamp)
+        })
+        .unwrap();
+        let mut zip = zip::ZipArchive::new(fs::File::open(media).unwrap()).unwrap();
+        assert_eq!(read_part(&mut zip, "1-dot.png").unwrap(), png_bytes());
+        let copy = dir.join("copy.docx");
+        docx_edit::export_new(&copy, "docx", |file| {
+            DocExport::Simplified.write(file, &doc, Some("local draft"), &path, stamp)
+        })
+        .unwrap();
+        assert_eq!(load_ok(&copy).text, "local draft");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn review_separates_comments_and_moves_from_body_and_reports_omissions() {
+        let dir = std::env::temp_dir().join(format!("omni-docx-review-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.docx");
+        let document = docx_edit::build_document_xml("kept").replace("<w:r>", "<w:moveFrom><w:r><w:t>old</w:t></w:r></w:moveFrom><w:moveTo><w:r><w:t>new</w:t></w:r></w:moveTo><w:r>");
+        build_docx(&path, &[
+            ("word/document.xml", document.as_bytes()),
+            ("word/comments.xml", br#"<w:comments><w:comment w:author="Sam"><w:p><w:r><w:t>please check</w:t></w:r></w:p></w:comment></w:comments>"#),
+            ("word/header1.xml", b"<w:hdr/>"),
+            ("word/footnotes.xml", b"<w:footnotes/>"),
+            ("docProps/core.xml", b"<core><lastModifiedBy>Ada</lastModifiedBy><language>en-GB</language><created>2026</created><modified>2027</modified></core>"),
+        ]);
+        let doc = load_ok(&path);
+        assert_eq!(doc.text, "newkept");
+        assert_eq!(doc.review.revisions.len(), 2);
+        assert!(doc.review.comments[0].contains("Sam"));
+        assert!(doc.review.comments[0].contains("please check"));
+        assert!(doc.notice().contains("Headers"));
+        assert!(doc.notice().contains("Footnotes"));
+        assert_eq!(doc.review.language.as_deref(), Some("en-GB"));
+        assert_eq!(doc.review.properties.len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn tracking_settings_keep_even_plain_documents_copy_only() {
+        let dir = std::env::temp_dir().join(format!("omni-docx-tracking-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("protected.docx");
+        build_docx(
+            &path,
+            &[
+                (
+                    "word/document.xml",
+                    docx_edit::build_document_xml("protected").as_bytes(),
+                ),
+                (
+                    "word/settings.xml",
+                    b"<w:settings><w:trackRevisions/></w:settings>",
+                ),
+            ],
+        );
+        let (doc, stamp) = load_docx(&path).unwrap();
+        assert_eq!(doc.mode, EditMode::CopyOnly);
+        let bytes = fs::read(&path).unwrap();
+        assert!(docx_edit::save_docx_atomic(&path, stamp, &doc.text, "replacement").is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn docx_save_refuses_uninitialized_rich_and_conflicted_buffers(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("omni-docx-safety-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.docx");
+        write_full_fixture(&path);
+        let rich = fs::read(&path).unwrap();
+        cx.update(gpui_component::init);
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let entity = cx.new(|cx| {
+                DocxView::new(
+                    path.clone(),
+                    Default::default(),
+                    Arc::new(|_, _, _| {}),
+                    Arc::new(|_, _, _| {}),
+                    window,
+                    cx,
+                )
+            });
+            view = Some(entity.clone());
+            gpui_component::Root::new(entity, window, cx)
+        });
+        let view = view.unwrap();
+        cx.run_until_parked();
+        let update =
+            |cx: &mut gpui::TestAppContext,
+             action: fn(&mut DocxView, &mut Window, &mut Context<DocxView>)| {
+                window
+                    .update(cx, |_, w, cx| {
+                        view.update(cx, |view, cx| action(view, w, cx))
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+            };
+        update(cx, |v, w, cx| {
+            v.apply_doc_command(DocCommand::SaveEdits, w, cx)
+        });
+        assert_eq!(fs::read(&path).unwrap(), rich);
+        update(cx, |v, w, cx| {
+            v.toggle_edit(w, cx);
+            assert!(v.edit_loaded);
+            v.editor
+                .update(cx, |input, cx| input.set_value("rich draft", w, cx));
+            v.apply_doc_command(DocCommand::SaveEdits, w, cx);
+            assert!(v.is_dirty(cx));
+            v.editor.update(cx, |input, cx| {
+                input.set_value(v.doc.as_ref().unwrap().text.clone(), w, cx)
+            });
+        });
+        assert_eq!(fs::read(&path).unwrap(), rich);
+        fs::write(&path, b"broken").unwrap();
+        update(cx, DocxView::reload);
+        update(cx, |v, w, cx| {
+            v.toggle_edit(w, cx);
+            assert!(!v.edit_loaded && !v.editing);
+            v.apply_doc_command(DocCommand::SaveEdits, w, cx);
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"broken");
+        build_docx(
+            &path,
+            &[(
+                "word/document.xml",
+                docx_edit::build_document_xml("new").as_bytes(),
+            )],
+        );
+        update(cx, DocxView::reload);
+        update(cx, |v, w, cx| {
+            v.toggle_edit(w, cx);
+            assert_eq!(v.editor.read(cx).value().as_ref(), "new");
+            v.editor
+                .update(cx, |input, cx| input.set_value("draft", w, cx));
+            v.apply_doc_command(DocCommand::SaveEdits, w, cx);
+            v.editor
+                .update(cx, |input, cx| input.set_value("newer draft", w, cx));
+        });
+        assert_eq!(load_ok(&path).text, "draft");
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert!(v.is_dirty(cx));
+            assert_eq!(v.editor.read(cx).value().as_ref(), "newer draft");
+            assert!(v.save_status.as_deref().unwrap().contains("still unsaved"));
+        });
+        build_docx(
+            &path,
+            &[(
+                "word/document.xml",
+                docx_edit::build_document_xml("external").as_bytes(),
+            )],
+        );
+        let external = fs::read(&path).unwrap();
+        update(cx, |v, w, cx| {
+            v.watch.observe(Stamp::read(&v.path));
+            crate::file_watch::Watched::changed_on_disk(v, w, cx);
+            v.apply_doc_command(DocCommand::SaveEdits, w, cx);
+        });
+        assert_eq!(fs::read(&path).unwrap(), external);
+        cx.update(|cx| assert!(view.read(cx).is_dirty(cx)));
         fs::remove_dir_all(dir).unwrap();
     }
 

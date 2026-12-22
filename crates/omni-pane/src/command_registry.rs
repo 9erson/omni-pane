@@ -476,6 +476,61 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
+        "Word Outline",
+        doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Word Comments",
+        doc(DocCommand::Review(crate::docx::DocPanel::Comments)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Word Revisions",
+        doc(DocCommand::Review(crate::docx::DocPanel::Revisions)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Word Embedded Media",
+        doc(DocCommand::Review(crate::docx::DocPanel::Assets)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Compare Word Draft with Loaded Text",
+        doc(DocCommand::Review(crate::docx::DocPanel::Compare)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Extract Text from Word…",
+        doc(DocCommand::Export(crate::docx::DocExport::Text)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Save Simplified Copy of Word Document…",
+        doc(DocCommand::Export(crate::docx::DocExport::Simplified)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Export Word as Markdown…",
+        doc(DocCommand::Export(crate::docx::DocExport::Markdown)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Export Word as HTML…",
+        doc(DocCommand::Export(crate::docx::DocExport::Html)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Export Word Tables as CSV…",
+        doc(DocCommand::Export(crate::docx::DocExport::Csv)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Export Word Media as ZIP…",
+        doc(DocCommand::Export(crate::docx::DocExport::Media)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
         "Play/Pause Audio",
         audio(AudioCommand::PlayPause),
         CommandScope::Viewer(ViewerKind::Audio),
