@@ -3528,7 +3528,11 @@ mod tests {
                 cx,
             )
         });
-        cx.run_until_parked();
+        // Deliberately NOT running the parked queue: the real probe task would
+        // open the placeholder fixture (invalid PDF) and nondeterministically
+        // set `error`/clear state mid-test — the exact state the assertions
+        // below install by hand. An undrained task cannot interfere.
+        let _ = &pdf_path;
 
         fn text_layout_of(lines: &[&str]) -> omni_core::pdf_selection::PageTextLayout {
             let mut layout = omni_core::pdf_selection::PageTextLayout::default();
