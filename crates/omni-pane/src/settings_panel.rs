@@ -1,6 +1,7 @@
 use gpui::{App, Context, FontWeight, KeyDownEvent, Window, div, prelude::*, px, relative, rgb};
 use gpui_component::input::Input;
 use gpui_component::{ActiveTheme, Theme, ThemeConfig, ThemeMode, tooltip::Tooltip};
+use omni_core::observability::LogLevel;
 use omni_core::{Appearance, DarkTheme, LightTheme, Settings};
 use std::rc::Rc;
 
@@ -556,6 +557,86 @@ fn mini_line(color: u32, width: f32, margin_left: f32) -> gpui::AnyElement {
         .into_any_element()
 }
 
+/// The six observability levels, in severity order, as Settings rows.
+const LOG_LEVELS: [(LogLevel, &str); 6] = [
+    (LogLevel::Off, "off"),
+    (LogLevel::Error, "error"),
+    (LogLevel::Warn, "warn"),
+    (LogLevel::Info, "info"),
+    (LogLevel::Debug, "debug"),
+    (LogLevel::Trace, "trace"),
+];
+
+/// Settings modal `Log level` row (architecture: `Settings` configures
+/// `log_level`, default `info`). One segmented selector over the six
+/// severity levels, persisting through the shared `update_preferences`
+/// save path; the level applies live via the global logger.
+pub(crate) fn render_logging_section(
+    settings: &Settings,
+    query: &str,
+    cx: &mut Context<Workspace>,
+) -> Option<gpui::AnyElement> {
+    let show = query.is_empty()
+        || ["log", "logging", "level", "observability"]
+            .iter()
+            .any(|kw| kw.contains(query));
+    if !show {
+        return None;
+    }
+
+    let segmented = div()
+        .flex()
+        .items_center()
+        .p(px(3.))
+        .rounded_md()
+        .bg(cx.theme().secondary)
+        .children(
+            LOG_LEVELS
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (level, label))| {
+                    let selected = settings.log_level == level;
+                    div()
+                        .id(("log-level", idx))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(selected, |el| {
+                            el.bg(cx.theme().background)
+                                .shadow_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!selected, |el| {
+                            el.hover(|s| s.bg(cx.theme().muted.opacity(0.5)))
+                        })
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut next = this.settings().clone();
+                            next.log_level = level;
+                            this.update_preferences(next, cx);
+                        }))
+                }),
+        );
+
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Log level"),
+            )
+            .child(segmented)
+            .into_any_element(),
+    )
+}
+
 use crate::Workspace;
 
 pub(crate) fn render_overlay_settings(
@@ -583,6 +664,7 @@ pub(crate) fn render_overlay_settings(
         .flex_col()
         .gap_2()
         .children(render_appearance_section(settings, &query, cx))
+        .children(render_logging_section(settings, &query, cx))
         .when("wrap".contains(&query), |el| {
             el.child(
                 div()

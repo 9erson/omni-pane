@@ -94,6 +94,11 @@ impl Workspace {
         let reduce_motion = drag::reduce_motion();
         let gap_slot = self.tab_gap_slot(pane.id, &pane.tabs, cx);
         let scroll = self.tab_scroll_handle(pane.id, cx);
+        // Whenever this pane's active tab changed since the last frame (click,
+        // ⌃N jump, ⌘⇧T, palette, preview replacement, session restore), scroll
+        // the strip minimally so the activated tab is fully in view.
+        self.tick_tab_strip_reveal(pane, &scroll, w, cx);
+        let probe_scroll = scroll.clone();
         let drag_border = cx.theme().drag_border;
         let drop_target = cx.theme().drop_target;
         let make_gap = |slot: usize| {
@@ -421,6 +426,9 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, w, cx| this.activate(id, w, cx)));
             tabs.push(self.tab_drag(id, pane.id, display_title, icon, pinned, dirty, tab, cx));
         }
+        // Publish this frame's tab bounds for the strip-reveal pass (the same
+        // paint-capture cells the right-click targeting rule consumes).
+        self.register_tab_frame(pane.id, tab_rect_cells.clone());
         if gap_slot == Some(pane.tabs.len()) {
             tabs.push(make_gap(pane.tabs.len()));
         }
@@ -582,7 +590,7 @@ impl Workspace {
                     .h(px(30.))
                     .bg(cx.theme().muted)
                     .overflow_hidden()
-                    .child(strip)
+                    .child(self.strip_with_viewport_probe(pane.id, probe_scroll, strip, cx))
                     .child(
                         Button::new(("new-tab", pane.id))
                             .label("+")
@@ -687,6 +695,72 @@ impl Workspace {
         } else {
             pane_el.into_any_element()
         }
+    }
+
+    /// Reveal the pane's active tab when it changed since the last frame:
+    /// scroll the strip minimally (Sublime-style) so the tab is fully in
+    /// view — no centering, no movement when it is already visible. A tab
+    /// with no painted bounds yet (fresh tab) retries once after the next
+    /// paint, then waits for the next activation.
+    fn tick_tab_strip_reveal(
+        &self,
+        pane: &Pane,
+        scroll: &gpui::ScrollHandle,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.reveal_pending(pane.id, pane.active) {
+            return;
+        }
+        if self.apply_tab_reveal(pane.id, pane.active, scroll) {
+            self.mark_revealed(pane.id, pane.active);
+            return;
+        }
+        if self.reveal_scheduled(pane.id) {
+            return;
+        }
+        self.set_reveal_scheduled(pane.id, true);
+        let pane_id = pane.id;
+        let tab = pane.active;
+        let scroll = scroll.clone();
+        let weak = cx.weak_entity();
+        w.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.set_reveal_scheduled(pane_id, false);
+                if this.apply_tab_reveal(pane_id, tab, &scroll) {
+                    this.mark_revealed(pane_id, tab);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    /// Wrap the scrollable strip in a viewport probe that records the strip's
+    /// bounds and the scroll offset at the same paint, giving the reveal pass
+    /// the geometry it needs. Paint-only; never intercepts input.
+    fn strip_with_viewport_probe(
+        &self,
+        pane: Id,
+        scroll: gpui::ScrollHandle,
+        strip: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (viewport, paint_x) = self.strip_frame_cells(pane, cx);
+        let probe = canvas(
+            move |_, _, _| {},
+            move |bounds, _, _, _| {
+                viewport.set(bounds);
+                paint_x.set(scroll.offset().x);
+            },
+        );
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(probe.absolute().inset_0())
+            .child(strip)
+            .into_any_element()
     }
 }
 

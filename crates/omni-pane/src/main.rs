@@ -75,6 +75,8 @@ mod tab_dispatch_test;
 mod tab_gesture_test;
 mod tab_menu;
 #[cfg(test)]
+mod tab_reveal_test;
+#[cfg(test)]
 mod tab_toolbar_test;
 mod tab_view;
 mod terminal;

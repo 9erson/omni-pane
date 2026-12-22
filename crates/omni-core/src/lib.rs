@@ -39,6 +39,7 @@ pub mod sheet_edit;
 pub mod store;
 pub mod tab_close_slot;
 pub mod tab_footer;
+pub mod tab_reveal;
 pub mod tab_title;
 pub mod tab_toolbar;
 pub mod transforms;
