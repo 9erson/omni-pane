@@ -39,12 +39,10 @@ pub(crate) enum CommandScope {
     Editor,
     /// JSON rewrite/validate verbs: accept JSON-sniffing scratchpads.
     JsonEditor,
-    /// File-backed JSON actions (Show JSON Tree): path-derived only.
-    JsonFile,
     /// Run Python Script: file-backed `.py` documents only (`.pyi` stubs
     /// and unsaved scratchpads excluded).
     PythonEditor,
-    MarkdownPreview,
+    Markdown,
     MarkdownSource,
     /// Explorer commands gated on explorer visibility and a current selection.
     ExplorerSelection,
@@ -640,12 +638,22 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Show JSON Tree",
         Command::ShowJsonTree,
-        CommandScope::JsonFile,
+        CommandScope::JsonEditor,
     ),
     spec(
         "Edit Markdown Source",
         Command::EditMarkdownSource,
-        CommandScope::MarkdownPreview,
+        CommandScope::Markdown,
+    ),
+    spec(
+        "Split Markdown Source and Preview",
+        Command::SplitMarkdown,
+        CommandScope::Markdown,
+    ),
+    spec(
+        "Show JSON Source",
+        Command::EditJsonSource,
+        CommandScope::JsonEditor,
     ),
     spec(
         "Preview Markdown",
@@ -965,7 +973,7 @@ pub(crate) fn scope_applies(
     tab: Option<&Tab>,
     scope: CommandScope,
     sniffed_json_language: Option<&str>,
-    pathed_json_language: Option<&str>,
+    _pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
     explorer_selection: bool,
     file_targets: &[crate::file_target::FileTarget],
@@ -986,20 +994,22 @@ pub(crate) fn scope_applies(
             let json = omni_core::languages::language_by_id("json").map(|l| l.id);
             is_editor && sniffed_json_language.is_some_and(|lang| json == Some(lang))
         }
-        CommandScope::JsonFile => {
-            let json = omni_core::languages::language_by_id("json").map(|l| l.id);
-            is_editor && pathed_json_language.is_some_and(|lang| json == Some(lang))
+        CommandScope::Markdown => {
+            (is_editor
+                && active_path.is_some_and(|p| {
+                    omni_core::viewer::markdown_format_from_extension(p).is_some()
+                }))
+                || matches!(
+                    tab,
+                    Some(Tab {
+                        resource: Resource::Media {
+                            state: MediaState::Markdown {},
+                            ..
+                        },
+                        ..
+                    })
+                )
         }
-        CommandScope::MarkdownPreview => matches!(
-            tab,
-            Some(Tab {
-                resource: Resource::Media {
-                    state: MediaState::Markdown {},
-                    ..
-                },
-                ..
-            })
-        ),
         CommandScope::MarkdownSource => {
             is_editor
                 && active_path
@@ -1506,7 +1516,7 @@ mod tests {
             &[],
             &Command::FormatJson
         ));
-        assert!(!command_applies(
+        assert!(command_applies(
             Some(&editor),
             Some("json"),
             Some("text"),

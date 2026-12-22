@@ -435,7 +435,7 @@ impl Workspace {
         let content: AnyElement = self
             .views
             .get(&pane.active)
-            .map(|view| view.render())
+            .map(|view| self.with_preview(pane.active, view.render(), cx))
             .unwrap_or_else(|| div().into_any_element());
         let content = self.with_reading(pane.active, content, cx);
         let pane_id = pane.id;
@@ -665,7 +665,11 @@ impl Workspace {
                 Resource::Editor(doc) => self.buffers.get(*doc),
                 _ => None,
             };
-            let info = view.footer_info(active_path, buffer, w, cx);
+            let info = self
+                .previews
+                .get(&pane.active)
+                .map(|p| p.footer(self.dirty(pane.active, cx)))
+                .unwrap_or_else(|| view.footer_info(active_path, buffer, w, cx));
             pane_el = pane_el.child(
                 div()
                     .h(px(22.))
@@ -915,6 +919,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
+        self.refresh_previews(cx);
         // #325: refresh the native File menu's Open With section only when
         // the resolved target file changed — the planner dedups on the
         // resolved file key, so typing or unrelated updates never rebuild
@@ -992,6 +997,9 @@ impl Render for Workspace {
                             .into_iter()
                             .filter(|(key, _)| key != "Path" && !(path.is_some() && key == "Size")),
                     );
+                    if let Some(preview) = self.previews.get(&current) {
+                        metadata.extend(preview.metadata());
+                    }
                     if let Some(files) = view.as_directory() {
                         let files = files.read(cx);
                         let (count, hidden) = files.directory_counts();
@@ -1436,7 +1444,11 @@ impl Workspace {
         cx: &App,
     ) -> Option<omni_core::tab_toolbar::TabToolbar> {
         use omni_core::tab_toolbar::{ToolbarViewKind, build_tab_toolbar};
-        if self.views.get(&tab).is_some_and(|v| v.is_large()) {
+        if self
+            .views
+            .get(&tab)
+            .is_some_and(|view| view.is_large() || view.is_error())
+        {
             return None;
         }
         let (kind, edit_mode, dirty) =
@@ -1477,14 +1489,27 @@ impl Workspace {
                             }) == Some(true);
                         return omni_core::tab_toolbar::json_editor_toolbar(
                             path.map(|p| p.as_path()),
-                            sniffs_json,
-                        );
+                            sniffs_json || self.json_split(tab),
+                        )
+                        .map(|toolbar| toolbar.json_split(self.json_split(tab)));
                     }
-                    markdown_source
-                        .then(|| (ToolbarViewKind::Markdown, true, self.dirty(tab, cx)))?
+                    markdown_source.then(|| {
+                        let dirty = self.dirty(tab, cx);
+                        (
+                            ToolbarViewKind::Markdown,
+                            dirty || !self.preview_only(tab),
+                            dirty,
+                        )
+                    })?
                 }
             };
-        let toolbar = build_tab_toolbar(kind, edit_mode, dirty);
+        let mut toolbar = build_tab_toolbar(kind, edit_mode, dirty);
+        if kind == ToolbarViewKind::Markdown {
+            toolbar = toolbar.markdown_mode(
+                self.preview_only(tab) || !edit_mode,
+                self.markdown_split(tab),
+            );
+        }
         (!toolbar.is_empty()).then_some(toolbar)
     }
 

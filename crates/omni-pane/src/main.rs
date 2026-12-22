@@ -50,6 +50,7 @@ mod inspector;
 mod inspector_dispatch_test;
 mod json_tree;
 mod large_file;
+mod live_preview;
 mod markdown;
 mod menu_bar;
 #[cfg(test)]
@@ -153,9 +154,7 @@ struct Workspace {
     overlay: Option<Overlay>,
     settings: Settings,
     pending: Option<Task<()>>,
-    /// Editor cursor parked when a tab converts to the Markdown preview,
-    /// restored when it converts back — the view rebuild resets otherwise.
-    pending_cursor: Option<(Id, gpui_component::input::Position)>,
+    previews: HashMap<Id, live_preview::Preview>,
     visible: Vec<Id>,
     drag_target: Option<(Id, Option<(bool, bool)>)>,
     drag_ui: std::cell::RefCell<drag::DragUiState>,

@@ -89,6 +89,7 @@ struct State<'a> {
     /// An event consumed early (by a sub-collector that stopped at a block
     /// boundary) and handed back to the enclosing loop.
     pending: Option<pulldown_cmark::Event<'a>>,
+    depth: usize,
     budget: usize,
     truncated: bool,
 }
@@ -102,6 +103,33 @@ impl<'a> State<'a> {
     /// Parse top-level blocks until EOF. With `until`, stop right after the
     /// container's matching End event (and include the returned blocks).
     fn parse_blocks(&mut self, until: Option<pulldown_cmark::TagEnd>) -> Vec<Block> {
+        // A long run of quote markers can exhaust the stack before the
+        // first block reaches the block counter. Discard the rest of that
+        // container iteratively and resume its parent.
+        if self.depth >= 48 {
+            self.truncated = true;
+            let mut nesting = 1;
+            while let Some(event) = self.next_event() {
+                match event {
+                    pulldown_cmark::Event::Start(_) => nesting += 1,
+                    pulldown_cmark::Event::End(_) => {
+                        nesting -= 1;
+                        if nesting == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return Vec::new();
+        }
+        self.depth += 1;
+        let result = self.parse_inner(until);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_inner(&mut self, until: Option<pulldown_cmark::TagEnd>) -> Vec<Block> {
         use pulldown_cmark::{Event, Tag, TagEnd};
         let mut blocks = Vec::new();
         while let Some(event) = self.next_event() {
@@ -430,6 +458,7 @@ pub fn parse(text: &str) -> Document {
     let mut state = State {
         events: Parser::new_ext(text, options),
         pending: None,
+        depth: 0,
         budget: 0,
         truncated: false,
     };
@@ -728,6 +757,14 @@ mod tests {
         let doc = parse(&text);
         assert!(matches!(doc.blocks[0], Block::List { .. }));
         assert!(!doc.truncated);
+    }
+
+    #[test]
+    fn excessive_quote_depth_truncates_before_recursive_render() {
+        let text = format!("{}deep\n\nAfter", "> ".repeat(512));
+        let doc = parse(&text);
+        assert!(doc.truncated);
+        assert!(matches!(doc.blocks.last(), Some(Block::Paragraph { .. })));
     }
 
     #[test]

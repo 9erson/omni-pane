@@ -53,8 +53,8 @@ fn load_tree(path: &Path) -> Result<JsonTree, String> {
     Ok(omni_core::json::tree_model(&value))
 }
 
-/// Read-only JSON structure viewer: parses the ON-DISK file (a dirty editor
-/// buffer reads as stale until saved — intended), renders it with the shared
+/// Compatibility viewer for a legacy tree snapshot whose path no longer
+/// identifies JSON. Renders the saved file with the shared
 /// tree component, refreshes when the file changes on disk, and shows the
 /// media viewers' inline error card when the on-disk text fails to parse.
 /// Expansion state is view-local and resets on every refresh (re-parse).
@@ -138,7 +138,7 @@ impl JsonTreeView {
     pub fn metadata(&self) -> Vec<(String, String)> {
         let mut rows = vec![
             ("Name".into(), name(&self.path)),
-            ("Format".into(), "JSON".into()),
+            ("Format".into(), "JSON · saved file".into()),
         ];
         if let Some(tree) = &self.tree {
             rows.push((
@@ -268,6 +268,31 @@ impl Focusable for JsonTreeView {
     }
 }
 
+fn file_menu(
+    run_cb: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
+    move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+        // #326: standardized unified external-handoff commands; every
+        // item rides the owning tab's dispatch path
+        // (activation-before-dispatch) so a background pane's menu
+        // acts on its own tab.
+        let run_reveal = run_cb.clone();
+        let run_open_with = run_cb.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
+                if let Some(run) = &run_reveal {
+                    run(crate::commands::Command::ShowInFinder, w, cx);
+                }
+            }),
+        );
+        menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+            if let Some(run) = &run_open_with {
+                run(crate::commands::Command::OpenWith, w, cx);
+            }
+        }))
+    }
+}
+
 impl Render for JsonTreeView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: gpui::AnyElement = if let Some(reason) = self.error.clone() {
@@ -281,7 +306,13 @@ impl Render for JsonTreeView {
             // real height: under an auto-height ancestor the percentage
             // collapses to zero and the tree paints nothing (same seam as the
             // sheet grid and PDF page canvas).
-            let mut column = div().w_full().flex().flex_col().flex_1().min_h_0();
+            let mut column = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child("Saved file · disk snapshot");
             if model.truncated {
                 column = column.child(
                     div()
@@ -315,29 +346,7 @@ impl Render for JsonTreeView {
                 .into_any_element()
         };
 
-        let run_cb = self.workspace_run.clone();
-        let context_menu =
-            move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
-                // #326: standardized unified external-handoff commands; every
-                // item rides the owning tab's dispatch path
-                // (activation-before-dispatch) so a background pane's menu
-                // acts on its own tab.
-                let run_reveal = run_cb.clone();
-                let run_open_with = run_cb.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                        if let Some(run) = &run_reveal {
-                            run(crate::commands::Command::ShowInFinder, w, cx);
-                        }
-                    }),
-                );
-                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                    if let Some(run) = &run_open_with {
-                        run(crate::commands::Command::OpenWith, w, cx);
-                    }
-                }))
-            };
-
+        let context_menu = file_menu(self.workspace_run.clone());
         let surface = div()
             .id("json-tree-viewer-surface")
             .key_context("JsonTreeViewer")
@@ -383,5 +392,205 @@ mod tests {
         let tree = load_tree(&path).unwrap();
         assert!(!tree.truncated);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+impl crate::Workspace {
+    pub(super) fn live_json(
+        &self,
+        tab: omni_core::Id,
+        preview: &crate::live_preview::Preview,
+        index: &Arc<omni_core::source_preview::JsonIndex>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use gpui::{ClipboardItem, uniform_list};
+        let selected = index.selected(preview.cursor);
+        let revision = preview.revision.unwrap_or_default();
+        let pointer = index.clone();
+        let weak = cx.weak_entity();
+        let model = index.clone();
+        let mut panel = div().flex().flex_col().flex_1().min_h_0();
+        let mut tools = div().flex().flex_wrap().px_2().gap_2().text_size(px(12.));
+        if preview.fresh() {
+            tools = tools.child(
+                div()
+                    .id(("copy-pointer", tab))
+                    .cursor_pointer()
+                    .text_color(cx.theme().link)
+                    .child("Copy pointer")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(pointer.pointer(selected)))
+                    }),
+            );
+            if !index.truncated {
+                let range = index.rows[selected].start..index.rows[selected].end;
+                tools = tools.child(
+                    div()
+                        .id(("copy-json", tab))
+                        .cursor_pointer()
+                        .text_color(cx.theme().link)
+                        .child("Copy value")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(Resource::Editor(doc)) =
+                                this.state.tab(tab).map(|t| &t.resource)
+                                && let Some(b) =
+                                    this.buffers.get(*doc).filter(|b| b.revision() == revision)
+                                && let Some(value) = b.text().get(range.clone())
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
+                            }
+                        })),
+                );
+            }
+        }
+        if index.is_records() {
+            tools = tools.child(
+                div()
+                    .id(("json-records", tab))
+                    .text_color(cx.theme().link)
+                    .cursor_pointer()
+                    .child(if preview.records { "Tree" } else { "Records" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.previews.get_mut(&tab) {
+                            p.records = !p.records;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        panel = panel.child(tools);
+        if index.duplicates > 0 {
+            panel = panel.child(
+                div()
+                    .px_2()
+                    .text_color(cx.theme().warning)
+                    .child("Duplicate keys · pointers may be ambiguous"),
+            );
+        }
+        if index.truncated {
+            panel = panel.child(div().px_2().child("Tree truncated · partial counts"));
+        }
+        if preview.records && index.is_records() {
+            let grid = index.records();
+            let mut table = div()
+                .id(("json-grid", tab))
+                .flex_1()
+                .min_h_0()
+                .overflow_scroll()
+                .text_size(px(12.));
+            table = table.child(div().flex().children(grid.columns.iter().map(|key| {
+                div()
+                    .w(px(144.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(key.clone())
+            })));
+            for row in grid.rows {
+                table = table.child(div().flex().children(row.into_iter().map(|item| {
+                    let cell = div().w(px(144.)).flex_shrink_0().px_2().truncate();
+                    if let Some(i) = item {
+                        let r = &index.rows[i];
+                        let byte = r.start;
+                        cell.id(("record-cell", i))
+                            .cursor_pointer()
+                            .when(i == selected, |d| d.bg(cx.theme().secondary))
+                            .child(r.value.clone())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.jump_to_source(tab, revision, byte, false, w, cx)
+                            }))
+                            .into_any_element()
+                    } else {
+                        cell.child("—").into_any_element()
+                    }
+                })));
+            }
+            panel = panel
+                .child(
+                    div()
+                        .px_2()
+                        .text_size(px(11.))
+                        .child("Up to 100 records · 20 columns"),
+                )
+                .child(table);
+        } else {
+            let visible = index.visible_rows(&preview.collapsed);
+            let collapsed = preview.collapsed.clone();
+            let list = uniform_list(("json-nodes", tab), visible.len(), move |range, _, cx| {
+                range
+                    .map(|ix| {
+                        let i = visible[ix];
+                        let row = &model.rows[i];
+                        let byte = row.start;
+                        let weak = weak.clone();
+                        let toggle = weak.clone();
+                        let container = model
+                            .rows
+                            .get(i + 1)
+                            .is_some_and(|child| child.parent == Some(i));
+                        div()
+                            .id(("json-node", i))
+                            .h(px(22.))
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .pl(px(8. + row.depth.min(12) as f32 * 12.))
+                            .truncate()
+                            .when(i == selected, |d| {
+                                d.bg(cx.theme().secondary).font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .hover(|s| s.bg(cx.theme().muted))
+                            .flex()
+                            .child(
+                                div()
+                                    .id(("json-fold", i))
+                                    .w(px(16.))
+                                    .flex_shrink_0()
+                                    .child(if !container {
+                                        ""
+                                    } else if collapsed.contains(&i) {
+                                        "▸"
+                                    } else {
+                                        "▾"
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        if !container {
+                                            return;
+                                        }
+                                        cx.stop_propagation();
+                                        let _ = toggle.update(cx, |this, cx| {
+                                            if let Some(p) = this
+                                                .previews
+                                                .get_mut(&tab)
+                                                .filter(|p| p.revision == Some(revision))
+                                            {
+                                                if !p.collapsed.remove(&i) {
+                                                    p.collapsed.insert(i);
+                                                }
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            )
+                            .child(div().min_w_0().truncate().child(row.label.clone()))
+                            .on_click(move |_, w, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.jump_to_source(tab, revision, byte, false, w, cx)
+                                });
+                            })
+                    })
+                    .collect()
+            })
+            .track_scroll(preview.tree_scroll.clone())
+            .flex_1()
+            .min_h_0();
+            panel = panel.child(list);
+        }
+        if self.path(tab).is_some() {
+            let run = crate::tab_view::command_callback(cx.weak_entity(), tab);
+            panel.context_menu(file_menu(Some(run))).into_any_element()
+        } else {
+            panel.into_any_element()
+        }
     }
 }

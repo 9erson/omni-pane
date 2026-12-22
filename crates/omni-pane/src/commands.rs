@@ -2,7 +2,6 @@
 use std::path::PathBuf;
 
 use super::{Preferences, Workspace, open_window, settings_file};
-use crate::workspace::PendingOpen;
 use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
@@ -157,6 +156,8 @@ pub(super) enum Command {
     ShowJsonTree,
     EditMarkdownSource,
     PreviewMarkdown,
+    SplitMarkdown,
+    EditJsonSource,
     /// Run the active file-backed `.py` document in a fresh terminal tab.
     RunPythonScript,
     CloseFindRoots,
@@ -1228,28 +1229,11 @@ impl Workspace {
                 #[cfg(not(target_os = "macos"))]
                 let _ = index;
             }
-            Command::EditMarkdownSource => {
-                let tab = self.state.tab(self.state.current());
-                if crate::command_registry::command_applies(tab, None, None, None, false, &[], &cmd)
-                {
-                    self.convert_markdown_tab(false, w, cx);
-                }
-            }
-            Command::PreviewMarkdown => {
-                let id = self.state.current();
-                let tab = self.state.tab(id);
-                if crate::command_registry::command_applies(
-                    tab,
-                    None,
-                    None,
-                    self.path(id).map(|p| p.as_path()),
-                    false,
-                    &[],
-                    &cmd,
-                ) {
-                    self.convert_markdown_tab(true, w, cx);
-                }
-            }
+            Command::EditMarkdownSource
+            | Command::PreviewMarkdown
+            | Command::SplitMarkdown
+            | Command::EditJsonSource
+            | Command::ShowJsonTree => self.switch_preview(cmd, w, cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
             Command::Palette | Command::FindFile | Command::Settings | Command::Shortcuts => {
                 // Preserve which Explorer surface (sidebar or directory tab)
@@ -1436,39 +1420,6 @@ impl Workspace {
                 }
                 cx.notify();
             }
-            Command::ShowJsonTree => {
-                let tab = self.state.current();
-                let Some(active) = self.state.tab(tab) else {
-                    return;
-                };
-                let doc = match active.resource {
-                    Resource::Editor(doc) => doc,
-                    _ => return,
-                };
-                if !crate::command_registry::command_applies(
-                    Some(active),
-                    None,
-                    Some(&self.editor_language(doc)),
-                    None,
-                    false,
-                    &[],
-                    &cmd,
-                ) {
-                    return;
-                }
-                // The tree always shows the ON-DISK file: a dirty buffer reads
-                // as stale until saved. Opening a .json file still classifies
-                // as an editor; only this command opens the tree.
-                let Some(path) = self.state.docs()[&doc].path.clone() else {
-                    return;
-                };
-                // An existing JSON tree tab for the same file is reactivated
-                // instead of stacked; otherwise open as a preview tab, which
-                // the next preview replaces until pinned — and which the
-                // close prompt protects when that preview holds unsaved
-                // edits.
-                self.open_json_tree_tab(path, w, cx);
-            }
             Command::Viewer(
                 viewer_command @ crate::viewer_commands::ViewerCommand::Image(
                     crate::viewer_commands::ImageViewCommand::ConvertToPng
@@ -1516,33 +1467,6 @@ impl Workspace {
                 if let Some(view) = self.views.get(&current) {
                     view.dispatch_viewer_command(viewer_command, w, cx);
                 }
-            }
-        }
-    }
-    /// Open (or reactivate) the JSON tree tab for `path`. When the model
-    /// refuses the preview replacement because the active pane's preview tab
-    /// is dirty (unsaved viewer edits), divert to the ordinary close prompt
-    /// and re-enter this path on consent.
-    pub(super) fn open_json_tree_tab(
-        &mut self,
-        path: PathBuf,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let dirty = self.active_pane_dirty_tabs(cx);
-        match self
-            .state
-            .open_json_tree(path.clone(), &|id| dirty.contains(&id))
-        {
-            Ok((id, _reactivated, replaced)) => {
-                if let Some((old_tab, verdict)) = replaced {
-                    self.apply_removed_verdict(Some(old_tab), verdict);
-                }
-                self.activate(id, w, cx);
-                cx.notify();
-            }
-            Err(doomed) => {
-                self.prompt_replace_dirty_preview(doomed, PendingOpen::JsonTree(path), w, cx);
             }
         }
     }
@@ -1667,52 +1591,6 @@ impl Workspace {
         omni_core::observability::set_level(settings.log_level);
         cx.set_global(Preferences(settings));
         cx.notify();
-    }
-    /// Convert the active tab in place between a Markdown reading preview
-    /// and the ordinary shared editor, without closing or reopening
-    /// anything. `to_preview` picks the direction; the other side must
-    /// apply (the gating functions refuse before dispatch). Tab identity,
-    /// document and buffer survive: the preview renders saved file content
-    /// while unsaved edits, drafts and undo history stay in the buffer, and
-    /// toggling back resumes the buffer exactly as it was.
-    fn convert_markdown_tab(&mut self, to_preview: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let id = self.state.current();
-        let parked = if to_preview {
-            // Capture the editor cursor keyed by DOCUMENT id before swapping,
-            // committing it only after the swap succeeds.
-            match (
-                self.state.tab(id).map(|t| &t.resource),
-                self.views.get(&id).and_then(|v| v.as_editor()),
-            ) {
-                (Some(Resource::Editor(doc)), Some(input)) => {
-                    Some((*doc, input.read(cx).cursor_position()))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if self.state.swap_markdown_tab(id, to_preview).is_none() {
-            return;
-        }
-        if to_preview {
-            self.pending_cursor = parked;
-        }
-        // The old view is stale: drop it so the tab re-materializes as the
-        // converted kind.
-        self.views.remove(&id);
-        self.changed(cx);
-        self.ensure_visible(w, cx);
-        if !to_preview
-            && let Some((doc, position)) = self.pending_cursor.take()
-            && let Some(input) = self.views.get(&id).and_then(|v| v.as_editor())
-            && matches!(self.state.tab(id).map(|t| &t.resource), Some(Resource::Editor(d)) if *d == doc)
-        {
-            let input = input.clone();
-            input.update(cx, |input, cx| {
-                input.set_cursor_position(position, w, cx);
-            });
-        }
     }
     pub(super) fn run_palette_command(
         &mut self,

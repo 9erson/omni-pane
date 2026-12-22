@@ -37,16 +37,13 @@ pub(crate) enum OpenRevealPolicy {
     Skip,
 }
 
-/// The open a refused dirty-preview replacement defers to the close prompt:
-/// the original append (with its policies), or the JSON-tree command's own
-/// entry path, re-run once consent resolves.
+/// Original open request deferred until the dirty-preview prompt resolves.
 pub(super) enum PendingOpen {
     Add {
         resource: Resource,
         focus: OpenFocusPolicy,
         reveal: OpenRevealPolicy,
     },
-    JsonTree(PathBuf),
 }
 
 /// GPUI-free classification of a file-backed closed-stack entry's current
@@ -81,7 +78,8 @@ impl Workspace {
                 .views
                 .get(&self.state.current())
                 .and_then(|v| v.as_editor())
-            && input.focus_handle(cx).is_focused(w)
+            && (input.focus_handle(cx).is_focused(w)
+                || (self.preview_only(self.state.current()) && self.focus.is_focused(w)))
         {
             cx.stop_propagation();
             self.editor_history(redo, w, cx);
@@ -129,7 +127,7 @@ impl Workspace {
             overlay: None,
             settings: cx.global::<Preferences>().0.clone(),
             pending: None,
-            pending_cursor: None,
+            previews: HashMap::new(),
             visible: vec![],
             drag_target: None,
             drag_ui: Default::default(),
@@ -353,9 +351,25 @@ impl Workspace {
             .filter(|p| !self.zen.is_on() || p.id == self.state.active())
             .map(|p| p.active)
             .collect();
+        let mut linked = Vec::new();
         for &id in &active {
             if self.views.contains_key(&id) {
                 continue;
+            }
+            // Materialize Markdown and legacy JSON tree sessions as editors.
+            // Reuse any restored draft for this path before reading the disk.
+            if let Resource::Media { path, state } = &self.state.tabs()[&id].resource {
+                let markdown = matches!(state, MediaState::Markdown {})
+                    && omni_core::viewer::markdown_format_from_extension(path).is_some();
+                let json = matches!(state, MediaState::Json {})
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+                if markdown || json {
+                    let doc = self.state.ensure_document_for_path(path.clone());
+                    self.state.set_tab_resource(id, Resource::Editor(doc));
+                    linked.push(id);
+                }
             }
             let view = match self.state.tabs()[&id].resource.clone() {
                 Resource::Editor(d) => match self.editor(id, d, w, cx) {
@@ -392,6 +406,14 @@ impl Workspace {
                 }
             };
             self.views.insert(id, view);
+        }
+        if !linked.is_empty() {
+            self.refresh_previews(cx);
+            for tab in linked {
+                if let Some(p) = self.previews.get_mut(&tab) {
+                    p.open_rendered();
+                }
+            }
         }
         let visible = if omni_core::browser_visibility::browser_visible(
             self.overlay.is_some(),
@@ -571,6 +593,7 @@ impl Workspace {
             let handle = self
                 .views
                 .get(&self.state.current())
+                .filter(|_| !self.preview_only(self.state.current()))
                 .and_then(|v| v.focus_handle(cx))
                 .unwrap_or_else(|| self.focus.clone());
             w.focus(&handle);
@@ -630,6 +653,7 @@ impl Workspace {
         if let Some(tab) = removed_tab {
             self.readings.remove(&tab);
             self.views.remove(&tab);
+            self.previews.remove(&tab);
         }
         for doc in verdict.orphaned_docs {
             self.buffers.remove(doc);
@@ -826,7 +850,7 @@ impl Workspace {
     }
 
     /// Re-run the open a refused dirty-preview replacement deferred to the
-    /// close prompt. Both shapes re-enter their guarded entry path, so a
+    /// close prompt. It re-enters its guarded entry path, so a
     /// consented close that still leaves another dirty preview prompts again
     /// instead of dropping it.
     fn run_pending_open(&mut self, pending: PendingOpen, w: &mut Window, cx: &mut Context<Self>) {
@@ -839,7 +863,6 @@ impl Workspace {
                 // A refusal only happens for preview opens; re-add as one.
                 self.add_with_policies(resource, true, focus, reveal, w, cx);
             }
-            PendingOpen::JsonTree(path) => self.open_json_tree_tab(path, w, cx),
         }
     }
 
@@ -1093,7 +1116,13 @@ impl Workspace {
         }
         // A new open of any kind — editor, media or directory — records.
         self.state.record_recent(&path);
-        let resource = if path.is_dir() {
+        let resource = if let Some(recovery) = recovery {
+            // Reopening a discarded editor draft must win over suffix and
+            // content detection, including Markdown and changed binary files.
+            let doc = self.state.create_document(path);
+            self.state.set_doc_recovery(doc, Some(recovery));
+            Resource::Editor(doc)
+        } else if path.is_dir() {
             Resource::Directory(path)
         } else if recovery.is_none() && omni_core::viewer::opens_in_pager(&path) {
             Resource::File(path)
@@ -1103,13 +1132,7 @@ impl Workspace {
                 state: MediaState::for_kind(kind),
             }
         } else {
-            // Document creation is model work; a discarded-dirty reopen
-            // seeds the document with its recovery-protected draft.
-            let doc = self.state.create_document(path.clone());
-            if recovery.is_some() {
-                self.state.set_doc_recovery(doc, recovery);
-            }
-            Resource::Editor(doc)
+            Resource::Editor(self.state.create_document(path))
         };
         let current = self.state.current();
         // The emptiness judgment (live buffer inspection) stays in the
@@ -1435,8 +1458,7 @@ impl Workspace {
     /// The JSON gate languages for `doc`: the pathed derivation, except
     /// that an untitled scratchpad whose buffer content sniffs as JSON
     /// (first non-whitespace character `{` or `[`) counts as JSON on
-    /// content alone. The second value is the pathed-only derivation for
-    /// gates that must stay file-backed (Show JSON Tree).
+    /// content alone. A linked tree keeps its source action during invalid edits.
     pub(super) fn json_gate_languages(&self, doc: Id) -> (String, String) {
         let pathed = self.editor_language(doc);
         let sniffs = self.state.docs()[&doc].path.is_none()
@@ -1444,7 +1466,9 @@ impl Workspace {
                 .buffers
                 .text(doc)
                 .is_some_and(omni_core::buffers::json_content_sniffs);
-        if sniffs {
+        if sniffs
+            || (self.state.docs()[&doc].path.is_none() && self.json_split(self.state.current()))
+        {
             ("json".to_owned(), pathed)
         } else {
             (pathed.clone(), pathed)

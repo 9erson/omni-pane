@@ -38,6 +38,7 @@ pub struct Buffer {
     saved: String,
     baseline_revision: u64,
     scratch: bool,
+    revision: u64,
     undo: Vec<String>,
     redo: Vec<String>,
 }
@@ -50,6 +51,7 @@ impl Buffer {
             saved,
             baseline_revision: 1,
             scratch,
+            revision: 0,
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -57,6 +59,9 @@ impl Buffer {
 
     pub fn metrics(&self) -> crate::tab_footer::TextMetrics {
         self.metrics
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn text(&self) -> &str {
@@ -105,6 +110,7 @@ impl Buffer {
         }
         self.undo.push(std::mem::replace(&mut self.text, text));
         self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
+        self.revision = self.revision.wrapping_add(1);
         self.redo.clear();
         true
     }
@@ -112,6 +118,7 @@ impl Buffer {
     /// Step backward one undo entry, returning the restored text if available.
     pub fn undo(&mut self) -> Option<&str> {
         let previous = self.undo.pop()?;
+        self.revision = self.revision.wrapping_add(1);
         self.redo.push(std::mem::replace(&mut self.text, previous));
         self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
         Some(&self.text)
@@ -120,6 +127,7 @@ impl Buffer {
     /// Step forward one redo entry, returning the restored text if available.
     pub fn redo(&mut self) -> Option<&str> {
         let next = self.redo.pop()?;
+        self.revision = self.revision.wrapping_add(1);
         self.undo.push(std::mem::replace(&mut self.text, next));
         self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
         Some(&self.text)
@@ -130,6 +138,7 @@ impl Buffer {
     pub fn apply_reload(&mut self, disk: &str) {
         self.baseline_revision += 1;
         self.saved = disk.to_owned();
+        self.revision = self.revision.wrapping_add(1);
         self.text = disk.to_owned();
         self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
         self.undo.clear();
@@ -286,6 +295,21 @@ mod tests {
         b.mark_saved();
         b.apply_reload("c");
         assert_eq!(b.baseline_revision(), 3);
+    }
+    #[test]
+    fn preview_revisions_advance_for_edits_undo_redo_and_reload_only() {
+        let mut buffer = Buffer::new("a".into(), "a".into(), false);
+        assert!(!buffer.apply_edit("a".into()));
+        assert_eq!(buffer.revision(), 0);
+        buffer.apply_edit("b".into());
+        buffer.mark_saved();
+        assert_eq!(buffer.revision(), 1);
+        buffer.undo();
+        assert_eq!(buffer.revision(), 2);
+        buffer.redo();
+        assert_eq!(buffer.revision(), 3);
+        buffer.apply_reload("disk");
+        assert_eq!(buffer.revision(), 4);
     }
 
     #[test]

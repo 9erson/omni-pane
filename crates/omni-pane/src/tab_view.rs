@@ -207,7 +207,7 @@ pub(super) enum TabView {
 /// viewer in a background split pane acts on that viewer's own tab, never
 /// on the previously-active pane's. Stale ids (tab closed mid-menu) no-op
 /// the activation and leave resolution to the ordinary active-tab path.
-fn command_callback(
+pub(super) fn command_callback(
     weak: gpui::WeakEntity<Workspace>,
     tab: Id,
 ) -> Arc<dyn Fn(Command, &mut Window, &mut App)> {
@@ -219,7 +219,9 @@ fn command_callback(
     })
 }
 
-fn browser_opener(weak: gpui::WeakEntity<Workspace>) -> Arc<dyn Fn(&str, &mut Window, &mut App)> {
+pub(super) fn browser_opener(
+    weak: gpui::WeakEntity<Workspace>,
+) -> Arc<dyn Fn(&str, &mut Window, &mut App)> {
     Arc::new(move |url, w, cx| {
         let _ = weak.update(cx, |this, cx| {
             this.add(Resource::Browser(url.to_owned()), false, w, cx)
@@ -993,6 +995,8 @@ impl TabView {
             ToolbarAction::Save => Command::Save,
             ToolbarAction::MarkdownPreview => Command::PreviewMarkdown,
             ToolbarAction::MarkdownEdit => Command::EditMarkdownSource,
+            ToolbarAction::MarkdownSplit => Command::SplitMarkdown,
+            ToolbarAction::JsonSource => Command::EditJsonSource,
             ToolbarAction::WordToggleEdit => {
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))
             }

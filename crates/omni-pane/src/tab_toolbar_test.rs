@@ -230,7 +230,7 @@ fn markdown_tabs_show_views_group_and_toggle_in_place(cx: &mut TestAppContext) {
     // Preview tab: Views group with Preview active, no Save button.
     let toolbar = descriptor_of(&workspace, cx).expect("markdown toolbar");
     let views = toolbar.views().expect("views group");
-    assert_eq!(views.len(), 2);
+    assert_eq!(views.len(), 3);
     assert!(views[0].active);
     assert!(toolbar.left_buttons().is_empty());
 
@@ -399,7 +399,7 @@ fn json_editor_tab_derives_json_tools_toolbar(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn json_scratchpad_sniffs_and_omits_tree(cx: &mut TestAppContext) {
+fn json_scratchpad_sniffs_and_includes_tree(cx: &mut TestAppContext) {
     // A file-backed non-JSON path never qualifies even with JSON content…
     let (_window, _path, workspace) = workspace_window(cx, "looks.json.txt", |p| {
         std::fs::write(p, "[1, 2]").unwrap();
@@ -410,7 +410,7 @@ fn json_scratchpad_sniffs_and_omits_tree(cx: &mut TestAppContext) {
     );
 
     // …while an untitled scratchpad whose buffer sniffs as JSON gets the
-    // three JSON tools without Tree.
+    // JSON tools including Tree.
     let (window, _seed, workspace) = workspace_window(cx, "seed2.txt", |p| {
         std::fs::write(p, "seed").unwrap();
     });
@@ -433,8 +433,9 @@ fn json_scratchpad_sniffs_and_omits_tree(cx: &mut TestAppContext) {
             omni_core::tab_toolbar::ToolbarAction::FormatJson,
             omni_core::tab_toolbar::ToolbarAction::MinifyJson,
             omni_core::tab_toolbar::ToolbarAction::ValidateJson,
+            omni_core::tab_toolbar::ToolbarAction::OpenJsonTree,
         ],
-        "sniffed scratchpad omits Tree"
+        "sniffed scratchpad includes Tree"
     );
 
     // Non-sniffing scratchpad content keeps the tab chrome-free.
@@ -483,39 +484,130 @@ fn json_toolbar_actions_dispatch_through_unified_runner(cx: &mut TestAppContext)
     // Validate reports on the message surface without rewriting.
     run(cx, &window, &workspace, Command::ValidateJson);
 
-    // Tree opens (and on a second dispatch reacts) the JSON Tree tab keyed
-    // on the file path.
-    run(cx, &window, &workspace, Command::ShowJsonTree);
-    let tree_kind = cx.update(|cx| {
-        let ws = workspace.read(cx);
-        ws.state.tab(ws.state.current()).unwrap().resource.clone()
-    });
-    match tree_kind {
-        omni_core::Resource::Media {
-            path: tree_path,
-            state: omni_core::MediaState::Json {},
-        } => assert_eq!(tree_path, path),
-        other => panic!("expected JSON tree tab, got {other:?}"),
+    run(cx, &window, &workspace, Command::FormatJson);
+    let id = cx.update(|cx| workspace.read(cx).state.current());
+    for _ in 0..2 {
+        run(cx, &window, &workspace, Command::ShowJsonTree);
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(id, ws.state.current());
+            assert!(ws.json_split(id));
+            assert!(ws.dirty(id, cx));
+            assert_eq!(ws.path(id), Some(&path));
+        });
     }
-    run(cx, &window, &workspace, Command::ShowJsonTree);
-    let count = cx.update(|cx| {
-        workspace
-            .read(cx)
-            .state
-            .tabs()
-            .values()
-            .filter(|t| {
-                matches!(
-                    t.resource,
-                    omni_core::Resource::Media {
-                        state: omni_core::MediaState::Json {},
-                        ..
-                    }
-                )
+    run(cx, &window, &workspace, Command::EditJsonSource);
+    assert!(!cx.update(|cx| workspace.read(cx).json_split(id)));
+}
+
+#[gpui::test]
+fn dirty_markdown_remains_an_editor_in_preview_and_split(cx: &mut TestAppContext) {
+    let (window, path, workspace) =
+        workspace_window(cx, "draft.md", |p| std::fs::write(p, "# Saved").unwrap());
+    run(cx, &window, &workspace, Command::EditMarkdownSource);
+    let (tab, doc, input) = window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let tab = ws.state.current();
+                let omni_core::Resource::Editor(doc) = ws.state.tabs()[&tab].resource else {
+                    panic!()
+                };
+                assert!(ws.rewrite_editor_buffer(doc, "# Draft".to_owned(), w, cx));
+                (tab, doc, ws.views[&tab].as_editor().unwrap().entity_id())
             })
-            .count()
+        })
+        .unwrap();
+    for (command, segment) in [
+        (Command::PreviewMarkdown, 0),
+        (Command::SplitMarkdown, 2),
+        (Command::EditMarkdownSource, 1),
+    ] {
+        run(cx, &window, &workspace, command);
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            assert!(ws.dirty(tab, cx));
+            assert_eq!(
+                ws.state.tabs()[&tab].resource,
+                omni_core::Resource::Editor(doc)
+            );
+            assert_eq!(ws.views[&tab].as_editor().unwrap().entity_id(), input);
+            assert_eq!(
+                ws.buffers.get(doc).unwrap().recovery().unwrap().0,
+                "# Draft"
+            );
+            assert!(ws.tab_toolbar_descriptor(tab, cx).unwrap().views().unwrap()[segment].active);
+        });
+    }
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.editor_history(false, w, cx))
+        })
+        .unwrap();
+    assert!(!cx.update(|cx| workspace.read(cx).dirty(tab, cx)));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Saved");
+}
+
+#[gpui::test]
+fn markdown_closed_preview_reopens_discarded_draft(cx: &mut TestAppContext) {
+    let (window, path, workspace) =
+        workspace_window(cx, "reopen.md", |p| std::fs::write(p, "# Saved").unwrap());
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let tab = ws.state.current();
+                let omni_core::Resource::Editor(doc) = ws.state.tabs()[&tab].resource else {
+                    panic!()
+                };
+                ws.rewrite_editor_buffer(doc, "# Draft".into(), w, cx);
+                assert!(ws.preview_only(tab));
+                ws.finish_close(tab, w, cx);
+                ws.reopen_closed(w, cx);
+                let reopened = ws.state.current();
+                let omni_core::Resource::Editor(doc) = ws.state.tabs()[&reopened].resource else {
+                    panic!()
+                };
+                assert!(ws.dirty(reopened, cx));
+                assert_eq!(ws.buffers.text(doc), Some("# Draft"));
+                assert_eq!(ws.path(reopened), Some(&path));
+            })
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn invalid_json_keeps_the_last_good_tree_and_disables_navigation(cx: &mut TestAppContext) {
+    let (window, _, workspace) =
+        workspace_window(cx, "stale.json", |p| std::fs::write(p, "[1]").unwrap());
+    run(cx, &window, &workspace, Command::ShowJsonTree);
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    let tab = window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let tab = ws.state.current();
+                assert!(ws.previews[&tab].fresh());
+                let omni_core::Resource::Editor(doc) = ws.state.tabs()[&tab].resource else {
+                    panic!()
+                };
+                ws.rewrite_editor_buffer(doc, "[".into(), w, cx);
+                ws.refresh_previews(cx);
+                tab
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let p = &ws.previews[&tab];
+        assert!(!p.fresh());
+        assert!(p.error.is_some());
+        assert!(p.model.is_some());
+        assert!(ws.dirty(tab, cx));
     });
-    assert_eq!(count, 1, "ShowJsonTree reactivates instead of duplicating");
 }
 
 #[gpui::test]

@@ -25,6 +25,8 @@ pub enum ToolbarAction {
     MarkdownPreview,
     /// Edit Markdown source in place (same tab/buffer identity).
     MarkdownEdit,
+    MarkdownSplit,
+    JsonSource,
     /// Toggle Word document preview/edit.
     WordToggleEdit,
     /// Toggle spreadsheet view/edit.
@@ -39,7 +41,7 @@ pub enum ToolbarAction {
     MinifyJson,
     /// Parse-check the active JSON document and report the outcome.
     ValidateJson,
-    /// Open (or reactivate) the JSON Tree tab for the active `.json` file.
+    /// Show the live tree beside the active JSON editor.
     OpenJsonTree,
 }
 
@@ -97,6 +99,37 @@ impl Default for TabToolbar {
 }
 
 impl TabToolbar {
+    pub fn markdown_mode(mut self, preview: bool, split: bool) -> Self {
+        if let Some(views) = self
+            .views
+            .as_mut()
+            .filter(|v| v.len() == 3 && v[2].action == ToolbarAction::MarkdownSplit)
+        {
+            views[0].active = preview;
+            views[1].active = !preview && !split;
+            views[2].active = split;
+        }
+        self
+    }
+
+    pub fn json_split(mut self, split: bool) -> Self {
+        if split
+            && let Some(button) = self
+                .left
+                .last_mut()
+                .filter(|b| b.action == ToolbarAction::OpenJsonTree)
+        {
+            *button = ToolbarButton {
+                label: "Source",
+                icon: ToolbarIcon::FileText,
+                action: ToolbarAction::JsonSource,
+                tooltip: "Show JSON source only",
+                enabled: true,
+            };
+        }
+        self
+    }
+
     pub const fn none() -> Self {
         Self {
             left: Vec::new(),
@@ -162,7 +195,7 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
     } else {
         toggle
     };
-    let views = vec![
+    let mut views = vec![
         ViewOption {
             label: view_label,
             icon: view_icon,
@@ -176,6 +209,14 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
             active: edit_mode,
         },
     ];
+    if kind == ToolbarViewKind::Markdown {
+        views.push(ViewOption {
+            label: "Split",
+            icon: ToolbarIcon::FileText,
+            action: ToolbarAction::MarkdownSplit,
+            active: false,
+        });
+    }
     let left = if edit_mode {
         vec![ToolbarButton {
             label: "Save",
@@ -220,19 +261,7 @@ pub fn python_editor_run_toolbar(path: Option<&std::path::Path>) -> Option<TabTo
     })
 }
 
-/// The JSON tools toolbar for an active JSON editor (issue #256): left
-/// aligned Format / Minify / Validate ghost tools — plus Tree for
-/// file-backed `.json` editors, which opens or reactivates the JSON Tree
-/// tab. No Views group: JSON editing stays single-view.
-///
-/// Gating, re-evaluated from the tab's *current* state on every render:
-/// a literal `.json` extension (case-insensitive) qualifies regardless of
-/// content, and a path-less untitled scratchpad qualifies when its buffer
-/// content sniffs as JSON (`omni_core::buffers::json_content_sniffs` — the
-/// caller passes that verdict as `sniffs_json`, keeping this builder
-/// GPUI-free and text-free). `sniffs_json` never upgrades a non-JSON path,
-/// and Tree is omitted for scratchpads because the tree tab is keyed on a
-/// file path.
+/// JSON tools for file-backed documents and JSON-like scratch buffers.
 pub fn json_editor_toolbar(
     path: Option<&std::path::Path>,
     sniffs_json: bool,
@@ -267,20 +296,14 @@ pub fn json_editor_toolbar(
             enabled: true,
         },
     ];
-    let left = match is_json_file {
-        true => {
-            let mut left = json_tools.to_vec();
-            left.push(ToolbarButton {
-                label: "Tree",
-                icon: ToolbarIcon::Tree,
-                action: ToolbarAction::OpenJsonTree,
-                tooltip: "Open this JSON file in the JSON Tree tab",
-                enabled: true,
-            });
-            left
-        }
-        false => json_tools.to_vec(),
-    };
+    let mut left = json_tools.to_vec();
+    left.push(ToolbarButton {
+        label: "Tree",
+        icon: ToolbarIcon::Tree,
+        action: ToolbarAction::OpenJsonTree,
+        tooltip: "Show JSON tree beside source",
+        enabled: true,
+    });
     Some(TabToolbar { left, views: None })
 }
 
@@ -294,7 +317,8 @@ mod tests {
         assert!(!toolbar.is_empty());
         assert!(toolbar.left_buttons().is_empty());
         let views = toolbar.views().expect("views group");
-        assert_eq!(views.len(), 2);
+        assert_eq!(views.len(), 3);
+        assert_eq!(views[2].action, ToolbarAction::MarkdownSplit);
         assert_eq!(views[0].label, "Preview");
         assert!(views[0].active);
         assert_eq!(views[0].action, ToolbarAction::MarkdownPreview);
@@ -429,8 +453,7 @@ mod tests {
         assert!(json_editor_toolbar(Some(std::path::Path::new("Makefile")), false).is_none());
         assert!(json_editor_toolbar(Some(std::path::Path::new("notes.jsonl")), false).is_none());
 
-        // Sniffed untitled scratchpad: Format/Minify/Validate only —
-        // Tree is omitted because there is no file for the tree tab.
+        // A scratchpad shares the same in-memory tree.
         let scratchpad = json_editor_toolbar(None, true).expect("scratchpad toolbar");
         assert!(scratchpad.views().is_none());
         assert_eq!(
@@ -443,6 +466,7 @@ mod tests {
                 ToolbarAction::FormatJson,
                 ToolbarAction::MinifyJson,
                 ToolbarAction::ValidateJson,
+                ToolbarAction::OpenJsonTree,
             ]
         );
         // A scratchpad whose content does not sniff as JSON stays

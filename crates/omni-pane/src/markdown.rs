@@ -1,6 +1,6 @@
 //! Read-only Markdown reading view: renders `omni_core::markdown`'s Block
-//! model styled from the active theme. No watch loop of its own — live
-//! re-render arrives later over the shared FileWatch seam (#19). Raw HTML
+//! model styled from the active theme. Linked views reuse the editor
+//! watcher. Legacy disk viewers use the shared FileWatch seam. Raw HTML
 //! and image syntax contribute nothing; the model already dropped them.
 //! Link activation opens an in-app browser tab through the same open-url
 //! seam the Word viewer uses; Wry isolation is unchanged.
@@ -140,7 +140,7 @@ impl MarkdownView {
     fn render_run(
         run: &omni_core::markdown::Run,
         ids: &mut usize,
-        view: &gpui::Entity<MarkdownView>,
+        view: &Arc<dyn Fn(&str, &mut Window, &mut App)>,
         cx: &gpui::App,
     ) -> gpui::AnyElement {
         let foreground = cx.theme().foreground;
@@ -178,16 +178,15 @@ impl MarkdownView {
                 *ids += 1;
                 let id = *ids;
                 let target = target.clone();
-                let weak = view.downgrade();
+                let open = view.clone();
                 div()
                     .id(("markdown-link", id))
                     .underline()
                     .text_color(cx.theme().link)
                     .child(text.clone())
                     .on_click(move |_, w, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            (this.open_url)(&target, w, cx);
-                        });
+                        cx.stop_propagation();
+                        open(&target, w, cx);
                     })
                     .into_any_element()
             }
@@ -197,7 +196,7 @@ impl MarkdownView {
     fn render_runs(
         runs: &[omni_core::markdown::Run],
         ids: &mut usize,
-        view: &gpui::Entity<MarkdownView>,
+        view: &Arc<dyn Fn(&str, &mut Window, &mut App)>,
         cx: &gpui::App,
     ) -> Vec<gpui::AnyElement> {
         runs.iter()
@@ -205,11 +204,11 @@ impl MarkdownView {
             .collect()
     }
 
-    fn render_blocks(
+    pub(super) fn render_blocks(
         blocks: &[omni_core::markdown::Block],
         depth: usize,
         ids: &mut usize,
-        view: &gpui::Entity<MarkdownView>,
+        view: &Arc<dyn Fn(&str, &mut Window, &mut App)>,
         cx: &gpui::App,
     ) -> Vec<gpui::AnyElement> {
         blocks
@@ -222,7 +221,7 @@ impl MarkdownView {
         block: &omni_core::markdown::Block,
         depth: usize,
         ids: &mut usize,
-        view: &gpui::Entity<MarkdownView>,
+        view: &Arc<dyn Fn(&str, &mut Window, &mut App)>,
         cx: &gpui::App,
     ) -> gpui::AnyElement {
         match block {
@@ -382,7 +381,7 @@ impl Focusable for MarkdownView {
 impl Render for MarkdownView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let doc = self.doc.clone();
-        let view = cx.entity().clone();
+        let view = self.open_url.clone();
         let mut ids = 0usize;
         let mut children = Self::render_blocks(&doc.blocks, 0, &mut ids, &view, cx);
         if doc.truncated {
@@ -412,5 +411,155 @@ impl Render for MarkdownView {
             .bg(cx.theme().background)
             .overflow_y_scroll()
             .child(div().flex().flex_col().gap_3().p_4().children(children))
+    }
+}
+
+impl crate::Workspace {
+    pub(super) fn live_markdown(
+        &self,
+        tab: omni_core::Id,
+        preview: &crate::live_preview::Preview,
+        index: &omni_core::source_preview::MarkdownIndex,
+        doc: &omni_core::markdown::Document,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mut panel = div().flex().flex_col().flex_1().min_h_0();
+        let revision = preview.revision.unwrap_or_default();
+        let mut tools = div().flex().flex_wrap().px_2().gap_3().text_size(px(12.));
+        if !(index.headings.is_empty() && index.tasks.is_empty()) {
+            tools = tools.child(
+                div()
+                    .id(("md-outline", tab))
+                    .cursor_pointer()
+                    .text_color(cx.theme().link)
+                    .child(if preview.outline {
+                        "Hide outline"
+                    } else {
+                        "Outline & tasks"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.previews.get_mut(&tab) {
+                            p.outline = !p.outline;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if self.markdown_split(tab) {
+            tools = tools.child(
+                div()
+                    .id(("md-follow", tab))
+                    .cursor_pointer()
+                    .text_color(cx.theme().link)
+                    .child(if preview.follow {
+                        "Unlink heading"
+                    } else {
+                        "Follow heading"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.previews.get_mut(&tab) {
+                            p.follow = !p.follow;
+                            if p.follow
+                                && let Some(crate::live_preview::Model::Markdown(index, _)) =
+                                    &p.model
+                            {
+                                p.scroll.scroll_to_top_of_item(
+                                    index.current(p.cursor).map_or(0, |h| h.block),
+                                );
+                            }
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        panel = panel.child(tools);
+        if preview.outline {
+            let mut outline = div()
+                .id(("md-outline-rows", tab))
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .px_2()
+                .text_size(px(12.))
+                .bg(cx.theme().muted);
+            for h in &index.headings {
+                let (byte, block) = (h.byte, h.block);
+                outline = outline.child(
+                    div()
+                        .id(("md-heading", byte))
+                        .truncate()
+                        .cursor_pointer()
+                        .child(h.title.clone())
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if let Some(p) = this
+                                .previews
+                                .get(&tab)
+                                .filter(|p| p.fresh() && p.revision == Some(revision))
+                            {
+                                p.scroll.scroll_to_top_of_item(block);
+                                if this.markdown_split(tab) {
+                                    this.jump_to_source(tab, revision, byte, false, w, cx);
+                                }
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            for &(byte, done, ref label) in &index.tasks {
+                outline = outline.child(
+                    div()
+                        .id(("md-task", byte))
+                        .truncate()
+                        .cursor_pointer()
+                        .child(format!("{} {label}", if done { "☑" } else { "☐" }))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.jump_to_source(tab, revision, byte, true, w, cx)
+                        })),
+                );
+            }
+            panel = panel.child(outline);
+        }
+        if doc.truncated || index.truncated {
+            panel = panel.child(
+                div()
+                    .px_2()
+                    .text_color(cx.theme().warning)
+                    .child("Preview or outline truncated"),
+            );
+        }
+        let opener = crate::tab_view::browser_opener(cx.weak_entity());
+        let blocks = MarkdownView::render_blocks(&doc.blocks, 0, &mut 0, &opener, cx);
+        let mut headings = index.headings.iter().peekable();
+        let blocks = blocks.into_iter().enumerate().map(|(i, block)| {
+            let mut wrapper = div().flex_shrink_0().child(block);
+            if headings.peek().is_some_and(|h| h.block == i) {
+                let byte = headings.next().unwrap().byte;
+                if self.markdown_split(tab) {
+                    return wrapper
+                        .id(("md-jump", byte))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.jump_to_source(tab, revision, byte, false, w, cx)
+                        }))
+                        .into_any_element();
+                }
+                wrapper = wrapper.font_weight(FontWeight::SEMIBOLD);
+            }
+            wrapper.into_any_element()
+        });
+        panel
+            .child(
+                div()
+                    .id(("md-live", tab))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .p_4()
+                    .gap_3()
+                    .overflow_y_scroll()
+                    .track_scroll(&preview.scroll)
+                    .children(blocks),
+            )
+            .into_any_element()
     }
 }
