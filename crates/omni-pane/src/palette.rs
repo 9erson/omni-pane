@@ -224,16 +224,21 @@ pub fn rank_matched<T: Copy>(
 /// present follow in their existing sorted order. Deleted recents are
 /// skipped here without mutating the stored list; folder entries are
 /// valid candidates. With no Explorer roots the walked list is empty and
-/// recents still lead — the fresh-window dead end is gone.
+/// recents still lead — the fresh-window dead end is gone. Dedup is a
+/// hash set, not a pairwise scan: the walked list reaches the
+/// `max_files` cap (10,000), and a quadratic scan there costs hundreds
+/// of milliseconds on the main thread while the palette waits to paint.
 pub fn files_candidates(recents: &[PathBuf], walked: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::with_capacity(recents.len() + walked.len());
+    let mut seen: std::collections::HashSet<&PathBuf> =
+        std::collections::HashSet::with_capacity(recents.len() + walked.len());
     for path in recents {
-        if path.exists() && !out.iter().any(|candidate| candidate == path) {
+        if path.exists() && seen.insert(path) {
             out.push(path.clone());
         }
     }
     for path in walked {
-        if !out.iter().any(|candidate| candidate == path) {
+        if seen.insert(path) {
             out.push(path.clone());
         }
     }
