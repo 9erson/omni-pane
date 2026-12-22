@@ -498,7 +498,6 @@ impl Files {
     pub(crate) fn favorites_expanded(&self) -> bool {
         self.favorites_expanded
     }
-    #[cfg(test)]
     /// The ordered favorite list (test and shell seam for #272).
     pub(crate) fn favorite_paths(&self) -> Vec<PathBuf> {
         self.favorites.paths().to_vec()
