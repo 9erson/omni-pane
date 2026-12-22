@@ -8,6 +8,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const PAGE: u64 = 64 * 1024;
@@ -64,9 +65,17 @@ pub struct LargeFile {
     error: Option<String>,
     generation: u64,
     offset: u64,
+    /// The owning tab's dispatch path: activation-before-dispatch on this
+    /// tab, so surface actions act on their own tab in background panes.
+    pub(crate) workspace_run: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
 }
 impl LargeFile {
-    pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        path: PathBuf,
+        on_command: Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
         let mut result = Self {
             path,
@@ -78,6 +87,7 @@ impl LargeFile {
             error: None,
             generation: 0,
             offset: 0,
+            workspace_run: Some(on_command),
         };
         result.load(0, window, cx);
         result
@@ -200,26 +210,20 @@ impl Render for LargeFile {
                         Button::new("open-with")
                             .small()
                             .label("Open With…")
-                            .on_click(cx.listener(|_, _, w, cx| {
-                                w.dispatch_action(
-                                    Box::new(crate::commands::Run {
-                                        command: crate::commands::Command::OpenWith,
-                                    }),
-                                    cx,
-                                );
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if let Some(run) = &this.workspace_run {
+                                    run(crate::commands::Command::OpenWith, w, cx);
+                                }
                             })),
                     )
                     .child(
                         Button::new("reveal")
                             .small()
                             .label("Show in Finder")
-                            .on_click(cx.listener(|_, _, w, cx| {
-                                w.dispatch_action(
-                                    Box::new(crate::commands::Run {
-                                        command: crate::commands::Command::ShowInFinder,
-                                    }),
-                                    cx,
-                                );
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if let Some(run) = &this.workspace_run {
+                                    run(crate::commands::Command::ShowInFinder, w, cx);
+                                }
                             })),
                     )
             })

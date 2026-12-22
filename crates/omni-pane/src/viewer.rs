@@ -558,7 +558,9 @@ pub struct ImageView {
     resize_debounce: Option<Task<()>>,
     watch: crate::file_watch::FileWatch,
     error: Option<String>,
-    workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
+    /// The owning tab's dispatch path: activation-before-dispatch on this
+    /// tab, so surface menus act on their own tab in background panes.
+    pub(crate) workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
 
 impl ImageView {
@@ -986,26 +988,20 @@ impl ImageView {
                                 Button::new("image-reveal")
                                     .small()
                                     .label("Show in Finder")
-                                    .on_click(cx.listener(|_, _, w, cx| {
-                                        w.dispatch_action(
-                                            Box::new(crate::commands::Run {
-                                                command: Command::ShowInFinder,
-                                            }),
-                                            cx,
-                                        );
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if let Some(run) = &this.workspace_run {
+                                            run(Command::ShowInFinder, w, cx);
+                                        }
                                     })),
                             )
                             .child(
                                 Button::new("image-open-with")
                                     .small()
                                     .label("Open With…")
-                                    .on_click(cx.listener(|_, _, w, cx| {
-                                        w.dispatch_action(
-                                            Box::new(crate::commands::Run {
-                                                command: Command::OpenWith,
-                                            }),
-                                            cx,
-                                        );
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if let Some(run) = &this.workspace_run {
+                                            run(Command::OpenWith, w, cx);
+                                        }
                                     })),
                             ),
                     ),
@@ -1078,27 +1074,24 @@ impl Render for ImageView {
                     );
                 }
                 // #326: external handoff standardizes on the unified
-                // `Show in Finder` / `Open With…` commands; the viewer's own
-                // path rides the workspace's active-tab resolution.
+                // `Show in Finder` / `Open With…` commands; every item rides
+                // the owning tab's dispatch path (activation-before-dispatch)
+                // so a background pane's menu acts on its own tab.
+                let run_reveal = run_cb.clone();
+                let run_open_with = run_cb.clone();
                 menu = menu
                     .separator()
                     .item(
                         PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                            w.dispatch_action(
-                                Box::new(crate::commands::Run {
-                                    command: Command::ShowInFinder,
-                                }),
-                                cx,
-                            );
+                            if let Some(run) = &run_reveal {
+                                run(Command::ShowInFinder, w, cx);
+                            }
                         }),
                     );
                 menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                    w.dispatch_action(
-                        Box::new(crate::commands::Run {
-                            command: Command::OpenWith,
-                        }),
-                        cx,
-                    );
+                    if let Some(run) = &run_open_with {
+                        run(Command::OpenWith, w, cx);
+                    }
                 }))
             };
 
