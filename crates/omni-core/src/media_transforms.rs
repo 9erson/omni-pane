@@ -336,22 +336,67 @@ pub fn convert_image_ex(
         ImageFormat::Jpeg => image::ImageFormat::Jpeg,
         ImageFormat::WebP => image::ImageFormat::WebP,
     };
-    if target == ImageFormat::Jpeg {
-        // Flatten alpha onto white so transparent regions do not render black.
+    // 75 is the image crate's default JPEG save quality; convert keeps it.
+    write_rgba_exclusive(oriented, output, out_format, DEFAULT_JPEG_QUALITY)
+}
+
+/// JPEG quality matching the image crate's default save path, kept so the
+/// exclusive-create rewrite of the convert presets does not change output.
+const DEFAULT_JPEG_QUALITY: u8 = 75;
+
+/// Write an RGBA buffer to `output` in `out_format`, refusing to overwrite an
+/// existing output (exclusive create). JPEG flattens alpha onto white and
+/// encodes at `jpeg_quality`. Every transform write funnels through here so a
+/// raced second run fails instead of clobbering the first run's output.
+fn write_rgba_exclusive(
+    rgba: image::RgbaImage,
+    output: &Path,
+    out_format: image::ImageFormat,
+    jpeg_quality: u8,
+) -> Result<(), String> {
+    let file = open_output_exclusive(output)?;
+    if out_format == image::ImageFormat::Jpeg {
         let mut flattened = image::RgbaImage::from_pixel(
-            oriented.width(),
-            oriented.height(),
+            rgba.width(),
+            rgba.height(),
             image::Rgba([255, 255, 255, 255]),
         );
-        image::imageops::overlay(&mut flattened, &oriented, 0, 0);
-        image::DynamicImage::ImageRgba8(flattened)
-            .save_with_format(output, out_format)
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+        image::imageops::overlay(&mut flattened, &rgba, 0, 0);
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, jpeg_quality);
+        return encoder
+            .encode_image(&image::DynamicImage::ImageRgba8(flattened))
+            .map_err(|e| e.to_string());
     }
-    image::DynamicImage::ImageRgba8(oriented)
-        .save_with_format(output, out_format)
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut std::io::BufWriter::new(file), out_format)
         .map_err(|e| e.to_string())
+}
+
+/// Exclusively create `output` for writing: a raced second run fails here
+/// instead of overwriting the first run's output (the plan-time exists()
+/// check is TOCTOU-racy).
+fn open_output_exclusive(output: &Path) -> Result<std::fs::File, String> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "Refusing to overwrite an existing output: {}",
+                    output.display()
+                )
+            } else {
+                e.to_string()
+            }
+        })
+}
+
+/// Write an RGBA buffer as a PNG, refusing to overwrite an existing output
+/// (exclusive create). Shared with the PDF page exporter so every transform
+/// write is no-clobber.
+pub fn write_png_exclusive(rgba: image::RgbaImage, output: &Path) -> Result<(), String> {
+    write_rgba_exclusive(rgba, output, image::ImageFormat::Png, DEFAULT_JPEG_QUALITY)
 }
 
 /// Fixed re-encode quality of the Compress preset for JPEG output.
@@ -415,36 +460,14 @@ fn encode_raster(
     output: &Path,
     format: SourceImageFormat,
 ) -> Result<(), String> {
-    // Exclusive create: a raced second run fails here instead of overwriting
-    // the first run's output (the plan-time exists() check is TOCTOU-racy).
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)
-        .map_err(|e| e.to_string())?;
-    if format == SourceImageFormat::Jpeg {
-        let mut flattened = image::RgbaImage::from_pixel(
-            rgba.width(),
-            rgba.height(),
-            image::Rgba([255, 255, 255, 255]),
-        );
-        image::imageops::overlay(&mut flattened, &rgba, 0, 0);
-        let mut encoder =
-            image::codecs::jpeg::JpegEncoder::new_with_quality(file, COMPRESS_QUALITY);
-        return encoder
-            .encode_image(&image::DynamicImage::ImageRgba8(flattened))
-            .map_err(|e| e.to_string());
-    }
     let out_format = match format {
         SourceImageFormat::Png => image::ImageFormat::Png,
-        SourceImageFormat::Jpeg => unreachable!("handled above"),
+        SourceImageFormat::Jpeg => image::ImageFormat::Jpeg,
         SourceImageFormat::WebP => image::ImageFormat::WebP,
         SourceImageFormat::Bmp => image::ImageFormat::Bmp,
         SourceImageFormat::Tiff => image::ImageFormat::Tiff,
     };
-    image::DynamicImage::ImageRgba8(rgba)
-        .write_to(&mut std::io::BufWriter::new(file), out_format)
-        .map_err(|e| e.to_string())
+    write_rgba_exclusive(rgba, output, out_format, COMPRESS_QUALITY)
 }
 
 /// [`convert_image_ex`] with the EXIF orientation read from the source file.
@@ -1019,6 +1042,44 @@ mod tests {
         assert_eq!(planned, dir.join("cat-compressed-1.jpg"));
         // Writing straight into the occupied path fails instead of clobbering.
         assert!(compress_image(&source, &occupied).is_err());
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"stale");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn convert_image_refuses_to_overwrite_an_existing_output() {
+        let dir = temp_dir("convert-exclusive");
+        let source = dir.join("cat.jpg");
+        image::DynamicImage::new_rgb8(4, 2)
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        // Pre-create the output: the convert must fail without touching it.
+        let occupied = dir.join("cat.png");
+        std::fs::write(&occupied, b"stale").unwrap();
+        assert!(convert_image(&source, &occupied, ImageFormat::Png).is_err());
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"stale");
+        // A free path still converts.
+        let fresh = dir.join("cat-1.png");
+        convert_image(&source, &fresh, ImageFormat::Png).unwrap();
+        assert_eq!(
+            image::ImageReader::open(&fresh)
+                .unwrap()
+                .decode()
+                .unwrap()
+                .width(),
+            4
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn png_write_helper_refuses_to_overwrite_an_existing_output() {
+        let dir = temp_dir("png-exclusive");
+        let occupied = dir.join("page-1.png");
+        std::fs::write(&occupied, b"stale").unwrap();
+        let rgba = image::RgbaImage::from_pixel(3, 3, image::Rgba([1, 2, 3, 255]));
+        let err = write_png_exclusive(rgba, &occupied).unwrap_err();
+        assert!(err.contains("Refusing to overwrite"), "unexpected: {err}");
         assert_eq!(std::fs::read(&occupied).unwrap(), b"stale");
         std::fs::remove_dir_all(dir).unwrap();
     }

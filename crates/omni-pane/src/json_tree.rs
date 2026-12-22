@@ -9,7 +9,11 @@ use gpui_component::{
     tree::{TreeItem, TreeState, tree},
 };
 use omni_core::{MediaState, Resource, json::JsonTree};
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Convert a bounded [`JsonTree`] into the tree component's item hierarchy.
 /// Truncation is marked in the model itself (a `"…"` child at the cut site),
@@ -24,6 +28,26 @@ fn tree_items(tree: &JsonTree) -> Vec<TreeItem> {
         }
     }
     vec![convert(&tree.root)]
+}
+
+/// Read and parse the on-disk file into a bounded [`JsonTree`]. GPUI-free.
+/// The input is bounded by the editor's 16 MiB gate (shared via
+/// [`omni_core::store::read_text`]), so an over-cap file fails into the
+/// error card instead of ballooning RSS on the background thread.
+fn load_tree(path: &Path) -> Result<JsonTree, String> {
+    let text = omni_core::store::read_text(path).map_err(|e| {
+        format!(
+            "Could not read file: {}",
+            crate::file_watch::short_error(&e.to_string(), "unknown error")
+        )
+    })?;
+    let value = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
+        format!(
+            "Invalid JSON: {}",
+            crate::file_watch::short_error(&e.to_string(), "invalid input")
+        )
+    })?;
+    Ok(omni_core::json::tree_model(&value))
 }
 
 /// Read-only JSON structure viewer: parses the ON-DISK file (a dirty editor
@@ -117,23 +141,7 @@ impl JsonTreeView {
             // never stats on the main thread. Both outcomes carry it so a
             // deleted or replaced file settles the watcher like before.
             let stamp = crate::file_watch::Stamp::read(&path);
-            let outcome = fs::read_to_string(&path)
-                .map_err(|e| {
-                    format!(
-                        "Could not read file: {}",
-                        crate::file_watch::short_error(&e.to_string(), "unknown error")
-                    )
-                })
-                .and_then(|text| {
-                    serde_json::from_str::<serde_json::Value>(&text)
-                        .map_err(|e| {
-                            format!(
-                                "Invalid JSON: {}",
-                                crate::file_watch::short_error(&e.to_string(), "invalid input")
-                            )
-                        })
-                        .map(|value| omni_core::json::tree_model(&value))
-                });
+            let outcome = load_tree(&path);
             (outcome, stamp)
         });
 
@@ -308,5 +316,36 @@ impl Render for JsonTreeView {
             .size_full()
             .child(surface.context_menu(context_menu))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_tree_load_refuses_files_over_the_editor_cap_without_parsing() {
+        let dir = std::env::temp_dir().join(format!("omni-json-tree-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.json");
+        // One byte past the shared editor gate, filled with bytes that would
+        // fail JSON parsing: the cap must refuse the read before any parse,
+        // so the load cannot balloon RSS or panic on over-cap input.
+        let bytes = vec![b'x'; omni_core::buffers::MAX_EDITABLE_BYTES + 1];
+        std::fs::write(&path, &bytes).unwrap();
+        let err = load_tree(&path).unwrap_err();
+        assert!(err.contains("16 MiB"), "unexpected error: {err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn json_tree_load_parses_files_at_the_cap_boundary_below() {
+        let dir = std::env::temp_dir().join(format!("omni-json-tree-ok-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ok.json");
+        std::fs::write(&path, "{\"a\": [1, 2, 3]}").unwrap();
+        let tree = load_tree(&path).unwrap();
+        assert!(!tree.truncated);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
