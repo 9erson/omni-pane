@@ -1,75 +1,61 @@
-use gpui::{App, Context, Entity, FocusHandle, Focusable, Render, Window, div, prelude::*};
+use crate::file_watch::{FileWatch, Stamp, Watched};
+use gpui::{
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Render, Window,
+    div, prelude::*, px,
+};
 use gpui_component::{
-    Sizable,
+    ActiveTheme, Disableable, Sizable,
     button::Button,
     input::{Input, InputState},
 };
+use omni_core::pager::{self, Encoding, Mode, Preview, Request, Search};
 use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-const PAGE: u64 = 64 * 1024;
-
-struct Page {
-    text: String,
-    start: u64,
-    end: u64,
-    size: u64,
-}
-
-fn read_page(path: &Path, requested: u64) -> Result<Page, String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
-    let start = requested.min(size);
-    // Read a few extra bytes on each side so a UTF-8 code point is never split.
-    let base = start.saturating_sub(3);
-    file.seek(SeekFrom::Start(base))
-        .map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    file.take(PAGE + 6)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    let mut from = ((start - base) as usize).min(bytes.len());
-    while from < bytes.len() && bytes[from] & 0xc0 == 0x80 {
-        from += 1;
-    }
-    let mut to = ((start - base + PAGE) as usize).min(bytes.len());
-    while to < bytes.len() && bytes[to] & 0xc0 == 0x80 {
-        to += 1;
-    }
-    let data = &bytes[from..to.max(from)];
-    if data.contains(&0) {
-        return Err("Binary data (NUL byte detected)".into());
-    }
-    let text = std::str::from_utf8(data)
-        .map_err(|_| "Binary or invalid UTF-8 data".to_string())?
-        .to_owned();
-    Ok(Page {
-        text,
-        start: base + from as u64,
-        end: base + to as u64,
-        size,
-    })
-}
-
 pub struct LargeFile {
-    path: PathBuf,
+    watch: FileWatch,
     input: Entity<InputState>,
-    text: String,
-    start: u64,
-    end: u64,
+    location: Entity<InputState>,
+    query: Entity<InputState>,
+    request: Request,
+    last_find: Option<String>,
+    preview: Option<Preview>,
     size: u64,
-    longest: Option<usize>,
+    initial_size: Option<u64>,
     error: Option<String>,
-    generation: u64,
-    offset: u64,
-    /// The owning tab's dispatch path: activation-before-dispatch on this
-    /// tab, so surface actions act on their own tab in background panes.
+    notice: Option<String>,
+    cancel: Arc<AtomicBool>,
     pub(crate) workspace_run: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
 }
+
+impl Drop for LargeFile {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Watched for LargeFile {
+    fn watch(&self) -> &FileWatch {
+        &self.watch
+    }
+    fn watch_mut(&mut self) -> &mut FileWatch {
+        &mut self.watch
+    }
+    fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.request.tail {
+            self.load(self.request.clone(), w, cx);
+        } else {
+            self.notice = Some("File changed · refresh to load the new version".into());
+            cx.notify();
+        }
+    }
+}
+
 impl LargeFile {
     pub fn new(
         path: PathBuf,
@@ -77,98 +63,148 @@ impl LargeFile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
         let mut result = Self {
-            path,
-            input,
-            text: String::new(),
-            start: 0,
-            end: 0,
+            watch: FileWatch::for_path(path),
+            input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .multi_line(true)
+                    .soft_wrap(false)
+            }),
+            location: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Byte, start+length, #1-3")),
+            query: cx.new(|cx| InputState::new(window, cx).placeholder("Literal text")),
+            request: Request::default(),
+            last_find: None,
+            preview: None,
             size: 0,
-            longest: None,
+            initial_size: None,
             error: None,
-            generation: 0,
-            offset: 0,
+            notice: None,
+            cancel: Arc::default(),
             workspace_run: Some(on_command),
         };
-        result.load(0, window, cx);
+        result.load(Request::default(), window, cx);
+        crate::file_watch::poll_loop(window, cx);
         result
-    }
-    pub(super) fn footer_range(&self) -> String {
-        omni_core::tab_footer::TabFooterInfo::byte_range(self.start, self.end, self.size)
-    }
-
-    pub(super) fn footer_error(&self) -> Option<&str> {
-        self.error.as_deref()
     }
 
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
+        let file_type = if let Some(view) = &self.preview {
+            if view.raw.is_some() {
+                format!(
+                    "{} · {}",
+                    view.summary,
+                    if self.request.tail {
+                        "Follow"
+                    } else {
+                        "Paused"
+                    }
+                )
+            } else {
+                view.summary.clone()
+            }
+        } else {
+            self.error.clone().unwrap_or_else(|| "Loading…".into())
+        };
         omni_core::tab_footer::TabSummary::LargeFile {
             file_size: self.size,
-            file_type: self.error.clone().unwrap_or_else(|| "UTF-8 text".into()),
+            file_type,
         }
     }
 
     pub(super) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.path = path;
-        self.load(self.offset, window, cx);
+        self.watch.set_path(path);
+        self.initial_size = None;
+        self.load(self.request.clone(), window, cx);
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
-        if let Some(error) = &self.error {
-            return vec![(
-                "Read error".into(),
-                format!("Byte {} · {error}", self.offset),
-            )];
+        let mut rows = vec![
+            ("Path".into(), self.watch.path().display().to_string()),
+            ("Size".into(), format!("{} bytes", self.size)),
+            ("Access".into(), "Read-only".into()),
+        ];
+        if let Some(view) = &self.preview {
+            rows.push(("View".into(), view.summary.clone()));
+            rows.extend(view.metadata.clone());
+            if let Some(warning) = &view.warning {
+                rows.push(("Preview".into(), warning.clone()));
+            }
         }
-        let Some(longest) = self.longest else {
-            return vec![("Page".into(), "Loading".into())];
-        };
-        vec![
-            (
-                "Loaded bytes".into(),
-                format!("{}..{} of {}", self.start, self.end, self.size),
-            ),
-            (
-                "Encoding evidence".into(),
-                "Valid UTF-8 in loaded page".into(),
-            ),
-            ("Longest page line".into(), format!("{longest} characters")),
-        ]
+        if let Some(error) = &self.error {
+            rows.push(("Error".into(), error.clone()));
+        }
+        if let (Some(initial), Some(stamp)) = (self.initial_size, self.watch.observed()) {
+            if stamp.exists {
+                rows.push((
+                    "Growth".into(),
+                    format!("{:+} bytes", stamp.len as i128 - initial as i128),
+                ));
+            }
+        }
+        rows
     }
-    fn load(&mut self, offset: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.offset = offset;
-        self.generation += 1;
-        let generation = self.generation;
-        let path = self.path.clone();
+
+    fn load(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::default();
+        let cancelled = self.cancel.clone();
+        self.watch.bump();
+        let generation = self.watch.generation();
+        let path = self.watch.path().to_owned();
+        self.last_find = None;
+        self.request = req.clone();
+        // Clear the entire snapshot (including export actions and footer) before
+        // submitting the read. A failed read never inherits the previous range.
+        self.preview = None;
+        self.error = None;
+        self.notice = None;
+        self.size = 0;
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
         let work = cx.background_executor().spawn(async move {
-            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            (size, read_page(&path, offset))
+            let stamp = Stamp::read(&path);
+            let result = pager::read(&path, &req, cancelled).map_err(|e| {
+                let location = if matches!(req.mode, Mode::Sqlite(_) | Mode::Archive(_)) {
+                    "offset"
+                } else {
+                    "byte"
+                };
+                format!("At {location} {} · {e}", req.offset)
+            });
+            (stamp, result)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (size, result) = work.await;
-            let _ = weak.update_in(cx, |this, window, cx| {
-                if this.generation != generation {
+            let (stamp, result) = work.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                if !this.watch.fresh(generation) {
                     return;
                 }
-                this.size = size;
+                this.watch.observe(stamp);
+                this.size = stamp.len;
+                if stamp.exists {
+                    this.initial_size.get_or_insert(stamp.len);
+                }
                 match result {
-                    Ok(page) => {
-                        this.start = page.start;
-                        this.end = page.end;
-                        this.size = page.size;
-                        this.longest = Some(
-                            page.text
-                                .lines()
-                                .map(|line| line.chars().count())
-                                .max()
-                                .unwrap_or(0),
-                        );
-                        this.text = page.text;
-                        this.error = None;
-                        let text = this.text.clone();
+                    Ok(mut view) => {
+                        this.request.mode = view.mode.clone();
+                        if let Some(search) = this.request.search.take() {
+                            match search {
+                                Search::Find(needle) => this.last_find = Some(needle),
+                                Search::Lines(_, _) => {
+                                    this.request.length = view.raw.as_ref().map(|b| b.len() as u64)
+                                }
+                                _ => {}
+                            }
+                            this.request.offset = view.offset;
+                        } else if this.request.tail {
+                            this.request.offset = view.offset;
+                        }
+                        let text = std::mem::take(&mut view.text);
                         this.input
-                            .update(cx, |input, cx| input.set_value(text, window, cx));
+                            .update(cx, |input, cx| input.set_value(text, w, cx));
+                        this.preview = Some(view);
                     }
                     Err(error) => this.error = Some(error),
                 }
@@ -177,114 +213,416 @@ impl LargeFile {
         })
         .detach();
     }
+
+    fn export(&self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(output) = self.preview.as_ref().and_then(|p| p.outputs.get(i)) else {
+            return;
+        };
+        let data = output.data.clone();
+        let directory = self.watch.path().parent().unwrap_or(Path::new("."));
+        let answer = cx.prompt_for_new_path(directory, Some(output.filename));
+        cx.spawn_in(window, async move |weak, cx| {
+            let message = match answer.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            match pager::export_new(&path, &data) {
+                                Ok(()) => {
+                                    format!("Exported {} bytes to {}", data.len(), path.display())
+                                }
+                                Err(e) => format!("Export failed · choose a new file · {e}"),
+                            }
+                        })
+                        .await
+                }
+                Ok(Ok(None)) => return,
+                _ => "Could not open the export dialog".into(),
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.notice = Some(message);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn compare(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &self.preview else { return };
+        let Some(raw) = view.raw.clone() else { return };
+        let offset = view.offset;
+        let generation = self.watch.generation();
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = answer.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let status = cx
+                .background_executor()
+                .spawn(async move {
+                    pager::compare(&path, offset, &raw).unwrap_or_else(|e| e.to_string())
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.watch.fresh(generation) {
+                    this.notice = Some(status);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn navigate(&mut self, offset: u64, w: &mut Window, cx: &mut Context<Self>) {
+        self.load(
+            Request {
+                offset,
+                length: None,
+                search: None,
+                tail: false,
+                ..self.request.clone()
+            },
+            w,
+            cx,
+        );
+    }
 }
+
 impl Focusable for LargeFile {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.read(cx).focus_handle(cx)
     }
 }
+
+fn button(
+    label: &'static str,
+    cx: &Context<LargeFile>,
+    run: impl Fn(&mut LargeFile, &mut Window, &mut Context<LargeFile>) + 'static,
+) -> Button {
+    Button::new(label)
+        .label(label)
+        .small()
+        .on_click(cx.listener(move |this, _, w, cx| run(this, w, cx)))
+}
+
+fn bar(id: &'static str) -> impl IntoElement + ParentElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .w_full()
+        .flex_shrink_0()
+        .overflow_x_scroll()
+        .gap_1()
+        .px_1()
+}
+
 impl Render for LargeFile {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let view = self.preview.as_ref();
+        let mut nav = bar("page-controls");
+        if let Some(view) = view {
+            if matches!(view.mode, Mode::Sqlite(Some(_)) | Mode::Archive(Some(_))) {
+                nav = nav.child(button("Contents", cx, |this, w, cx| {
+                    this.load(Request::default(), w, cx)
+                }));
+            }
+            if !matches!(view.mode, Mode::Archive(Some(_))) {
+                for (label, offset) in [
+                    ("Start", Some(0)),
+                    ("Previous", view.previous),
+                    ("Next", view.next),
+                    ("End", view.last),
+                ] {
+                    if label == "End" && offset.is_none() {
+                        continue;
+                    }
+                    nav = nav.child(
+                        button(label, cx, move |this, w, cx| {
+                            if let Some(offset) = offset {
+                                this.navigate(offset, w, cx)
+                            }
+                        })
+                        .disabled(offset.is_none()),
+                    );
+                }
+            }
+            if view.raw.is_some() {
+                nav = nav.child(button(
+                    if self.request.tail { "Pause" } else { "Follow" },
+                    cx,
+                    |this, w, cx| {
+                        if this.request.tail {
+                            this.request.tail = false;
+                            cx.notify();
+                        } else {
+                            this.load(
+                                Request {
+                                    tail: true,
+                                    length: None,
+                                    ..this.request.clone()
+                                },
+                                w,
+                                cx,
+                            );
+                        }
+                    },
+                ));
+            }
+            if !matches!(view.mode, Mode::Archive(None)) {
+                nav = nav.child(button("Copy view", cx, |this, _, cx| {
+                    let text = this.input.read(cx).value().to_string();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }));
+            }
+        }
+        nav = nav
+            .child(button("Refresh", cx, |this, w, cx| {
+                this.load(this.request.clone(), w, cx)
+            }))
+            .child(button("Auto", cx, |this, w, cx| {
+                this.load(Request::default(), w, cx)
+            }))
+            .child(button("Hex", cx, |this, w, cx| {
+                let offset = if matches!(this.request.mode, Mode::Bytes(_)) {
+                    this.request.offset
+                } else {
+                    0
+                };
+                this.load(
+                    Request {
+                        mode: Mode::Bytes(Encoding::Hex),
+                        offset,
+                        ..Request::default()
+                    },
+                    w,
+                    cx,
+                );
+            }));
+        if self.preview.is_none() && self.error.is_none() {
+            nav = nav.child(button("Cancel", cx, |this, _, cx| {
+                this.cancel.store(true, Ordering::Relaxed);
+                this.watch.bump();
+                this.error = Some("Read cancelled".into());
+                cx.notify();
+            }));
+        }
+        for (label, cmd) in [
+            ("Open With…", crate::commands::Command::OpenWith),
+            ("Show in Finder", crate::commands::Command::ShowInFinder),
+        ] {
+            nav = nav.child(button(label, cx, move |this, w, cx| {
+                if let Some(run) = &this.workspace_run {
+                    run(cmd, w, cx)
+                }
+            }));
+        }
+        let mut body = div()
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("start")
-                            .small()
-                            .label("Start")
-                            .on_click(cx.listener(|this, _, w, cx| this.load(0, w, cx))),
-                    )
-                    .child(
-                        Button::new("previous")
-                            .small()
-                            .label("Previous")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.load(this.offset.saturating_sub(PAGE), w, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("next")
-                            .small()
-                            .label("Next")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.load(
-                                    this.offset
-                                        .saturating_add(PAGE)
-                                        .min(this.size.saturating_sub(1) / PAGE * PAGE),
-                                    w,
-                                    cx,
-                                )
-                            })),
-                    )
-                    .child(
-                        Button::new("end")
-                            .small()
-                            .label("End")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.load(this.size.saturating_sub(1) / PAGE * PAGE, w, cx)
-                            })),
-                    )
-                    .child(format!("{}–{} / {} bytes", self.start, self.end, self.size)),
-            )
-            .when_some(self.error.clone(), |el, error| {
-                el.child(div().child(error))
-                    .child(div().child(self.path.display().to_string()))
-                    .child(
-                        Button::new("open-with")
-                            .small()
-                            .label("Open With…")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                if let Some(run) = &this.workspace_run {
-                                    run(crate::commands::Command::OpenWith, w, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("reveal")
-                            .small()
-                            .label("Show in Finder")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                if let Some(run) = &this.workspace_run {
-                                    run(crate::commands::Command::ShowInFinder, w, cx);
-                                }
-                            })),
-                    )
-            })
-            .when(self.error.is_none(), |el| {
-                el.child(
+            .gap_1()
+            .text_size(px(13.))
+            .overflow_hidden()
+            .child(nav);
+        if let Some(Mode::Bytes(encoding)) = view.map(|v| &v.mode) {
+            let encoding = *encoding;
+            let mut controls = bar("page-mode")
+                .child(
+                    div()
+                        .w(px(174.))
+                        .flex_shrink_0()
+                        .child(Input::new(&self.location).small()),
+                )
+                .child(button("Go", cx, move |this, w, cx| {
+                    match Request::jump(&this.location.read(cx).value(), encoding) {
+                        Ok(req) => this.load(req, w, cx),
+                        Err(e) => {
+                            this.notice = Some(format!(
+                                "Use byte, start+length, #line or #first-last · {e}"
+                            ));
+                            cx.notify();
+                        }
+                    }
+                }));
+            for mode in [
+                Encoding::Utf8,
+                Encoding::Windows,
+                Encoding::Little,
+                Encoding::Big,
+            ] {
+                controls = controls.child(
+                    button(mode.label(), cx, move |this, w, cx| {
+                        this.load(
+                            Request {
+                                offset: this.request.offset,
+                                mode: Mode::Bytes(mode),
+                                ..Request::default()
+                            },
+                            w,
+                            cx,
+                        )
+                    })
+                    .disabled(encoding == mode),
+                );
+            }
+            body = body.child(controls);
+        }
+        if let Some(view) = view {
+            let mut actions = bar("page-actions");
+            if !matches!(view.mode, Mode::Archive(Some(_))) {
+                actions = actions.child(
+                    div()
+                        .w(px(140.))
+                        .flex_shrink_0()
+                        .child(Input::new(&self.query).small()),
+                );
+                if view.raw.is_some() {
+                    actions = actions.child(button("Find UTF-8", cx, |this, w, cx| {
+                        let needle = this.query.read(cx).value().to_string();
+                        let offset = if this.last_find.as_ref() == Some(&needle) {
+                            this.request.offset.saturating_add(1)
+                        } else {
+                            this.request.offset
+                        };
+                        this.load(
+                            Request {
+                                search: Some(Search::Find(needle)),
+                                offset,
+                                mode: Mode::Bytes(Encoding::Auto),
+                                ..Request::default()
+                            },
+                            w,
+                            cx,
+                        )
+                    }));
+                }
+                if view.decoded || view.raw.is_none() {
+                    actions = actions.child(button(
+                        if view.raw.is_some() {
+                            "Filter page"
+                        } else {
+                            "Filter"
+                        },
+                        cx,
+                        |this, w, cx| {
+                            let filter = this.query.read(cx).value().to_string();
+                            let offset = if matches!(this.request.mode, Mode::Bytes(_)) {
+                                this.request.offset
+                            } else {
+                                0
+                            };
+                            this.load(
+                                Request {
+                                    filter,
+                                    offset,
+                                    ..this.request.clone()
+                                },
+                                w,
+                                cx,
+                            );
+                        },
+                    ));
+                }
+            }
+            for (i, out) in view.outputs.iter().enumerate() {
+                actions = actions.child(
+                    button(out.label, cx, move |this, w, cx| this.export(i, w, cx))
+                        .tooltip(format!("Export {} bytes to a new file", out.data.len())),
+                );
+            }
+            if view.raw.is_some() {
+                for label in ["Copy hex", "Copy Base64"] {
+                    actions = actions.child(button(label, cx, move |this, _, cx| {
+                        if let Some(bytes) = this.preview.as_ref().and_then(|v| v.raw.as_ref()) {
+                            let text = if label == "Copy hex" {
+                                pager::hex(bytes)
+                            } else {
+                                pager::base64(bytes)
+                            };
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }));
+                }
+                actions =
+                    actions.child(button("Compare…", cx, |this, w, cx| this.compare(w, cx)));
+            }
+            body = body.child(actions);
+            if let Some(warning) = &view.warning {
+                body = body.child(div().px_2().truncate().child(warning.clone()));
+            }
+            if matches!(view.mode, Mode::Sqlite(None) | Mode::Archive(None)) {
+                let mut list = div()
+                    .id(("entry-list", self.watch.generation()))
+                    .w_full()
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll();
+                for (i, (label, key)) in view.choices.iter().enumerate() {
+                    let key = key.clone();
+                    let sqlite = matches!(view.mode, Mode::Sqlite(_));
+                    list = list.child(
+                        div()
+                            .id(("entry", i))
+                            .truncate()
+                            .px_2()
+                            .py_1()
+                            .child(label.clone())
+                            .when(!key.is_empty(), |row| {
+                                row.cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().muted))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        let mode = if sqlite {
+                                            Mode::Sqlite(Some(key.clone()))
+                                        } else {
+                                            Mode::Archive(Some(key.clone()))
+                                        };
+                                        this.query
+                                            .update(cx, |state, cx| state.set_value("", w, cx));
+                                        this.load(
+                                            Request {
+                                                mode,
+                                                ..Request::default()
+                                            },
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                            })
+                            .when(label.is_empty(), |row| row.child("Unnamed")),
+                    );
+                }
+                if view.choices.is_empty() {
+                    list = list.child(div().p_2().child("No matching entries"));
+                }
+                body = body.child(list);
+            }
+            if !matches!(view.mode, Mode::Archive(None)) {
+                body = body.child(
                     div()
                         .flex_1()
                         .min_h_0()
-                        .child(Input::new(&self.input).disabled(true)),
-                )
-            })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn boundary_and_binary() {
-        let path = std::env::temp_dir().join(format!("omni-large-file-{}", std::process::id()));
-        let mut data = vec![b'a'; PAGE as usize - 1];
-        data.extend_from_slice("€tail".as_bytes());
-        std::fs::write(&path, &data).unwrap();
-        let first = read_page(&path, 0).unwrap();
-        let second = read_page(&path, PAGE).unwrap();
-        assert_eq!(format!("{}{}", first.text, second.text).as_bytes(), data);
-        assert_eq!(read_page(&path, 0).unwrap().text, first.text);
-        std::fs::write(&path, [0x80, 0x80, 0xff]).unwrap();
-        assert!(read_page(&path, 0).is_err());
-        assert!(read_page(&path, PAGE).is_ok());
-        std::fs::write(&path, b"hello\0world").unwrap();
-        assert!(read_page(&path, 0).is_err());
-        std::fs::remove_file(path).unwrap();
+                        .font_family("Menlo")
+                        .child(Input::new(&self.input).h_full().disabled(true)),
+                );
+            }
+        } else {
+            body = body.child(
+                div()
+                    .p_2()
+                    .child(self.error.clone().unwrap_or_else(|| "Loading…".into())),
+            );
+        }
+        if let Some(message) = &self.notice {
+            body = body.child(div().px_2().truncate().child(message.clone()));
+        }
+        body
     }
 }

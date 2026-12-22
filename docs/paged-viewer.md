@@ -1,0 +1,22 @@
+# Read-only file viewer
+
+The paged viewer displays local snapshots. Editing the search or location fields never edits the file. **Refresh** reads the source again. **Auto** returns to the initial view, including an archive or database catalog when detected by signature. **Hex** opens the bytes even when a container is damaged. A failed read clears the previous page and export actions. Each export uses the displayed snapshot and requires a new destination.
+
+## Bytes and text
+
+- Pages are 64 KiB with adjustments for split Unicode characters. The footer reports the current range (zero-based, end exclusive) or hexadecimal offset and length. The percentage measures the end of the page. Encoding evidence applies only to the displayed page. The Inspector shows the file signature and byte-order mark.
+- **Go** accepts a byte such as `100` or `0x64`, a byte selection such as `0x64+16`, a one-based line such as `#10`, or an inclusive line range such as `#10-15`. Selections fit one page. Line jumps scan from the beginning and count LF bytes in byte-oriented text. Use byte navigation for UTF-16.
+- **Find UTF-8** scans forward for a literal byte sequence across page boundaries. Repeat for the next occurrence. **Filter page** shows matching lines on the current page, including partial lines at its edges. Clear the field and filter again to remove the filter. **Follow** tracks the last page as the file grows. **Pause** freezes that snapshot.
+- Invalid UTF-8 or NUL data in automatic byte mode opens as hex with an ASCII column and the first problem offset. Try Windows-1252, UTF-8, UTF-16LE or UTF-16BE without changing the original. A decoding warning reports replacement characters. The UTF-8 export covers the displayed page or filtered text, dropping an initial BOM on unfiltered output. **Bytes** preserves the exact unfiltered slice. Copy hex or Base64 and compare the same range in another file.
+
+## Archives
+
+Classic ZIP, ustar TAR, gzip and gzipped TAR show a filterable list. Select a regular member for a one-page preview. **Extract copy** writes that whole member to a new file you choose. No archive path becomes a destination. A JSON manifest describes all entries, including unsafe or encrypted ones. Nested archives are never opened recursively.
+
+Limits are 128 MiB on disk, 64 MiB expanded, 2,048 entries, 32 path components and 8 MiB per selected member or single gzip payload. ZIP directories are limited to 4 MiB. ZIP64, multi-volume ZIP, encrypted content, links and unsafe paths cannot be extracted. ZIP decoding supports stored and deflated data. The TAR and gzip readers stream through the archive without unpacking a directory.
+
+## SQLite
+
+The catalog pairs ordinary tables with the schema SQL. Views, shadow tables and virtual tables are excluded from data browsing. Select a table to see 50 rows per page. A literal case-sensitive filter searches across columns. The Inspector shows journal mode, columns and foreign keys. Each page uses its own read-only transaction, including committed WAL data. Refresh for changes in the WAL. Concurrent updates can shift rows between pages.
+
+Export schema SQL from the catalog or export the displayed rows as CSV or JSON Lines. JSON Lines preserves nulls and represents blobs with a Base64 object. CSV renders nulls as blank fields and prefixes formula-like text with an apostrophe. The reader limits schema size and page outputs to 2 MiB, visible columns to 128, and schema objects to 2,048. A progress callback stops long queries after roughly three seconds. No user SQL is executed.

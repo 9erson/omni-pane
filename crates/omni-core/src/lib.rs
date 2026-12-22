@@ -25,6 +25,7 @@ pub mod marquee;
 pub mod media_transforms;
 pub mod nav_gesture;
 pub mod observability;
+pub mod pager;
 pub mod pane_menu;
 pub mod path_bar;
 pub mod pdf_selection;

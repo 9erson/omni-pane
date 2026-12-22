@@ -1095,6 +1095,8 @@ impl Workspace {
         self.state.record_recent(&path);
         let resource = if path.is_dir() {
             Resource::Directory(path)
+        } else if recovery.is_none() && omni_core::viewer::opens_in_pager(&path) {
+            Resource::File(path)
         } else if let Some(kind) = omni_core::viewer::detect_kind(&path) {
             Resource::Media {
                 path,

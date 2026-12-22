@@ -735,6 +735,12 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     }
 }
 
+pub fn opens_in_pager(path: &Path) -> bool {
+    read_magic_head(path).ok().flatten().is_some_and(|head|{
+        crate::pager::is_container(&head) && !matches!(detect_kind_from_bytes(path,Some(&head)),Some(ViewerKind::Doc|ViewerKind::Sheet) if !matches!(spreadsheet_format_from_extension(path),Some("CSV"|"TSV")))
+    })
+}
+
 pub fn detect_kind(path: &Path) -> Option<ViewerKind> {
     let head = read_magic_head(path).ok()?;
     detect_kind_from_bytes(path, head.as_deref())

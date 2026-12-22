@@ -5270,10 +5270,14 @@ name = "omni-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
+ "encoding_rs",
+ "flate2",
  "image",
  "infer",
  "kamadak-exif",
+ "memchr",
  "plist",
  "pulldown-cmark",
  "roxmltree 0.21.3",
@@ -5282,6 +5286,8 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "similar",
+ "tar",
+ "tempfile",
  "toml 0.9.12+spec-1.1.0",
  "tree-sitter",
  "tree-sitter-bash",
@@ -5290,6 +5296,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "url",
+ "zip 4.2.0",
 ]
 
 [[package]]
@@ -7876,6 +7883,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

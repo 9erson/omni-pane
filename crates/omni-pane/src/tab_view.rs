@@ -719,10 +719,19 @@ impl TabView {
                 }
                 audio.footer_error()
             }
-            Self::Large(view) => {
-                let file = view.read(cx);
-                info.left = file.footer_range();
-                file.footer_error()
+            Self::Large(_) => {
+                if let TabSummary::LargeFile {
+                    file_type,
+                    file_size,
+                } = &summary
+                {
+                    info.left = file_type.clone();
+                    info.right = format!(
+                        "Read-only · {}",
+                        omni_core::tab_footer::format_bytes(*file_size)
+                    );
+                }
+                None
             }
             Self::JsonTree(view) => {
                 let tree = view.read(cx);
