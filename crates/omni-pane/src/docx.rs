@@ -1,7 +1,7 @@
 use super::name;
 use crate::docx_edit::{self, EditMode};
 use crate::file_watch::Stamp;
-use crate::viewer_commands::{DocCommand, ViewerCommand};
+use crate::viewer_commands::DocCommand;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render,
     UnderlineStyle, Window, div, hash, img, prelude::*, px, relative,
@@ -9,7 +9,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Sizable,
     button::Button,
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::{MediaState, Resource, viewer::doc_format_from_extension};
 use quick_xml::{
@@ -1475,12 +1475,11 @@ impl DocxDocument {
 pub struct DocxView {
     path: PathBuf,
     zoom: omni_core::ZoomState,
-    focus: FocusHandle,
+    pub(crate) shell: crate::viewer_shell::ViewerShell,
     doc: Option<Arc<DocxDocument>>,
     images: Vec<Arc<gpui::RenderImage>>,
     probed: bool,
     error: Option<String>,
-    watch: crate::file_watch::FileWatch,
     file_size: u64,
     editing: bool,
     editor: gpui::Entity<gpui_component::input::InputState>,
@@ -1491,9 +1490,6 @@ pub struct DocxView {
     _editor_sub: gpui::Subscription,
     save_status: Option<String>,
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
-    /// The owning tab's dispatch path: activation-before-dispatch on this
-    /// tab, so surface menus act on their own tab in background panes.
-    pub(crate) workspace_run: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
 }
 
 impl DocxView {
@@ -1526,17 +1522,16 @@ impl DocxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let (editor, _editor_sub) = Self::make_editor(window, cx);
+        let shell = crate::viewer_shell::ViewerShell::new(&path, on_command, cx);
         let mut this = Self {
             path,
             zoom,
-            focus: cx.focus_handle(),
+            shell,
             doc: None,
             images: Vec::new(),
             probed: false,
             error: None,
-            watch,
             file_size: 0,
             editing: false,
             editor,
@@ -1547,7 +1542,6 @@ impl DocxView {
             _editor_sub,
             save_status: None,
             open_url,
-            workspace_run: Some(on_command),
         };
         // Evict decoded inline-image textures from all windows on tab close.
         cx.on_release(|this, cx| {
@@ -1564,7 +1558,7 @@ impl DocxView {
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
             self.path = path;
-            self.watch.set_path(self.path.clone());
+            self.shell.watch.set_path(self.path.clone());
             self.reload(window, cx);
         }
     }
@@ -1699,7 +1693,7 @@ impl DocxView {
             return gpui::Task::ready(Err(message.into()));
         }
         let path = self.path.clone();
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         let expected = self.loaded_stamp.unwrap();
         let doc = self.doc.clone().unwrap();
         let text = self.editor.read(cx).value().to_string();
@@ -1714,12 +1708,12 @@ impl DocxView {
             weak.update(cx, |this, cx| {
                 this.saving = false;
                 let result = result.and_then(|(doc, stamp)| {
-                    if !this.watch.fresh(generation) {
+                    if !this.shell.watch.fresh(generation) {
                         return Err(
                             "Word path changed during save. Check the original and draft.".into(),
                         );
                     }
-                    this.watch.observe(stamp);
+                    this.shell.watch.observe(stamp);
                     this.loaded_stamp = Some(stamp);
                     this.file_size = stamp.len;
                     this.doc = Some(Arc::new(doc));
@@ -1838,7 +1832,7 @@ impl DocxView {
             );
             return;
         }
-        self.watch.bump();
+        self.shell.watch.bump();
         if self.edit_loaded {
             // A new editor also drops the stale undo history.
             (self.editor, self._editor_sub) = Self::make_editor(window, cx);
@@ -1849,7 +1843,7 @@ impl DocxView {
         self.loaded_stamp = None;
         self.save_status = None;
         self.file_size = 0;
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         self.probed = false;
         self.error = None;
         self.doc = None;
@@ -1873,7 +1867,7 @@ impl DocxView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.watch.fresh(generation) {
+                if !this.shell.watch.fresh(generation) {
                     if let Ok((_, images, _)) = outcome {
                         for image in images {
                             cx.drop_image(image, Some(window));
@@ -1884,7 +1878,7 @@ impl DocxView {
                 // The stamp arrives from the background probe; the reading
                 // view never stats on the main thread.
                 if let Ok((_, _, stamp)) = &outcome {
-                    this.watch.observe(*stamp);
+                    this.shell.watch.observe(*stamp);
                     this.loaded_stamp = Some(*stamp);
                     this.file_size = stamp.len;
                 }
@@ -2237,82 +2231,14 @@ impl DocxView {
         }
         table.into_any_element()
     }
-
-    fn render_error_card(&self, reason: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let card_bg = cx.theme().muted;
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .child(
-                div()
-                    .max_w(px(420.))
-                    .p_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name(&self.path)),
-                    )
-                    .child(div().text_size(px(12.)).text_color(muted).child(format!(
-                        "Format: {}",
-                        doc_format_from_extension(&self.path).unwrap_or("Doc")
-                    )))
-                    .child(div().text_color(cx.theme().danger).child(reason.to_owned()))
-                    .child(
-                        div()
-                            .mt_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("doc-retry")
-                                    .small()
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
-                            )
-                            .child(
-                                Button::new("doc-reveal")
-                                    .small()
-                                    .label("Show in Finder")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(run) = &this.workspace_run {
-                                            run(crate::commands::Command::ShowInFinder, w, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("doc-open-with")
-                                    .small()
-                                    .label("Open With…")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(run) = &this.workspace_run {
-                                            run(crate::commands::Command::OpenWith, w, cx);
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
 }
 
 impl crate::file_watch::Watched for DocxView {
     fn watch(&self) -> &crate::file_watch::FileWatch {
-        &self.watch
+        &self.shell.watch
     }
     fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
-        &mut self.watch
+        &mut self.shell.watch
     }
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.is_dirty(cx) {
@@ -2328,7 +2254,7 @@ impl crate::file_watch::Watched for DocxView {
 
 impl Focusable for DocxView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+        self.shell.focus.clone()
     }
 }
 
@@ -2344,7 +2270,19 @@ impl Render for DocxView {
                     .bordered(false)
                     .into_any_element()
             } else if let Some(reason) = self.error.clone() {
-                self.render_error_card(&reason, cx)
+                crate::viewer_shell::render_error_card(
+                    &name(&self.path),
+                    &[format!(
+                        "Format: {}",
+                        doc_format_from_extension(&self.path).unwrap_or("Doc")
+                    )],
+                    None,
+                    None,
+                    &reason,
+                    |this, w, cx| this.reload(w, cx),
+                    &self.shell,
+                    cx,
+                )
             } else if !self.probed {
                 div().size_full().into_any_element()
             } else {
@@ -2407,7 +2345,7 @@ impl Render for DocxView {
                 // CONTENT_MAX_WIDTH; percentage widths against a flex-row parent
                 // resolve indefinite and collapse text to one character per line.
                 div()
-                    .id(("docx-scroll", self.watch.generation()))
+                    .id(("docx-scroll", self.shell.watch.generation()))
                     .size_full()
                     .overflow_y_scroll()
                     .flex()
@@ -2453,61 +2391,46 @@ impl Render for DocxView {
             );
         }
         body = body.child(div().flex_1().min_h_0().child(content));
-        let run_cb = self.workspace_run.clone();
+        let run_cb = self.shell.workspace_run.clone();
         let editing = self.editing;
-        let context_menu = move |mut menu: PopupMenu,
-                                 _w: &mut Window,
-                                 _: &mut Context<PopupMenu>| {
-            for spec in crate::command_registry::PALETTE_COMMANDS {
-                let crate::commands::Command::Viewer(ViewerCommand::Doc(cmd)) = spec.command else {
-                    continue;
-                };
-                let label = match cmd {
-                    DocCommand::ToggleEdit if editing => "Preview Document",
-                    DocCommand::ToggleEdit => "Edit Document",
-                    DocCommand::Review(DocPanel::Outline) | DocCommand::Export(DocExport::Text) => {
-                        menu = menu.separator();
-                        spec.label
-                    }
-                    DocCommand::Review(_) | DocCommand::Export(_) | DocCommand::SaveEdits => {
-                        spec.label
-                    }
-                    _ => continue,
-                };
-                let run = run_cb.clone();
-                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                    if let Some(run) = &run {
-                        run(spec.command, w, cx);
-                    }
-                }));
-            }
-            // #326: standardized unified external-handoff commands; every
-            // item rides the owning tab's dispatch path
-            // (activation-before-dispatch) so a background pane's menu
-            // acts on its own tab.
-            let run_reveal = run_cb.clone();
-            let run_open_with = run_cb.clone();
-            menu = menu
-                .separator()
-                .item(
-                    PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                        if let Some(run) = &run_reveal {
-                            run(crate::commands::Command::ShowInFinder, w, cx);
-                        }
-                    }),
-                );
-            menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                if let Some(run) = &run_open_with {
-                    run(crate::commands::Command::OpenWith, w, cx);
-                }
-            }))
+        // The context menu is generated once per open from the registry
+        // rows the palette and shortcuts already show, plus the shared
+        // #326 tail (ViewerShell). The Edit/View row keeps its
+        // state-dependent label; Review and Export stay grouped.
+        let toggle_edit =
+            crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(
+                crate::viewer_commands::DocCommand::ToggleEdit,
+            ));
+        let edit_label = if editing {
+            "Preview Document".to_owned()
+        } else {
+            "Edit Document".to_owned()
+        };
+        let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+            matches!(
+                c,
+                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(_))
+            )
+        })
+        .label_for(toggle_edit, edit_label)
+        .separator_before(crate::commands::Command::Viewer(
+            crate::viewer_commands::ViewerCommand::Doc(crate::viewer_commands::DocCommand::Review(
+                crate::docx::DocPanel::Outline,
+            )),
+        ))
+        .separator_before(crate::commands::Command::Viewer(
+            crate::viewer_commands::ViewerCommand::Doc(crate::viewer_commands::DocCommand::Export(
+                crate::docx::DocExport::Text,
+            )),
+        ))
+        .build();
+        let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
+            crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
         };
 
-        let surface = div()
-            .id("docx-viewer-surface")
-            .key_context(crate::command_registry::KEY_CTX_DOC)
-            .track_focus(&self.focus)
-            .size_full()
+        let surface = self
+            .shell
+            .surface("docx-viewer-surface", crate::command_registry::KEY_CTX_DOC)
             .overflow_hidden()
             .bg(cx.theme().background)
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
@@ -3188,7 +3111,7 @@ mod tests {
         );
         let external = fs::read(&path).unwrap();
         update(cx, |v, w, cx| {
-            v.watch.observe(Stamp::read(&v.path));
+            v.shell.watch.observe(Stamp::read(&v.path));
             crate::file_watch::Watched::changed_on_disk(v, w, cx);
             v.apply_doc_command(DocCommand::SaveEdits, w, cx);
         });

@@ -128,6 +128,25 @@ impl ViewerMenuBuilder {
         self
     }
 
+    /// Insert a group separator immediately before the registry row for
+    /// `command` (the Word menu's Review/Export groups). A no-op when the
+    /// command has no row or a separator already precedes it.
+    pub(crate) fn separator_before(mut self, command: Command) -> Self {
+        for index in 0..self.entries.len() {
+            if let ViewerMenuEntry::Row(row) = &self.entries[index]
+                && row.command == command
+                && !matches!(
+                    index.checked_sub(1).and_then(|i| self.entries.get(i)),
+                    Some(ViewerMenuEntry::Separator)
+                )
+            {
+                self.entries.insert(index, ViewerMenuEntry::Separator);
+                break;
+            }
+        }
+        self
+    }
+
     /// Replace a registry row's label with a state-dependent one (the
     /// spreadsheet's Edit/View toggle). A no-op when the command has no
     /// row.
