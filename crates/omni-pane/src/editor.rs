@@ -233,7 +233,7 @@ impl Workspace {
                         let result = task.await;
                         let _ = weak.update_in(cx, |this, w, cx| match result {
                             Ok(()) => {
-                                if close && this.state.tab(tab).is_some() {
+                                if close && this.state.tab(tab).is_some() && !this.dirty(tab, cx) {
                                     this.finish_close(tab, w, cx);
                                 } else {
                                     this.changed(cx);

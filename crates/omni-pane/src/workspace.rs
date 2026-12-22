@@ -900,6 +900,10 @@ impl Workspace {
                 let result = task.await;
                 let _ = weak.update_in(cx, |this, w, cx| match result {
                     Ok(()) => {
+                        if this.state.tab(doomed).is_some() && this.dirty(doomed, cx) {
+                            this.report_toast("Newer edits kept open", cx);
+                            return;
+                        }
                         if this.state.tab(doomed).is_some() {
                             this.finish_close(doomed, w, cx);
                         }

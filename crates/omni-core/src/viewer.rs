@@ -521,6 +521,10 @@ pub fn spreadsheet_format_from_extension(path: &Path) -> Option<&'static str> {
         Some("XLSM")
     } else if ext.eq_ignore_ascii_case("xls") {
         Some("XLS")
+    } else if ext.eq_ignore_ascii_case("ods") {
+        Some("ODS")
+    } else if ext.eq_ignore_ascii_case("xlsb") {
+        Some("XLSB")
     } else if ext.eq_ignore_ascii_case("csv") {
         Some("CSV")
     } else if ext.eq_ignore_ascii_case("tsv") {
@@ -696,7 +700,18 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     };
     match infer::get(buf) {
         Some(ty) if ty.mime_type() == "application/pdf" => Some(ViewerKind::Pdf),
-        Some(ty) if is_spreadsheet_mime(ty.mime_type()) => Some(ViewerKind::Sheet),
+        Some(ty)
+            if is_spreadsheet_mime(ty.mime_type())
+                || ty.mime_type() == "application/vnd.oasis.opendocument.spreadsheet"
+                || (ty.mime_type() == "application/zip"
+                    && ext_kind == Some(ViewerKind::Sheet)
+                    && buf.len() >= 30
+                    && buf
+                        .windows(4)
+                        .any(|w| w == b"xl/_" || w == b"mime" || w == b"[Con")) =>
+        {
+            Some(ViewerKind::Sheet)
+        }
         Some(ty) if is_audio_mime(ty.mime_type()) => Some(ViewerKind::Audio),
         Some(ty) if is_doc_mime(ty.mime_type()) => Some(ViewerKind::Doc),
         Some(ty)

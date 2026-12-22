@@ -1120,7 +1120,7 @@ impl DocxView {
 
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
         let path = self.path.clone();
-        let expected = self.watch.observed();
+        let expected = self.watch.loaded();
         let text = self.editor.read(cx).value().to_string();
         let text_for_write = text.clone();
         let work = cx.background_executor().spawn(async move {

@@ -146,6 +146,8 @@ pub fn check_save_conflict(path: &Path, expected: Option<Stamp>) -> Result<(), S
 pub struct FileWatch {
     path: PathBuf,
     observed: Option<Stamp>,
+    // Poll notifications must never advance the revision used for Save.
+    loaded: Option<Stamp>,
     generation: u64,
 }
 
@@ -155,6 +157,7 @@ impl FileWatch {
         Self {
             path,
             observed: None,
+            loaded: None,
             generation: 0,
         }
     }
@@ -166,6 +169,7 @@ impl FileWatch {
         if self.path != path {
             self.path = path;
             self.observed = None;
+            self.loaded = None;
             self.generation += 1;
         }
     }
@@ -182,6 +186,7 @@ impl FileWatch {
     pub fn reset(&mut self) {
         self.path.clear();
         self.observed = None;
+        self.loaded = None;
         self.generation += 1;
     }
 
@@ -193,9 +198,14 @@ impl FileWatch {
         self.observed
     }
 
-    /// Record the stamp as seen after applying this watcher's change step.
+    pub fn loaded(&self) -> Option<Stamp> {
+        self.loaded
+    }
+
+    /// Only a completed load or save may establish a new write baseline.
     pub fn observe(&mut self, stamp: Stamp) {
         self.observed = Some(stamp);
+        self.loaded = Some(stamp);
     }
 
     pub fn generation(&self) -> u64 {
@@ -269,7 +279,7 @@ pub fn poll_loop<V: Watched + 'static>(window: &mut Window, cx: &mut Context<V>)
                             "exists": current.exists,
                         })),
                     );
-                    this.watch_mut().observe(current);
+                    this.watch_mut().observed = Some(current);
                     this.changed_on_disk(w, cx);
                 }
             }) {
@@ -310,6 +320,18 @@ mod tests {
     use crate::file_watch::{FileWatch, Stamp, check_save_conflict, short_error};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn poll_does_not_acknowledge_external_edits_for_save() {
+        let mut watch = FileWatch::for_path("draft".into());
+        watch.observe(stamp(1));
+        watch.observed = Some(stamp(2));
+        assert_eq!(watch.loaded(), Some(stamp(1)));
+        watch.observe(stamp(2));
+        assert_eq!(watch.loaded(), Some(stamp(2)));
+        watch.set_path("other".into());
+        assert_eq!(watch.loaded(), None);
+    }
 
     fn stamp(len: u64) -> Stamp {
         Stamp {

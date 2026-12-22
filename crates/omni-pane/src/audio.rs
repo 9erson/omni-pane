@@ -700,7 +700,7 @@ impl AudioView {
             return gpui::Task::ready(Err(msg));
         };
         let path = self.path.clone();
-        let expected = self.watch.observed();
+        let expected = self.watch.loaded();
         let snapshot = buf.clone();
         let work = cx.background_executor().spawn(async move {
             crate::file_watch::check_save_conflict(&path, expected)?;

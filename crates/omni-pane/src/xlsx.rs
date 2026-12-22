@@ -785,7 +785,7 @@ impl SheetView {
             return gpui::Task::ready(Ok(()));
         };
         let path = self.path.clone();
-        let expected = self.watch.observed();
+        let expected = self.watch.loaded();
         let snapshot = self.edits.clone();
         let sheet = self.sheet;
         let work_edits = self.edits.clone();
