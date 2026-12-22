@@ -297,10 +297,40 @@ fn main() {
     application.run(move |cx| {
         gpui_component::init(cx);
         Theme::sync_system_appearance(None, cx);
-        let settings = fs::read_to_string(settings_file())
-            .ok()
-            .and_then(|s| commands::parse_settings(&s).ok())
-            .unwrap_or_default();
+        // A settings failure resets to defaults; say so on stderr because
+        // this runs before the logger (and its configured sinks) exists.
+        let settings = match fs::read_to_string(settings_file()) {
+            Ok(s) => match commands::parse_settings(&s) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    omni_core::observability::warn(
+                        "omni_pane::main",
+                        "settings_load_error",
+                        format!("Cannot parse settings.toml; using defaults: {error}"),
+                        Some(serde_json::json!({
+                            "source": "parse",
+                            "error": error.to_string(),
+                        })),
+                    );
+                    Default::default()
+                }
+            },
+            // A missing settings.toml is the normal first-run shape; other
+            // read failures are worth surfacing.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(error) => {
+                omni_core::observability::warn(
+                    "omni_pane::main",
+                    "settings_load_error",
+                    format!("Cannot read settings.toml; using defaults: {error}"),
+                    Some(serde_json::json!({
+                        "source": "read",
+                        "error": error.to_string(),
+                    })),
+                );
+                Default::default()
+            }
+        };
         omni_core::observability::init(omni_core::observability::LogConfig {
             level: settings.log_level,
             log_to_file: settings.log_to_file,

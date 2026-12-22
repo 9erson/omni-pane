@@ -296,6 +296,15 @@ impl Workspace {
             self.state.set_doc_recovery(id, buffer.recovery());
         }
         if let Err(e) = cx.global::<Database>().0.save(self.id, &self.state) {
+            omni_core::observability::error(
+                "omni_pane::workspace",
+                "session_save_error",
+                format!("Failed to persist window session: {e}"),
+                Some(serde_json::json!({
+                    "window_id": self.id,
+                    "error": e.to_string(),
+                })),
+            );
             self.report_toast(format!("Recovery failed: {e}"), cx);
         }
     }

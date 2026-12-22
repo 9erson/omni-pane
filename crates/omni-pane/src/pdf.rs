@@ -366,7 +366,21 @@ fn ensure_engine() -> Result<PdfWorker, String> {
     let cwd = std::env::current_dir().ok();
     let candidates =
         candidate_pdfium_paths(env_override.as_deref(), exe_path.as_deref(), cwd.as_deref());
-    let worker = spawn_worker_from_candidates(candidates)?;
+    let worker = match spawn_worker_from_candidates(candidates.clone()) {
+        Ok(worker) => worker,
+        Err(reason) => {
+            omni_core::observability::error(
+                "omni_pane::pdf",
+                "pdfium_bind_failed",
+                format!("Cannot load the PDF engine: {reason}"),
+                Some(serde_json::json!({
+                    "candidates_tried": candidates.len(),
+                    "reason": reason,
+                })),
+            );
+            return Err(reason);
+        }
+    };
     *guard = Some(worker.clone());
     Ok(worker)
 }

@@ -1372,7 +1372,13 @@ impl Workspace {
         let Some(output) = omni_core::media_transforms::output_path(&path, preset) else {
             return;
         };
+        let op_label = match &op {
+            Op::Convert(format) => format!("convert:{format:?}"),
+            Op::Resize(scale) => format!("resize:{scale}"),
+            Op::Compress => "compress".to_owned(),
+        };
         let source = path.clone();
+        let output_path = output.clone();
         let work = cx.background_executor().spawn(async move {
             match op {
                 Op::Convert(format) => {
@@ -1389,7 +1395,19 @@ impl Workspace {
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(output) => this.report_toast(format!("Wrote {}", output.display()), cx),
-                Err(error) => this.report_toast(format!("Transform failed: {error}"), cx),
+                Err(error) => {
+                    omni_core::observability::error(
+                        "omni_pane::commands",
+                        "media_transform_failed",
+                        format!("Media transform failed: {error}"),
+                        Some(serde_json::json!({
+                            "op": op_label,
+                            "output": output_path.display().to_string(),
+                            "error": &error,
+                        })),
+                    );
+                    this.report_toast(format!("Transform failed: {error}"), cx)
+                }
             });
         })
         .detach();

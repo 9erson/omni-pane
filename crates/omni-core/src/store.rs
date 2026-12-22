@@ -108,10 +108,19 @@ impl Store {
                     query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
                 for row in rows {
                     let (id, json) = row?;
-                    if let Ok(s) = serde_json::from_str::<Session>(&json) {
-                        if s.validate().is_ok() {
+                    match parse_session_row(&json) {
+                        Ok(s) => {
                             result.insert(id, s);
                         }
+                        Err(error) => observability::warn(
+                            "omni_core::store",
+                            "session_row_skipped",
+                            format!("Skipping unparsable session row for window {id}"),
+                            Some(serde_json::json!({
+                                "window_id": id,
+                                "error": error,
+                            })),
+                        ),
                     }
                 }
                 Ok(())
@@ -141,11 +150,34 @@ impl Store {
                     {
                         continue;
                     }
-                    if let Ok(data) = fs::read(&path) {
-                        if let Ok((1, session)) = serde_json::from_slice::<(u32, Session)>(&data) {
-                            if session.validate().is_ok() {
-                                result.insert(id, session);
-                            }
+                    match read_recovery_draft(&path) {
+                        DraftOutcome::Loaded(session) => {
+                            result.insert(id, session);
+                        }
+                        DraftOutcome::Unreadable(error) => {
+                            observability::warn(
+                                "omni_core::store",
+                                "recovery_draft_unreadable",
+                                format!(
+                                    "Recovery draft could not be read; its unsaved content is not recoverable: {error}"
+                                ),
+                                Some(serde_json::json!({
+                                    "path": path.display().to_string(),
+                                    "error": error,
+                                })),
+                            );
+                        }
+                        DraftOutcome::Skipped(error) => {
+                            observability::warn(
+                                "omni_core::store",
+                                "session_row_skipped",
+                                format!("Skipping invalid recovery draft: {error}"),
+                                Some(serde_json::json!({
+                                    "window_id": id,
+                                    "path": path.display().to_string(),
+                                    "error": error,
+                                })),
+                            );
                         }
                     }
                 }
@@ -194,6 +226,46 @@ impl Store {
     }
 }
 
+/// Parse one session row straight from the database. `Err` names the parse
+/// or validation failure for the `session_row_skipped` event.
+fn parse_session_row(json: &str) -> std::result::Result<Session, String> {
+    let session: Session =
+        serde_json::from_str(json).map_err(|e| format!("malformed session JSON: {e}"))?;
+    session
+        .validate()
+        .map(|()| session)
+        .map_err(|e| e.to_string())
+}
+
+/// The result of reading one recovery-draft file from the fallback store.
+enum DraftOutcome {
+    Loaded(Session),
+    /// The file could not be interpreted as a recovery draft at all
+    /// (unreadable, malformed envelope, unknown version): its unsaved
+    /// content is unrecoverable.
+    Unreadable(String),
+    /// The draft parsed but the session inside failed validation.
+    Skipped(String),
+}
+
+fn read_recovery_draft(path: &Path) -> DraftOutcome {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(e) => return DraftOutcome::Unreadable(e.to_string()),
+    };
+    let (version, session) = match serde_json::from_slice::<(u32, Session)>(&data) {
+        Ok(parsed) => parsed,
+        Err(e) => return DraftOutcome::Unreadable(format!("malformed draft: {e}")),
+    };
+    if version != 1 {
+        return DraftOutcome::Unreadable(format!("unsupported draft version {version}"));
+    }
+    match session.validate() {
+        Ok(()) => DraftOutcome::Loaded(session),
+        Err(e) => DraftOutcome::Skipped(e.to_string()),
+    }
+}
+
 pub fn read_text(path: &Path) -> Result<String> {
     let metadata = fs::metadata(path)?;
     ensure!(metadata.is_file(), "Not a regular file");
@@ -239,4 +311,74 @@ pub fn save_text(path: &Path, expected: Option<&str>, text: &str) -> Result<()> 
     })();
     let _ = fs::remove_file(temp);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn draft_file(tag: &str, contents: &[u8]) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("omni-store-draft-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create draft dir");
+        let path = dir.join("draft.json");
+        fs::write(&path, contents).expect("write draft fixture");
+        (dir, path)
+    }
+
+    fn valid_draft_bytes() -> Vec<u8> {
+        serde_json::to_vec(&(1u32, Session::default())).expect("serialize session draft")
+    }
+
+    #[test]
+    fn corrupt_recovery_draft_is_reported_unreadable() {
+        let (dir, path) = draft_file("corrupt", b"{\"truncated\": ");
+        assert!(matches!(
+            read_recovery_draft(&path),
+            DraftOutcome::Unreadable(_)
+        ));
+
+        fs::write(&path, b"").expect("rewrite empty draft");
+        assert!(matches!(
+            read_recovery_draft(&path),
+            DraftOutcome::Unreadable(_)
+        ));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_session_in_draft_is_reported_skipped() {
+        // An envelope pointing at a missing active pane parses but fails
+        // validation, which is a skip, not an unreadable draft.
+        let mut value = json!([1, Session::default()]);
+        value[1]["active"] = json!(99_999);
+        let (dir, path) = draft_file("invalid-session", value.to_string().as_bytes());
+        assert!(matches!(
+            read_recovery_draft(&path),
+            DraftOutcome::Skipped(_)
+        ));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn valid_recovery_draft_loads() {
+        let (dir, path) = draft_file("valid", &valid_draft_bytes());
+        assert!(matches!(
+            read_recovery_draft(&path),
+            DraftOutcome::Loaded(_)
+        ));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_session_row_is_reported_skipped() {
+        assert!(parse_session_row("not json").is_err());
+        let mut value = json!(Session::default());
+        value["active"] = json!(99_999);
+        assert!(parse_session_row(&value.to_string()).is_err());
+        assert!(parse_session_row(&serde_json::to_string(&Session::default()).unwrap()).is_ok());
+    }
 }

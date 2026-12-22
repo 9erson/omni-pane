@@ -144,7 +144,7 @@ impl FileSink {
     fn write_line(&mut self, line: &str) -> std::io::Result<()> {
         let added = line.len() as u64 + 1;
         if self.written > 0 && self.written.saturating_add(added) > self.max_bytes {
-            self.rotate()?;
+            self.rotate();
         }
         self.writer.write_all(line.as_bytes())?;
         self.writer.write_all(b"\n")?;
@@ -153,19 +153,40 @@ impl FileSink {
         Ok(())
     }
 
-    fn rotate(&mut self) -> std::io::Result<()> {
+    fn rotate(&mut self) {
         let _ = self.writer.flush();
         let backup = rotated_path(&self.path);
         let _ = fs::remove_file(&backup);
-        let _ = fs::rename(&self.path, &backup);
-        let file = OpenOptions::new()
+        if fs::rename(&self.path, &backup).is_err() {
+            // Rotation failed: never truncate the active log, or the only
+            // copy of it would be destroyed. Keep appending to the existing
+            // handle past the size budget and re-arm rotation once the file
+            // grows another budget's worth (written resets to zero, and the
+            // rotation guard only fires once `written` is positive again).
+            self.written = 0;
+            let event = LogEvent::new(
+                LogLevel::Warn,
+                "observability",
+                "log_rotate_failed",
+                "Log rotation failed; keeping the active log",
+                Some(serde_json::json!({
+                    "path": self.path.display().to_string(),
+                    "backup": backup.display().to_string(),
+                })),
+            );
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "{}", format_jsonl(&event));
+            return;
+        }
+        if let Ok(file) = OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
-            .open(&self.path)?;
-        self.writer = BufWriter::new(file);
-        self.written = 0;
-        Ok(())
+            .open(&self.path)
+        {
+            self.writer = BufWriter::new(file);
+            self.written = 0;
+        }
     }
 }
 
@@ -176,14 +197,27 @@ pub struct Logger {
 
 impl Logger {
     pub fn new(config: LogConfig) -> Self {
-        let sink = if config.log_to_file {
-            config
-                .file_path
-                .clone()
-                .and_then(|p| FileSink::open(p, config.max_bytes).ok())
+        let sink_request = if config.log_to_file {
+            config.file_path.clone().map(|p| (p, config.max_bytes))
         } else {
             None
         };
+        let mut sink = None;
+        let mut open_failure = None;
+        if let Some((path, max_bytes)) = sink_request {
+            match FileSink::open(path.clone(), max_bytes) {
+                Ok(opened) => sink = Some(opened),
+                Err(error) => {
+                    // File logging is unavailable; surface that on stderr so
+                    // the loss of local logs is not silent.
+                    open_failure = Some(sink_open_failure_event(&path, &error));
+                }
+            }
+        }
+        if let Some(event) = &open_failure {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "{}", format_jsonl(event));
+        }
         Self {
             config,
             file: Mutex::new(sink),
@@ -213,6 +247,21 @@ impl Logger {
 
 static GLOBAL: OnceLock<Logger> = OnceLock::new();
 
+/// The `log_sink_open_failed` fallback event for a log file that could not
+/// be opened. Emitted to stderr because the file sink itself is dead.
+fn sink_open_failure_event(path: &Path, error: &std::io::Error) -> LogEvent {
+    LogEvent::new(
+        LogLevel::Error,
+        "observability",
+        "log_sink_open_failed",
+        "Cannot open log file; file logging disabled",
+        Some(serde_json::json!({
+            "path": path.display().to_string(),
+            "error": error.to_string(),
+        })),
+    )
+}
+
 /// Initialize the process-wide logger once. Subsequent calls are no-ops.
 pub fn init(config: LogConfig) {
     let _ = GLOBAL.set(Logger::new(config));
@@ -228,7 +277,7 @@ pub fn log(
     let ev = LogEvent::new(level, target, event, message, fields);
     if let Some(logger) = GLOBAL.get() {
         logger.emit(&ev);
-    } else if level <= LogLevel::Error {
+    } else if level <= LogLevel::Warn {
         let line = format_jsonl(&ev);
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "{line}");
@@ -322,5 +371,70 @@ mod tests {
         assert!(active_len > 0 && active_len <= 1024);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_rotation_never_destroys_the_active_log() {
+        let dir = std::env::temp_dir().join(format!("omni-obs-rotfail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let log_path = dir.join("omni-pane.jsonl");
+        // The backup destination is occupied by a directory, so the rename
+        // that rotation depends on can never succeed.
+        let backup_path = rotated_path(&log_path);
+        fs::create_dir_all(&backup_path).expect("create backup directory blocker");
+        let first = "first-line\n";
+        fs::write(&log_path, first).expect("seed active log");
+
+        let logger = Logger::new(LogConfig {
+            level: LogLevel::Info,
+            log_to_file: true,
+            log_to_stderr: false,
+            file_path: Some(log_path.clone()),
+            max_bytes: 64,
+        });
+        for i in 0..4 {
+            logger.emit(&LogEvent::new(
+                LogLevel::Info,
+                "test",
+                "tick",
+                format!("overflow-{i}"),
+                None,
+            ));
+        }
+
+        assert!(backup_path.is_dir(), "backup blocker must survive");
+        let active = fs::read_to_string(&log_path).expect("active log stays readable");
+        assert!(
+            active.contains(first.trim()),
+            "failed rotation must keep the original log content, got: {active}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sink_open_failure_produces_fallback_event() {
+        // A parent that is a regular file makes create_dir_all fail
+        // deterministically without touching a real log location.
+        let blocker = std::env::temp_dir().join(format!("omni-obs-sink-{}", std::process::id()));
+        let _ = fs::remove_file(&blocker);
+        fs::write(&blocker, b"not a directory").expect("write blocker file");
+        let log_path = blocker.join("logs").join("omni-pane.jsonl");
+
+        let error = match FileSink::open(log_path.clone(), DEFAULT_MAX_LOG_BYTES) {
+            Ok(_) => panic!("opening a log under a regular-file parent must fail"),
+            Err(error) => error,
+        };
+        let event = sink_open_failure_event(&log_path, &error);
+
+        assert_eq!(event.level, LogLevel::Error);
+        assert_eq!(event.event, "log_sink_open_failed");
+        let line = format_jsonl(&event);
+        let parsed: Value = serde_json::from_str(&line).expect("valid json line");
+        assert_eq!(parsed["fields"]["path"], log_path.display().to_string());
+        assert!(!parsed["fields"]["error"].as_str().unwrap().is_empty());
+
+        let _ = fs::remove_file(&blocker);
     }
 }
