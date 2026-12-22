@@ -1,5 +1,6 @@
 //! Shared file-watch lifecycle for the media viewers: the file stamp
-//! (modification time plus byte size) with its comparison, the roughly
+//! (modification time plus byte size plus a bounded content fingerprint)
+//! with its comparison, the roughly
 //! one-second background poll loop scheduled through the GPUI background
 //! executor, the generation counter that marks superseded background
 //! completions stale, and the set-path entry point that re-arms the
@@ -16,51 +17,112 @@ use std::time::{Duration, SystemTime};
 
 use gpui::{Context, Timer, Window};
 
-/// The file stamp: modification time plus byte size. `None` time means the
-/// file's metadata has no readable modification time; a missing file reads
-/// as a stamp with no metadata at all.
+/// The file stamp: modification time plus byte size plus a bounded content
+/// fingerprint. `None` time means the file's metadata has no readable
+/// modification time; a missing file reads as a stamp with no metadata at
+/// all.
+///
+/// The fingerprint covers the first and last 4 KiB so same-size rewrites
+/// inside the volume's mtime granularity (or with the mtime preserved by
+/// `cp -p`, `rsync --times`, `touch -r`) are still detected. It is
+/// in-memory only — never persisted — so std's `DefaultHasher` suffices.
+/// A `None` fingerprint means the content could not be read (vanished
+/// between the metadata stat and the open, permissions) or the stamp came
+/// from the legacy tuple seam; comparison then degrades to the old
+/// (mtime, size) behavior. Residual window: a same-size rewrite whose
+/// head and tail 4 KiB both match, e.g. a purely interior edit, still
+/// compares unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Stamp {
     pub modified: Option<SystemTime>,
     pub len: u64,
     /// `false` when the file does not exist or metadata is unreadable.
     pub exists: bool,
+    /// [`std::collections::hash_map::DefaultHasher`] hash of the head and,
+    /// for files larger than one window, tail 4 KiB. `None` when the
+    /// content could not be read or was not captured (legacy tuples).
+    pub fingerprint: Option<u64>,
 }
+
+/// How many bytes are fingerprinted at each end of the file.
+const FINGERPRINT_WINDOW: u64 = 4 * 1024;
 
 impl Stamp {
     /// The viewers' legacy tuple stamp, converted at the migration seam.
+    /// The legacy tuple carries no content fingerprint, so the comparison
+    /// degrades to (mtime, size) for stamps built this way.
     pub fn from_tuple(stamp: Option<(SystemTime, u64)>) -> Self {
         match stamp {
             Some((modified, len)) => Self {
                 modified: Some(modified),
                 len,
                 exists: true,
+                fingerprint: None,
             },
             None => Self::default(),
         }
     }
 
     /// Read the stamp for `path`; a missing or unreadable file yields the
-    /// not-existing stamp.
+    /// not-existing stamp. A file whose content cannot be read (vanished
+    /// after the stat, permissions) keeps its metadata but loses the
+    /// fingerprint, degrading the comparison to (mtime, size).
     pub fn read(path: &Path) -> Self {
         match std::fs::metadata(path) {
             Ok(meta) => Self {
                 modified: meta.modified().ok(),
                 len: meta.len(),
                 exists: true,
+                fingerprint: content_fingerprint(path, meta.len()),
             },
             Err(_) => Self {
                 modified: None,
                 len: 0,
                 exists: false,
+                fingerprint: None,
             },
         }
     }
 
-    /// Whether the stamp differs from `other` in either component.
+    /// Whether the stamp differs in any compared component. Fingerprints
+    /// count only when both stamps carry one; a `None` on either side
+    /// (unreadable content, legacy tuple) leaves the decision to mtime,
+    /// size and existence.
     pub fn changed_from(&self, other: &Stamp) -> bool {
-        self != other
+        self.modified != other.modified
+            || self.len != other.len
+            || self.exists != other.exists
+            || match (self.fingerprint, other.fingerprint) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            }
     }
+}
+
+/// Hash the first and — for files larger than one window — last
+/// [`FINGERPRINT_WINDOW`] bytes of `path`. Any read failure yields `None`
+/// rather than an error: the stamp simply degrades to metadata only.
+fn content_fingerprint(path: &Path, len: u64) -> Option<u64> {
+    use std::hash::Hasher;
+    use std::io::{Read, Seek, SeekFrom};
+
+    fn window(file: &mut std::fs::File, offset: u64, take: u64) -> Option<Vec<u8>> {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0_u8; take as usize];
+        file.read_exact(&mut buf).ok()?;
+        Some(buf)
+    }
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let head = window(&mut file, 0, len.min(FINGERPRINT_WINDOW))?;
+    hasher.write(&head);
+    if len > FINGERPRINT_WINDOW {
+        let tail_offset = len - FINGERPRINT_WINDOW;
+        let tail = window(&mut file, tail_offset, FINGERPRINT_WINDOW)?;
+        hasher.write(&tail);
+    }
+    Some(hasher.finish())
 }
 
 /// Verify `path`'s current disk stamp still matches `expected` before
@@ -244,6 +306,14 @@ mod tests {
             modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
             len,
             exists: true,
+            fingerprint: None,
+        }
+    }
+
+    fn stamped(len: u64, fingerprint: u64) -> Stamp {
+        Stamp {
+            fingerprint: Some(fingerprint),
+            ..stamp(len)
         }
     }
 
@@ -256,19 +326,103 @@ mod tests {
         // Mtime change alone reports changed.
         let later = Stamp {
             modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_001)),
-            len: 100,
-            exists: true,
+            ..stamp(100)
         };
         assert!(later.changed_from(&a));
         // Existence is part of the stamp: deletion reports changed.
+        assert!(Stamp::default().changed_from(&a));
+    }
+
+    #[test]
+    fn same_size_same_mtime_different_content_counts_as_changed() {
+        // Coarse-clock case: equal mtime and size, the fingerprint is the
+        // only witness to the rewrite.
+        let before = stamped(4096, 0xdead);
+        let after = stamped(4096, 0xbeef);
+        assert!(after.changed_from(&before));
+        assert!(before.changed_from(&after));
+    }
+
+    #[test]
+    fn identical_fingerprinted_stamps_compare_unchanged() {
+        let a = stamped(4096, 0x1234);
+        assert!(!a.changed_from(&stamped(4096, 0x1234)));
+        // The fingerprint compares only against another fingerprint: a
+        // stamp without one (legacy tuple, unreadable content) falls back
+        // to the (mtime, size, exists) comparison.
+        assert!(!stamped(4096, 0x1234).changed_from(&stamp(4096)));
+        assert!(!stamp(4096).changed_from(&stamped(4096, 0x1234)));
+    }
+
+    #[test]
+    fn capture_fingerprints_content_and_detects_same_size_rewrites() {
+        let dir =
+            std::env::temp_dir().join(format!("omni-stamp-fingerprint-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("sample.bin");
+
+        std::fs::write(&file, b"head....tail").unwrap();
+        let initial = Stamp::read(&file);
+        assert!(initial.exists);
         assert!(
-            Stamp {
-                modified: None,
-                len: 0,
-                exists: false
-            }
-            .changed_from(&a)
+            initial.fingerprint.is_some(),
+            "readable content fingerprints"
         );
+        // A stable file re-reads unchanged.
+        assert!(!Stamp::read(&file).changed_from(&initial));
+
+        // Same length, different bytes: must be detected whether the
+        // filesystem exposed the new mtime or its granularity swallowed it.
+        let len = initial.len;
+        std::fs::write(&file, b"head....f431").unwrap();
+        let rewritten = Stamp::read(&file);
+        assert_eq!(rewritten.len, len, "rewrite preserves the size");
+        assert!(
+            rewritten.changed_from(&initial),
+            "same-size rewrite must be detected"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_degrades_when_content_is_unreadable() {
+        // A directory stats fine but its content cannot be read as bytes:
+        // the stamp keeps its metadata and drops the fingerprint.
+        let dir = std::env::temp_dir().join(format!("omni-stamp-degrade-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = Stamp::read(&dir);
+        assert!(stamp.exists);
+        assert_eq!(
+            stamp.fingerprint, None,
+            "unreadable content degrades to None"
+        );
+
+        // None fingerprints never disagree with each other: the comparison
+        // falls back to (mtime, size, exists).
+        let unlocked = Stamp { ..stamp };
+        assert!(!stamp.changed_from(&unlocked));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A permission-denied file also degrades: metadata stays, no
+            // fingerprint. Skipped under a privileged runner, where the
+            // mode bits do not deny anything.
+            let file = dir.join("locked.txt");
+            std::fs::write(&file, "secret").unwrap();
+            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000));
+            let locked = Stamp::read(&file);
+            if locked.exists && locked.fingerprint.is_some() {
+                eprintln!("skipping permission-denied check: running privileged");
+            } else {
+                assert!(locked.exists);
+                assert_eq!(locked.fingerprint, None);
+            }
+            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
