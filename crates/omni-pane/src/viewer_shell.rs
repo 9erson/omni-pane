@@ -82,77 +82,133 @@ pub(crate) struct ViewerMenuRow {
     pub(crate) command: Command,
 }
 
+/// One slot in a generated menu: a row or a group separator.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ViewerMenuEntry {
+    Row(ViewerMenuRow),
+    Separator,
+}
+
+/// Assembles a viewer's context-menu descriptor. Rows come from the
+/// registry (`registry`) — the same rows the palette and shortcuts show —
+/// and a viewer may add its own rows (verbs with bindings but no palette
+/// row, like the PDF zoom verbs), group with [`Self::separator`], and
+/// gate any row through its filter or `row_when`. The #326 tail is
+/// appended by [`Self::build`].
+pub(crate) struct ViewerMenuBuilder {
+    entries: Vec<ViewerMenuEntry>,
+    tail: bool,
+}
+
+impl ViewerMenuBuilder {
+    /// Start from the `PALETTE_COMMANDS` rows the filter admits, in
+    /// registry order.
+    pub(crate) fn registry(filter: impl Fn(&Command) -> bool) -> Self {
+        Self {
+            entries: crate::command_registry::PALETTE_COMMANDS
+                .iter()
+                .filter(|spec| filter(&spec.command))
+                .map(|spec| {
+                    ViewerMenuEntry::Row(ViewerMenuRow {
+                        label: spec.label,
+                        command: spec.command,
+                    })
+                })
+                .collect(),
+            tail: true,
+        }
+    }
+
+    /// A viewer-supplied row for a command that has no palette row.
+    pub(crate) fn row(mut self, label: &'static str, command: Command) -> Self {
+        self.entries
+            .push(ViewerMenuEntry::Row(ViewerMenuRow { label, command }));
+        self
+    }
+
+    pub(crate) fn separator(mut self) -> Self {
+        self.entries.push(ViewerMenuEntry::Separator);
+        self
+    }
+
+    /// Append the external-handoff tail (after one separator) and return
+    /// the finished descriptor. Never doubles a separator.
+    pub(crate) fn build(mut self) -> Vec<ViewerMenuEntry> {
+        if self.tail {
+            if !matches!(self.entries.last(), Some(ViewerMenuEntry::Separator) | None) {
+                self.entries.push(ViewerMenuEntry::Separator);
+            }
+            for command in EXTERNAL_HANDOFF_TAIL {
+                self.entries.push(ViewerMenuEntry::Row(ViewerMenuRow {
+                    label: match command {
+                        Command::ShowInFinder => "Show in Finder",
+                        Command::OpenWith => "Open With…",
+                        _ => unreachable!("tail is fixed"),
+                    },
+                    command,
+                }));
+            }
+        }
+        self.entries
+    }
+}
+
 /// The #326 external-handoff rows every viewer context menu appends.
 pub(crate) const EXTERNAL_HANDOFF_TAIL: [Command; 2] = [Command::ShowInFinder, Command::OpenWith];
-
-/// The viewer's context-menu descriptor: the `PALETTE_COMMANDS` rows the
-/// filter admits, in registry order, followed by the external-handoff
-/// tail. The filter is the viewer's own sub-enum match, so the menu can
-/// never list a command that does not dispatch to this viewer.
-pub(crate) fn viewer_menu_rows(filter: impl Fn(&Command) -> bool) -> Vec<ViewerMenuRow> {
-    let mut rows: Vec<ViewerMenuRow> = crate::command_registry::PALETTE_COMMANDS
-        .iter()
-        .filter(|spec| filter(&spec.command))
-        .map(|spec| ViewerMenuRow {
-            label: spec.label,
-            command: spec.command,
-        })
-        .collect();
-    for command in EXTERNAL_HANDOFF_TAIL {
-        rows.push(ViewerMenuRow {
-            label: match command {
-                Command::ShowInFinder => "Show in Finder",
-                Command::OpenWith => "Open With…",
-                _ => unreachable!("tail is fixed"),
-            },
-            command,
-        });
-    }
-    rows
-}
 
 /// The presenter: turn the descriptor into a real popup menu, resolving
 /// shortcut hints live from the keymap and dispatching every row through
 /// the owning tab's activation-before-dispatch callback.
 pub(crate) fn fill_popup_menu(
     mut menu: PopupMenu,
-    rows: &[ViewerMenuRow],
+    entries: &[ViewerMenuEntry],
     run: &Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
     window: &mut Window,
 ) -> PopupMenu {
-    for (index, row) in rows.iter().enumerate() {
-        if rows.len() > EXTERNAL_HANDOFF_TAIL.len()
-            && index + 1 == rows.len() - EXTERNAL_HANDOFF_TAIL.len()
-        {
-            menu = menu.separator();
-        }
-        let run = run.clone();
-        let command = row.command;
-        menu = menu.item(
-            PopupMenuItem::new(crate::commands::shortcut_label(
-                row.label,
-                row.command,
-                window,
-            ))
-            .on_click(move |_, window, cx| {
-                if let Some(run) = &run {
-                    run(command, window, cx);
+    let mut pending_separator = false;
+    for entry in entries {
+        match *entry {
+            ViewerMenuEntry::Separator => pending_separator = !menu_is_empty(&menu),
+            ViewerMenuEntry::Row(row) => {
+                if pending_separator {
+                    menu = menu.separator();
+                    pending_separator = false;
                 }
-            }),
-        );
+                let run = run.clone();
+                let command = row.command;
+                menu = menu.item(
+                    PopupMenuItem::new(crate::commands::shortcut_label(
+                        row.label,
+                        row.command,
+                        window,
+                    ))
+                    .on_click(move |_, window, cx| {
+                        if let Some(run) = &run {
+                            run(command, window, cx);
+                        }
+                    }),
+                );
+            }
+        }
     }
     menu
 }
 
+fn menu_is_empty(menu: &PopupMenu) -> bool {
+    menu.is_empty()
+}
+
 /// The shared load-failure card: document name, metadata lines, the
-/// failure reason in the theme's danger color, an optional edit-status
-/// line, and the #326 Retry / Show in Finder / Open With… triple.
-/// Generic over the owning view so the retry closure stays a plain
-/// listener; the layout and button wiring are the shell's, not the
+/// failure reason in the theme's danger color, an optional viewer-built
+/// recovery element (the PDF's encrypted-password input), an optional
+/// edit-status line, and the #326 Retry / Show in Finder / Open With…
+/// triple. Generic over the owning view so the retry closure stays a
+/// plain listener; the layout and button wiring are the shell's, not the
 /// viewer's.
 pub(crate) fn render_error_card<V: 'static>(
     title: &str,
     meta_lines: &[String],
+    extra: Option<gpui::AnyElement>,
     status: Option<String>,
     reason: &str,
     retry: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
@@ -190,6 +246,7 @@ pub(crate) fn render_error_card<V: 'static>(
                         .child(line.clone())
                 }))
                 .child(div().text_color(theme.danger).child(reason.to_owned()))
+                .when_some(extra, |el, extra| el.child(extra))
                 .when_some(status, |el, status| el.child(status))
                 .child(
                     div()
@@ -264,9 +321,19 @@ mod tests {
         matches!(command, Command::Viewer(ViewerCommand::Audio(_)))
     }
 
+    fn rows_of(entries: &[ViewerMenuEntry]) -> Vec<ViewerMenuRow> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ViewerMenuEntry::Row(row) => Some(*row),
+                ViewerMenuEntry::Separator => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn rows_come_in_registry_order_with_the_tail_last() {
-        let rows = viewer_menu_rows(is_audio);
+        let rows = rows_of(&ViewerMenuBuilder::registry(is_audio).build());
         // Every registry audio row plus the two tail rows.
         let registry_audio_count = crate::command_registry::PALETTE_COMMANDS
             .iter()
@@ -282,9 +349,23 @@ mod tests {
         for row in &rows[..registry_audio_count] {
             assert_eq!(Some(row.label), registry_labels.next());
         }
-        // The tail closes the menu.
-        assert_eq!(rows[rows.len() - 2].command, Command::ShowInFinder);
+        // The tail closes the menu, after exactly one separator.
+        let entries = ViewerMenuBuilder::registry(is_audio).build();
+        assert_eq!(entries[entries.len() - 3], ViewerMenuEntry::Separator);
         assert_eq!(rows[rows.len() - 1].command, Command::OpenWith);
+    }
+
+    #[test]
+    fn build_never_doubles_a_trailing_separator() {
+        let entries = ViewerMenuBuilder::registry(is_audio).separator().build();
+        assert!(matches!(
+            entries[entries.len() - 3],
+            ViewerMenuEntry::Separator
+        ));
+        assert!(!matches!(
+            entries[entries.len() - 4],
+            ViewerMenuEntry::Separator
+        ));
     }
 
     #[test]

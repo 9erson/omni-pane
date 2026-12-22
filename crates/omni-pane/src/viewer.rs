@@ -1373,7 +1373,7 @@ impl Render for ImageView {
         // plus the shared #326 tail.
         let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
             use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
-            let rows = crate::viewer_shell::viewer_menu_rows(|c| {
+            let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
                 let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
                     return false;
                 };
@@ -1386,7 +1386,8 @@ impl Render for ImageView {
                     }
                     None => true,
                 }
-            });
+            })
+            .build();
             crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
         };
 
@@ -1394,6 +1395,7 @@ impl Render for ImageView {
             crate::viewer_shell::render_error_card(
                 &name(&self.path),
                 &[format!("Format: {}", self.format)],
+                None,
                 None,
                 &reason,
                 |this, w, cx| this.reload(w, cx),

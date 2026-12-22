@@ -2669,12 +2669,13 @@ impl Render for AudioView {
         // and shortcuts already show, plus the shared #326 tail — palette,
         // shortcuts and right-click menu share one truth (ViewerShell).
         let run_cb = self.shell.workspace_run.clone();
-        let menu_rows = crate::viewer_shell::viewer_menu_rows(|c| {
+        let menu_rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
             matches!(
                 c,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(_))
             )
-        });
+        })
+        .build();
         let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
             crate::viewer_shell::fill_popup_menu(menu, &menu_rows, &run_cb, w)
         };
@@ -2685,6 +2686,7 @@ impl Render for AudioView {
             crate::viewer_shell::render_error_card(
                 &name(&self.path),
                 &[format!("Format: {}", self.format)],
+                None,
                 self.edit_status.clone(),
                 &reason,
                 |this, w, cx| this.reload(w, cx),

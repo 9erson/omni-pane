@@ -15,7 +15,7 @@ use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::Button,
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu},
 };
 use image::{Frame, RgbaImage};
 use omni_core::pdf_export::{batch_range, page_indices};
@@ -1106,7 +1106,7 @@ pub struct PdfView {
     current_page: u32,
     pending_scroll_page: Option<u32>,
     pinned_scroll_y: Option<Option<f32>>,
-    focus: FocusHandle,
+    pub(crate) shell: crate::viewer_shell::ViewerShell,
     scroll: UniformListScrollHandle,
     viewport_bounds: Bounds<Pixels>,
     backing_scale: f64,
@@ -1132,7 +1132,6 @@ pub struct PdfView {
     author: Option<String>,
     file_size: u64,
     probed: bool,
-    watch: crate::file_watch::FileWatch,
     error: Option<String>,
 
     page_cache: PageBitmapLru<Arc<RenderImage>>,
@@ -1179,10 +1178,6 @@ pub struct PdfView {
     selection_page: Option<u32>,
     selection_model: omni_core::pdf_selection::SelectionModel,
     selection_drag: Option<u32>,
-
-    /// The owning tab's dispatch path: activation-before-dispatch on this
-    /// tab, so surface menus act on their own tab in background panes.
-    pub(crate) workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
 
 impl PdfView {
@@ -1230,14 +1225,14 @@ impl PdfView {
             }
         })
         .detach();
-        let watch = crate::file_watch::FileWatch::for_path(path.clone());
+        let shell = crate::viewer_shell::ViewerShell::new(&path, on_command, cx);
         let mut this = Self {
             path,
             zoom,
             current_page: page,
             pending_scroll_page: (page > 0).then_some(page),
             pinned_scroll_y: (page > 0).then_some(None),
-            focus: cx.focus_handle(),
+            shell,
             scroll: UniformListScrollHandle::new(),
             viewport_bounds: Bounds::default(),
             backing_scale: (window.scale_factor() as f64).clamp(1.0, 2.0),
@@ -1262,7 +1257,6 @@ impl PdfView {
             author: None,
             file_size: 0,
             probed: false,
-            watch,
             error: None,
             page_cache: PageBitmapLru::new(PAGE_CACHE_BUDGET_BYTES),
             text_cache: PageBitmapLru::new(TEXT_LAYOUT_BUDGET_BYTES),
@@ -1293,7 +1287,6 @@ impl PdfView {
             selection_page: None,
             selection_model: omni_core::pdf_selection::SelectionModel::default(),
             selection_drag: None,
-            workspace_run: Some(on_command),
         };
         cx.on_release(|this, cx| {
             this.cancel_export();
@@ -1315,7 +1308,7 @@ impl PdfView {
 
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
-            self.watch.set_path(path.clone());
+            self.shell.watch.set_path(path.clone());
             self.path = path;
             self.reload(window, cx);
         }
@@ -1516,11 +1509,11 @@ impl PdfView {
             return;
         }
         self.bump_raster_generation();
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         self.zoom_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
             Timer::after(Duration::from_millis(ZOOM_DEBOUNCE_MS)).await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.watch.fresh(generation) {
+                if !this.shell.watch.fresh(generation) {
                     return;
                 }
                 this.backing_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
@@ -1648,7 +1641,7 @@ impl PdfView {
             self.adjust_scroll_for_scale_change(old_scale, new_scale, anchor_y);
             self.schedule_zoom_reraster(window, cx);
         }
-        window.focus(&self.focus);
+        window.focus(&self.shell.focus);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -1659,7 +1652,7 @@ impl PdfView {
             return;
         }
         self.zoom_editing = false;
-        window.focus(&self.focus);
+        window.focus(&self.shell.focus);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -1696,7 +1689,7 @@ impl PdfView {
                 self.jump(page, ScrollStrategy::Top);
             }
         }
-        window.focus(&self.focus);
+        window.focus(&self.shell.focus);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -1707,7 +1700,7 @@ impl PdfView {
             return;
         }
         self.page_editing = false;
-        window.focus(&self.focus);
+        window.focus(&self.shell.focus);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -1887,7 +1880,7 @@ impl PdfView {
             self.start_export(format, pages, None, w, cx);
             return;
         }
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         let response = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -1899,7 +1892,7 @@ impl PdfView {
                 && let Some(path) = paths.into_iter().next()
             {
                 let _ = weak.update_in(cx, |this, w, cx| {
-                    if this.watch.fresh(generation) && this.export_format == Some(format) {
+                    if this.shell.watch.fresh(generation) && this.export_format == Some(format) {
                         this.start_export(format, pages, Some(path), w, cx);
                     }
                 });
@@ -1975,15 +1968,15 @@ impl PdfView {
         } else {
             format!("Exporting {range}…")
         });
-        w.focus(&self.focus);
+        w.focus(&self.shell.focus);
         cx.notify();
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         cx.spawn(async move |weak, cx| {
             let result = rx
                 .await
                 .unwrap_or_else(|_| Err("PDF engine unavailable".into()));
             let _ = weak.update(cx, |this, cx| {
-                if !this.watch.fresh(generation) {
+                if !this.shell.watch.fresh(generation) {
                     return;
                 }
                 this.exporting = None;
@@ -2020,7 +2013,7 @@ impl PdfView {
             self.export_format = None;
             self.next_batch = None;
         }
-        w.focus(&self.focus);
+        w.focus(&self.shell.focus);
         cx.notify();
     }
 
@@ -2161,7 +2154,7 @@ impl PdfView {
         self.search_matches.clear();
         self.matches_by_page.clear();
         self.active_match = None;
-        window.focus(&self.focus);
+        window.focus(&self.shell.focus);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -2205,7 +2198,7 @@ impl PdfView {
         self.searching = true;
         cx.notify();
 
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         let doc_id = doc.id;
         let active_gen = self.active_search_gen.clone();
         let work = cx.background_executor().spawn(async move {
@@ -2229,7 +2222,7 @@ impl PdfView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update(cx, |this, cx| {
-                if !this.watch.fresh(generation)
+                if !this.shell.watch.fresh(generation)
                     || this.search_generation != search_gen
                     || !this.search_open
                 {
@@ -2286,7 +2279,7 @@ impl PdfView {
     fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let password = self.password_input.read(cx).value().to_string();
         self.reload_with_password(Some(password), window, cx);
-        window.focus(&self.focus);
+        window.focus(&self.shell.focus);
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2315,8 +2308,8 @@ impl PdfView {
         for image in self.thumbnails.clear() {
             cx.drop_image(image, Some(window));
         }
-        self.watch.bump();
-        let generation = self.watch.generation();
+        self.shell.watch.bump();
+        let generation = self.shell.watch.generation();
         self.probed = false;
         self.error = None;
         self.zoom_debounce = None;
@@ -2341,7 +2334,7 @@ impl PdfView {
             self.search_open = false;
             self.search_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
-            window.focus(&self.focus);
+            window.focus(&self.shell.focus);
         }
 
         for img in self.page_cache.clear() {
@@ -2409,7 +2402,7 @@ impl PdfView {
         cx.spawn_in(window, async move |weak, cx| {
             let (handles, outcome) = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.watch.fresh(generation) {
+                if !this.shell.watch.fresh(generation) {
                     return;
                 }
                 this.backing_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
@@ -2418,7 +2411,7 @@ impl PdfView {
                     .as_ref()
                     .map(|opened| opened.info.stamp)
                     .unwrap_or(outcome.stamp);
-                this.watch.observe(observed);
+                this.shell.watch.observe(observed);
                 this.file_size = outcome.file_size;
                 this.probed = true;
                 match outcome.result {
@@ -2606,7 +2599,7 @@ impl PdfView {
         let key = (page_index, scale_key);
         self.in_flight.insert(key);
 
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         let raster_gen = self.raster_generation;
         let active_gen = self.active_raster_gen.clone();
         let doc_id = doc.id;
@@ -2635,7 +2628,7 @@ impl PdfView {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.in_flight.remove(&key);
-                if !this.watch.fresh(generation) || this.raster_generation != raster_gen {
+                if !this.shell.watch.fresh(generation) || this.raster_generation != raster_gen {
                     if let Some((_, _, image)) = outcome {
                         cx.drop_image(image, Some(window));
                     }
@@ -2672,7 +2665,7 @@ impl PdfView {
         };
         self.text_in_flight.insert(page_index);
 
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         let raster_gen = self.raster_generation;
         let active_gen = self.active_raster_gen.clone();
         let doc_id = doc.id;
@@ -2696,7 +2689,8 @@ impl PdfView {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, _window, cx| {
                 this.text_in_flight.remove(&page_index);
-                let fresh = this.watch.fresh(generation) && this.raster_generation == raster_gen;
+                let fresh =
+                    this.shell.watch.fresh(generation) && this.raster_generation == raster_gen;
                 if let (true, Some((info, layout))) = (fresh, outcome) {
                     let info_bytes = info.notes.iter().map(|s| s.len() + 32).sum::<usize>() + 1024;
                     this.page_info
@@ -2966,7 +2960,7 @@ impl PdfView {
                 img(render_img)
                     .id((
                         "pdf-page-bitmap",
-                        (self.watch.generation() << 16) | (index as u64),
+                        (self.shell.watch.generation() << 16) | (index as u64),
                     ))
                     .object_fit(ObjectFit::Fill)
                     .size_full(),
@@ -3076,7 +3070,7 @@ impl PdfView {
             .when(page == self.current_page, |el| el.bg(cx.theme().accent))
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.jump(page, ScrollStrategy::Top);
-                w.focus(&this.focus);
+                w.focus(&this.shell.focus);
                 this.reveal_hud(w, cx);
                 cx.notify();
             }));
@@ -3203,7 +3197,7 @@ impl PdfView {
         let page_editing = self.page_editing;
 
         let run = |cmd| {
-            let run_cb = self.workspace_run.clone();
+            let run_cb = self.shell.workspace_run.clone();
             move |_: &gpui::ClickEvent, w: &mut Window, cx: &mut App| {
                 if let Some(run) = &run_cb {
                     run(cmd, w, cx);
@@ -3341,9 +3335,9 @@ impl PdfView {
                 format!("{idx}/{}", self.search_matches.len())
             };
             let has_matches = !self.search_matches.is_empty();
-            let run_find_prev = self.workspace_run.clone();
-            let run_find_next = self.workspace_run.clone();
-            let run_close = self.workspace_run.clone();
+            let run_find_prev = self.shell.workspace_run.clone();
+            let run_find_next = self.shell.workspace_run.clone();
+            let run_close = self.shell.workspace_run.clone();
 
             pill = pill
                 .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
@@ -3438,92 +3432,14 @@ impl PdfView {
             .child(animated)
             .into_any_element()
     }
-
-    fn render_error_card(&self, reason: &str, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let card_bg = cx.theme().muted;
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .child(
-                div()
-                    .max_w(px(420.))
-                    .p_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(name(&self.path)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(muted)
-                            .child("Format: PDF"),
-                    )
-                    .child(div().text_color(cx.theme().danger).child(reason.to_owned()))
-                    .when(reason == ENCRYPTED_REASON, |el| {
-                        el.child(Input::new(&self.password_input).small()).child(
-                            Button::new("pdf-unlock")
-                                .small()
-                                .label("Unlock for Viewing")
-                                .on_click(cx.listener(|this, _, w, cx| this.unlock(w, cx))),
-                        )
-                    })
-                    .child(
-                        div()
-                            .mt_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("pdf-retry")
-                                    .small()
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
-                            )
-                            .child(
-                                Button::new("pdf-reveal")
-                                    .small()
-                                    .label("Show in Finder")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(run) = &this.workspace_run {
-                                            run(Command::ShowInFinder, w, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("pdf-open-with")
-                                    .small()
-                                    .label("Open With…")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(run) = &this.workspace_run {
-                                            run(Command::OpenWith, w, cx);
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
 }
 
 impl crate::file_watch::Watched for PdfView {
     fn watch(&self) -> &crate::file_watch::FileWatch {
-        &self.watch
+        &self.shell.watch
     }
     fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
-        &mut self.watch
+        &mut self.shell.watch
     }
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.reload(w, cx);
@@ -3532,13 +3448,13 @@ impl crate::file_watch::Watched for PdfView {
 
 impl Focusable for PdfView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+        self.shell.focus.clone()
     }
 }
 
 impl Render for PdfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let run_cb = self.workspace_run.clone();
+        let run_cb = self.shell.workspace_run.clone();
         // #350: the context-menu Copy entry appears only while a drag text
         // selection exists (dynamic-entry precedent from the Files menu).
         let has_selection = !self.info.protected
@@ -3547,103 +3463,63 @@ impl Render for PdfView {
                 .selection_model
                 .selection()
                 .is_some_and(|s| s.end > s.start);
-        let context_menu =
-            move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
-                use crate::viewer_commands::{PdfCommand, ViewerCommand};
-                let pdf = |c| Command::Viewer(ViewerCommand::Pdf(c));
-                for (label, cmd) in [
-                    ("Zoom In", pdf(PdfCommand::ZoomIn)),
-                    ("Zoom Out", pdf(PdfCommand::ZoomOut)),
-                    ("Fit Width", pdf(PdfCommand::ZoomFit)),
-                    ("Fit Page", pdf(PdfCommand::ZoomFitPage)),
-                    ("Actual Size (100%)", pdf(PdfCommand::ZoomActual)),
-                ] {
-                    let run_cb = run_cb.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(super::commands::shortcut_label(label, cmd, w))
-                            .on_click(move |_, w, cx| {
-                                if let Some(run) = &run_cb {
-                                    run(cmd, w, cx);
-                                }
-                            }),
-                    );
+        // The context menu is generated once per open (ViewerShell): the
+        // palette's PDF rows in registry order, the zoom verbs that live
+        // only in the key bindings ahead of them, then the shared #326
+        // tail. Copy Selection stays selection-gated through the filter.
+        let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
+            use crate::viewer_commands::{PdfCommand, ViewerCommand};
+            let pdf = |c| Command::Viewer(ViewerCommand::Pdf(c));
+            let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+                if matches!(
+                    c,
+                    Command::Viewer(ViewerCommand::Pdf(PdfCommand::CopySelection,))
+                ) {
+                    return has_selection;
                 }
-                menu = menu.separator();
-                for (label, cmd) in [
-                    ("Next Page", pdf(PdfCommand::NextPage)),
-                    ("Previous Page", pdf(PdfCommand::PreviousPage)),
-                    ("Thumbnails", pdf(PdfCommand::ToggleThumbnails)),
-                    ("Bookmarks", pdf(PdfCommand::ToggleBookmarks)),
-                    ("Annotations and Forms", pdf(PdfCommand::ToggleNotes)),
-                    ("Two-Page Reading", pdf(PdfCommand::ToggleTwoPage)),
-                    ("Export Page Range as PDF…", pdf(PdfCommand::ExportPdf)),
-                ] {
-                    let run_cb = run_cb.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(super::commands::shortcut_label(label, cmd, w))
-                            .on_click(move |_, w, cx| {
-                                if let Some(run) = &run_cb {
-                                    run(cmd, w, cx);
-                                }
-                            }),
-                    );
-                }
-                let run_open = run_cb.clone();
-                if has_selection {
-                    let run_copy = run_cb.clone();
-                    menu = menu.separator().item(
-                        PopupMenuItem::new(super::commands::shortcut_label(
-                            "Copy",
-                            pdf(PdfCommand::CopySelection),
-                            w,
-                        ))
-                        .on_click(move |_, w, cx| {
-                            if let Some(run) = &run_copy {
-                                run(pdf(PdfCommand::CopySelection), w, cx);
-                            }
-                        }),
-                    );
-                }
-                menu = menu
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Open in Preview").on_click(move |_, w, cx| {
-                            if let Some(run) = &run_open {
-                                run(pdf(PdfCommand::OpenInPreview), w, cx);
-                            }
-                        }),
-                    );
-                // #326: standardized unified external-handoff commands; every
-                // item rides the owning tab's dispatch path
-                // (activation-before-dispatch) so a background pane's menu
-                // acts on its own tab.
-                let run_reveal = run_cb.clone();
-                let run_open_with = run_cb.clone();
-                menu = menu
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                            if let Some(run) = &run_reveal {
-                                run(Command::ShowInFinder, w, cx);
-                            }
-                        }),
-                    );
-                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                    if let Some(run) = &run_open_with {
-                        run(Command::OpenWith, w, cx);
-                    }
-                }))
-            };
+                matches!(c, Command::Viewer(ViewerCommand::Pdf(_)))
+            })
+            .row("Zoom In", pdf(PdfCommand::ZoomIn))
+            .row("Zoom Out", pdf(PdfCommand::ZoomOut))
+            .row("Fit Width", pdf(PdfCommand::ZoomFit))
+            .row("Actual Size (100%)", pdf(PdfCommand::ZoomActual))
+            .separator()
+            .build();
+            crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
+        };
 
         let content: AnyElement = if let Some(reason) = self.error.clone() {
-            self.render_error_card(&reason, cx)
+            let encrypted_extra = (reason == ENCRYPTED_REASON).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(Input::new(&self.password_input).small())
+                    .child(
+                        Button::new("pdf-unlock")
+                            .small()
+                            .label("Unlock for Viewing")
+                            .on_click(cx.listener(|this, _, w, cx| this.unlock(w, cx))),
+                    )
+                    .into_any_element()
+            });
+            crate::viewer_shell::render_error_card(
+                &name(&self.path),
+                &["Format: PDF".to_owned()],
+                encrypted_extra,
+                None,
+                &reason,
+                |this, w, cx| this.reload(w, cx),
+                &self.shell,
+                cx,
+            )
         } else if !self.probed || self.page_sizes.is_empty() {
             div().size_full().into_any_element()
         } else {
             let count = self.page_sizes.len().div_ceil(self.columns());
             let weak = cx.weak_entity();
             uniform_list(
-                ("pdf-pages-list", self.watch.generation()),
+                ("pdf-pages-list", self.shell.watch.generation()),
                 count,
                 cx.processor(|this, range: Range<usize>, _, cx| {
                     range
@@ -3676,11 +3552,9 @@ impl Render for PdfView {
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .child(content);
 
-        let surface = div()
-            .id("pdf-viewer-surface")
-            .key_context(crate::command_registry::KEY_CTX_PDF)
-            .track_focus(&self.focus)
-            .size_full()
+        let surface = self
+            .shell
+            .surface("pdf-viewer-surface", crate::command_registry::KEY_CTX_PDF)
             .flex()
             .flex_col()
             .relative()
