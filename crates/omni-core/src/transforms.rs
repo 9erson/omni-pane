@@ -53,28 +53,44 @@ fn line_span(text: &str, range: Option<(usize, usize)>) -> (usize, usize) {
     }
 }
 
-fn map_lines(region: &str, transform: impl FnOnce(&[&str]) -> Vec<String>) -> String {
+/// Map the region's lines to borrowed lines and join them without
+/// intermediate owned copies. The mapped lines never exceed the region's
+/// own length, so one reservation with slack covers the output.
+fn map_lines<'a>(region: &'a str, transform: impl FnOnce(&[&'a str]) -> Vec<&'a str>) -> String {
     let has_final_newline = region.ends_with('\n');
     let trimmed = region.strip_suffix('\n').unwrap_or(region);
     let lines: Vec<&str> = trimmed.split('\n').collect();
-    let mut mapped = transform(&lines).join("\n");
-    if has_final_newline {
-        mapped.push('\n');
+    let mapped = transform(&lines);
+    let mut out = String::with_capacity(region.len() + 1);
+    let mut first = true;
+    for line in mapped {
+        if first {
+            first = false;
+        } else {
+            out.push('\n');
+        }
+        out.push_str(line);
     }
-    mapped
+    if has_final_newline {
+        out.push('\n');
+    }
+    out
 }
 
-/// Sort Lines: ascending, stable — equal lines keep their original
-/// relative order.
+/// Sort Lines: ascending lexicographic. The sort's tie order among equal
+/// lines is unobservable: equal lines are byte-identical, so any
+/// permutation of them joins to the same output.
 pub fn sort_lines(text: &str, range: Option<(usize, usize)>) -> String {
     let (start, end) = line_span(text, range);
     let (head, region, tail) = (&text[..start], &text[start..end], &text[end..]);
     let sorted = map_lines(region, |lines| {
-        // Ascending lexicographic, stable: equal lines keep their
-        // original relative order.
+        // Ascending lexicographic. Unstable is observably identical here:
+        // only byte-equal lines can compare equal, and any permutation of
+        // byte-identical lines joins to the same output, so the stable
+        // sort's tie order was never observable.
         let mut sorted: Vec<&str> = lines.to_vec();
-        sorted.sort();
-        sorted.into_iter().map(|line| line.to_owned()).collect()
+        sorted.sort_unstable();
+        sorted
     });
     format!("{head}{sorted}{tail}")
 }
@@ -86,17 +102,72 @@ pub fn deduplicate_lines(text: &str, range: Option<(usize, usize)>) -> String {
     let (start, end) = line_span(text, range);
     let (head, region, tail) = (&text[..start], &text[start..end], &text[end..]);
     let deduplicated = map_lines(region, |lines| {
-        let mut seen = std::collections::BTreeSet::new();
-        lines
-            .iter()
-            .filter(|line| {
-                let normalized = line.strip_suffix('\r').unwrap_or(line);
-                seen.insert(normalized.to_owned())
-            })
-            .map(|line| (*line).to_owned())
-            .collect()
+        // Borrowed keys: no per-line owned copy. The hash samples a few
+        // bytes instead of hashing the whole line; equal keys still compare
+        // byte-exact, and a sampled collision between different lines costs
+        // one rejected comparison, so the result is hash-independent.
+        let mut seen = std::collections::HashSet::with_hasher(std::hash::BuildHasherDefault::<
+            line_key::Sampled,
+        >::default());
+        let mut kept = Vec::new();
+        for line in lines {
+            let normalized = line.strip_suffix('\r').unwrap_or(*line);
+            if seen.insert(normalized) {
+                kept.push(*line);
+            }
+        }
+        kept
     });
     format!("{head}{deduplicated}{tail}")
+}
+
+/// A cheap sampled hash for line keys: length plus first, middle and last
+/// 8-byte words through one splitmix64 finalization. Collision behavior is
+/// irrelevant to correctness (keys compare byte-exact inside the set);
+/// this only keeps the common distinct-line insert on its fast path.
+mod line_key {
+    use std::hash::Hasher;
+
+    /// Accumulates sampled words; the default `write_str` implementation
+    /// feeds `write(line bytes)` and then `write_u8(0xff)`, so both fold
+    /// into the running state — no input is ever dropped or overwritten.
+    #[derive(Default)]
+    pub struct Sampled(u64);
+
+    impl Hasher for Sampled {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0 = self.0.rotate_left(17) ^ mix(bytes);
+        }
+
+        fn write_u8(&mut self, byte: u8) {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+
+        fn finish(&self) -> u64 {
+            let mut state = self.0;
+            state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            state ^ (state >> 31)
+        }
+    }
+
+    fn mix(bytes: &[u8]) -> u64 {
+        let mut state = bytes.len() as u64;
+        let mut word_at = |at: usize| {
+            let end = (at + 8).min(bytes.len());
+            let mut word = [0u8; 8];
+            word[..end - at].copy_from_slice(&bytes[at..end]);
+            u64::from_le_bytes(word)
+        };
+        if !bytes.is_empty() {
+            state ^= word_at(0);
+            if bytes.len() > 8 {
+                state ^= word_at(bytes.len() / 2);
+                state ^= word_at(bytes.len() - 8);
+            }
+        }
+        state
+    }
 }
 
 /// Trim Trailing Whitespace: spaces and tabs stripped from the end of
@@ -107,7 +178,7 @@ pub fn trim_trailing_whitespace(text: &str, range: Option<(usize, usize)>) -> St
     let trimmed = map_lines(region, |lines| {
         lines
             .iter()
-            .map(|line| line.trim_end_matches([' ', '\t']).to_owned())
+            .map(|line| line.trim_end_matches([' ', '\t']))
             .collect()
     });
     format!("{head}{trimmed}{tail}")
@@ -150,31 +221,101 @@ fn apply_to_span(
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// Reverse table for [`base64_decode`]: alphabet value, or the sentinel
+/// 0xFF for padding (`=`) and invalid bytes. Built at compile time.
+const BASE64_DECODE: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    let mut value = 0usize;
+    while value < 64 {
+        table[BASE64_ALPHABET[value] as usize] = value as u8;
+        value += 1;
+    }
+    table
+};
+
 /// Base64 Encode: RFC 4648 standard alphabet with padding.
 pub fn base64_encode(text: &str, range: Option<(usize, usize)>) -> String {
     map_span(text, range, |input| {
         let bytes = input.as_bytes();
-        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-            let triple = (b0 << 16) | (b1 << 8) | b2;
-            out.push(BASE64_ALPHABET[(triple >> 18) as usize & 0x3f] as char);
-            out.push(BASE64_ALPHABET[(triple >> 12) as usize & 0x3f] as char);
-            if chunk.len() > 1 {
-                out.push(BASE64_ALPHABET[(triple >> 6) as usize & 0x3f] as char);
-            } else {
-                out.push('=');
-            }
-            if chunk.len() > 2 {
-                out.push(BASE64_ALPHABET[triple as usize & 0x3f] as char);
-            } else {
-                out.push('=');
-            }
+        let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+        let mut chunks = bytes.chunks_exact(3);
+        for chunk in &mut chunks {
+            let triple = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | chunk[2] as u32;
+            out.push(BASE64_ALPHABET[(triple >> 18) as usize & 0x3f]);
+            out.push(BASE64_ALPHABET[(triple >> 12) as usize & 0x3f]);
+            out.push(BASE64_ALPHABET[(triple >> 6) as usize & 0x3f]);
+            out.push(BASE64_ALPHABET[triple as usize & 0x3f]);
         }
-        out
+        match chunks.remainder() {
+            [b0] => {
+                let triple = (*b0 as u32) << 16;
+                out.push(BASE64_ALPHABET[(triple >> 18) as usize & 0x3f]);
+                out.push(BASE64_ALPHABET[(triple >> 12) as usize & 0x3f]);
+                out.push(b'=');
+                out.push(b'=');
+            }
+            [b0, b1] => {
+                let triple = ((*b0 as u32) << 16) | ((*b1 as u32) << 8);
+                out.push(BASE64_ALPHABET[(triple >> 18) as usize & 0x3f]);
+                out.push(BASE64_ALPHABET[(triple >> 12) as usize & 0x3f]);
+                out.push(BASE64_ALPHABET[(triple >> 6) as usize & 0x3f]);
+                out.push(b'=');
+            }
+            _ => {}
+        }
+        // The output is pure ASCII by construction; the conversion only
+        // validates, and validated-UTF-8 conversion is a cheap scan.
+        String::from_utf8(out).expect("base64 output is ASCII")
     })
+}
+
+/// The strict scalar decode: the exact original single-character walk,
+/// including padding position, leftover-bit and length checks. It runs
+/// from the first quad the fast path could not handle (or from the short
+/// tail after it), so its error and acceptance behavior is unchanged.
+fn base64_decode_scalar(
+    input: &str,
+    buffer: &mut Vec<u8>,
+    from: usize,
+) -> Result<(), TransformError> {
+    let bytes = input.as_bytes();
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    let mut padding = 0usize;
+    for &b in &bytes[from..] {
+        let value = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                // Padding only at the end, completing a 4-group.
+                padding += 1;
+                continue;
+            }
+            _ => return Err(TransformError::Base64Decode),
+        };
+        if padding > 0 {
+            return Err(TransformError::Base64Decode);
+        }
+        acc = (acc << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buffer.push((acc >> bits) as u8);
+        }
+    }
+    // Length must be a multiple of four with at most two padding
+    // characters, and a trailing group of leftover bits must be
+    // zeroed padding.
+    if padding > 2 || input.len() % 4 != 0 || bits >= 6 {
+        return Err(TransformError::Base64Decode);
+    }
+    if (acc & ((1 << bits) - 1)) != 0 {
+        return Err(TransformError::Base64Decode);
+    }
+    Ok(())
 }
 
 /// Base64 Decode: strict RFC 4648 — rejects embedded whitespace, any
@@ -182,44 +323,35 @@ pub fn base64_encode(text: &str, range: Option<(usize, usize)>) -> String {
 /// must be valid UTF-8.
 pub fn base64_decode(text: &str, range: Option<(usize, usize)>) -> Result<String, TransformError> {
     apply_to_span(text, range, |input| {
-        let mut buffer = Vec::with_capacity(input.len() * 3 / 4);
-        let mut acc: u32 = 0;
-        let mut bits = 0u32;
-        let mut padding = 0usize;
-        for (index, c) in input.chars().enumerate() {
-            let value = match c {
-                'A'..='Z' => c as u32 - 'A' as u32,
-                'a'..='z' => c as u32 - 'a' as u32 + 26,
-                '0'..='9' => c as u32 - '0' as u32 + 52,
-                '+' => 62,
-                '/' => 63,
-                '=' => {
-                    // Padding only at the end, completing a 4-group.
-                    padding += 1;
-                    continue;
-                }
-                _ => return Err(TransformError::Base64Decode),
-            };
-            if padding > 0 {
-                return Err(TransformError::Base64Decode);
+        let bytes = input.as_bytes();
+        let mut buffer = Vec::with_capacity(bytes.len().div_ceil(4) * 3);
+        // Fast path: whole 4-character groups of alphabet symbols. Each
+        // group yields exactly three bytes and leaves the bit accumulator
+        // empty, so handing a later failure (padding or an invalid byte)
+        // to the scalar walk from that quad's start reproduces the original
+        // semantics exactly.
+        let mut from = bytes.len() - bytes.len() % 4;
+        for (quad_index, quad) in bytes.chunks_exact(4).enumerate() {
+            let v0 = BASE64_DECODE[quad[0] as usize];
+            let v1 = BASE64_DECODE[quad[1] as usize];
+            let v2 = BASE64_DECODE[quad[2] as usize];
+            let v3 = BASE64_DECODE[quad[3] as usize];
+            // Valid values are 0..=63, so the OR dips below 64 only when
+            // all four decoded cleanly.
+            if (v0 | v1 | v2 | v3) < 64 {
+                let triple = (u32::from(v0) << 18)
+                    | (u32::from(v1) << 12)
+                    | (u32::from(v2) << 6)
+                    | u32::from(v3);
+                buffer.push((triple >> 16) as u8);
+                buffer.push((triple >> 8) as u8);
+                buffer.push(triple as u8);
+            } else {
+                from = quad_index * 4;
+                break;
             }
-            acc = (acc << 6) | value;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                buffer.push((acc >> bits) as u8);
-            }
-            let _ = index;
         }
-        // Length must be a multiple of four with at most two padding
-        // characters, and a trailing group of leftover bits must be
-        // zeroed padding.
-        if padding > 2 || input.len() % 4 != 0 || bits >= 6 {
-            return Err(TransformError::Base64Decode);
-        }
-        if (acc & ((1 << bits) - 1)) != 0 {
-            return Err(TransformError::Base64Decode);
-        }
+        base64_decode_scalar(input, &mut buffer, from)?;
         String::from_utf8(buffer).map_err(|_| TransformError::Base64Decode)
     })
 }
