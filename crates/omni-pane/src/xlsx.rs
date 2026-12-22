@@ -435,7 +435,9 @@ pub struct SheetView {
     edits: omni_core::sheet_edit::SheetEdits,
     edit_input: gpui::Entity<gpui_component::input::InputState>,
     save_status: Option<String>,
-    workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
+    /// The owning tab's dispatch path: activation-before-dispatch on this
+    /// tab, so surface menus act on their own tab in background panes.
+    pub(crate) workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
 
 impl SheetView {
@@ -1283,26 +1285,20 @@ impl SheetView {
                                 Button::new("sheet-reveal")
                                     .small()
                                     .label("Show in Finder")
-                                    .on_click(cx.listener(|_, _, w, cx| {
-                                        w.dispatch_action(
-                                            Box::new(crate::commands::Run {
-                                                command: Command::ShowInFinder,
-                                            }),
-                                            cx,
-                                        );
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if let Some(run) = &this.workspace_run {
+                                            run(Command::ShowInFinder, w, cx);
+                                        }
                                     })),
                             )
                             .child(
                                 Button::new("sheet-open-with")
                                     .small()
                                     .label("Open With…")
-                                    .on_click(cx.listener(|_, _, w, cx| {
-                                        w.dispatch_action(
-                                            Box::new(crate::commands::Run {
-                                                command: Command::OpenWith,
-                                            }),
-                                            cx,
-                                        );
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if let Some(run) = &this.workspace_run {
+                                            run(Command::OpenWith, w, cx);
+                                        }
                                     })),
                             ),
                     ),
@@ -1401,26 +1397,25 @@ impl Render for SheetView {
                         }
                     }),
                 );
-            // #326: standardized unified external-handoff commands.
+            // #326: standardized unified external-handoff commands; every
+            // item rides the owning tab's dispatch path
+            // (activation-before-dispatch) so a background pane's menu
+            // acts on its own tab.
+            let run_reveal = run_cb.clone();
+            let run_open_with = run_cb.clone();
             menu = menu
                 .separator()
                 .item(
                     PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                        w.dispatch_action(
-                            Box::new(crate::commands::Run {
-                                command: Command::ShowInFinder,
-                            }),
-                            cx,
-                        );
+                        if let Some(run) = &run_reveal {
+                            run(Command::ShowInFinder, w, cx);
+                        }
                     }),
                 );
             menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                w.dispatch_action(
-                    Box::new(crate::commands::Run {
-                        command: Command::OpenWith,
-                    }),
-                    cx,
-                );
+                if let Some(run) = &run_open_with {
+                    run(Command::OpenWith, w, cx);
+                }
             }))
         };
 

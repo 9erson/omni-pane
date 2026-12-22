@@ -64,10 +64,18 @@ pub struct JsonTreeView {
     error: Option<String>,
     watch: crate::file_watch::FileWatch,
     file_size: u64,
+    /// The owning tab's dispatch path: activation-before-dispatch on this
+    /// tab, so surface menus act on their own tab in background panes.
+    pub(crate) workspace_run: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
 }
 
 impl JsonTreeView {
-    pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        path: PathBuf,
+        on_command: Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let mut this = Self {
             path,
@@ -78,6 +86,7 @@ impl JsonTreeView {
             error: None,
             watch,
             file_size: 0,
+            workspace_run: Some(on_command),
         };
         this.reload(window, cx);
         crate::file_watch::poll_loop(window, cx);
@@ -279,26 +288,26 @@ impl Render for JsonTreeView {
                 .into_any_element()
         };
 
+        let run_cb = self.workspace_run.clone();
         let context_menu =
             move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
-                // #326: standardized unified external-handoff commands.
+                // #326: standardized unified external-handoff commands; every
+                // item rides the owning tab's dispatch path
+                // (activation-before-dispatch) so a background pane's menu
+                // acts on its own tab.
+                let run_reveal = run_cb.clone();
+                let run_open_with = run_cb.clone();
                 menu = menu.item(
                     PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                        w.dispatch_action(
-                            Box::new(crate::commands::Run {
-                                command: crate::commands::Command::ShowInFinder,
-                            }),
-                            cx,
-                        );
+                        if let Some(run) = &run_reveal {
+                            run(crate::commands::Command::ShowInFinder, w, cx);
+                        }
                     }),
                 );
                 menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                    w.dispatch_action(
-                        Box::new(crate::commands::Run {
-                            command: crate::commands::Command::OpenWith,
-                        }),
-                        cx,
-                    );
+                    if let Some(run) = &run_open_with {
+                        run(crate::commands::Command::OpenWith, w, cx);
+                    }
                 }))
             };
 

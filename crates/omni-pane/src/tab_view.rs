@@ -11,7 +11,7 @@ use gpui_component::{
     IconName,
     input::{Input, InputState},
 };
-use omni_core::{MediaState, Resource, ZoomState};
+use omni_core::{Id, MediaState, Resource, ZoomState};
 use std::{path::PathBuf, sync::Arc};
 
 /// Lightweight thumbnail/preview descriptor for the right-sidebar inspector.
@@ -201,11 +201,21 @@ pub(super) enum TabView {
     Error(String),
 }
 
+/// The command dispatcher every viewer surface holds (context menus, HUD
+/// buttons, error cards): activation-before-dispatch on the owning tab,
+/// mirroring the shared pane-header menu rule — invoking anything from a
+/// viewer in a background split pane acts on that viewer's own tab, never
+/// on the previously-active pane's. Stale ids (tab closed mid-menu) no-op
+/// the activation and leave resolution to the ordinary active-tab path.
 fn command_callback(
     weak: gpui::WeakEntity<Workspace>,
+    tab: Id,
 ) -> Arc<dyn Fn(Command, &mut Window, &mut App)> {
     Arc::new(move |cmd, w, cx| {
-        let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
+        let _ = weak.update(cx, |this, cx| {
+            this.activate(tab, w, cx);
+            this.run(cmd, w, cx);
+        });
     })
 }
 
@@ -224,8 +234,14 @@ fn observe_changed<T: 'static>(view: &Entity<T>, cx: &mut Context<Workspace>) {
 impl TabView {
     // --- Construction factories (shared wiring across all viewer kinds) ---
 
-    pub(super) fn paged(path: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let view = cx.new(|cx| LargeFile::new(path, w, cx));
+    pub(super) fn paged(
+        path: PathBuf,
+        tab: Id,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let on_command = command_callback(cx.weak_entity(), tab);
+        let view = cx.new(|cx| LargeFile::new(path, on_command, w, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         Self::Large(view)
     }
@@ -233,10 +249,11 @@ impl TabView {
     pub(super) fn image(
         path: PathBuf,
         zoom: ZoomState,
+        tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        let on_command = command_callback(cx.weak_entity());
+        let on_command = command_callback(cx.weak_entity(), tab);
         let view = cx.new(|cx| ImageView::new(path, zoom, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Image(view)
@@ -246,10 +263,11 @@ impl TabView {
         path: PathBuf,
         zoom: ZoomState,
         page: u32,
+        tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        let on_command = command_callback(cx.weak_entity());
+        let on_command = command_callback(cx.weak_entity(), tab);
         let view = cx.new(|cx| PdfView::new(path, zoom, page, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Pdf(view)
@@ -259,10 +277,11 @@ impl TabView {
         path: PathBuf,
         sheet: u32,
         zoom: ZoomState,
+        tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        let on_command = command_callback(cx.weak_entity());
+        let on_command = command_callback(cx.weak_entity(), tab);
         let view = cx.new(|cx| SheetView::new(path, sheet, zoom, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Sheet(view)
@@ -272,10 +291,11 @@ impl TabView {
         path: PathBuf,
         position_ms: u64,
         speed: f32,
+        tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        let on_command = command_callback(cx.weak_entity());
+        let on_command = command_callback(cx.weak_entity(), tab);
         let view = cx.new(|cx| AudioView::new(path, position_ms, speed, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Audio(view)
@@ -284,28 +304,41 @@ impl TabView {
     pub(super) fn doc(
         path: PathBuf,
         zoom: ZoomState,
+        tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
         let open_url = browser_opener(cx.weak_entity());
-        let view = cx.new(|cx| DocxView::new(path, zoom, open_url, w, cx));
+        let on_command = command_callback(cx.weak_entity(), tab);
+        let view = cx.new(|cx| DocxView::new(path, zoom, open_url, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Doc(view)
     }
 
-    pub(super) fn json_tree(path: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let view = cx.new(|cx| JsonTreeView::new(path, w, cx));
+    pub(super) fn json_tree(
+        path: PathBuf,
+        tab: Id,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let on_command = command_callback(cx.weak_entity(), tab);
+        let view = cx.new(|cx| JsonTreeView::new(path, on_command, w, cx));
         observe_changed(&view, cx);
         Self::JsonTree(view)
     }
 
     /// Markdown preview falls back to the read-only paged viewer when the file
     /// exceeds the editor size cap or cannot be read as UTF-8 text.
-    pub(super) fn markdown(path: PathBuf, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    pub(super) fn markdown(
+        path: PathBuf,
+        tab: Id,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
         let oversized = std::fs::metadata(&path)
             .is_ok_and(|m| m.len() > omni_core::buffers::MAX_EDITABLE_BYTES as u64);
         if oversized || omni_core::read_text(&path).is_err() {
-            return Self::paged(path, w, cx);
+            return Self::paged(path, tab, w, cx);
         }
         let open_url = browser_opener(cx.weak_entity());
         let view = cx.new(|cx| MarkdownView::new(path, open_url, w, cx));
@@ -315,19 +348,20 @@ impl TabView {
     pub(super) fn media(
         path: PathBuf,
         state: MediaState,
+        tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
         match state {
-            MediaState::Image { zoom } => Self::image(path, zoom, w, cx),
-            MediaState::Pdf { zoom, page } => Self::pdf(path, zoom, page, w, cx),
-            MediaState::Sheet { sheet, zoom } => Self::sheet(path, sheet, zoom, w, cx),
+            MediaState::Image { zoom } => Self::image(path, zoom, tab, w, cx),
+            MediaState::Pdf { zoom, page } => Self::pdf(path, zoom, page, tab, w, cx),
+            MediaState::Sheet { sheet, zoom } => Self::sheet(path, sheet, zoom, tab, w, cx),
             MediaState::Audio { position_ms, speed } => {
-                Self::audio(path, position_ms, speed, w, cx)
+                Self::audio(path, position_ms, speed, tab, w, cx)
             }
-            MediaState::Doc { zoom } => Self::doc(path, zoom, w, cx),
-            MediaState::Markdown {} => Self::markdown(path, w, cx),
-            MediaState::Json {} => Self::json_tree(path, w, cx),
+            MediaState::Doc { zoom } => Self::doc(path, zoom, tab, w, cx),
+            MediaState::Markdown {} => Self::markdown(path, tab, w, cx),
+            MediaState::Json {} => Self::json_tree(path, tab, w, cx),
         }
     }
 

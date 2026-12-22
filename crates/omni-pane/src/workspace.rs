@@ -362,12 +362,12 @@ impl Workspace {
                             .as_ref()
                             .is_some_and(|p| p.is_file()) =>
                     {
-                        TabView::paged(self.state.docs()[&d].path.clone().unwrap(), w, cx)
+                        TabView::paged(self.state.docs()[&d].path.clone().unwrap(), id, w, cx)
                     }
                     view => view,
                 },
-                Resource::File(path) => TabView::paged(path, w, cx),
-                Resource::Media { path, state } => TabView::media(path, state, w, cx),
+                Resource::File(path) => TabView::paged(path, id, w, cx),
+                Resource::Media { path, state } => TabView::media(path, state, id, w, cx),
                 Resource::Directory(p) => {
                     let f = Self::files(vec![], Some(p), w, cx);
                     cx.observe(&f, |_, _, cx| cx.notify()).detach();

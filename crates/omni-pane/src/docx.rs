@@ -965,6 +965,9 @@ pub struct DocxView {
     _editor_sub: gpui::Subscription,
     save_status: Option<String>,
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
+    /// The owning tab's dispatch path: activation-before-dispatch on this
+    /// tab, so surface menus act on their own tab in background panes.
+    pub(crate) workspace_run: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
 }
 
 impl DocxView {
@@ -972,6 +975,7 @@ impl DocxView {
         path: PathBuf,
         zoom: omni_core::ZoomState,
         open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
+        on_command: Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1000,6 +1004,7 @@ impl DocxView {
             _editor_sub,
             save_status: None,
             open_url,
+            workspace_run: Some(on_command),
         };
         // Evict decoded inline-image textures from all windows on tab close.
         cx.on_release(|this, cx| {
@@ -1506,26 +1511,20 @@ impl DocxView {
                                 Button::new("doc-reveal")
                                     .small()
                                     .label("Show in Finder")
-                                    .on_click(cx.listener(|_, _, w, cx| {
-                                        w.dispatch_action(
-                                            Box::new(crate::commands::Run {
-                                                command: crate::commands::Command::ShowInFinder,
-                                            }),
-                                            cx,
-                                        );
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if let Some(run) = &this.workspace_run {
+                                            run(crate::commands::Command::ShowInFinder, w, cx);
+                                        }
                                     })),
                             )
                             .child(
                                 Button::new("doc-open-with")
                                     .small()
                                     .label("Open With…")
-                                    .on_click(cx.listener(|_, _, w, cx| {
-                                        w.dispatch_action(
-                                            Box::new(crate::commands::Run {
-                                                command: crate::commands::Command::OpenWith,
-                                            }),
-                                            cx,
-                                        );
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if let Some(run) = &this.workspace_run {
+                                            run(crate::commands::Command::OpenWith, w, cx);
+                                        }
                                     })),
                             ),
                     ),
@@ -1675,6 +1674,7 @@ impl Render for DocxView {
         };
 
         let weak_for_menu = cx.weak_entity();
+        let run_cb = self.workspace_run.clone();
         let is_editing = self.editing;
         let context_menu =
             move |mut menu: PopupMenu, _w: &mut Window, _: &mut Context<PopupMenu>| {
@@ -1697,26 +1697,25 @@ impl Render for DocxView {
                         },
                     ));
                 }
-                // #326: standardized unified external-handoff commands.
+                // #326: standardized unified external-handoff commands; every
+                // item rides the owning tab's dispatch path
+                // (activation-before-dispatch) so a background pane's menu
+                // acts on its own tab.
+                let run_reveal = run_cb.clone();
+                let run_open_with = run_cb.clone();
                 menu = menu
                     .separator()
                     .item(
                         PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                            w.dispatch_action(
-                                Box::new(crate::commands::Run {
-                                    command: crate::commands::Command::ShowInFinder,
-                                }),
-                                cx,
-                            );
+                            if let Some(run) = &run_reveal {
+                                run(crate::commands::Command::ShowInFinder, w, cx);
+                            }
                         }),
                     );
                 menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                    w.dispatch_action(
-                        Box::new(crate::commands::Run {
-                            command: crate::commands::Command::OpenWith,
-                        }),
-                        cx,
-                    );
+                    if let Some(run) = &run_open_with {
+                        run(crate::commands::Command::OpenWith, w, cx);
+                    }
                 }))
             };
 
