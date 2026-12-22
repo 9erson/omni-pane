@@ -84,17 +84,25 @@ enum Style {
 /// Streaming recursive-descent parser over pulldown-cmark events.
 struct State<'a> {
     events: std::vec::IntoIter<pulldown_cmark::Event<'a>>,
+    /// An event consumed early (by a sub-collector that stopped at a block
+    /// boundary) and handed back to the enclosing loop.
+    pending: Option<pulldown_cmark::Event<'a>>,
     budget: usize,
     truncated: bool,
 }
 
 impl<'a> State<'a> {
+    /// Next event, preferring one stashed by a sub-collector.
+    fn next_event(&mut self) -> Option<pulldown_cmark::Event<'a>> {
+        self.pending.take().or_else(|| self.events.next())
+    }
+
     /// Parse top-level blocks until EOF. With `until`, stop right after the
     /// container's matching End event (and include the returned blocks).
     fn parse_blocks(&mut self, until: Option<pulldown_cmark::TagEnd>) -> Vec<Block> {
         use pulldown_cmark::{Event, Tag, TagEnd};
         let mut blocks = Vec::new();
-        while let Some(event) = self.events.next() {
+        while let Some(event) = self.next_event() {
             match event {
                 Event::Start(Tag::Heading { level, .. }) => {
                     let runs = self.inline_runs(Some(TagEnd::Heading(level)));
@@ -132,11 +140,33 @@ impl<'a> State<'a> {
                 Event::Start(Tag::HtmlBlock) => {
                     let _ = self.raw_text(TagEnd::HtmlBlock);
                 }
+                // Tight list items emit bare inline events with no
+                // Paragraph wrapper; collect them into an implicit paragraph
+                // so their text renders. Inline starts join the same
+                // collector (the unknown-container skip below would drop
+                // them). The boundary event is stashed and handled by the
+                // enclosing loop.
+                Event::Text(_) | Event::Code(_) | Event::SoftBreak | Event::HardBreak => {
+                    self.pending = Some(event);
+                    let runs = self.inline_runs(None);
+                    if !runs.is_empty() {
+                        self.push(&mut blocks, Block::Paragraph { runs });
+                    }
+                }
+                Event::Start(
+                    tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. }),
+                ) => {
+                    self.pending = Some(Event::Start(tag));
+                    let runs = self.inline_runs(None);
+                    if !runs.is_empty() {
+                        self.push(&mut blocks, Block::Paragraph { runs });
+                    }
+                }
                 // Unknown or unsupported container: skip its content
                 // wholesale so nothing half-renders.
                 Event::Start(_) => {
                     let mut depth = 1usize;
-                    for inner in self.events.by_ref() {
+                    while let Some(inner) = self.next_event() {
                         match inner {
                             Event::Start(_) => depth += 1,
                             Event::End(_) => {
@@ -176,7 +206,7 @@ impl<'a> State<'a> {
         use pulldown_cmark::Event;
         let mut text = String::new();
         let mut depth = 1usize;
-        for event in self.events.by_ref() {
+        while let Some(event) = self.next_event() {
             match event {
                 Event::Start(_) => depth += 1,
                 Event::End(tag) => {
@@ -198,7 +228,7 @@ impl<'a> State<'a> {
     fn list_items(&mut self) -> Vec<Vec<Block>> {
         use pulldown_cmark::{Event, Tag, TagEnd};
         let mut items = Vec::new();
-        while let Some(event) = self.events.next() {
+        while let Some(event) = self.next_event() {
             match event {
                 Event::Start(Tag::Item) => {
                     let inner = self.parse_blocks(Some(TagEnd::Item));
@@ -226,7 +256,7 @@ impl<'a> State<'a> {
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut in_head = false;
         let mut row: Vec<String> = Vec::new();
-        while let Some(event) = self.events.next() {
+        while let Some(event) = self.next_event() {
             match event {
                 Event::Start(Tag::TableHead) => in_head = true,
                 Event::Start(Tag::TableRow) => row = Vec::new(),
@@ -271,11 +301,16 @@ impl<'a> State<'a> {
     /// Inline runs until `until` (an End event or None for EOF). Image
     /// syntax drops entirely; HTML strips to nothing; links keep only
     /// http(s) targets.
+    /// Inline runs until `until` (an End event, or None to run to the next
+    /// container boundary — used for tight list items, where the boundary
+    /// Start/End event is stashed in `pending` for the enclosing loop).
+    /// Image syntax drops entirely; HTML strips to nothing; links keep only
+    /// http(s) targets.
     fn inline_runs(&mut self, until: Option<pulldown_cmark::TagEnd>) -> Vec<Run> {
         use pulldown_cmark::{Event, Tag, TagEnd};
         let mut runs = Vec::new();
         let mut styles: Vec<Style> = Vec::new();
-        while let Some(event) = self.events.next() {
+        while let Some(event) = self.next_event() {
             match event {
                 Event::End(tag) => {
                     if Some(&tag) == until.as_ref() {
@@ -284,6 +319,10 @@ impl<'a> State<'a> {
                     match tag {
                         TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough => {
                             styles.pop();
+                        }
+                        _ if until.is_none() => {
+                            self.pending = Some(Event::End(tag));
+                            return runs;
                         }
                         _ => {}
                     }
@@ -316,7 +355,7 @@ impl<'a> State<'a> {
                     Tag::Image { .. } => {
                         // Drop the whole image container, alt text included.
                         let mut depth = 1usize;
-                        for inner in self.events.by_ref() {
+                        while let Some(inner) = self.next_event() {
                             match inner {
                                 Event::Start(_) => depth += 1,
                                 Event::End(_) => {
@@ -329,7 +368,14 @@ impl<'a> State<'a> {
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        // A container boundary in tight-item mode: stash it
+                        // for the enclosing block loop and stop collecting.
+                        if until.is_none() {
+                            self.pending = Some(Event::Start(tag));
+                            return runs;
+                        }
+                    }
                 },
                 Event::Text(t) => {
                     let style = styles.last().copied();
@@ -355,7 +401,7 @@ impl<'a> State<'a> {
         use pulldown_cmark::Event;
         let mut text = String::new();
         let mut depth = 1usize;
-        while let Some(event) = self.events.next() {
+        while let Some(event) = self.next_event() {
             match event {
                 Event::Start(_) => depth += 1,
                 Event::End(_) => {
@@ -382,6 +428,7 @@ pub fn parse(text: &str) -> Document {
     let events: Vec<_> = Parser::new_ext(text, options).collect();
     let mut state = State {
         events: events.into_iter(),
+        pending: None,
         budget: 0,
         truncated: false,
     };
@@ -531,6 +578,115 @@ mod tests {
             _ => String::new(),
         };
         assert!(text.contains("rest of the document"));
+    }
+
+    #[test]
+    fn tight_list_items_keep_their_text() {
+        let doc = parse("- bullet one\n- bullet two\n");
+        let Block::List { start, items } = &doc.blocks[0] else {
+            panic!("expected a list");
+        };
+        assert_eq!(*start, None);
+        assert_eq!(items.len(), 2);
+        // Tight items (no blank lines) arrive as bare inline events without
+        // a Paragraph wrapper; their text must still render.
+        assert_eq!(
+            items[0],
+            vec![Block::Paragraph {
+                runs: vec![Run::Text("bullet one".to_string())]
+            }]
+        );
+        assert_eq!(
+            items[1],
+            vec![Block::Paragraph {
+                runs: vec![Run::Text("bullet two".to_string())]
+            }]
+        );
+    }
+
+    #[test]
+    fn tight_list_items_keep_styled_runs_and_links() {
+        let doc = parse("- **bold** and `code`\n- [site](https://example.com)\n");
+        let Block::List { items, .. } = &doc.blocks[0] else {
+            panic!("expected a list");
+        };
+        let Block::Paragraph { runs } = &items[0][0] else {
+            panic!("expected a paragraph in the first item");
+        };
+        assert!(
+            runs.iter()
+                .any(|r| matches!(r, Run::Bold(s) if s == "bold"))
+        );
+        assert!(
+            runs.iter()
+                .any(|r| matches!(r, Run::Code(s) if s == "code"))
+        );
+        let Block::Paragraph { runs } = &items[1][0] else {
+            panic!("expected a paragraph in the second item");
+        };
+        assert!(matches!(runs[0], Run::Link { target: _, text: _ }));
+    }
+
+    #[test]
+    fn tight_nested_lists_keep_their_text() {
+        let doc = parse("- outer\n  - inner a\n  - inner b\n");
+        let Block::List { items, .. } = &doc.blocks[0] else {
+            panic!("expected a list");
+        };
+        assert!(
+            items[0]
+                .iter()
+                .any(|b| matches!(b, Block::Paragraph { runs } if text_of(runs) == "outer"))
+        );
+        let nested = items[0]
+            .iter()
+            .find_map(|b| matches!(b, Block::List { .. }).then_some(b))
+            .expect("inner list must nest");
+        let Block::List { items: inner, .. } = nested else {
+            unreachable!()
+        };
+        assert_eq!(
+            inner[0],
+            vec![Block::Paragraph {
+                runs: vec![Run::Text("inner a".to_string())]
+            }]
+        );
+    }
+
+    #[test]
+    fn loose_list_items_keep_their_text() {
+        let doc = parse("- one\n\n- two\n");
+        let Block::List { items, .. } = &doc.blocks[0] else {
+            panic!("expected a list");
+        };
+        assert_eq!(items.len(), 2);
+        assert!(
+            text_of(match &items[0][0] {
+                Block::Paragraph { runs } => runs,
+                _ => panic!(),
+            })
+            .contains("one")
+        );
+    }
+
+    #[test]
+    fn tight_list_item_text_survives_the_block_budget() {
+        // Paragraph + one-item list per cycle: the budget cuts mid-document.
+        let text: String = (0..3_000)
+            .map(|n| format!("p{N}\n\n- item{N}\n\n", N = n))
+            .collect();
+        let doc = parse(&text);
+        // The budget counts nested blocks too, so truncation lands before
+        // the top-level count reaches it; the flag is the contract.
+        assert!(doc.truncated);
+        // A retained list item keeps its text; nothing half-renders.
+        let retained = doc.blocks.iter().any(|b| {
+            matches!(b, Block::List { items, .. } if matches!(
+                items[0][0],
+                Block::Paragraph { ref runs } if text_of(runs).starts_with("item")
+            ))
+        });
+        assert!(retained, "retained list items must keep their text");
     }
 
     #[test]
