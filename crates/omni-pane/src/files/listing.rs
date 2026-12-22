@@ -1,13 +1,69 @@
 use super::{HashSet, Path, PathBuf, name};
-use omni_core::favorites::{RowSection, canonicalize, same_target};
+use objc2::rc::Retained;
+use objc2_foundation::NSString;
+use omni_core::favorites::{RowSection, canonicalize};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 
-/// Favorite membership of one emitted path, judged against the favorites
-/// set itself — never propagated from a parent section or ancestor row.
-/// Canonical matching covers non-canonical spellings (symlink entries).
-fn in_favorites(pins: &[PathBuf], path: &Path) -> bool {
-    pins.iter().any(|p| same_target(p, path, &canonicalize))
+/// Favorite membership for one listing load: canonical favorite forms are
+/// computed once instead of per row. The former per-row `in_favorites`
+/// called `same_target` for every emitted row × every favorite, and each
+/// miss ran `realpath` on both sides — tens of thousands of syscalls for a
+/// 10,000-entry folder next to the three default favorites. Mirrors
+/// `omni_core::favorites::same_target` exactly: raw equality first, then
+/// canonical equality where both sides canonicalize successfully (missing
+/// targets keep their stored-path identity and never match canonically).
+struct FavoritesIndex {
+    raw: Vec<PathBuf>,
+    canon: Vec<Option<PathBuf>>,
+}
+
+impl FavoritesIndex {
+    fn new(pins: &[PathBuf]) -> Self {
+        Self {
+            raw: pins.to_vec(),
+            canon: pins.iter().map(|p| canonicalize(p)).collect(),
+        }
+    }
+
+    /// `path_canon` is the caller's precomputed canonical form of `path`
+    /// (`None` when canonicalization failed, matching `same_target`'s
+    /// all-or-nothing canonical comparison).
+    fn matches(&self, path: &Path, path_canon: Option<&Path>) -> bool {
+        self.raw.iter().any(|p| p == path)
+            || path_canon.is_some() && self.canon.iter().any(|c| c.as_deref() == path_canon)
+    }
+}
+
+/// Canonical form of one read directory, from which child-entry canonical
+/// paths are derived without `realpath` calls: a non-symlink directory
+/// entry's realpath is exactly the parent's canonical path joined with the
+/// entry name — readdir yields the on-disk spelling of the final component,
+/// and the parent's canonical form already resolves every earlier component
+/// (symlinks, `.`/`..`, case). Symlink entries and unreadable parents fall
+/// back to per-path canonicalization with the same `None`-on-failure
+/// contract as `omni_core::favorites::canonicalize`.
+struct DirCanon {
+    dir: Option<PathBuf>,
+}
+
+impl DirCanon {
+    fn new(dir: &Path) -> Self {
+        Self {
+            dir: canonicalize(dir),
+        }
+    }
+
+    fn child(&self, path: &Path) -> Option<PathBuf> {
+        if let Some(dir) = &self.dir
+            && let Some(name) = path.file_name()
+            && let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+        {
+            return Some(dir.join(name));
+        }
+        canonicalize(path)
+    }
 }
 
 /// #266 unified deterministic entry comparator shared by the cached
@@ -24,16 +80,47 @@ pub(super) fn compare_entries(
     b: &str,
     b_folder: bool,
 ) -> std::cmp::Ordering {
-    use objc2_foundation::NSString;
-    let natural = |x: &str, y: &str| {
-        NSString::from_str(&x.to_lowercase())
-            .localizedStandardCompare(&NSString::from_str(&y.to_lowercase()))
-            .into()
-    };
-    b_folder
-        .cmp(&a_folder)
-        .then_with(|| natural(a, b))
-        .then_with(|| a.cmp(b))
+    compare_keys(
+        &EntrySortKey::new(a, a_folder),
+        a,
+        &EntrySortKey::new(b, b_folder),
+        b,
+    )
+}
+
+/// Sort key precomputed once per entry instead of per comparison: lowering
+/// and converting to `NSString` inside every comparison cost the sort
+/// ~2·n·log₂n string allocations and Objective-C conversions for n entries
+/// (~260k of each for a 10,000-entry folder). The key holds the identical
+/// folded text, so comparing keys is bit-identical to comparing the folded
+/// names through [`compare_entries`].
+struct EntrySortKey {
+    folder: bool,
+    folded: Retained<NSString>,
+}
+
+impl EntrySortKey {
+    fn new(raw: &str, folder: bool) -> Self {
+        Self {
+            folder,
+            folded: NSString::from_str(&raw.to_lowercase()),
+        }
+    }
+}
+
+/// The single comparison core behind [`compare_entries`]: folder-first
+/// ordering, then `localizedStandardCompare` over the pre-folded keys, then
+/// the exact case-sensitive byte tie-break on the raw names.
+fn compare_keys(
+    ka: &EntrySortKey,
+    raw_a: &str,
+    kb: &EntrySortKey,
+    raw_b: &str,
+) -> std::cmp::Ordering {
+    kb.folder
+        .cmp(&ka.folder)
+        .then_with(|| ka.folded.localizedStandardCompare(&kb.folded).into())
+        .then_with(|| raw_a.cmp(raw_b))
 }
 
 /// Injectable filesystem listing seam (reused by #176 folder sizes).
@@ -146,7 +233,9 @@ pub(super) fn is_entry(row: &Row) -> bool {
 }
 
 /// One directory read shared by the cached directory-source and the fallback
-/// listing path: builds rows and natural-sorts them (folders first).
+/// listing path: builds rows and natural-sorts them (folders first). Sorting
+/// decorates each entry with its [`EntrySortKey`] once so the comparator
+/// never rebuilds lowercased `NSString`s per comparison.
 fn read_entries(path: &Path, hidden: bool, details: bool) -> Result<Vec<(String, Row)>, String> {
     let entries = std::fs::read_dir(path).map_err(|e| format!("{} · {e}", name(path)))?;
     let mut sniff_budget = SNIFF_BUDGET_PER_READ;
@@ -162,8 +251,15 @@ fn read_entries(path: &Path, hidden: bool, details: bool) -> Result<Vec<(String,
         let row = row_from_entry(entry, folder, details, &mut sniff_budget);
         rows.push((label.to_string_lossy().into_owned(), row));
     }
-    rows.sort_by(|(a, x), (b, y)| compare_entries(a, x.folder, b, y.folder));
-    Ok(rows)
+    let mut decorated: Vec<(EntrySortKey, String, Row)> = rows
+        .into_iter()
+        .map(|(label, row)| (EntrySortKey::new(&label, row.folder), label, row))
+        .collect();
+    decorated.sort_by(|(ka, la, _), (kb, lb, _)| compare_keys(ka, la, kb, lb));
+    Ok(decorated
+        .into_iter()
+        .map(|(_, label, row)| (label, row))
+        .collect())
 }
 
 /// Default OS filesystem implementation of [`DirSource`].
@@ -218,6 +314,7 @@ impl ListingCache {
         hidden: bool,
         source: &dyn DirSource,
     ) -> Listing {
+        let favorites = FavoritesIndex::new(pins);
         let mut list = Listing::default();
         if let Some(dir) = dir {
             // Directory-tab mode keeps only its own directory entry.
@@ -228,7 +325,7 @@ impl ListingCache {
                 &HashSet::new(),
                 hidden,
                 true,
-                pins,
+                &favorites,
                 source,
                 &mut list,
             );
@@ -247,8 +344,9 @@ impl ListingCache {
                     list.rows
                         .push(Row::favorite_entry(p.clone(), folder, true, missing));
                     if folder && !missing && expanded.contains(p) {
-                        let pushed = self
-                            .flatten_dir(p, 1, expanded, hidden, false, pins, source, &mut list);
+                        let pushed = self.flatten_dir(
+                            p, 1, expanded, hidden, false, &favorites, source, &mut list,
+                        );
                         // #265: expanded empty favorite → `Empty` placeholder.
                         if pushed == 0 && list.error.is_none() {
                             list.rows.push(Row::placeholder(p, 1));
@@ -260,11 +358,12 @@ impl ListingCache {
                 list.rows.push(Row::header(RowSection::WorkspaceDivider));
                 for p in roots {
                     let mut root = Row::folder(p.clone(), false);
-                    root.favorite = in_favorites(pins, p);
+                    root.favorite = favorites.matches(p, canonicalize(p).as_deref());
                     list.rows.push(root);
                     if expanded.contains(p) {
-                        let pushed = self
-                            .flatten_dir(p, 1, expanded, hidden, false, pins, source, &mut list);
+                        let pushed = self.flatten_dir(
+                            p, 1, expanded, hidden, false, &favorites, source, &mut list,
+                        );
                         // #265: expanded empty root → `Empty` placeholder.
                         if pushed == 0 && list.error.is_none() {
                             list.rows.push(Row::placeholder(p, 1));
@@ -284,7 +383,7 @@ impl ListingCache {
         expanded: &HashSet<PathBuf>,
         hidden: bool,
         details: bool,
-        pins: &[PathBuf],
+        favorites: &FavoritesIndex,
         source: &dyn DirSource,
         list: &mut Listing,
     ) -> usize {
@@ -303,6 +402,7 @@ impl ListingCache {
         let children = self.entries[path].clone();
         // #267: zero-extra-read synchronous count from the cached child list.
         set_item_count(&mut list.rows, path, visible_child_count(&children, hidden));
+        let dir_canon = DirCanon::new(path);
         let mut pushed = 0usize;
         for mut row in children {
             row.depth = depth;
@@ -310,8 +410,11 @@ impl ListingCache {
             // set, never inherited from an ancestor: a child of a pinned
             // directory tab or workspace root only carries the star when it
             // is itself favorited.
-            row.favorite = in_favorites(pins, &row.path);
-            let recurse = (row.folder && expanded.contains(&row.path)).then(|| row.path.clone());
+            row.favorite = favorites.matches(&row.path, dir_canon.child(&row.path).as_deref());
+            // The `is_empty` guard skips a pointless per-row hash of the
+            // path: an empty expansion set can never recurse.
+            let recurse = (!expanded.is_empty() && row.folder && expanded.contains(&row.path))
+                .then(|| row.path.clone());
             list.rows.push(row);
             pushed += 1;
             if let Some(child) = recurse {
@@ -321,7 +424,7 @@ impl ListingCache {
                     expanded,
                     hidden,
                     false,
-                    pins,
+                    favorites,
                     source,
                     list,
                 );
@@ -529,9 +632,10 @@ impl Listing {
         favorites_expanded: bool,
         hidden: bool,
     ) -> Self {
+        let favorites = FavoritesIndex::new(&pins);
         let mut list = Self::default();
         if let Some(dir) = dir {
-            list.read(&dir, 0, &HashSet::new(), hidden, true, &pins);
+            list.read(&dir, 0, &HashSet::new(), hidden, true, &favorites);
         } else {
             list.rows.push(Row::header(RowSection::FavoritesHeader));
             if favorites_expanded {
@@ -541,7 +645,7 @@ impl Listing {
                     list.rows
                         .push(Row::favorite_entry(p.clone(), folder, true, missing));
                     if folder && !missing && expanded.contains(p) {
-                        let pushed = list.read(p, 1, &expanded, hidden, false, &pins);
+                        let pushed = list.read(p, 1, &expanded, hidden, false, &favorites);
                         if pushed == 0 && list.error.is_none() {
                             list.rows.push(Row::placeholder(p, 1));
                         }
@@ -552,10 +656,10 @@ impl Listing {
                 list.rows.push(Row::header(RowSection::WorkspaceDivider));
                 for p in &roots {
                     let mut root = Row::folder(p.clone(), false);
-                    root.favorite = in_favorites(&pins, p);
+                    root.favorite = favorites.matches(p, canonicalize(p).as_deref());
                     list.rows.push(root);
                     if expanded.contains(p) {
-                        let pushed = list.read(p, 1, &expanded, hidden, false, &pins);
+                        let pushed = list.read(p, 1, &expanded, hidden, false, &favorites);
                         if pushed == 0 && list.error.is_none() {
                             list.rows.push(Row::placeholder(p, 1));
                         }
@@ -574,7 +678,7 @@ impl Listing {
         expanded: &HashSet<PathBuf>,
         hidden: bool,
         details: bool,
-        pins: &[PathBuf],
+        favorites: &FavoritesIndex,
     ) -> usize {
         self.watched.insert(path.to_owned());
         let rows = match read_entries(path, hidden, details) {
@@ -590,15 +694,19 @@ impl Listing {
             .filter(|(_, r)| hidden || !name(&r.path).starts_with('.'))
             .count();
         set_item_count(&mut self.rows, path, visible);
+        let dir_canon = DirCanon::new(path);
         let mut pushed = 0usize;
         for (_, mut row) in rows {
             row.depth = depth;
-            row.favorite = in_favorites(pins, &row.path);
-            let recurse = (row.folder && expanded.contains(&row.path)).then(|| row.path.clone());
+            row.favorite = favorites.matches(&row.path, dir_canon.child(&row.path).as_deref());
+            // The `is_empty` guard skips a pointless per-row hash of the
+            // path: an empty expansion set can never recurse.
+            let recurse = (!expanded.is_empty() && row.folder && expanded.contains(&row.path))
+                .then(|| row.path.clone());
             self.rows.push(row);
             pushed += 1;
             if let Some(child) = recurse {
-                let nested = self.read(&child, depth + 1, expanded, hidden, false, pins);
+                let nested = self.read(&child, depth + 1, expanded, hidden, false, favorites);
                 // #265: an expanded child with no visible children gets a
                 // single `Empty` placeholder; a failed read never does.
                 if nested == 0 && self.error.is_none() {

@@ -290,6 +290,18 @@ pub struct Files {
     /// Empty-space marquee drag in a directory tab (#328): pending press or
     /// live drag state; `None` on the sidebar tree.
     marquee: Option<view::MarqueeState>,
+    /// Lazily rebuilt per listing generation: every selectable entry path in
+    /// visual order. Selection retention, the copy/file-target resolvers and
+    /// the footer summary all consume this snapshot, so per-frame resolvers
+    /// never re-clone the full listing (a 10,000-entry directory tab made
+    /// every GPUI frame pay tens of thousands of path clones). Guarded by a
+    /// rows fingerprint so any rows replacement drops it.
+    selectable_cache: std::cell::RefCell<Option<((usize, usize), std::sync::Arc<Vec<PathBuf>>)>>,
+    /// Entry and hidden-entry counts of the current rows for the footer
+    /// summary, fingerprint-guarded like [`Self::selectable_cache`] (purely
+    /// derived from entry/placeholder flags and dot-prefixed names; folder
+    /// sizes and item-count badges never change them).
+    entry_counts: std::cell::RefCell<((usize, usize), (usize, usize))>,
 }
 
 impl Files {
@@ -479,6 +491,8 @@ impl Files {
             nav_gesture: NavGestureState::new(),
             nav_clock: 0,
             marquee: None,
+            selectable_cache: std::cell::RefCell::new(None),
+            entry_counts: std::cell::RefCell::new(((usize::MAX, 0), (0, 0))),
         };
         // A directory tab opened from the tree (or a session-restored tab
         // the user previously opened) records its folder as visited (#314);
@@ -687,9 +701,42 @@ impl Files {
     }
     /// Live footer counts for the active directory: total visible items and
     /// visible dot-prefixed hidden entries. Derived from the current rows
-    /// with zero extra filesystem reads.
+    /// with zero extra filesystem reads; cached per listing generation
+    /// (fingerprint-guarded) rather than recomputed per consuming frame.
     pub fn directory_counts(&self) -> (usize, usize) {
-        listing::directory_counts(&self.rows)
+        let fingerprint = self.rows_fingerprint();
+        let mut cached = self.entry_counts.borrow_mut();
+        if cached.0 != fingerprint {
+            *cached = (fingerprint, listing::directory_counts(&self.rows));
+        }
+        cached.1
+    }
+    /// O(1) identity of the current rows buffer: the slice address plus its
+    /// length. Any rows replacement (a refresh completion swapping the
+    /// listing, or a test assigning `rows` directly) changes the fingerprint
+    /// and drops both derived caches; in-place edits that keep the buffer
+    /// (folder sizes, item-count badges) never invalidate them because they
+    /// cannot change selectable membership or entry counts.
+    fn rows_fingerprint(&self) -> (usize, usize) {
+        (
+            std::ptr::from_ref(self.rows.as_slice()).addr(),
+            self.rows.len(),
+        )
+    }
+    /// Every selectable entry path of the current listing, in visual order.
+    /// Rebuilt lazily per rows generation; shared across the selection
+    /// retention, the copy/file-target resolvers and the footer summary so
+    /// per-frame callers never re-snapshot the full listing.
+    fn selectable_snapshot(&self) -> std::sync::Arc<Vec<PathBuf>> {
+        let fingerprint = self.rows_fingerprint();
+        if let Some((cached_fp, snapshot)) = self.selectable_cache.borrow().as_ref()
+            && *cached_fp == fingerprint
+        {
+            return snapshot.clone();
+        }
+        let snapshot = std::sync::Arc::new(listing::selectable_paths(&self.rows));
+        *self.selectable_cache.borrow_mut() = Some((fingerprint, snapshot.clone()));
+        snapshot
     }
     pub fn add_root(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !path.is_dir() {
@@ -964,11 +1011,19 @@ impl Files {
                 // directory tab on every refresh, the sidebar tree on folder
                 // collapse, the hidden-file toggle and external deletion.
                 // Still-present selections stay; a vanished anchor or
-                // primary is repaired onto a survivor by the model.
-                let present = listing::selectable_paths(&this.rows);
-                this.selection.retain_present(&present);
-                if this.history.current().is_some() || !this.selection.is_empty() {
-                    this.selected = this.selection.primary().map(Path::to_path_buf);
+                // primary is repaired onto a survivor by the model. An empty
+                // selection has nothing to retain, so the present-path
+                // snapshot (a clone of every entry path) is skipped.
+                if this.selection.is_empty() {
+                    if this.history.current().is_some() {
+                        this.selected = None;
+                    }
+                } else {
+                    let present = this.selectable_snapshot();
+                    this.selection.retain_present(&present);
+                    if this.history.current().is_some() || !this.selection.is_empty() {
+                        this.selected = this.selection.primary().map(Path::to_path_buf);
+                    }
                 }
                 // #276: apply the completion's scroll intent — a navigation
                 // resets to the top of the swapped listing; a reveal centers
@@ -1019,7 +1074,7 @@ impl Files {
     /// #327/#329: current multi-selection in visual order (directory tabs
     /// and the sidebar tree).
     pub fn selected_paths(&self) -> Vec<PathBuf> {
-        let selectable = listing::selectable_paths(&self.rows);
+        let selectable = self.selectable_snapshot();
         self.selection.ordered_selected(&selectable)
     }
 
