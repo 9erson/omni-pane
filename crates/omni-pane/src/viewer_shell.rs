@@ -51,6 +51,13 @@ impl ViewerShell {
         }
     }
 
+    /// The owning tab's dispatch callback, for windowed tests that
+    /// invoke a viewer exactly as its context menu does.
+    #[cfg(test)]
+    pub(crate) fn dispatch_callback(&self) -> Option<Arc<dyn Fn(Command, &mut Window, &mut App)>> {
+        self.workspace_run.clone()
+    }
+
     /// The base surface element: stable element id, the viewer's key
     /// context and the tracked focus handle. Viewers chain their own
     /// listeners, styling and children onto the returned element.

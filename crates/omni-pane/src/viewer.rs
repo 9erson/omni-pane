@@ -14,7 +14,7 @@ use gpui_component::{
     ActiveTheme, Sizable,
     button::Button,
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu},
 };
 use image::{
     AnimationDecoder, DynamicImage, Frame, ImageFormat, ImageReader, Rgba, RgbaImage,
@@ -654,7 +654,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
 pub struct ImageView {
     path: PathBuf,
     zoom: ZoomState,
-    focus: FocusHandle,
+    pub(crate) shell: crate::viewer_shell::ViewerShell,
     cache: Entity<BoundedTabImageCache>,
     viewport_bounds: Bounds<Pixels>,
     drag_last: Option<Point<Pixels>>,
@@ -680,11 +680,7 @@ pub struct ImageView {
     svg_render_task: Option<Task<()>>,
     svg_status: Option<String>,
     svg_footer_notice: Option<String>,
-    watch: crate::file_watch::FileWatch,
     error: Option<String>,
-    /// The owning tab's dispatch path: activation-before-dispatch on this
-    /// tab, so surface menus act on their own tab in background panes.
-    pub(crate) workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
 }
 
 impl ImageView {
@@ -697,11 +693,11 @@ impl ImageView {
     ) -> Self {
         let cache = BoundedTabImageCache::new(cx);
         let format = detect_image_format(&path).unwrap_or("Image").to_owned();
-        let watch = crate::file_watch::FileWatch::for_path(path.clone());
+        let shell = crate::viewer_shell::ViewerShell::new(&path, on_command, cx);
         let mut this = Self {
             path,
             zoom,
-            focus: cx.focus_handle(),
+            shell,
             cache,
             viewport_bounds: Bounds::default(),
             drag_last: None,
@@ -730,9 +726,7 @@ impl ImageView {
             svg_render_task: None,
             svg_status: None,
             svg_footer_notice: None,
-            watch,
             error: None,
-            workspace_run: Some(on_command),
         };
         cx.on_release(|this, cx| {
             if let Some(image) = this.large_image.take() {
@@ -750,7 +744,7 @@ impl ImageView {
 
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
-            self.watch.set_path(path.clone());
+            self.shell.watch.set_path(path.clone());
             self.path = path;
             self.reload(window, cx);
         }
@@ -927,7 +921,7 @@ impl ImageView {
         if self.svg_split {
             self.svg_split = false;
             self.svg_render_task = None;
-            window.focus(&self.focus);
+            window.focus(&self.shell.focus);
             cx.notify();
             return;
         }
@@ -1024,7 +1018,7 @@ impl ImageView {
         }
         self.svg_footer_notice = None;
         self.svg_info = Some(info);
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         let renderer = cx.svg_renderer();
         self.svg_render_task = Some(cx.spawn_in(window, async move |weak, cx| {
             Timer::after(Duration::from_millis(150)).await;
@@ -1039,7 +1033,7 @@ impl ImageView {
                 })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.watch.fresh(generation) || !this.svg_split {
+                if !this.shell.watch.fresh(generation) || !this.svg_split {
                     if let Ok(image) = rendered {
                         cx.drop_image(image, Some(window));
                     }
@@ -1076,8 +1070,8 @@ impl ImageView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.watch.bump();
-        let generation = self.watch.generation();
+        self.shell.watch.bump();
+        let generation = self.shell.watch.generation();
         self.probed = false;
         self.error = None;
         self.resize_debounce = None;
@@ -1106,7 +1100,7 @@ impl ImageView {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.watch.fresh(generation) {
+                if !this.shell.watch.fresh(generation) {
                     if let Ok(
                         ProbedImage::Large { image, .. } | ProbedImage::NativeDecoded { image, .. },
                     ) = outcome.result
@@ -1115,7 +1109,7 @@ impl ImageView {
                     }
                     return;
                 }
-                this.watch.observe(outcome.stamp);
+                this.shell.watch.observe(outcome.stamp);
                 this.file_size = outcome.file_size;
                 this.format = outcome.format;
                 let orientation = outcome.exif.orientation;
@@ -1191,7 +1185,7 @@ impl ImageView {
         {
             return;
         }
-        let generation = self.watch.generation();
+        let generation = self.shell.watch.generation();
         let path = self.path.clone();
         let orientation = self.exif.orientation;
         let native_decoded = self.is_native_decoded;
@@ -1207,7 +1201,7 @@ impl ImageView {
             });
             let result = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.watch.fresh(generation) || !this.is_large {
+                if !this.shell.watch.fresh(generation) || !this.is_large {
                     if let Ok(image) = result {
                         cx.drop_image(image, Some(window));
                     }
@@ -1325,84 +1319,14 @@ impl ImageView {
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.drag_last = None;
     }
-
-    fn render_error_card(&self, reason: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let card_bg = cx.theme().muted;
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .child(
-                div()
-                    .max_w(px(420.))
-                    .p_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(name(&self.path)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(muted)
-                            .child(format!("Format: {}", self.format)),
-                    )
-                    .child(div().text_color(cx.theme().danger).child(reason.to_owned()))
-                    .child(
-                        div()
-                            .mt_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("image-retry")
-                                    .small()
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
-                            )
-                            .child(
-                                Button::new("image-reveal")
-                                    .small()
-                                    .label("Show in Finder")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(run) = &this.workspace_run {
-                                            run(Command::ShowInFinder, w, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("image-open-with")
-                                    .small()
-                                    .label("Open With…")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(run) = &this.workspace_run {
-                                            run(Command::OpenWith, w, cx);
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
 }
 
 impl crate::file_watch::Watched for ImageView {
     fn watch(&self) -> &crate::file_watch::FileWatch {
-        &self.watch
+        &self.shell.watch
     }
     fn watch_mut(&mut self) -> &mut crate::file_watch::FileWatch {
-        &mut self.watch
+        &mut self.shell.watch
     }
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.reload(w, cx);
@@ -1411,7 +1335,7 @@ impl crate::file_watch::Watched for ImageView {
 
 impl Focusable for ImageView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+        self.shell.focus.clone()
     }
 }
 
@@ -1439,68 +1363,43 @@ impl Render for ImageView {
         .absolute()
         .inset_0();
 
-        let run_cb = self.workspace_run.clone();
+        let run_cb = self.shell.workspace_run.clone();
+        let menu_path = self.path.clone();
         let is_svg_menu = self.format == "SVG";
-        let context_menu =
-            move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
-                use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
-                let image = |c| Command::Viewer(ViewerCommand::Image(c));
-                for (label, cmd) in [
-                    ("Zoom In", image(ImageViewCommand::ZoomIn)),
-                    ("Zoom Out", image(ImageViewCommand::ZoomOut)),
-                    ("Zoom to Fit", image(ImageViewCommand::ZoomFit)),
-                    ("Actual Size (100%)", image(ImageViewCommand::ZoomActual)),
-                ] {
-                    let run_cb = run_cb.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(super::commands::shortcut_label(label, cmd, w))
-                            .on_click(move |_, w, cx| {
-                                if let Some(run) = &run_cb {
-                                    run(cmd, w, cx);
-                                }
-                            }),
-                    );
+        // The context menu is generated once per open from the registry
+        // rows the palette and shortcuts already show (ViewerShell), with
+        // the same applicability truth as the palette: transform presets
+        // only for sources they apply to, the SVG split only on SVG tabs,
+        // plus the shared #326 tail.
+        let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
+            use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+            let rows = crate::viewer_shell::viewer_menu_rows(|c| {
+                let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
+                    return false;
+                };
+                if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
+                    return is_svg_menu;
                 }
-                if is_svg_menu {
-                    let run_svg = run_cb.clone();
-                    let cmd = image(ImageViewCommand::ToggleSvgSource);
-                    menu = menu.separator().item(
-                        PopupMenuItem::new(super::commands::shortcut_label(
-                            "Toggle SVG Source Split",
-                            cmd,
-                            w,
-                        ))
-                        .on_click(move |_, w, cx| {
-                            if let Some(run) = &run_svg {
-                                run(cmd, w, cx);
-                            }
-                        }),
-                    );
-                }
-                // #326: external handoff standardizes on the unified
-                // `Show in Finder` / `Open With…` commands; every item rides
-                // the owning tab's dispatch path (activation-before-dispatch)
-                // so a background pane's menu acts on its own tab.
-                let run_reveal = run_cb.clone();
-                let run_open_with = run_cb.clone();
-                menu = menu
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                            if let Some(run) = &run_reveal {
-                                run(Command::ShowInFinder, w, cx);
-                            }
-                        }),
-                    );
-                menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
-                    if let Some(run) = &run_open_with {
-                        run(Command::OpenWith, w, cx);
+                match image_cmd.preset() {
+                    Some(preset) => {
+                        omni_core::media_transforms::convert_preset_applies(&menu_path, preset)
                     }
-                }))
-            };
+                    None => true,
+                }
+            });
+            crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
+        };
 
         let content: gpui::AnyElement = if let Some(reason) = self.error.clone() {
-            self.render_error_card(&reason, cx)
+            crate::viewer_shell::render_error_card(
+                &name(&self.path),
+                &[format!("Format: {}", self.format)],
+                None,
+                &reason,
+                |this, w, cx| this.reload(w, cx),
+                &self.shell,
+                cx,
+            )
         } else if !self.probed {
             div().size_full().into_any_element()
         } else if self.svg_split
@@ -1509,7 +1408,7 @@ impl Render for ImageView {
             let (iw, ih, vw, vh) = self.image_and_view_size();
             let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
             img(render_img)
-                .id(("viewer-svg-live", self.watch.generation()))
+                .id(("viewer-svg-live", self.shell.watch.generation()))
                 .object_fit(ObjectFit::Fill)
                 .absolute()
                 .left(px(x as f32))
@@ -1522,7 +1421,7 @@ impl Render for ImageView {
                 let (iw, ih, vw, vh) = self.image_and_view_size();
                 let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
                 img(render_img)
-                    .id(("viewer-large-img", self.watch.generation()))
+                    .id(("viewer-large-img", self.shell.watch.generation()))
                     .object_fit(ObjectFit::Fill)
                     .absolute()
                     .left(px(x as f32))
@@ -1540,7 +1439,7 @@ impl Render for ImageView {
             // Attach a stable ElementId so GPUI's `Img` maintains `ImgState` and
             // schedules `request_animation_frame()` for animated GIF and WebP files.
             img(self.path.clone())
-                .id(("viewer-img", self.watch.generation()))
+                .id(("viewer-img", self.shell.watch.generation()))
                 .object_fit(ObjectFit::Fill)
                 .absolute()
                 .left(px(x as f32))
@@ -1552,17 +1451,18 @@ impl Render for ImageView {
             // Unsized SVG before first rasterization completes: mount `img(path)` inside
             // the tab cache so `BoundedTabImageCache::load` decodes and reports dimensions.
             img(self.path.clone())
-                .id(("viewer-img", self.watch.generation()))
+                .id(("viewer-img", self.shell.watch.generation()))
                 .w(px(0.))
                 .h(px(0.))
                 .into_any_element()
         };
 
-        let preview_surface = div()
-            .id("image-viewer-surface")
-            .key_context(crate::command_registry::KEY_CTX_IMAGE)
-            .track_focus(&self.focus)
-            .size_full()
+        let preview_surface = self
+            .shell
+            .surface(
+                "image-viewer-surface",
+                crate::command_registry::KEY_CTX_IMAGE,
+            )
             .relative()
             .overflow_hidden()
             .bg(cx.theme().background)

@@ -137,8 +137,8 @@ fn background_pane_viewer_menu_dispatches_to_its_own_tab(cx: &mut TestAppContext
             workspace.update(cx, |workspace, cx| match workspace.views.get(&tab_b) {
                 Some(TabView::Image(view)) => view
                     .read(cx)
-                    .workspace_run
-                    .clone()
+                    .shell
+                    .dispatch_callback()
                     .expect("viewer dispatch callback wired"),
                 _ => panic!("expected an image view for the background tab"),
             })
