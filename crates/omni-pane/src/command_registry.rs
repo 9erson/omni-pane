@@ -463,6 +463,71 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         audio(AudioCommand::GoToEnd),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
+    spec(
+        "Export Markdown as HTML…",
+        Command::Export(omni_core::export::Export::Html),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export Markdown as Plain Text…",
+        Command::Export(omni_core::export::Export::Plain),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export Source as Markdown Code Block…",
+        Command::Export(omni_core::export::Export::Markdown),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export Python as Jupyter Notebook…",
+        Command::Export(omni_core::export::Export::Notebook),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export JSON Array as JSON Lines…",
+        Command::Export(omni_core::export::Export::JsonLines),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export Records or Config as JSON…",
+        Command::Export(omni_core::export::Export::Json),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export Records as CSV…",
+        Command::Export(omni_core::export::Export::Csv),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export Records as TSV…",
+        Command::Export(omni_core::export::Export::Tsv),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export JSON as YAML…",
+        Command::Export(omni_core::export::Export::Yaml),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export JSON as TOML…",
+        Command::Export(omni_core::export::Export::Toml),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export Text with LF…",
+        Command::Export(omni_core::export::Export::Lf),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export Text with CRLF…",
+        Command::Export(omni_core::export::Export::Crlf),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export Text as UTF-16 LE…",
+        Command::Export(omni_core::export::Export::Utf16),
+        CommandScope::Editor,
+    ),
     spec("Format JSON", Command::FormatJson, CommandScope::JsonEditor),
     spec("Minify JSON", Command::MinifyJson, CommandScope::JsonEditor),
     spec(
@@ -738,6 +803,22 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("cmd-i", Command::GetInfo, KEY_CTX_FILES_NON_INPUT),
 ];
 
+pub(crate) fn requires_loaded_view(command: &Command) -> bool {
+    PALETTE_COMMANDS.iter().any(|s| {
+        s.command == *command
+            && matches!(
+                s.scope,
+                CommandScope::Editor
+                    | CommandScope::JsonEditor
+                    | CommandScope::JsonFile
+                    | CommandScope::PythonEditor
+                    | CommandScope::MarkdownSource
+                    | CommandScope::MarkdownPreview
+                    | CommandScope::Viewer(_)
+            )
+    })
+}
+
 /// Zero-allocation MRU label lookup for a dispatched command.
 pub(crate) fn palette_label(cmd: &Command) -> Option<&'static str> {
     PALETTE_COMMANDS
@@ -862,6 +943,16 @@ pub(crate) fn command_applies(
     file_targets: &[crate::file_target::FileTarget],
     command: &Command,
 ) -> bool {
+    if let Command::Export(target) = command {
+        let ext = active_path
+            .and_then(Path::extension)
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let json = sniffed_json_language == Some("json") || ext == "json";
+        return matches!(tab.map(|t| &t.resource), Some(Resource::Editor(_)))
+            && target.applies(&ext, json);
+    }
     if let Command::Viewer(viewer) = command {
         if !scope_applies(
             tab,

@@ -145,6 +145,7 @@ pub(super) enum Command {
     File(usize),
     MoveTab,
     MoveTo(Id),
+    Export(omni_core::export::Export),
     FormatJson,
     MinifyJson,
     ValidateJson,
@@ -170,6 +171,12 @@ impl Workspace {
         cx: &mut Context<Workspace>,
     ) {
         match transform(text) {
+            Ok(rewritten) if !omni_core::export::same_tokens(text, &rewritten) => {
+                self.report_toast(
+                    "JSON unchanged. Formatting would alter duplicate keys, numbers or escapes",
+                    cx,
+                );
+            }
             Ok(rewritten) => {
                 self.rewrite_editor_buffer(doc, rewritten, w, cx);
                 self.report_toast(done, cx);
@@ -547,6 +554,15 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .views
+            .get(&self.state.current())
+            .is_some_and(|v| v.is_large())
+            && crate::command_registry::requires_loaded_view(&cmd)
+        {
+            self.report_toast("This file is open read-only", cx);
+            return;
+        }
         // Zero-allocation MRU lookup against the static command registry.
         if let Some(name) = palette_label(&cmd) {
             self.command_mru.record(name);
@@ -610,6 +626,68 @@ impl Workspace {
             // workspace persist its layout through its on_app_quit callback.
             Command::Quit => cx.quit(),
             Command::SaveAs => self.save(self.state.current(), true, false, w, cx),
+            Command::Export(target) => {
+                let Some(active) = self.state.tab(self.state.current()) else {
+                    return;
+                };
+                let Resource::Editor(doc) = active.resource else {
+                    return;
+                };
+                let (language, pathed) = self.json_gate_languages(doc);
+                let source = self.state.docs()[&doc].path.clone();
+                if !command_applies(
+                    Some(active),
+                    Some(&language),
+                    Some(&pathed),
+                    source.as_deref(),
+                    false,
+                    &[],
+                    &cmd,
+                ) {
+                    return;
+                }
+                let Some(snapshot) = self.editor_text(doc) else {
+                    return;
+                };
+                let ext = source
+                    .as_ref()
+                    .and_then(|p| p.extension()?.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let name = source
+                    .as_ref()
+                    .and_then(|p| p.file_stem()?.to_str())
+                    .unwrap_or("Untitled");
+                let suggested = format!("{name}-export.{}", target.extension(&ext));
+                let directory = source
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_owned())
+                    .unwrap_or_else(crate::home);
+                let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
+                cx.spawn_in(w, async move |weak, cx| {
+                    let Ok(Ok(Some(path))) = answer.await else {
+                        return;
+                    };
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            target
+                                .convert(&ext, &snapshot)
+                                .and_then(|bytes| omni_core::export::write_copy(&path, &bytes))
+                                .map(|_| path)
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        let message = match result {
+                            Ok(path) => format!("Exported {}", path.display()),
+                            Err(e) => format!("Export failed — {e:#}"),
+                        };
+                        this.report_toast(message, cx);
+                    });
+                })
+                .detach();
+            }
             Command::NewTab => {
                 let resource = self.scratch();
                 self.add(resource, false, w, cx);
@@ -1683,17 +1761,22 @@ impl Workspace {
             .selection_files(w, cx)
             .is_some_and(|files| !files.read(cx).selected_paths().is_empty());
         let file_targets = self.resolve_file_targets(w, cx);
+        let paged = self
+            .views
+            .get(&self.state.current())
+            .is_some_and(|v| v.is_large());
         let gate = |command: &Command| {
-            command_applies(
-                active,
-                Some(sniffed_json_language.as_str()),
-                Some(pathed_json_language.as_str()),
-                self.copyable_active_path(self.state.current())
-                    .map(|p| p.as_path()),
-                explorer_selection,
-                &file_targets,
-                command,
-            )
+            !(paged && crate::command_registry::requires_loaded_view(command))
+                && command_applies(
+                    active,
+                    Some(sniffed_json_language.as_str()),
+                    Some(pathed_json_language.as_str()),
+                    self.copyable_active_path(self.state.current())
+                        .map(|p| p.as_path()),
+                    explorer_selection,
+                    &file_targets,
+                    command,
+                )
         };
         if let Some(Overlay::Palette { palette, files, .. }) = &self.overlay {
             let query = palette.match_query();

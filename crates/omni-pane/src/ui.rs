@@ -1164,7 +1164,10 @@ impl Render for Workspace {
                         // multi-selection summary) binds the Inspector,
                         // transform verbs (active-tab scoped) hide;
                         // metadata-only display.
-                        let transforms_tab = if inspected.is_some() || summary.is_some() {
+                        let transforms_tab = if inspected.is_some()
+                            || summary.is_some()
+                            || self.views.get(&current_id).is_some_and(|v| v.is_large())
+                        {
                             None
                         } else {
                             tab
@@ -1367,6 +1370,9 @@ impl Workspace {
         cx: &App,
     ) -> Option<omni_core::tab_toolbar::TabToolbar> {
         use omni_core::tab_toolbar::{ToolbarViewKind, build_tab_toolbar};
+        if self.views.get(&tab).is_some_and(|v| v.is_large()) {
+            return None;
+        }
         let (kind, edit_mode, dirty) =
             match self.views.get(&tab).and_then(|view| view.toolbar_state(cx)) {
                 Some(state) => state,

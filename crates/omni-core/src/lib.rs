@@ -14,6 +14,7 @@ pub mod directory_columns;
 pub mod explorer_keyboard;
 pub mod explorer_menu;
 pub mod explorer_state;
+pub mod export;
 pub mod external_open;
 pub mod favorites;
 pub mod json;

@@ -268,7 +268,8 @@ pub(crate) fn inspector_transforms(
             matches!(spec.scope, CommandScope::Editor | CommandScope::JsonEditor)
                 && matches!(
                     spec.command,
-                    Command::SortLines
+                    Command::Export(_)
+                        | Command::SortLines
                         | Command::DeduplicateLines
                         | Command::TrimTrailingWhitespace
                         | Command::Base64Encode
@@ -336,7 +337,7 @@ mod tests {
         }
     }
 
-    const TEXT_TRANSFORMS: [&str; 8] = [
+    const TEXT_TRANSFORMS: [&str; 12] = [
         "Sort Lines",
         "Deduplicate Lines",
         "Trim Trailing Whitespace",
@@ -345,6 +346,10 @@ mod tests {
         "URL Encode",
         "URL Decode",
         "Convert Timestamp",
+        "Export Source as Markdown Code Block…",
+        "Export Text with LF…",
+        "Export Text with CRLF…",
+        "Export Text as UTF-16 LE…",
     ];
 
     #[test]
@@ -361,7 +366,15 @@ mod tests {
         assert_eq!(
             labels,
             [
-                TEXT_TRANSFORMS.as_slice(),
+                &TEXT_TRANSFORMS[..9],
+                &[
+                    "Export JSON Array as JSON Lines…",
+                    "Export Records as CSV…",
+                    "Export Records as TSV…",
+                    "Export JSON as YAML…",
+                    "Export JSON as TOML…"
+                ],
+                &TEXT_TRANSFORMS[9..],
                 &["Format JSON", "Minify JSON", "Validate JSON"]
             ]
             .concat()
