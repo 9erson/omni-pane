@@ -3,7 +3,7 @@
 //! later slices (command variants, executor, Inspector buttons) share one
 //! applicability and naming truth. No encoding or decoding happens here.
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 /// Raster target formats of the convert presets.
@@ -38,6 +38,16 @@ pub enum MediaPreset {
     Resize50,
     /// Resize to 25% of the original dimensions.
     Resize25,
+    /// Rotate 90 degrees clockwise into a sibling copy.
+    Rotate90Cw,
+    /// Rotate 90 degrees counter-clockwise into a sibling copy.
+    Rotate90Ccw,
+    /// Rotate 180 degrees into a sibling copy.
+    Rotate180,
+    /// Crop the largest centered 1:1 square into a sibling copy.
+    CropSquare,
+    /// Write a privacy-clean sibling copy with EXIF/XMP/IPTC/comments stripped.
+    StripMetadata,
     /// Re-encode lossily at quality 75 (JPEG/WebP sources only).
     Compress,
     /// Export one PDF page as PNG at 2x page scale.
@@ -55,6 +65,11 @@ impl MediaPreset {
             MediaPreset::ConvertToWebP => "Convert to WebP",
             MediaPreset::Resize50 => "Resize 50%",
             MediaPreset::Resize25 => "Resize 25%",
+            MediaPreset::Rotate90Cw => "Rotate 90° CW",
+            MediaPreset::Rotate90Ccw => "Rotate 90° CCW",
+            MediaPreset::Rotate180 => "Rotate 180°",
+            MediaPreset::CropSquare => "Crop Center Square",
+            MediaPreset::StripMetadata => "Strip Metadata Copy",
             MediaPreset::Compress => "Compress",
             MediaPreset::ExportPageAsPng { .. } => "Export Page as PNG",
             MediaPreset::ExportAllPagesAsPng => "Export All Pages as PNG",
@@ -93,6 +108,9 @@ pub enum SourceImageFormat {
     WebP,
     Bmp,
     Tiff,
+    Heic,
+    Heif,
+    Avif,
 }
 
 impl SourceImageFormat {
@@ -104,7 +122,16 @@ impl SourceImageFormat {
             SourceImageFormat::WebP => "webp",
             SourceImageFormat::Bmp => "bmp",
             SourceImageFormat::Tiff => "tiff",
+            SourceImageFormat::Heic => "heic",
+            SourceImageFormat::Heif => "heif",
+            SourceImageFormat::Avif => "avif",
         }
+    }
+
+    /// True for formats decoded locally via the platform decoder (macOS ImageIO
+    /// / `sips`) without a built-in same-format encoder.
+    pub fn is_native_decode_only(self) -> bool {
+        matches!(self, Self::Heic | Self::Heif | Self::Avif)
     }
 }
 
@@ -112,11 +139,19 @@ impl SourceImageFormat {
 const COMPRESSIBLE: [SourceImageFormat; 2] = [SourceImageFormat::Jpeg, SourceImageFormat::WebP];
 
 /// Presets that apply to `source`, in display order. A convert preset is
-/// omitted when the source already has the target format; nothing is offered
-/// for animated GIF or SVG sources.
+/// omitted when the source already has the target format; decode-only formats
+/// (HEIC/HEIF/AVIF) offer cross-format exports only; nothing is offered for
+/// animated GIF, animated WebP, or SVG sources.
 pub fn presets_for(source: &MediaSource) -> Vec<MediaPreset> {
     match source {
         MediaSource::StaticRaster { format } => {
+            if format.is_native_decode_only() {
+                return vec![
+                    MediaPreset::ConvertToPng,
+                    MediaPreset::ConvertToJpeg,
+                    MediaPreset::ConvertToWebP,
+                ];
+            }
             let mut presets = Vec::new();
             for preset in [
                 MediaPreset::ConvertToPng,
@@ -124,6 +159,11 @@ pub fn presets_for(source: &MediaSource) -> Vec<MediaPreset> {
                 MediaPreset::ConvertToWebP,
                 MediaPreset::Resize50,
                 MediaPreset::Resize25,
+                MediaPreset::Rotate90Cw,
+                MediaPreset::Rotate90Ccw,
+                MediaPreset::Rotate180,
+                MediaPreset::CropSquare,
+                MediaPreset::StripMetadata,
             ] {
                 // Skip convert-to-self: the target extension matches the source.
                 if let Some(target) = preset.target_format() {
@@ -167,19 +207,38 @@ pub fn output_path(source_path: &Path, preset: MediaPreset) -> Option<PathBuf> {
         .unwrap_or(file_name);
     let parent = source_path.parent().unwrap_or(Path::new(""));
 
+    let same_ext = same_format_ext(source_path, file_name);
     let candidate = match preset {
         MediaPreset::ConvertToPng | MediaPreset::ConvertToJpeg | MediaPreset::ConvertToWebP => {
             let ext = preset.target_format().expect("convert preset").extension();
             format!("{stem}.{ext}")
         }
-        MediaPreset::Compress => format!("{stem}-compressed.{}", existing_ext(file_name)),
-        MediaPreset::Resize50 => format!("{stem}-resized-50.{}", existing_ext(file_name)),
-        MediaPreset::Resize25 => format!("{stem}-resized-25.{}", existing_ext(file_name)),
+        MediaPreset::Compress => format!("{stem}-compressed.{same_ext}"),
+        MediaPreset::Resize50 => format!("{stem}-resized-50.{same_ext}"),
+        MediaPreset::Resize25 => format!("{stem}-resized-25.{same_ext}"),
+        MediaPreset::Rotate90Cw => format!("{stem}-rotated-90.{same_ext}"),
+        MediaPreset::Rotate90Ccw => format!("{stem}-rotated-270.{same_ext}"),
+        MediaPreset::Rotate180 => format!("{stem}-rotated-180.{same_ext}"),
+        MediaPreset::CropSquare => format!("{stem}-cropped-square.{same_ext}"),
+        MediaPreset::StripMetadata => format!("{stem}-clean.{same_ext}"),
         MediaPreset::ExportPageAsPng { page } => format!("{stem}-page-{page}.png"),
         MediaPreset::ExportAllPagesAsPng => format!("{stem}-pages.png"),
     };
 
     Some(avoid_collision(parent, candidate, source_path))
+}
+
+/// Extension matching the actual encoder for same-format operations: when the
+/// source exists on disk, prefer the content-sniffed format's canonical suffix
+/// so misnamed files never receive an incorrect output suffix.
+fn same_format_ext<'a>(source_path: &Path, file_name: &'a str) -> &'a str {
+    if source_path.is_file()
+        && let Some(fmt) = source_format_for(source_path)
+    {
+        return fmt.extension();
+    }
+    let ext = existing_ext(file_name);
+    if ext.is_empty() { "png" } else { ext }
 }
 
 /// Page-numbered sibling PNG names for a PDF export, one per page, with the
@@ -247,15 +306,26 @@ pub fn pdf_export_summary(out_dir: &Path, written: usize, truncated: bool) -> St
 }
 
 /// Map a media file's sniffed image-format label to a static raster source
-/// format, or `None` for non-raster media (SVG, GIF, PDF, unknown).
+/// format, or `None` for non-raster or animated media (SVG, GIF, animated
+/// WebP, PDF, unknown).
 pub fn source_format_for(path: &Path) -> Option<SourceImageFormat> {
     let label = crate::viewer::detect_image_format(path)?;
     match label {
         "PNG" => Some(SourceImageFormat::Png),
         "JPEG" => Some(SourceImageFormat::Jpeg),
-        "WebP" => Some(SourceImageFormat::WebP),
+        "WebP" => {
+            if path.is_file()
+                && crate::viewer::inspect_image_animation(path).is_some_and(|a| a.is_animated())
+            {
+                return None;
+            }
+            Some(SourceImageFormat::WebP)
+        }
         "BMP" => Some(SourceImageFormat::Bmp),
         "TIFF" => Some(SourceImageFormat::Tiff),
+        "HEIC" => Some(SourceImageFormat::Heic),
+        "HEIF" => Some(SourceImageFormat::Heif),
+        "AVIF" => Some(SourceImageFormat::Avif),
         _ => None,
     }
 }
@@ -271,15 +341,226 @@ pub fn convert_preset_applies(path: &Path, preset: MediaPreset) -> bool {
     presets_for(&MediaSource::StaticRaster { format }).contains(&preset)
 }
 
+/// Native platform image metadata extracted locally (e.g. via macOS `sips`)
+/// for container formats the `image` crate cannot probe directly (HEIC/HEIF/AVIF).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeImageInfo {
+    pub width: u32,
+    pub height: u32,
+    pub color_space: Option<String>,
+    pub bits_per_sample: Option<u32>,
+    pub has_alpha: Option<bool>,
+    pub profile: Option<String>,
+}
+
+impl NativeImageInfo {
+    /// Human-readable Inspector metadata rows for a natively probed image.
+    pub fn inspector_rows(&self) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        if let Some(space) = &self.color_space {
+            rows.push(("Color Space".into(), space.clone()));
+        }
+        if let Some(bits) = self.bits_per_sample {
+            rows.push(("Bit Depth".into(), format!("{bits}-bit")));
+        }
+        if let Some(alpha) = self.has_alpha {
+            rows.push(("Alpha".into(), if alpha { "Yes" } else { "No" }.into()));
+        }
+        if let Some(profile) = &self.profile {
+            rows.push(("Color Profile".into(), profile.clone()));
+        }
+        rows
+    }
+}
+
+/// Parse `key: value` lines emitted by `sips -g pixelWidth -g pixelHeight ...`.
+pub fn parse_sips_properties(stdout: &str) -> Option<NativeImageInfo> {
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut color_space: Option<String> = None;
+    let mut bits_per_sample: Option<u32> = None;
+    let mut has_alpha: Option<bool> = None;
+    let mut profile: Option<String> = None;
+
+    for line in stdout.lines() {
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if val.is_empty() || val.eq_ignore_ascii_case("<nil>") {
+            continue;
+        }
+        match key {
+            "pixelWidth" => width = val.parse().ok(),
+            "pixelHeight" => height = val.parse().ok(),
+            "space" => color_space = Some(val.to_owned()),
+            "bitsPerSample" => bits_per_sample = val.parse().ok(),
+            "hasAlpha" => {
+                if val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("true") {
+                    has_alpha = Some(true);
+                } else if val.eq_ignore_ascii_case("no") || val.eq_ignore_ascii_case("false") {
+                    has_alpha = Some(false);
+                }
+            }
+            "profile" => profile = Some(val.to_owned()),
+            _ => {}
+        }
+    }
+
+    let (width, height) = (width?, height?);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(NativeImageInfo {
+        width,
+        height,
+        color_space,
+        bits_per_sample,
+        has_alpha,
+        profile,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Ok(status);
+        }
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Local image decoder timed out".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+/// Probe image dimensions and color metadata locally via macOS `/usr/bin/sips`
+/// without decoding full pixel buffers. Returns `None` on non-macOS or failure.
+pub fn probe_native_image_info(path: &Path) -> Option<NativeImageInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let sips = Path::new("/usr/bin/sips");
+        if !sips.is_file() {
+            return None;
+        }
+        let canonical = path.canonicalize().ok()?;
+        let stage = tempfile::tempdir().ok()?;
+        let out_file = stage.path().join("props.txt");
+        let stdout_file = std::fs::File::create(&out_file).ok()?;
+        let mut child = Command::new(sips)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(stdout_file)
+            .args([
+                "-g",
+                "pixelWidth",
+                "-g",
+                "pixelHeight",
+                "-g",
+                "space",
+                "-g",
+                "bitsPerSample",
+                "-g",
+                "hasAlpha",
+                "-g",
+                "profile",
+            ])
+            .arg(&canonical)
+            .spawn()
+            .ok()?;
+        let status = wait_with_timeout(&mut child, std::time::Duration::from_secs(10)).ok()?;
+        if !status.success() {
+            return None;
+        }
+        let text = std::fs::read_to_string(&out_file).ok()?;
+        parse_sips_properties(&text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Decode a HEIC, HEIF or AVIF image locally into a `DynamicImage` using macOS
+/// ImageIO (`/usr/bin/sips`) via a private temporary PNG staging file. When
+/// `max_dim` is `Some(n)`, asks `sips` to bound the longest edge to `n` pixels
+/// for bounded preview memory. Never modifies the source file.
+pub fn decode_native_image(
+    path: &Path,
+    max_dim: Option<u32>,
+) -> Result<image::DynamicImage, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let sips = Path::new("/usr/bin/sips");
+        if !sips.is_file() {
+            return Err(
+                "Local HEIC/HEIF/AVIF decoder (/usr/bin/sips) is unavailable; use Open With…"
+                    .into(),
+            );
+        }
+        let canonical = path.canonicalize().map_err(|e| e.to_string())?;
+        let stage = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let staged_png = stage.path().join("decoded.png");
+        let mut cmd = Command::new(sips);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args(["-s", "format", "png"]);
+        if let Some(dim) = max_dim
+            && dim > 0
+        {
+            cmd.args(["-Z", &dim.to_string()]);
+        }
+        cmd.arg("-o").arg(&staged_png).arg(&canonical);
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let status = wait_with_timeout(&mut child, std::time::Duration::from_secs(15))?;
+        if !status.success() || !staged_png.is_file() {
+            return Err(
+                "Unable to decode HEIC/HEIF/AVIF image locally; use Open With… or Show in Finder"
+                    .into(),
+            );
+        }
+        image::ImageReader::open(&staged_png)
+            .map_err(|e| e.to_string())?
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?
+            .decode()
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, max_dim);
+        Err(
+            "HEIC/HEIF/AVIF local decode requires macOS ImageIO; use Open With… or Show in Finder"
+                .into(),
+        )
+    }
+}
+
 /// Cheap header-only `(width, height)` probe of a raster file, used for the
 /// pixel-cap refusal before any decode work is scheduled.
 pub fn source_dimensions(path: &Path) -> Option<(u32, u32)> {
-    image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
+    if let Some(dims) = image::ImageReader::open(path)
         .ok()
+        .and_then(|r| r.with_guessed_format().ok())
+        .and_then(|r| r.into_dimensions().ok())
+    {
+        return Some(dims);
+    }
+    if source_format_for(path).is_some_and(SourceImageFormat::is_native_decode_only) {
+        return probe_native_image_info(path).map(|info| (info.width, info.height));
+    }
+    None
 }
 
 /// EXIF orientation of the image at `path` (1-8), defaulting to 1 (upright)
@@ -324,13 +605,19 @@ pub fn convert_image_ex(
     target: ImageFormat,
     orientation: u8,
 ) -> Result<(), String> {
-    let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-    let decoded = image::ImageReader::new(Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| e.to_string())?;
-    let oriented = oriented_rgba(decoded, orientation);
+    let oriented =
+        if source_format_for(source).is_some_and(SourceImageFormat::is_native_decode_only) {
+            // macOS sips already applies container orientation when rasterizing to PNG.
+            decode_native_image(source, None)?.into_rgba8()
+        } else {
+            let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+            let decoded = image::ImageReader::new(Cursor::new(&bytes))
+                .with_guessed_format()
+                .map_err(|e| e.to_string())?
+                .decode()
+                .map_err(|e| e.to_string())?;
+            oriented_rgba(decoded, orientation)
+        };
     let out_format = match target {
         ImageFormat::Png => image::ImageFormat::Png,
         ImageFormat::Jpeg => image::ImageFormat::Jpeg,
@@ -506,7 +793,269 @@ pub fn compress_image(source: &Path, output: &Path) -> Result<(), String> {
     encode_raster(oriented, output, format)
 }
 
+/// Orthogonal clockwise rotation angles for safe rotate presets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RotateAngle {
+    Cw90,
+    Ccw90,
+    Deg180,
+}
+
+/// Rotate an RGBA image buffer by an exact orthogonal angle.
+pub fn rotate_rgba(rgba: &image::RgbaImage, angle: RotateAngle) -> image::RgbaImage {
+    use image::imageops;
+    match angle {
+        RotateAngle::Cw90 => imageops::rotate90(rgba),
+        RotateAngle::Ccw90 => imageops::rotate270(rgba),
+        RotateAngle::Deg180 => imageops::rotate180(rgba),
+    }
+}
+
+/// Rotate the raster at `source` by `angle` into a never-overwriting sibling
+/// `output` in the source's own format. EXIF orientation is baked upright first
+/// so phone photos rotate predictably. Never modifies the source file.
+pub fn rotate_image(source: &Path, output: &Path, angle: RotateAngle) -> Result<(), String> {
+    let format = source_format_for(source).ok_or("unsupported raster source")?;
+    if format.is_native_decode_only() {
+        return Err(format!(
+            "Rotate requires a writable raster format; convert {format:?} first"
+        ));
+    }
+    let decoded = decode_raster(source)?;
+    let oriented = oriented_rgba(decoded, exif_orientation(source));
+    let rotated = rotate_rgba(&oriented, angle);
+    encode_raster(rotated, output, format)
+}
+
+/// Pixel-space rectangle for safe raster cropping.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Largest centered 1:1 square inside an image of `width` x `height` pixels.
+pub fn center_square_rect(width: u32, height: u32) -> Option<CropRect> {
+    let side = width.min(height);
+    if side == 0 {
+        return None;
+    }
+    Some(CropRect {
+        x: (width - side) / 2,
+        y: (height - side) / 2,
+        width: side,
+        height: side,
+    })
+}
+
+/// Crop `rect` from `rgba`, refusing zero-sized or out-of-bounds rectangles.
+pub fn crop_rgba(rgba: &image::RgbaImage, rect: CropRect) -> Result<image::RgbaImage, String> {
+    if rect.width == 0 || rect.height == 0 {
+        return Err("Crop rectangle must have non-zero dimensions".into());
+    }
+    let end_x = rect
+        .x
+        .checked_add(rect.width)
+        .ok_or("Crop rectangle overflows width")?;
+    let end_y = rect
+        .y
+        .checked_add(rect.height)
+        .ok_or("Crop rectangle overflows height")?;
+    if end_x > rgba.width() || end_y > rgba.height() {
+        return Err(format!(
+            "Crop rectangle ({}, {}, {}x{}) exceeds image bounds ({}x{})",
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            rgba.width(),
+            rgba.height()
+        ));
+    }
+    Ok(image::imageops::crop_imm(rgba, rect.x, rect.y, rect.width, rect.height).to_image())
+}
+
+/// Crop `rect` from the upright pixels of `source` into a never-overwriting
+/// sibling `output` in the source's own format. Never touches the source file.
+pub fn crop_image(source: &Path, output: &Path, rect: CropRect) -> Result<(), String> {
+    let format = source_format_for(source).ok_or("unsupported raster source")?;
+    if format.is_native_decode_only() {
+        return Err(format!(
+            "Crop requires a writable raster format; convert {format:?} first"
+        ));
+    }
+    let decoded = decode_raster(source)?;
+    let oriented = oriented_rgba(decoded, exif_orientation(source));
+    let cropped = crop_rgba(&oriented, rect)?;
+    encode_raster(cropped, output, format)
+}
+
+/// Crop the largest centered square from `source` into `output`.
+pub fn crop_center_square(source: &Path, output: &Path) -> Result<(), String> {
+    let format = source_format_for(source).ok_or("unsupported raster source")?;
+    if format.is_native_decode_only() {
+        return Err(format!(
+            "Crop requires a writable raster format; convert {format:?} first"
+        ));
+    }
+    let decoded = decode_raster(source)?;
+    let oriented = oriented_rgba(decoded, exif_orientation(source));
+    let rect = center_square_rect(oriented.width(), oriented.height())
+        .ok_or("Image has zero width or height")?;
+    let cropped = crop_rgba(&oriented, rect)?;
+    encode_raster(cropped, output, format)
+}
+
+/// Result of [`strip_metadata_image`], reporting whether pixels/bitstream were
+/// preserved losslessly and how many metadata segments were removed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StripOutcome {
+    pub lossless: bool,
+    pub removed_segments: usize,
+}
+
+/// Losslessly strip EXIF, GPS, XMP, IPTC and comment segments from a JPEG
+/// bitstream without re-encoding DCT blocks. Preserves JFIF (APP0), embedded
+/// ICC profiles (APP2 `ICC_PROFILE\0`), Adobe color transform markers (APP14
+/// `Adobe`), quantization/Huffman tables, frame headers and entropy scans.
+pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err("Not a valid JPEG bitstream".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    let mut pos = 2usize;
+    let mut removed = 0usize;
+    let mut saw_sos = false;
+
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return Err("Malformed JPEG marker alignment".into());
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        match marker {
+            0xD9 => {
+                // EOI
+                out.extend_from_slice(&[0xFF, 0xD9]);
+                break;
+            }
+            0x01 | 0xD0..=0xD7 => {
+                // Standalone markers (TEM, RST0..RST7)
+                out.extend_from_slice(&[0xFF, marker]);
+            }
+            0xDA => {
+                // Start of Scan: copy header + entropy-coded data verbatim.
+                if pos + 2 > bytes.len() {
+                    return Err("Truncated JPEG SOS segment".into());
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return Err("Invalid JPEG SOS length".into());
+                }
+                saw_sos = true;
+                out.extend_from_slice(&[0xFF, 0xDA]);
+                out.extend_from_slice(&bytes[pos..]);
+                break;
+            }
+            _ => {
+                if pos + 2 > bytes.len() {
+                    return Err("Truncated JPEG segment length".into());
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return Err("Invalid JPEG segment length".into());
+                }
+                let payload = &bytes[pos + 2..pos + seg_len];
+                let keep = match marker {
+                    0xFE => false, // COM comment
+                    0xE0 => true,  // APP0 JFIF/JFXX
+                    0xE2 => payload.starts_with(b"ICC_PROFILE\0"),
+                    0xEE => payload.starts_with(b"Adobe"),
+                    0xE1..=0xEF => false, // APP1 EXIF/XMP, APP13 IPTC, etc.
+                    _ => true,
+                };
+                if keep {
+                    out.extend_from_slice(&[0xFF, marker]);
+                    out.extend_from_slice(&bytes[pos..pos + seg_len]);
+                } else {
+                    removed += 1;
+                }
+                pos += seg_len;
+            }
+        }
+    }
+
+    if !saw_sos {
+        return Err("JPEG contains no image scan data".into());
+    }
+    Ok((out, removed))
+}
+
+/// Write a privacy-clean sibling copy of `source` at `output` with EXIF, GPS,
+/// XMP, IPTC and text comments stripped. Upright JPEGs strip losslessly at the
+/// bitstream level (keeping ICC profiles); rotated JPEGs bake EXIF orientation
+/// upright before writing clean pixels; PNG/WebP/BMP/TIFF re-encode clean pixel
+/// buffers losslessly. Never modifies or overwrites the source file.
+pub fn strip_metadata_image(source: &Path, output: &Path) -> Result<StripOutcome, String> {
+    let format = source_format_for(source).ok_or("unsupported raster source")?;
+    if format.is_native_decode_only() {
+        return Err(format!(
+            "Strip Metadata requires a writable raster format; convert {format:?} first"
+        ));
+    }
+    let orientation = exif_orientation(source);
+    if format == SourceImageFormat::Jpeg && orientation == 1 {
+        let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+        let (cleaned, removed_segments) = strip_jpeg_metadata_lossless(&bytes)?;
+        let mut file = open_output_exclusive(output)?;
+        file.write_all(&cleaned).map_err(|e| e.to_string())?;
+        return Ok(StripOutcome {
+            lossless: true,
+            removed_segments,
+        });
+    }
+    let decoded = decode_raster(source)?;
+    let oriented = oriented_rgba(decoded, orientation);
+    encode_raster(oriented, output, format)?;
+    Ok(StripOutcome {
+        lossless: format != SourceImageFormat::Jpeg,
+        removed_segments: usize::from(orientation > 1),
+    })
+}
+
+/// Write an edited SVG copy beside `source` (`{stem}-edited.svg`, with numeric
+/// collision avoidance and exclusive create) so the original SVG is never
+/// overwritten.
+pub fn write_svg_copy_exclusive(source: &Path, text: &str) -> Result<PathBuf, String> {
+    let file_name = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid SVG filename")?;
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let parent = source.parent().unwrap_or(Path::new(""));
+    let output = avoid_collision(parent, format!("{stem}-edited.svg"), source);
+    let mut file = open_output_exclusive(&output)?;
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(output)
+}
+
 fn decode_raster(source: &Path) -> Result<image::DynamicImage, String> {
+    if source_format_for(source).is_some_and(SourceImageFormat::is_native_decode_only) {
+        return decode_native_image(source, None);
+    }
     image::ImageReader::open(source)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -529,6 +1078,9 @@ fn encode_raster(
         SourceImageFormat::WebP => image::ImageFormat::WebP,
         SourceImageFormat::Bmp => image::ImageFormat::Bmp,
         SourceImageFormat::Tiff => image::ImageFormat::Tiff,
+        SourceImageFormat::Heic | SourceImageFormat::Heif | SourceImageFormat::Avif => {
+            return Err(format!("No same-format encoder for {format:?}"));
+        }
     };
     write_rgba_exclusive(rgba, output, out_format, COMPRESS_QUALITY)
 }
@@ -585,8 +1137,32 @@ mod tests {
                 MediaPreset::ConvertToWebP,
                 MediaPreset::Resize50,
                 MediaPreset::Resize25,
+                MediaPreset::Rotate90Cw,
+                MediaPreset::Rotate90Ccw,
+                MediaPreset::Rotate180,
+                MediaPreset::CropSquare,
+                MediaPreset::StripMetadata,
             ]
         );
+    }
+
+    #[test]
+    fn native_decode_only_sources_offer_cross_format_converts_only() {
+        for format in [
+            SourceImageFormat::Heic,
+            SourceImageFormat::Heif,
+            SourceImageFormat::Avif,
+        ] {
+            assert_eq!(
+                presets_for(&raster(format)),
+                vec![
+                    MediaPreset::ConvertToPng,
+                    MediaPreset::ConvertToJpeg,
+                    MediaPreset::ConvertToWebP,
+                ],
+                "{format:?}"
+            );
+        }
     }
 
     #[test]
@@ -654,6 +1230,26 @@ mod tests {
         assert_eq!(
             output_path(base, MediaPreset::Resize25).unwrap(),
             PathBuf::from("/tmp/cat-resized-25.jpg")
+        );
+        assert_eq!(
+            output_path(base, MediaPreset::Rotate90Cw).unwrap(),
+            PathBuf::from("/tmp/cat-rotated-90.jpg")
+        );
+        assert_eq!(
+            output_path(base, MediaPreset::Rotate90Ccw).unwrap(),
+            PathBuf::from("/tmp/cat-rotated-270.jpg")
+        );
+        assert_eq!(
+            output_path(base, MediaPreset::Rotate180).unwrap(),
+            PathBuf::from("/tmp/cat-rotated-180.jpg")
+        );
+        assert_eq!(
+            output_path(base, MediaPreset::CropSquare).unwrap(),
+            PathBuf::from("/tmp/cat-cropped-square.jpg")
+        );
+        assert_eq!(
+            output_path(base, MediaPreset::StripMetadata).unwrap(),
+            PathBuf::from("/tmp/cat-clean.jpg")
         );
     }
 
@@ -1285,6 +1881,222 @@ mod tests {
             .unwrap();
         assert_eq!(source_dimensions(&png), Some((7, 5)));
         assert_eq!(source_dimensions(&dir.join("missing.png")), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parse_sips_properties_extracts_dimensions_color_and_profile() {
+        let sample = "\
+/tmp/photo.heic
+  pixelWidth: 4032
+  pixelHeight: 3024
+  space: RGB
+  bitsPerSample: 8
+  hasAlpha: no
+  profile: Display P3
+";
+        let info = parse_sips_properties(sample).expect("valid sips output");
+        assert_eq!(info.width, 4032);
+        assert_eq!(info.height, 3024);
+        assert_eq!(info.color_space.as_deref(), Some("RGB"));
+        assert_eq!(info.bits_per_sample, Some(8));
+        assert_eq!(info.has_alpha, Some(false));
+        assert_eq!(info.profile.as_deref(), Some("Display P3"));
+        let rows = info.inspector_rows();
+        assert!(rows.contains(&("Color Space".into(), "RGB".into())));
+        assert!(rows.contains(&("Bit Depth".into(), "8-bit".into())));
+        assert!(rows.contains(&("Alpha".into(), "No".into())));
+        assert!(rows.contains(&("Color Profile".into(), "Display P3".into())));
+        assert!(parse_sips_properties("pixelWidth: 0\npixelHeight: 10").is_none());
+    }
+
+    #[test]
+    fn rotate_image_rotates_pixels_never_overwriting_source() {
+        let dir = temp_dir("rotate");
+        let source = dir.join("bar.png");
+        // 2x1: left red, right blue.
+        let mut img = image::RgbaImage::new(2, 1);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(1, 0, image::Rgba([0, 0, 255, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+        let before = hash_bytes(&source);
+
+        let cw = dir.join("bar-rotated-90.png");
+        rotate_image(&source, &cw, RotateAngle::Cw90).unwrap();
+        let decoded = image::ImageReader::open(&cw)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (1, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(0, 1).0, [0, 0, 255, 255]);
+
+        let ccw = dir.join("bar-rotated-270.png");
+        rotate_image(&source, &ccw, RotateAngle::Ccw90).unwrap();
+        let decoded = image::ImageReader::open(&ccw)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (1, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert_eq!(decoded.get_pixel(0, 1).0, [255, 0, 0, 255]);
+
+        let r180 = dir.join("bar-rotated-180.png");
+        rotate_image(&source, &r180, RotateAngle::Deg180).unwrap();
+        let decoded = image::ImageReader::open(&r180)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [255, 0, 0, 255]);
+
+        // Exclusive create refuses to clobber existing output.
+        assert!(rotate_image(&source, &cw, RotateAngle::Cw90).is_err());
+        assert_eq!(hash_bytes(&source), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn crop_center_square_and_rect_crop_safely() {
+        let dir = temp_dir("crop");
+        let source = dir.join("wide.png");
+        // 6x2 image: middle 2x2 (x=2..4, y=0..2) is green, borders are red.
+        let mut img = image::RgbaImage::from_pixel(6, 2, image::Rgba([255, 0, 0, 255]));
+        for y in 0..2 {
+            for x in 2..4 {
+                img.put_pixel(x, y, image::Rgba([0, 255, 0, 255]));
+            }
+        }
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+        let before = hash_bytes(&source);
+
+        let out = dir.join("wide-cropped-square.png");
+        crop_center_square(&source, &out).unwrap();
+        let decoded = image::ImageReader::open(&out)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        for p in decoded.pixels() {
+            assert_eq!(p.0, [0, 255, 0, 255]);
+        }
+
+        // Out-of-bounds crop fails cleanly without writing.
+        let bad = dir.join("bad-crop.png");
+        assert!(
+            crop_image(
+                &source,
+                &bad,
+                CropRect {
+                    x: 4,
+                    y: 0,
+                    width: 4,
+                    height: 2,
+                }
+            )
+            .is_err()
+        );
+        assert!(!bad.exists());
+        assert_eq!(hash_bytes(&source), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn strip_jpeg_metadata_lossless_drops_exif_and_com_while_keeping_icc() {
+        let dir = temp_dir("strip-jpg");
+        // Orientation 1 JPEG with APP1 EXIF + APP2 ICC_PROFILE + COM comment.
+        let base = sideways_jpeg([255, 0, 0], [0, 0, 255], 1);
+        let mut with_extra = base[..2].to_vec();
+        // Add COM segment ("secret comment")
+        let com = b"secret comment";
+        with_extra.extend_from_slice(&[0xFF, 0xFE]);
+        with_extra.extend_from_slice(&((com.len() + 2) as u16).to_be_bytes());
+        with_extra.extend_from_slice(com);
+        // Add APP2 ICC_PROFILE segment (must survive)
+        let icc = b"ICC_PROFILE\0\x01\x01stub";
+        with_extra.extend_from_slice(&[0xFF, 0xE2]);
+        with_extra.extend_from_slice(&((icc.len() + 2) as u16).to_be_bytes());
+        with_extra.extend_from_slice(icc);
+        with_extra.extend_from_slice(&base[2..]);
+
+        let source = dir.join("tagged.jpg");
+        std::fs::write(&source, &with_extra).unwrap();
+        let before = hash_bytes(&source);
+
+        let clean = dir.join("tagged-clean.jpg");
+        let outcome = strip_metadata_image(&source, &clean).unwrap();
+        assert!(outcome.lossless);
+        assert!(outcome.removed_segments >= 2);
+        let clean_bytes = std::fs::read(&clean).unwrap();
+        assert!(!clean_bytes.windows(4).any(|w| w == b"Exif"));
+        assert!(!clean_bytes.windows(6).any(|w| w == b"secret"));
+        assert!(clean_bytes.windows(12).any(|w| w == b"ICC_PROFILE\0"));
+        let decoded = image::ImageReader::open(&clean)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (4, 2));
+        assert_eq!(hash_bytes(&source), before);
+
+        // Rotated JPEG (orientation 6) bakes orientation upright into clean pixels.
+        let rotated_src = dir.join("rotated.jpg");
+        std::fs::write(&rotated_src, sideways_jpeg([255, 0, 0], [0, 0, 255], 6)).unwrap();
+        let rotated_clean = dir.join("rotated-clean.jpg");
+        let rot_outcome = strip_metadata_image(&rotated_src, &rotated_clean).unwrap();
+        assert!(!rot_outcome.lossless);
+        assert_eq!(exif_orientation(&rotated_clean), 1);
+        let decoded = image::ImageReader::open(&rotated_clean)
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.dimensions(), (2, 4));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn misnamed_file_output_path_matches_sniffed_encoder_and_animated_webp_is_excluded() {
+        let dir = temp_dir("misnamed-ext");
+        // PNG bytes named `.jpg` should produce `-resized-50.png` to match the PNG encoder.
+        let misnamed = dir.join("photo.jpg");
+        image::RgbaImage::new(4, 4)
+            .save_with_format(&misnamed, image::ImageFormat::Png)
+            .unwrap();
+        let out = output_path(&misnamed, MediaPreset::Resize50).unwrap();
+        assert_eq!(out, dir.join("photo-resized-50.png"));
+
+        // Animated WebP is excluded from static raster transforms so animation is never flattened.
+        let mut anim = Vec::new();
+        let mut chunks = Vec::new();
+        let mut vp8x = [0u8; 10];
+        vp8x[0] = 0x02;
+        chunks.extend_from_slice(b"VP8X");
+        chunks.extend_from_slice(&10u32.to_le_bytes());
+        chunks.extend_from_slice(&vp8x);
+        for _ in 0..2 {
+            chunks.extend_from_slice(b"ANMF");
+            chunks.extend_from_slice(&20u32.to_le_bytes());
+            chunks.extend_from_slice(&[0u8; 20]);
+        }
+        anim.extend_from_slice(b"RIFF");
+        anim.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+        anim.extend_from_slice(b"WEBP");
+        anim.extend_from_slice(&chunks);
+        let anim_path = dir.join("moving.webp");
+        std::fs::write(&anim_path, &anim).unwrap();
+        assert_eq!(source_format_for(&anim_path), None);
+        assert!(!convert_preset_applies(&anim_path, MediaPreset::Resize50));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

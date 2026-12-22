@@ -77,6 +77,7 @@ pub enum TabSummary {
     Image {
         format: String,
         dimensions: Option<(u32, u32)>,
+        frame_count: Option<usize>,
         zoom_label: String,
         file_size: u64,
         has_size: bool,
@@ -222,12 +223,18 @@ impl TabFooterInfo {
             TabSummary::Image {
                 format,
                 dimensions,
+                frame_count,
                 zoom_label,
                 file_size,
                 has_size,
             } => {
                 if let Some((w, h)) = dimensions {
                     left_parts.push(format!("{w} × {h} px"));
+                }
+                if let Some(frames) = frame_count
+                    && *frames > 1
+                {
+                    left_parts.push(format!("{frames} frames"));
                 }
                 left_parts.push(zoom_label.clone());
                 right_parts.push(format.clone());
@@ -548,12 +555,35 @@ mod tests {
         let img = TabFooterInfo::from_summary(&TabSummary::Image {
             format: "JPEG".into(),
             dimensions: Some((1920, 1080)),
+            frame_count: None,
             zoom_label: "50% (Fit)".into(),
             file_size: 2_516_582,
             has_size: true,
         });
         assert_eq!(img.left, "1920 × 1080 px · 50% (Fit)");
         assert_eq!(img.right, "JPEG · 2.40 MB");
+
+        let animated = TabFooterInfo::from_summary(&TabSummary::Image {
+            format: "GIF".into(),
+            dimensions: Some((320, 240)),
+            frame_count: Some(24),
+            zoom_label: "100% (1:1)".into(),
+            file_size: 102_400,
+            has_size: true,
+        });
+        assert_eq!(animated.left, "320 × 240 px · 24 frames · 100% (1:1)");
+        assert_eq!(animated.right, "GIF · 100.0 KB");
+
+        // Static 1-frame GIF/WebP omits the frame count from the footer.
+        let static_gif = TabFooterInfo::from_summary(&TabSummary::Image {
+            format: "GIF".into(),
+            dimensions: Some((320, 240)),
+            frame_count: Some(1),
+            zoom_label: "100% (1:1)".into(),
+            file_size: 4096,
+            has_size: true,
+        });
+        assert_eq!(static_gif.left, "320 × 240 px · 100% (1:1)");
 
         let sheet = TabFooterInfo::from_summary(&TabSummary::Sheet {
             format: "CSV".into(),

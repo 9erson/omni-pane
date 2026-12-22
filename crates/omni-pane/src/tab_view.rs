@@ -37,11 +37,29 @@ impl InspectorPreview {
         use omni_core::tab_footer::{TabSummary, format_bytes};
         let join = |parts: Vec<String>| parts.join(" · ");
         match summary {
-            TabSummary::Image { dimensions, .. } => {
-                let subtitle = dimensions
-                    .map(|(w, h)| format!("{w} × {h} px"))
-                    .unwrap_or_else(|| "Image".into());
-                if let Some(p) = path {
+            TabSummary::Image {
+                format,
+                dimensions,
+                frame_count,
+                ..
+            } => {
+                let mut parts = Vec::new();
+                if let Some((w, h)) = dimensions {
+                    parts.push(format!("{w} × {h} px"));
+                }
+                if let Some(frames) = frame_count
+                    && *frames > 1
+                {
+                    parts.push(format!("{frames} frames"));
+                }
+                let subtitle = if parts.is_empty() {
+                    "Image".into()
+                } else {
+                    join(parts)
+                };
+                if let Some(p) = path
+                    && !matches!(format.as_str(), "HEIC" | "HEIF" | "AVIF")
+                {
                     Self::Image {
                         path: p.to_path_buf(),
                         subtitle,
@@ -49,7 +67,7 @@ impl InspectorPreview {
                 } else {
                     Self::Card {
                         icon: IconName::Frame,
-                        badge: "Image".into(),
+                        badge: format.clone(),
                         subtitle,
                     }
                 }
@@ -783,7 +801,13 @@ impl TabView {
                 info.prepend(if doc.is_editing() { "Edit" } else { "View" });
                 doc.footer_error()
             }
-            Self::Image(view) => view.read(cx).footer_error(),
+            Self::Image(view) => {
+                let image = view.read(cx);
+                if let Some(notice) = image.footer_notice() {
+                    info.prepend(notice);
+                }
+                image.footer_error()
+            }
             Self::Terminal(view) => {
                 if let Some(status) = view.read(cx).footer_status() {
                     info.prepend(status);
@@ -840,7 +864,7 @@ impl TabView {
             Self::Image(view) => {
                 if let ViewerCommand::Image(image) = cmd {
                     let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_image_command(image, cx));
+                    view.update(cx, |view, cx| view.apply_image_command(image, w, cx));
                     true
                 } else {
                     false
@@ -1121,6 +1145,45 @@ mod tests {
         match InspectorPreview::from_summary(None, &epub) {
             InspectorPreview::Card { badge, .. } => assert_eq!(badge, "EPUB"),
             InspectorPreview::Image { .. } => panic!("expected card preview"),
+        }
+    }
+
+    #[test]
+    fn inspector_preview_includes_image_animation_frames_and_svg_errors() {
+        let animated_gif = omni_core::tab_footer::TabSummary::Image {
+            format: "GIF".into(),
+            dimensions: Some((320, 240)),
+            frame_count: Some(12),
+            zoom_label: "100% (1:1)".into(),
+            file_size: 4096,
+            has_size: true,
+        };
+        match InspectorPreview::from_summary(
+            Some(std::path::Path::new("/tmp/anim.gif")),
+            &animated_gif,
+        ) {
+            InspectorPreview::Image { subtitle, .. } => {
+                assert_eq!(subtitle, "320 × 240 px · 12 frames");
+            }
+            InspectorPreview::Card { .. } => panic!("expected image preview for GIF"),
+        }
+
+        let heic = omni_core::tab_footer::TabSummary::Image {
+            format: "HEIC".into(),
+            dimensions: Some((4032, 3024)),
+            frame_count: None,
+            zoom_label: "50% (Fit)".into(),
+            file_size: 1_500_000,
+            has_size: true,
+        };
+        match InspectorPreview::from_summary(Some(std::path::Path::new("/tmp/photo.heic")), &heic) {
+            InspectorPreview::Card {
+                badge, subtitle, ..
+            } => {
+                assert_eq!(badge, "HEIC");
+                assert_eq!(subtitle, "4032 × 3024 px");
+            }
+            InspectorPreview::Image { .. } => panic!("expected card preview for HEIC"),
         }
     }
 }

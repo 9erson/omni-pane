@@ -364,8 +364,38 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Rotate 90° CW",
+        img(ImageViewCommand::Rotate90Cw),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Rotate 90° CCW",
+        img(ImageViewCommand::Rotate90Ccw),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Rotate 180°",
+        img(ImageViewCommand::Rotate180),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Crop Center Square",
+        img(ImageViewCommand::CropSquare),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Strip Metadata Copy",
+        img(ImageViewCommand::StripMetadata),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Compress",
         img(ImageViewCommand::Compress),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Toggle SVG Source Split",
+        img(ImageViewCommand::ToggleSvgSource),
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
@@ -1257,6 +1287,11 @@ pub(crate) fn command_applies(
             | ImageViewCommand::ConvertToWebP
             | ImageViewCommand::Resize50
             | ImageViewCommand::Resize25
+            | ImageViewCommand::Rotate90Cw
+            | ImageViewCommand::Rotate90Ccw
+            | ImageViewCommand::Rotate180
+            | ImageViewCommand::CropSquare
+            | ImageViewCommand::StripMetadata
             | ImageViewCommand::Compress,
         ) = viewer
         {
@@ -1276,6 +1311,21 @@ pub(crate) fn command_applies(
                 crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Resize25) => {
                     omni_core::media_transforms::MediaPreset::Resize25
                 }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Rotate90Cw) => {
+                    omni_core::media_transforms::MediaPreset::Rotate90Cw
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Rotate90Ccw) => {
+                    omni_core::media_transforms::MediaPreset::Rotate90Ccw
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Rotate180) => {
+                    omni_core::media_transforms::MediaPreset::Rotate180
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::CropSquare) => {
+                    omni_core::media_transforms::MediaPreset::CropSquare
+                }
+                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::StripMetadata) => {
+                    omni_core::media_transforms::MediaPreset::StripMetadata
+                }
                 _ => omni_core::media_transforms::MediaPreset::Compress,
             };
             let Some(Tab {
@@ -1286,6 +1336,19 @@ pub(crate) fn command_applies(
                 return false;
             };
             return omni_core::media_transforms::convert_preset_applies(path, preset);
+        }
+        if matches!(
+            viewer,
+            crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ToggleSvgSource)
+        ) {
+            let Some(Tab {
+                resource: Resource::Media { path, .. },
+                ..
+            }) = tab
+            else {
+                return false;
+            };
+            return omni_core::viewer::detect_image_format(path) == Some("SVG");
         }
         return true;
     }
@@ -1946,7 +2009,7 @@ mod tests {
             ));
         }
 
-        // Non-raster media (SVG bytes) never offers converts.
+        // Non-raster media (SVG bytes) never offers converts, but does offer SVG source split.
         let svg = dir.join("shape.svg");
         std::fs::write(&svg, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
         let svg_tab = Tab {
@@ -1966,6 +2029,81 @@ mod tests {
                 false,
                 &[],
                 &convert(target)
+            ));
+        }
+        assert!(command_applies(
+            Some(&svg_tab),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &img(ImageViewCommand::ToggleSvgSource)
+        ));
+        assert!(!command_applies(
+            Some(&png_tab),
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &img(ImageViewCommand::ToggleSvgSource)
+        ));
+
+        // HEIC/AVIF tabs offer cross-format exports only (no same-format rotate/crop/strip/compress).
+        let heic = dir.join("phone.heic");
+        std::fs::write(&heic, b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicmif1").unwrap();
+        let heic_tab = Tab {
+            resource: Resource::Media {
+                path: heic,
+                state: MediaState::for_kind(ViewerKind::Image),
+            },
+            pinned: false,
+            preview: false,
+        };
+        for target in ["png", "jpeg", "webp"] {
+            assert!(command_applies(
+                Some(&heic_tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &convert(target)
+            ));
+        }
+        for cmd in [
+            ImageViewCommand::Rotate90Cw,
+            ImageViewCommand::CropSquare,
+            ImageViewCommand::StripMetadata,
+            ImageViewCommand::Compress,
+        ] {
+            assert!(!command_applies(
+                Some(&heic_tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &img(cmd)
+            ));
+        }
+        // Static PNG offers rotate/crop/strip presets.
+        for cmd in [
+            ImageViewCommand::Rotate90Cw,
+            ImageViewCommand::Rotate90Ccw,
+            ImageViewCommand::Rotate180,
+            ImageViewCommand::CropSquare,
+            ImageViewCommand::StripMetadata,
+        ] {
+            assert!(command_applies(
+                Some(&png_tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &img(cmd)
             ));
         }
         std::fs::remove_dir_all(dir).unwrap();

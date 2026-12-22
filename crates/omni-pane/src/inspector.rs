@@ -535,6 +535,11 @@ pub(crate) fn inspector_transforms(
                             | crate::viewer_commands::ImageViewCommand::ConvertToWebP
                             | crate::viewer_commands::ImageViewCommand::Resize50
                             | crate::viewer_commands::ImageViewCommand::Resize25
+                            | crate::viewer_commands::ImageViewCommand::Rotate90Cw
+                            | crate::viewer_commands::ImageViewCommand::Rotate90Ccw
+                            | crate::viewer_commands::ImageViewCommand::Rotate180
+                            | crate::viewer_commands::ImageViewCommand::CropSquare
+                            | crate::viewer_commands::ImageViewCommand::StripMetadata
                             | crate::viewer_commands::ImageViewCommand::Compress
                     )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
                         crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng
@@ -714,7 +719,12 @@ mod tests {
                 "Convert to JPEG",
                 "Convert to WebP",
                 "Resize 50%",
-                "Resize 25%"
+                "Resize 25%",
+                "Rotate 90° CW",
+                "Rotate 90° CCW",
+                "Rotate 180°",
+                "Crop Center Square",
+                "Strip Metadata Copy",
             ]
         );
     }
@@ -735,9 +745,28 @@ mod tests {
                 "Convert to WebP",
                 "Resize 50%",
                 "Resize 25%",
-                "Compress"
+                "Rotate 90° CW",
+                "Rotate 90° CCW",
+                "Rotate 180°",
+                "Crop Center Square",
+                "Strip Metadata Copy",
+                "Compress",
             ]
         );
+    }
+
+    #[test]
+    fn heic_and_avif_tabs_list_cross_format_converts_only() {
+        for path in ["/tmp/photo.heic", "/tmp/photo.heif", "/tmp/photo.avif"] {
+            let rows =
+                inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None);
+            let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
+            assert_eq!(
+                labels,
+                ["Convert to PNG", "Convert to JPEG", "Convert to WebP"],
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -794,6 +823,21 @@ mod tests {
             }
             MediaPreset::Resize25 => {
                 Command::Viewer(ViewerCommand::Image(ImageViewCommand::Resize25))
+            }
+            MediaPreset::Rotate90Cw => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Rotate90Cw))
+            }
+            MediaPreset::Rotate90Ccw => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Rotate90Ccw))
+            }
+            MediaPreset::Rotate180 => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Rotate180))
+            }
+            MediaPreset::CropSquare => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::CropSquare))
+            }
+            MediaPreset::StripMetadata => {
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::StripMetadata))
             }
             MediaPreset::Compress => {
                 Command::Viewer(ViewerCommand::Image(ImageViewCommand::Compress))

@@ -1478,6 +1478,11 @@ impl Workspace {
                     | crate::viewer_commands::ImageViewCommand::ConvertToWebP
                     | crate::viewer_commands::ImageViewCommand::Resize50
                     | crate::viewer_commands::ImageViewCommand::Resize25
+                    | crate::viewer_commands::ImageViewCommand::Rotate90Cw
+                    | crate::viewer_commands::ImageViewCommand::Rotate90Ccw
+                    | crate::viewer_commands::ImageViewCommand::Rotate180
+                    | crate::viewer_commands::ImageViewCommand::CropSquare
+                    | crate::viewer_commands::ImageViewCommand::StripMetadata
                     | crate::viewer_commands::ImageViewCommand::Compress,
                 ),
             ) => {
@@ -1532,7 +1537,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use omni_core::media_transforms::{ImageFormat, MediaPreset};
+        use omni_core::media_transforms::{ImageFormat, MediaPreset, RotateAngle};
         let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command else {
             return;
         };
@@ -1541,6 +1546,9 @@ impl Workspace {
         enum Op {
             Convert(ImageFormat),
             Resize(f64),
+            Rotate(RotateAngle),
+            CropSquare,
+            StripMetadata,
             Compress,
         }
         let Some((preset, op)) = (match image_cmd {
@@ -1555,6 +1563,19 @@ impl Workspace {
             }
             ImageViewCommand::Resize50 => Some((MediaPreset::Resize50, Op::Resize(0.5))),
             ImageViewCommand::Resize25 => Some((MediaPreset::Resize25, Op::Resize(0.25))),
+            ImageViewCommand::Rotate90Cw => {
+                Some((MediaPreset::Rotate90Cw, Op::Rotate(RotateAngle::Cw90)))
+            }
+            ImageViewCommand::Rotate90Ccw => {
+                Some((MediaPreset::Rotate90Ccw, Op::Rotate(RotateAngle::Ccw90)))
+            }
+            ImageViewCommand::Rotate180 => {
+                Some((MediaPreset::Rotate180, Op::Rotate(RotateAngle::Deg180)))
+            }
+            ImageViewCommand::CropSquare => Some((MediaPreset::CropSquare, Op::CropSquare)),
+            ImageViewCommand::StripMetadata => {
+                Some((MediaPreset::StripMetadata, Op::StripMetadata))
+            }
             ImageViewCommand::Compress => Some((MediaPreset::Compress, Op::Compress)),
             _ => None,
         }) else {
@@ -1582,6 +1603,9 @@ impl Workspace {
         let op_label = match &op {
             Op::Convert(format) => format!("convert:{format:?}"),
             Op::Resize(scale) => format!("resize:{scale}"),
+            Op::Rotate(angle) => format!("rotate:{angle:?}"),
+            Op::CropSquare => "crop_square".to_owned(),
+            Op::StripMetadata => "strip_metadata".to_owned(),
             Op::Compress => "compress".to_owned(),
         };
         let source = path.clone();
@@ -1590,18 +1614,39 @@ impl Workspace {
             match op {
                 Op::Convert(format) => {
                     omni_core::media_transforms::convert_image(&source, &output, format)
+                        .map(|()| format!("Wrote {}", output.display()))
                 }
                 Op::Resize(scale) => {
                     omni_core::media_transforms::resize_image(&source, &output, scale)
+                        .map(|()| format!("Wrote {}", output.display()))
                 }
-                Op::Compress => omni_core::media_transforms::compress_image(&source, &output),
+                Op::Rotate(angle) => {
+                    omni_core::media_transforms::rotate_image(&source, &output, angle)
+                        .map(|()| format!("Wrote {}", output.display()))
+                }
+                Op::CropSquare => omni_core::media_transforms::crop_center_square(&source, &output)
+                    .map(|()| format!("Wrote {}", output.display())),
+                Op::StripMetadata => omni_core::media_transforms::strip_metadata_image(
+                    &source, &output,
+                )
+                .map(|outcome| {
+                    if outcome.lossless {
+                        format!("Wrote {} (lossless, metadata stripped)", output.display())
+                    } else {
+                        format!(
+                            "Wrote {} (upright copy, metadata stripped)",
+                            output.display()
+                        )
+                    }
+                }),
+                Op::Compress => omni_core::media_transforms::compress_image(&source, &output)
+                    .map(|()| format!("Wrote {}", output.display())),
             }
-            .map(|()| output)
         });
         cx.spawn_in(w, async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok(output) => this.report_toast(format!("Wrote {}", output.display()), cx),
+                Ok(message) => this.report_toast(message, cx),
                 Err(error) => {
                     omni_core::observability::error(
                         "omni_pane::commands",

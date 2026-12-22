@@ -24,8 +24,20 @@ pub(crate) enum ImageViewCommand {
     Resize50,
     /// Same-format sibling at a quarter of the original dimensions.
     Resize25,
+    /// Safe sibling rotated 90 degrees clockwise.
+    Rotate90Cw,
+    /// Safe sibling rotated 90 degrees counter-clockwise.
+    Rotate90Ccw,
+    /// Safe sibling rotated 180 degrees.
+    Rotate180,
+    /// Safe sibling cropped to the largest centered 1:1 square.
+    CropSquare,
+    /// Privacy-clean sibling with EXIF/XMP/IPTC/comments stripped.
+    StripMetadata,
     /// Re-encode JPEG/WebP at fixed quality 75 into a `-compressed` sibling.
     Compress,
+    /// Toggle XML source + live safe preview split for SVG tabs.
+    ToggleSvgSource,
 }
 
 /// PDF viewer verbs.

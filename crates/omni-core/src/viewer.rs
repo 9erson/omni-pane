@@ -473,6 +473,12 @@ fn format_from_extension(path: &Path) -> Option<&'static str> {
         Some("TIFF")
     } else if ext.eq_ignore_ascii_case("svg") {
         Some("SVG")
+    } else if ext.eq_ignore_ascii_case("heic") {
+        Some("HEIC")
+    } else if ext.eq_ignore_ascii_case("heif") {
+        Some("HEIF")
+    } else if ext.eq_ignore_ascii_case("avif") {
+        Some("AVIF")
     } else {
         None
     }
@@ -486,15 +492,76 @@ fn image_format_from_mime(mime: &str, ext_format: Option<&'static str>) -> Optio
         "image/gif" => Some("GIF"),
         "image/bmp" => Some("BMP"),
         "image/tiff" => Some("TIFF"),
+        "image/heif" => Some(if ext_format == Some("HEIF") {
+            "HEIF"
+        } else {
+            "HEIC"
+        }),
+        "image/avif" => Some("AVIF"),
         // XML-prefixed SVGs match infer's `text/xml` rule; keep SVG only for `.svg`.
         "text/xml" if ext_format == Some("SVG") => Some("SVG"),
-        // Known non-v1 types (HEIC, PDF, archives, executables, etc.) keep existing behavior.
+        // Known non-image types (PDF, archives, executables, etc.) keep existing behavior.
         _ => None,
     }
 }
 
-/// Classify a v1 image format using extension first, then `infer` magic-byte
-/// sniffing as the deciding/correcting step.
+/// Detect ISO-BMFF `ftyp` still-image brands (`heic`, `heix`, `hevc`, `hevx`,
+/// `heim`, `heis`, `mif1`/`msf1`+HEIF/AVIF, `avif`/`avis`) that `infer` may
+/// not classify on its own (for example `mif1` with `heif` or `hevc` brands).
+fn detect_isobmff_image_format(
+    buf: &[u8],
+    ext_format: Option<&'static str>,
+) -> Option<&'static str> {
+    if buf.len() < 16 || &buf[4..8] != b"ftyp" {
+        return None;
+    }
+    let ftyp_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if ftyp_len < 16 {
+        return None;
+    }
+    let end = ftyp_len.min(buf.len());
+    let major = &buf[8..12];
+    let heif_label = if ext_format == Some("HEIF") {
+        "HEIF"
+    } else {
+        "HEIC"
+    };
+    if matches!(major, b"avif" | b"avis") {
+        return Some("AVIF");
+    }
+    if matches!(
+        major,
+        b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis"
+    ) {
+        return Some(heif_label);
+    }
+    let mut has_heif = false;
+    let mut offset = 16;
+    while offset + 4 <= end {
+        let brand = &buf[offset..offset + 4];
+        if matches!(brand, b"avif" | b"avis") {
+            return Some("AVIF");
+        }
+        if matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"heif"
+        ) {
+            has_heif = true;
+        }
+        offset += 4;
+    }
+    if has_heif {
+        return Some(heif_label);
+    }
+    if matches!(major, b"mif1" | b"msf1") && matches!(ext_format, Some("HEIC" | "HEIF")) {
+        return ext_format;
+    }
+    None
+}
+
+/// Classify a supported image format using extension first, then `infer`
+/// magic-byte sniffing (plus ISO-BMFF HEIF/AVIF brand inspection) as the
+/// deciding/correcting step.
 pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<&'static str> {
     let ext_format = format_from_extension(path);
     let Some(buf) = head else {
@@ -502,7 +569,7 @@ pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Optio
     };
     match infer::get(buf) {
         Some(ty) => image_format_from_mime(ty.mime_type(), ext_format),
-        None => ext_format,
+        None => detect_isobmff_image_format(buf, ext_format).or(ext_format),
     }
 }
 
@@ -746,7 +813,9 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
             Some(ViewerKind::Doc)
         }
         Some(_) => None,
-        None => ext_kind,
+        None => detect_isobmff_image_format(buf, format_from_extension(path))
+            .map(|_| ViewerKind::Image)
+            .or(ext_kind),
     }
 }
 
@@ -913,6 +982,8 @@ fn magic_label(mime: &str) -> Option<&'static str> {
         "image/webp" => "WebP",
         "image/bmp" => "BMP",
         "image/tiff" => "TIFF",
+        "image/heif" => "HEIC",
+        "image/avif" => "AVIF",
         m if m.starts_with("image/") => "Image",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "DOCX",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "XLSX",
@@ -982,6 +1053,565 @@ pub fn sniff_file_kind(path: &Path) -> &'static str {
     sniff_kind_label_from_bytes(&buf)
 }
 
+/// Maximum number of animation frames counted by [`inspect_gif_bytes`] and
+/// [`inspect_webp_bytes`] so pathological files stay bounded.
+pub const MAX_ANIMATION_PROBE_FRAMES: usize = 10_000;
+
+/// Maximum bytes read from disk when probing GIF/WebP frame metadata.
+pub const MAX_ANIMATION_PROBE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Loop repetition mode for animated GIF/WebP images.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AnimationLoop {
+    Infinite,
+    Finite(u32),
+}
+
+/// Header-only animation and container metadata for GIF and WebP images.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimationMetadata {
+    pub frame_count: usize,
+    pub frame_count_capped: bool,
+    pub duration_ms: Option<u64>,
+    pub loop_mode: Option<AnimationLoop>,
+    pub palette_colors: Option<u16>,
+    pub lossless: Option<bool>,
+    pub has_alpha: Option<bool>,
+    pub has_icc: bool,
+}
+
+impl AnimationMetadata {
+    /// True when the image contains more than one frame.
+    pub fn is_animated(&self) -> bool {
+        self.frame_count > 1
+    }
+
+    /// Human-readable Inspector metadata rows for this GIF/WebP container.
+    pub fn inspector_rows(&self) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        let frames_label = if self.frame_count_capped {
+            format!("{}+", self.frame_count)
+        } else if self.frame_count == 1 {
+            "1 (static)".to_owned()
+        } else {
+            self.frame_count.to_string()
+        };
+        rows.push(("Frames".into(), frames_label));
+        if self.is_animated() {
+            if let Some(ms) = self.duration_ms
+                && ms > 0
+            {
+                let label = if ms >= 1000 {
+                    format!("{:.2} s", ms as f64 / 1000.0)
+                } else {
+                    format!("{ms} ms")
+                };
+                rows.push(("Duration".into(), label));
+            }
+            if let Some(loop_mode) = self.loop_mode {
+                let label = match loop_mode {
+                    AnimationLoop::Infinite => "Infinite".to_owned(),
+                    AnimationLoop::Finite(1) => "Once".to_owned(),
+                    AnimationLoop::Finite(n) => format!("{n} times"),
+                };
+                rows.push(("Loop".into(), label));
+            }
+        }
+        if let Some(colors) = self.palette_colors {
+            rows.push(("Palette".into(), format!("{colors} colors")));
+        }
+        if let Some(lossless) = self.lossless {
+            rows.push((
+                "Encoding".into(),
+                if lossless { "Lossless" } else { "Lossy" }.into(),
+            ));
+        }
+        if let Some(alpha) = self.has_alpha {
+            rows.push(("Alpha".into(), if alpha { "Yes" } else { "No" }.into()));
+        }
+        if self.has_icc {
+            rows.push(("Color Profile".into(), "Embedded ICC".into()));
+        }
+        rows
+    }
+}
+
+fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() {
+        let len = usize::from(bytes[pos]);
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        pos = pos.saturating_add(len).min(bytes.len());
+    }
+    pos
+}
+
+/// Header-only GIF87a/GIF89a parser: counts frames, sums Graphic Control
+/// Extension delays, reads NETSCAPE2.0/ANIMEXTS1.0 loop count, global palette
+/// size and transparency without decompressing LZW pixel data.
+pub fn inspect_gif_bytes(bytes: &[u8]) -> Option<AnimationMetadata> {
+    if bytes.len() < 13 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let packed = bytes[10];
+    let has_gct = (packed & 0x80) != 0;
+    let gct_entries = 1usize << ((packed & 0x07) + 1);
+    let palette_colors = has_gct.then_some(gct_entries as u16);
+    let mut pos = 13usize.saturating_add(if has_gct { gct_entries * 3 } else { 0 });
+    if pos > bytes.len() {
+        return None;
+    }
+
+    let mut frame_count = 0usize;
+    let mut frame_count_capped = false;
+    let mut total_duration_ms = 0u64;
+    let mut pending_delay_ms = 0u64;
+    let mut has_alpha: Option<bool> = None;
+    let mut loop_mode: Option<AnimationLoop> = None;
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            0x3B => break, // GIF trailer
+            0x21 => {
+                // Extension introducer
+                if pos + 1 >= bytes.len() {
+                    break;
+                }
+                let label = bytes[pos + 1];
+                pos += 2;
+                match label {
+                    0xF9 => {
+                        // Graphic Control Extension: block size 4, flags, delay (u16 LE, 10ms units)
+                        if pos + 5 <= bytes.len() && bytes[pos] == 4 {
+                            if (bytes[pos + 1] & 0x01) != 0 {
+                                has_alpha = Some(true);
+                            }
+                            let delay_cs = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
+                            pending_delay_ms = u64::from(delay_cs) * 10;
+                        }
+                        pos = skip_gif_sub_blocks(bytes, pos);
+                    }
+                    0xFF => {
+                        // Application Extension
+                        if pos + 12 <= bytes.len() && bytes[pos] == 11 {
+                            let app = &bytes[pos + 1..pos + 12];
+                            let is_loop_ext = app == b"NETSCAPE2.0" || app == b"ANIMEXTS1.0";
+                            pos += 12;
+                            while pos < bytes.len() {
+                                let len = usize::from(bytes[pos]);
+                                pos += 1;
+                                if len == 0 {
+                                    break;
+                                }
+                                if pos + len > bytes.len() {
+                                    pos = bytes.len();
+                                    break;
+                                }
+                                if is_loop_ext && len >= 3 && bytes[pos] == 0x01 {
+                                    let count =
+                                        u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]);
+                                    loop_mode = Some(if count == 0 {
+                                        AnimationLoop::Infinite
+                                    } else {
+                                        AnimationLoop::Finite(u32::from(count))
+                                    });
+                                }
+                                pos += len;
+                            }
+                        } else {
+                            pos = skip_gif_sub_blocks(bytes, pos);
+                        }
+                    }
+                    _ => {
+                        pos = skip_gif_sub_blocks(bytes, pos);
+                    }
+                }
+            }
+            0x2C => {
+                // Image Descriptor (9 bytes after introducer)
+                if pos + 10 > bytes.len() {
+                    break;
+                }
+                frame_count += 1;
+                total_duration_ms = total_duration_ms.saturating_add(pending_delay_ms);
+                pending_delay_ms = 0;
+                if frame_count >= MAX_ANIMATION_PROBE_FRAMES {
+                    frame_count_capped = true;
+                    break;
+                }
+                let lct_packed = bytes[pos + 9];
+                pos += 10;
+                if (lct_packed & 0x80) != 0 {
+                    let lct_len = 3usize * (1usize << ((lct_packed & 0x07) + 1));
+                    pos = pos.saturating_add(lct_len);
+                }
+                if pos >= bytes.len() {
+                    break;
+                }
+                pos += 1; // LZW minimum code size
+                pos = skip_gif_sub_blocks(bytes, pos);
+            }
+            _ => break,
+        }
+    }
+
+    if frame_count == 0 {
+        return None;
+    }
+    let is_animated = frame_count > 1;
+    Some(AnimationMetadata {
+        frame_count,
+        frame_count_capped,
+        duration_ms: is_animated.then_some(total_duration_ms),
+        loop_mode: if is_animated {
+            Some(loop_mode.unwrap_or(AnimationLoop::Finite(1)))
+        } else {
+            None
+        },
+        palette_colors,
+        lossless: None,
+        has_alpha: Some(has_alpha.unwrap_or(false)),
+        has_icc: false,
+    })
+}
+
+/// Header-only RIFF/WebP parser: inspects `VP8 `, `VP8L`, `VP8X`, `ANIM`, and
+/// `ANMF` chunks to report frame count, duration, loop mode, lossy/lossless
+/// encoding, alpha presence and embedded ICC profile without decoding pixels.
+pub fn inspect_webp_bytes(bytes: &[u8]) -> Option<AnimationMetadata> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut frame_count = 0usize;
+    let mut frame_count_capped = false;
+    let mut total_duration_ms = 0u64;
+    let mut loop_mode: Option<AnimationLoop> = None;
+    let mut lossless: Option<bool> = None;
+    let mut saw_lossy = false;
+    let mut saw_lossless = false;
+    let mut has_alpha: Option<bool> = None;
+    let mut has_icc = false;
+
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        let data_end = data_start.saturating_add(chunk_len).min(bytes.len());
+        let data = &bytes[data_start..data_end];
+
+        match fourcc {
+            b"VP8 " => {
+                if frame_count == 0 {
+                    frame_count = 1;
+                }
+                lossless = Some(false);
+                has_alpha.get_or_insert(false);
+            }
+            b"VP8L" => {
+                if frame_count == 0 {
+                    frame_count = 1;
+                }
+                lossless = Some(true);
+                if data.len() >= 5 && data[0] == 0x2F {
+                    has_alpha = Some((data[4] & 0x10) != 0);
+                }
+            }
+            b"VP8X" => {
+                if !data.is_empty() {
+                    let flags = data[0];
+                    if (flags & 0x20) != 0 {
+                        has_icc = true;
+                    }
+                    has_alpha = Some((flags & 0x10) != 0);
+                }
+            }
+            b"ANIM" => {
+                if data.len() >= 6 {
+                    let loops = u16::from_le_bytes([data[4], data[5]]);
+                    loop_mode = Some(if loops == 0 {
+                        AnimationLoop::Infinite
+                    } else {
+                        AnimationLoop::Finite(u32::from(loops))
+                    });
+                }
+            }
+            b"ANMF" => {
+                frame_count += 1;
+                if data.len() >= 16 {
+                    let dur = u32::from(data[12])
+                        | (u32::from(data[13]) << 8)
+                        | (u32::from(data[14]) << 16);
+                    total_duration_ms = total_duration_ms.saturating_add(u64::from(dur));
+                    if data.len() >= 20 {
+                        match &data[16..20] {
+                            b"VP8L" => saw_lossless = true,
+                            b"VP8 " | b"ALPH" => saw_lossy = true,
+                            _ => {}
+                        }
+                    }
+                }
+                if frame_count >= MAX_ANIMATION_PROBE_FRAMES {
+                    frame_count_capped = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+
+        let next = data_start
+            .saturating_add(chunk_len)
+            .saturating_add(chunk_len & 1);
+        if next <= pos || next > bytes.len() {
+            break;
+        }
+        pos = next;
+    }
+
+    if frame_count == 0 {
+        return None;
+    }
+    let resolved_lossless = if frame_count > 1 {
+        match (saw_lossless, saw_lossy) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => lossless,
+        }
+    } else {
+        lossless
+    };
+    Some(AnimationMetadata {
+        frame_count,
+        frame_count_capped,
+        duration_ms: (frame_count > 1).then_some(total_duration_ms),
+        loop_mode: if frame_count > 1 { loop_mode } else { None },
+        palette_colors: None,
+        lossless: resolved_lossless,
+        has_alpha,
+        has_icc,
+    })
+}
+
+/// Bounded filesystem probe for GIF and WebP animation/container metadata.
+pub fn inspect_image_animation(path: &Path) -> Option<AnimationMetadata> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let cap = meta.len().min(MAX_ANIMATION_PROBE_BYTES) as usize;
+    let mut buf = Vec::with_capacity(cap.min(65536));
+    (&mut file)
+        .take(MAX_ANIMATION_PROBE_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.starts_with(b"GIF87a") || buf.starts_with(b"GIF89a") {
+        inspect_gif_bytes(&buf)
+    } else if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        inspect_webp_bytes(&buf)
+    } else {
+        None
+    }
+}
+
+/// Maximum SVG bytes parsed by [`inspect_svg`].
+pub const MAX_SVG_INSPECT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum XML elements counted in one SVG inspection pass.
+const MAX_SVG_ELEMENTS: usize = 100_000;
+
+/// XML parse error location for malformed SVG source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SvgXmlError {
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+}
+
+/// Pure static inspection summary of an SVG XML document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SvgInfo {
+    pub view_box: Option<String>,
+    pub width: Option<String>,
+    pub height: Option<String>,
+    pub element_count: usize,
+    pub element_count_capped: bool,
+    pub has_scripts: bool,
+    pub external_refs: Vec<String>,
+    pub xml_error: Option<SvgXmlError>,
+}
+
+impl SvgInfo {
+    /// Human-readable Inspector rows for this SVG document.
+    pub fn inspector_rows(&self) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        if let Some(err) = &self.xml_error {
+            rows.push((
+                "XML Error".into(),
+                format!("Line {}, col {}: {}", err.line, err.col, err.message),
+            ));
+            return rows;
+        }
+        if let Some(vb) = &self.view_box {
+            rows.push(("viewBox".into(), vb.clone()));
+        }
+        match (&self.width, &self.height) {
+            (Some(w), Some(h)) => rows.push(("Intrinsic Size".into(), format!("{w} × {h}"))),
+            (Some(w), None) => rows.push(("Intrinsic Width".into(), w.clone())),
+            (None, Some(h)) => rows.push(("Intrinsic Height".into(), h.clone())),
+            (None, None) => {}
+        }
+        let elements = if self.element_count_capped {
+            format!("{}+", self.element_count)
+        } else {
+            self.element_count.to_string()
+        };
+        rows.push(("Elements".into(), elements));
+        if self.has_scripts {
+            rows.push(("Scripts".into(), "Disabled in safe preview".into()));
+        }
+        if !self.external_refs.is_empty() {
+            rows.push((
+                "External Refs".into(),
+                format!("{} omitted (offline preview)", self.external_refs.len()),
+            ));
+        }
+        rows
+    }
+}
+
+fn is_external_uri(value: &str) -> bool {
+    let v = value.trim();
+    v.len() >= 4
+        && (v
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || v.get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || v.starts_with("//")
+            || v.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file://")))
+}
+
+fn push_external_ref(refs: &mut Vec<String>, candidate: &str) {
+    const CAP: usize = 32;
+    let trimmed = candidate.trim();
+    if refs.len() < CAP && !trimmed.is_empty() && !refs.iter().any(|existing| existing == trimmed) {
+        refs.push(trimmed.to_owned());
+    }
+}
+
+fn scan_css_external_urls(text: &str, refs: &mut Vec<String>) {
+    let lower = text.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("url(") {
+        let start = search_from + rel + 4;
+        let rest = &text[start..];
+        if let Some(close) = rest.find(')') {
+            let inner = rest[..close].trim().trim_matches(|c| c == '"' || c == '\'');
+            if is_external_uri(inner) {
+                push_external_ref(refs, inner);
+            }
+            search_from = start + close + 1;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Inspect an SVG string without executing scripts or fetching external URLs.
+pub fn inspect_svg(text: &str) -> SvgInfo {
+    if text.len() > MAX_SVG_INSPECT_BYTES {
+        return SvgInfo {
+            xml_error: Some(SvgXmlError {
+                line: 1,
+                col: 1,
+                message: "SVG exceeds 4 MiB inspection limit".into(),
+            }),
+            ..SvgInfo::default()
+        };
+    }
+    let doc = match roxmltree::Document::parse(text) {
+        Ok(doc) => doc,
+        Err(err) => {
+            let pos = err.pos();
+            return SvgInfo {
+                xml_error: Some(SvgXmlError {
+                    line: pos.row as usize,
+                    col: pos.col as usize,
+                    message: err.to_string(),
+                }),
+                ..SvgInfo::default()
+            };
+        }
+    };
+
+    let root = doc.root_element();
+    let mut info = SvgInfo {
+        view_box: root
+            .attribute("viewBox")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        width: root
+            .attribute("width")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        height: root
+            .attribute("height")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        ..SvgInfo::default()
+    };
+
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        if info.element_count >= MAX_SVG_ELEMENTS {
+            info.element_count_capped = true;
+            break;
+        }
+        info.element_count += 1;
+        let tag = node.tag_name().name();
+        if tag.eq_ignore_ascii_case("script") {
+            info.has_scripts = true;
+        }
+        if tag.eq_ignore_ascii_case("style")
+            && let Some(css) = node.text()
+        {
+            scan_css_external_urls(css, &mut info.external_refs);
+        }
+        for attr in node.attributes() {
+            let name = attr.name();
+            let value = attr.value();
+            if name.len() > 2 && name[..2].eq_ignore_ascii_case("on") {
+                info.has_scripts = true;
+            }
+            if name.eq_ignore_ascii_case("href") {
+                if is_external_uri(value) {
+                    push_external_ref(&mut info.external_refs, value);
+                } else if value
+                    .trim()
+                    .get(..11)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("javascript:"))
+                {
+                    info.has_scripts = true;
+                }
+            } else if value.contains("url(") || value.contains("URL(") {
+                scan_css_external_urls(value, &mut info.external_refs);
+            }
+        }
+    }
+
+    info
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,8 +1624,10 @@ mod tests {
     const BMP_HEAD: &[u8] = b"BM\x36\x00\x00\x00\x00\x00\x00\x00";
     const TIFF_LE_HEAD: &[u8] = b"II\x2A\x00\x08\x00\x00\x00\x01\x00\x00\x01";
     const PDF_HEAD: &[u8] = b"%PDF-1.7\n1 0 obj\n";
-    // Minimal ISO-BMFF ftyp box for HEIC (`ftypheic`).
+    // Minimal ISO-BMFF ftyp boxes for HEIC (`ftypheic`) and AVIF (`ftypavif`).
     const HEIC_HEAD: &[u8] = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicmif1";
+    const AVIF_HEAD: &[u8] = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1";
+    const HEIF_MIF1_HEAD: &[u8] = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heif";
     // Minimal zip-based OOXML spreadsheet (one sheet, `xl/` entries) so `infer`
     // classifies it as xlsx rather than a generic zip.
     const XLSX_B64: &str = concat!(
@@ -1075,6 +1707,10 @@ mod tests {
                 b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><svg/>",
                 "SVG",
             ),
+            ("iphone.heic", HEIC_HEAD, "HEIC"),
+            ("photo.HEIF", HEIC_HEAD, "HEIF"),
+            ("modern.avif", AVIF_HEAD, "AVIF"),
+            ("compat.heif", HEIF_MIF1_HEAD, "HEIF"),
         ];
         for (name, bytes, expected_fmt) in cases {
             let path = Path::new(name);
@@ -1098,14 +1734,18 @@ mod tests {
             Some("PNG")
         );
 
-        // HEIC and PDF map to None even if misnamed .jpg/.png.
+        // HEIC/HEIF/AVIF classify as images even when misnamed; PDF maps to None.
         assert_eq!(
             detect_image_format_from_bytes(Path::new("photo.heic"), Some(HEIC_HEAD)),
-            None
+            Some("HEIC")
         );
         assert_eq!(
             detect_image_format_from_bytes(Path::new("fake.jpg"), Some(HEIC_HEAD)),
-            None
+            Some("HEIC")
+        );
+        assert_eq!(
+            detect_image_format_from_bytes(Path::new("fake.png"), Some(AVIF_HEAD)),
+            Some("AVIF")
         );
         assert_eq!(
             detect_image_format_from_bytes(Path::new("report.pdf"), Some(PDF_HEAD)),
@@ -1166,11 +1806,20 @@ mod tests {
 
         let heic_as_pdf = dir.join("fake.pdf");
         std::fs::write(&heic_as_pdf, HEIC_HEAD).unwrap();
-        assert_eq!(detect_kind(&heic_as_pdf), None);
+        assert_eq!(detect_kind(&heic_as_pdf), Some(ViewerKind::Image));
 
         let heic = dir.join("iphone.heic");
         std::fs::write(&heic, HEIC_HEAD).unwrap();
-        assert_eq!(detect_kind(&heic), None);
+        assert_eq!(detect_kind(&heic), Some(ViewerKind::Image));
+
+        let avif = dir.join("photo.avif");
+        std::fs::write(&avif, AVIF_HEAD).unwrap();
+        assert_eq!(detect_kind(&avif), Some(ViewerKind::Image));
+        assert_eq!(detect_image_format(&avif), Some("AVIF"));
+
+        let corrupt_heic = dir.join("damaged.heic");
+        std::fs::write(&corrupt_heic, b"not-a-heic").unwrap();
+        assert_eq!(detect_kind(&corrupt_heic), Some(ViewerKind::Image));
 
         let svg = dir.join("icon.svg");
         std::fs::write(&svg, b"<?xml version=\"1.0\"?><svg viewBox=\"0 0 8 8\"/>").unwrap();
@@ -2140,7 +2789,12 @@ mod tests {
             (WEBP_HEAD, "WebP"),
             (BMP_HEAD, "BMP"),
             (TIFF_LE_HEAD, "TIFF"),
-            (HEIC_HEAD, "Image"),
+            (HEIC_HEAD, "HEIC"),
+            (AVIF_HEAD, "AVIF"),
+            (
+                b"\x00\x00\x01\x00\x01\x00\x10\x10\x00\x00\x01\x00\x20\x00",
+                "Image",
+            ),
             (&xlsx, "XLSX"),
             (&docx, "DOCX"),
             (b"\x1f\x8b\x08\x00rest", "GZIP"),
@@ -2310,5 +2964,136 @@ mod tests {
             FileRoute::Viewer(ViewerKind::Image)
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gif_animation_metadata_extracts_frames_duration_loops_and_palette() {
+        // Minimal 2-frame GIF89a with a 4-color global palette, NETSCAPE2.0
+        // infinite loop, transparency on frame 1, and delays 100ms + 250ms.
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&[1, 0, 1, 0, 0x81, 0, 0]); // 1x1, GCT flag + 4 colors (N=1)
+        gif.extend_from_slice(&[0u8; 4 * 3]); // 4 RGB palette entries
+        // NETSCAPE2.0 application extension: infinite loop (0)
+        gif.extend_from_slice(&[0x21, 0xFF, 11]);
+        gif.extend_from_slice(b"NETSCAPE2.0");
+        gif.extend_from_slice(&[3, 1, 0, 0, 0]);
+        // Frame 1: GCE delay=10 (100ms), transparent flag=1
+        gif.extend_from_slice(&[0x21, 0xF9, 4, 0x01, 10, 0, 0, 0]);
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]); // image descriptor
+        gif.extend_from_slice(&[2, 2, 0x4C, 0x01, 0]); // LZW min + 1 sub-block + terminator
+        // Frame 2: GCE delay=25 (250ms), opaque
+        gif.extend_from_slice(&[0x21, 0xF9, 4, 0x00, 25, 0, 0, 0]);
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+        gif.extend_from_slice(&[2, 2, 0x4C, 0x01, 0]);
+        gif.push(0x3B); // trailer
+
+        let meta = inspect_gif_bytes(&gif).expect("valid animated gif");
+        assert_eq!(meta.frame_count, 2);
+        assert!(!meta.frame_count_capped);
+        assert!(meta.is_animated());
+        assert_eq!(meta.duration_ms, Some(350));
+        assert_eq!(meta.loop_mode, Some(AnimationLoop::Infinite));
+        assert_eq!(meta.palette_colors, Some(4));
+        assert_eq!(meta.has_alpha, Some(true));
+        let rows = meta.inspector_rows();
+        assert!(rows.contains(&("Frames".into(), "2".into())));
+        assert!(rows.contains(&("Duration".into(), "350 ms".into())));
+        assert!(rows.contains(&("Loop".into(), "Infinite".into())));
+        assert!(rows.contains(&("Palette".into(), "4 colors".into())));
+
+        // Corrupt/non-GIF returns None without panicking.
+        assert_eq!(inspect_gif_bytes(b"not a gif"), None);
+        assert_eq!(inspect_gif_bytes(b"GIF89a\x01\x00"), None);
+    }
+
+    #[test]
+    fn webp_animation_metadata_extracts_frames_duration_loops_and_flags() {
+        fn chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                out.push(0);
+            }
+            out
+        }
+        fn wrap_webp(chunks: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+            out.extend_from_slice(b"WEBP");
+            out.extend_from_slice(chunks);
+            out
+        }
+
+        // Animated WebP: VP8X (ICC + Alpha + Animation), ANIM (3 loops), 2 ANMF frames (400ms + 850ms).
+        let mut body = Vec::new();
+        let mut vp8x = [0u8; 10];
+        vp8x[0] = 0x20 | 0x10 | 0x02;
+        body.extend_from_slice(&chunk(b"VP8X", &vp8x));
+        body.extend_from_slice(&chunk(b"ANIM", &[0, 0, 0, 0, 3, 0]));
+        let mut f1 = vec![0u8; 20];
+        f1[12] = (400 & 0xFF) as u8;
+        f1[13] = ((400 >> 8) & 0xFF) as u8;
+        f1[16..20].copy_from_slice(b"VP8L");
+        let mut f2 = vec![0u8; 20];
+        f2[12] = (850 & 0xFF) as u8;
+        f2[13] = ((850 >> 8) & 0xFF) as u8;
+        f2[16..20].copy_from_slice(b"VP8L");
+        body.extend_from_slice(&chunk(b"ANMF", &f1));
+        body.extend_from_slice(&chunk(b"ANMF", &f2));
+
+        let webp = wrap_webp(&body);
+        let meta = inspect_webp_bytes(&webp).expect("valid animated webp");
+        assert_eq!(meta.frame_count, 2);
+        assert!(meta.is_animated());
+        assert_eq!(meta.duration_ms, Some(1250));
+        assert_eq!(meta.loop_mode, Some(AnimationLoop::Finite(3)));
+        assert_eq!(meta.lossless, Some(true));
+        assert_eq!(meta.has_alpha, Some(true));
+        assert!(meta.has_icc);
+        let rows = meta.inspector_rows();
+        assert!(rows.contains(&("Frames".into(), "2".into())));
+        assert!(rows.contains(&("Duration".into(), "1.25 s".into())));
+        assert!(rows.contains(&("Loop".into(), "3 times".into())));
+        assert!(rows.contains(&("Encoding".into(), "Lossless".into())));
+        assert!(rows.contains(&("Color Profile".into(), "Embedded ICC".into())));
+
+        // Static lossy WebP.
+        let static_webp = wrap_webp(&chunk(b"VP8 ", &[0u8; 16]));
+        let static_meta = inspect_webp_bytes(&static_webp).expect("static webp");
+        assert_eq!(static_meta.frame_count, 1);
+        assert!(!static_meta.is_animated());
+        assert_eq!(static_meta.lossless, Some(false));
+        assert_eq!(static_meta.duration_ms, None);
+    }
+
+    #[test]
+    fn svg_inspection_reports_dimensions_elements_security_and_xml_errors() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24px" height="24px">
+            <style>rect { fill: url(https://cdn.example.com/tex.png); }</style>
+            <script>alert(1)</script>
+            <image href="https://example.com/a.png" onload="evil()"/>
+            <rect width="10" height="10"/>
+        </svg>"#;
+        let info = inspect_svg(svg);
+        assert!(info.xml_error.is_none());
+        assert_eq!(info.view_box.as_deref(), Some("0 0 24 24"));
+        assert_eq!(info.width.as_deref(), Some("24px"));
+        assert_eq!(info.height.as_deref(), Some("24px"));
+        assert_eq!(info.element_count, 5);
+        assert!(info.has_scripts);
+        assert_eq!(info.external_refs.len(), 2);
+        let rows = info.inspector_rows();
+        assert!(rows.contains(&("viewBox".into(), "0 0 24 24".into())));
+        assert!(rows.contains(&("Intrinsic Size".into(), "24px × 24px".into())));
+        assert!(rows.contains(&("Scripts".into(), "Disabled in safe preview".into())));
+
+        let broken = "<svg>\n  <rect\n</svg>";
+        let err_info = inspect_svg(broken);
+        let err = err_info.xml_error.expect("malformed svg must report error");
+        assert!(err.line >= 2);
     }
 }

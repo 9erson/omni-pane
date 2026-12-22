@@ -5,19 +5,28 @@ use gpui::{
     AnyImageCache, App, Asset, AssetLogger, Bounds, Context, Entity, FocusHandle, Focusable,
     ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage,
-    ScrollDelta, ScrollWheelEvent, Task, Timer, Window, canvas, div, hash, image_cache, img,
-    prelude::*, px,
+    ScrollDelta, ScrollWheelEvent, Subscription, Task, Timer, Window, canvas, div, hash,
+    image_cache, img, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme, Sizable,
     button::Button,
+    input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
 };
 use image::{
     AnimationDecoder, DynamicImage, Frame, ImageFormat, ImageReader, Rgba, RgbaImage,
     codecs::webp::WebPDecoder, imageops,
 };
-use omni_core::{MediaState, Resource, ZoomState, viewer::detect_image_format};
+use omni_core::{
+    MediaState, Resource, ZoomState,
+    media_transforms::{
+        NativeImageInfo, decode_native_image, probe_native_image_info, write_svg_copy_exclusive,
+    },
+    viewer::{
+        AnimationMetadata, SvgInfo, detect_image_format, inspect_image_animation, inspect_svg,
+    },
+};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File},
@@ -31,6 +40,7 @@ const LARGE_IMAGE_LIMIT: u32 = 8192;
 const MAX_TAB_CACHE_ENTRIES: usize = 1;
 const PAN_STEP_PX: f64 = 40.0;
 const SVG_RASTER_SCALE: f32 = 2.0;
+const MAX_SVG_SPLIT_BYTES: u64 = 2 * 1024 * 1024;
 
 type FileStamp = Option<(SystemTime, u64)>;
 
@@ -167,6 +177,10 @@ struct ProbeOutcome {
     file_size: u64,
     format: String,
     exif: ExifMetadata,
+    animation: Option<AnimationMetadata>,
+    native_info: Option<NativeImageInfo>,
+    svg_info: Option<SvgInfo>,
+    svg_text: Option<String>,
     result: Result<ProbedImage, String>,
 }
 
@@ -179,6 +193,25 @@ enum ProbedImage {
         target: (u32, u32),
         image: Arc<RenderImage>,
     },
+    NativeDecoded {
+        dimensions: (u32, u32),
+        is_large: bool,
+        target: (u32, u32),
+        image: Arc<RenderImage>,
+    },
+}
+
+fn exif_orientation_label(orientation: u8) -> Option<&'static str> {
+    match orientation {
+        2 => Some("Flipped Horizontal (EXIF 2)"),
+        3 => Some("Rotated 180° (EXIF 3)"),
+        4 => Some("Flipped Vertical (EXIF 4)"),
+        5 => Some("Transposed (EXIF 5)"),
+        6 => Some("Rotated 90° CW (EXIF 6)"),
+        7 => Some("Transverse (EXIF 7)"),
+        8 => Some("Rotated 90° CCW (EXIF 8)"),
+        _ => None,
+    }
 }
 
 fn apply_exif_orientation_rgba(rgba: RgbaImage, orientation: u8) -> RgbaImage {
@@ -417,58 +450,115 @@ fn downscale_target_for_bounds(bounds: Bounds<Pixels>) -> (u32, u32) {
 
 fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
     let format = detect_image_format(path).unwrap_or("Image").to_owned();
+    let empty_outcome = |stamp, file_size, format, exif, result| ProbeOutcome {
+        stamp,
+        file_size,
+        format,
+        exif,
+        animation: None,
+        native_info: None,
+        svg_info: None,
+        svg_text: None,
+        result,
+    };
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) => {
-            return ProbeOutcome {
-                stamp: None,
-                file_size: 0,
+            return empty_outcome(
+                None,
+                0,
                 format,
-                exif: ExifMetadata {
+                ExifMetadata {
                     orientation: 1,
                     rows: Vec::new(),
                 },
-                result: Err(short_error(&err.to_string())),
-            };
+                Err(short_error(&err.to_string())),
+            );
         }
     };
     if !meta.is_file() {
-        return ProbeOutcome {
-            stamp: None,
-            file_size: 0,
+        return empty_outcome(
+            None,
+            0,
             format,
-            exif: ExifMetadata {
+            ExifMetadata {
                 orientation: 1,
                 rows: Vec::new(),
             },
-            result: Err("Not a regular file".into()),
-        };
+            Err("Not a regular file".into()),
+        );
     }
     let file_size = meta.len();
     let stamp = meta.modified().ok().map(|m| (m, file_size));
     if file_size == 0 {
-        return ProbeOutcome {
+        return empty_outcome(
             stamp,
             file_size,
             format,
-            exif: ExifMetadata {
+            ExifMetadata {
                 orientation: 1,
                 rows: Vec::new(),
             },
-            result: Err("File is empty".into()),
-        };
+            Err("File is empty".into()),
+        );
     }
 
     let exif = read_exif(path);
     if format == "SVG" {
+        let svg_text = (file_size <= MAX_SVG_SPLIT_BYTES)
+            .then(|| fs::read_to_string(path).ok())
+            .flatten();
+        let svg_info = svg_text.as_deref().map(inspect_svg);
         return ProbeOutcome {
             stamp,
             file_size,
             format,
             exif,
+            animation: None,
+            native_info: None,
+            svg_info,
+            svg_text,
             result: Ok(ProbedImage::Standard { dimensions: None }),
         };
     }
+
+    if matches!(format.as_str(), "HEIC" | "HEIF" | "AVIF") {
+        let native_info = probe_native_image_info(path);
+        let is_large = native_info
+            .as_ref()
+            .is_some_and(|i| i.width > LARGE_IMAGE_LIMIT || i.height > LARGE_IMAGE_LIMIT);
+        let max_dim = is_large.then(|| target.0.max(target.1).max(2048));
+        let result = decode_native_image(path, max_dim).map(|decoded| {
+            let rgba = decoded.into_rgba8();
+            let dimensions = native_info
+                .as_ref()
+                .map(|i| (i.width, i.height))
+                .unwrap_or_else(|| rgba.dimensions());
+            ProbedImage::NativeDecoded {
+                dimensions,
+                is_large,
+                target,
+                image: rgba_to_render_image(rgba),
+            }
+        });
+        return ProbeOutcome {
+            stamp,
+            file_size,
+            format,
+            exif,
+            animation: None,
+            native_info,
+            svg_info: None,
+            svg_text: None,
+            result,
+        };
+    }
+
+    let animation = if matches!(format.as_str(), "GIF" | "WebP") {
+        inspect_image_animation(path)
+    } else {
+        None
+    };
 
     let reader = match ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
         Ok(reader) => reader,
@@ -478,6 +568,10 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 file_size,
                 format,
                 exif,
+                animation,
+                native_info: None,
+                svg_info: None,
+                svg_text: None,
                 result: Err(short_error(&err.to_string())),
             };
         }
@@ -491,6 +585,10 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 file_size,
                 format,
                 exif,
+                animation,
+                native_info: None,
+                svg_info: None,
+                svg_text: None,
                 result: Err(short_error(&err.to_string())),
             };
         }
@@ -501,6 +599,10 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             file_size,
             format,
             exif,
+            animation,
+            native_info: None,
+            svg_info: None,
+            svg_text: None,
             result: Err("Image has zero width or height".into()),
         };
     }
@@ -525,6 +627,10 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             file_size,
             format,
             exif,
+            animation,
+            native_info: None,
+            svg_info: None,
+            svg_text: None,
             result,
         }
     } else {
@@ -533,6 +639,10 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             file_size,
             format,
             exif,
+            animation,
+            native_info: None,
+            svg_info: None,
+            svg_text: None,
             result: Ok(ProbedImage::Standard {
                 dimensions: Some(dimensions),
             }),
@@ -551,11 +661,24 @@ pub struct ImageView {
     file_size: u64,
     dimensions: Option<(u32, u32)>,
     exif: ExifMetadata,
+    animation: Option<AnimationMetadata>,
+    native_info: Option<NativeImageInfo>,
+    svg_info: Option<SvgInfo>,
+    svg_text: Option<String>,
     probed: bool,
     is_large: bool,
+    is_native_decoded: bool,
     large_image: Option<Arc<RenderImage>>,
     downscale_target: (u32, u32),
     resize_debounce: Option<Task<()>>,
+    svg_split: bool,
+    svg_editor: Option<Entity<InputState>>,
+    svg_editor_sub: Option<Subscription>,
+    svg_preview_image: Option<Arc<RenderImage>>,
+    svg_preview_stale: bool,
+    svg_render_task: Option<Task<()>>,
+    svg_status: Option<String>,
+    svg_footer_notice: Option<String>,
     watch: crate::file_watch::FileWatch,
     error: Option<String>,
     /// The owning tab's dispatch path: activation-before-dispatch on this
@@ -588,17 +711,33 @@ impl ImageView {
                 orientation: 1,
                 rows: Vec::new(),
             },
+            animation: None,
+            native_info: None,
+            svg_info: None,
+            svg_text: None,
             probed: false,
             is_large: false,
+            is_native_decoded: false,
             large_image: None,
             downscale_target: (2048, 2048),
             resize_debounce: None,
+            svg_split: false,
+            svg_editor: None,
+            svg_editor_sub: None,
+            svg_preview_image: None,
+            svg_preview_stale: false,
+            svg_render_task: None,
+            svg_status: None,
+            svg_footer_notice: None,
             watch,
             error: None,
             workspace_run: Some(on_command),
         };
         cx.on_release(|this, cx| {
             if let Some(image) = this.large_image.take() {
+                cx.drop_image(image, None);
+            }
+            if let Some(image) = this.svg_preview_image.take() {
                 cx.drop_image(image, None);
             }
         })
@@ -639,10 +778,27 @@ impl ImageView {
         self.error.as_deref()
     }
 
+    pub(super) fn footer_notice(&self) -> Option<&str> {
+        if self.svg_split {
+            if let Some(notice) = self.svg_footer_notice.as_deref() {
+                return Some(notice);
+            }
+            if self.svg_preview_stale {
+                return Some("Stale preview");
+            }
+            return Some("SVG Split");
+        }
+        if self.is_large {
+            return Some("Downsampled");
+        }
+        None
+    }
+
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
         omni_core::tab_footer::TabSummary::Image {
             format: self.format.clone(),
             dimensions: self.dimensions,
+            frame_count: self.animation.as_ref().map(|a| a.frame_count),
             zoom_label: self.zoom_label(),
             file_size: self.file_size,
             has_size: self.file_size > 0 || self.error.is_none(),
@@ -664,6 +820,21 @@ impl ImageView {
             ));
         }
         rows.push(("Zoom".into(), self.zoom_label()));
+        if self.is_large {
+            rows.push(("Preview".into(), "Downsampled".into()));
+        }
+        if let Some(label) = exif_orientation_label(self.exif.orientation) {
+            rows.push(("Orientation".into(), label.into()));
+        }
+        if let Some(anim) = &self.animation {
+            rows.extend(anim.inspector_rows());
+        }
+        if let Some(native) = &self.native_info {
+            rows.extend(native.inspector_rows());
+        }
+        if let Some(svg) = &self.svg_info {
+            rows.extend(svg.inspector_rows());
+        }
         rows.extend(self.exif.rows.iter().cloned());
         rows
     }
@@ -702,6 +873,7 @@ impl ImageView {
     pub fn apply_image_command(
         &mut self,
         cmd: crate::viewer_commands::ImageViewCommand,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::viewer_commands::ImageViewCommand;
@@ -726,16 +898,178 @@ impl ImageView {
             ImageViewCommand::PanRight => self.zoom.pan_by(-PAN_STEP_PX, 0.0, iw, ih, vw, vh),
             ImageViewCommand::PanUp => self.zoom.pan_by(0.0, PAN_STEP_PX, iw, ih, vw, vh),
             ImageViewCommand::PanDown => self.zoom.pan_by(0.0, -PAN_STEP_PX, iw, ih, vw, vh),
-            // Convert presets run at the workspace level (background executor
+            ImageViewCommand::ToggleSvgSource => {
+                self.toggle_svg_split(window, cx);
+                return;
+            }
+            // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng
             | ImageViewCommand::ConvertToJpeg
             | ImageViewCommand::ConvertToWebP
             | ImageViewCommand::Resize50
             | ImageViewCommand::Resize25
+            | ImageViewCommand::Rotate90Cw
+            | ImageViewCommand::Rotate90Ccw
+            | ImageViewCommand::Rotate180
+            | ImageViewCommand::CropSquare
+            | ImageViewCommand::StripMetadata
             | ImageViewCommand::Compress => {}
         }
         cx.notify();
+    }
+
+    fn toggle_svg_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.format != "SVG" {
+            return;
+        }
+        if self.svg_split {
+            self.svg_split = false;
+            self.svg_render_task = None;
+            window.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        let initial = self
+            .svg_text
+            .clone()
+            .or_else(|| {
+                fs::metadata(&self.path)
+                    .ok()
+                    .filter(|m| m.len() <= MAX_SVG_SPLIT_BYTES)
+                    .and_then(|_| fs::read_to_string(&self.path).ok())
+            })
+            .unwrap_or_default();
+        if self.svg_editor.is_none() {
+            let text_for_editor = initial.clone();
+            let editor = cx.new(|cx| {
+                let mut state = InputState::new(window, cx)
+                    .code_editor("xml")
+                    .line_number(true)
+                    .soft_wrap(false);
+                state.set_value(text_for_editor, window, cx);
+                state
+            });
+            let sub = cx.subscribe_in(&editor, window, |this, input, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let draft = input.read(cx).value().to_string();
+                    this.schedule_svg_live_preview(draft, window, cx);
+                }
+            });
+            self.svg_editor = Some(editor);
+            self.svg_editor_sub = Some(sub);
+        }
+        self.svg_split = true;
+        self.svg_status = None;
+        self.schedule_svg_live_preview(initial, window, cx);
+        cx.notify();
+    }
+
+    fn reset_svg_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self
+            .svg_text
+            .clone()
+            .or_else(|| fs::read_to_string(&self.path).ok())
+            .unwrap_or_default();
+        if let Some(editor) = &self.svg_editor {
+            let text = initial.clone();
+            editor.update(cx, |state, cx| state.set_value(text, window, cx));
+        }
+        self.svg_status = Some("Reset to disk source".into());
+        self.schedule_svg_live_preview(initial, window, cx);
+        cx.notify();
+    }
+
+    fn save_svg_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.svg_editor else {
+            return;
+        };
+        let draft = editor.read(cx).value().to_string();
+        let source = self.path.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { write_svg_copy_exclusive(&source, &draft) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.svg_status = Some(match result {
+                    Ok(out) => format!("Saved copy: {}", name(&out)),
+                    Err(err) => format!("Save copy failed: {err}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_svg_live_preview(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let info = inspect_svg(&text);
+        if let Some(err) = &info.xml_error {
+            self.svg_footer_notice = Some(format!("XML error line {}", err.line));
+            self.svg_status = Some(format!(
+                "Line {}, col {}: {}",
+                err.line, err.col, err.message
+            ));
+            self.svg_info = Some(info);
+            self.svg_preview_stale = true;
+            self.svg_render_task = None;
+            cx.notify();
+            return;
+        }
+        self.svg_footer_notice = None;
+        self.svg_info = Some(info);
+        let generation = self.watch.generation();
+        let renderer = cx.svg_renderer();
+        self.svg_render_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            Timer::after(Duration::from_millis(150)).await;
+            let rendered = cx
+                .background_executor()
+                .spawn(async move {
+                    gpui::Image::from_bytes(gpui::ImageFormat::Svg, text.into_bytes())
+                        .to_image_data(renderer)
+                        .map_err(|e| short_error(&e.to_string()))
+                })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if !this.watch.fresh(generation) || !this.svg_split {
+                    if let Ok(image) = rendered {
+                        cx.drop_image(image, Some(window));
+                    }
+                    return;
+                }
+                match rendered {
+                    Ok(image) => {
+                        let size = image.size(0);
+                        let w = size.width.0.max(1) as u32;
+                        let h = size.height.0.max(1) as u32;
+                        this.dimensions = Some((w, h));
+                        this.clamp_current_pan();
+                        if let Some(old) = this.svg_preview_image.replace(image) {
+                            cx.drop_image(old, Some(window));
+                        }
+                        this.svg_preview_stale = false;
+                        if this
+                            .svg_status
+                            .as_deref()
+                            .is_some_and(|s| s.starts_with("Line ") || s.starts_with("Render "))
+                        {
+                            this.svg_status = None;
+                        }
+                    }
+                    Err(reason) => {
+                        this.svg_preview_stale = true;
+                        this.svg_status = Some(format!("Render error: {reason}"));
+                    }
+                }
+                this.svg_render_task = None;
+                cx.notify();
+            });
+        }));
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -744,6 +1078,17 @@ impl ImageView {
         self.probed = false;
         self.error = None;
         self.resize_debounce = None;
+        self.svg_render_task = None;
+        if !self.svg_split {
+            self.svg_editor = None;
+            self.svg_editor_sub = None;
+            if let Some(old) = self.svg_preview_image.take() {
+                cx.drop_image(old, Some(window));
+            }
+            self.svg_preview_stale = false;
+            self.svg_status = None;
+            self.svg_footer_notice = None;
+        }
         if let Some(old) = self.large_image.take() {
             cx.drop_image(old, Some(window));
         }
@@ -759,7 +1104,10 @@ impl ImageView {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.watch.fresh(generation) {
-                    if let Ok(ProbedImage::Large { image, .. }) = outcome.result {
+                    if let Ok(
+                        ProbedImage::Large { image, .. } | ProbedImage::NativeDecoded { image, .. },
+                    ) = outcome.result
+                    {
                         cx.drop_image(image, Some(window));
                     }
                     return;
@@ -769,12 +1117,17 @@ impl ImageView {
                 this.format = outcome.format;
                 let orientation = outcome.exif.orientation;
                 this.exif = outcome.exif;
+                this.animation = outcome.animation;
+                this.native_info = outcome.native_info;
+                this.svg_info = outcome.svg_info;
+                this.svg_text = outcome.svg_text;
                 this.cache
                     .update(cx, |cache, _| cache.set_orientation(orientation));
                 this.probed = true;
                 match outcome.result {
                     Ok(ProbedImage::Standard { dimensions }) => {
                         this.is_large = false;
+                        this.is_native_decoded = false;
                         if let Some(dims) = dimensions {
                             this.dimensions = Some(dims);
                             this.clamp_current_pan();
@@ -787,6 +1140,23 @@ impl ImageView {
                         image,
                     }) => {
                         this.is_large = true;
+                        this.is_native_decoded = false;
+                        this.dimensions = Some(dimensions);
+                        this.clamp_current_pan();
+                        this.downscale_target = target;
+                        if let Some(old) = this.large_image.replace(image) {
+                            cx.drop_image(old, Some(window));
+                        }
+                        this.error = None;
+                    }
+                    Ok(ProbedImage::NativeDecoded {
+                        dimensions,
+                        is_large,
+                        target,
+                        image,
+                    }) => {
+                        this.is_large = is_large;
+                        this.is_native_decoded = true;
                         this.dimensions = Some(dimensions);
                         this.clamp_current_pan();
                         this.downscale_target = target;
@@ -797,6 +1167,7 @@ impl ImageView {
                     }
                     Err(reason) => {
                         this.is_large = false;
+                        this.is_native_decoded = false;
                         this.dimensions = None;
                         this.error = Some(reason);
                     }
@@ -820,10 +1191,16 @@ impl ImageView {
         let generation = self.watch.generation();
         let path = self.path.clone();
         let orientation = self.exif.orientation;
+        let native_decoded = self.is_native_decoded;
         self.resize_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
             Timer::after(Duration::from_millis(400)).await;
             let work = cx.background_executor().spawn(async move {
-                load_downscaled_render_image(&path, orientation, target.0, target.1)
+                if native_decoded {
+                    decode_native_image(&path, Some(target.0.max(target.1).max(2048)))
+                        .map(|d| rgba_to_render_image(d.into_rgba8()))
+                } else {
+                    load_downscaled_render_image(&path, orientation, target.0, target.1)
+                }
             });
             let result = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
@@ -851,7 +1228,7 @@ impl ImageView {
     }
 
     fn sync_cache_result(&mut self, cx: &mut Context<Self>) {
-        if !self.probed || self.is_large || self.error.is_some() {
+        if !self.probed || self.is_large || self.is_native_decoded || self.error.is_some() {
             return;
         }
         let is_svg = self.format == "SVG";
@@ -1057,6 +1434,7 @@ impl Render for ImageView {
         .inset_0();
 
         let run_cb = self.workspace_run.clone();
+        let is_svg_menu = self.format == "SVG";
         let context_menu =
             move |mut menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
                 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
@@ -1075,6 +1453,22 @@ impl Render for ImageView {
                                     run(cmd, w, cx);
                                 }
                             }),
+                    );
+                }
+                if is_svg_menu {
+                    let run_svg = run_cb.clone();
+                    let cmd = image(ImageViewCommand::ToggleSvgSource);
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(super::commands::shortcut_label(
+                            "Toggle SVG Source Split",
+                            cmd,
+                            w,
+                        ))
+                        .on_click(move |_, w, cx| {
+                            if let Some(run) = &run_svg {
+                                run(cmd, w, cx);
+                            }
+                        }),
                     );
                 }
                 // #326: external handoff standardizes on the unified
@@ -1103,7 +1497,21 @@ impl Render for ImageView {
             self.render_error_card(&reason, cx)
         } else if !self.probed {
             div().size_full().into_any_element()
-        } else if self.is_large {
+        } else if self.svg_split
+            && let Some(render_img) = self.svg_preview_image.clone()
+        {
+            let (iw, ih, vw, vh) = self.image_and_view_size();
+            let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
+            img(render_img)
+                .id(("viewer-svg-live", self.watch.generation()))
+                .object_fit(ObjectFit::Fill)
+                .absolute()
+                .left(px(x as f32))
+                .top(px(y as f32))
+                .w(px(dw as f32))
+                .h(px(dh as f32))
+                .into_any_element()
+        } else if self.is_large || self.is_native_decoded {
             if let Some(render_img) = self.large_image.clone() {
                 let (iw, ih, vw, vh) = self.image_and_view_size();
                 let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
@@ -1144,7 +1552,7 @@ impl Render for ImageView {
                 .into_any_element()
         };
 
-        let container = div()
+        let preview_surface = div()
             .id("image-viewer-surface")
             .key_context(crate::command_registry::KEY_CTX_IMAGE)
             .track_focus(&self.focus)
@@ -1163,12 +1571,114 @@ impl Render for ImageView {
                     .size_full()
                     .relative()
                     .child(content),
-            );
+            )
+            .context_menu(context_menu);
+
+        let body = if self.svg_split
+            && let Some(editor) = &self.svg_editor
+        {
+            let border = cx.theme().border;
+            let muted_fg = cx.theme().muted_foreground;
+            let status_text = self.svg_status.clone();
+            let stale = self.svg_preview_stale;
+            let header = div()
+                .h(px(28.))
+                .px_2()
+                .border_b_1()
+                .border_color(border)
+                .bg(cx.theme().muted)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(if stale { cx.theme().warning } else { muted_fg })
+                        .child(status_text.unwrap_or_else(|| {
+                            "SVG Source (live preview · source unchanged)".into()
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("svg-save-copy")
+                                .xsmall()
+                                .label("Save Copy")
+                                .on_click(cx.listener(|this, _, w, cx| this.save_svg_copy(w, cx))),
+                        )
+                        .child(
+                            Button::new("svg-reset").xsmall().label("Reset").on_click(
+                                cx.listener(|this, _, w, cx| this.reset_svg_source(w, cx)),
+                            ),
+                        )
+                        .child(
+                            Button::new("svg-close-split")
+                                .xsmall()
+                                .label("Close")
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.toggle_svg_split(w, cx)),
+                                ),
+                        ),
+                );
+            let mut right_col = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .border_l_1()
+                .border_color(border);
+            if stale {
+                right_col = right_col.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().warning)
+                        .border_b_1()
+                        .border_color(border)
+                        .child("Stale preview · fix XML to refresh"),
+                );
+            }
+            right_col = right_col.child(div().flex_1().min_h_0().child(preview_surface));
+            div()
+                .size_full()
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(header)
+                        .child(
+                            div().flex_1().min_h_0().child(
+                                Input::new(editor)
+                                    .h_full()
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                        ),
+                )
+                .child(right_col)
+                .into_any_element()
+        } else {
+            preview_surface.into_any_element()
+        };
 
         div()
             .id("image-viewer-menu")
             .size_full()
-            .child(container.context_menu(context_menu))
+            .child(body)
             .into_any_element()
     }
 }
@@ -1269,11 +1779,11 @@ mod tests {
             })
         ));
 
-        // SVG defers dimensions to GPUI's resvg loader.
+        // SVG defers dimensions to GPUI's resvg loader while populating static SVG info.
         let svg_path = dir.join("shape.svg");
         fs::write(
             &svg_path,
-            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"/>",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\"><rect width=\"8\" height=\"8\"/></svg>",
         )
         .unwrap();
         let svg = probe_image_on_disk(&svg_path, (1024, 1024));
@@ -1282,6 +1792,20 @@ mod tests {
             svg.result,
             Ok(ProbedImage::Standard { dimensions: None })
         ));
+        let info = svg.svg_info.expect("svg static inspection");
+        assert_eq!(info.view_box.as_deref(), Some("0 0 16 16"));
+        assert_eq!(info.element_count, 2);
+
+        // Corrupt HEIC keeps HEIC format label and surfaces a clean error card.
+        let corrupt_heic = dir.join("broken.heic");
+        fs::write(&corrupt_heic, b"not-a-valid-heic").unwrap();
+        let heic = probe_image_on_disk(&corrupt_heic, (1024, 1024));
+        assert_eq!(heic.format, "HEIC");
+        assert!(heic.result.is_err());
+
+        // EXIF orientation helper labels non-upright orientations cleanly.
+        assert_eq!(exif_orientation_label(1), None);
+        assert_eq!(exif_orientation_label(6), Some("Rotated 90° CW (EXIF 6)"));
 
         fs::remove_dir_all(dir).unwrap();
     }
