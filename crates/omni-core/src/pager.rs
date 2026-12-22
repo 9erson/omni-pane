@@ -165,6 +165,24 @@ pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Resul
     let size = meta.len();
     let mut head = vec![0; size.min(512) as usize];
     file.read_exact(&mut head)?;
+    if request.mode == Mode::Detect && head.starts_with(b"bplist00") {
+        ensure!(
+            size <= 8 * 1024 * 1024,
+            "Binary property list exceeds 8 MiB. Use Hex to inspect bytes"
+        );
+        file.rewind()?;
+        let value = plist::Value::from_reader(file)?;
+        let mut xml = Vec::new();
+        value.to_writer_xml(&mut xml)?;
+        let mut preview = Preview {
+            summary: "Binary plist · XML preview".into(),
+            text: String::from_utf8(xml.clone())?,
+            metadata: vec![("Format".into(), "Apple binary property list".into())],
+            ..Default::default()
+        };
+        preview.output("Export XML", "copy.plist", xml);
+        return Ok(preview);
+    }
     let mode = match &request.mode {
         Mode::Detect if head.starts_with(b"SQLite format 3\0") => Mode::Sqlite(None),
         Mode::Detect if archive::recognized(&head) => Mode::Archive(None),
@@ -173,7 +191,18 @@ pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Resul
     };
     match mode {
         Mode::Sqlite(table) => sqlite::browse(path, table, request, cancelled),
-        Mode::Archive(member) => archive::browse(file, &head, member, request, &cancelled),
+        Mode::Archive(member) => archive::browse(
+            &path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            file,
+            &head,
+            member,
+            request,
+            &cancelled,
+        ),
         Mode::Bytes(encoding) => {
             let mut offset = request.offset;
             if request.tail {

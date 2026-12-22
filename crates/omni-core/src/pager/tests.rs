@@ -264,3 +264,18 @@ fn sqlite_wal_schema_filter_and_export_snapshot() -> Result<()> {
     assert!(preview(&path, table).is_err());
     Ok(())
 }
+
+#[test]
+fn binary_property_list_exposes_xml_copy() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("preferences.plist");
+    let xml = r#"<plist version="1.0"><dict><key>Enabled</key><true/></dict></plist>"#;
+    fs::write(
+        &path,
+        crate::export::Export::BinaryPlist.convert("plist", xml)?,
+    )?;
+    let view = preview(&path, Request::default())?;
+    assert!(view.text.contains("Enabled"));
+    assert_eq!(view.outputs[0].data.as_ref(), view.text.as_bytes());
+    Ok(())
+}

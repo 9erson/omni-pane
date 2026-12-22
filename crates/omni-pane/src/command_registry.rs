@@ -625,6 +625,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::Export(omni_core::export::Export::Utf16),
         CommandScope::Editor,
     ),
+    spec(
+        "Export Binary Property List…",
+        Command::Export(omni_core::export::Export::BinaryPlist),
+        CommandScope::Editor,
+    ),
     spec("Format JSON", Command::FormatJson, CommandScope::JsonEditor),
     spec("Minify JSON", Command::MinifyJson, CommandScope::JsonEditor),
     spec(

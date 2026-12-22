@@ -226,6 +226,7 @@ fn gzip_index(
 }
 
 pub(super) fn browse(
+    extension: &str,
     mut file: File,
     head: &[u8],
     member: Option<String>,
@@ -243,6 +244,15 @@ pub(super) fn browse(
     } else {
         ensure!(head.starts_with(&[0x1f, 0x8b]), "Archive type changed");
         gzip_index(file, selected, cancelled)?
+    };
+    let body = |name: &str| match extension {
+        "odt" | "odp" => name == "content.xml",
+        "pptx" => name
+            .strip_prefix("ppt/slides/slide")
+            .and_then(|s| s.strip_suffix(".xml"))
+            .is_some_and(|n| n.parse::<usize>().is_ok()),
+        "epub" => name.ends_with(".xhtml") || name.ends_with(".html"),
+        _ => false,
     };
     let mut view = Preview {
         mode: Mode::Archive(member.clone()),
@@ -299,9 +309,21 @@ pub(super) fn browse(
                 ""
             }
         ));
+        if body(name)
+            && let Ok(text) = document_text(&data)
+        {
+            view.summary = format!(
+                "{} · {name} · {} words",
+                extension.to_uppercase(),
+                text.split_whitespace().count()
+            );
+            view.warning = Some("Text extraction · layout and embedded objects omitted".into());
+            view.text = text.clone();
+            view.output("Export text", "body.txt", text.into_bytes());
+        }
         view.output("Extract copy", "member.bin", data);
     } else {
-        let entries = index
+        let mut entries = index
             .entries
             .iter()
             .filter(|entry| entry.name.contains(&req.filter))
@@ -338,6 +360,29 @@ pub(super) fn browse(
             index.entries.len(),
             index.expanded
         );
+        let sections = entries.iter().filter(|(_, name)| body(name)).count();
+        if sections > 0 {
+            entries.sort_by_key(|(_, name)| {
+                (
+                    !body(name),
+                    name.strip_prefix("ppt/slides/slide")
+                        .and_then(|s| s.strip_suffix(".xml")?.parse::<usize>().ok())
+                        .unwrap_or_default(),
+                )
+            });
+            for (label, name) in &mut entries {
+                if body(name) {
+                    *label = format!("Read text · {name}");
+                }
+            }
+            view.metadata
+                .push(("Text sections".into(), sections.to_string()));
+            view.summary = format!(
+                "{} · {sections} text sections · {} entries",
+                extension.to_uppercase(),
+                entries.len()
+            );
+        }
         view.list(entries, req.offset);
         view.output(
             "Manifest",
@@ -346,4 +391,44 @@ pub(super) fn browse(
         );
     }
     Ok(view)
+}
+
+fn document_text(bytes: &[u8]) -> Result<String> {
+    let source = std::str::from_utf8(bytes)?.replace("<!DOCTYPE html>", "");
+    let doc = roxmltree::Document::parse_with_options(
+        &source,
+        roxmltree::ParsingOptions {
+            nodes_limit: 100_000,
+            ..Default::default()
+        },
+    )?;
+    let mut text = String::new();
+    for node in doc.descendants().filter(|n| n.is_text()) {
+        if node
+            .ancestors()
+            .any(|p| matches!(p.tag_name().name(), "head" | "script" | "style"))
+        {
+            continue;
+        }
+        if let Some(t) = node.text().map(str::trim).filter(|t| !t.is_empty()) {
+            text.push_str(t);
+            text.push(
+                if node.parent().is_some_and(|p| {
+                    matches!(p.tag_name().name(), "p" | "h" | "t" | "h1" | "h2" | "li")
+                }) {
+                    '\n'
+                } else {
+                    ' '
+                },
+            );
+        }
+    }
+    ensure!(!text.is_empty(), "No readable text");
+    Ok(text)
+}
+
+#[test]
+fn extracts_body_without_code() {
+    let body=document_text(b"<!DOCTYPE html><html><head><title>Title</title></head><body><p>Hello</p><script>ignored</script></body></html>").unwrap();
+    assert_eq!(body, "Hello\n");
 }

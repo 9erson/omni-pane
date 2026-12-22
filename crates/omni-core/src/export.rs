@@ -19,11 +19,13 @@ pub enum Export {
     Lf,
     Crlf,
     Utf16,
+    BinaryPlist,
 }
 
 impl Export {
     pub fn extension(self, ext: &str) -> &str {
         match self {
+            Self::BinaryPlist => "plist",
             Self::Html => "html",
             Self::Plain => "txt",
             Self::Markdown => "md",
@@ -43,6 +45,7 @@ impl Export {
         match self {
             Self::Html | Self::Plain => matches!(ext, "md" | "markdown"),
             Self::Markdown => !matches!(ext, "md" | "markdown"),
+            Self::BinaryPlist => ext == "plist",
             Self::Notebook => ext == "py",
             Self::JsonLines | Self::Yaml | Self::Toml => json,
             Self::Json => matches!(ext, "yaml" | "yml" | "toml" | "jsonl" | "ndjson"),
@@ -60,6 +63,12 @@ impl Export {
                 } else {
                     lf
                 }
+            }
+            Self::BinaryPlist => {
+                let value = plist::Value::from_reader_xml(text.as_bytes())?;
+                let mut bytes = Vec::new();
+                value.to_writer_binary(&mut bytes)?;
+                return Ok(bytes);
             }
             Self::Utf16 => {
                 return Ok(std::iter::once(0xfeffu16)
