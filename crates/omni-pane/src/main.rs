@@ -352,6 +352,39 @@ fn main() {
             "Omni Pane initialized",
             Some(serde_json::json!({ "log_level": settings.log_level.as_str() })),
         );
+        // Log panics to the local JSONL before the previous hook runs, so a
+        // crash leaves a trace in the same file as every other event instead
+        // of existing only on stderr. The logger's emit is try-lock based, so
+        // a poisoned/held sink during a panic cannot deadlock the hook; the
+        // chained hook preserves the platform's own crash reporting.
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let thread = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_string();
+            omni_core::observability::error(
+                "omni_pane::panic",
+                "panic",
+                message,
+                Some(serde_json::json!({
+                    "location": location,
+                    "thread": thread,
+                })),
+            );
+            previous_hook(info);
+        }));
         let db = fs::create_dir_all(support())
             .map_err(anyhow::Error::from)
             .and_then(|_| Store::open(&support().join("session.sqlite3")))
