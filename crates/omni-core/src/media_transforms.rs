@@ -85,6 +85,45 @@ impl MediaPreset {
             _ => None,
         }
     }
+
+    /// The resize scale, when the preset resizes.
+    pub fn resize_factor(self) -> Option<f64> {
+        match self {
+            MediaPreset::Resize50 => Some(0.5),
+            MediaPreset::Resize25 => Some(0.25),
+            _ => None,
+        }
+    }
+
+    /// The rotation angle, when the preset rotates.
+    pub fn rotate_angle(self) -> Option<RotateAngle> {
+        match self {
+            MediaPreset::Rotate90Cw => Some(RotateAngle::Cw90),
+            MediaPreset::Rotate90Ccw => Some(RotateAngle::Ccw90),
+            MediaPreset::Rotate180 => Some(RotateAngle::Deg180),
+            _ => None,
+        }
+    }
+
+    /// Stable slug for observability fields, carrying the preset's
+    /// parameters where they vary.
+    pub fn slug(self) -> String {
+        match self {
+            MediaPreset::ConvertToPng => "convert:Png".to_owned(),
+            MediaPreset::ConvertToJpeg => "convert:Jpeg".to_owned(),
+            MediaPreset::ConvertToWebP => "convert:WebP".to_owned(),
+            MediaPreset::Resize50 => "resize:0.5".to_owned(),
+            MediaPreset::Resize25 => "resize:0.25".to_owned(),
+            MediaPreset::Rotate90Cw => "rotate:Cw90".to_owned(),
+            MediaPreset::Rotate90Ccw => "rotate:Ccw90".to_owned(),
+            MediaPreset::Rotate180 => "rotate:Deg180".to_owned(),
+            MediaPreset::CropSquare => "crop_square".to_owned(),
+            MediaPreset::StripMetadata => "strip_metadata".to_owned(),
+            MediaPreset::Compress => "compress".to_owned(),
+            MediaPreset::ExportPageAsPng { .. } => "export_page_png".to_owned(),
+            MediaPreset::ExportAllPagesAsPng => "export_all_pages_png".to_owned(),
+        }
+    }
 }
 
 /// The media source a preset set is computed for.
@@ -791,6 +830,51 @@ pub fn compress_image(source: &Path, output: &Path) -> Result<(), String> {
     let decoded = decode_raster(source)?;
     let oriented = oriented_rgba(decoded, exif_orientation(source));
     encode_raster(oriented, output, format)
+}
+
+/// Execute an image-transform preset into a sibling copy at `output`,
+/// dispatching to the per-operation functions. Returns the completion
+/// toast message. PDF export presets are executed by the PDF viewer and
+/// are not valid input here.
+pub fn apply_preset(source: &Path, output: &Path, preset: MediaPreset) -> Result<String, String> {
+    let wrote = || format!("Wrote {}", output.display());
+    match preset {
+        MediaPreset::ConvertToPng => {
+            convert_image(source, output, ImageFormat::Png).map(|()| wrote())
+        }
+        MediaPreset::ConvertToJpeg => {
+            convert_image(source, output, ImageFormat::Jpeg).map(|()| wrote())
+        }
+        MediaPreset::ConvertToWebP => {
+            convert_image(source, output, ImageFormat::WebP).map(|()| wrote())
+        }
+        MediaPreset::Resize50 => resize_image(source, output, 0.5).map(|()| wrote()),
+        MediaPreset::Resize25 => resize_image(source, output, 0.25).map(|()| wrote()),
+        MediaPreset::Rotate90Cw => {
+            rotate_image(source, output, RotateAngle::Cw90).map(|()| wrote())
+        }
+        MediaPreset::Rotate90Ccw => {
+            rotate_image(source, output, RotateAngle::Ccw90).map(|()| wrote())
+        }
+        MediaPreset::Rotate180 => {
+            rotate_image(source, output, RotateAngle::Deg180).map(|()| wrote())
+        }
+        MediaPreset::CropSquare => crop_center_square(source, output).map(|()| wrote()),
+        MediaPreset::StripMetadata => strip_metadata_image(source, output).map(|outcome| {
+            if outcome.lossless {
+                format!("Wrote {} (lossless, metadata stripped)", output.display())
+            } else {
+                format!(
+                    "Wrote {} (upright copy, metadata stripped)",
+                    output.display()
+                )
+            }
+        }),
+        MediaPreset::Compress => compress_image(source, output).map(|()| wrote()),
+        MediaPreset::ExportPageAsPng { .. } | MediaPreset::ExportAllPagesAsPng => {
+            Err("PDF export presets are executed by the PDF viewer".to_owned())
+        }
+    }
 }
 
 /// Orthogonal clockwise rotation angles for safe rotate presets.
@@ -2097,6 +2181,38 @@ mod tests {
         assert_eq!(source_format_for(&anim_path), None);
         assert!(!convert_preset_applies(&anim_path, MediaPreset::Resize50));
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preset_execution_parameters_live_on_the_preset() {
+        assert_eq!(MediaPreset::Resize50.resize_factor(), Some(0.5));
+        assert_eq!(MediaPreset::Resize25.resize_factor(), Some(0.25));
+        assert_eq!(MediaPreset::ConvertToPng.resize_factor(), None);
+        assert_eq!(
+            MediaPreset::Rotate90Ccw.rotate_angle(),
+            Some(RotateAngle::Ccw90)
+        );
+        assert_eq!(
+            MediaPreset::Rotate180.rotate_angle(),
+            Some(RotateAngle::Deg180)
+        );
+        assert_eq!(MediaPreset::CropSquare.rotate_angle(), None);
+        assert_eq!(MediaPreset::Compress.slug(), "compress");
+        assert_eq!(MediaPreset::Resize50.slug(), "resize:0.5");
+    }
+
+    #[test]
+    fn apply_preset_refuses_pdf_export_presets() {
+        let dir = std::env::temp_dir().join("omni_apply_preset_pdf_refusal");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("doc.pdf");
+        std::fs::write(&source, b"%PDF-1.4").unwrap();
+        let output = dir.join("doc-page.png");
+        assert!(apply_preset(&source, &output, MediaPreset::ExportAllPagesAsPng).is_err());
+        assert!(apply_preset(&source, &output, MediaPreset::ExportPageAsPng { page: 1 }).is_err());
+        assert!(!output.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

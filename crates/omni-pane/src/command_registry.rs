@@ -1280,54 +1280,11 @@ pub(crate) fn command_applies(
         }
         // Transform presets additionally require a static raster source for
         // which the preset applies (convert-to-self and Compress on lossless
-        // sources are excluded); the tab's own path is the truth.
-        if let crate::viewer_commands::ViewerCommand::Image(
-            ImageViewCommand::ConvertToPng
-            | ImageViewCommand::ConvertToJpeg
-            | ImageViewCommand::ConvertToWebP
-            | ImageViewCommand::Resize50
-            | ImageViewCommand::Resize25
-            | ImageViewCommand::Rotate90Cw
-            | ImageViewCommand::Rotate90Ccw
-            | ImageViewCommand::Rotate180
-            | ImageViewCommand::CropSquare
-            | ImageViewCommand::StripMetadata
-            | ImageViewCommand::Compress,
-        ) = viewer
+        // sources are excluded); the tab's own path is the truth. The
+        // command↔preset bijection lives once in `ImageViewCommand::preset`.
+        if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer
+            && let Some(preset) = image_cmd.preset()
         {
-            let preset = match viewer {
-                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ConvertToPng) => {
-                    omni_core::media_transforms::MediaPreset::ConvertToPng
-                }
-                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ConvertToJpeg) => {
-                    omni_core::media_transforms::MediaPreset::ConvertToJpeg
-                }
-                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ConvertToWebP) => {
-                    omni_core::media_transforms::MediaPreset::ConvertToWebP
-                }
-                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Resize50) => {
-                    omni_core::media_transforms::MediaPreset::Resize50
-                }
-                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Resize25) => {
-                    omni_core::media_transforms::MediaPreset::Resize25
-                }
-                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Rotate90Cw) => {
-                    omni_core::media_transforms::MediaPreset::Rotate90Cw
-                }
-                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Rotate90Ccw) => {
-                    omni_core::media_transforms::MediaPreset::Rotate90Ccw
-                }
-                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::Rotate180) => {
-                    omni_core::media_transforms::MediaPreset::Rotate180
-                }
-                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::CropSquare) => {
-                    omni_core::media_transforms::MediaPreset::CropSquare
-                }
-                crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::StripMetadata) => {
-                    omni_core::media_transforms::MediaPreset::StripMetadata
-                }
-                _ => omni_core::media_transforms::MediaPreset::Compress,
-            };
             let Some(Tab {
                 resource: Resource::Media { path, .. },
                 ..

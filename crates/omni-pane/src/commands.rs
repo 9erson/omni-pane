@@ -1471,23 +1471,6 @@ impl Workspace {
                 }
                 cx.notify();
             }
-            Command::Viewer(
-                viewer_command @ crate::viewer_commands::ViewerCommand::Image(
-                    crate::viewer_commands::ImageViewCommand::ConvertToPng
-                    | crate::viewer_commands::ImageViewCommand::ConvertToJpeg
-                    | crate::viewer_commands::ImageViewCommand::ConvertToWebP
-                    | crate::viewer_commands::ImageViewCommand::Resize50
-                    | crate::viewer_commands::ImageViewCommand::Resize25
-                    | crate::viewer_commands::ImageViewCommand::Rotate90Cw
-                    | crate::viewer_commands::ImageViewCommand::Rotate90Ccw
-                    | crate::viewer_commands::ImageViewCommand::Rotate180
-                    | crate::viewer_commands::ImageViewCommand::CropSquare
-                    | crate::viewer_commands::ImageViewCommand::StripMetadata
-                    | crate::viewer_commands::ImageViewCommand::Compress,
-                ),
-            ) => {
-                self.run_image_transform(viewer_command, w, cx);
-            }
             Command::BrowserNav(nav) => {
                 let current = self.state.current();
                 let active = self.state.tab(current);
@@ -1507,6 +1490,16 @@ impl Workspace {
                 }
             }
             Command::Viewer(viewer_command) => {
+                // Image transform presets execute in the shell against the
+                // tab's source path; every other viewer verb dispatches to
+                // its owning view. The command↔preset bijection lives in
+                // `ImageViewCommand::preset`.
+                if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command
+                    && let Some(preset) = image_cmd.preset()
+                {
+                    self.run_image_transform(preset, w, cx);
+                    return;
+                }
                 let current = self.state.current();
                 let active = self.state.tab(current);
                 if !command_applies(
@@ -1530,57 +1523,14 @@ impl Workspace {
     /// refuse over-cap sources with a clear pill, then decode/encode on the
     /// background executor and report the sibling output path. The source
     /// file is never modified; an occupied name picks the next numbered
-    /// sibling via `output_path`.
+    /// sibling via `output_path`. Execution dispatches through
+    /// `media_transforms::apply_preset`.
     fn run_image_transform(
         &mut self,
-        viewer_command: crate::viewer_commands::ViewerCommand,
+        preset: omni_core::media_transforms::MediaPreset,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use omni_core::media_transforms::{ImageFormat, MediaPreset, RotateAngle};
-        let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command else {
-            return;
-        };
-        use crate::viewer_commands::ImageViewCommand;
-        #[derive(Clone, Copy)]
-        enum Op {
-            Convert(ImageFormat),
-            Resize(f64),
-            Rotate(RotateAngle),
-            CropSquare,
-            StripMetadata,
-            Compress,
-        }
-        let Some((preset, op)) = (match image_cmd {
-            ImageViewCommand::ConvertToPng => {
-                Some((MediaPreset::ConvertToPng, Op::Convert(ImageFormat::Png)))
-            }
-            ImageViewCommand::ConvertToJpeg => {
-                Some((MediaPreset::ConvertToJpeg, Op::Convert(ImageFormat::Jpeg)))
-            }
-            ImageViewCommand::ConvertToWebP => {
-                Some((MediaPreset::ConvertToWebP, Op::Convert(ImageFormat::WebP)))
-            }
-            ImageViewCommand::Resize50 => Some((MediaPreset::Resize50, Op::Resize(0.5))),
-            ImageViewCommand::Resize25 => Some((MediaPreset::Resize25, Op::Resize(0.25))),
-            ImageViewCommand::Rotate90Cw => {
-                Some((MediaPreset::Rotate90Cw, Op::Rotate(RotateAngle::Cw90)))
-            }
-            ImageViewCommand::Rotate90Ccw => {
-                Some((MediaPreset::Rotate90Ccw, Op::Rotate(RotateAngle::Ccw90)))
-            }
-            ImageViewCommand::Rotate180 => {
-                Some((MediaPreset::Rotate180, Op::Rotate(RotateAngle::Deg180)))
-            }
-            ImageViewCommand::CropSquare => Some((MediaPreset::CropSquare, Op::CropSquare)),
-            ImageViewCommand::StripMetadata => {
-                Some((MediaPreset::StripMetadata, Op::StripMetadata))
-            }
-            ImageViewCommand::Compress => Some((MediaPreset::Compress, Op::Compress)),
-            _ => None,
-        }) else {
-            return;
-        };
         let id = self.state.current();
         let Some(path) = self.path(id) else {
             return;
@@ -1600,48 +1550,11 @@ impl Workspace {
         let Some(output) = omni_core::media_transforms::output_path(&path, preset) else {
             return;
         };
-        let op_label = match &op {
-            Op::Convert(format) => format!("convert:{format:?}"),
-            Op::Resize(scale) => format!("resize:{scale}"),
-            Op::Rotate(angle) => format!("rotate:{angle:?}"),
-            Op::CropSquare => "crop_square".to_owned(),
-            Op::StripMetadata => "strip_metadata".to_owned(),
-            Op::Compress => "compress".to_owned(),
-        };
+        let op_label = preset.slug();
         let source = path.clone();
         let output_path = output.clone();
         let work = cx.background_executor().spawn(async move {
-            match op {
-                Op::Convert(format) => {
-                    omni_core::media_transforms::convert_image(&source, &output, format)
-                        .map(|()| format!("Wrote {}", output.display()))
-                }
-                Op::Resize(scale) => {
-                    omni_core::media_transforms::resize_image(&source, &output, scale)
-                        .map(|()| format!("Wrote {}", output.display()))
-                }
-                Op::Rotate(angle) => {
-                    omni_core::media_transforms::rotate_image(&source, &output, angle)
-                        .map(|()| format!("Wrote {}", output.display()))
-                }
-                Op::CropSquare => omni_core::media_transforms::crop_center_square(&source, &output)
-                    .map(|()| format!("Wrote {}", output.display())),
-                Op::StripMetadata => omni_core::media_transforms::strip_metadata_image(
-                    &source, &output,
-                )
-                .map(|outcome| {
-                    if outcome.lossless {
-                        format!("Wrote {} (lossless, metadata stripped)", output.display())
-                    } else {
-                        format!(
-                            "Wrote {} (upright copy, metadata stripped)",
-                            output.display()
-                        )
-                    }
-                }),
-                Op::Compress => omni_core::media_transforms::compress_image(&source, &output)
-                    .map(|()| format!("Wrote {}", output.display())),
-            }
+            omni_core::media_transforms::apply_preset(&source, &output, preset)
         });
         cx.spawn_in(w, async move |this, cx| {
             let result = work.await;

@@ -40,6 +40,40 @@ pub(crate) enum ImageViewCommand {
     ToggleSvgSource,
 }
 
+impl ImageViewCommand {
+    /// The media transform preset this verb executes, or `None` for the
+    /// plain view verbs (zoom, pan, SVG toggle). The one home of the
+    /// command↔preset bijection: applicability, dispatch routing, the
+    /// Inspector transforms list and execution all read it instead of
+    /// re-listing the transform variants.
+    pub(crate) const fn preset(self) -> Option<omni_core::media_transforms::MediaPreset> {
+        use omni_core::media_transforms::MediaPreset;
+        match self {
+            Self::ConvertToPng => Some(MediaPreset::ConvertToPng),
+            Self::ConvertToJpeg => Some(MediaPreset::ConvertToJpeg),
+            Self::ConvertToWebP => Some(MediaPreset::ConvertToWebP),
+            Self::Resize50 => Some(MediaPreset::Resize50),
+            Self::Resize25 => Some(MediaPreset::Resize25),
+            Self::Rotate90Cw => Some(MediaPreset::Rotate90Cw),
+            Self::Rotate90Ccw => Some(MediaPreset::Rotate90Ccw),
+            Self::Rotate180 => Some(MediaPreset::Rotate180),
+            Self::CropSquare => Some(MediaPreset::CropSquare),
+            Self::StripMetadata => Some(MediaPreset::StripMetadata),
+            Self::Compress => Some(MediaPreset::Compress),
+            Self::ZoomIn
+            | Self::ZoomOut
+            | Self::ZoomBy(_)
+            | Self::ZoomFit
+            | Self::ZoomActual
+            | Self::PanUp
+            | Self::PanDown
+            | Self::PanLeft
+            | Self::PanRight
+            | Self::ToggleSvgSource => None,
+        }
+    }
+}
+
 /// PDF viewer verbs.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum PdfCommand {
@@ -175,5 +209,67 @@ impl ViewerCommand {
             Self::Audio(_) => omni_core::ViewerKind::Audio,
             Self::Doc(_) => omni_core::ViewerKind::Doc,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImageViewCommand;
+    use omni_core::media_transforms::MediaPreset;
+
+    #[test]
+    fn transform_variants_map_to_same_named_presets() {
+        let pairs = [
+            (ImageViewCommand::ConvertToPng, MediaPreset::ConvertToPng),
+            (ImageViewCommand::ConvertToJpeg, MediaPreset::ConvertToJpeg),
+            (ImageViewCommand::ConvertToWebP, MediaPreset::ConvertToWebP),
+            (ImageViewCommand::Resize50, MediaPreset::Resize50),
+            (ImageViewCommand::Resize25, MediaPreset::Resize25),
+            (ImageViewCommand::Rotate90Cw, MediaPreset::Rotate90Cw),
+            (ImageViewCommand::Rotate90Ccw, MediaPreset::Rotate90Ccw),
+            (ImageViewCommand::Rotate180, MediaPreset::Rotate180),
+            (ImageViewCommand::CropSquare, MediaPreset::CropSquare),
+            (ImageViewCommand::StripMetadata, MediaPreset::StripMetadata),
+            (ImageViewCommand::Compress, MediaPreset::Compress),
+        ];
+        for (command, expected) in pairs {
+            assert_eq!(command.preset(), Some(expected), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn view_verbs_have_no_preset() {
+        let verbs = [
+            ImageViewCommand::ZoomIn,
+            ImageViewCommand::ZoomOut,
+            ImageViewCommand::ZoomBy(1.25),
+            ImageViewCommand::ZoomFit,
+            ImageViewCommand::ZoomActual,
+            ImageViewCommand::PanUp,
+            ImageViewCommand::PanDown,
+            ImageViewCommand::PanLeft,
+            ImageViewCommand::PanRight,
+            ImageViewCommand::ToggleSvgSource,
+        ];
+        for verb in verbs {
+            assert_eq!(verb.preset(), None, "{verb:?}");
+        }
+    }
+
+    #[test]
+    fn every_preset_row_in_the_registry_is_a_preset_command() {
+        // Palette rows tagged as image transforms carry a command whose
+        // `preset()` matches the transform set — the registry and the
+        // bijection cannot drift apart.
+        let transform_commands: Vec<_> = crate::command_registry::PALETTE_COMMANDS
+            .iter()
+            .filter_map(|spec| match spec.command {
+                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                    image_cmd,
+                )) => image_cmd.preset().map(|_| spec.command),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(transform_commands.len(), 11);
     }
 }

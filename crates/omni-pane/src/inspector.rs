@@ -527,21 +527,13 @@ pub(crate) fn inspector_transforms(
                         | Command::CheckSchema
                         | Command::ValidateJson
                 )
+                || matches!(spec.command,
+                    Command::Viewer(crate::viewer_commands::ViewerCommand::Image(image_cmd))
+                        if image_cmd.preset().is_some()
+                )
                 || matches!(
                     spec.command,
-                    Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
-                        crate::viewer_commands::ImageViewCommand::ConvertToPng
-                            | crate::viewer_commands::ImageViewCommand::ConvertToJpeg
-                            | crate::viewer_commands::ImageViewCommand::ConvertToWebP
-                            | crate::viewer_commands::ImageViewCommand::Resize50
-                            | crate::viewer_commands::ImageViewCommand::Resize25
-                            | crate::viewer_commands::ImageViewCommand::Rotate90Cw
-                            | crate::viewer_commands::ImageViewCommand::Rotate90Ccw
-                            | crate::viewer_commands::ImageViewCommand::Rotate180
-                            | crate::viewer_commands::ImageViewCommand::CropSquare
-                            | crate::viewer_commands::ImageViewCommand::StripMetadata
-                            | crate::viewer_commands::ImageViewCommand::Compress
-                    )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
+                    Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
                         crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng
                             | crate::viewer_commands::PdfCommand::ExportAllPagesAsPng
                             | crate::viewer_commands::PdfCommand::ExportPdf
