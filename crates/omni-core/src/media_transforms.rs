@@ -367,6 +367,22 @@ fn write_rgba_exclusive(
             .encode_image(&image::DynamicImage::ImageRgba8(flattened))
             .map_err(|e| e.to_string());
     }
+    if out_format == image::ImageFormat::Png {
+        // Up row filter instead of the encoder default (Adaptive): PNG row
+        // filters are lossless, so decoded pixels are identical either way;
+        // Up avoids trying all five filters per row, which is roughly twice
+        // the encode time in unoptimized builds for at most a fraction of a
+        // percent of file size. Compression level stays at the encoder
+        // default.
+        let encoder = image::codecs::png::PngEncoder::new_with_quality(
+            std::io::BufWriter::new(file),
+            image::codecs::png::CompressionType::Default,
+            image::codecs::png::FilterType::Up,
+        );
+        return image::DynamicImage::ImageRgba8(rgba)
+            .write_with_encoder(encoder)
+            .map_err(|e| e.to_string());
+    }
     image::DynamicImage::ImageRgba8(rgba)
         .write_to(&mut std::io::BufWriter::new(file), out_format)
         .map_err(|e| e.to_string())
@@ -403,8 +419,59 @@ pub fn write_png_exclusive(rgba: image::RgbaImage, output: &Path) -> Result<(), 
 pub const COMPRESS_QUALITY: u8 = 75;
 
 /// High-quality resampling filter for the resize presets: deterministic
-/// Lanczos3.
+/// Lanczos3. Used for every scale except the exact 2x/4x integer downscales,
+/// which take the cheaper area-average fast path in [`resize_rgba`].
 const RESIZE_FILTER: image::imageops::FilterType = image::imageops::FilterType::Lanczos3;
+
+/// Exact 2:1 downscale by integer area average (box filter) with rounding:
+/// each output pixel is the rounded mean of its 2x2 source block, the
+/// mathematically exact average for a uniform pixel grid, so it never
+/// aliases. Integer arithmetic keeps this cheap in unoptimized builds, where
+/// the generic float resampler is an order of magnitude slower. Colors of
+/// blocks that align to the halving grid stay exact.
+fn halve_rgba(src: &image::RgbaImage) -> image::RgbaImage {
+    let (out_width, out_height) = (src.width() / 2, src.height() / 2);
+    let width = usize::try_from(src.width()).expect("width fits usize");
+    let out_width = usize::try_from(out_width).expect("out width fits usize");
+    let out_height = usize::try_from(out_height).expect("out height fits usize");
+    let mut out = vec![0u8; out_width * out_height * 4];
+    let src_pixels = src.as_raw();
+    for out_y in 0..out_height {
+        let top = &src_pixels[(2 * out_y) * width * 4..];
+        let bottom = &src_pixels[(2 * out_y + 1) * width * 4..];
+        let out_row = &mut out[out_y * out_width * 4..(out_y + 1) * out_width * 4];
+        for out_x in 0..out_width {
+            let left = out_x * 8;
+            let right = left + 4;
+            for channel in 0..4 {
+                let sum = u32::from(top[left + channel])
+                    + u32::from(top[right + channel])
+                    + u32::from(bottom[left + channel])
+                    + u32::from(bottom[right + channel]);
+                out_row[out_x * 4 + channel] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    image::RgbaImage::from_raw(out_width as u32, out_height as u32, out)
+        .expect("halved buffer has the right length")
+}
+
+/// Resize an RGBA buffer to exactly `new_width` x `new_height`. Exact 2x and
+/// 4x integer downscales (the Resize50/Resize25 presets on evenly divisible
+/// sources) take the integer area-average fast path; every other scale keeps
+/// Lanczos3.
+fn resize_rgba(rgba: image::RgbaImage, new_width: u32, new_height: u32) -> image::RgbaImage {
+    let (width, height) = (rgba.width(), rgba.height());
+    if new_width.checked_mul(2) == Some(width) && new_height.checked_mul(2) == Some(height) {
+        return halve_rgba(&rgba);
+    }
+    if new_width.checked_mul(4) == Some(width) && new_height.checked_mul(4) == Some(height) {
+        return halve_rgba(&halve_rgba(&rgba));
+    }
+    image::DynamicImage::ImageRgba8(rgba)
+        .resize_exact(new_width, new_height, RESIZE_FILTER)
+        .to_rgba8()
+}
 
 /// Resize the raster at `source` to `scale` of its dimensions into `output`,
 /// keeping the source's format (sniffed from the bytes). EXIF orientation is
@@ -417,12 +484,8 @@ pub fn resize_image(source: &Path, output: &Path, scale: f64) -> Result<(), Stri
     let (width, height) = image::GenericImageView::dimensions(&oriented);
     let new_width = ((f64::from(width)) * scale).round().max(1.0) as u32;
     let new_height = ((f64::from(height)) * scale).round().max(1.0) as u32;
-    let resized = image::DynamicImage::ImageRgba8(oriented).resize_exact(
-        new_width,
-        new_height,
-        RESIZE_FILTER,
-    );
-    encode_raster(resized.to_rgba8(), output, format)
+    let resized = resize_rgba(oriented, new_width, new_height);
+    encode_raster(resized, output, format)
 }
 
 /// Re-encode the JPEG or WebP image at `source` at fixed [`COMPRESS_QUALITY`]
@@ -903,6 +966,41 @@ mod tests {
             .unwrap();
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(source_format_for(&out), Some(SourceImageFormat::Jpeg));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resize_50_area_averages_blocks_and_boundary() {
+        let dir = temp_dir("r50-box");
+        let source = dir.join("bands.png");
+        // 8x2: columns 0-2 red, columns 3-7 blue, both fully opaque.
+        let mut img = image::RgbaImage::new(8, 2);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let _ = y;
+            *p = if x < 3 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 0, 255, 255])
+            };
+        }
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+        let out = dir.join("bands-resized-50.png");
+        resize_image(&source, &out, 0.5).unwrap();
+        let decoded = image::ImageReader::open(&out)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (4, 1));
+        // Blocks aligned to the halving grid stay exact; the block that
+        // straddles the red|blue boundary averages to the midpoint.
+        assert_eq!(decoded.get_pixel(0, 0), &image::Rgba([255, 0, 0, 255]));
+        assert_eq!(decoded.get_pixel(1, 0), &image::Rgba([128, 0, 128, 255]));
+        assert_eq!(decoded.get_pixel(3, 0), &image::Rgba([0, 0, 255, 255]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
