@@ -409,6 +409,66 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Toggle PDF Thumbnails",
+        pdf(PdfCommand::ToggleThumbnails),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Toggle PDF Bookmarks",
+        pdf(PdfCommand::ToggleBookmarks),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Toggle PDF Annotations and Forms",
+        pdf(PdfCommand::ToggleNotes),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Toggle Two-Page Reading",
+        pdf(PdfCommand::ToggleTwoPage),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Export Page Range as PDF…",
+        pdf(PdfCommand::ExportPdf),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Export Rotated PDF Copy…",
+        pdf(PdfCommand::ExportRotated),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Merge PDF Copies…",
+        pdf(PdfCommand::MergePdf),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Export Page Range as PNG…",
+        pdf(PdfCommand::ExportPng),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Export Page Range as JPEG…",
+        pdf(PdfCommand::ExportJpeg),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Export PDF Text as TXT…",
+        pdf(PdfCommand::ExportText),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Export PDF Annotations as Markdown…",
+        pdf(PdfCommand::ExportNotes),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Review PDF OCR…",
+        pdf(PdfCommand::RecognizeText),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Open in Preview",
         pdf(PdfCommand::OpenInPreview),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -1682,6 +1742,18 @@ mod tests {
         for cmd in [
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportCurrentPageAsPng)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportAllPagesAsPng)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleThumbnails)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleBookmarks)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleNotes)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleTwoPage)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPdf)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportRotated)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdf)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPng)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportJpeg)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportText)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportNotes)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::RecognizeText)),
         ] {
             assert!(command_applies(
                 Some(&pdf),

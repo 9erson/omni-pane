@@ -1,4 +1,8 @@
+mod export;
+mod ocr;
 use super::{Command, name};
+use crate::file_watch::Stamp;
+use export::{Export, Format};
 use futures::channel::oneshot;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle,
@@ -14,8 +18,10 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
 };
 use image::{Frame, RgbaImage};
+use omni_core::pdf_export::{batch_range, page_indices};
 use omni_core::{MediaState, Resource, ZoomState};
 use pdfium_render::prelude::*;
+use std::sync::atomic::AtomicBool;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
@@ -39,7 +45,7 @@ const PAGE_SIDE_PAD_PX: f64 = 24.0;
 const ZOOM_DEBOUNCE_MS: u64 = 400;
 const HUD_FADE_DELAY_MS: u64 = 2000;
 const ENGINE_NOT_FOUND_REASON: &str = "PDF engine not found";
-const ENCRYPTED_REASON: &str = "Encrypted PDFs are not supported yet";
+const ENCRYPTED_REASON: &str = "Locked PDF. Enter the document password to view it.";
 
 type FileStamp = Option<(SystemTime, u64)>;
 
@@ -267,7 +273,22 @@ pub struct SearchMatch {
     pub rects: Vec<NormalizedRect>,
 }
 
+#[derive(Default)]
+struct DocumentInfo {
+    stamp: Stamp,
+    protected: bool,
+    fields: Vec<(String, String)>,
+    bookmarks: Vec<(String, u32)>,
+}
+
+#[derive(Default)]
+struct PageInfo {
+    fields: Vec<(String, String)>,
+    notes: Vec<String>,
+}
+
 struct OpenedPdf {
+    info: DocumentInfo,
     page_sizes: Vec<(f64, f64)>,
     max_page_width: f64,
     max_page_height: f64,
@@ -291,6 +312,7 @@ enum WorkerReq {
     Open {
         doc_id: u64,
         path: PathBuf,
+        password: Option<String>,
         reply: oneshot::Sender<OpenOutcome>,
     },
     Raster {
@@ -314,25 +336,22 @@ enum WorkerReq {
         page_index: u32,
         expected_gen: u64,
         active_gen: Arc<AtomicU64>,
-        reply: oneshot::Sender<Option<omni_core::pdf_selection::PageTextLayout>>,
+        reply:
+            oneshot::Sender<Option<(PageInfo, Option<omni_core::pdf_selection::PageTextLayout>)>>,
     },
     Close {
         doc_id: u64,
     },
+    PrepareScan {
+        doc_id: u64,
+        index: u32,
+        reply: oneshot::Sender<Result<(Vec<u8>, bool), String>>,
+    },
     ExportPages {
         doc_id: u64,
-        jobs: Vec<ExportJob>,
-        reply: oneshot::Sender<Result<usize, String>>,
+        export: Export,
+        reply: oneshot::Sender<Result<export::Output, String>>,
     },
-}
-
-/// One page raster job of a PNG page export: rasterize `page_index` at
-/// `pixel_w` x `pixel_h` and write it to `path`.
-struct ExportJob {
-    page_index: u32,
-    pixel_w: u32,
-    pixel_h: u32,
-    path: PathBuf,
 }
 
 #[derive(Clone)]
@@ -440,10 +459,12 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             WorkerReq::Open {
                 doc_id,
                 path,
+                password,
                 reply,
             } => {
                 docs.remove(&doc_id);
-                let outcome = open_document_in_worker(pdfium, &mut docs, doc_id, &path);
+                let outcome =
+                    open_document_in_worker(pdfium, &mut docs, doc_id, &path, password.as_deref());
                 let _ = reply.send(outcome);
             }
             WorkerReq::Raster {
@@ -496,7 +517,8 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                     continue;
                 }
                 let result = match docs.get(&doc_id) {
-                    Some(doc) => extract_page_text_in_worker(doc, page_index),
+                    Some(doc) => page_info(doc, page_index)
+                        .map(|info| (info, extract_page_text_in_worker(doc, page_index))),
                     None => None,
                 };
                 if active_gen.load(Ordering::Relaxed) == expected_gen {
@@ -506,13 +528,24 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             WorkerReq::Close { doc_id } => {
                 docs.remove(&doc_id);
             }
+            WorkerReq::PrepareScan {
+                doc_id,
+                index,
+                reply,
+            } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_string())
+                    .and_then(|doc| ocr::prepare(doc, index));
+                let _ = reply.send(result);
+            }
             WorkerReq::ExportPages {
                 doc_id,
-                jobs,
+                export,
                 reply,
             } => {
                 let result = match docs.get(&doc_id) {
-                    Some(doc) => export_pages_in_worker(doc, &jobs),
+                    Some(doc) => export.run(pdfium, doc),
                     None => Err("PDF document closed".to_owned()),
                 };
                 let _ = reply.send(result);
@@ -526,6 +559,7 @@ fn open_document_in_worker<'a>(
     docs: &mut HashMap<u64, PdfDocument<'a>>,
     doc_id: u64,
     path: &Path,
+    password: Option<&str>,
 ) -> OpenOutcome {
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
@@ -554,7 +588,34 @@ fn open_document_in_worker<'a>(
         };
     }
 
-    let doc = match pdfium.load_pdf_from_file(path, None) {
+    let baseline = Stamp::read(path);
+    // The file-backed constructor ties the password to the document lifetime.
+    // Use PDFium's owned buffer for explicit unlocks so no password is retained.
+    let loaded = if let Some(password) = password {
+        use std::io::Read;
+        const LIMIT: u64 = 128 * 1024 * 1024;
+        if file_size > LIMIT || password.contains('\0') {
+            return OpenOutcome {
+                stamp,
+                file_size,
+                result: Err("Cannot unlock PDF (128 MiB limit or invalid password input)".into()),
+            };
+        }
+        let mut bytes = Vec::new();
+        match fs::File::open(path).and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes)) {
+            Ok(n) if n as u64 == file_size => pdfium.load_pdf_from_byte_vec(bytes, Some(password)),
+            _ => {
+                return OpenOutcome {
+                    stamp,
+                    file_size,
+                    result: Err("Cannot read locked PDF".into()),
+                };
+            }
+        }
+    } else {
+        pdfium.load_pdf_from_file(path, None)
+    };
+    let doc = match loaded {
         Ok(doc) => doc,
         Err(err) => {
             return OpenOutcome {
@@ -564,18 +625,6 @@ fn open_document_in_worker<'a>(
             };
         }
     };
-
-    // Any standard security handler revision other than Unprotected (-1) indicates encryption.
-    if !matches!(
-        doc.permissions().security_handler_revision(),
-        Ok(PdfSecurityHandlerRevision::Unprotected)
-    ) {
-        return OpenOutcome {
-            stamp,
-            file_size,
-            result: Err(ENCRYPTED_REASON.to_owned()),
-        };
-    }
 
     let count = doc.pages().len();
     if count == 0 {
@@ -618,12 +667,84 @@ fn open_document_in_worker<'a>(
 
     let title = clean_meta_value(&doc, PdfDocumentMetadataTagType::Title);
     let author = clean_meta_value(&doc, PdfDocumentMetadataTagType::Author);
+    if baseline.changed_from(&Stamp::read(path)) {
+        return OpenOutcome {
+            stamp,
+            file_size,
+            result: Err("PDF changed while opening. Retry to load the latest version.".into()),
+        };
+    }
+    let protected = !export::unprotected(&doc);
+    let mut fields = vec![(
+        "Access".into(),
+        if protected {
+            "Protected · view only"
+        } else {
+            "Unprotected · copying allowed"
+        }
+        .into(),
+    )];
+    if !matches!(doc.version(), PdfDocumentVersion::Unset) {
+        fields.push((
+            "Version".into(),
+            format!("{:?}", doc.version())
+                .trim_start_matches("Pdf")
+                .replace('_', "."),
+        ));
+    }
+    for (label, tag) in [
+        ("Producer", PdfDocumentMetadataTagType::Producer),
+        ("Creator", PdfDocumentMetadataTagType::Creator),
+        ("Created", PdfDocumentMetadataTagType::CreationDate),
+        ("Modified", PdfDocumentMetadataTagType::ModificationDate),
+    ] {
+        if let Some(value) = clean_meta_value(&doc, tag) {
+            fields.push((label.into(), value));
+        }
+    }
+    // Follow internal destinations only. Never execute a bookmark action.
+    let bookmarks = doc
+        .bookmarks()
+        .iter()
+        .take(2048)
+        .filter_map(|b| {
+            let index = b
+                .destination()
+                .and_then(|d| d.page_index().ok())
+                .or_else(|| {
+                    let action = b.action()?;
+                    action
+                        .as_local_destination_action()?
+                        .destination()
+                        .ok()?
+                        .page_index()
+                        .ok()
+                })?;
+            (index < count).then(|| {
+                (
+                    b.title()
+                        .unwrap_or_else(|| format!("Page {}", index + 1))
+                        .chars()
+                        .take(200)
+                        .collect(),
+                    u32::from(index),
+                )
+            })
+        })
+        .collect();
+    let info = DocumentInfo {
+        stamp: baseline,
+        protected,
+        fields,
+        bookmarks,
+    };
     docs.insert(doc_id, doc);
 
     OpenOutcome {
         stamp,
         file_size,
         result: Ok(OpenedPdf {
+            info,
             page_sizes,
             max_page_width: max_w,
             max_page_height: max_h,
@@ -663,40 +784,77 @@ fn raster_page_in_worker(
     })
 }
 
-/// Rasterize each export job's page at its fixed pixel size and write it as a
-/// sibling PNG, stopping at the first failure. Returns the number of pages
-/// written when every job succeeded.
-fn export_pages_in_worker(doc: &PdfDocument<'_>, jobs: &[ExportJob]) -> Result<usize, String> {
-    for job in jobs {
-        let idx =
-            u16::try_from(job.page_index).map_err(|_| "Page index out of bounds".to_owned())?;
-        let page = doc
-            .pages()
-            .get(idx)
-            .map_err(|_| format!("Unable to load page {}", job.page_index + 1))?;
-        let config = PdfRenderConfig::new()
-            .set_fixed_size(job.pixel_w.max(1) as i32, job.pixel_h.max(1) as i32)
-            .set_format(PdfBitmapFormat::BGRA)
-            .set_reverse_byte_order(false);
-        let bitmap = page
-            .render_with_config(&config)
-            .map_err(|_| format!("Unable to render page {}", job.page_index + 1))?;
-        let width = bitmap.width().max(1) as u32;
-        let height = bitmap.height().max(1) as u32;
-        // The raster is BGRA for GPUI; PNG wants RGBA, so swap R and B.
-        let mut rgba = bitmap.as_raw_bytes().to_vec();
-        for pixel in rgba.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        let img = RgbaImage::from_raw(width, height, rgba)
-            .ok_or_else(|| "Invalid raster buffer".to_owned())?;
-        // Exclusive create: a raced second export fails instead of
-        // overwriting the first run's PNG (the planned paths are only
-        // collision-checked at plan time, which is TOCTOU-racy).
-        omni_core::media_transforms::write_png_exclusive(img, &job.path)
-            .map_err(|err| format!("Unable to write PNG: {err}"))?;
+/// Run only for visible pages, alongside text extraction.
+fn page_info(doc: &PdfDocument<'_>, index: u32) -> Option<PageInfo> {
+    let page = doc.pages().get(index.try_into().ok()?).ok()?;
+    let mut info = PageInfo::default();
+    if let Ok(rotation) = page.rotation() {
+        info.fields
+            .push(("Rotation".into(), format!("{}°", rotation.as_degrees())));
     }
-    Ok(jobs.len())
+    if let Ok(text) = page.text() {
+        info.fields.push((
+            "Text layer".into(),
+            if text.len() == 0 {
+                "None detected".into()
+            } else {
+                format!("{} characters", text.len())
+            },
+        ));
+    }
+    let fonts = page
+        .fonts()
+        .iter()
+        .take(16)
+        .map(|f| f.family())
+        .filter(|f| !f.is_empty())
+        .collect::<Vec<_>>();
+    if !fonts.is_empty() {
+        info.fields.push(("Page fonts".into(), fonts.join(", ")));
+    }
+    let count = page.annotations().len();
+    let mut forms = 0;
+    for annotation in page.annotations().iter().take(256) {
+        let item = if matches!(
+            annotation.annotation_type(),
+            PdfPageAnnotationType::Widget | PdfPageAnnotationType::XfaWidget
+        ) {
+            forms += 1;
+            format!(
+                "Form · {}",
+                annotation
+                    .as_form_field()
+                    .and_then(|field| field.name())
+                    .unwrap_or_else(|| "Unnamed field".into())
+            )
+        } else {
+            let kind = annotation.annotation_type();
+            format!(
+                "{kind:?} · {}",
+                annotation
+                    .contents()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(500)
+                    .collect::<String>()
+            )
+        };
+        info.notes.push(item);
+    }
+    info.fields
+        .push(("Page annotations".into(), count.to_string()));
+    info.fields.push((
+        "Form widgets".into(),
+        format!(
+            "{forms}{}",
+            if count > info.notes.len() {
+                " (sample)"
+            } else {
+                ""
+            }
+        ),
+    ));
+    Some(info)
 }
 
 fn normalize_segment_rect(
@@ -791,6 +949,9 @@ fn extract_page_text_in_worker(
     let idx = u16::try_from(page_index).ok()?;
     let page = doc.pages().get(idx).ok()?;
     let text = page.text().ok()?;
+    if text.len() > 100_000 {
+        return None;
+    }
     let ref_cfg = PdfRenderConfig::new().set_fixed_size(10_000, 10_000);
 
     // Line membership: pdfium text segments are line-shaped; tag each char
@@ -935,6 +1096,13 @@ impl UniformListDecoration for VisibilityTracker {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rail {
+    Thumbnails,
+    Bookmarks,
+    Notes,
+}
+
 pub struct PdfView {
     path: PathBuf,
     zoom: ZoomState,
@@ -946,6 +1114,18 @@ pub struct PdfView {
     viewport_bounds: Bounds<Pixels>,
     backing_scale: f64,
 
+    info: DocumentInfo,
+    page_info: PageBitmapLru<PageInfo>,
+    password_input: Entity<InputState>,
+    range_input: Entity<InputState>,
+    export_format: Option<Format>,
+    scans: Option<Arc<Vec<ocr::Scan>>>,
+    exporting: Option<Arc<AtomicBool>>,
+    next_batch: Option<(Format, usize)>,
+    rail: Option<Rail>,
+    rail_scroll: UniformListScrollHandle,
+    thumbnails: PageBitmapLru<Arc<RenderImage>>,
+    two_page: bool,
     doc: Option<Arc<PdfDocHandle>>,
     worker: Option<PdfWorker>,
     page_sizes: Vec<(f64, f64)>,
@@ -979,9 +1159,8 @@ pub struct PdfView {
     zoom_editing: bool,
     /// True while the page-jump inline edit input is active.
     page_editing: bool,
-    /// Transient pill message (e.g. PNG export completion), shown while the
-    /// HUD is visible.
-    hud_message: Option<String>,
+    /// Kept until dismissed so partial results and continuation stay visible.
+    export_message: Option<String>,
     /// Inline HUD edit inputs: click-to-edit zoom percentage and page number.
     zoom_input: Entity<InputState>,
     page_input: Entity<InputState>,
@@ -1045,6 +1224,15 @@ impl PdfView {
         })
         .detach();
 
+        let password_input = Self::new_password_input(window, cx);
+        let range_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Pages, e.g. 3, 1-2"));
+        cx.subscribe_in(&range_input, window, |this, _, event, w, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.confirm_export(w, cx);
+            }
+        })
+        .detach();
         let watch = crate::file_watch::FileWatch::for_path(path.clone());
         let mut this = Self {
             path,
@@ -1056,6 +1244,18 @@ impl PdfView {
             scroll: UniformListScrollHandle::new(),
             viewport_bounds: Bounds::default(),
             backing_scale: (window.scale_factor() as f64).clamp(1.0, 2.0),
+            info: DocumentInfo::default(),
+            page_info: PageBitmapLru::new(4 * 1024 * 1024),
+            password_input,
+            range_input,
+            export_format: None,
+            scans: None,
+            exporting: None,
+            next_batch: None,
+            rail: None,
+            rail_scroll: UniformListScrollHandle::new(),
+            thumbnails: PageBitmapLru::new(8 * 1024 * 1024),
+            two_page: false,
             doc: None,
             worker: None,
             page_sizes: Vec::new(),
@@ -1082,7 +1282,7 @@ impl PdfView {
             hud_hover: false,
             zoom_editing: false,
             page_editing: false,
-            hud_message: None,
+            export_message: None,
             zoom_input,
             page_input,
             search_open: false,
@@ -1099,8 +1299,14 @@ impl PdfView {
             workspace_run: Some(on_command),
         };
         cx.on_release(|this, cx| {
+            this.cancel_export();
             this.doc = None;
-            for img in this.page_cache.clear() {
+            for img in this
+                .page_cache
+                .clear()
+                .into_iter()
+                .chain(this.thumbnails.clear())
+            {
                 cx.drop_image(img, None);
             }
         })
@@ -1168,6 +1374,25 @@ impl PdfView {
         ];
         if self.probed && self.error.is_none() {
             rows.push(("Pages".into(), format!("{}", self.page_sizes.len())));
+            rows.extend(self.info.fields.iter().cloned());
+            if let Some(scan) = self
+                .scans
+                .as_ref()
+                .and_then(|scans| scans.iter().find(|s| s.page == self.current_page))
+            {
+                rows.push(("OCR".into(), scan.summary()));
+            }
+            if let Some((width, height)) = self.page_sizes.get(self.current_page as usize) {
+                rows.push((
+                    format!("Page {}", self.current_page + 1),
+                    format!("{width:.1} × {height:.1} pt"),
+                ));
+            }
+            if let Some(entry) = self.page_info.entries.get(&(self.current_page, 0)) {
+                rows.extend(entry.value.fields.iter().cloned());
+            }
+        } else if self.error.as_deref() == Some(ENCRYPTED_REASON) {
+            rows.push(("Access".into(), "Locked".into()));
         }
         if let Some(title) = &self.title {
             rows.push(("Title".into(), title.clone()));
@@ -1185,8 +1410,21 @@ impl PdfView {
         rows
     }
 
+    fn columns(&self) -> usize {
+        if self.two_page && self.page_sizes.len() > 1 {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn column_width(&self, scale: f64) -> f64 {
+        let available = px_f64(self.viewport_bounds.size.width) / self.columns() as f64;
+        available.max((self.max_page_width * scale).round() + PAGE_SIDE_PAD_PX)
+    }
+
     fn fit_available_width(&self) -> f64 {
-        let vw = px_f64(self.viewport_bounds.size.width);
+        let vw = px_f64(self.viewport_bounds.size.width) / self.columns() as f64;
         if vw <= 1.0 {
             self.max_page_width
         } else if vw > PAGE_SIDE_PAD_PX + 64.0 {
@@ -1339,16 +1577,37 @@ impl PdfView {
         self.hud_hover || self.zoom_editing || self.page_editing
     }
 
+    fn jump(&mut self, page: u32, strategy: ScrollStrategy) {
+        if page as usize >= self.page_sizes.len() {
+            return;
+        }
+        self.current_page = page;
+        self.pinned_scroll_y = Some(None);
+        self.scroll
+            .scroll_to_item_strict(page as usize / self.columns(), strategy);
+        // At actual size or high zoom, jumping to the right-hand page must
+        // reveal its column even when the spread is wider than the viewport.
+        if self.columns() == 2 {
+            let width = self.column_width(self.current_effective_scale());
+            let viewport = px_f64(self.viewport_bounds.size.width);
+            let left = (page % 2) as f64 * width;
+            let x = (left + (width - viewport) * 0.5).clamp(0., (2. * width - viewport).max(0.));
+            let handle = self.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(point(px(-x as f32), handle.offset().y));
+        }
+        if self.rail == Some(Rail::Thumbnails) {
+            self.rail_scroll
+                .scroll_to_item(page as usize, ScrollStrategy::Center);
+        }
+    }
+
     fn step_page(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
         if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
             return;
         }
         let last = (self.page_sizes.len() - 1) as i64;
         let next = ((self.current_page as i64) + (delta as i64)).clamp(0, last) as u32;
-        self.current_page = next;
-        self.pinned_scroll_y = Some(None);
-        self.scroll
-            .scroll_to_item_strict(next as usize, ScrollStrategy::Top);
+        self.jump(next, ScrollStrategy::Top);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -1437,10 +1696,7 @@ impl PdfView {
         if let Some(page_index) = parse_page_number(&text, self.page_sizes.len()) {
             let page = page_index as u32;
             if page != self.current_page {
-                self.current_page = page;
-                self.pinned_scroll_y = Some(None);
-                self.scroll
-                    .scroll_to_item_strict(page_index, ScrollStrategy::Top);
+                self.jump(page, ScrollStrategy::Top);
             }
         }
         window.focus(&self.focus);
@@ -1513,12 +1769,48 @@ impl PdfView {
             }
             PdfCommand::NextPage => self.step_page(1, window, cx),
             PdfCommand::PreviousPage => self.step_page(-1, window, cx),
-            PdfCommand::ExportCurrentPageAsPng => self.export_pages(false, cx),
-            PdfCommand::ExportAllPagesAsPng => self.export_pages(true, cx),
+            PdfCommand::ToggleThumbnails => self.toggle_rail(Rail::Thumbnails, cx),
+            PdfCommand::ToggleBookmarks => self.toggle_rail(Rail::Bookmarks, cx),
+            PdfCommand::ToggleNotes => self.toggle_rail(Rail::Notes, cx),
+            PdfCommand::ToggleTwoPage => {
+                self.two_page = !self.two_page;
+                self.jump(self.current_page, ScrollStrategy::Top);
+                self.schedule_zoom_reraster(window, cx);
+                cx.notify();
+            }
+            PdfCommand::ExportCurrentPageAsPng => {
+                self.start_export(Format::Png, vec![self.current_page], None, window, cx)
+            }
+            PdfCommand::ExportAllPagesAsPng => {
+                let plan =
+                    omni_core::media_transforms::pdf_export_plan(self.page_sizes.len(), None);
+                self.start_export(Format::Png, plan.page_indices, None, window, cx);
+            }
+            PdfCommand::ExportPdf => self.edit_export(Format::Pdf, 1, window, cx),
+            PdfCommand::ExportRotated => self.edit_export(Format::Rotate, 1, window, cx),
+            PdfCommand::MergePdf => self.edit_export(Format::Merge, 1, window, cx),
+            PdfCommand::ExportPng => self.edit_export(Format::Png, 1, window, cx),
+            PdfCommand::ExportJpeg => self.edit_export(Format::Jpeg, 1, window, cx),
+            PdfCommand::ExportText => self.edit_export(Format::Text, 1, window, cx),
+            PdfCommand::ExportNotes => self.edit_export(Format::Notes, 1, window, cx),
+            PdfCommand::RecognizeText => self.edit_export(
+                Format::Recognize,
+                self.current_page as usize + 1,
+                window,
+                cx,
+            ),
             PdfCommand::OpenFind => self.open_search(window, cx),
             PdfCommand::FindNext => self.cycle_search(true, cx),
             PdfCommand::FindPrevious => self.cycle_search(false, cx),
             PdfCommand::CloseFind => {
+                if self.export_format.is_some()
+                    || self.exporting.is_some()
+                    || self.export_message.is_some()
+                {
+                    self.dismiss_export(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 let was_open = self.search_open;
                 self.close_search(window, cx);
                 // The find bar owns Esc while open: stop the keystroke so
@@ -1538,89 +1830,311 @@ impl PdfView {
         }
     }
 
-    /// Export pages as sibling PNGs on the pdfium worker thread. `all` false
-    /// rasterizes only the page being viewed; true rasterizes the whole
-    /// document capped at [`omni_core::media_transforms::PDF_EXPORT_PAGE_CAP`]
-    /// pages. The completion (or failure) is reported in the HUD pill.
-    fn export_pages(&mut self, all: bool, cx: &mut Context<Self>) {
-        if !self.probed || self.error.is_some() {
-            // A failed-open tab has nothing to export; say so instead of
-            // silently no-oping.
-            self.hud_message = Some("PDF failed to open; export unavailable".to_owned());
-            self.reveal_hud_in(cx);
+    fn can_export(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.exporting.is_some() {
+            return false;
+        }
+        if self.doc.is_none() {
+            self.export_message = Some("Open a readable PDF before exporting".into());
+            cx.notify();
+            return false;
+        }
+        if self.info.protected {
+            self.export_message = Some("Protected PDF · Viewing only".into());
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn edit_export(
+        &mut self,
+        format: Format,
+        first: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_export(cx) {
+            return;
+        }
+        self.close_search(w, cx);
+        self.export_message = None;
+        self.next_batch = None;
+        self.export_format = Some(format);
+        self.scans = None;
+        let range = if format == Format::Recognize {
+            first.to_string()
+        } else {
+            batch_range(first, self.page_sizes.len())
+        };
+        self.range_input.update(cx, |input, cx| {
+            input.set_value(range, w, cx);
+            input.focus(w, cx);
+        });
+        cx.notify();
+    }
+
+    fn confirm_export(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(format) = self.export_format else {
+            return;
+        };
+        let pages = match page_indices(&self.range_input.read(cx).value(), self.page_sizes.len()) {
+            Ok(pages) => pages,
+            Err(reason) => {
+                self.export_message = Some(reason);
+                cx.notify();
+                return;
+            }
+        };
+        if format != Format::Merge {
+            self.start_export(format, pages, None, w, cx);
+            return;
+        }
+        let generation = self.watch.generation();
+        let response = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Append PDF".into()),
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = response.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    if this.watch.fresh(generation) && this.export_format == Some(format) {
+                        this.start_export(format, pages, Some(path), w, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_export(
+        &mut self,
+        format: Format,
+        pages: Vec<u32>,
+        append: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_export(cx) {
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let doc_id = doc.id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = oneshot::channel();
+        let next = pages.last().map(|&p| p as usize + 2).filter(|&n| {
+            n <= self.page_sizes.len()
+                && pages.len() == omni_core::media_transforms::PDF_EXPORT_PAGE_CAP
+                && pages.windows(2).all(|p| p[1] == p[0] + 1)
+                && format != Format::Merge
+        });
+        let range = if pages.windows(2).all(|p| p[1] == p[0] + 1) && pages.len() > 1 {
+            format!("pages {}–{}", pages[0] + 1, pages[pages.len() - 1] + 1)
+        } else {
+            format!("{} selected", pages.len())
+        };
+        let export = Export {
+            scans: self.scans.take(),
+            source: self.path.clone(),
+            stamp: self.info.stamp,
+            pages,
+            format,
+            append,
+            cancel: cancel.clone(),
+        };
+        if format == Format::Recognize {
+            // Cold-starting Vision may take seconds. Keep the PDFium thread
+            // available to render, search, or close documents during OCR.
+            let sender = doc.tx.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = tx.send(export.recognize(doc_id, sender).await);
+                })
+                .detach();
+        } else if doc
+            .tx
+            .send(WorkerReq::ExportPages {
+                doc_id,
+                export,
+                reply: tx,
+            })
+            .is_err()
+        {
+            self.export_message = Some("PDF engine unavailable".into());
             cx.notify();
             return;
         }
-        if self.page_sizes.is_empty() {
-            return;
-        }
-        let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
-            return;
-        };
-        let plan = omni_core::media_transforms::pdf_export_plan(
-            self.page_sizes.len(),
-            (!all).then_some(self.current_page),
-        );
-        // Per-page naming from the actual page index (1-based), so exporting
-        // page k writes `stem-page-k.png` and separate exports never collide.
-        let mut jobs = Vec::with_capacity(plan.page_indices.len());
-        for &page_index in &plan.page_indices {
-            let Some(path) = omni_core::media_transforms::output_path(
-                &self.path,
-                omni_core::media_transforms::MediaPreset::ExportPageAsPng {
-                    page: page_index as usize + 1,
-                },
-            ) else {
-                self.hud_message = Some("PNG export failed: unreadable file name".to_owned());
-                self.reveal_hud_in(cx);
-                cx.notify();
-                return;
-            };
-            let (page_w, page_h) = self.page_sizes[page_index as usize];
-            jobs.push(ExportJob {
-                page_index,
-                // 2x page scale: page points rounded to whole pixels, doubled.
-                pixel_w: (page_w * 2.0).round().max(1.0) as u32,
-                pixel_h: (page_h * 2.0).round().max(1.0) as u32,
-                path,
-            });
-        }
-        let truncated = plan.truncated;
-        let doc_id = doc.id;
-        let out_dir = self
-            .path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default();
-
-        let work = cx.background_executor().spawn(async move {
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::ExportPages {
-                    doc_id,
-                    jobs,
-                    reply: tx,
-                })
-                .err()?;
-            rx.await.ok()
+        self.exporting = Some(cancel);
+        self.export_format = None;
+        self.next_batch = None;
+        self.export_message = Some(if format == Format::Recognize {
+            format!("Recognizing {range}…")
+        } else {
+            format!("Exporting {range}…")
         });
-
+        w.focus(&self.focus);
+        cx.notify();
+        let generation = self.watch.generation();
         cx.spawn(async move |weak, cx| {
-            let outcome = work.await;
+            let result = rx
+                .await
+                .unwrap_or_else(|_| Err("PDF engine unavailable".into()));
             let _ = weak.update(cx, |this, cx| {
-                this.hud_message = Some(match outcome {
-                    Some(Ok(written)) => omni_core::media_transforms::pdf_export_summary(
-                        &out_dir, written, truncated,
-                    ),
-                    Some(Err(reason)) => format!("PNG export failed: {reason}"),
-                    None => "PNG export failed: PDF engine unavailable".to_owned(),
+                if !this.watch.fresh(generation) {
+                    return;
+                }
+                this.exporting = None;
+                this.export_message = Some(match result {
+                    Ok(export::Output::Review(scans)) => {
+                        this.scans = Some(scans);
+                        "Check OCR accuracy before saving. Searchable copies may lose forms, links and signatures.".into()
+                    }
+                    Ok(export::Output::Saved(message)) => {
+                        this.next_batch = next.map(|first| (format, first));
+                        format!("{message} · {range}")
+                    }
+                    Err(reason) => reason,
                 });
-                this.reveal_hud_in(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn cancel_export(&mut self) {
+        if let Some(cancel) = self.exporting.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn dismiss_export(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.exporting {
+            cancel.store(true, Ordering::Relaxed);
+            self.export_message = Some("Cancelling…".into());
+        } else {
+            self.export_message = None;
+            self.scans = None;
+            self.export_format = None;
+            self.next_batch = None;
+        }
+        w.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn export_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = div()
+            .id("pdf-export-panel")
+            .max_h(gpui::relative(0.6))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .bg(cx.theme().popover)
+            .text_size(px(13.));
+        let mut controls = div().flex().items_center().gap_2().flex_wrap();
+        if let Some(format) = self.export_format {
+            panel = panel
+                .child(format!(
+                    "{} · New copy beside original · Up to {} pages",
+                    name(&self.path),
+                    if format == Format::Recognize { 10 } else { 100 }
+                ))
+                .child(format.description())
+                .child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Enter pages in order, e.g. 3, 1-2"),
+                );
+            controls = controls
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.range_input).small()),
+                )
+                .child(
+                    Button::new("pdf-save-copy")
+                        .small()
+                        .label(if format == Format::Recognize {
+                            "Recognize"
+                        } else if format == Format::Merge {
+                            "Choose PDF…"
+                        } else {
+                            "Export"
+                        })
+                        .on_click(cx.listener(|this, _, w, cx| this.confirm_export(w, cx))),
+                );
+        }
+        if let Some(scans) = &self.scans {
+            let mut review = div().id("pdf-ocr-review").h(px(148.)).overflow_y_scroll();
+            for scan in scans.iter() {
+                review = review
+                    .child(
+                        div()
+                            .py_1()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(format!("Page {} · {}", scan.page + 1, scan.summary())),
+                    )
+                    .child(scan.text());
+            }
+            panel = panel.child(review);
+            for (id, label, format) in [
+                ("pdf-ocr-text", "Save TXT", Format::OcrText),
+                ("pdf-ocr-pdf", "Searchable PDF", Format::Searchable),
+            ] {
+                if format == Format::Searchable && !scans.iter().all(ocr::Scan::searchable) {
+                    panel = panel.child("Searchable PDF needs upright pages with ASCII text.");
+                    continue;
+                }
+                controls = controls.child(Button::new(id).small().label(label).on_click(
+                    cx.listener(move |this, _, w, cx| {
+                        if let Some(scans) = &this.scans {
+                            let pages = scans.iter().map(|s| s.page).collect();
+                            this.start_export(format, pages, None, w, cx);
+                        }
+                    }),
+                ));
+            }
+        }
+        if let Some(message) = &self.export_message {
+            panel = panel.child(message.clone());
+        }
+        if let Some((format, first)) = self.next_batch {
+            controls = controls.child(
+                Button::new("pdf-next-batch")
+                    .small()
+                    .label(format!(
+                        "Pages {}…",
+                        batch_range(first, self.page_sizes.len())
+                    ))
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.edit_export(format, first, w, cx)),
+                    ),
+            );
+        }
+        panel
+            .child(
+                controls.child(
+                    Button::new("pdf-dismiss-export")
+                        .small()
+                        .label(
+                            if self.export_format.is_some() || self.exporting.is_some() {
+                                "Cancel"
+                            } else {
+                                "Dismiss"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.dismiss_export(w, cx))),
+                ),
+            )
+            .into_any_element()
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1667,10 +2181,7 @@ impl PdfView {
         };
         self.active_match = Some(next);
         let page = self.search_matches[next].page;
-        self.current_page = page;
-        self.pinned_scroll_y = Some(None);
-        self.scroll
-            .scroll_to_item_strict(page as usize, ScrollStrategy::Center);
+        self.jump(page, ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -1751,10 +2262,7 @@ impl PdfView {
                     this.active_match = first_idx;
                     if let Some(idx) = first_idx {
                         let target_page = this.search_matches[idx].page;
-                        this.current_page = target_page;
-                        this.pinned_scroll_y = Some(None);
-                        this.scroll
-                            .scroll_to_item_strict(target_page as usize, ScrollStrategy::Center);
+                        this.jump(target_page, ScrollStrategy::Center);
                     }
                 }
                 cx.notify();
@@ -1763,7 +2271,53 @@ impl PdfView {
         .detach();
     }
 
+    fn new_password_input(window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Document password")
+        });
+        cx.subscribe_in(&password_input, window, |this, _, event, w, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.unlock(w, cx);
+            }
+        })
+        .detach();
+        password_input
+    }
+
+    fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let password = self.password_input.read(cx).value().to_string();
+        self.reload_with_password(Some(password), window, cx);
+        window.focus(&self.focus);
+    }
+
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_with_password(None, window, cx);
+    }
+
+    fn reload_with_password(
+        &mut self,
+        password: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Replace the masked editor as well as its value to discard undo history.
+        if password.is_some() || self.error.as_deref() == Some(ENCRYPTED_REASON) {
+            self.password_input = Self::new_password_input(window, cx);
+        }
+        self.cancel_export();
+        self.scans = None;
+        self.export_format = None;
+        self.next_batch = None;
+        self.info = DocumentInfo::default();
+        self.page_info.clear();
+        self.title = None;
+        self.author = None;
+        self.export_message = None;
+        for image in self.thumbnails.clear() {
+            cx.drop_image(image, Some(window));
+        }
         self.watch.bump();
         let generation = self.watch.generation();
         self.probed = false;
@@ -1828,6 +2382,7 @@ impl PdfView {
                 .send(WorkerReq::Open {
                     doc_id,
                     path,
+                    password,
                     reply: tx,
                 })
                 .is_err()
@@ -1861,7 +2416,12 @@ impl PdfView {
                     return;
                 }
                 this.backing_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
-                this.watch.observe(shared_stamp(outcome.stamp));
+                let observed = outcome
+                    .result
+                    .as_ref()
+                    .map(|opened| opened.info.stamp)
+                    .unwrap_or_else(|_| shared_stamp(outcome.stamp));
+                this.watch.observe(observed);
                 this.file_size = outcome.file_size;
                 this.probed = true;
                 match outcome.result {
@@ -1878,13 +2438,12 @@ impl PdfView {
                         this.page_sizes = opened.page_sizes;
                         this.max_page_width = opened.max_page_width;
                         this.max_page_height = opened.max_page_height;
+                        this.info = opened.info;
                         this.title = opened.title;
                         this.author = opened.author;
                         this.error = None;
                         if need_scroll {
-                            this.pinned_scroll_y = Some(None);
-                            this.scroll
-                                .scroll_to_item_strict(clamped_page as usize, ScrollStrategy::Top);
+                            this.jump(clamped_page, ScrollStrategy::Top);
                         }
                     }
                     Err(reason) => {
@@ -1944,8 +2503,13 @@ impl PdfView {
                 let scroll_top = (-px_f64(scroll_offset.y)).max(0.0);
                 let vh = px_f64(bounds.size.height).max(1.0);
                 let probe_y = scroll_top + (ih * 0.35).min(vh * 0.35);
-                let computed = ((probe_y / ih).floor() as usize).min(item_count - 1) as u32;
-                if computed != self.current_page {
+                let row = ((probe_y / ih).floor() as usize).min(item_count - 1);
+                if row != self.current_page as usize / self.columns() {
+                    let computed = (row * self.columns()) as u32;
+                    if self.rail == Some(Rail::Thumbnails) {
+                        self.rail_scroll
+                            .scroll_to_item(computed as usize, ScrollStrategy::Center);
+                    }
                     self.current_page = computed;
                     let view = window.current_view();
                     window.on_next_frame(move |_, cx| {
@@ -1978,6 +2542,10 @@ impl PdfView {
             return;
         };
 
+        // Convert spread indices to physical page indices once for both caches.
+        let visible_range = visible_range.start * self.columns()
+            ..(visible_range.end * self.columns()).min(self.page_sizes.len());
+        let item_count = self.page_sizes.len();
         // Schedule visible pages first, then ±1 neighbors.
         let start = visible_range.start.saturating_sub(1);
         let end = (visible_range.end + 1).min(item_count);
@@ -1989,6 +2557,11 @@ impl PdfView {
             if page_ix >= self.page_sizes.len() {
                 continue;
             }
+            // At high zoom a two-page spread and both neighbors can exceed
+            // the cache budget. Don't continually evict a visible page to prefetch.
+            if !visible_range.contains(&page_ix) && (self.two_page || visible_range.len() >= 2) {
+                continue;
+            }
             let key = (page_ix as u32, scale_key);
             if self.page_cache.contains(key) || self.in_flight.contains(&key) {
                 continue;
@@ -1996,15 +2569,12 @@ impl PdfView {
             self.spawn_page_raster(page_ix as u32, scale_key, raster_display_scale, window, cx);
         }
 
-        // Schedule text-layout extraction for the same visible window ±1.
-        for page_ix in visible_range
-            .clone()
-            .chain(start..visible_range.start)
-            .chain(visible_range.end..end)
-        {
+        // Metadata is requested for visible pages only. Large neighboring
+        // layouts can otherwise evict the current selection on every repaint.
+        for page_ix in visible_range {
             let page = page_ix as u32;
             if page >= self.page_sizes.len() as u32
-                || self.text_cache.contains((page, 0))
+                || self.page_info.contains((page, 0)) && self.text_cache.contains((page, 0))
                 || self.text_in_flight.contains(&page)
             {
                 continue;
@@ -2027,8 +2597,15 @@ impl PdfView {
         let Some(&(page_w, page_h)) = self.page_sizes.get(page_index as usize) else {
             return;
         };
-        let (pixel_w, pixel_h) =
+        // A scrolled spread can show four page cards at once. Reserve room
+        // for all four instead of churning the bitmap LRU at high zoom.
+        let (mut pixel_w, mut pixel_h) =
             target_raster_dimensions(page_w, page_h, display_scale, self.backing_scale);
+        if self.columns() == 2 && pixel_w * pixel_h > 3_000_000 {
+            let factor = (3_000_000. / f64::from(pixel_w * pixel_h)).sqrt();
+            pixel_w = ((pixel_w as f64 * factor) as u32).max(1);
+            pixel_h = ((pixel_h as f64 * factor) as u32).max(1);
+        }
         let key = (page_index, scale_key);
         self.in_flight.insert(key);
 
@@ -2068,7 +2645,12 @@ impl PdfView {
                     return;
                 }
                 if let Some((w, h, image)) = outcome {
-                    let evicted = this.page_cache.insert(key, w, h, image);
+                    let cache = if scale_key == 0 {
+                        &mut this.thumbnails
+                    } else {
+                        &mut this.page_cache
+                    };
+                    let evicted = cache.insert(key, w, h, image);
                     for old in evicted {
                         cx.drop_image(old, Some(window));
                     }
@@ -2115,10 +2697,17 @@ impl PdfView {
 
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
-            let _ = weak.update_in(cx, |this, _window, _cx| {
+            let _ = weak.update_in(cx, |this, _window, cx| {
                 this.text_in_flight.remove(&page_index);
                 let fresh = this.watch.fresh(generation) && this.raster_generation == raster_gen;
-                if let (true, Some(layout)) = (fresh, outcome) {
+                if let (true, Some((info, layout))) = (fresh, outcome) {
+                    let info_bytes = info.notes.iter().map(|s| s.len() + 32).sum::<usize>() + 1024;
+                    this.page_info
+                        .insert((page_index, 0), (info_bytes / 4) as u32, 1, info);
+                    let layout = layout.unwrap_or_default();
+                    if page_index == this.current_page {
+                        cx.notify();
+                    }
                     // Rough resident-size estimate: text bytes plus per-char boxes.
                     let bytes = layout.text.len().max(1) + layout.chars.len() * 32;
                     this.text_cache
@@ -2139,6 +2728,11 @@ impl PdfView {
     /// selection string is a silent no-op; a successful copy shows no toast
     /// (the paste is the verification), mirroring the spreadsheet copy path.
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if self.info.protected {
+            self.export_message = Some("Protected PDF · Viewing only".into());
+            cx.notify();
+            return;
+        }
         let Some(page) = self.selection_page else {
             return;
         };
@@ -2168,38 +2762,28 @@ impl PdfView {
         }
         let scale = self.current_effective_scale();
         let slot_h = self.slot_height_for_scale(scale);
-        let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
-        let row_w = vw.max((self.max_page_width * scale).round() + PAGE_SIDE_PAD_PX);
+        let row_w = self.column_width(scale);
         let offset = self.scroll.0.borrow().base_handle.offset();
         let scroll_left = (-px_f64(offset.x)).max(0.0);
         let scroll_top = (-px_f64(offset.y)).max(0.0);
         let x = px_f64(position.x - self.viewport_bounds.origin.x);
         let y = px_f64(position.y - self.viewport_bounds.origin.y);
         let content_y = y + scroll_top;
-        if content_y < 0.0 {
-            if !clamp_to_card {
-                return None;
-            }
-            // Above the first page: clamped drags snap to its top edge.
-            let (pw, ph) = self.page_sizes[0];
-            let dw = (pw * scale).round().max(1.0);
-            let dh = (ph * scale).round().max(1.0);
-            return page_point_in_card(
-                dw,
-                dh,
-                row_w,
-                slot_h,
-                scroll_left,
-                scroll_top,
-                x,
-                y,
-                0,
-                clamp_to_card,
-            )
-            .map(|(rx, ry)| (0, rx, ry));
+        if content_y < 0.0 && !clamp_to_card {
+            return None;
         }
-        let row = (content_y / slot_h).floor() as usize;
-        let (pw, ph) = *self.page_sizes.get(row)?;
+        let row = (content_y.max(0.) / slot_h).floor() as usize;
+        let column = if clamp_to_card {
+            self.selection_drag? as usize % self.columns()
+        } else {
+            ((x + scroll_left) / row_w).floor() as usize
+        };
+        if column >= self.columns() {
+            return None;
+        }
+        let index = row * self.columns() + column;
+        let x = x - column as f64 * row_w;
+        let (pw, ph) = *self.page_sizes.get(index)?;
         let dw = (pw * scale).round().max(1.0);
         let dh = (ph * scale).round().max(1.0);
         let (rx, ry) = page_point_in_card(
@@ -2214,7 +2798,7 @@ impl PdfView {
             row,
             clamp_to_card,
         )?;
-        Some((row, rx, ry))
+        Some((index, rx, ry))
     }
 
     /// Left-press on the page surface: plain press collapses the selection to
@@ -2229,6 +2813,10 @@ impl PdfView {
             return;
         };
         let page = page as u32;
+        if self.two_page {
+            self.current_page = page;
+            self.pinned_scroll_y = Some(None);
+        }
         // Pages without a text layer (or whose layout has not been extracted
         // yet) quietly do nothing.
         let Some(layout) = self.text_cache.get((page, 0)) else {
@@ -2333,11 +2921,22 @@ impl PdfView {
         }
     }
 
-    fn render_page_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_page_row(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
+        let columns = self.columns();
+        let first = row * columns;
+        let mut spread = div().flex().w(px(
+            (self.column_width(self.current_effective_scale()) * columns as f64) as f32
+        ));
+        for index in first..(first + columns).min(self.page_sizes.len()) {
+            spread = spread.child(self.render_page(index, cx));
+        }
+        spread.into_any_element()
+    }
+
+    fn render_page(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let scale = self.current_effective_scale();
         let slot_h = self.slot_height_for_scale(scale);
-        let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
-        let row_w = vw.max((self.max_page_width * scale).round() + PAGE_SIDE_PAD_PX);
+        let row_w = self.column_width(scale);
 
         let (pw, ph) = self
             .page_sizes
@@ -2444,6 +3043,146 @@ impl PdfView {
             .items_center()
             .justify_center()
             .child(card)
+            .into_any_element()
+    }
+
+    fn toggle_rail(&mut self, rail: Rail, cx: &mut Context<Self>) {
+        self.rail = (self.rail != Some(rail)).then_some(rail);
+        if self.rail == Some(Rail::Thumbnails) {
+            self.rail_scroll
+                .scroll_to_item_strict(self.current_page as usize, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    fn rail_row(
+        &mut self,
+        rail: Rail,
+        index: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (label, page) = match rail {
+            Rail::Thumbnails => (format!("{}", index + 1), index as u32),
+            Rail::Bookmarks => self.info.bookmarks[index].clone(),
+            Rail::Notes => unreachable!(),
+        };
+        let mut row = div()
+            .id(("pdf-rail-row", index))
+            .flex()
+            .flex_col()
+            .p_1()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .overflow_hidden()
+            .when(page == self.current_page, |el| el.bg(cx.theme().accent))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                this.jump(page, ScrollStrategy::Top);
+                w.focus(&this.focus);
+                this.reveal_hud(w, cx);
+                cx.notify();
+            }));
+        if rail == Rail::Thumbnails {
+            let key = (page, 0);
+            let mut slot = div().w(px(88.)).h(px(108.));
+            if let Some(image) = self.thumbnails.get(key).cloned() {
+                slot = slot.child(
+                    img(image)
+                        .id(("pdf-thumb", index))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                );
+            } else if !self.in_flight.contains(&key) {
+                let (pw, ph) = self.page_sizes[index];
+                self.spawn_page_raster(page, 0, (88. / pw).min(108. / ph), w, cx);
+            }
+            row = row.h(px(140.)).child(slot);
+        } else {
+            row = row.h(px(34.)).child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .child(format!("{} · {label}", page + 1)),
+            );
+            return row.into_any_element();
+        }
+        row.child(label).into_any_element()
+    }
+
+    fn render_rail(&mut self, rail: Rail, cx: &mut Context<Self>) -> AnyElement {
+        let (heading, count) = match rail {
+            Rail::Thumbnails => ("Pages", self.page_sizes.len()),
+            Rail::Bookmarks => ("Bookmarks", self.info.bookmarks.len()),
+            Rail::Notes => ("Annotations and forms", 0),
+        };
+        let body = if rail == Rail::Notes {
+            let mut notes = div()
+                .id("pdf-notes")
+                .size_full()
+                .overflow_y_scroll()
+                .p_2()
+                .child(format!("Page {} · Read only", self.current_page + 1));
+            if let Some(info) = self.page_info.get((self.current_page, 0)) {
+                if info.notes.is_empty() {
+                    notes = notes.child("No annotations");
+                }
+                for text in &info.notes {
+                    notes = notes.child(
+                        div()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(text.clone()),
+                    );
+                }
+            }
+            notes.into_any_element()
+        } else if count == 0 {
+            div().p_2().child("No local bookmarks").into_any_element()
+        } else {
+            let list = uniform_list(
+                ("pdf-rail", rail as usize),
+                count,
+                cx.processor(move |this, range: Range<usize>, w, cx| {
+                    range.map(|i| this.rail_row(rail, i, w, cx)).collect()
+                }),
+            )
+            .size_full();
+            if rail == Rail::Thumbnails {
+                list.track_scroll(self.rail_scroll.clone())
+                    .into_any_element()
+            } else {
+                list.into_any_element()
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .h_full()
+            .w(px(if rail == Rail::Thumbnails { 110. } else { 200. }))
+            .flex_shrink_0()
+            .max_w(gpui::relative(0.45))
+            .bg(cx.theme().background)
+            .text_size(px(13.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .p_1()
+                    .child(heading)
+                    .child(
+                        Button::new("pdf-close-rail")
+                            .xsmall()
+                            .label("×")
+                            .tooltip("Close Sidebar")
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_rail(rail, cx)),
+                            ),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 
@@ -2592,12 +3331,6 @@ impl PdfView {
                     .on_click(run(cmd(PdfCommand::OpenInPreview))),
             );
 
-        if let Some(message) = self.hud_message.clone() {
-            pill = pill
-                .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
-                .child(div().text_color(cx.theme().muted_foreground).child(message));
-        }
-
         if self.search_open {
             let query_empty = self.search_input.read(cx).value().is_empty();
             let count_label = if query_empty {
@@ -2742,6 +3475,14 @@ impl PdfView {
                             .child("Format: PDF"),
                     )
                     .child(div().text_color(cx.theme().danger).child(reason.to_owned()))
+                    .when(reason == ENCRYPTED_REASON, |el| {
+                        el.child(Input::new(&self.password_input).small()).child(
+                            Button::new("pdf-unlock")
+                                .small()
+                                .label("Unlock for Viewing")
+                                .on_click(cx.listener(|this, _, w, cx| this.unlock(w, cx))),
+                        )
+                    })
                     .child(
                         div()
                             .mt_1()
@@ -2803,7 +3544,8 @@ impl Render for PdfView {
         let run_cb = self.workspace_run.clone();
         // #350: the context-menu Copy entry appears only while a drag text
         // selection exists (dynamic-entry precedent from the Files menu).
-        let has_selection = self.selection_page.is_some()
+        let has_selection = !self.info.protected
+            && self.selection_page.is_some()
             && self
                 .selection_model
                 .selection()
@@ -2833,6 +3575,11 @@ impl Render for PdfView {
                 for (label, cmd) in [
                     ("Next Page", pdf(PdfCommand::NextPage)),
                     ("Previous Page", pdf(PdfCommand::PreviousPage)),
+                    ("Thumbnails", pdf(PdfCommand::ToggleThumbnails)),
+                    ("Bookmarks", pdf(PdfCommand::ToggleBookmarks)),
+                    ("Annotations and Forms", pdf(PdfCommand::ToggleNotes)),
+                    ("Two-Page Reading", pdf(PdfCommand::ToggleTwoPage)),
+                    ("Export Page Range as PDF…", pdf(PdfCommand::ExportPdf)),
                 ] {
                     let run_cb = run_cb.clone();
                     menu = menu.item(
@@ -2896,7 +3643,7 @@ impl Render for PdfView {
         } else if !self.probed || self.page_sizes.is_empty() {
             div().size_full().into_any_element()
         } else {
-            let count = self.page_sizes.len();
+            let count = self.page_sizes.len().div_ceil(self.columns());
             let weak = cx.weak_entity();
             uniform_list(
                 ("pdf-pages-list", self.watch.generation()),
@@ -2927,6 +3674,8 @@ impl Render for PdfView {
         let page_area = div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
+            .size_full()
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .child(content);
 
@@ -2944,7 +3693,21 @@ impl Render for PdfView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .child(page_area)
+            .when(
+                self.export_format.is_some() || self.export_message.is_some(),
+                |el| el.child(self.export_panel(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .when_some(self.rail.filter(|_| self.doc.is_some()), |el, rail| {
+                        el.child(self.render_rail(rail, cx))
+                    })
+                    .child(page_area),
+            )
             .child(self.render_hud_overlay(window, cx));
 
         div()
@@ -3177,6 +3940,7 @@ mod tests {
             .tx
             .send(WorkerReq::Open {
                 doc_id: 9001,
+                password: None,
                 path: valid_path,
                 reply: tx,
             })
@@ -3243,6 +4007,7 @@ mod tests {
             .tx
             .send(WorkerReq::Open {
                 doc_id: 9002,
+                password: None,
                 path: corrupt_path,
                 reply: ctx_tx,
             })
@@ -3250,7 +4015,7 @@ mod tests {
         let corrupt_outcome = smol::block_on(ctx_rx).unwrap();
         assert!(corrupt_outcome.result.is_err());
 
-        // Encrypted PDF (Standard security handler /Encrypt dictionary) -> explicit v1 error reason.
+        // Locked PDF should now offer the password prompt.
         let encrypted_path = dir.join("encrypted.pdf");
         let mut enc_pdf = Vec::new();
         enc_pdf.extend_from_slice(b"%PDF-1.4\n");
@@ -3275,15 +4040,13 @@ mod tests {
             .tx
             .send(WorkerReq::Open {
                 doc_id: 9003,
+                password: None,
                 path: encrypted_path,
                 reply: etx,
             })
             .unwrap();
         let enc_outcome = smol::block_on(erx).unwrap();
-        assert_eq!(
-            enc_outcome.result.err().as_deref(),
-            Some("Encrypted PDFs are not supported yet")
-        );
+        assert_eq!(enc_outcome.result.err().as_deref(), Some(ENCRYPTED_REASON));
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3308,6 +4071,7 @@ mod tests {
             .tx
             .send(WorkerReq::Open {
                 doc_id: 9300,
+                password: None,
                 path: pdf_path,
                 reply: tx,
             })
@@ -3326,9 +4090,15 @@ mod tests {
                 reply: ttx,
             })
             .unwrap();
-        let layout = smol::block_on(trx)
+        let (info, layout) = smol::block_on(trx)
             .unwrap()
             .expect("page 0 should have a text layer");
+        assert!(
+            info.fields
+                .iter()
+                .any(|(label, value)| label == "Rotation" && value == "0°")
+        );
+        let layout = layout.unwrap();
         assert_eq!(layout.text, "alpha beta gamma");
         assert_eq!(layout.chars.len(), layout.text.chars().count());
 
@@ -3378,6 +4148,7 @@ mod tests {
             .tx
             .send(WorkerReq::Open {
                 doc_id: 9100,
+                password: None,
                 path: pdf_path.clone(),
                 reply: tx,
             })
@@ -3386,29 +4157,92 @@ mod tests {
         assert_eq!(opened.page_sizes.len(), 3);
         assert_eq!(opened.page_sizes[0], (612.0, 792.0));
 
-        // Export pages 0 and 2 the way `export_pages` plans them: 2x page
-        // scale (page points rounded and doubled) and page-numbered names.
-        let jobs: Vec<ExportJob> = [0u32, 2]
-            .iter()
-            .map(|&page_index| ExportJob {
-                page_index,
-                pixel_w: (612.0f64 * 2.0).round() as u32,
-                pixel_h: (792.0f64 * 2.0).round() as u32,
-                path: dir.join(format!("export-page-{}.png", page_index + 1)),
-            })
-            .collect();
-        let (etx, erx) = oneshot::channel();
+        let run = |format, pages, cancelled| {
+            let (tx, rx) = oneshot::channel();
+            let export = Export {
+                scans: None,
+                source: pdf_path.clone(),
+                stamp: opened.info.stamp,
+                pages,
+                format,
+                append: (format == Format::Merge).then(|| pdf_path.clone()),
+                cancel: Arc::new(AtomicBool::new(cancelled)),
+            };
+            worker
+                .tx
+                .send(WorkerReq::ExportPages {
+                    doc_id: 9100,
+                    export,
+                    reply: tx,
+                })
+                .unwrap();
+            smol::block_on(rx).unwrap()
+        };
+        run(Format::Png, vec![0, 2], false).unwrap();
+        run(Format::Jpeg, vec![1], false).unwrap();
+        let jpeg = image::open(dir.join("export-page-2.jpg")).unwrap();
+        assert_eq!((jpeg.width(), jpeg.height()), (1224, 1584));
+        assert!(run(Format::Text, vec![0], true).is_err());
+        assert!(!dir.join("export-text.txt").exists());
+        run(Format::Text, vec![2, 0], false).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("export-text.txt")).unwrap(),
+            "three\n\x0c\none"
+        );
+        let (tx, rx) = oneshot::channel();
         worker
             .tx
-            .send(WorkerReq::ExportPages {
+            .send(WorkerReq::PrepareScan {
                 doc_id: 9100,
-                jobs,
-                reply: etx,
+                index: 0,
+                reply: tx,
             })
             .unwrap();
-        let written = smol::block_on(erx).unwrap().expect("export succeeds");
-        assert_eq!(written, 2);
-
+        assert!(
+            smol::block_on(rx)
+                .unwrap()
+                .unwrap_err()
+                .contains("already contains text")
+        );
+        assert!(run(Format::Searchable, vec![0], false).is_err());
+        assert!(run(Format::Notes, vec![0], false).is_err());
+        assert!(!dir.join("export-annotations.md").exists());
+        for (format, stem, total) in [
+            (Format::Pdf, "pages", 2),
+            (Format::Rotate, "rotated", 2),
+            (Format::Merge, "merged", 5),
+        ] {
+            run(format, vec![2, 0], false).unwrap();
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::Open {
+                    doc_id: 9101,
+                    path: dir.join(format!("export-{stem}.pdf")),
+                    password: None,
+                    reply: tx,
+                })
+                .unwrap();
+            let copy = smol::block_on(rx).unwrap().result.unwrap();
+            assert_eq!(copy.page_sizes.len(), total);
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::Search {
+                    doc_id: 9101,
+                    query: "three".into(),
+                    expected_gen: 1,
+                    active_gen: Arc::new(AtomicU64::new(1)),
+                    reply: tx,
+                })
+                .unwrap();
+            let matches = smol::block_on(rx).unwrap().unwrap();
+            assert_eq!(matches.first().map(|m| m.page), Some(0));
+            if format == Format::Rotate {
+                assert_eq!(copy.page_sizes[0], (792., 612.));
+            }
+            worker.tx.send(WorkerReq::Close { doc_id: 9101 }).unwrap();
+        }
         // Each PNG is at 2x page scale: 1224x1584 for a 612x792 page.
         for page in [1u32, 3] {
             let decoded = image::ImageReader::open(dir.join(format!("export-page-{page}.png")))
@@ -3422,6 +4256,13 @@ mod tests {
         // The source PDF bytes are untouched by the export.
         assert_eq!(fs::read(&pdf_path).unwrap(), pdf_bytes);
 
+        fs::write(&pdf_path, b"changed externally").unwrap();
+        assert!(
+            run(Format::Text, vec![0], false)
+                .err()
+                .unwrap()
+                .contains("changed on disk")
+        );
         worker.tx.send(WorkerReq::Close { doc_id: 9100 }).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3439,14 +4280,18 @@ mod tests {
         let texts: Vec<String> = (0..page_count).map(|i| format!("page {i}")).collect();
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let pdf_path = dir.join("capped.pdf");
-        fs::write(&pdf_path, build_searchable_test_pdf(&refs)).unwrap();
+        let tiny = String::from_utf8(build_searchable_test_pdf(&refs))
+            .unwrap()
+            .replace("612 792", "015 020");
+        fs::write(&pdf_path, tiny).unwrap();
 
         let (tx, rx) = oneshot::channel();
         worker
             .tx
             .send(WorkerReq::Open {
                 doc_id: 9200,
-                path: pdf_path,
+                password: None,
+                path: pdf_path.clone(),
                 reply: tx,
             })
             .unwrap();
@@ -3455,27 +4300,25 @@ mod tests {
 
         let plan = omni_core::media_transforms::pdf_export_plan(page_count, None);
         assert!(plan.truncated);
-        let jobs: Vec<ExportJob> = plan
-            .page_indices
-            .iter()
-            .map(|&page_index| ExportJob {
-                page_index,
-                pixel_w: 30,
-                pixel_h: 40,
-                path: dir.join(format!("capped-page-{}.png", page_index + 1)),
-            })
-            .collect();
-        let (etx, erx) = oneshot::channel();
+        let (tx, rx) = oneshot::channel();
+        let export = Export {
+            scans: None,
+            source: pdf_path,
+            stamp: opened.info.stamp,
+            pages: plan.page_indices,
+            format: Format::Png,
+            append: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
         worker
             .tx
             .send(WorkerReq::ExportPages {
                 doc_id: 9200,
-                jobs,
-                reply: etx,
+                export,
+                reply: tx,
             })
             .unwrap();
-        let written = smol::block_on(erx).unwrap().expect("export succeeds");
-        assert_eq!(written, omni_core::media_transforms::PDF_EXPORT_PAGE_CAP);
+        smol::block_on(rx).unwrap().expect("export succeeds");
         for page in 1..=omni_core::media_transforms::PDF_EXPORT_PAGE_CAP as u32 {
             assert!(dir.join(format!("capped-page-{page}.png")).exists());
         }
@@ -3596,6 +4439,21 @@ mod tests {
                     origin: point(px(0.), px(0.)),
                     size: gpui::size(px(800.), px(600.)),
                 };
+                this.two_page = true;
+                assert_eq!(this.columns(), 2);
+                assert_eq!(
+                    this.pdf_page_point(point(px(700.), px(60.)), false)
+                        .unwrap()
+                        .0,
+                    1
+                );
+                assert_eq!(
+                    this.pdf_page_point(point(px(60.), px(60.)), false)
+                        .unwrap()
+                        .0,
+                    0
+                );
+                this.two_page = false;
                 let layout = text_layout_of(&["abc", "def"]);
                 this.text_cache
                     .insert((0, 0), (layout.text.len() as u32).max(1), 1, layout);

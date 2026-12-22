@@ -530,6 +530,14 @@ pub(crate) fn inspector_transforms(
                     )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
                         crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng
                             | crate::viewer_commands::PdfCommand::ExportAllPagesAsPng
+                            | crate::viewer_commands::PdfCommand::ExportPdf
+                            | crate::viewer_commands::PdfCommand::ExportRotated
+                            | crate::viewer_commands::PdfCommand::MergePdf
+                            | crate::viewer_commands::PdfCommand::ExportPng
+                            | crate::viewer_commands::PdfCommand::ExportJpeg
+                            | crate::viewer_commands::PdfCommand::ExportText
+                            | crate::viewer_commands::PdfCommand::ExportNotes
+                            | crate::viewer_commands::PdfCommand::RecognizeText
                     )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
                         crate::viewer_commands::AudioCommand::EditWavCopy
                             | crate::viewer_commands::AudioCommand::ExportWav
@@ -735,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn pdf_tab_lists_exactly_the_two_export_presets() {
+    fn pdf_tab_lists_presets_and_configurable_exports() {
         let rows = inspector_transforms(
             Some(&media("/tmp/a.pdf", ViewerKind::Pdf)),
             None,
@@ -745,7 +753,18 @@ mod tests {
         let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
         assert_eq!(
             labels,
-            ["Export Current Page as PNG", "Export All Pages as PNG"]
+            [
+                "Export Current Page as PNG",
+                "Export All Pages as PNG",
+                "Export Page Range as PDF…",
+                "Export Rotated PDF Copy…",
+                "Merge PDF Copies…",
+                "Export Page Range as PNG…",
+                "Export Page Range as JPEG…",
+                "Export PDF Text as TXT…",
+                "Export PDF Annotations as Markdown…",
+                "Review PDF OCR…",
+            ]
         );
     }
 
@@ -804,7 +823,11 @@ mod tests {
             ),
         ];
         for (tab, source) in cases {
-            let rows = inspector_transforms(Some(&tab), None, None, None);
+            let mut rows = inspector_transforms(Some(&tab), None, None, None);
+            // Configurable PDF exports open the range editor, outside the one-click presets.
+            if matches!(source, MediaSource::Pdf { .. }) {
+                rows.retain(|(label, _)| !label.ends_with('…'));
+            }
             let presets = presets_for(&source);
             assert_eq!(rows.len(), presets.len(), "{source:?}");
             for (_, cmd) in &rows {

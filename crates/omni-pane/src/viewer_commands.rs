@@ -45,6 +45,18 @@ pub(crate) enum PdfCommand {
     FindNext,
     FindPrevious,
     CloseFind,
+    ToggleThumbnails,
+    ToggleBookmarks,
+    ToggleNotes,
+    ToggleTwoPage,
+    ExportPdf,
+    ExportRotated,
+    MergePdf,
+    ExportPng,
+    ExportJpeg,
+    ExportText,
+    ExportNotes,
+    RecognizeText,
     /// Rasterize the page being viewed to a sibling PNG at 2x page scale.
     ExportCurrentPageAsPng,
     /// Rasterize every page to sibling PNGs at 2x page scale, capped at

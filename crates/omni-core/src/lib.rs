@@ -28,6 +28,7 @@ pub mod observability;
 pub mod pager;
 pub mod pane_menu;
 pub mod path_bar;
+pub mod pdf_export;
 pub mod pdf_selection;
 pub mod python_completions;
 pub mod python_indent;
