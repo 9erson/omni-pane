@@ -145,6 +145,15 @@ impl MarkdownView {
     ) -> gpui::AnyElement {
         let foreground = cx.theme().foreground;
         match run {
+            omni_core::markdown::Run::LocalImage(path) => {
+                *ids += 1;
+                gpui::img(path.clone())
+                    .id(("markdown-image", *ids))
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .max_w_full()
+                    .max_h(px(320.))
+                    .into_any_element()
+            }
             omni_core::markdown::Run::Text(text) => div()
                 .text_color(foreground)
                 .child(text.clone())

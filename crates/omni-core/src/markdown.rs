@@ -2,8 +2,8 @@
 //! into a bounded block list of headings, paragraphs, fenced code blocks,
 //! nested lists, blockquotes, pipe tables and styled runs with links.
 //! Parsing is entirely local; the UI crate consumes this Block model, never
-//! the parser. Raw HTML and image syntax contribute nothing — they are
-//! dropped, never rendered. Only http(s) link targets survive parsing.
+//! the parser. Only explicitly rooted document previews admit local images.
+//! Raw HTML is dropped. Only http(s) link targets survive parsing.
 
 use pulldown_cmark::{Options, Parser};
 
@@ -14,6 +14,7 @@ pub const BLOCK_BUDGET: usize = 5_000;
 /// emphasis (e.g. bold wrapping italic) renders with the outer style.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Run {
+    LocalImage(std::path::PathBuf),
     Text(String),
     Bold(String),
     Italic(String),
@@ -88,6 +89,9 @@ struct State<'a> {
     events: pulldown_cmark::Parser<'a>,
     /// An event consumed early (by a sub-collector that stopped at a block
     /// boundary) and handed back to the enclosing loop.
+    root: Option<std::path::PathBuf>,
+    images_left: usize,
+    pixels_left: u64,
     pending: Option<pulldown_cmark::Event<'a>>,
     depth: usize,
     budget: usize,
@@ -382,8 +386,18 @@ impl<'a> State<'a> {
                             });
                         }
                     }
-                    Tag::Image { .. } => {
-                        // Drop the whole image container, alt text included.
+                    Tag::Image { dest_url, .. } => {
+                        if let Some(root) = &self.root
+                            && self.images_left > 0
+                        {
+                            self.images_left -= 1;
+                            if let Some(path) = local_image(root, &dest_url, &mut self.pixels_left)
+                            {
+                                runs.push(Run::LocalImage(path));
+                            } else {
+                                runs.push(Run::Text("[Image unavailable]".into()));
+                            }
+                        }
                         let mut depth = 1usize;
                         while let Some(inner) = self.next_event() {
                             match inner {
@@ -454,8 +468,55 @@ impl<'a> State<'a> {
 /// empty document (an empty preview, not an error). CRLF line endings
 /// parse like LF; malformed constructs render best-effort.
 pub fn parse(text: &str) -> Document {
+    parse_local(text, None)
+}
+
+fn local_image(
+    root: &std::path::Path,
+    target: &str,
+    remaining: &mut u64,
+) -> Option<std::path::PathBuf> {
+    let relative = std::path::Path::new(target);
+    if relative.is_absolute()
+        || target.contains(':')
+        || relative
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let path = root.join(relative).canonicalize().ok()?;
+    if !path.starts_with(root) || !path.is_file() || path.metadata().ok()?.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    if !matches!(
+        path.extension()?.to_str()?.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png"
+    ) {
+        return None;
+    }
+    let reader = image::ImageReader::open(&path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    if !matches!(
+        reader.format(),
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+    ) {
+        return None;
+    }
+    let (w, h) = reader.into_dimensions().ok()?;
+    *remaining = remaining.checked_sub(u64::from(w) * u64::from(h))?;
+    Some(path)
+}
+
+/// Run on the background executor. Do not grant access above the source directory.
+pub fn parse_local(text: &str, folder: Option<&std::path::Path>) -> Document {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     let mut state = State {
+        root: folder.and_then(|p| p.canonicalize().ok()),
+        images_left: 32,
+        pixels_left: 24_000_000,
         events: Parser::new_ext(text, options),
         pending: None,
         depth: 0,
@@ -477,6 +538,7 @@ mod tests {
         let strings: Vec<String> = runs
             .iter()
             .map(|r| match r {
+                Run::LocalImage(_) => String::new(),
                 Run::Text(s)
                 | Run::Bold(s)
                 | Run::Italic(s)
@@ -896,4 +958,25 @@ mod tests {
         assert!(doc.truncated, "past the budget the flag must set");
         assert_eq!(doc.blocks.len(), BLOCK_BUDGET);
     }
+}
+
+#[test]
+fn local_images_require_a_root_and_stay_inside_it() {
+    let folder = tempfile::tempdir().unwrap();
+    image::RgbaImage::new(2, 2)
+        .save(folder.path().join("image.png"))
+        .unwrap();
+    let document = parse_local(
+        "![test](image.png) ![external](https://example.com/file.png) ![parent](../image.png)",
+        Some(folder.path()),
+    );
+    let Block::Paragraph { runs } = &document.blocks[0] else {
+        panic!()
+    };
+    assert_eq!(
+        runs.iter()
+            .filter(|r| matches!(r, Run::LocalImage(_)))
+            .count(),
+        1
+    );
 }

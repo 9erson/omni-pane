@@ -297,6 +297,7 @@ impl Workspace {
                 continue;
             };
             let path = self.path(tab);
+            let folder = path.and_then(|p| p.parent()).map(|p| p.to_owned());
             let json = if path.is_none() {
                 self.json_split(tab) || omni_core::buffers::json_content_sniffs(buffer.text())
             } else {
@@ -376,7 +377,7 @@ impl Workspace {
                         } else {
                             Ok(Model::Markdown(
                                 MarkdownIndex::new(&text),
-                                markdown::parse(&text),
+                                markdown::parse_local(&text, folder.as_deref()),
                             ))
                         }
                     })
