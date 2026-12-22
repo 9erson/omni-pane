@@ -124,6 +124,16 @@ impl Terminal {
         let (session, rx) = match Session::start(&self.cwd, &self.shell, self.size) {
             Ok(pair) => pair,
             Err(err) => {
+                omni_core::observability::error(
+                    "omni_pane::terminal",
+                    "pty_spawn_error",
+                    format!("Failed to spawn PTY: {err}"),
+                    Some(serde_json::json!({
+                        "cwd": self.cwd.display().to_string(),
+                        "shell": &self.shell,
+                        "error": err.to_string(),
+                    })),
+                );
                 self.exit = Some(format!("Couldn’t start shell · {err}"));
                 return;
             }

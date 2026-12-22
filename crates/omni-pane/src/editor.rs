@@ -322,6 +322,15 @@ impl Workspace {
                 }
             }
             Err(error) => {
+                omni_core::observability::error(
+                    "omni_pane::editor",
+                    "editor_save_error",
+                    format!("Failed to save editor document: {error}"),
+                    Some(serde_json::json!({
+                        "path": path.display().to_string(),
+                        "error": error.to_string(),
+                    })),
+                );
                 self.report_toast(
                     format!(
                         "Cannot save {}: {error}. The file may have changed or already exist; choose a new name to preserve your changes.",

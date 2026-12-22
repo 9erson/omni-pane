@@ -1075,6 +1075,12 @@ impl Files {
         let mut state = load_explorer_state(&explorer_state_file());
         state.favorites_expanded = self.favorites_expanded;
         if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
+            omni_core::observability::warn(
+                "omni_pane::files",
+                "explorer_state_save_error",
+                format!("Failed to save explorer state: {e}"),
+                Some(serde_json::json!({ "error": e.to_string() })),
+            );
             self.error = Some(e.to_string());
         }
         self.refresh(cx)
@@ -1088,6 +1094,12 @@ impl Files {
         let mut state = load_explorer_state(&explorer_state_file());
         if record_visit(&mut state, path) {
             if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
+                omni_core::observability::warn(
+                    "omni_pane::files",
+                    "explorer_state_save_error",
+                    format!("Failed to save explorer state: {e}"),
+                    Some(serde_json::json!({ "error": e.to_string() })),
+                );
                 self.error = Some(e.to_string());
             }
         }
@@ -1099,6 +1111,12 @@ impl Files {
         let mut state = load_explorer_state(&explorer_state_file());
         if rewrite_moved_folder(&mut state, from, to) {
             if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
+                omni_core::observability::warn(
+                    "omni_pane::files",
+                    "explorer_state_save_error",
+                    format!("Failed to save explorer state: {e}"),
+                    Some(serde_json::json!({ "error": e.to_string() })),
+                );
                 self.error = Some(e.to_string());
             }
         }
@@ -1157,6 +1175,12 @@ impl Files {
     }
     fn save_favorites(&mut self, cx: &mut Context<Self>) {
         if let Err(e) = self.favorites.save(&pins_file()) {
+            omni_core::observability::error(
+                "omni_pane::files",
+                "favorites_save_error",
+                format!("Failed to save favorites: {e}"),
+                Some(serde_json::json!({ "error": e.to_string() })),
+            );
             self.error = Some(e.to_string())
         }
         // #272: announce the new list so sibling surfaces and other windows

@@ -38,12 +38,41 @@ pub fn is_accessible_dir(path: &Path) -> bool {
 
 /// Load persisted explorer state from `path`. Any failure — absent file,
 /// malformed or truncated JSON, unreadable file — yields the default state
-/// without panicking.
+/// without panicking. Failures other than an absent file emit a
+/// `explorer_state_load_error` warn so silent resets stay observable.
 pub fn load_explorer_state(path: &Path) -> ExplorerState {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(state) => state,
+            Err(error) => {
+                crate::observability::warn(
+                    "omni_core::explorer_state",
+                    "explorer_state_load_error",
+                    format!("Cannot parse explorer state; using defaults: {error}"),
+                    Some(serde_json::json!({
+                        "path": path.display().to_string(),
+                        "error": error.to_string(),
+                    })),
+                );
+                ExplorerState::default()
+            }
+        },
+        // A missing file is the normal first-run shape; anything else that
+        // blocks reading an existing file is worth surfacing.
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            crate::observability::warn(
+                "omni_core::explorer_state",
+                "explorer_state_load_error",
+                format!("Cannot read explorer state; using defaults: {error}"),
+                Some(serde_json::json!({
+                    "path": path.display().to_string(),
+                    "error": error.to_string(),
+                })),
+            );
+            ExplorerState::default()
+        }
+        Err(_) => ExplorerState::default(),
+    }
 }
 
 /// Atomically save explorer state to `path`: write a temp file in the same

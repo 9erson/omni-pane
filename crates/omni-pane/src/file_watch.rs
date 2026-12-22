@@ -195,9 +195,9 @@ pub fn poll_loop<V: Watched + 'static>(window: &mut Window, cx: &mut Context<V>)
             if !current.changed_from(&previous) {
                 continue;
             }
-            let _ = weak.update_in(cx, |this, w, cx| {
+            if let Err(error) = weak.update_in(cx, |this, w, cx| {
                 if this.watch().applies(&path, previous) && this.watch().fresh(generation) {
-                    omni_core::observability::debug(
+                    omni_core::observability::info(
                         "omni_pane::file_watch",
                         "file_changed",
                         "Watched file stamp changed; reloading viewer",
@@ -210,7 +210,17 @@ pub fn poll_loop<V: Watched + 'static>(window: &mut Window, cx: &mut Context<V>)
                     this.watch_mut().observe(current);
                     this.changed_on_disk(w, cx);
                 }
-            });
+            }) {
+                omni_core::observability::warn(
+                    "omni_pane::file_watch",
+                    "viewer_reload_failed",
+                    format!("Watched file changed but the viewer could not reload: {error}"),
+                    Some(serde_json::json!({
+                        "path": path.display().to_string(),
+                        "error": error.to_string(),
+                    })),
+                );
+            }
         }
     })
     .detach();
