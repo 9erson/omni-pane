@@ -588,6 +588,25 @@ impl Files {
         };
         self.run(op, Some(undo_id), cx);
     }
+
+    /// Windowed-test seam: the live undo entry ids, oldest first.
+    #[cfg(test)]
+    pub(crate) fn undo_ids_for_test(&self) -> Vec<u64> {
+        self.undo.iter().map(|(id, _)| *id).collect()
+    }
+    /// Windowed-test seam: push a synthesized undo entry whose inverse is
+    /// `Move(from, to)`, captured exactly as a real forward operation
+    /// captures it (`from` must exist), and return its id. Lets tests stage
+    /// older entries naming the same path without executing any Trash
+    /// against the real `~/.Trash`.
+    #[cfg(test)]
+    pub(crate) fn push_undo_move_entry_for_test(&mut self, from: PathBuf, to: PathBuf) -> u64 {
+        let undo = operations::Undo::capture(Operation::Move(from, to))
+            .expect("test inverse source must exist");
+        let id = next_undo_id();
+        self.undo.push((id, undo));
+        id
+    }
     /// Rename `path` to `new_name` in its parent directory through the shared
     /// validation, collision check, and async no-clobber move funnel.
     pub fn rename_item(&mut self, path: PathBuf, new_name: &str, cx: &mut Context<Self>) {
@@ -1208,8 +1227,21 @@ impl Files {
             return;
         }
         self.busy = true;
+        // An accepted undo run registers its paths on the process-wide
+        // sequencer first, so every operation task dispatched earlier — on
+        // this or any other surface — observes the undo and aborts before
+        // touching the filesystem.
+        if undo_id.is_some() {
+            operations::sequencer_note_undo(&op.touched_paths());
+        }
+        let ticket = operations::sequencer_dispatch();
         let work = cx.background_executor().spawn(async move {
-            let result = op.run();
+            let result = {
+                let touched = op.touched_paths();
+                // The outer Result guards sequencer observation ("superseded
+                // by an undo"); the inner one is the operation itself.
+                operations::sequencer_exclusive(ticket, &touched, || op.run()).and_then(|r| r)
+            };
             (op, result)
         });
         cx.spawn(async move |weak, cx| {
@@ -1227,6 +1259,11 @@ impl Files {
                     Ok(inverse) => {
                         if let Some(id) = undo_id {
                             this.undo.retain(|(entry_id, _)| *entry_id != id);
+                            // Durability: the restore re-created subjects that
+                            // older entries still name (their (device, inode)
+                            // guards cannot tell), so a later undo.last() must
+                            // never replay them against the restored path.
+                            operations::prune_superseded(&mut this.undo, &op.touched_paths());
                         } else if let Some(u) = inverse {
                             this.undo.push((next_undo_id(), u));
                         }
@@ -1341,7 +1378,23 @@ impl Files {
                 self.invalidate_folder_counts([p.as_path()].into_iter().chain(p.parent()));
                 (None, true)
             }
-            Operation::Batch(_) => (None, false),
+            // Undo entries execute through `Undo::checked()`, which wraps the
+            // inverse steps in a `Batch`. Decompose so the restored paths
+            // invalidate the ListingCache and folder-count badges exactly like
+            // the same forward operations do — without this, an undo's
+            // refresh re-serves the stale cached listing (the trash-time
+            // refresh repopulated the entry) and the row, badge and sizes
+            // stay pre-undo.
+            Operation::Batch(steps) => {
+                let mut selection = None;
+                let mut trashed = false;
+                for step in steps {
+                    let (sel, was_trash) = self.apply_op_effects(step, cx);
+                    selection = sel.or(selection);
+                    trashed |= was_trash;
+                }
+                (selection, trashed)
+            }
         }
     }
     /// #333: execute per-item operations in order as one compound undoable
@@ -1361,16 +1414,31 @@ impl Files {
         }
         self.busy = true;
         let total = ops.len();
-        let work = cx
-            .background_executor()
-            .spawn(async move { operations::run_batch(ops) });
+        let ticket = operations::sequencer_dispatch();
+        let work = cx.background_executor().spawn(async move {
+            let touched: Vec<PathBuf> = ops.iter().flat_map(|op| op.touched_paths()).collect();
+            match operations::sequencer_exclusive(ticket, &touched, || operations::run_batch(ops)) {
+                Ok(outcome) => (outcome, None),
+                // Superseded before any step ran: nothing succeeded or failed.
+                Err(e) => (
+                    operations::BatchOutcome {
+                        succeeded: Vec::new(),
+                        inverses: Vec::new(),
+                        failures: Vec::new(),
+                    },
+                    Some(e.to_string()),
+                ),
+            }
+        });
         cx.spawn(async move |weak, cx| {
-            let mut outcome = work.await;
+            let (mut outcome, outer_error) = work.await;
             let _ = weak.update(cx, |this, cx| {
                 this.busy = false;
                 if outcome.succeeded.is_empty() {
                     if let Some((_, e)) = outcome.failures.first() {
                         this.error = Some(e.to_string());
+                    } else if let Some(e) = outer_error {
+                        this.error = Some(e);
                     }
                     cx.notify();
                     return;
