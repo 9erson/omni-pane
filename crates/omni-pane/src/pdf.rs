@@ -2911,7 +2911,13 @@ impl Render for PdfView {
         // The selection press handler sits on the page area, not the surface:
         // the HUD pill is an occluded sibling painted after it, so presses
         // into the HUD/search inputs never reach the selection handlers.
+        // `page_area` is the flex-growing in-flow child of the surface so the
+        // uniform_list's `size_full` resolves against a definite height: under
+        // an auto-height ancestor the percentage collapses to zero and the
+        // page canvas paints nothing (same seam as the sheet grid).
         let page_area = div()
+            .flex_1()
+            .min_h_0()
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .child(content);
 
@@ -2920,6 +2926,8 @@ impl Render for PdfView {
             .key_context(crate::command_registry::KEY_CTX_PDF)
             .track_focus(&self.focus)
             .size_full()
+            .flex()
+            .flex_col()
             .relative()
             .overflow_hidden()
             .bg(cx.theme().muted)

@@ -17,14 +17,17 @@ use std::{
 
 /// Convert a bounded [`JsonTree`] into the tree component's item hierarchy.
 /// Truncation is marked in the model itself (a `"…"` child at the cut site),
-/// so conversion can never exceed the model's node budget.
+/// so conversion can never exceed the model's node budget. Containers start
+/// expanded so the opened tab shows the structure instead of a single
+/// collapsed root row (expansion stays view-local and resets on refresh).
 fn tree_items(tree: &JsonTree) -> Vec<TreeItem> {
     fn convert(node: &omni_core::json::JsonTreeNode) -> TreeItem {
         let item = TreeItem::new(node.label.clone(), node.label.clone());
         if node.children.is_empty() {
             item
         } else {
-            item.children(node.children.iter().map(convert))
+            item.expanded(true)
+                .children(node.children.iter().map(convert))
         }
     }
     vec![convert(&tree.root)]
@@ -257,7 +260,12 @@ impl Render for JsonTreeView {
             div().size_full().into_any_element()
         } else {
             let model = self.tree.clone().expect("probed without a parsed tree");
-            let mut column = div().w_full().flex().flex_col();
+            // `column` is the flex-growing child of the definite-height scroll
+            // wrapper so the tree component's `size_full` chain resolves to a
+            // real height: under an auto-height ancestor the percentage
+            // collapses to zero and the tree paints nothing (same seam as the
+            // sheet grid and PDF page canvas).
+            let mut column = div().w_full().flex().flex_col().flex_1().min_h_0();
             if model.truncated {
                 column = column.child(
                     div()
@@ -270,7 +278,8 @@ impl Render for JsonTreeView {
                 column = column.child(
                     div()
                         .id("json-tree-inner")
-                        .size_full()
+                        .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .child(tree(&state, |ix, entry, _selected, _w, _cx| {
                             gpui_component::list::ListItem::new(ix)
@@ -282,6 +291,8 @@ impl Render for JsonTreeView {
             div()
                 .id(("json-tree-scroll", self.watch.generation()))
                 .size_full()
+                .flex()
+                .flex_col()
                 .overflow_y_scroll()
                 .p(px(12.))
                 .child(column)
