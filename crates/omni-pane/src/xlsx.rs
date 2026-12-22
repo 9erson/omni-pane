@@ -17,7 +17,10 @@ use std::{
     fs,
     ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -42,11 +45,35 @@ fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
 /// Absolute sheet cell coordinates, `(row, col)`, zero-based.
 type CellRef = (u32, u32);
 
+/// Number formats synthesized on save for untouched datetime cells: the
+/// Excel serial value is preserved exactly and the format mirrors what the
+/// viewer rendered, so the cell reads back the same on disk and in-app.
+const DATE_NUM_FORMAT: &str = "yyyy-mm-dd";
+const DATETIME_NUM_FORMAT: &str = "yyyy-mm-dd hh:mm:ss";
+const DURATION_NUM_FORMAT: &str = "[h]:mm:ss";
+
+/// The loaded cell's original type from calamine, so saves can write back the
+/// same kind instead of re-guessing from a parse attempt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CellKind {
+    Blank,
+    /// Loaded numeric value (`Data::Int`/`Data::Float`).
+    Number(f64),
+    /// Loaded string: saved verbatim, never re-parsed ("00123" survives).
+    Text,
+    Bool(bool),
+    /// Excel serial plus the display num format matching the rendered text.
+    Serial(f64, &'static str),
+    /// Loaded error cell: saved as its rendered text.
+    Error,
+}
+
 /// A materialized display cell: pre-rendered text plus numeric alignment.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SheetCell {
     pub text: String,
     pub numeric: bool,
+    pub kind: CellKind,
 }
 
 impl SheetCell {
@@ -54,8 +81,20 @@ impl SheetCell {
         Self {
             text: String::new(),
             numeric: false,
+            kind: CellKind::Blank,
         }
     }
+}
+
+/// The parsed container a workbook was read from. Saves refuse any container
+/// that a rust_xlsxwriter rewrite would mislabel or mangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WorkbookContainer {
+    Xlsx,
+    Xls,
+    Xlsb,
+    Ods,
+    Delimited,
 }
 
 /// Parsed workbook state for the active sheet, held per open tab until the next
@@ -71,6 +110,12 @@ pub(crate) struct LoadedSheet {
     /// Row-major used-range grid; blank cells carry empty text.
     pub grid: Vec<Vec<SheetCell>>,
     pub used_cells: u64,
+    /// Container the workbook was parsed from, recorded so saves can refuse
+    /// rewrites they cannot perform losslessly.
+    pub container: WorkbookContainer,
+    /// True when the (single-sheet) workbook holds formulas: a rewrite would
+    /// replace them with their cached results.
+    pub has_formulas: bool,
 }
 
 impl LoadedSheet {
@@ -174,33 +219,54 @@ fn format_duration(value: f64) -> String {
 }
 
 /// Cached cell values as calamine returns them (formula results, never
-/// recalculated). Numbers render right-aligned; `None` for blank cells.
+/// recalculated). Numbers render right-aligned; `None` for blank cells. The
+/// loaded `Data` variant is kept in `kind` for type-faithful saves.
 fn format_value(value: &Data) -> Option<SheetCell> {
-    let (text, numeric) = match value {
+    let (text, numeric, kind) = match value {
         Data::Empty => return None,
-        Data::Int(i) => (i.to_string(), true),
-        Data::Float(f) => (trim_number(*f), true),
-        Data::String(s) => (s.clone(), false),
-        Data::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.to_owned(), false),
-        Data::DateTime(dt) if dt.is_duration() => (format_duration(dt.as_f64()), true),
+        Data::Int(i) => (i.to_string(), true, CellKind::Number(*i as f64)),
+        Data::Float(f) => (trim_number(*f), true, CellKind::Number(*f)),
+        Data::String(s) => (s.clone(), false, CellKind::Text),
+        Data::Bool(b) => (
+            if *b { "TRUE" } else { "FALSE" }.to_owned(),
+            false,
+            CellKind::Bool(*b),
+        ),
+        Data::DateTime(dt) if dt.is_duration() => (
+            format_duration(dt.as_f64()),
+            true,
+            CellKind::Serial(dt.as_f64(), DURATION_NUM_FORMAT),
+        ),
         Data::DateTime(dt) => match dt.as_datetime() {
-            Some(ndt) => (
-                format_datetime_parts(
-                    ndt.year(),
-                    ndt.month(),
-                    ndt.day(),
-                    ndt.hour(),
-                    ndt.minute(),
-                    ndt.second(),
-                ),
-                false,
-            ),
-            None => ("#NUM!".to_owned(), false),
+            Some(ndt) => {
+                let num_format = if ndt.hour() == 0 && ndt.minute() == 0 && ndt.second() == 0 {
+                    DATE_NUM_FORMAT
+                } else {
+                    DATETIME_NUM_FORMAT
+                };
+                (
+                    format_datetime_parts(
+                        ndt.year(),
+                        ndt.month(),
+                        ndt.day(),
+                        ndt.hour(),
+                        ndt.minute(),
+                        ndt.second(),
+                    ),
+                    false,
+                    CellKind::Serial(dt.as_f64(), num_format),
+                )
+            }
+            None => ("#NUM!".to_owned(), false, CellKind::Error),
         },
-        Data::DateTimeIso(s) | Data::DurationIso(s) => (s.clone(), false),
-        Data::Error(e) => (e.to_string(), false),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => (s.clone(), false, CellKind::Text),
+        Data::Error(e) => (e.to_string(), false, CellKind::Error),
     };
-    Some(SheetCell { text, numeric })
+    Some(SheetCell {
+        text,
+        numeric,
+        kind,
+    })
 }
 
 /// Selection copied as TSV: rows separated by `\n`, cells by `\t`, using the
@@ -259,6 +325,12 @@ fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
             return fail(stamp, file_size, reason);
         }
     };
+    let container = match &workbook {
+        calamine::Sheets::Xls(_) => WorkbookContainer::Xls,
+        calamine::Sheets::Xlsx(_) => WorkbookContainer::Xlsx,
+        calamine::Sheets::Xlsb(_) => WorkbookContainer::Xlsb,
+        calamine::Sheets::Ods(_) => WorkbookContainer::Ods,
+    };
     let sheet_names = workbook.sheet_names();
     if sheet_names.is_empty() {
         return fail(stamp, file_size, "Workbook contains no sheets".to_owned());
@@ -283,6 +355,20 @@ fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
             result: Err(LoadError::TooLarge { cells: box_cells }),
         };
     }
+
+    // Formula scan only matters for single-sheet workbooks — the only shape a
+    // lossless rewrite could even attempt. Multi-sheet workbooks are refused
+    // at save time regardless, so skip the second XML pass for them. An
+    // unreadable formula sheet refuses saves too: never risk replacing
+    // unknown formulas with their cached results.
+    let has_formulas = if sheet_names.len() == 1 {
+        match workbook.worksheet_formula(&sheet_names[active_sheet as usize]) {
+            Ok(formulas) => formulas.used_cells().next().is_some(),
+            Err(_) => true,
+        }
+    } else {
+        false
+    };
 
     let mut grid = Vec::with_capacity(rows as usize);
     let mut used_cells = 0u64;
@@ -313,6 +399,8 @@ fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
                 cols,
                 grid,
                 used_cells,
+                container,
+                has_formulas,
             }),
         )),
     }
@@ -357,10 +445,13 @@ fn load_delimited_sheet(
                     if !cell.is_empty() {
                         used_cells += 1;
                     }
-                    let numeric = !cell.is_empty() && cell.parse::<f64>().is_ok();
+                    let numeric_value = cell.parse::<f64>().ok().filter(|value| value.is_finite());
                     row.push(SheetCell {
                         text: cell.clone(),
-                        numeric,
+                        numeric: numeric_value.is_some(),
+                        kind: numeric_value
+                            .map(CellKind::Number)
+                            .unwrap_or(CellKind::Text),
                     });
                 }
                 grid.push(row);
@@ -378,6 +469,8 @@ fn load_delimited_sheet(
                         cols,
                         grid,
                         used_cells,
+                        container: WorkbookContainer::Delimited,
+                        has_formulas: false,
                     }),
                 )),
             }
@@ -652,12 +745,6 @@ impl SheetView {
         }
     }
 
-    fn effective_cell_text(&self, row: usize, col: usize, baseline: &str) -> String {
-        self.edits
-            .cell_value(self.sheet as usize, row, col, baseline)
-            .to_owned()
-    }
-
     fn apply_inline_edit(&mut self, cx: &mut Context<Self>) {
         let Some(loaded) = self.loaded.as_ref() else {
             return;
@@ -692,32 +779,19 @@ impl SheetView {
     }
 
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
-        let Some(loaded) = self.loaded.as_ref() else {
+        let Some(loaded) = self.loaded.clone() else {
             return gpui::Task::ready(Ok(()));
         };
         let path = self.path.clone();
         let expected = self.watch.observed();
         let snapshot = self.edits.clone();
-        let sheet_name = loaded
-            .sheet_names
-            .get(self.sheet as usize)
-            .cloned()
-            .unwrap_or_else(|| "Sheet1".into());
-        let rows: Vec<Vec<String>> = loaded
-            .grid
-            .iter()
-            .enumerate()
-            .map(|(r, row)| {
-                row.iter()
-                    .enumerate()
-                    .map(|(c, cell)| self.effective_cell_text(r, c, &cell.text))
-                    .collect()
-            })
-            .collect();
+        let sheet = self.sheet;
+        let work_edits = self.edits.clone();
         let work = cx.background_executor().spawn(async move {
-            crate::file_watch::check_save_conflict(&path, expected)?;
-            save_sheet_atomic(&path, &sheet_name, &rows).map_err(|err| format!("{err}"))?;
-            Ok::<_, String>(crate::file_watch::Stamp::read(&path))
+            crate::file_watch::check_save_conflict(&path, expected)
+                .map_err(|err| SaveFailure::Io(anyhow::anyhow!(err)))?;
+            perform_save(&path, &loaded, &work_edits, sheet)?;
+            Ok::<_, SaveFailure>(crate::file_watch::Stamp::read(&path))
         });
         cx.spawn(async move |weak, cx| {
             let result = work.await;
@@ -731,65 +805,309 @@ impl SheetView {
                     this.save_status = Some("Saved".into());
                     cx.notify();
                 }
-                Err(err) => {
-                    omni_core::observability::error(
-                        "omni_pane::xlsx",
-                        "save_error",
-                        format!("Failed to save spreadsheet: {err}"),
-                        Some(serde_json::json!({ "path": this.path.display().to_string() })),
-                    );
-                    this.save_status = Some(format!("Save failed: {err}"));
+                Err(failure) => {
+                    match failure {
+                        SaveFailure::Refused(reason) => {
+                            omni_core::observability::warn(
+                                "omni_pane::xlsx",
+                                "save_refused",
+                                reason.clone(),
+                                Some(serde_json::json!({
+                                    "path": this.path.display().to_string()
+                                })),
+                            );
+                        }
+                        SaveFailure::Io(err) => {
+                            omni_core::observability::error(
+                                "omni_pane::xlsx",
+                                "save_error",
+                                format!("Failed to save spreadsheet: {err}"),
+                                Some(serde_json::json!({
+                                    "path": this.path.display().to_string()
+                                })),
+                            );
+                        }
+                    }
+                    this.save_status = Some(failure.message());
                     cx.notify();
                 }
             });
-            result.map(|_| ())
+            result.map(|_| ()).map_err(|failure| failure.message())
         })
     }
 }
 
-fn save_sheet_atomic(path: &Path, sheet_name: &str, rows: &[Vec<String>]) -> anyhow::Result<()> {
+/// Why a save could not complete. Refusals keep the file byte-identical and
+/// surface their reason as the pill text verbatim.
+#[derive(Debug)]
+enum SaveFailure {
+    Refused(String),
+    Io(anyhow::Error),
+}
+
+impl SaveFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::Refused(reason) => reason.clone(),
+            Self::Io(err) => format!("Save failed: {err}"),
+        }
+    }
+}
+
+/// One per-cell save decision. `text` always carries the effective display
+/// text (used verbatim by text actions and by delimited-text saves).
+#[derive(Clone, Debug, PartialEq)]
+struct SaveCell {
+    text: String,
+    action: SaveAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SaveAction {
+    /// Empty stays empty: the cell is not written at all.
+    Skip,
+    Number(f64),
+    /// Write the effective text verbatim.
+    Text,
+    Bool(bool),
+    /// Untouched datetime/duration cell: exact serial plus a display format
+    /// mirroring what the viewer rendered.
+    Serial(f64, &'static str),
+}
+
+/// Derive the write action from the LOADED cell's type, never from a parse
+/// attempt: a cell that loaded as text stays text verbatim ("00123"
+/// survives), a numeric cell re-parses the edited text, an untouched
+/// datetime keeps its serial and display format, empty stays empty.
+fn save_action(kind: CellKind, baseline: &str, effective: &str) -> SaveAction {
+    if effective.is_empty() {
+        return SaveAction::Skip;
+    }
+    let numeric = || {
+        effective
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(SaveAction::Number)
+    };
+    match kind {
+        CellKind::Text | CellKind::Error => SaveAction::Text,
+        CellKind::Blank | CellKind::Number(_) => numeric().unwrap_or(SaveAction::Text),
+        CellKind::Bool(_) => {
+            if effective.eq_ignore_ascii_case("true") {
+                SaveAction::Bool(true)
+            } else if effective.eq_ignore_ascii_case("false") {
+                SaveAction::Bool(false)
+            } else {
+                numeric().unwrap_or(SaveAction::Text)
+            }
+        }
+        CellKind::Serial(serial, num_format) => {
+            if effective == baseline {
+                SaveAction::Serial(serial, num_format)
+            } else {
+                numeric().unwrap_or(SaveAction::Text)
+            }
+        }
+    }
+}
+
+/// Build the save grid from the loaded sheet plus the live edit overrides.
+fn save_cells_from(
+    loaded: &LoadedSheet,
+    edits: &omni_core::sheet_edit::SheetEdits,
+    sheet: u32,
+) -> Vec<Vec<SaveCell>> {
+    loaded
+        .grid
+        .iter()
+        .enumerate()
+        .map(|(r, row)| {
+            row.iter()
+                .enumerate()
+                .map(|(c, cell)| {
+                    let effective = edits.cell_value(sheet as usize, r, c, &cell.text);
+                    SaveCell {
+                        text: effective.to_owned(),
+                        action: save_action(cell.kind, &cell.text, effective),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// One pill-worthy reason a save must be refused, in priority order. A
+/// refusal is evaluated before any temp file exists, so the target stays
+/// byte-identical; in-memory edits stay editable and dirty.
+fn save_refusal(
+    sheet_count: usize,
+    path: &Path,
+    container: WorkbookContainer,
+    has_formulas: bool,
+) -> Option<String> {
+    if sheet_count > 1 {
+        return Some(format!(
+            "Saving would drop the other {} sheet{}",
+            sheet_count - 1,
+            if sheet_count == 2 { "" } else { "s" }
+        ));
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let tmp = path.with_extension(format!("{ext}.omni-tmp"));
-    let write_res: anyhow::Result<()> = match ext.as_str() {
-        "csv" => {
-            let content = omni_core::csv::serialize_delimited(rows, ',');
-            fs::write(&tmp, content).map_err(Into::into)
+    if matches!(ext.as_str(), "xls" | "xlsm") {
+        return Some(format!("Saving rewrites .{ext} as plain .xlsx"));
+    }
+    match container {
+        WorkbookContainer::Xlsx | WorkbookContainer::Delimited => {}
+        WorkbookContainer::Xls => {
+            return Some("Saving rewrites this legacy .xls workbook as plain .xlsx".into());
         }
-        "tsv" => {
-            let content = omni_core::csv::serialize_delimited(rows, '\t');
-            fs::write(&tmp, content).map_err(Into::into)
+        WorkbookContainer::Xlsb => {
+            return Some("Saving rewrites this .xlsb workbook as plain .xlsx".into());
         }
-        _ => (|| {
-            let mut book = rust_xlsxwriter::Workbook::new();
-            let ws = book.add_worksheet().set_name(sheet_name)?;
-            for (r, row) in rows.iter().enumerate() {
-                for (c, val) in row.iter().enumerate() {
-                    if let Ok(num) = val.parse::<f64>()
-                        && num.is_finite()
-                        && !val.trim().is_empty()
-                    {
-                        ws.write_number(r as u32, c as u16, num)?;
-                    } else {
-                        ws.write_string(r as u32, c as u16, val)?;
-                    }
-                }
-            }
-            book.save(&tmp)?;
-            Ok(())
-        })(),
+        WorkbookContainer::Ods => {
+            return Some("Saving rewrites this OpenDocument spreadsheet as plain .xlsx".into());
+        }
+    }
+    if has_formulas {
+        return Some("Saving would replace formulas with their last results".into());
+    }
+    None
+}
+
+/// Everything the atomic write needs, gathered before spawning.
+struct SaveSpec<'a> {
+    path: &'a Path,
+    sheet_name: &'a str,
+    cells: &'a [Vec<SaveCell>],
+    sheet_count: usize,
+    container: WorkbookContainer,
+    has_formulas: bool,
+    start: CellRef,
+}
+
+/// The full save: guard, type-faithful encoding, atomic rename. Free-standing
+/// so tests exercise it without GPUI.
+fn perform_save(
+    path: &Path,
+    loaded: &LoadedSheet,
+    edits: &omni_core::sheet_edit::SheetEdits,
+    sheet: u32,
+) -> Result<(), SaveFailure> {
+    let cells = save_cells_from(loaded, edits, sheet);
+    let spec = SaveSpec {
+        path,
+        sheet_name: loaded
+            .sheet_names
+            .get(sheet as usize)
+            .map(String::as_str)
+            .unwrap_or("Sheet1"),
+        cells: &cells,
+        sheet_count: loaded.sheet_names.len(),
+        container: loaded.container,
+        has_formulas: loaded.has_formulas,
+        start: loaded.start,
+    };
+    save_sheet_atomic(&spec)
+}
+
+/// Unique per-invocation temp name beside the target (pid + serial, like
+/// `omni_core::store::save_text`), created exclusive so double-activate saves
+/// can never interleave through a shared fixed name.
+fn save_temp_sibling(path: &Path) -> PathBuf {
+    static SAVE_TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
+    path.with_file_name(format!(
+        ".omni-sheet-{}-{}.tmp",
+        std::process::id(),
+        SAVE_TEMP_SERIAL.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn save_sheet_atomic(spec: &SaveSpec) -> Result<(), SaveFailure> {
+    if let Some(reason) = save_refusal(
+        spec.sheet_count,
+        spec.path,
+        spec.container,
+        spec.has_formulas,
+    ) {
+        return Err(SaveFailure::Refused(reason));
+    }
+    let ext = spec
+        .path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let tmp = save_temp_sibling(spec.path);
+    let write_res = match ext.as_str() {
+        "csv" | "tsv" => {
+            let rows: Vec<Vec<String>> = spec
+                .cells
+                .iter()
+                .map(|row| row.iter().map(|cell| cell.text.clone()).collect())
+                .collect();
+            let delimiter = if ext == "csv" { ',' } else { '\t' };
+            let content = omni_core::csv::serialize_delimited(&rows, delimiter);
+            write_temp_exclusive(&tmp, content.as_bytes()).map_err(SaveFailure::Io)
+        }
+        _ => write_xlsx_sheet(spec, &tmp).map_err(SaveFailure::Io),
     };
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    fs::rename(&tmp, path).map_err(|err| {
+    fs::rename(&tmp, spec.path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
-        err.into()
+        SaveFailure::Io(err.into())
     })
+}
+
+fn write_temp_exclusive(tmp: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)?;
+    out.write_all(bytes)?;
+    out.sync_all()?;
+    Ok(())
+}
+
+fn write_xlsx_sheet(spec: &SaveSpec, tmp: &Path) -> anyhow::Result<()> {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let ws = book.add_worksheet().set_name(spec.sheet_name)?;
+    for (r, row) in spec.cells.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            let row = spec.start.0 + r as u32;
+            let col = (spec.start.1 + c as u32) as u16;
+            match cell.action {
+                SaveAction::Skip => {}
+                SaveAction::Number(n) => {
+                    ws.write_number(row, col, n)?;
+                }
+                SaveAction::Bool(b) => {
+                    ws.write_boolean(row, col, b)?;
+                }
+                SaveAction::Serial(serial, num_format) => {
+                    ws.write_number_with_format(
+                        row,
+                        col,
+                        serial,
+                        &rust_xlsxwriter::Format::new().set_num_format(num_format),
+                    )?;
+                }
+                SaveAction::Text => {
+                    ws.write_string(row, col, &cell.text)?;
+                }
+            }
+        }
+    }
+    book.save(tmp)?;
+    Ok(())
 }
 
 impl SheetView {
@@ -1708,6 +2026,7 @@ mod tests {
                     .map(|t| SheetCell {
                         text: (*t).to_owned(),
                         numeric: false,
+                        kind: CellKind::Text,
                     })
                     .collect()
             })
@@ -1962,23 +2281,402 @@ mod tests {
         println!("oversized fixture written to /tmp/omni-sheet-too-large.xlsx");
     }
 
+    /// A hand-built single-sheet workbook matching a real load: used for
+    /// container-guard tests where a real fixture cannot be written from here
+    /// (no legacy .xls writer exists).
+    fn manual_loaded(container: WorkbookContainer) -> LoadedSheet {
+        LoadedSheet {
+            sheet_names: vec!["S".to_owned()],
+            start: (0, 0),
+            rows: 1,
+            cols: 1,
+            grid: vec![vec![SheetCell {
+                text: "x".to_owned(),
+                numeric: false,
+                kind: CellKind::Text,
+            }]],
+            used_cells: 1,
+            container,
+            has_formulas: false,
+        }
+    }
+
     #[::core::prelude::v1::test]
-    fn save_sheet_atomic_round_trips_xlsx_via_calamine() {
-        let dir = std::env::temp_dir().join(format!("omni-xlsx-save-{}", std::process::id()));
+    fn save_actions_follow_loaded_types_not_parse_attempts() {
+        // Loaded strings stay strings verbatim — no parse coercion.
+        assert_eq!(
+            save_action(CellKind::Text, "00123", "00123"),
+            SaveAction::Text
+        );
+        // A numeric cell re-parses the edited text.
+        assert_eq!(
+            save_action(CellKind::Number(123.0), "123", "00123"),
+            SaveAction::Number(123.0)
+        );
+        assert_eq!(
+            save_action(CellKind::Number(4.0), "4", "abc"),
+            SaveAction::Text
+        );
+        assert_eq!(
+            save_action(CellKind::Number(4.0), "4", "inf"),
+            SaveAction::Text
+        );
+        // Blank cells: typed numbers become numbers, text stays text.
+        assert_eq!(save_action(CellKind::Blank, "", "hello"), SaveAction::Text);
+        assert_eq!(
+            save_action(CellKind::Blank, "", "42"),
+            SaveAction::Number(42.0)
+        );
+        // Bools: TRUE/FALSE spellings persist as bools, anything else text.
+        assert_eq!(
+            save_action(CellKind::Bool(false), "FALSE", "TRUE"),
+            SaveAction::Bool(true)
+        );
+        assert_eq!(
+            save_action(CellKind::Bool(false), "FALSE", "maybe"),
+            SaveAction::Text
+        );
+        // Untouched datetimes keep their exact serial and display format;
+        // edited ones fall back to the numeric/text rules.
+        assert_eq!(
+            save_action(
+                CellKind::Serial(45000.0, DATE_NUM_FORMAT),
+                "2023-03-15",
+                "2023-03-15"
+            ),
+            SaveAction::Serial(45000.0, DATE_NUM_FORMAT)
+        );
+        assert_eq!(
+            save_action(
+                CellKind::Serial(45000.0, DATE_NUM_FORMAT),
+                "2023-03-15",
+                "2023"
+            ),
+            SaveAction::Number(2023.0)
+        );
+        // Empty stays empty.
+        assert_eq!(save_action(CellKind::Text, "x", ""), SaveAction::Skip);
+        assert_eq!(save_action(CellKind::Blank, "", ""), SaveAction::Skip);
+    }
+
+    #[::core::prelude::v1::test]
+    fn save_refusal_prioritizes_reasons() {
+        // An allowed plain single-sheet xlsx has no refusal.
+        assert_eq!(
+            save_refusal(1, Path::new("a.xlsx"), WorkbookContainer::Xlsx, false),
+            None
+        );
+        assert_eq!(
+            save_refusal(1, Path::new("a.csv"), WorkbookContainer::Delimited, false),
+            None
+        );
+        // Multi-sheet drops data — named first, ahead of everything else.
+        let sheets = save_refusal(3, Path::new("a.xlsx"), WorkbookContainer::Xlsx, false).unwrap();
+        assert!(sheets.contains("other 2 sheets"), "{sheets}");
+        let one = save_refusal(2, Path::new("a.xlsx"), WorkbookContainer::Xlsx, false).unwrap();
+        assert!(one.contains("other 1 sheet"), "{one}");
+        // Legacy containers: rewrite would mislabel the file.
+        let xlsm = save_refusal(1, Path::new("a.xlsm"), WorkbookContainer::Xlsx, false).unwrap();
+        assert!(xlsm.contains(".xlsm"), "{xlsm}");
+        let xls = save_refusal(1, Path::new("a.xls"), WorkbookContainer::Xlsx, false).unwrap();
+        assert!(xls.contains(".xls"), "{xls}");
+        let ods = save_refusal(1, Path::new("workbook"), WorkbookContainer::Ods, false).unwrap();
+        assert!(ods.contains("OpenDocument"), "{ods}");
+        let xlsb = save_refusal(1, Path::new("workbook"), WorkbookContainer::Xlsb, false).unwrap();
+        assert!(xlsb.contains(".xlsb"), "{xlsb}");
+        // Formulas replace with cached results — checked last.
+        let formulas = save_refusal(1, Path::new("a.xlsx"), WorkbookContainer::Xlsx, true).unwrap();
+        assert!(formulas.contains("formulas"), "{formulas}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn save_refuses_multi_sheet_and_leaves_the_file_byte_identical() {
+        let dir =
+            std::env::temp_dir().join(format!("omni-xlsx-refuse-multi-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let path = dir.join("edited.xlsx");
-        let rows = vec![
-            vec!["Item".into(), "Qty".into()],
-            vec!["Widget".into(), "42".into()],
-        ];
-        save_sheet_atomic(&path, "Data", &rows).expect("save xlsx");
+        let path = dir.join("book.xlsx");
+        write_fixture(&path, |book| {
+            let first = book.add_worksheet().set_name("Data").unwrap();
+            first.write(0, 0, "kept").unwrap();
+            let second = book.add_worksheet().set_name("Grid").unwrap();
+            second.write(0, 0, "also kept").unwrap();
+        });
+        let bytes_before = fs::read(&path).unwrap();
+        let outcome = load_workbook_sheet(&path, 0);
+        let (_, loaded) = outcome.result.expect("load");
+        assert_eq!(loaded.sheet_names.len(), 2);
 
-        let mut wb = calamine::open_workbook_auto(&path).expect("reopen saved xlsx");
+        let failure = perform_save(&path, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0)
+            .expect_err("multi-sheet save must be refused");
+        match failure {
+            SaveFailure::Refused(reason) => assert!(reason.contains("sheet"), "{reason}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes_before,
+            "a refused save must not touch the file"
+        );
+        assert!(
+            !dir.read_dir().unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp")),
+            "a refusal must not write even a temp file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn save_refuses_xlsm_xls_and_legacy_container_targets() {
+        let dir = std::env::temp_dir().join(format!("omni-xlsx-refuse-ext-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // A real single-sheet workbook under an .xlsm name: the extension
+        // guard fires before any bytes are read.
+        let xlsm = dir.join("book.xlsm");
+        write_fixture(&xlsm, |book| {
+            let sheet = book.add_worksheet().set_name("Data").unwrap();
+            sheet.write(0, 0, "cell").unwrap();
+        });
+        let xlsm_bytes = fs::read(&xlsm).unwrap();
+        let (_, loaded) = load_workbook_sheet(&xlsm, 0)
+            .result
+            .expect("xlsm loads via xlsx reader");
+        match perform_save(&xlsm, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0) {
+            Err(SaveFailure::Refused(reason)) => assert!(reason.contains(".xlsm"), "{reason}"),
+            other => panic!("expected .xlsm refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read(&xlsm).unwrap(), xlsm_bytes);
+
+        // .xls target with a parsed-container sheet: refused by extension.
+        let xls = dir.join("legacy.xls");
+        fs::write(&xls, b"legacy binary workbook").unwrap();
+        let xls_bytes = fs::read(&xls).unwrap();
+        let loaded = manual_loaded(WorkbookContainer::Xlsx);
+        match perform_save(&xls, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0) {
+            Err(SaveFailure::Refused(reason)) => assert!(reason.contains(".xls"), "{reason}"),
+            other => panic!("expected .xls refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read(&xls).unwrap(), xls_bytes);
+
+        // Extensionless targets whose parsed container is not xlsx-family:
+        // a rewrite would mislabel the content.
+        for (container, marker) in [
+            (WorkbookContainer::Xls, "legacy .xls"),
+            (WorkbookContainer::Xlsb, ".xlsb"),
+            (WorkbookContainer::Ods, "OpenDocument"),
+        ] {
+            let path = dir.join("containerless");
+            let loaded = manual_loaded(container);
+            match perform_save(&path, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0) {
+                Err(SaveFailure::Refused(reason)) => {
+                    assert!(reason.contains(marker), "{reason} must mention {marker}")
+                }
+                other => panic!("expected refusal for {marker}, got {other:?}"),
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn load_flags_formulas_and_save_refuses_to_replace_them() {
+        let dir = std::env::temp_dir().join(format!("omni-xlsx-formulas-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("formulas.xlsx");
+        write_fixture(&path, |book| {
+            let sheet = book.add_worksheet().set_name("Data").unwrap();
+            sheet.write(0, 0, "plain").unwrap();
+            sheet
+                .write_formula(1, 0, rust_xlsxwriter::Formula::new("1+1").set_result("2"))
+                .unwrap();
+        });
+        let bytes_before = fs::read(&path).unwrap();
+        let (_, loaded) = load_workbook_sheet(&path, 0).result.expect("load");
+        // calamine 0.29 formula access: the loader pins the verdict itself.
+        assert!(
+            loaded.has_formulas,
+            "single sheet with a formula must flag it"
+        );
+
+        match perform_save(&path, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0) {
+            Err(SaveFailure::Refused(reason)) => {
+                assert!(reason.contains("formulas"), "{reason}")
+            }
+            other => panic!("expected formula refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
+
+        // A formula-free single sheet scans clean and stays saveable.
+        let clean = dir.join("clean.xlsx");
+        write_fixture(&clean, |book| {
+            let sheet = book.add_worksheet().set_name("Data").unwrap();
+            sheet.write(0, 0, "plain").unwrap();
+        });
+        let (_, loaded) = load_workbook_sheet(&clean, 0).result.expect("load");
+        assert!(!loaded.has_formulas);
+        perform_save(
+            &clean,
+            &loaded,
+            &omni_core::sheet_edit::SheetEdits::new(),
+            0,
+        )
+        .expect("formula-free single sheet saves");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn round_trip_preserves_loaded_cell_types_verbatim() {
+        let dir = std::env::temp_dir().join(format!("omni-xlsx-types-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("types.xlsx");
+        write_fixture(&path, |book| {
+            let sheet = book.add_worksheet().set_name("Data").unwrap();
+            sheet.write_string(0, 0, "00123").unwrap();
+            sheet.write(0, 1, 4).unwrap();
+            // (0,2) stays empty inside the used range.
+            sheet.write_string(0, 3, "z").unwrap();
+            sheet.write_boolean(1, 0, true).unwrap();
+            let date_fmt = rust_xlsxwriter::Format::new().set_num_format("yyyy-mm-dd");
+            sheet
+                .write_number_with_format(2, 0, 45000.0, &date_fmt)
+                .unwrap();
+        });
+
+        let (_, loaded) = load_workbook_sheet(&path, 0).result.expect("load");
+        assert_eq!(loaded.container, WorkbookContainer::Xlsx);
+        assert!(!loaded.has_formulas);
+        perform_save(&path, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0)
+            .expect("single-sheet plain xlsx saves");
+
+        let mut wb = calamine::open_workbook_auto(&path).expect("reopen");
         let range = wb.worksheet_range("Data").expect("Data sheet");
-        assert_eq!(range.get((0, 0)).unwrap().to_string(), "Item");
-        assert_eq!(range.get((1, 0)).unwrap().to_string(), "Widget");
-        assert_eq!(range.get((1, 1)).unwrap().to_string(), "42");
+        assert_eq!(
+            range.get_value((0, 0)),
+            Some(&Data::String("00123".to_owned()))
+        );
+        assert!(matches!(range.get_value((0, 1)), Some(Data::Float(f)) if *f == 4.0));
+        // Empty stays empty.
+        assert!(matches!(range.get_value((0, 2)), None | Some(Data::Empty)));
+        assert_eq!(range.get_value((0, 3)), Some(&Data::String("z".to_owned())));
+        assert_eq!(range.get_value((1, 0)), Some(&Data::Bool(true)));
+        match range.get_value((2, 0)) {
+            Some(Data::DateTime(dt)) => assert!((dt.as_f64() - 45000.0).abs() < 1e-9),
+            other => panic!("date cell must survive as a date-formatted serial, got {other:?}"),
+        }
 
+        // Edited cells keep their loaded type: a string cell edited stays a
+        // string, a numeric cell edited to non-numeric text becomes text,
+        // and numeric edits stay numeric.
+        let (_, reloaded) = load_workbook_sheet(&path, 0).result.expect("reload");
+        let mut edits = omni_core::sheet_edit::SheetEdits::new();
+        assert!(edits.set_cell(0, 0, 0, "00123", "00124".to_owned()));
+        assert!(edits.set_cell(0, 0, 1, "4", "not-a-number".to_owned()));
+        perform_save(&path, &reloaded, &edits, 0).expect("edited save");
+
+        let mut wb = calamine::open_workbook_auto(&path).expect("reopen edited");
+        let range = wb.worksheet_range("Data").expect("Data sheet");
+        assert_eq!(
+            range.get_value((0, 0)),
+            Some(&Data::String("00124".to_owned()))
+        );
+        assert_eq!(
+            range.get_value((0, 1)),
+            Some(&Data::String("not-a-number".to_owned()))
+        );
+
+        // A cell that reached disk as text keeps text type: the loaded
+        // variant rules, so a numeric-looking edit into it never flips the
+        // column back silently.
+        let (_, reloaded) = load_workbook_sheet(&path, 0).result.expect("reload 2");
+        let mut edits = omni_core::sheet_edit::SheetEdits::new();
+        assert!(edits.set_cell(0, 0, 1, "not-a-number", "7.25".to_owned()));
+        perform_save(&path, &reloaded, &edits, 0).expect("text-cell numeric edit save");
+        let mut wb = calamine::open_workbook_auto(&path).expect("reopen text-cell");
+        let range = wb.worksheet_range("Data").expect("Data sheet");
+        assert_eq!(
+            range.get_value((0, 1)),
+            Some(&Data::String("7.25".to_owned()))
+        );
+
+        // A numeric cell edited to another number writes back as a number.
+        // The fixture's only cell sits at absolute (0,1) = relative (0,0).
+        let types2 = dir.join("types2.xlsx");
+        write_fixture(&types2, |book| {
+            let sheet = book.add_worksheet().set_name("Data").unwrap();
+            sheet.write(0, 1, 4).unwrap();
+        });
+        let (_, reloaded) = load_workbook_sheet(&types2, 0).result.expect("reload 3");
+        assert_eq!(reloaded.start, (0, 1));
+        let mut edits = omni_core::sheet_edit::SheetEdits::new();
+        assert!(edits.set_cell(0, 0, 0, "4", "9.5".to_owned()));
+        perform_save(&types2, &reloaded, &edits, 0).expect("numeric edit save");
+        let mut wb = calamine::open_workbook_auto(&types2).expect("reopen numeric");
+        let range = wb.worksheet_range("Data").expect("Data sheet");
+        match range.get_value((0, 1)) {
+            Some(Data::Float(f)) if *f == 9.5 => {}
+            other => panic!("numeric edit must write a number, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn unique_temp_sibling_beats_a_preempted_name() {
+        let dir = std::env::temp_dir().join(format!("omni-xlsx-tempt-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("raced.xlsx");
+        write_fixture(&path, |book| {
+            let sheet = book.add_worksheet().set_name("Data").unwrap();
+            sheet.write(0, 0, "v1").unwrap();
+        });
+        // Pre-create exactly the temp name the next save would mint: the
+        // save must advance past it, never truncate it, and still succeed.
+        let preempted = save_temp_sibling(&path);
+        fs::write(&preempted, b"sentinel-content").unwrap();
+
+        let (_, loaded) = load_workbook_sheet(&path, 0).result.expect("load");
+        perform_save(&path, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0)
+            .expect("save succeeds past a preempted temp name");
+
+        // rust_xlsxwriter output is deterministic, so an unchanged rewrite is
+        // byte-identical — verify the atomic rewrite by re-parsing instead.
+        let mut saved = calamine::open_workbook_auto(&path).expect("reparse saved target");
+        let range = saved.worksheet_range("Data").expect("Data sheet");
+        assert_eq!(range.get((0, 0)).map(|v| v.to_string()), Some("v1".into()));
+        assert_eq!(
+            fs::read(&preempted).unwrap(),
+            b"sentinel-content",
+            "the preempted file must stay untouched"
+        );
+        // No fixed-name temp litter survives the atomic rename.
+        assert!(!dir.read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".omni-tmp")
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn csv_saves_stay_text_and_apply_edits_verbatim() {
+        let dir = std::env::temp_dir().join(format!("omni-xlsx-csv-save-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("exports.csv");
+        fs::write(&path, "Name,Qty\nWidget,4\n").unwrap();
+        let (_, loaded) = load_workbook_sheet(&path, 0).result.expect("load");
+        assert_eq!(loaded.container, WorkbookContainer::Delimited);
+
+        let mut edits = omni_core::sheet_edit::SheetEdits::new();
+        assert!(edits.set_cell(0, 1, 1, "4", "00123".to_owned()));
+        perform_save(&path, &loaded, &edits, 0).expect("csv save");
+
+        let saved = fs::read_to_string(&path).unwrap();
+        // Delimited text is written verbatim — no numeric coercion.
+        assert_eq!(saved, "Name,Qty\nWidget,00123\n");
         let _ = fs::remove_dir_all(&dir);
     }
 }
