@@ -802,6 +802,7 @@ mod tests {
     fn glyph_formatting_matches_canonical_macos_symbols() {
         assert_eq!(format_key("cmd-/"), "⌘/");
         assert_eq!(format_key("ctrl-alt-shift-right"), "⌃⌥⇧→");
+        assert_eq!(format_key("cmd-alt-z"), "⌥⌘Z");
         assert_eq!(format_key("cmd-,"), "⌘,");
         assert_eq!(format_key("cmd-shift-="), "⇧⌘=");
         assert_eq!(format_key("shift-enter"), "⇧⏎");
@@ -809,6 +810,42 @@ mod tests {
         assert_eq!(format_key("escape"), "⎋");
         // Unparseable fragments pass through instead of vanishing.
         assert_eq!(format_key("bogus-key"), "bogus-key");
+    }
+
+    /// The Zen Mode row must show the true live binding: ⌥⌘Z per the
+    /// `GLOBAL_SHORTCUTS` default (product.md), not a Ctrl/Option mix-up —
+    /// and every Option-bearing row must keep the canonical ⌥⌘ order.
+    #[test]
+    fn cheatsheet_zen_row_renders_the_live_keymap_binding() {
+        let sheet = build_cheatsheet(&BTreeMap::new());
+        let zen = sheet
+            .iter()
+            .flat_map(|s| &s.entries)
+            .find(|e| e.action == "Zen Mode")
+            .expect("Zen Mode row in the cheatsheet");
+        assert_eq!(zen.shortcut, "⌥⌘Z");
+        // The hint cannot drift from the live keymap: the same default spec
+        // feeds both the cheatsheet row and the installed binding.
+        assert!(
+            GLOBAL_SHORTCUTS
+                .iter()
+                .any(|&(key, command, _)| command == Command::Zen && key == "cmd-alt-z"),
+            "Zen must stay bound to cmd-alt-z in the global table"
+        );
+        // Sample of other Option-bearing rows: ⌥ precedes ⌘ canonically.
+        let shortcuts = |action: &str| {
+            sheet
+                .iter()
+                .flat_map(|s| &s.entries)
+                .find(|e| e.action == action)
+                .expect(action)
+                .shortcut
+                .clone()
+        };
+        assert_eq!(shortcuts("Copy Path"), "⌥⌘C");
+        // Canonical macOS modifier order is ⌃⌥⇧⌘.
+        assert_eq!(shortcuts("Copy POSIX Path"), "⌥⇧⌘C");
+        assert_eq!(shortcuts("Toggle Inspector"), "⌥⌘B");
     }
 
     #[test]

@@ -1412,6 +1412,9 @@ impl Workspace {
             );
             return;
         }
+        // The log level applies live through the global logger; the file and
+        // stderr sinks only re-open at next launch.
+        omni_core::observability::set_level(settings.log_level);
         cx.set_global(Preferences(settings));
         cx.notify();
     }

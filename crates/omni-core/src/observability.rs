@@ -170,7 +170,7 @@ impl FileSink {
 }
 
 pub struct Logger {
-    config: LogConfig,
+    config: Mutex<LogConfig>,
     file: Mutex<Option<FileSink>>,
 }
 
@@ -185,24 +185,39 @@ impl Logger {
             None
         };
         Self {
-            config,
+            config: Mutex::new(config),
             file: Mutex::new(sink),
         }
     }
 
-    pub fn config(&self) -> &LogConfig {
-        &self.config
+    /// Snapshot of the current config (level included).
+    pub fn config(&self) -> LogConfig {
+        self.config
+            .lock()
+            .map(|config| config.clone())
+            .unwrap_or_default()
+    }
+
+    /// Change the live level filter; takes effect on the next event.
+    pub fn set_level(&self, level: LogLevel) {
+        if let Ok(mut config) = self.config.lock() {
+            config.level = level;
+        }
     }
 
     pub fn emit(&self, event: &LogEvent) {
-        if !self.config.level.allows(event.level) {
+        let Ok(config) = self.config.lock() else {
+            return;
+        };
+        if !config.level.allows(event.level) {
             return;
         }
         let line = format_jsonl(event);
-        if self.config.log_to_stderr {
+        if config.log_to_stderr {
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(stderr, "{line}");
         }
+        drop(config);
         if let Ok(mut guard) = self.file.lock()
             && let Some(sink) = guard.as_mut()
         {
@@ -216,6 +231,14 @@ static GLOBAL: OnceLock<Logger> = OnceLock::new();
 /// Initialize the process-wide logger once. Subsequent calls are no-ops.
 pub fn init(config: LogConfig) {
     let _ = GLOBAL.set(Logger::new(config));
+}
+
+/// Change the live level filter of the process-wide logger. No-op before
+/// [`init`] has run.
+pub fn set_level(level: LogLevel) {
+    if let Some(logger) = GLOBAL.get() {
+        logger.set_level(level);
+    }
 }
 
 pub fn log(
@@ -320,6 +343,36 @@ mod tests {
         assert!(backup_path.exists(), "rotated backup file should exist");
         let active_len = fs::metadata(&log_path).unwrap().len();
         assert!(active_len > 0 && active_len <= 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_level_changes_the_live_filter() {
+        let dir = std::env::temp_dir().join(format!("omni-obs-lvl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let log_path = dir.join("omni-pane.jsonl");
+
+        let logger = Logger::new(LogConfig {
+            level: LogLevel::Debug,
+            log_to_file: true,
+            log_to_stderr: false,
+            file_path: Some(log_path.clone()),
+            max_bytes: DEFAULT_MAX_LOG_BYTES,
+        });
+        logger.emit(&LogEvent::new(LogLevel::Debug, "t", "a", "first", None));
+        assert_eq!(logger.config().level, LogLevel::Debug);
+
+        logger.set_level(LogLevel::Warn);
+        assert_eq!(logger.config().level, LogLevel::Warn);
+        logger.emit(&LogEvent::new(LogLevel::Debug, "t", "b", "hidden", None));
+        logger.emit(&LogEvent::new(LogLevel::Info, "t", "c", "hidden too", None));
+        logger.emit(&LogEvent::new(LogLevel::Warn, "t", "d", "shown", None));
+
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("\"a\""));
+        assert!(!content.contains("hidden"));
+        assert!(content.contains("\"d\""));
 
         let _ = fs::remove_dir_all(&dir);
     }

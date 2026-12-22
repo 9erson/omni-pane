@@ -1,7 +1,7 @@
 // Targeted imports (replacing the crate-root glob).
 use std::{
-    cell::Cell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    AnyElement, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, MouseButton,
+    AnyElement, AppContext as _, Bounds, Context, DispatchPhase, Div, DragMoveEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, Stateful, Subscription,
     Task, Timer, Window, canvas, div, point, px,
 };
@@ -90,6 +90,16 @@ pub(super) struct DragUiState {
     auto_scroll: Option<(Id, Point<Pixels>)>,
     auto_scroll_task: Option<Task<()>>,
     settling_pane: Option<(Id, Instant)>,
+    // Tab-strip reveal: last-paint geometry per pane so an
+    // activated tab can be scrolled minimally into view. `tab_frames`
+    // mirrors ui.rs's per-tab paint-time bounds capture; `strip_paint_x`
+    // records the scroll offset at the same paint so tab bounds stay
+    // convertible into content coordinates.
+    strip_viewports: HashMap<Id, Rc<Cell<Bounds<Pixels>>>>,
+    strip_paint_x: HashMap<Id, Rc<Cell<Pixels>>>,
+    tab_frames: HashMap<Id, Rc<RefCell<Vec<(Id, Rc<Cell<Bounds<Pixels>>>)>>>>,
+    revealed_active: HashMap<Id, Id>,
+    reveal_scheduled: HashSet<Id>,
     _escape_sub: Option<Subscription>,
 }
 
@@ -104,6 +114,11 @@ impl Default for DragUiState {
             auto_scroll: None,
             auto_scroll_task: None,
             settling_pane: None,
+            strip_viewports: HashMap::new(),
+            strip_paint_x: HashMap::new(),
+            tab_frames: HashMap::new(),
+            revealed_active: HashMap::new(),
+            reveal_scheduled: HashSet::new(),
             _escape_sub: None,
         }
     }
@@ -554,6 +569,99 @@ impl Workspace {
             .entry(pane)
             .or_default()
             .clone()
+    }
+
+    /// The shared paint-capture cells for a pane's strip: viewport bounds and
+    /// the scroll offset at the same paint (written by ui.rs's probe canvas).
+    pub(super) fn strip_frame_cells(
+        &self,
+        pane: Id,
+        _cx: &Context<Self>,
+    ) -> (Rc<Cell<Bounds<Pixels>>>, Rc<Cell<Pixels>>) {
+        let mut state = self.drag_ui.borrow_mut();
+        let viewport = state.strip_viewports.entry(pane).or_default().clone();
+        let paint_x = state.strip_paint_x.entry(pane).or_default().clone();
+        (viewport, paint_x)
+    }
+
+    /// Publish this render's per-tab paint-capture cells (same Rc the
+    /// right-click targeting rule uses) for reveal computations.
+    pub(super) fn register_tab_frame(
+        &self,
+        pane: Id,
+        cells: Rc<RefCell<Vec<(Id, Rc<Cell<Bounds<Pixels>>>)>>>,
+    ) {
+        self.drag_ui.borrow_mut().tab_frames.insert(pane, cells);
+    }
+
+    /// Whether `tab` still needs a reveal pass in `pane`'s strip.
+    pub(super) fn reveal_pending(&self, pane: Id, tab: Id) -> bool {
+        self.drag_ui
+            .borrow()
+            .revealed_active
+            .get(&pane)
+            .is_none_or(|&seen| seen != tab)
+    }
+
+    pub(super) fn mark_revealed(&self, pane: Id, tab: Id) {
+        self.drag_ui.borrow_mut().revealed_active.insert(pane, tab);
+    }
+
+    pub(super) fn reveal_scheduled(&self, pane: Id) -> bool {
+        self.drag_ui.borrow().reveal_scheduled.contains(&pane)
+    }
+
+    pub(super) fn set_reveal_scheduled(&self, pane: Id, scheduled: bool) {
+        if scheduled {
+            self.drag_ui.borrow_mut().reveal_scheduled.insert(pane);
+        } else {
+            self.drag_ui.borrow_mut().reveal_scheduled.remove(&pane);
+        }
+    }
+
+    /// Scroll `pane`'s strip minimally so `tab` is fully visible, using the
+    /// last paint's geometry. Returns `false` when no geometry for the tab
+    /// exists yet (fresh tab: the caller retries after the next paint).
+    pub(super) fn apply_tab_reveal(&self, pane: Id, tab: Id, scroll: &ScrollHandle) -> bool {
+        let (tab_bounds, viewport, paint_x) = {
+            let state = self.drag_ui.borrow();
+            match (
+                state.tab_frames.get(&pane),
+                state.strip_viewports.get(&pane),
+                state.strip_paint_x.get(&pane),
+            ) {
+                (Some(frame), Some(viewport), Some(paint_x)) => {
+                    let frame = frame.borrow();
+                    (
+                        frame
+                            .iter()
+                            .find(|(id, _)| *id == tab)
+                            .map(|(_, cell)| cell.get()),
+                        viewport.get(),
+                        paint_x.get(),
+                    )
+                }
+                _ => return false,
+            }
+        };
+        let Some(tab_bounds) = tab_bounds else {
+            return false;
+        };
+        // Painted tab bounds are absolute; convert to strip content
+        // coordinates with the offset captured at the same paint
+        // (painted position = content position + offset).
+        let content_x = tab_bounds.origin.x - viewport.origin.x - paint_x;
+        let offset = scroll.offset();
+        if let Some(new_x) = omni_core::tab_reveal::minimal_reveal_offset(
+            content_x.into(),
+            tab_bounds.size.width.into(),
+            viewport.size.width.into(),
+            offset.x.into(),
+            scroll.max_offset().width.into(),
+        ) {
+            scroll.set_offset(point(px(new_x), offset.y));
+        }
+        true
     }
 
     pub(super) fn tab_gap_slot(
