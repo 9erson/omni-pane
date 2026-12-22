@@ -388,7 +388,7 @@ impl Workspace {
                                 x: point_x,
                                 y: event.position.y.to_f64(),
                             };
-                            present_tab_menu(this, &descriptor, point, w, cx);
+                            present_tab_menu(this, descriptor, point, w, cx);
                         }
                     }),
                 )
@@ -513,7 +513,7 @@ impl Workspace {
                     crate::pane_menu::build_pane_menu(active, &mut |command, _label| {
                         commands::resolved_shortcut(*command, w)
                     });
-                present_pane_header_menu(this, &descriptor, trigger, active_tab, w, cx);
+                present_pane_header_menu(this, descriptor, trigger, active_tab, w, cx);
             }
         });
         let new_tab_trigger_bounds: Rc<Cell<Bounds<Pixels>>> =
@@ -531,7 +531,7 @@ impl Workspace {
                 let descriptor = crate::pane_menu::build_new_tab_menu(&mut |command, _label| {
                     commands::resolved_shortcut(*command, w)
                 });
-                present_pane_header_menu(this, &descriptor, trigger, active_tab, w, cx);
+                present_pane_header_menu(this, descriptor, trigger, active_tab, w, cx);
             }
         });
         let strip = self.tab_strip_drop(
@@ -697,7 +697,7 @@ impl Workspace {
 /// activation-before-dispatch on the triggering pane.
 fn present_pane_header_menu(
     _this: &mut Workspace,
-    descriptor: &MenuDescriptor<crate::commands::Command>,
+    descriptor: MenuDescriptor<crate::commands::Command>,
     trigger: TriggerRect,
     active_tab: Id,
     w: &mut Window,
@@ -711,28 +711,26 @@ fn present_pane_header_menu(
         let Some(window_ns) = ns_view.window() else {
             return;
         };
-        let selected = crate::native_menu::show_native_menu(descriptor, trigger, &window_ns);
-        // Pane menus carry no submenus; only the top-level slot maps.
-        let command = match selected {
-            Some(crate::native_menu::MenuSelection::Item(ix)) => {
-                descriptor.items().nth(ix).map(|item| item.command)
-            }
-            _ => None,
-        };
-        let Some(command) = command else {
-            return;
-        };
-        // Forward asynchronously: Escape/outside-click dismissals are clean
-        // no-ops and the web page stays interactive underneath.
-        let weak = cx.weak_entity();
-        w.defer(cx, move |w, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                if crate::pane_menu::pane_menu_activates(&command) {
-                    this.activate(active_tab, w, cx);
+        // The popup tracks with no App borrow held (see
+        // `native_menu::present_deferred`); the selection forwards through
+        // the unified runner with the activation-before-dispatch rule, and
+        // dismissals stay clean no-ops with the web page interactive
+        // underneath.
+        crate::native_menu::present_deferred(
+            descriptor,
+            omni_core::pane_menu::PopupOrigin::Trigger(trigger),
+            window_ns,
+            w,
+            cx,
+            move |this, command, w, cx| {
+                if let Some(command) = command {
+                    if crate::pane_menu::pane_menu_activates(&command) {
+                        this.activate(active_tab, w, cx);
+                    }
+                    this.run(command, w, cx);
                 }
-                this.run(command, w, cx);
-            });
-        });
+            },
+        );
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -741,7 +739,7 @@ fn present_pane_header_menu(
         // dismissal, teardown).
         let size = w.viewport_size();
         this.pane_menu_popover = Some(crate::pane_popover::PaneMenuPopover::open(
-            descriptor,
+            &descriptor,
             trigger,
             (size.width.to_f64(), size.height.to_f64()),
             |command| command,
@@ -757,7 +755,7 @@ fn present_pane_header_menu(
 /// payload, so pane/tab selection stays untouched.
 fn present_tab_menu(
     _this: &mut Workspace,
-    descriptor: &MenuDescriptor<crate::commands::Command>,
+    descriptor: MenuDescriptor<crate::commands::Command>,
     point: omni_core::pane_menu::PointerPoint,
     w: &mut Window,
     cx: &mut Context<Workspace>,
@@ -770,33 +768,29 @@ fn present_tab_menu(
         let Some(window_ns) = ns_view.window() else {
             return;
         };
-        let selected = crate::native_menu::show_native_menu_at(
+        // The popup must track with no App borrow held (see
+        // `native_menu::present_deferred`): a pending PTY pump poll during
+        // the tracking loop aborts on `AsyncApp::update_entity` otherwise —
+        // the proven tab-menu crash. Dispatch never activates anything; the
+        // unified runner takes the selection, or nothing on dismissal.
+        crate::native_menu::present_deferred(
             descriptor,
             omni_core::pane_menu::PopupOrigin::Pointer(point),
-            &window_ns,
+            window_ns,
+            w,
+            cx,
+            move |this, command, w, cx| {
+                if let Some(command) = command {
+                    this.run(command, w, cx);
+                }
+            },
         );
-        // Tab menus carry no submenus; only the top-level slot maps.
-        let command = match selected {
-            Some(crate::native_menu::MenuSelection::Item(ix)) => {
-                descriptor.items().nth(ix).map(|item| item.command)
-            }
-            _ => None,
-        };
-        let Some(command) = command else {
-            return;
-        };
-        let weak = cx.weak_entity();
-        w.defer(cx, move |w, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                this.run(command, w, cx);
-            });
-        });
     }
     #[cfg(not(target_os = "macos"))]
     {
         let size = w.viewport_size();
         _this.pane_menu_popover = Some(crate::pane_popover::PaneMenuPopover::open_at(
-            descriptor,
+            &descriptor,
             omni_core::pane_menu::PopupOrigin::Pointer(point),
             (size.width.to_f64(), size.height.to_f64()),
             |command| command,

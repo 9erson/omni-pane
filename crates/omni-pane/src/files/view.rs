@@ -1702,49 +1702,36 @@ impl Files {
     ) {
         #[cfg(target_os = "macos")]
         {
-            // Present the popup from a spawned task that yields once: the
-            // nested AppKit tracking loop must never run while a GPUI update
-            // holds the App borrow (synchronous presentation or a defer both
-            // still sit inside the flush, and AppKit's menu-item validation
-            // re-enters GPUI's app-menu handler, aborting the process). A
-            // spawned task with a timer tick runs after the borrow is
-            // released — the same hygiene as the `+` creation menu — and the
-            // selection forwards through the unified action runner below.
-            let weak = cx.weak_entity();
+            // Present the popup from a spawned task that yields once and
+            // then tracks with NO App borrow held (see
+            // `native_menu::present_deferred`): the nested AppKit tracking
+            // loop services the main dispatch queue, so a pending foreground
+            // task — a live terminal's PTY pump — polls during it, and a
+            // borrow held across the loop aborts that poll's
+            // `AsyncApp::update_entity` (#337 class). Synchronous
+            // presentation or a defer both still sit inside the flush, and
+            // AppKit's menu-item validation re-enters GPUI's app-menu
+            // handler. The selection forwards through the unified action
+            // runner below, borrowing fresh after the popup returns.
+            let Some(window_ns) = crate::ui::native_window_view(w).and_then(|v| v.window()) else {
+                return;
+            };
             let p = p.to_owned();
-            cx.spawn_in(w, async move |weak, cx| {
-                gpui::Timer::after(std::time::Duration::from_millis(1)).await;
-                let _ = cx.update(|w, cx| {
-                    let Some(ns_view) = crate::ui::native_window_view(w) else {
-                        return;
-                    };
-                    let Some(window_ns) = ns_view.window() else {
-                        return;
-                    };
-                    let origin = omni_core::pane_menu::PopupOrigin::Pointer(
-                        omni_core::pane_menu::PointerPoint {
-                            x: at.x.to_f64(),
-                            y: at.y.to_f64(),
-                        },
-                    );
-                    let selected =
-                        crate::native_menu::show_native_menu_at(&descriptor, origin, &window_ns);
-                    let Some(action) = selected.and_then(|selection| match selection {
-                        crate::native_menu::MenuSelection::Item(ix) => {
-                            descriptor.items().nth(ix).map(|item| item.command)
-                        }
-                        crate::native_menu::MenuSelection::SubItem { parent, child } => descriptor
-                            .submenus()
-                            .nth(parent)
-                            .and_then(|sub| sub.items.get(child))
-                            .map(|item| item.command),
-                    }) else {
-                        return;
-                    };
-                    let _ = weak.update(cx, |this, cx| this.run_menu_action(action, &p, w, cx));
-                });
-            })
-            .detach();
+            crate::native_menu::present_deferred(
+                descriptor,
+                omni_core::pane_menu::PopupOrigin::Pointer(omni_core::pane_menu::PointerPoint {
+                    x: at.x.to_f64(),
+                    y: at.y.to_f64(),
+                }),
+                window_ns,
+                w,
+                cx,
+                move |this, action, w, cx| {
+                    if let Some(action) = action {
+                        this.run_menu_action(action, &p, w, cx);
+                    }
+                },
+            );
         }
         #[cfg(not(target_os = "macos"))]
         {

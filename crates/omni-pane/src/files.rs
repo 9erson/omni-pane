@@ -1544,43 +1544,29 @@ impl Files {
         let descriptor = build_creation_menu();
         #[cfg(target_os = "macos")]
         {
-            cx.spawn_in(w, async move |weak, cx| {
-                // Yield once so the highlighted `+` frame paints before the
-                // nested AppKit tracking loop blocks the main thread.
-                Timer::after(std::time::Duration::from_millis(1)).await;
-                let _ = cx.update(|window, cx| {
-                    let clear = |cx: &mut gpui::App| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.creation_menu.close();
-                            cx.notify();
-                        });
-                    };
-                    let Some(ns_view) = crate::ui::native_window_view(window) else {
-                        clear(cx);
-                        return;
-                    };
-                    let Some(window_ns) = ns_view.window() else {
-                        clear(cx);
-                        return;
-                    };
-                    let selected =
-                        crate::native_menu::show_native_menu(&descriptor, trigger, &window_ns);
-                    let action = selected.and_then(|selection| match selection {
-                        crate::native_menu::MenuSelection::Item(ix) => {
-                            descriptor.items().nth(ix).map(|item| item.command)
-                        }
-                        crate::native_menu::MenuSelection::SubItem { .. } => None,
-                    });
-                    let _ = weak.update(cx, |this, cx| {
-                        this.creation_menu.close();
-                        cx.notify();
-                        if let Some(action) = action {
-                            this.run_creation_action(action, window, cx);
-                        }
-                    });
-                });
-            })
-            .detach();
+            // Capture the window up front; the popup itself must track with
+            // NO App borrow held (see `native_menu::present_deferred`) — a
+            // pending PTY pump poll during the tracking loop aborts on
+            // `AsyncApp::update_entity` otherwise (#337 class).
+            let Some(window_ns) = crate::ui::native_window_view(w).and_then(|v| v.window()) else {
+                self.creation_menu.close();
+                cx.notify();
+                return;
+            };
+            crate::native_menu::present_deferred(
+                descriptor,
+                omni_core::pane_menu::PopupOrigin::Trigger(trigger),
+                window_ns,
+                w,
+                cx,
+                move |this, action, w, cx| {
+                    this.creation_menu.close();
+                    cx.notify();
+                    if let Some(action) = action {
+                        this.run_creation_action(action, w, cx);
+                    }
+                },
+            );
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1718,33 +1704,25 @@ impl Files {
         );
         #[cfg(target_os = "macos")]
         {
-            cx.spawn_in(w, async move |weak, cx| {
-                // Yield once so the nested AppKit tracking loop never starts
-                // re-entrantly inside the press dispatch (same as #274).
-                Timer::after(std::time::Duration::from_millis(1)).await;
-                let _ = cx.update(|window, cx| {
-                    let Some(ns_view) = crate::ui::native_window_view(window) else {
-                        return;
-                    };
-                    let Some(window_ns) = ns_view.window() else {
-                        return;
-                    };
-                    let selected =
-                        crate::native_menu::show_native_menu(&descriptor, trigger, &window_ns);
-                    let jump = selected.and_then(|selection| match selection {
-                        crate::native_menu::MenuSelection::Item(ix) => {
-                            descriptor.items().nth(ix).map(|item| item.command)
-                        }
-                        crate::native_menu::MenuSelection::SubItem { .. } => None,
-                    });
-                    let _ = weak.update(cx, |this, cx| {
-                        if let Some((arrow, offset)) = jump {
-                            this.jump_history(arrow, offset, cx);
-                        }
-                    });
-                });
-            })
-            .detach();
+            // Capture the window up front; the popup must track with NO App
+            // borrow held (see `native_menu::present_deferred`) — a pending
+            // PTY pump poll during the tracking loop aborts on
+            // `AsyncApp::update_entity` otherwise (#337 class).
+            let Some(window_ns) = crate::ui::native_window_view(w).and_then(|v| v.window()) else {
+                return;
+            };
+            crate::native_menu::present_deferred(
+                descriptor,
+                omni_core::pane_menu::PopupOrigin::Trigger(trigger),
+                window_ns,
+                w,
+                cx,
+                move |this, jump, _w, cx| {
+                    if let Some((arrow, offset)) = jump {
+                        this.jump_history(arrow, offset, cx);
+                    }
+                },
+            );
         }
         #[cfg(not(target_os = "macos"))]
         {
