@@ -1151,13 +1151,23 @@ impl Workspace {
                     cx.spawn(async move |weak, cx| {
                         let files = work.await;
                         let _ = weak.update(cx, |this, cx| {
-                            if let Some(Overlay::Palette { files: current, .. }) = &mut this.overlay
+                            if let Some(Overlay::Palette {
+                                palette,
+                                files: current,
+                                ..
+                            }) = &mut this.overlay
                             {
                                 // The walk merges in behind the recents
                                 // that already led since open.
                                 *current =
                                     crate::palette::files_candidates(this.state.recents(), &files);
-                                cx.notify();
+                                // The walked list only renders in Files mode;
+                                // repainting Commands mode would spend a full
+                                // debug-build draw (~20 ms) on pixels that
+                                // cannot change. The next keystroke repaints.
+                                if palette.mode == crate::palette::PaletteMode::Files {
+                                    cx.notify();
+                                }
                             }
                         });
                     })
