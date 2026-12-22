@@ -132,6 +132,20 @@ pub(super) fn duplicate(path: &Path) -> Result<PathBuf> {
     anyhow::bail!("No available copy name")
 }
 
+impl Operation {
+    /// Every path this operation reads or writes when executed: the
+    /// dispatch-time identity the sequencer (below) and undo pruning reason
+    /// over. A `Trash` names only the known source — the resulting
+    /// `~/.Trash` item is captured in the inverse and registered there.
+    pub(super) fn touched_paths(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Create(p, _) | Self::Trash(p) => vec![p.clone()],
+            Self::Copy(from, to) | Self::Move(from, to) => vec![from.clone(), to.clone()],
+            Self::Batch(steps) => steps.iter().flat_map(|s| s.touched_paths()).collect(),
+        }
+    }
+}
+
 /// One captured inverse step: the undo operation plus the (device, inode)
 /// identity of the item it restores, so undo refuses after an outside
 /// replacement.
@@ -147,7 +161,7 @@ pub(super) struct Undo(Vec<UndoStep>);
 impl Undo {
     /// Capture the inverse for a single forward operation from the identity
     /// of its produced inverse; `None` when the inverse left no item behind.
-    fn capture(inverse: Operation) -> Option<Undo> {
+    pub(super) fn capture(inverse: Operation) -> Option<Undo> {
         let m = inverse.source().symlink_metadata().ok()?;
         Some(Undo(vec![UndoStep(inverse, m.dev(), m.ino())]))
     }
@@ -168,6 +182,108 @@ impl Undo {
         }
         Ok(Operation::Batch(ops))
     }
+    /// Whether executing this entry would touch any of `paths`. The
+    /// (device, inode) guard cannot catch a path whose subject was restored
+    /// by a newer undo — moving an item away and back preserves its identity
+    /// — so an older entry naming the restored path is stale even though its
+    /// guard passes.
+    fn touches(&self, paths: &[PathBuf]) -> bool {
+        self.0
+            .iter()
+            .any(|UndoStep(op, _, _)| op.touched_paths().iter().any(|p| paths.contains(p)))
+    }
+}
+
+/// Drop every undo entry whose inverse would touch `touched` — the paths a
+/// just-executed undo restored. Without this, a later `undo.last()` dispatch
+/// (⌘Z in the Explorer, the row menu's Undo) can replay an entry whose
+/// forward operation the restore brought back to life: e.g. undoing a Trash
+/// re-arms the older `Create` entry, whose inverse is `Trash` of the same
+/// path, and one ⌘Z silently sends the restored item back to the Trash.
+pub(super) fn prune_superseded(entries: &mut Vec<(u64, Undo)>, touched: &[PathBuf]) {
+    entries.retain(|(_, undo)| !undo.touches(touched));
+}
+
+/// Process-wide operation sequencer: a monotonic sequence plus the paths a
+/// dispatched undo names. Mirrors the repo's generation-guard pattern
+/// (scan generations, git epochs): an operation task dispatched *before* an
+/// undo of the same paths must observe the undo and abort before touching
+/// the filesystem, so no re-fired or cross-surface execution can move a
+/// file after its undo ran.
+#[derive(Default)]
+pub(super) struct OpSequencer {
+    seq: u64,
+    undone: std::collections::HashMap<PathBuf, u64>,
+}
+
+impl OpSequencer {
+    /// Allocate a ticket for a newly dispatched operation task.
+    fn dispatch(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    /// Register `paths` as undone at a fresh sequence value; returns the
+    /// value the undo's own task ticket will exceed. Called when an undo
+    /// run is accepted, before its task spawns.
+    fn note_undo(&mut self, paths: &[PathBuf]) -> u64 {
+        self.seq += 1;
+        let seq = self.seq;
+        for p in paths {
+            self.undone.insert(p.clone(), seq);
+        }
+        seq
+    }
+
+    /// Whether `ticket`'s task may still execute: no undo of `paths` was
+    /// registered after the task was dispatched.
+    fn observe(&self, ticket: u64, paths: &[PathBuf]) -> bool {
+        !paths
+            .iter()
+            .any(|p| self.undone.get(p).is_some_and(|&seq| seq > ticket))
+    }
+
+    /// A task completed successfully: records superseded by its ticket are
+    /// obsolete (the newest execution at those paths is this one).
+    fn commit(&mut self, ticket: u64, paths: &[PathBuf]) {
+        self.undone
+            .retain(|p, &mut seq| !(seq <= ticket && paths.contains(p)));
+    }
+}
+
+static OP_SEQUENCER: std::sync::LazyLock<std::sync::Mutex<OpSequencer>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(OpSequencer::default()));
+
+/// Allocate a dispatch ticket from the process-wide sequencer.
+pub(super) fn sequencer_dispatch() -> u64 {
+    OP_SEQUENCER.lock().map(|mut s| s.dispatch()).unwrap_or(0)
+}
+
+/// Register an accepted undo run on the process-wide sequencer.
+pub(super) fn sequencer_note_undo(paths: &[PathBuf]) {
+    if let Ok(mut s) = OP_SEQUENCER.lock() {
+        s.note_undo(paths);
+    }
+}
+
+/// Run `f` (the filesystem work) under exclusive observation: the task with
+/// `ticket` aborts without calling `f` when an undo of `paths` was
+/// registered after its dispatch, and on success retires records its
+/// ticket supersedes. The sequencer lock is held across `f` so a
+/// concurrently registered undo can never interleave with the filesystem
+/// calls it guards.
+pub(super) fn sequencer_exclusive<R>(
+    ticket: u64,
+    paths: &[PathBuf],
+    f: impl FnOnce() -> R,
+) -> Result<R> {
+    let mut guard = OP_SEQUENCER.lock().map_err(|_| anyhow::anyhow!("Busy"))?;
+    if !guard.observe(ticket, paths) {
+        anyhow::bail!("Superseded by an undo");
+    }
+    let result = f();
+    guard.commit(ticket, paths);
+    Ok(result)
 }
 
 /// #333: outcome of a batch run — per-item atomic steps executed in order,
@@ -597,5 +713,115 @@ mod tests {
         let (_, body) = delete_confirmation(&nested).unwrap();
         assert_eq!(body, "Move “sub” to Trash?");
         assert!(delete_confirmation(&[]).is_none());
+    }
+
+    #[test]
+    fn touched_paths_cover_sources_and_destinations() {
+        assert_eq!(
+            Operation::Trash(PathBuf::from("/w/a.txt")).touched_paths(),
+            vec![PathBuf::from("/w/a.txt")]
+        );
+        assert_eq!(
+            Operation::Create(PathBuf::from("/w/n"), true).touched_paths(),
+            vec![PathBuf::from("/w/n")]
+        );
+        assert_eq!(
+            Operation::Move(PathBuf::from("/w/a"), PathBuf::from("/w/b")).touched_paths(),
+            vec![PathBuf::from("/w/a"), PathBuf::from("/w/b")]
+        );
+        let batch = Operation::Batch(vec![
+            Operation::Trash(PathBuf::from("/w/a")),
+            Operation::Move(PathBuf::from("/t/a"), PathBuf::from("/w/a")),
+        ]);
+        assert_eq!(
+            batch.touched_paths(),
+            vec![
+                PathBuf::from("/w/a"),
+                PathBuf::from("/t/a"),
+                PathBuf::from("/w/a")
+            ]
+        );
+    }
+
+    /// The observed data-loss scenario, purely: undoing a Trash restores the
+    /// item, which re-arms an older entry whose inverse is a Trash of the
+    /// same path; pruning after the restore must drop exactly that entry so
+    /// a later `undo.last()` dispatch (⌘Z, row-menu Undo) cannot re-trash.
+    #[test]
+    fn prune_superseded_drops_entries_touching_restored_paths() {
+        let orig = PathBuf::from("/w/beta.txt");
+        let trash = PathBuf::from("/Users/x/.Trash/beta.txt");
+        // Older entry: inverse of an earlier create — a Trash of the same path.
+        let mut entries = vec![(
+            1,
+            Undo::compound(vec![UndoStep(Operation::Trash(orig.clone()), 1, 1)]),
+        )];
+        // An unrelated entry must survive.
+        entries.push((
+            2,
+            Undo::compound(vec![UndoStep(
+                Operation::Move(PathBuf::from("/w/x"), PathBuf::from("/w/y")),
+                2,
+                2,
+            )]),
+        ));
+        // The just-executed undo of the trash: its steps touch the trash item
+        // and the restored original.
+        let touched = Operation::Batch(vec![Operation::Move(trash, orig.clone())]).touched_paths();
+        prune_superseded(&mut entries, &touched);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, 2, "only the unrelated entry survives");
+        // Pruning again with unrelated paths is a no-op.
+        prune_superseded(&mut entries, &[PathBuf::from("/w/other")]);
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn sequencer_supersedes_inflight_op_after_undo_without_touching_fs() -> Result<()> {
+        let dir = temp_tree("seq");
+        let orig = dir.join("a.txt");
+        // The process-wide sequencer, exactly as run() and an accepted undo
+        // use them: the op task dispatches first, the undo registers second.
+        let ticket = sequencer_dispatch();
+        sequencer_note_undo(&[orig.clone()]);
+        // The late task must abort before running its filesystem work.
+        let ran = std::cell::Cell::new(false);
+        let outcome = sequencer_exclusive(ticket, &[orig.clone()], || {
+            ran.set(true);
+            fs::write(&orig, b"re-trashed").unwrap();
+        });
+        assert!(outcome.is_err(), "pre-undo dispatch must be superseded");
+        assert!(!ran.get(), "superseded task must not touch the filesystem");
+        assert_eq!(fs::read_to_string(&orig)?, "a");
+        // An op dispatched after the undo proceeds.
+        let later = sequencer_dispatch();
+        sequencer_exclusive(later, &[orig.clone()], || {}).unwrap();
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sequencer_undo_task_is_not_superseded_by_its_own_note() {
+        let mut seq = OpSequencer::default();
+        let path = PathBuf::from("/w/a");
+        let note = seq.note_undo(&[path.clone()]);
+        let ticket = seq.dispatch();
+        assert!(ticket > note);
+        assert!(
+            seq.observe(ticket, &[path.clone()]),
+            "the undo run itself must execute"
+        );
+        // A second undo of the same paths supersedes the first task.
+        seq.note_undo(&[path.clone()]);
+        assert!(
+            !seq.observe(ticket, &[path.clone()]),
+            "later-registered undo wins exclusively"
+        );
+        // commit() retires records the completed ticket supersedes.
+        seq.commit(ticket, &[path]);
+        assert!(
+            seq.undone.values().all(|&s| s > ticket),
+            "only later records survive"
+        );
     }
 }
