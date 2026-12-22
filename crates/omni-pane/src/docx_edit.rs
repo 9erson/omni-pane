@@ -7,7 +7,8 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -120,6 +121,18 @@ pub fn build_document_xml(text: &str) -> String {
     xml
 }
 
+/// Unique temp path beside `path` for an atomic save: pid plus an invocation
+/// counter, mirroring `omni_core::store::save_text`, so overlapping saves
+/// never share (and truncate) one deterministic temp file.
+fn unique_temp_path(path: &Path, label: &str) -> PathBuf {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    path.with_extension(format!(
+        "{label}-{}-{}.omni-tmp",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 /// Rewrite `word/document.xml` inside `path` atomically while preserving every
 /// other entry in the `.docx` ZIP package.
 pub fn save_docx_atomic(path: &Path, text: &str) -> Result<()> {
@@ -127,9 +140,12 @@ pub fn save_docx_atomic(path: &Path, text: &str) -> Result<()> {
     let src_file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut src = ZipArchive::new(src_file).context("open source docx zip")?;
 
-    let tmp_path = path.with_extension("docx.omni-tmp");
+    let tmp_path = unique_temp_path(path, "docx");
     let write_res: Result<()> = (|| {
-        let out_file = File::create(&tmp_path)
+        let out_file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
             .with_context(|| format!("create temp file {}", tmp_path.display()))?;
         let mut writer = ZipWriter::new(out_file);
         let mut replaced = false;
@@ -169,6 +185,20 @@ pub fn save_docx_atomic(path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docx_temp_names_are_unique_per_invocation() {
+        let dir = std::env::temp_dir().join(format!("omni-docx-tmp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.docx");
+        // Per-invocation names never collide, so overlapping saves cannot
+        // truncate each other's temp file.
+        assert_ne!(
+            unique_temp_path(&path, "docx"),
+            unique_temp_path(&path, "docx")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn xml_escaping_and_paragraph_extraction_round_trip() {

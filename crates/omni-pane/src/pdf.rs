@@ -690,7 +690,10 @@ fn export_pages_in_worker(doc: &PdfDocument<'_>, jobs: &[ExportJob]) -> Result<u
         }
         let img = RgbaImage::from_raw(width, height, rgba)
             .ok_or_else(|| "Invalid raster buffer".to_owned())?;
-        img.save(&job.path)
+        // Exclusive create: a raced second export fails instead of
+        // overwriting the first run's PNG (the planned paths are only
+        // collision-checked at plan time, which is TOCTOU-racy).
+        omni_core::media_transforms::write_png_exclusive(img, &job.path)
             .map_err(|err| format!("Unable to write PNG: {err}"))?;
     }
     Ok(jobs.len())

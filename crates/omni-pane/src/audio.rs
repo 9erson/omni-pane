@@ -21,6 +21,7 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::{
     cell::Cell,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -701,14 +702,8 @@ impl AudioView {
         let snapshot = buf.clone();
         let work = cx.background_executor().spawn(async move {
             crate::file_watch::check_save_conflict(&path, expected)?;
-            let tmp = path.with_extension("wav.omni-tmp");
             let bytes = snapshot.encode_wav_pcm16();
-            fs::write(&tmp, bytes)
-                .and_then(|_| fs::rename(&tmp, &path))
-                .map_err(|err| {
-                    let _ = fs::remove_file(&tmp);
-                    format!("{err}")
-                })?;
+            save_via_unique_temp(&path, "wav", &bytes).map_err(|err| format!("{err}"))?;
             Ok::<_, String>((crate::file_watch::Stamp::read(&path), snapshot))
         });
         cx.spawn(async move |weak, cx| {
@@ -1697,9 +1692,59 @@ impl Render for AudioView {
     }
 }
 
+/// Unique temp path beside `path` for an atomic save: pid plus an invocation
+/// counter, mirroring `omni_core::store::save_text`, so overlapping saves
+/// never share (and truncate) one deterministic temp file.
+fn unique_temp_path(path: &Path, label: &str) -> PathBuf {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    path.with_extension(format!(
+        "{label}-{}-{}.omni-tmp",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Write `bytes` to `path` atomically: create a unique temp file exclusively
+/// (no-clobber), write, then rename over `path`. The temp is removed if any
+/// step fails.
+fn save_via_unique_temp(path: &Path, label: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = unique_temp_path(path, label);
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wav_save_temp_names_are_unique_and_leave_no_debris() {
+        let dir = std::env::temp_dir().join(format!("omni-audio-tmp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.wav");
+        // Per-invocation names never collide, so overlapping saves cannot
+        // truncate each other's temp file.
+        assert_ne!(
+            unique_temp_path(&path, "wav"),
+            unique_temp_path(&path, "wav")
+        );
+        save_via_unique_temp(&path, "wav", b"first").unwrap();
+        save_via_unique_temp(&path, "wav", b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        let leftovers = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1, "temp files must not outlive the save");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[::core::prelude::v1::test]
     fn seek_steps_clamp_to_known_duration() {
