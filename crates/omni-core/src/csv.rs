@@ -17,6 +17,7 @@ const NO_DELIMITER: char = '\u{0}';
 pub struct CsvTable {
     pub rows: Vec<Vec<String>>,
     pub delimiter: char,
+    pub layout: CsvLayout,
 }
 
 /// The parse outcome: a table, or the too-large verdict when the cell count
@@ -73,197 +74,198 @@ fn sniff(text: &str) -> char {
     }
 }
 
-/// Parse delimiter-separated text into a rectangular table under the cell
-/// cap. A leading UTF-8 BOM is stripped; CRLF, bare CR and LF all
-/// terminate records; a quoted field may contain delimiters and line
-/// breaks and a doubled quote unescapes to one quote character; rows are
-/// padded to the widest row with empty cells. An empty input yields zero
-/// rows.
-///
-/// The scanner runs on bytes and materializes each field by copying its
-/// source slices once, instead of decoding and pushing one `char` at a
-/// time. Delimiters, quotes and line breaks are all ASCII, so field
-/// boundaries in byte space are exactly the boundaries a `char` walk
-/// would find, and slicing between them is always valid UTF-8.
-pub fn parse(text: &str, max_cells: u64) -> CsvParse {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let delimiter = sniff(text);
-    let delim_byte = if delimiter == NO_DELIMITER {
-        None
-    } else {
-        Some(delimiter as u8)
-    };
-    let bytes = text.as_bytes();
+/// A record's fields are byte ranges in the original source, without the
+/// separator, BOM or record ending. Padding is display-only.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CsvLayout {
+    pub fields: Vec<Vec<std::ops::Range<usize>>>,
+    pub malformed: usize,
+    pub quoted: usize,
+    pub embedded_tabs: usize,
+    pub empty: usize,
+    pub endings: [usize; 3], // LF, CRLF, CR
+}
 
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut cells: u64 = 0;
-    // Field states: unquoted from start, unquoted continuing, inside
-    // quotes, and right after a quote inside quotes.
-    #[derive(PartialEq)]
-    enum St {
-        FieldStart,
-        Field,
-        Quoted,
-        QuoteInQuoted,
-    }
-    let mut st = St::FieldStart;
-    let mut counting_only = false;
-
-    // Copy `text[from..to]` into the field. Byte offsets only ever stop
-    // at ASCII special bytes or run to the end, and ASCII bytes are always
-    // char boundaries, so the slice is a valid `str` slice. Skipped while
-    // counting only, mirroring the original guarded per-char push.
-    let push_slice = |field: &mut String, counting_only: bool, from: usize, to: usize| {
-        if !counting_only && from < to {
-            field.push_str(&text[from..to]);
-        }
-    };
-
-    let flush_delim =
-        |counting_only: bool, row: &mut Vec<String>, field: &mut String, cells: &mut u64| {
-            if !counting_only {
-                row.push(std::mem::take(field));
+impl CsvLayout {
+    /// Preserve each untouched field's original spelling. Extend a short row
+    /// only as far as an edit requires, never to the padded grid width.
+    pub fn record<'a>(
+        &self,
+        source: &str,
+        row: usize,
+        delimiter: char,
+        width: usize,
+        value: impl Fn(usize) -> (&'a str, &'a str),
+    ) -> String {
+        let fields = &self.fields[row];
+        let end = (fields.len()..width)
+            .rev()
+            .find(|&c| !value(c).1.is_empty())
+            .map_or(fields.len(), |c| c + 1);
+        let mut out = String::new();
+        for c in 0..end {
+            if c != 0 {
+                out.push(delimiter);
             }
-            *cells += 1;
-        };
-    let flush_break = |counting_only: bool,
-                       rows: &mut Vec<Vec<String>>,
-                       row: &mut Vec<String>,
-                       field: &mut String,
-                       cells: &mut u64| {
-        if !counting_only {
-            row.push(std::mem::take(field));
-            rows.push(std::mem::take(row));
+            let (before, after) = value(c);
+            let raw = fields.get(c).map_or("", |span| &source[span.clone()]);
+            if before == after {
+                out.push_str(raw);
+            } else {
+                // Quote other sniff candidates too, so an edit cannot change
+                // the detected dialect when the file is reopened.
+                write_field(
+                    &mut out,
+                    after,
+                    delimiter,
+                    raw.starts_with('"')
+                        || after.contains(CANDIDATES)
+                        || after.starts_with('\u{feff}')
+                        || (end == 1 && after.is_empty()),
+                );
+            }
         }
-        *cells += 1;
-    };
+        out
+    }
 
-    let mut index = 0usize;
-    let mut run_start = 0usize;
-    while index < bytes.len() {
-        let b = bytes[index];
-        match st {
-            St::FieldStart | St::Field => {
-                if b == b'"' && st == St::FieldStart {
-                    st = St::Quoted;
-                    run_start = index + 1;
-                    index += 1;
-                } else if Some(b) == delim_byte {
-                    push_slice(&mut field, counting_only, run_start, index);
-                    flush_delim(counting_only, &mut row, &mut field, &mut cells);
-                    st = St::FieldStart;
-                    index += 1;
-                    run_start = index;
-                } else if b == b'\n' || b == b'\r' {
-                    push_slice(&mut field, counting_only, run_start, index);
-                    // CRLF is one break: swallow the LF after a bare CR.
-                    if b == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
-                        index += 1;
-                    }
-                    flush_break(counting_only, &mut rows, &mut row, &mut field, &mut cells);
-                    st = St::FieldStart;
-                    index += 1;
-                    run_start = index;
-                } else {
-                    // Ordinary byte: consume the whole plain run in one
-                    // tight inner loop; runs stop only at delimiters and
-                    // record breaks (a quote is ordinary content once a
-                    // field is open).
-                    index += 1;
-                    st = St::Field;
-                    while index < bytes.len() {
-                        let b = bytes[index];
-                        if b == b'\n' || b == b'\r' || Some(b) == delim_byte {
+    pub fn serialize<'a>(
+        &self,
+        source: &str,
+        delimiter: char,
+        width: usize,
+        value: impl Fn(usize, usize) -> (&'a str, &'a str),
+    ) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut from = 0;
+        for (r, fields) in self.fields.iter().enumerate() {
+            out.push_str(&source[from..fields[0].start]);
+            out.push_str(&self.record(source, r, delimiter, width, |c| value(r, c)));
+            from = fields.last().unwrap().end;
+        }
+        out.push_str(&source[from..]);
+        out
+    }
+}
+
+pub fn parse(text: &str, max_cells: u64) -> CsvParse {
+    parse_with_delimiter(text, max_cells, None)
+}
+
+/// Explicit delimiter is also used for clipboard TSV, where embedded
+/// commas and semicolons have no bearing on the format.
+pub fn parse_with_delimiter(text: &str, max_cells: u64, delimiter: Option<char>) -> CsvParse {
+    let bytes = text.as_bytes();
+    let mut pos = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let delimiter = delimiter
+        .filter(|d| CANDIDATES.contains(d))
+        .unwrap_or_else(|| sniff(&text[pos..]));
+    let mut rows = Vec::new();
+    let mut layout = CsvLayout::default();
+    let mut count = 0u64;
+    let mut widest = 0;
+    while pos < bytes.len() {
+        let mut row = Vec::new();
+        let mut fields = Vec::new();
+        let mut malformed = false;
+        loop {
+            let start = pos;
+            let quoted = bytes.get(pos) == Some(&b'"');
+            let mut end = start;
+            if quoted {
+                layout.quoted += 1;
+                pos += 1;
+                loop {
+                    match bytes.get(pos) {
+                        Some(b'"') if bytes.get(pos + 1) == Some(&b'"') => pos += 2,
+                        Some(b'"') => {
+                            end = pos;
+                            pos += 1;
                             break;
                         }
-                        index += 1;
+                        Some(_) => pos += 1,
+                        None => {
+                            end = pos;
+                            malformed = true;
+                            break;
+                        }
                     }
                 }
             }
-            St::Quoted => {
-                if b == b'"' {
-                    push_slice(&mut field, counting_only, run_start, index);
-                    st = St::QuoteInQuoted;
-                    index += 1;
-                    run_start = index;
-                } else {
-                    // Ordinary byte inside quotes: run to the closing
-                    // quote; delimiters and breaks are content here.
-                    index += 1;
-                    while index < bytes.len() && bytes[index] != b'"' {
-                        index += 1;
-                    }
-                }
+            let tail = pos;
+            while pos < bytes.len()
+                && !matches!(bytes[pos], b'\n' | b'\r')
+                && (delimiter == NO_DELIMITER || bytes[pos] != delimiter as u8)
+            {
+                pos += 1;
             }
-            St::QuoteInQuoted => {
-                if b == b'"' {
-                    // A doubled quote unescapes to one quote character.
-                    push_slice(&mut field, counting_only, run_start, index);
-                    if !counting_only {
-                        field.push('"');
-                    }
-                    st = St::Quoted;
-                    index += 1;
-                    run_start = index;
-                } else if Some(b) == delim_byte {
-                    push_slice(&mut field, counting_only, run_start, index);
-                    flush_delim(counting_only, &mut row, &mut field, &mut cells);
-                    st = St::FieldStart;
-                    index += 1;
-                    run_start = index;
-                } else if b == b'\n' || b == b'\r' {
-                    push_slice(&mut field, counting_only, run_start, index);
-                    // CRLF is one break: swallow the LF after a bare CR.
-                    if b == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
-                        index += 1;
-                    }
-                    flush_break(counting_only, &mut rows, &mut row, &mut field, &mut cells);
-                    st = St::FieldStart;
-                    index += 1;
-                    run_start = index;
+            count += 1;
+            if count <= max_cells {
+                let value = if quoted {
+                    malformed |= tail != pos;
+                    let mut s = text[start + 1..end].replace("\"\"", "\"");
+                    s.push_str(&text[tail..pos]);
+                    s
                 } else {
-                    // Content after the closing quote joins the field.
-                    index += 1;
-                    st = St::Field;
+                    text[start..pos].to_owned()
+                };
+                layout.empty += usize::from(value.is_empty());
+                layout.embedded_tabs += value.matches('\t').count();
+                fields.push(start..pos);
+                row.push(value);
+            }
+            match bytes.get(pos) {
+                Some(b'\r') if bytes.get(pos + 1) == Some(&b'\n') => {
+                    layout.endings[1] += 1;
+                    pos += 2;
+                    break;
                 }
+                Some(b'\r') => {
+                    layout.endings[2] += 1;
+                    pos += 1;
+                    break;
+                }
+                Some(b'\n') => {
+                    layout.endings[0] += 1;
+                    pos += 1;
+                    break;
+                }
+                None => break,
+                _ => pos += 1,
             }
         }
-        if cells > max_cells && !counting_only {
-            // Past the cap: keep walking to report the exact total (the
-            // workbook path reports the true count too), but stop
-            // materializing strings.
-            counting_only = true;
-            rows.clear();
-            row.clear();
-            field.clear();
+        if count <= max_cells {
+            widest = widest.max(row.len());
+            rows.push(row);
+            layout.fields.push(fields);
+            layout.malformed += usize::from(malformed);
         }
     }
-    // Tail: whatever plain characters the last run still holds.
-    push_slice(&mut field, counting_only, run_start, bytes.len());
-    // The final field/record when the text does not end with a break; an
-    // empty trailing field still closes the last row.
-    if st != St::FieldStart || !field.is_empty() || !row.is_empty() {
-        row.push(std::mem::take(&mut field));
-        cells += 1;
-        rows.push(row);
-    }
+    let cells = count.max((rows.len() as u64).saturating_mul(widest as u64));
     if cells > max_cells {
         return CsvParse::TooLarge { cells };
     }
-    let widest = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    for r in &mut rows {
-        r.resize(widest, String::new());
+    for row in &mut rows {
+        row.resize(widest, String::new());
     }
     CsvParse::Table(CsvTable {
         rows,
+        layout,
         delimiter: if delimiter == NO_DELIMITER {
             ','
         } else {
             delimiter
         },
     })
+}
+
+fn write_field(out: &mut String, cell: &str, delimiter: char, quote: bool) {
+    if quote || cell.contains([delimiter, '"', '\n', '\r']) {
+        out.push('"');
+        out.push_str(&cell.replace('"', "\"\""));
+        out.push('"');
+    } else {
+        out.push_str(cell);
+    }
 }
 
 /// Serialize a 2D sheet of strings as RFC 4180 delimited text (comma, semicolon, or tab).
@@ -277,22 +279,11 @@ pub fn serialize_delimited(rows: &[Vec<String>], delimiter: char) -> String {
             if c_idx > 0 {
                 out.push(delimiter);
             }
-            let needs_quotes = cell.contains(delimiter)
-                || cell.contains('"')
-                || cell.contains('\n')
-                || cell.contains('\r');
-            if needs_quotes {
-                out.push('"');
-                for ch in cell.chars() {
-                    if ch == '"' {
-                        out.push('"');
-                    }
-                    out.push(ch);
-                }
-                out.push('"');
-            } else {
-                out.push_str(cell);
-            }
+            // A single empty cell must survive clipboard consumers that strip
+            // the final line ending. Keep a literal BOM inside the first field.
+            let quote = (row.len() == 1 && cell.is_empty())
+                || (r_idx == 0 && c_idx == 0 && cell.starts_with('\u{feff}'));
+            write_field(&mut out, cell, delimiter, quote);
         }
     }
     if !rows.is_empty() {
@@ -416,5 +407,59 @@ mod tests {
     fn empty_input_yields_zero_rows() {
         let t = table("");
         assert!(t.rows.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fidelity_tests {
+    use super::*;
+    #[test]
+    fn preserves_source_quoting_and_mixed_endings_until_edited() {
+        let source = "\u{feff}\"id\";name;x\r\n00123;\"some\ntext\"\nlast";
+        let CsvParse::Table(t) = parse(source, 9) else {
+            panic!()
+        };
+        let save = |changes: bool| {
+            t.layout.serialize(source, t.delimiter, 3, |r, c| {
+                let before = &t.rows[r][c][..];
+                (
+                    before,
+                    match (changes, r, c) {
+                        (true, 1, 1) => "new;\"value\"",
+                        (true, 2, 2) => "end",
+                        _ => before,
+                    },
+                )
+            })
+        };
+        assert_eq!(save(false), source);
+        assert_eq!(
+            save(true),
+            "\u{feff}\"id\";name;x\r\n00123;\"new;\"\"value\"\"\"\nlast;;end"
+        );
+        assert_eq!(t.layout.endings, [1, 1, 0]);
+        assert_eq!(t.layout.malformed, 0);
+    }
+
+    #[test]
+    fn caps_padded_area_and_flags_malformed_records() {
+        assert_eq!(parse("a,b,c\nx\ny", 6), CsvParse::TooLarge { cells: 9 });
+        let CsvParse::Table(t) = parse_with_delimiter("x,y,z\t\"oops", 2, Some('\t')) else {
+            panic!()
+        };
+        assert_eq!(t.layout.malformed, 1);
+        assert_eq!(t.rows[0], ["x,y,z", "oops"]);
+    }
+
+    #[test]
+    fn clipboard_keeps_last_empty_record_and_literal_bom() {
+        let rows = vec![vec!["\u{feff}literal".to_owned()], vec![String::new()]];
+        let encoded = serialize_delimited(&rows, '\t');
+        let CsvParse::Table(table) =
+            parse_with_delimiter(encoded.trim_end_matches('\n'), 2, Some('\t'))
+        else {
+            panic!()
+        };
+        assert_eq!(table.rows, rows);
     }
 }

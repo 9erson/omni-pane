@@ -16,30 +16,19 @@ struct UndoEntry {
     sheet: usize,
     coord: CellCoord,
     previous: String,
+    revision: u64,
 }
 
 /// Editable overlays stored on top of an immutable baseline sheet snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SheetEdits {
     baselines: BTreeMap<(usize, CellCoord), String>,
     overrides: BTreeMap<(usize, CellCoord), String>,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
-    /// Signed edit distance from the last saved state (`Some(0)` = clean,
-    /// `None` = diverged after editing behind a saved state).
-    dirty_steps: Option<isize>,
-}
-
-impl Default for SheetEdits {
-    fn default() -> Self {
-        Self {
-            baselines: BTreeMap::new(),
-            overrides: BTreeMap::new(),
-            undo: Vec::new(),
-            redo: Vec::new(),
-            dirty_steps: Some(0),
-        }
-    }
+    revision: u64,
+    saved: u64,
+    next_revision: u64,
 }
 
 impl SheetEdits {
@@ -48,11 +37,38 @@ impl SheetEdits {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty_steps != Some(0)
+        self.revision != self.saved
     }
 
     pub fn clear_dirty(&mut self) {
-        self.dirty_steps = Some(0);
+        self.saved = self.revision;
+    }
+
+    fn advance_revision(&mut self) {
+        self.next_revision += 1;
+        self.revision = self.next_revision;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// A background write saves exactly one node in the undo history.
+    /// Undoing back to that node is clean even if typing continued during I/O.
+    pub fn mark_saved(&mut self, revision: u64) -> bool {
+        self.saved = revision;
+        !self.is_dirty()
+    }
+
+    /// Background jobs need the current values, not a copy of the undo history.
+    pub fn snapshot(&self) -> Self {
+        Self {
+            overrides: self.overrides.clone(),
+            revision: self.revision,
+            saved: self.saved,
+            next_revision: self.next_revision,
+            ..Self::default()
+        }
     }
 
     pub fn reset(&mut self) {
@@ -60,7 +76,8 @@ impl SheetEdits {
         self.overrides.clear();
         self.undo.clear();
         self.redo.clear();
-        self.dirty_steps = Some(0);
+        self.advance_revision();
+        self.clear_dirty();
     }
 
     /// Look up the effective cell value: edited override if present, otherwise `baseline`.
@@ -99,6 +116,7 @@ impl SheetEdits {
             sheet,
             coord,
             previous: current,
+            revision: self.revision,
         });
         self.redo.clear();
         if new_value == baseline {
@@ -106,7 +124,7 @@ impl SheetEdits {
         } else {
             self.overrides.insert(key, new_value);
         }
-        self.dirty_steps = self.dirty_steps.filter(|&n| n >= 0).map(|n| n + 1);
+        self.advance_revision();
         true
     }
 
@@ -146,8 +164,9 @@ impl SheetEdits {
             sheet: entry.sheet,
             coord: entry.coord,
             previous: current,
+            revision: self.revision,
         });
-        self.dirty_steps = self.dirty_steps.map(|n| n - 1);
+        self.revision = entry.revision;
         Some((entry.sheet, entry.coord, entry.previous))
     }
 
@@ -160,14 +179,43 @@ impl SheetEdits {
             sheet: entry.sheet,
             coord: entry.coord,
             previous: current,
+            revision: self.revision,
         });
-        self.dirty_steps = self.dirty_steps.map(|n| n + 1);
+        self.revision = entry.revision;
         Some((entry.sheet, entry.coord, entry.previous))
     }
 
     pub fn override_count(&self) -> usize {
         self.overrides.len()
     }
+}
+
+/// Visual rows refer back to immutable source indices. Sorting is stable
+/// and lexical, preserving identifiers and the optional first header row.
+pub fn visible_order<'a>(
+    rows: usize,
+    cols: usize,
+    header: bool,
+    filter: &str,
+    sort: Option<(usize, bool)>,
+    value: impl Fn(usize, usize) -> &'a str,
+) -> Vec<usize> {
+    let needle = filter.to_lowercase();
+    let mut order: Vec<_> = (0..rows)
+        .filter(|&r| {
+            (header && r == 0)
+                || needle.is_empty()
+                || (0..cols).any(|c| value(r, c).to_lowercase().contains(&needle))
+        })
+        .collect();
+    if let Some((c, desc)) = sort.filter(|(c, _)| *c < cols) {
+        let first = usize::from(header && rows != 0);
+        order[first..].sort_by(|&a, &b| {
+            let result = value(a, c).cmp(value(b, c));
+            if desc { result.reverse() } else { result }
+        });
+    }
+    order
 }
 
 #[cfg(test)]
@@ -266,5 +314,39 @@ mod tests {
         assert!(edits.is_dirty());
         assert!(edits.undo().is_some());
         assert!(edits.is_dirty());
+    }
+
+    #[test]
+    fn save_completion_during_edit_never_cleans_a_different_revision() {
+        let mut edits = SheetEdits::new();
+        edits.set_cell(0, 0, 0, "a", "b".into());
+        let saved = edits.snapshot();
+        edits.set_cell(0, 0, 0, "a", "c".into());
+        assert!(!edits.mark_saved(saved.revision()));
+        assert_eq!(saved.cell_value(0, 0, 0, "a"), "b");
+        edits.undo();
+        assert!(!edits.is_dirty());
+        edits.undo();
+        edits.set_cell(0, 0, 0, "a", "other".into());
+        assert!(edits.is_dirty());
+    }
+
+    #[test]
+    fn order_is_view_only_stable_and_header_aware() {
+        let cells = [
+            ["ID", "Name"],
+            ["02", "bank"],
+            ["01", "Bank"],
+            ["00", "else"],
+            ["01", "bank"],
+        ];
+        assert_eq!(
+            visible_order(5, 2, true, "BANK", Some((0, false)), |r, c| cells[r][c]),
+            [0, 2, 4, 1]
+        );
+        assert_eq!(
+            visible_order(5, 2, false, "missing", None, |r, c| cells[r][c]),
+            Vec::<usize>::new()
+        );
     }
 }

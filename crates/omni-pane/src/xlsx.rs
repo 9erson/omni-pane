@@ -12,8 +12,10 @@ use gpui_component::{
     button::Button,
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
 };
+use omni_core::sheet_edit::SheetEdits;
 use omni_core::{MediaState, Resource, viewer::spreadsheet_format_from_extension};
 use std::{
+    collections::BTreeMap,
     fs,
     ops::Range,
     path::{Path, PathBuf},
@@ -45,15 +47,8 @@ fn shared_stamp(stamp: FileStamp) -> crate::file_watch::Stamp {
 /// Absolute sheet cell coordinates, `(row, col)`, zero-based.
 type CellRef = (u32, u32);
 
-/// Number formats synthesized on save for untouched datetime cells: the
-/// Excel serial value is preserved exactly and the format mirrors what the
-/// viewer rendered, so the cell reads back the same on disk and in-app.
-const DATE_NUM_FORMAT: &str = "yyyy-mm-dd";
-const DATETIME_NUM_FORMAT: &str = "yyyy-mm-dd hh:mm:ss";
-const DURATION_NUM_FORMAT: &str = "[h]:mm:ss";
-
-/// The loaded cell's original type from calamine, so saves can write back the
-/// same kind instead of re-guessing from a parse attempt.
+/// Type of the cached value. Dates export as displayed text so the target
+/// workbook does not silently reinterpret a serial under another epoch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CellKind {
     Blank,
@@ -62,8 +57,8 @@ enum CellKind {
     /// Loaded string: saved verbatim, never re-parsed ("00123" survives).
     Text,
     Bool(bool),
-    /// Excel serial plus the display num format matching the rendered text.
-    Serial(f64, &'static str),
+    DateTime,
+    Duration,
     /// Loaded error cell: saved as its rendered text.
     Error,
 }
@@ -73,7 +68,7 @@ enum CellKind {
 pub(crate) struct SheetCell {
     pub text: String,
     pub numeric: bool,
-    pub kind: CellKind,
+    kind: CellKind,
 }
 
 impl SheetCell {
@@ -97,6 +92,28 @@ enum WorkbookContainer {
     Delimited,
 }
 
+#[derive(Debug)]
+struct Delimited {
+    source: Arc<str>,
+    delimiter: char,
+    layout: omni_core::csv::CsvLayout,
+    ragged: usize,
+}
+
+#[derive(Debug, Default)]
+struct Inventory {
+    formulas: BTreeMap<CellRef, String>,
+    hidden: Vec<String>,
+    names: Vec<String>,
+    merges: Option<Vec<calamine::Dimensions>>,
+    macros: String,
+    links: Option<usize>,
+}
+
+fn address((row, col): CellRef) -> String {
+    format!("{}{}", column_label(col), row + 1)
+}
+
 /// Parsed workbook state for the active sheet, held per open tab until the next
 /// parse replaces it.
 #[derive(Debug)]
@@ -112,13 +129,40 @@ pub(crate) struct LoadedSheet {
     pub used_cells: u64,
     /// Container the workbook was parsed from, recorded so saves can refuse
     /// rewrites they cannot perform losslessly.
-    pub container: WorkbookContainer,
-    /// True when the (single-sheet) workbook holds formulas: a rewrite would
-    /// replace them with their cached results.
+    container: WorkbookContainer,
+    /// The active sheet has formulas, or the formula scan failed.
     pub has_formulas: bool,
+    inventory: Inventory,
+    delimited: Option<Delimited>,
 }
 
 impl LoadedSheet {
+    fn value<'a>(&'a self, edits: &'a SheetEdits, index: u32, r: usize, c: usize) -> &'a str {
+        edits.cell_value(index as usize, r, c, &self.grid[r][c].text)
+    }
+
+    fn formula(&self, r: usize, c: usize) -> Option<&str> {
+        self.inventory
+            .formulas
+            .get(&(self.start.0 + r as u32, self.start.1 + c as u32))
+            .map(String::as_str)
+    }
+
+    fn refusal(&self, path: &Path) -> Option<String> {
+        save_refusal(
+            self.sheet_names.len(),
+            path,
+            self.container,
+            self.has_formulas,
+        )
+        .or_else(|| {
+            self.delimited
+                .as_ref()
+                .filter(|d| d.layout.malformed > 0)
+                .map(|_| "Malformed quoting — use Export Copy".to_string())
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows == 0 || self.cols == 0
     }
@@ -181,7 +225,7 @@ fn column_label(mut index: u32) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 
-/// Integer-ish numbers drop the trailing `.0`; fractions keep up to 6 decimals.
+/// Use the shortest decimal representation that round-trips.
 fn trim_number(value: f64) -> String {
     if !value.is_finite() {
         return "#NUM!".to_owned();
@@ -189,16 +233,7 @@ fn trim_number(value: f64) -> String {
     if value == value.trunc() && value.abs() < 1e15 {
         return format!("{}", value as i64);
     }
-    let mut text = format!("{value:.6}");
-    if text.contains('.') {
-        while text.ends_with('0') {
-            text.pop();
-        }
-        if text.ends_with('.') {
-            text.pop();
-        }
-    }
-    text
+    value.to_string()
 }
 
 /// `1900-01-01`-style display; the time part appears only when present.
@@ -232,31 +267,22 @@ fn format_value(value: &Data) -> Option<SheetCell> {
             false,
             CellKind::Bool(*b),
         ),
-        Data::DateTime(dt) if dt.is_duration() => (
-            format_duration(dt.as_f64()),
-            true,
-            CellKind::Serial(dt.as_f64(), DURATION_NUM_FORMAT),
-        ),
+        Data::DateTime(dt) if dt.is_duration() => {
+            (format_duration(dt.as_f64()), true, CellKind::Duration)
+        }
         Data::DateTime(dt) => match dt.as_datetime() {
-            Some(ndt) => {
-                let num_format = if ndt.hour() == 0 && ndt.minute() == 0 && ndt.second() == 0 {
-                    DATE_NUM_FORMAT
-                } else {
-                    DATETIME_NUM_FORMAT
-                };
-                (
-                    format_datetime_parts(
-                        ndt.year(),
-                        ndt.month(),
-                        ndt.day(),
-                        ndt.hour(),
-                        ndt.minute(),
-                        ndt.second(),
-                    ),
-                    false,
-                    CellKind::Serial(dt.as_f64(), num_format),
-                )
-            }
+            Some(ndt) => (
+                format_datetime_parts(
+                    ndt.year(),
+                    ndt.month(),
+                    ndt.day(),
+                    ndt.hour(),
+                    ndt.minute(),
+                    ndt.second(),
+                ),
+                false,
+                CellKind::DateTime,
+            ),
             None => ("#NUM!".to_owned(), false, CellKind::Error),
         },
         Data::DateTimeIso(s) | Data::DurationIso(s) => (s.clone(), false, CellKind::Text),
@@ -269,23 +295,11 @@ fn format_value(value: &Data) -> Option<SheetCell> {
     })
 }
 
-/// Selection copied as TSV: rows separated by `\n`, cells by `\t`, using the
-/// rendered text. `bounds` clips the selection to the used range.
-fn selection_tsv(grid: &[Vec<SheetCell>], rows: Range<usize>, cols: Range<usize>) -> String {
-    grid[rows.clone()]
-        .iter()
-        .map(|row| {
-            row[cols.clone()]
-                .iter()
-                .map(|cell| cell.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\t")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
+    load_with_delimiter(path, requested_sheet, None)
 }
 
-fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
+fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char>) -> LoadOutcome {
     let fail = |stamp: FileStamp, size: u64, reason: String| LoadOutcome {
         stamp,
         file_size: size,
@@ -310,7 +324,7 @@ fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
         omni_core::viewer::spreadsheet_format_from_extension(path),
         Some("CSV") | Some("TSV")
     ) {
-        return load_delimited_sheet(path, stamp, file_size, requested_sheet);
+        return load_delimited_sheet(path, stamp, file_size, delimiter);
     }
 
     let mut workbook = match open_workbook_auto(path) {
@@ -342,9 +356,23 @@ fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
         None => return fail(stamp, file_size, "Worksheet not found".to_owned()),
     };
 
-    let (start, rows, cols) = match (range.start(), range.end()) {
-        (Some(start), Some(end)) => (start, end.0 - start.0 + 1, end.1 - start.1 + 1),
-        // No used range: an entirely empty sheet still opens with zero cells.
+    let active = &sheet_names[active_sheet as usize];
+    // Formula and cached result ranges can have different origins or no overlap.
+    let formulas = workbook.worksheet_formula(active);
+    let bounds = formulas
+        .as_ref()
+        .ok()
+        .and_then(|f| Some((f.start()?, f.end()?)));
+    let (start, rows, cols) = match (range.start(), range.end(), bounds) {
+        (Some(a), Some(b), Some((c, d))) => {
+            let start = (a.0.min(c.0), a.1.min(c.1));
+            (
+                start,
+                b.0.max(d.0) - start.0 + 1,
+                b.1.max(d.1) - start.1 + 1,
+            )
+        }
+        (Some(a), Some(b), _) | (_, _, Some((a, b))) => (a, b.0 - a.0 + 1, b.1 - a.1 + 1),
         _ => ((0, 0), 0, 0),
     };
     let box_cells = rows as u64 * cols as u64;
@@ -356,20 +384,49 @@ fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
         };
     }
 
-    // Formula scan only matters for single-sheet workbooks — the only shape a
-    // lossless rewrite could even attempt. Multi-sheet workbooks are refused
-    // at save time regardless, so skip the second XML pass for them. An
-    // unreadable formula sheet refuses saves too: never risk replacing
-    // unknown formulas with their cached results.
-    let has_formulas = if sheet_names.len() == 1 {
-        match workbook.worksheet_formula(&sheet_names[active_sheet as usize]) {
-            Ok(formulas) => formulas.used_cells().next().is_some(),
-            Err(_) => true,
+    let mut inventory = Inventory::default();
+    let has_formulas = match formulas {
+        Ok(f) => {
+            let origin = f.start().unwrap_or_default();
+            for (r, c, val) in f.used_cells() {
+                inventory.formulas.insert(
+                    (origin.0 + r as u32, origin.1 + c as u32),
+                    format!("={}", val.trim_start_matches('=')),
+                );
+            }
+            !inventory.formulas.is_empty()
         }
-    } else {
-        false
+        Err(_) => true,
     };
-
+    inventory.hidden = workbook
+        .sheets_metadata()
+        .iter()
+        .filter(|s| s.visible != calamine::SheetVisible::Visible)
+        .map(|s| s.name.clone())
+        .collect();
+    inventory.names = workbook
+        .defined_names()
+        .iter()
+        .map(|(n, v)| format!("{n} = {v}"))
+        .collect();
+    if let calamine::Sheets::Xlsx(book) = &mut workbook {
+        inventory.merges = book.worksheet_merge_cells(active).and_then(Result::ok);
+    }
+    if matches!(container, WorkbookContainer::Xlsx | WorkbookContainer::Xlsb) {
+        inventory.links = fs::File::open(path)
+            .ok()
+            .and_then(|f| zip::ZipArchive::new(f).ok())
+            .map(|z| {
+                z.file_names()
+                    .filter(|n| n.starts_with("xl/externalLinks/externalLink"))
+                    .count()
+            });
+    }
+    inventory.macros = match workbook.vba_project() {
+        Some(Ok(project)) => format!("Inactive · {}", project.get_module_names().join(", ")),
+        Some(Err(_)) => "Inactive · unreadable VBA".into(),
+        None => "No VBA detected".into(),
+    };
     let mut grid = Vec::with_capacity(rows as usize);
     let mut used_cells = 0u64;
     for r in 0..rows {
@@ -401,6 +458,8 @@ fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
                 used_cells,
                 container,
                 has_formulas,
+                inventory,
+                delimited: None,
             }),
         )),
     }
@@ -413,7 +472,7 @@ fn load_delimited_sheet(
     path: &Path,
     stamp: FileStamp,
     file_size: u64,
-    _requested_sheet: u32,
+    delimiter: Option<char>,
 ) -> LoadOutcome {
     let fail = |reason: String| LoadOutcome {
         stamp,
@@ -424,7 +483,7 @@ fn load_delimited_sheet(
         Ok(text) => text,
         Err(err) => return fail(short_error(&err.to_string())),
     };
-    match omni_core::csv::parse(&text, MAX_SHEET_CELLS) {
+    match omni_core::csv::parse_with_delimiter(&text, MAX_SHEET_CELLS, delimiter) {
         omni_core::csv::CsvParse::TooLarge { cells } => LoadOutcome {
             stamp,
             file_size,
@@ -439,7 +498,7 @@ fn load_delimited_sheet(
             let cols = table.rows.first().map(|r| r.len()).unwrap_or(0) as u32;
             let mut grid = Vec::with_capacity(table.rows.len());
             let mut used_cells = 0u64;
-            for r in &table.rows {
+            for r in table.rows {
                 let mut row = Vec::with_capacity(r.len());
                 for cell in r {
                     if !cell.is_empty() {
@@ -447,11 +506,9 @@ fn load_delimited_sheet(
                     }
                     let numeric_value = cell.parse::<f64>().ok().filter(|value| value.is_finite());
                     row.push(SheetCell {
-                        text: cell.clone(),
+                        text: cell,
                         numeric: numeric_value.is_some(),
-                        kind: numeric_value
-                            .map(CellKind::Number)
-                            .unwrap_or(CellKind::Text),
+                        kind: CellKind::Text,
                     });
                 }
                 grid.push(row);
@@ -471,6 +528,18 @@ fn load_delimited_sheet(
                         used_cells,
                         container: WorkbookContainer::Delimited,
                         has_formulas: false,
+                        inventory: Inventory::default(),
+                        delimited: Some(Delimited {
+                            source: text.into(),
+                            delimiter: table.delimiter,
+                            ragged: table
+                                .layout
+                                .fields
+                                .iter()
+                                .filter(|f| f.len() != cols as usize)
+                                .count(),
+                            layout: table.layout,
+                        }),
                     }),
                 )),
             }
@@ -508,7 +577,400 @@ impl UniformListDecoration for VisibilityTracker {
     }
 }
 
+fn selection_tsv<'a>(
+    rows: &[usize],
+    cols: Range<usize>,
+    value: impl Fn(usize, usize) -> &'a str,
+) -> String {
+    let rows: Vec<Vec<_>> = rows
+        .iter()
+        .map(|&r| cols.clone().map(|c| value(r, c).to_string()).collect())
+        .collect();
+    let mut text = omni_core::csv::serialize_delimited(&rows, '\t');
+    text.pop();
+    text
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    None,
+    Tools,
+    Record,
+    Source,
+    Export,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Scope {
+    Selection,
+    Visible,
+    #[default]
+    Sheet,
+    Workbook,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Format {
+    #[default]
+    Csv,
+    Tsv,
+    Json,
+    Jsonl,
+    Markdown,
+    Html,
+    Xlsx,
+}
+
+impl Format {
+    fn ext(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Json => "json",
+            Self::Jsonl => "jsonl",
+            Self::Markdown => "md",
+            Self::Html => "html",
+            Self::Xlsx => "xlsx",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Export {
+    scope: Scope,
+    format: Format,
+    nulls: bool,
+    letters: bool,
+    all_text: bool,
+}
+
+struct ExportData<'a> {
+    sheet: &'a LoadedSheet,
+    edits: &'a SheetEdits,
+    index: u32,
+    rows: &'a [usize],
+    cols: Range<usize>,
+    header: bool,
+}
+
+fn escaped_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\n', "<br>")
+}
+
+impl ExportData<'_> {
+    fn value(&self, r: usize, c: usize) -> &str {
+        self.sheet.value(self.edits, self.index, r, c)
+    }
+
+    fn keys(&self, letters: bool) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.cols
+            .clone()
+            .map(|c| {
+                let raw = if self.header && !letters {
+                    self.value(0, c)
+                } else {
+                    ""
+                };
+                let key = if raw.is_empty() {
+                    column_label(self.sheet.start.1 + c as u32)
+                } else {
+                    raw.to_owned()
+                };
+                let mut unique = key.clone();
+                let mut i = 1;
+                while !seen.insert(unique.clone()) {
+                    i += 1;
+                    unique = format!("{key}_{i}");
+                }
+                unique
+            })
+            .collect()
+    }
+
+    fn encode(&self, options: Export, preview: bool) -> anyhow::Result<Vec<u8>> {
+        use std::fmt::Write;
+        let mut rows = self.rows;
+        if preview {
+            rows = &rows[..rows.len().min(4)];
+        }
+        let row = |r| {
+            self.cols
+                .clone()
+                .map(|c| self.value(r, c).to_owned())
+                .collect::<Vec<_>>()
+        };
+        if options.format == Format::Xlsx && !preview {
+            anyhow::ensure!(
+                rows.len() <= 1_048_576 && self.cols.len() <= 16_384,
+                "Range exceeds XLSX limits"
+            );
+            let mut book = rust_xlsxwriter::Workbook::new();
+            let ws = book.add_worksheet();
+            for (i, &r) in rows.iter().enumerate() {
+                for (j, c) in self.cols.clone().enumerate() {
+                    let cell = &self.sheet.grid[r][c];
+                    let text = self.value(r, c);
+                    let (i, j) = (i as u32, j as u16);
+                    if !options.all_text && text == cell.text {
+                        match cell.kind {
+                            CellKind::Number(n) => {
+                                ws.write_number(i, j, n)?;
+                                continue;
+                            }
+                            CellKind::Bool(b) => {
+                                ws.write_boolean(i, j, b)?;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Always write text literally, even if it starts with '='.
+                    if !text.is_empty() {
+                        ws.write_string(i, j, text)?;
+                    }
+                }
+            }
+            return Ok(book.save_to_buffer()?);
+        }
+        let mut out = String::new();
+        match options.format {
+            Format::Csv | Format::Tsv | Format::Xlsx => {
+                let delimiter = if options.format == Format::Csv {
+                    ','
+                } else {
+                    '\t'
+                };
+                for &r in rows {
+                    out.push_str(&omni_core::csv::serialize_delimited(&[row(r)], delimiter));
+                }
+            }
+            Format::Json | Format::Jsonl => {
+                let keys = self.keys(options.letters);
+                let array = options.format == Format::Json;
+                if array {
+                    out.push('[');
+                }
+                for (i, &r) in rows.iter().filter(|&&r| !self.header || r != 0).enumerate() {
+                    if array && i > 0 {
+                        out.push(',');
+                    }
+                    let mut record = serde_json::Map::new();
+                    for (key, c) in keys.iter().zip(self.cols.clone()) {
+                        let v = self.value(r, c);
+                        record.insert(
+                            key.clone(),
+                            if options.nulls && v.is_empty() {
+                                serde_json::Value::Null
+                            } else {
+                                v.into()
+                            },
+                        );
+                    }
+                    writeln!(out, "{}", serde_json::Value::Object(record))?;
+                }
+                if array {
+                    out.push(']');
+                }
+            }
+            Format::Html => {
+                out.push_str("<!doctype html><meta charset=\"utf-8\"><table>\n");
+                for &r in rows {
+                    let tag = if self.header && r == 0 { "th" } else { "td" };
+                    out.push_str("<tr>");
+                    for c in self.cols.clone() {
+                        write!(out, "<{tag}>{}</{tag}>", escaped_html(self.value(r, c)))?;
+                    }
+                    out.push_str("</tr>\n");
+                }
+                out.push_str("</table>\n");
+            }
+            Format::Markdown => {
+                let line = |cells: Vec<String>| {
+                    format!(
+                        "| {} |\n",
+                        cells
+                            .iter()
+                            .map(|s| escaped_html(s).replace('\\', "\\\\").replace('|', "\\|"))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    )
+                };
+                out.push_str(&line(self.keys(false)));
+                out.push_str(&line(vec!["---".to_owned(); self.cols.len()]));
+                for &r in rows.iter().filter(|&&r| !self.header || r != 0) {
+                    out.push_str(&line(row(r)));
+                }
+            }
+        }
+        Ok(out.into_bytes())
+    }
+}
+
+fn publish_export(
+    path: &Path,
+    index: u32,
+    format: Format,
+    bytes: &[u8],
+) -> anyhow::Result<PathBuf> {
+    let tmp = write_sibling(path, bytes)?;
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let result = (|| {
+        for i in 1..=10000 {
+            let suffix = if i == 1 {
+                String::new()
+            } else {
+                format!("-{i}")
+            };
+            let target = path.with_file_name(format!(
+                "{stem}-sheet-{}{suffix}.{}",
+                index + 1,
+                format.ext()
+            ));
+            match fs::hard_link(&tmp, &target) {
+                Ok(()) => return Ok(target),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("No available export filename")
+    })();
+    let _ = fs::remove_file(tmp);
+    result
+}
+
+impl SheetView {
+    fn export_bounds(&self) -> Option<(Range<usize>, Range<usize>)> {
+        let sheet = self.loaded.as_ref()?;
+        match self.export.scope {
+            Scope::Selection => self
+                .selection_bounds()
+                .map(|(r, s, c, d)| (r..s + 1, c..d + 1)),
+            Scope::Visible => Some((0..self.order.len(), 0..sheet.cols as usize)),
+            _ => Some((0..sheet.rows as usize, 0..sheet.cols as usize)),
+        }
+    }
+
+    fn export_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(loaded) = self.loaded.clone() else {
+            return;
+        };
+        let Some((rows, cols)) = self.export_bounds() else {
+            self.save_status = Some("Select a range first".into());
+            cx.notify();
+            return;
+        };
+        let path = self.path.clone();
+        let options = self.export;
+        let active = self.sheet;
+        let edits = self.edits.snapshot();
+        let order = self.order.clone();
+        let header = self.header;
+        let generation = self.watch.generation();
+        let stamp = self.loaded_stamp;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.exporting = Some(cancel.clone());
+        self.save_status = Some("Exporting values…".into());
+        let work = cx.background_executor().spawn(async move {
+            let mut written = Vec::new();
+            let workbook = options.scope == Scope::Workbook;
+            let indices = if workbook {
+                0..loaded.sheet_names.len() as u32
+            } else {
+                active..active + 1
+            };
+            for index in indices {
+                let write = || -> anyhow::Result<PathBuf> {
+                    let sheet = if index == active {
+                        loaded.clone()
+                    } else {
+                        crate::file_watch::check_save_conflict(&path, stamp)
+                            .map_err(anyhow::Error::msg)?;
+                        let (actual, s) = load_workbook_sheet(&path, index)
+                            .result
+                            .map_err(|err| anyhow::Error::msg(err.reason()))?;
+                        anyhow::ensure!(
+                            actual == index && s.sheet_names == loaded.sheet_names,
+                            "Workbook changed"
+                        );
+                        crate::file_watch::check_save_conflict(&path, stamp)
+                            .map_err(anyhow::Error::msg)?;
+                        s
+                    };
+                    let source;
+                    let (indices, cols) = match options.scope {
+                        Scope::Visible | Scope::Selection => (&order[rows.clone()], cols.clone()),
+                        _ => {
+                            source = (0..sheet.rows as usize).collect::<Vec<_>>();
+                            (&source[..], 0..sheet.cols as usize)
+                        }
+                    };
+                    anyhow::ensure!(
+                        !indices.is_empty() && !cols.is_empty(),
+                        "Empty sheet or range"
+                    );
+                    let data = ExportData {
+                        sheet: &sheet,
+                        edits: &edits,
+                        index,
+                        rows: indices,
+                        cols,
+                        header,
+                    };
+                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+                    let bytes = data.encode(options, false)?;
+                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+                    publish_export(&path, index, options.format, &bytes)
+                };
+                match write() {
+                    Ok(p) => written.push(p),
+                    Err(e) => {
+                        return (
+                            None,
+                            format!(
+                                "Export stopped at sheet {} · {} written · {e}",
+                                index + 1,
+                                written.len()
+                            ),
+                        );
+                    }
+                }
+            }
+            let complete =
+                matches!(options.scope, Scope::Sheet | Scope::Workbook).then_some(edits.revision());
+            (
+                complete,
+                format!(
+                    "Exported {} file(s) · revision {} · {}",
+                    written.len(),
+                    edits.revision(),
+                    written[0].display()
+                ),
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let (revision, msg) = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.exporting = None;
+                if this.watch.fresh(generation) {
+                    this.exported_revision = revision;
+                    this.save_status = Some(msg);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 pub struct SheetView {
+    loaded_stamp: Option<crate::file_watch::Stamp>,
+    exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
+    exported_revision: Option<u64>,
     path: PathBuf,
     sheet: u32,
     zoom: omni_core::ZoomState,
@@ -521,13 +983,29 @@ pub struct SheetView {
     error: Option<String>,
     watch: crate::file_watch::FileWatch,
     file_size: u64,
-    /// Selection as `(anchor, head)` in absolute sheet coordinates.
+    /// Selection in visual order, offset by the used-range origin. Always
+    /// resolve through `order` before reading or writing the source grid.
     selection: Option<(CellRef, CellRef)>,
     drag_last: Option<CellRef>,
     editing: bool,
     edits: omni_core::sheet_edit::SheetEdits,
     edit_input: gpui::Entity<gpui_component::input::InputState>,
     save_status: Option<String>,
+    disk_source: Option<Arc<str>>,
+    saving: bool,
+    edit_target: Option<(usize, usize)>,
+    edit_subscription: Option<gpui::Subscription>,
+    order: Arc<Vec<usize>>,
+    filter: String,
+    sort: Option<(usize, bool)>,
+    header: bool,
+    formulas: bool,
+    delimiter: Option<char>,
+    query: gpui::Entity<gpui_component::input::InputState>,
+    panel: Panel,
+    export: Export,
+    paste: Vec<Vec<String>>,
+    selection_cache: std::cell::RefCell<Option<((CellRef, CellRef), u64, String)>>,
     /// The owning tab's dispatch path: activation-before-dispatch on this
     /// tab, so surface menus act on their own tab in background panes.
     pub(crate) workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
@@ -563,6 +1041,26 @@ impl SheetView {
             edits: omni_core::sheet_edit::SheetEdits::new(),
             edit_input,
             save_status: None,
+            loaded_stamp: None,
+            exporting: None,
+            exported_revision: None,
+            disk_source: None,
+            saving: false,
+            edit_target: None,
+            edit_subscription: None,
+            order: Arc::default(),
+            filter: String::new(),
+            sort: None,
+            header: false,
+            formulas: false,
+            delimiter: None,
+            query: cx.new(|cx| {
+                gpui_component::input::InputState::new(window, cx).placeholder("Find or filter")
+            }),
+            panel: Panel::None,
+            export: Export::default(),
+            paste: Vec::new(),
+            selection_cache: Default::default(),
             workspace_run: Some(on_command),
         };
         this.reload(window, cx);
@@ -573,6 +1071,7 @@ impl SheetView {
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
             self.path = path;
+            self.delimiter = None;
             self.watch.set_path(self.path.clone());
             self.reload(window, cx);
         }
@@ -602,16 +1101,6 @@ impl SheetView {
             cx.stop_propagation();
             cx.notify();
         }
-    }
-
-    pub(super) fn footer_selection(&self) -> Option<String> {
-        let (a, b) = self.selection?;
-        let start = format!("{}{}", column_label(a.1.min(b.1)), a.0.min(b.0) + 1);
-        Some(if a == b {
-            start
-        } else {
-            format!("{start}:{}{}", column_label(a.1.max(b.1)), a.0.max(b.0) + 1)
-        })
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
@@ -679,7 +1168,131 @@ impl SheetView {
                 "Dimensions".into(),
                 format!("{} × {} used", loaded.rows, loaded.cols),
             ));
-            rows.push(("Cells".into(), format!("{}", loaded.used_cells)));
+            rows.push(("Loaded cells".into(), format!("{}", loaded.used_cells)));
+            rows.push((
+                "Save".into(),
+                loaded
+                    .refusal(&self.path)
+                    .unwrap_or_else(|| "Preserve delimited source".into()),
+            ));
+            rows.push((
+                "Visible rows".into(),
+                format!("{} / {}", self.visible_rows(), loaded.rows),
+            ));
+            if let Some(label) = self.selection_label() {
+                rows.push(("Selection".into(), label));
+            }
+            if let Some((r, c)) = self.selected_source() {
+                let value = loaded.value(&self.edits, self.sheet, r, c);
+                let cell = &loaded.grid[r][c];
+                let kind = if value != cell.text {
+                    "Edited text"
+                } else {
+                    match cell.kind {
+                        CellKind::Text => "Text",
+                        CellKind::Blank => "Blank",
+                        CellKind::Bool(_) => "Boolean",
+                        CellKind::Number(_) => "Number",
+                        CellKind::Duration => "Duration",
+                        CellKind::DateTime => "Date/time",
+                        CellKind::Error => "Error",
+                    }
+                };
+                rows.push((
+                    "Cell".into(),
+                    format!(
+                        "{} · {kind}",
+                        address((loaded.start.0 + r as u32, loaded.start.1 + c as u32))
+                    ),
+                ));
+                rows.push(("Value".into(), value.chars().take(256).collect()));
+                if let Some(f) = loaded.formula(r, c) {
+                    rows.push(("Formula".into(), f.to_owned()));
+                    rows.push(("Cached".into(), cell.text.clone()));
+                }
+                if self.header {
+                    rows.push((
+                        "Header".into(),
+                        format!(
+                            "{} → {}",
+                            column_label(loaded.start.1 + c as u32),
+                            loaded.value(&self.edits, self.sheet, 0, c)
+                        ),
+                    ));
+                }
+            }
+            if let Some(data) = &loaded.delimited {
+                let layout = &data.layout;
+                let [lf, crlf, cr] = layout.endings;
+                rows.extend([
+                    (
+                        "Separator".into(),
+                        self.delimiter_label().unwrap_or_default().into(),
+                    ),
+                    (
+                        "BOM".into(),
+                        if data.source.starts_with('\u{feff}') {
+                            "UTF-8"
+                        } else {
+                            "None"
+                        }
+                        .into(),
+                    ),
+                    ("Endings".into(), format!("{lf} LF · {crlf} CRLF · {cr} CR")),
+                    ("Quoted fields".into(), layout.quoted.to_string()),
+                    ("Embedded tabs".into(), layout.embedded_tabs.to_string()),
+                    ("Short records".into(), data.ragged.to_string()),
+                    ("Invalid quotes".into(), layout.malformed.to_string()),
+                    (
+                        "Empty fields".into(),
+                        format!("{} · no inferred nulls", layout.empty),
+                    ),
+                ]);
+            } else {
+                let info = &loaded.inventory;
+                rows.push(("Container".into(), format!("{:?}", loaded.container)));
+                rows.push((
+                    "Formulas".into(),
+                    if loaded.has_formulas && info.formulas.is_empty() {
+                        "Unavailable".into()
+                    } else {
+                        info.formulas.len().to_string()
+                    },
+                ));
+                rows.push(("VBA".into(), info.macros.clone()));
+                if let Some(n) = info.links {
+                    rows.push(("External links".into(), n.to_string()));
+                }
+                rows.push((
+                    "Hidden sheets".into(),
+                    if info.hidden.is_empty() {
+                        "None detected".into()
+                    } else {
+                        info.hidden.join(", ")
+                    },
+                ));
+                if let Some(merges) = &info.merges {
+                    rows.push(("Merges".into(), merges.len().to_string()));
+                    for m in merges.iter().take(20) {
+                        rows.push((
+                            "Merged range".into(),
+                            format!("{}:{}", address(m.start), address(m.end)),
+                        ));
+                    }
+                }
+                if !info.names.is_empty() {
+                    rows.push(("Names".into(), info.names.len().to_string()));
+                    for name in info.names.iter().take(30) {
+                        rows.push(("Defined name".into(), name.clone()));
+                    }
+                }
+                if loaded.container == WorkbookContainer::Xls {
+                    rows.push((
+                        "Legacy XLS".into(),
+                        "Dates decoded by calamine · embedded objects omitted".into(),
+                    ));
+                }
+            }
         } else if self.probed && self.error.is_none() {
             return rows;
         }
@@ -735,6 +1348,12 @@ impl SheetView {
             }
             SheetCommand::ToggleEdit => {
                 self.editing = !self.editing;
+                self.edit_target = None;
+                self.formulas = false;
+                self.paste.clear();
+                if !self.editing {
+                    self.refresh_order();
+                }
                 self.save_status = None;
                 cx.notify();
             }
@@ -761,31 +1380,142 @@ impl SheetView {
         }
     }
 
-    fn apply_inline_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(loaded) = self.loaded.as_ref() else {
+    fn selected_source(&self) -> Option<(usize, usize)> {
+        let sheet = self.loaded.as_ref()?;
+        let head = self
+            .selection
+            .map(|(_, h)| h)
+            .or_else(|| self.first_cell())?;
+        Some((
+            *self.order.get((head.0 - sheet.start.0) as usize)?,
+            (head.1 - sheet.start.1) as usize,
+        ))
+    }
+
+    // Each input owns exactly one source coordinate, including in a sorted
+    // view. A fresh input keeps text undo from crossing cell boundaries.
+    fn bind_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.editing.then(|| self.selected_source()).flatten();
+        if target == self.edit_target {
+            return;
+        }
+        self.edit_target = target;
+        self.edit_subscription = None;
+        self.paste.clear();
+        let Some((r, c)) = target else {
             return;
         };
-        let target = self.selection.map(|(_, head)| head).unwrap_or(loaded.start);
-        let rel_r = target.0.saturating_sub(loaded.start.0) as usize;
-        let rel_c = target.1.saturating_sub(loaded.start.1) as usize;
-        let baseline = loaded
-            .grid
-            .get(rel_r)
-            .and_then(|r| r.get(rel_c))
-            .map(|c| c.text.as_str())
-            .unwrap_or("");
-        let value = self.edit_input.read(cx).value().to_string();
-        if self
-            .edits
-            .set_cell(self.sheet as usize, rel_r, rel_c, baseline, value)
+        let loaded = self.loaded.as_ref().unwrap();
+        let value = loaded.value(&self.edits, self.sheet, r, c).to_owned();
+        self.edit_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .multi_line(true)
+                .default_value(value)
+        });
+        self.edit_subscription = Some(cx.subscribe(
+            &self.edit_input,
+            move |this, input, event, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change)
+                    && this.edit_target == Some((r, c))
+                {
+                    let Some(sheet) = &this.loaded else {
+                        return;
+                    };
+                    let text = input.read(cx).value().to_string();
+                    if this
+                        .edits
+                        .set_cell(this.sheet as usize, r, c, &sheet.grid[r][c].text, text)
+                    {
+                        this.save_status = Some("Unsaved changes".into());
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+    }
+
+    fn refresh_order(&mut self) {
+        let Some(sheet) = &self.loaded else {
+            return;
+        };
+        self.order = Arc::new(omni_core::sheet_edit::visible_order(
+            sheet.rows as usize,
+            sheet.cols as usize,
+            self.header,
+            &self.filter,
+            self.sort,
+            |r, c| sheet.value(&self.edits, self.sheet, r, c),
+        ));
+        self.selection = None;
+        self.selection_cache.take();
+        self.drag_last = None;
+        self.paste.clear();
+        self.scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.), px(0.)));
+    }
+
+    pub fn visible_rows(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn delimiter_label(&self) -> Option<&'static str> {
+        Some(match self.loaded.as_ref()?.delimited.as_ref()?.delimiter {
+            ';' => "Semicolon",
+            '\t' => "Tab",
+            _ => "Comma",
+        })
+    }
+
+    pub fn selection_label(&self) -> Option<String> {
+        let sheet = self.loaded.as_ref()?;
+        let selection = self.selection?;
+        let revision = self.edits.revision();
+        if let Some((cached, rev, label)) = &*self.selection_cache.borrow()
+            && (*cached, *rev) == (selection, revision)
         {
-            self.save_status = Some("Unsaved changes".into());
-            cx.notify();
+            return Some(label.clone());
         }
+        let (r0, r1, c0, c1) = self.selection_bounds()?;
+        let at = |r: usize, c: usize| {
+            address((
+                sheet.start.0 + self.order[r] as u32,
+                sheet.start.1 + c as u32,
+            ))
+        };
+        let mut label = at(r0, c0);
+        if r0 != r1 || c0 != c1 {
+            if r0 != r1 && (self.sort.is_some() || !self.filter.is_empty()) {
+                label.push_str(&format!(" … {} ({} rows)", at(r1, c1), r1 - r0 + 1));
+            } else {
+                label.push_str(&format!(":{}", at(r1, c1)));
+            }
+            let mut n = 0;
+            let mut sum = 0.0;
+            for &r in &self.order[r0..=r1] {
+                for c in c0..=c1 {
+                    let cell = &sheet.grid[r][c];
+                    if let CellKind::Number(number) = cell.kind
+                        && sheet.value(&self.edits, self.sheet, r, c) == cell.text
+                    {
+                        sum += number;
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                label.push_str(&format!(" · {n} numbers · Σ {}", trim_number(sum)));
+            }
+        }
+        self.selection_cache
+            .replace(Some((selection, revision, label.clone())));
+        Some(label)
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.edits.is_dirty()
+        self.saving || self.edits.is_dirty()
     }
 
     /// True while the spreadsheet shows its editable grid (View|Edit toolbar
@@ -795,66 +1525,69 @@ impl SheetView {
     }
 
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        let refuse = |this: &mut Self, reason: String, cx: &mut Context<Self>| {
+            this.save_status = Some(reason.clone());
+            cx.notify();
+            gpui::Task::ready(Err(reason))
+        };
         let Some(loaded) = self.loaded.clone() else {
+            return refuse(
+                self,
+                "Sheet unavailable — wait for loading to finish".into(),
+                cx,
+            );
+        };
+        if let Some(reason) = loaded.refusal(&self.path) {
+            return refuse(self, reason, cx);
+        }
+        if self.saving {
+            return refuse(self, "Save already in progress".into(), cx);
+        }
+        if !self.edits.is_dirty() {
             return gpui::Task::ready(Ok(()));
+        }
+        let Some(expected) = self.disk_source.clone() else {
+            return refuse(self, "Original file unavailable".into(), cx);
         };
         let path = self.path.clone();
-        let expected = self.watch.loaded();
-        let snapshot = self.edits.clone();
+        let snapshot = self.edits.snapshot();
+        let revision = snapshot.revision();
         let sheet = self.sheet;
-        let work_edits = self.edits.clone();
+        let generation = self.watch.generation();
+        self.saving = true;
         let work = cx.background_executor().spawn(async move {
-            crate::file_watch::check_save_conflict(&path, expected)
-                .map_err(|err| SaveFailure::Io(anyhow::anyhow!(err)))?;
-            perform_save(&path, &loaded, &work_edits, sheet)?;
-            Ok::<_, SaveFailure>(crate::file_watch::Stamp::read(&path))
+            let bytes = save_checked(&path, &loaded, &snapshot, sheet, &expected)?;
+            Ok::<_, SaveFailure>((bytes, crate::file_watch::Stamp::read(&path)))
         });
         cx.spawn(async move |weak, cx| {
             let result = work.await;
-            let _ = weak.update(cx, |this, cx| match &result {
-                Ok(stamp) => {
-                    this.watch.observe(*stamp);
-                    this.file_size = stamp.len;
-                    if this.edits == snapshot {
-                        this.edits.clear_dirty();
-                    }
-                    this.save_status = Some("Saved".into());
-                    cx.notify();
-                }
-                Err(failure) => {
-                    match failure {
-                        SaveFailure::Refused(reason) => {
-                            omni_core::observability::warn(
-                                "omni_pane::xlsx",
-                                "save_refused",
-                                reason.clone(),
-                                Some(serde_json::json!({
-                                    "path": this.path.display().to_string()
-                                })),
-                            );
-                        }
-                        SaveFailure::Io(err) => {
-                            omni_core::observability::error(
-                                "omni_pane::xlsx",
-                                "save_error",
-                                format!("Failed to save spreadsheet: {err}"),
-                                Some(serde_json::json!({
-                                    "path": this.path.display().to_string()
-                                })),
-                            );
+            weak.update(cx, |this, cx| {
+                this.saving = false;
+                cx.notify();
+                let status = match result {
+                    Ok((bytes, stamp)) if this.watch.fresh(generation) => {
+                        this.watch.observe(stamp);
+                        this.file_size = bytes.len() as u64;
+                        this.disk_source = Some(bytes);
+                        if this.edits.mark_saved(revision) {
+                            Ok(())
+                        } else {
+                            Err("Earlier revision saved · newer changes remain".to_owned())
                         }
                     }
-                    this.save_status = Some(failure.message());
-                    cx.notify();
-                }
-            });
-            result.map(|_| ()).map_err(|failure| failure.message())
+                    Ok(_) => Err("Sheet changed while saving".into()),
+                    Err(failure) => Err(failure.message()),
+                };
+                this.save_status = Some(status.clone().err().unwrap_or_else(|| "Saved".into()));
+                status
+            })
+            .unwrap_or_else(|_| Err("Spreadsheet closed while saving".into()))
         })
     }
 }
 
 /// Why a save could not complete. Refusals keep the file byte-identical and
-/// surface their reason as the pill text verbatim.
+/// report the same reason to both the view and the close prompt.
 #[derive(Debug)]
 enum SaveFailure {
     Refused(String),
@@ -868,89 +1601,6 @@ impl SaveFailure {
             Self::Io(err) => format!("Save failed: {err}"),
         }
     }
-}
-
-/// One per-cell save decision. `text` always carries the effective display
-/// text (used verbatim by text actions and by delimited-text saves).
-#[derive(Clone, Debug, PartialEq)]
-struct SaveCell {
-    text: String,
-    action: SaveAction,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum SaveAction {
-    /// Empty stays empty: the cell is not written at all.
-    Skip,
-    Number(f64),
-    /// Write the effective text verbatim.
-    Text,
-    Bool(bool),
-    /// Untouched datetime/duration cell: exact serial plus a display format
-    /// mirroring what the viewer rendered.
-    Serial(f64, &'static str),
-}
-
-/// Derive the write action from the LOADED cell's type, never from a parse
-/// attempt: a cell that loaded as text stays text verbatim ("00123"
-/// survives), a numeric cell re-parses the edited text, an untouched
-/// datetime keeps its serial and display format, empty stays empty.
-fn save_action(kind: CellKind, baseline: &str, effective: &str) -> SaveAction {
-    if effective.is_empty() {
-        return SaveAction::Skip;
-    }
-    let numeric = || {
-        effective
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite())
-            .map(SaveAction::Number)
-    };
-    match kind {
-        CellKind::Text | CellKind::Error => SaveAction::Text,
-        CellKind::Blank | CellKind::Number(_) => numeric().unwrap_or(SaveAction::Text),
-        CellKind::Bool(_) => {
-            if effective.eq_ignore_ascii_case("true") {
-                SaveAction::Bool(true)
-            } else if effective.eq_ignore_ascii_case("false") {
-                SaveAction::Bool(false)
-            } else {
-                numeric().unwrap_or(SaveAction::Text)
-            }
-        }
-        CellKind::Serial(serial, num_format) => {
-            if effective == baseline {
-                SaveAction::Serial(serial, num_format)
-            } else {
-                numeric().unwrap_or(SaveAction::Text)
-            }
-        }
-    }
-}
-
-/// Build the save grid from the loaded sheet plus the live edit overrides.
-fn save_cells_from(
-    loaded: &LoadedSheet,
-    edits: &omni_core::sheet_edit::SheetEdits,
-    sheet: u32,
-) -> Vec<Vec<SaveCell>> {
-    loaded
-        .grid
-        .iter()
-        .enumerate()
-        .map(|(r, row)| {
-            row.iter()
-                .enumerate()
-                .map(|(c, cell)| {
-                    let effective = edits.cell_value(sheet as usize, r, c, &cell.text);
-                    SaveCell {
-                        text: effective.to_owned(),
-                        action: save_action(cell.kind, &cell.text, effective),
-                    }
-                })
-                .collect()
-        })
-        .collect()
 }
 
 /// One pill-worthy reason a save must be refused, in priority order. A
@@ -975,60 +1625,81 @@ fn save_refusal(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     if matches!(ext.as_str(), "xls" | "xlsm") {
-        return Some(format!("Saving rewrites .{ext} as plain .xlsx"));
+        return Some(format!("Saving .{ext} would change the workbook format"));
     }
     match container {
         WorkbookContainer::Xlsx | WorkbookContainer::Delimited => {}
         WorkbookContainer::Xls => {
-            return Some("Saving rewrites this legacy .xls workbook as plain .xlsx".into());
+            return Some("Saving would replace this legacy .xls workbook".into());
         }
         WorkbookContainer::Xlsb => {
-            return Some("Saving rewrites this .xlsb workbook as plain .xlsx".into());
+            return Some("Saving would replace this binary .xlsb workbook".into());
         }
         WorkbookContainer::Ods => {
-            return Some("Saving rewrites this OpenDocument spreadsheet as plain .xlsx".into());
+            return Some("Saving would replace this OpenDocument spreadsheet".into());
         }
     }
     if has_formulas {
         return Some("Saving would replace formulas with their last results".into());
     }
-    None
+    match container {
+        WorkbookContainer::Delimited if matches!(ext.as_str(), "csv" | "tsv") => None,
+        WorkbookContainer::Delimited => Some("Save requires a CSV or TSV destination".into()),
+        _ => Some("Save cannot preserve styles, merges or objects".into()),
+    }
 }
 
-/// Everything the atomic write needs, gathered before spawning.
-struct SaveSpec<'a> {
-    path: &'a Path,
-    sheet_name: &'a str,
-    cells: &'a [Vec<SaveCell>],
-    sheet_count: usize,
-    container: WorkbookContainer,
-    has_formulas: bool,
-    start: CellRef,
-}
-
-/// The full save: guard, type-faithful encoding, atomic rename. Free-standing
-/// so tests exercise it without GPUI.
+#[cfg(test)]
 fn perform_save(
     path: &Path,
     loaded: &LoadedSheet,
-    edits: &omni_core::sheet_edit::SheetEdits,
+    edits: &SheetEdits,
     sheet: u32,
 ) -> Result<(), SaveFailure> {
-    let cells = save_cells_from(loaded, edits, sheet);
-    let spec = SaveSpec {
-        path,
-        sheet_name: loaded
-            .sheet_names
-            .get(sheet as usize)
-            .map(String::as_str)
-            .unwrap_or("Sheet1"),
-        cells: &cells,
-        sheet_count: loaded.sheet_names.len(),
-        container: loaded.container,
-        has_formulas: loaded.has_formulas,
-        start: loaded.start,
-    };
-    save_sheet_atomic(&spec)
+    let expected = loaded.delimited.as_ref().map_or("", |d| d.source.as_ref());
+    save_checked(path, loaded, edits, sheet, expected).map(|_| ())
+}
+
+fn save_checked(
+    path: &Path,
+    loaded: &LoadedSheet,
+    edits: &SheetEdits,
+    sheet: u32,
+    expected: &str,
+) -> Result<Arc<str>, SaveFailure> {
+    if let Some(reason) = loaded.refusal(path) {
+        return Err(SaveFailure::Refused(reason));
+    }
+    let data = loaded
+        .delimited
+        .as_ref()
+        .filter(|_| sheet == 0)
+        .ok_or_else(|| SaveFailure::Refused("Missing source for this sheet".into()))?;
+    let output = data.layout.serialize(
+        &data.source,
+        data.delimiter,
+        loaded.cols as usize,
+        |r, c| (&loaded.grid[r][c].text, loaded.value(edits, sheet, r, c)),
+    );
+    // The watcher can advance while a dirty sheet declines reload. Compare
+    // every byte against the accepted revision just before replacement.
+    let tmp = write_sibling(path, output.as_bytes()).map_err(SaveFailure::Io)?;
+    let result = (|| -> anyhow::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        anyhow::ensure!(meta.is_file(), "Cannot replace a link or non-regular file");
+        fs::set_permissions(&tmp, meta.permissions())?;
+        anyhow::ensure!(
+            fs::read(path)? == expected.as_bytes(),
+            "File changed on disk · export a copy instead"
+        );
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(tmp);
+        return Err(SaveFailure::Io(err));
+    }
+    Ok(output.into())
 }
 
 /// Unique per-invocation temp name beside the target (pid + serial, like
@@ -1043,101 +1714,44 @@ fn save_temp_sibling(path: &Path) -> PathBuf {
     ))
 }
 
-fn save_sheet_atomic(spec: &SaveSpec) -> Result<(), SaveFailure> {
-    if let Some(reason) = save_refusal(
-        spec.sheet_count,
-        spec.path,
-        spec.container,
-        spec.has_formulas,
-    ) {
-        return Err(SaveFailure::Refused(reason));
-    }
-    let ext = spec
-        .path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let tmp = save_temp_sibling(spec.path);
-    let write_res = match ext.as_str() {
-        "csv" | "tsv" => {
-            let rows: Vec<Vec<String>> = spec
-                .cells
-                .iter()
-                .map(|row| row.iter().map(|cell| cell.text.clone()).collect())
-                .collect();
-            let delimiter = if ext == "csv" { ',' } else { '\t' };
-            let content = omni_core::csv::serialize_delimited(&rows, delimiter);
-            write_temp_exclusive(&tmp, content.as_bytes()).map_err(SaveFailure::Io)
-        }
-        _ => write_xlsx_sheet(spec, &tmp).map_err(SaveFailure::Io),
-    };
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    fs::rename(&tmp, spec.path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        SaveFailure::Io(err.into())
-    })
-}
-
-fn write_temp_exclusive(tmp: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+fn write_sibling(path: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     use std::io::Write;
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp)?;
-    out.write_all(bytes)?;
-    out.sync_all()?;
-    Ok(())
-}
-
-fn write_xlsx_sheet(spec: &SaveSpec, tmp: &Path) -> anyhow::Result<()> {
-    let mut book = rust_xlsxwriter::Workbook::new();
-    let ws = book.add_worksheet().set_name(spec.sheet_name)?;
-    for (r, row) in spec.cells.iter().enumerate() {
-        for (c, cell) in row.iter().enumerate() {
-            let row = spec.start.0 + r as u32;
-            let col = (spec.start.1 + c as u32) as u16;
-            match cell.action {
-                SaveAction::Skip => {}
-                SaveAction::Number(n) => {
-                    ws.write_number(row, col, n)?;
+    for _ in 0..100 {
+        let tmp = save_temp_sibling(path);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(mut out) => {
+                if let Err(err) = out.write_all(bytes).and_then(|_| out.sync_all()) {
+                    let _ = fs::remove_file(tmp);
+                    return Err(err.into());
                 }
-                SaveAction::Bool(b) => {
-                    ws.write_boolean(row, col, b)?;
-                }
-                SaveAction::Serial(serial, num_format) => {
-                    ws.write_number_with_format(
-                        row,
-                        col,
-                        serial,
-                        &rust_xlsxwriter::Format::new().set_num_format(num_format),
-                    )?;
-                }
-                SaveAction::Text => {
-                    ws.write_string(row, col, &cell.text)?;
-                }
+                return Ok(tmp);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
         }
     }
-    book.save(tmp)?;
-    Ok(())
+    anyhow::bail!("No available temporary file")
 }
 
 impl SheetView {
     fn first_cell(&self) -> Option<CellRef> {
         let sheet = self.loaded.as_ref()?;
-        (!sheet.is_empty()).then_some(sheet.start)
+        (!self.order.is_empty()).then_some(sheet.start)
     }
 
     fn clamp_cell(&self, cell: CellRef) -> Option<CellRef> {
         let sheet = self.loaded.as_ref()?;
-        if sheet.is_empty() {
+        if self.order.is_empty() {
             return None;
         }
-        let last_row = sheet.start.0 + sheet.rows - 1;
+        let last_row = sheet.start.0 + self.order.len() as u32 - 1;
         let last_col = sheet.start.1 + sheet.cols - 1;
         Some((
             cell.0.clamp(sheet.start.0, last_row),
@@ -1154,29 +1768,42 @@ impl SheetView {
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        let Some((anchor, head)) = self.selection else {
+        let Some((r0, r1, c0, c1)) = self.selection_bounds() else {
             return;
         };
-        let Some(sheet) = self.loaded.as_ref() else {
-            return;
-        };
-        let bounds = |a: u32, b: u32| -> std::ops::Range<usize> {
-            let lo = a.min(b) as usize;
-            let hi = a.max(b) as usize;
-            lo..hi + 1
-        };
-        let sheet_rows = bounds(anchor.0, head.0);
-        let sheet_cols = bounds(anchor.1, head.1);
-        // Clip to the used range relative grid.
-        let rel_rows = sheet_rows.start.saturating_sub(sheet.start.0 as usize)
-            ..sheet_rows.end.saturating_sub(sheet.start.0 as usize);
-        let rel_cols = sheet_cols.start.saturating_sub(sheet.start.1 as usize)
-            ..sheet_cols.end.saturating_sub(sheet.start.1 as usize);
-        let text = selection_tsv(&sheet.grid, rel_rows, rel_cols);
+        let sheet = self.loaded.as_ref().unwrap();
+        let text = selection_tsv(&self.order[r0..=r1], c0..c1 + 1, |r, c| {
+            self.display_value(sheet, r, c)
+        });
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
+    fn display_value<'a>(&'a self, sheet: &'a LoadedSheet, r: usize, c: usize) -> &'a str {
+        if self.formulas
+            && let Some(formula) = sheet.formula(r, c)
+        {
+            return formula;
+        }
+        sheet.value(&self.edits, self.sheet, r, c)
+    }
+
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_dirty() {
+            self.save_status =
+                Some("Keep this sheet open until edits are saved or exported".into());
+            cx.notify();
+            return;
+        }
+        self.edits.reset();
+        self.edit_target = None;
+        self.edit_subscription = None;
+        self.disk_source = None;
+        self.filter.clear();
+        self.sort = None;
+        self.order = Arc::default();
+        self.selection_cache.take();
+        self.panel = Panel::None;
+        self.save_status = None;
         self.watch.bump();
         let generation = self.watch.generation();
         self.probed = false;
@@ -1192,9 +1819,10 @@ impl SheetView {
 
         let path = self.path.clone();
         let requested = self.sheet;
+        let delimiter = self.delimiter;
         let work = cx
             .background_executor()
-            .spawn(async move { load_workbook_sheet(&path, requested) });
+            .spawn(async move { load_with_delimiter(&path, requested, delimiter) });
 
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
@@ -1202,13 +1830,16 @@ impl SheetView {
                 if !this.watch.fresh(generation) {
                     return;
                 }
+                this.loaded_stamp = Some(shared_stamp(outcome.stamp));
                 this.watch.observe(shared_stamp(outcome.stamp));
                 this.file_size = outcome.file_size;
                 this.probed = true;
                 match outcome.result {
                     Ok((active_sheet, sheet_data)) => {
                         this.sheet = active_sheet;
+                        this.disk_source = sheet_data.delimited.as_ref().map(|d| d.source.clone());
                         this.loaded = Some(sheet_data);
+                        this.refresh_order();
                         this.error = None;
                     }
                     Err(err) => {
@@ -1224,6 +1855,12 @@ impl SheetView {
 
     fn select_sheet(&mut self, index: u32, window: &mut Window, cx: &mut Context<Self>) {
         if index == self.sheet || self.error.is_some() {
+            return;
+        }
+        if self.is_dirty() {
+            self.save_status =
+                Some("Undo edits before switching · export a copy first to retain them".into());
+            cx.notify();
             return;
         }
         self.sheet = index;
@@ -1256,7 +1893,8 @@ impl SheetView {
     fn scroll_left(&self) -> f64 {
         let sheet = self.loaded.as_ref();
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
-        let content_w = GUTTER_WIDTH + sheet.map_or(0.0, |s| s.cols as f64 * COL_WIDTH);
+        let content_w = (GUTTER_WIDTH * self.zoom_scale())
+            + sheet.map_or(0.0, |s| s.cols as f64 * (COL_WIDTH * self.zoom_scale()));
         let max_scroll = (content_w - vw).max(0.0);
         (-px_f64(self.scroll_offset.x)).max(0.0).min(max_scroll)
     }
@@ -1272,9 +1910,14 @@ impl SheetView {
             return 0..cols.min(32);
         }
         let scroll_left = self.scroll_left();
-        let first = (((scroll_left - GUTTER_WIDTH) / COL_WIDTH).floor().max(0.0) as usize)
+        let first = (((scroll_left - (GUTTER_WIDTH * self.zoom_scale()))
+            / (COL_WIDTH * self.zoom_scale()))
+        .floor()
+        .max(0.0) as usize)
             .saturating_sub(COL_WINDOW_MARGIN);
-        let last = (((scroll_left - GUTTER_WIDTH + vw) / COL_WIDTH).ceil() as usize)
+        let last = (((scroll_left - (GUTTER_WIDTH * self.zoom_scale()) + vw)
+            / (COL_WIDTH * self.zoom_scale()))
+        .ceil() as usize)
             .saturating_add(COL_WINDOW_MARGIN)
             .min(cols);
         first.min(last)..last
@@ -1289,14 +1932,20 @@ impl SheetView {
 
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
         let j = cell.1.saturating_sub(sheet.start.1) as usize;
-        let window = self.column_window();
-        if j < window.start || j >= window.end {
-            let target = if j < window.start {
-                GUTTER_WIDTH + j as f64 * COL_WIDTH
+        let left = j as f64 * COL_WIDTH * self.zoom_scale();
+        let right = left + (GUTTER_WIDTH + COL_WIDTH) * self.zoom_scale();
+        let scroll = self.scroll_left();
+        if left < scroll || right > scroll + vw {
+            let target = if left < scroll {
+                left
             } else {
-                (GUTTER_WIDTH + (j + 1) as f64 * COL_WIDTH - vw).max(0.0)
+                ((GUTTER_WIDTH * self.zoom_scale())
+                    + (j + 1) as f64 * (COL_WIDTH * self.zoom_scale())
+                    - vw)
+                    .max(0.0)
             };
-            let content_w = GUTTER_WIDTH + sheet.cols as f64 * COL_WIDTH;
+            let content_w = (GUTTER_WIDTH * self.zoom_scale())
+                + sheet.cols as f64 * (COL_WIDTH * self.zoom_scale());
             let max_scroll = (content_w - vw).max(0.0);
             let y = self.scroll.0.borrow().base_handle.offset().y;
             self.scroll
@@ -1314,31 +1963,41 @@ impl SheetView {
         }
         let x = px_f64(position.x - self.viewport_bounds.origin.x);
         let y = px_f64(position.y - self.viewport_bounds.origin.y);
-        if x < 0.0 || y < 0.0 {
+        if x < (GUTTER_WIDTH * self.zoom_scale())
+            || y < 0.0
+            || y >= px_f64(self.viewport_bounds.size.height)
+            || x >= px_f64(self.viewport_bounds.size.width)
+        {
             return None;
         }
         let scroll_top = (-px_f64(self.scroll_offset.y)).max(0.0);
-        let row = ((y + scroll_top) / ROW_HEIGHT).floor();
-        if row < 0.0 || row >= sheet.rows as f64 {
+        let row = ((y + scroll_top) / (ROW_HEIGHT * self.zoom_scale())).floor();
+        if row < 0.0 || row >= self.order.len() as f64 {
             return None;
         }
         // Content x minus the leading gutter offset; clicks on the sticky
         // gutter itself select nothing.
-        let gx = x + self.scroll_left() - GUTTER_WIDTH;
+        let gx = x + self.scroll_left() - (GUTTER_WIDTH * self.zoom_scale());
         if gx < 0.0 {
             return None;
         }
-        let col = (gx / COL_WIDTH).floor();
+        let col = (gx / (COL_WIDTH * self.zoom_scale())).floor();
         if col >= sheet.cols as f64 {
             return None;
         }
         Some((sheet.start.0 + row as u32, sheet.start.1 + col as u32))
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(cell) = self.cell_at(event.position) else {
             return;
         };
+        window.focus(&self.focus);
         if event.modifiers.shift
             && let Some((anchor, _)) = self.selection
         {
@@ -1390,7 +2049,8 @@ impl SheetView {
     fn render_sheet_row(&self, rel_row: usize, cx: &mut Context<Self>) -> AnyElement {
         let sheet = self.loaded.as_ref().expect("rows render only when loaded");
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
-        let content_w = GUTTER_WIDTH + sheet.cols as f64 * COL_WIDTH;
+        let content_w = (GUTTER_WIDTH * self.zoom_scale())
+            + sheet.cols as f64 * (COL_WIDTH * self.zoom_scale());
         let row_w = vw.max(content_w);
         let scroll_left = self.scroll_left();
         let col_window = self.column_window();
@@ -1398,23 +2058,23 @@ impl SheetView {
 
         let mut row = div()
             .relative()
+            .text_size(px(13. * self.zoom_scale() as f32))
             .w(px(row_w as f32))
-            .h(px(ROW_HEIGHT as f32))
+            .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
             .flex_shrink_0();
 
         for j in col_window.clone() {
-            let cell = sheet
-                .grid
-                .get(rel_row)
-                .and_then(|r| r.get(j))
-                .cloned()
-                .unwrap_or_else(SheetCell::blank);
+            let source_row = self.order[rel_row];
+            let cell = &sheet.grid[source_row][j];
+            let value = self.display_value(sheet, source_row, j);
             let mut cell_el = div()
                 .absolute()
-                .left(px((GUTTER_WIDTH + j as f64 * COL_WIDTH) as f32))
+                .left(px(((GUTTER_WIDTH * self.zoom_scale())
+                    + j as f64 * (COL_WIDTH * self.zoom_scale()))
+                    as f32))
                 .top_0()
-                .w(px(COL_WIDTH as f32))
-                .h(px(ROW_HEIGHT as f32))
+                .w(px((COL_WIDTH * self.zoom_scale()) as f32))
+                .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
                 .flex()
                 .items_center()
                 .px_1()
@@ -1425,8 +2085,8 @@ impl SheetView {
             if cell.numeric {
                 cell_el = cell_el.justify_end();
             }
-            if !cell.text.is_empty() {
-                cell_el = cell_el.child(cell.text);
+            if !value.is_empty() {
+                cell_el = cell_el.child(value.to_owned());
             }
             row = row.child(cell_el);
         }
@@ -1439,15 +2099,16 @@ impl SheetView {
             && c1 >= col_window.start
             && c0 <= col_window.end.saturating_sub(1)
         {
-            let x = GUTTER_WIDTH + c0 as f64 * COL_WIDTH;
-            let w = (c1 - c0 + 1) as f64 * COL_WIDTH;
+            let x =
+                (GUTTER_WIDTH * self.zoom_scale()) + c0 as f64 * (COL_WIDTH * self.zoom_scale());
+            let w = (c1 - c0 + 1) as f64 * (COL_WIDTH * self.zoom_scale());
             row = row.child(
                 div()
                     .absolute()
                     .left(px(x as f32))
                     .top_0()
                     .w(px(w as f32))
-                    .h(px(ROW_HEIGHT as f32))
+                    .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
                     .border_1()
                     .border_color(cx.theme().accent)
                     .when(rel_row == r0, |el| el.border_t_1())
@@ -1456,14 +2117,14 @@ impl SheetView {
         }
 
         // Sticky row-number gutter pinned to the viewport's left edge.
-        let number = sheet.start.0 + rel_row as u32 + 1;
+        let number = sheet.start.0 + self.order[rel_row] as u32 + 1;
         row = row.child(
             div()
                 .absolute()
                 .left(px(scroll_left as f32))
                 .top_0()
-                .w(px(GUTTER_WIDTH as f32))
-                .h(px(ROW_HEIGHT as f32))
+                .w(px((GUTTER_WIDTH * self.zoom_scale()) as f32))
+                .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
                 .flex()
                 .items_center()
                 .justify_end()
@@ -1472,7 +2133,7 @@ impl SheetView {
                 .border_r_1()
                 .border_b_1()
                 .border_color(border)
-                .text_size(px(11.))
+                .text_size(px(11. * self.zoom_scale() as f32))
                 .text_color(cx.theme().muted_foreground)
                 .child(number.to_string()),
         );
@@ -1484,8 +2145,9 @@ impl SheetView {
         let border = cx.theme().border;
         let scroll_left = self.scroll_left();
         let mut header = div()
+            .flex_shrink_0()
             .relative()
-            .h(px(HEADER_HEIGHT as f32))
+            .h(px((HEADER_HEIGHT * self.zoom_scale()) as f32))
             .w_full()
             .overflow_hidden()
             .bg(cx.theme().muted);
@@ -1493,24 +2155,30 @@ impl SheetView {
             let Some(sheet) = self.loaded.as_ref() else {
                 break;
             };
-            let label = column_label(sheet.start.1 + j as u32);
+            let mut label = column_label(sheet.start.1 + j as u32);
+            if self.header && sheet.rows > 0 {
+                label.push_str(" · ");
+                label.extend(sheet.value(&self.edits, self.sheet, 0, j).chars().take(48));
+            }
             header = header.child(
                 div()
                     .absolute()
-                    .left(px(
-                        (GUTTER_WIDTH + j as f64 * COL_WIDTH - scroll_left) as f32
-                    ))
+                    .left(px(((GUTTER_WIDTH * self.zoom_scale())
+                        + j as f64 * (COL_WIDTH * self.zoom_scale())
+                        - scroll_left) as f32))
                     .top_0()
-                    .w(px(COL_WIDTH as f32))
+                    .w(px((COL_WIDTH * self.zoom_scale()) as f32))
                     .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11.))
+                    .text_size(px(11. * self.zoom_scale() as f32))
                     .text_color(cx.theme().muted_foreground)
                     .border_r_1()
                     .border_b_1()
                     .border_color(border)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .child(label),
             );
         }
@@ -1520,7 +2188,7 @@ impl SheetView {
                 .absolute()
                 .left_0()
                 .top_0()
-                .w(px(GUTTER_WIDTH as f32))
+                .w(px((GUTTER_WIDTH * self.zoom_scale()) as f32))
                 .h_full()
                 .bg(cx.theme().muted)
                 .border_r_1()
@@ -1536,6 +2204,7 @@ impl SheetView {
         };
         let mut strip = div()
             .id("sheet-tab-strip")
+            .flex_shrink_0()
             .h(px(STRIP_HEIGHT as f32))
             .w_full()
             .flex()
@@ -1545,7 +2214,11 @@ impl SheetView {
             .border_color(cx.theme().border);
         for (index, tab_name) in sheet.sheet_names.iter().enumerate() {
             let active = index == self.sheet as usize;
-            let name_label = tab_name.clone();
+            let name_label = if sheet.inventory.hidden.contains(tab_name) {
+                format!("{tab_name} (hidden)")
+            } else {
+                tab_name.clone()
+            };
             strip = strip.child(
                 div()
                     .id(("sheet-tab", index))
@@ -1553,7 +2226,7 @@ impl SheetView {
                     .px_2()
                     .flex()
                     .items_center()
-                    .text_size(px(12. * self.zoom_scale() as f32))
+                    .text_size(px(12.))
                     .when(active, |el| {
                         el.bg(cx.theme().background)
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1647,9 +2320,8 @@ impl crate::file_watch::Watched for SheetView {
         &mut self.watch
     }
     fn changed_on_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.edits.is_dirty() {
-            self.save_status =
-                Some("File changed on disk — save or discard edits before reloading".into());
+        if self.edits.is_dirty() || self.saving {
+            self.save_status = Some("File changed on disk · export a copy to retain edits".into());
             cx.notify();
             return;
         }
@@ -1663,10 +2335,598 @@ impl Focusable for SheetView {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SheetAction {
+    Panel(Panel),
+    Filter,
+    Reset,
+    Find,
+    Sort(bool),
+    Header,
+    Profile,
+    Formula,
+    Delimiter,
+    Undo,
+    Redo,
+    Paste,
+    ConfirmPaste,
+    CancelPaste,
+    DiscardCopy,
+    Scope,
+    Format,
+    Nulls,
+    Keys,
+    Types,
+    Export,
+}
+
+fn visible_text(text: &str) -> String {
+    text.replace('\t', " ⇥ ")
+        .replace('\r', "␍")
+        .replace('\n', "↵")
+}
+
+impl SheetView {
+    fn run_action(&mut self, action: SheetAction, window: &mut Window, cx: &mut Context<Self>) {
+        use SheetAction as A;
+        let Some(sheet) = self.loaded.clone() else {
+            return;
+        };
+        let (_, col) = self.selected_source().unwrap_or_default();
+        let query = self.query.read(cx).value().to_string();
+        match action {
+            A::Panel(p) => self.panel = if self.panel == p { Panel::None } else { p },
+            A::Header | A::Filter | A::Reset | A::Sort(_) => {
+                match action {
+                    A::Header => self.header = !self.header,
+                    A::Filter => self.filter = query,
+                    A::Reset => {
+                        self.filter.clear();
+                        self.sort = None;
+                    }
+                    A::Sort(desc) => self.sort = Some((col, desc)),
+                    _ => unreachable!(),
+                }
+                if !matches!(action, A::Header) || self.sort.is_some() || !self.filter.is_empty() {
+                    self.refresh_order();
+                }
+            }
+            A::Find => {
+                let needle = query.to_lowercase();
+                let cols = sheet.cols as usize;
+                let n = self.order.len() * cols;
+                let start = self.selection.map_or(0, |(_, h)| {
+                    (h.0 - sheet.start.0) as usize * cols + (h.1 - sheet.start.1) as usize + 1
+                });
+                let hit = (0..n).map(|i| (start + i) % n).find(|&i| {
+                    self.display_value(&sheet, self.order[i / cols], i % cols)
+                        .to_lowercase()
+                        .contains(&needle)
+                });
+                if let Some(i) = hit.filter(|_| !needle.is_empty()) {
+                    let cell = (
+                        sheet.start.0 + (i / cols) as u32,
+                        sheet.start.1 + (i % cols) as u32,
+                    );
+                    self.selection = Some((cell, cell));
+                    self.reveal_cell(cell);
+                    self.save_status = None;
+                } else {
+                    self.save_status = Some("No match in visible rows".into());
+                }
+            }
+            A::Profile => {
+                let mut empty = 0;
+                let mut numeric = 0;
+                let mut longest = 0;
+                for &r in &*self.order {
+                    if self.header && r == 0 {
+                        continue;
+                    }
+                    let value = sheet.value(&self.edits, self.sheet, r, col);
+                    empty += usize::from(value.is_empty());
+                    numeric += usize::from(
+                        matches!(sheet.grid[r][col].kind, CellKind::Number(_))
+                            && value == sheet.grid[r][col].text,
+                    );
+                    longest = longest.max(value.chars().count());
+                }
+                self.save_status = Some(format!(
+                    "Column {} · {empty} empty · {numeric} numeric · up to {longest} characters",
+                    column_label(sheet.start.1 + col as u32)
+                ));
+            }
+            A::Formula => {
+                self.formulas = !self.formulas;
+                self.save_status =
+                    (self.formulas && sheet.inventory.formulas.is_empty()).then(|| {
+                        if sheet.has_formulas {
+                            "Formula scan unavailable".into()
+                        } else {
+                            "No formulas detected".into()
+                        }
+                    });
+            }
+            A::Delimiter => {
+                if self.is_dirty() {
+                    self.save_status = Some("Finish edits before changing delimiter".into());
+                } else {
+                    self.delimiter = match self.delimiter {
+                        None => Some(','),
+                        Some(',') => Some(';'),
+                        Some(';') => Some('\t'),
+                        _ => None,
+                    };
+                    self.reload(window, cx);
+                }
+            }
+            A::DiscardCopy => {
+                if self.exported_revision == Some(self.edits.revision())
+                    && sheet.refusal(&self.path).is_some()
+                {
+                    self.edits.reset();
+                    self.edit_target = None;
+                    self.editing = false;
+                    self.refresh_order();
+                    self.save_status = Some("Returned to original values".into());
+                }
+            }
+            A::Undo | A::Redo => {
+                if matches!(action, A::Undo) {
+                    self.edits.undo();
+                } else {
+                    self.edits.redo();
+                }
+                self.edit_target = None;
+                self.paste.clear();
+                self.save_status = None;
+            }
+            A::Paste => {
+                let text = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .unwrap_or_default();
+                match omni_core::csv::parse_with_delimiter(&text, MAX_SHEET_CELLS, Some('\t')) {
+                    omni_core::csv::CsvParse::Table(table)
+                        if !table.rows.is_empty() && table.layout.malformed == 0 =>
+                    {
+                        self.paste = table.rows;
+                        self.save_status = None;
+                    }
+                    _ => {
+                        self.save_status =
+                            Some("Expected valid clipboard TSV within the sheet limit".into())
+                    }
+                }
+            }
+            A::CancelPaste => self.paste.clear(),
+            A::ConfirmPaste => {
+                let start = self
+                    .selection
+                    .map_or(0, |(_, h)| (h.0 - sheet.start.0) as usize);
+                if start + self.paste.len() > self.order.len()
+                    || self
+                        .paste
+                        .iter()
+                        .any(|r| col + r.len() > sheet.cols as usize)
+                {
+                    self.save_status = Some("Paste would extend outside the visible grid".into());
+                } else {
+                    for (i, row) in std::mem::take(&mut self.paste).into_iter().enumerate() {
+                        let r = self.order[start + i];
+                        for (j, text) in row.into_iter().enumerate() {
+                            self.edits.set_cell(
+                                self.sheet as usize,
+                                r,
+                                col + j,
+                                &sheet.grid[r][col + j].text,
+                                text,
+                            );
+                        }
+                    }
+                    self.edit_target = None;
+                    self.save_status = None;
+                }
+            }
+            A::Scope => {
+                self.export.scope = match self.export.scope {
+                    Scope::Selection => Scope::Visible,
+                    Scope::Visible => Scope::Sheet,
+                    Scope::Sheet if sheet.sheet_names.len() > 1 => Scope::Workbook,
+                    _ => Scope::Selection,
+                }
+            }
+            A::Format => {
+                self.export.format = match self.export.format {
+                    Format::Csv => Format::Tsv,
+                    Format::Tsv => Format::Json,
+                    Format::Json => Format::Jsonl,
+                    Format::Jsonl => Format::Markdown,
+                    Format::Markdown => Format::Html,
+                    Format::Html => Format::Xlsx,
+                    Format::Xlsx => Format::Csv,
+                }
+            }
+            A::Nulls => self.export.nulls = !self.export.nulls,
+            A::Keys => self.export.letters = !self.export.letters,
+            A::Types => self.export.all_text = !self.export.all_text,
+            A::Export => {
+                if let Some(cancel) = &self.exporting {
+                    cancel.store(true, Ordering::Relaxed);
+                } else {
+                    self.export_copy(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        use SheetAction as A;
+        let Some(sheet) = self.loaded.as_ref() else {
+            return div().children(self.save_status.clone()).into_any_element();
+        };
+        let button = |id: &'static str, label: String, action: A| {
+            Button::new(id)
+                .xsmall()
+                .label(label)
+                .on_click(cx.listener(move |this, _, w, cx| this.run_action(action, w, cx)))
+        };
+        let bar = |id: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .py_1()
+                .w_full()
+                .flex_shrink_0()
+                .overflow_x_scroll()
+                .whitespace_nowrap()
+                .text_size(px(12.))
+        };
+        let mut surface = div().flex().flex_col().flex_shrink_0().w_full();
+        if let Some(reason) = sheet.refusal(&self.path) {
+            let mode = if self.editing {
+                "Editing values copy · export only"
+            } else {
+                "Export only"
+            };
+            surface = surface.child(bar("sheet-readonly").child(format!("{mode} · {reason}")));
+        }
+        let mut main = bar("sheet-tools")
+            .child(button(
+                "sheet-filter",
+                "Find & sort".into(),
+                A::Panel(Panel::Tools),
+            ))
+            .child(button(
+                "sheet-record",
+                "Record".into(),
+                A::Panel(Panel::Record),
+            ))
+            .child(button(
+                "sheet-export",
+                "Export copy".into(),
+                A::Panel(Panel::Export),
+            ));
+        if sheet.delimited.is_some() {
+            main = main.child(button(
+                "sheet-source",
+                "Source".into(),
+                A::Panel(Panel::Source),
+            ));
+        } else if !self.editing {
+            main = main.child(button(
+                "sheet-formulas",
+                if self.formulas {
+                    "Show values"
+                } else {
+                    "Show formulas"
+                }
+                .into(),
+                A::Formula,
+            ));
+        }
+        if self.is_dirty()
+            && self.exported_revision == Some(self.edits.revision())
+            && sheet.refusal(&self.path).is_some()
+        {
+            main = main.child(button(
+                "sheet-discard-copy",
+                "Discard exported edits".into(),
+                A::DiscardCopy,
+            ));
+        }
+        if self.sort.is_some() || !self.filter.is_empty() {
+            main = main.child(button(
+                "sheet-reset-order",
+                format!("Reset · {} / {} rows", self.order.len(), sheet.rows),
+                A::Reset,
+            ));
+        }
+        surface = surface.child(main);
+        if self.editing && self.edit_target.is_none() {
+            surface = surface.child(
+                bar("sheet-no-selection")
+                    .child("No visible cells")
+                    .child(button("sheet-undo", "Undo".into(), A::Undo))
+                    .child(button("sheet-redo", "Redo".into(), A::Redo)),
+            );
+        }
+        if let Some((r, c)) = self.edit_target {
+            let at = address((sheet.start.0 + r as u32, sheet.start.1 + c as u32));
+            surface = surface.child(
+                bar("sheet-edit")
+                    .child(at)
+                    .child(
+                        div()
+                            .w(px(230.))
+                            .h(px(42.))
+                            .flex_shrink_0()
+                            .child(gpui_component::input::Input::new(&self.edit_input).small()),
+                    )
+                    .child(button("sheet-undo", "Undo".into(), A::Undo))
+                    .child(button("sheet-redo", "Redo".into(), A::Redo))
+                    .child(button("sheet-paste", "Paste TSV…".into(), A::Paste)),
+            );
+            if !self.paste.is_empty() {
+                surface = surface.child(
+                    bar("sheet-paste-confirm")
+                        .child(button("sheet-paste-ok", "Apply".into(), A::ConfirmPaste))
+                        .child(button(
+                            "sheet-paste-cancel",
+                            "Cancel".into(),
+                            A::CancelPaste,
+                        ))
+                        .child(format!(
+                            "{} × {} · {}",
+                            self.paste.len(),
+                            self.paste[0].len(),
+                            visible_text(&omni_core::csv::serialize_delimited(
+                                &self.paste[..3.min(self.paste.len())],
+                                '\t'
+                            ))
+                        )),
+                );
+            }
+        }
+        match self.panel {
+            Panel::None => {}
+            Panel::Tools => {
+                let mut tools = bar("sheet-query")
+                    .child(
+                        div()
+                            .w(px(146.))
+                            .flex_shrink_0()
+                            .child(gpui_component::input::Input::new(&self.query).small()),
+                    )
+                    .child(button("sheet-find-next", "Next".into(), A::Find))
+                    .child(button("sheet-apply-filter", "Filter".into(), A::Filter))
+                    .child(button("sheet-reset", "Reset".into(), A::Reset))
+                    .child(button(
+                        "sheet-header",
+                        if self.header {
+                            "Header on"
+                        } else {
+                            "Header off"
+                        }
+                        .into(),
+                        A::Header,
+                    ))
+                    .child(button("sheet-sort-up", "A–Z".into(), A::Sort(false)))
+                    .child(button("sheet-sort-down", "Z–A".into(), A::Sort(true)))
+                    .child(button("sheet-profile", "Profile column".into(), A::Profile));
+                if let Some(sep) = self.delimiter_label() {
+                    tools = tools.child(button(
+                        "sheet-delimiter",
+                        format!(
+                            "{} · {sep}",
+                            if self.delimiter.is_some() {
+                                "Manual"
+                            } else {
+                                "Auto"
+                            }
+                        ),
+                        A::Delimiter,
+                    ));
+                }
+                surface = surface.child(tools);
+            }
+            Panel::Record | Panel::Source => {
+                if let Some((r, _)) = self.selected_source() {
+                    let text = if let Some(data) = sheet
+                        .delimited
+                        .as_ref()
+                        .filter(|_| self.panel == Panel::Source)
+                    {
+                        data.layout.record(
+                            &data.source,
+                            r,
+                            data.delimiter,
+                            sheet.cols as usize,
+                            |c| {
+                                (
+                                    &sheet.grid[r][c].text,
+                                    sheet.value(&self.edits, self.sheet, r, c),
+                                )
+                            },
+                        )
+                    } else {
+                        (0..sheet.cols as usize)
+                            .map(|c| {
+                                let label = if self.header {
+                                    sheet.value(&self.edits, self.sheet, 0, c).to_owned()
+                                } else {
+                                    column_label(sheet.start.1 + c as u32)
+                                };
+                                format!("{label} = {}", sheet.value(&self.edits, self.sheet, r, c))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("   ·   ")
+                    };
+                    surface = surface.child(bar("sheet-detail").child(format!(
+                        "Row {}   {}",
+                        sheet.start.0 + r as u32 + 1,
+                        visible_text(&text)
+                    )));
+                }
+            }
+            Panel::Export => {
+                let e = self.export;
+                let scope = match e.scope {
+                    Scope::Selection => "Selection",
+                    Scope::Visible => "Visible rows",
+                    Scope::Sheet => "Sheet",
+                    Scope::Workbook => "Each sheet",
+                };
+                let mut options = bar("sheet-export-options")
+                    .child(button("sheet-export-scope", scope.into(), A::Scope))
+                    .child(button(
+                        "sheet-export-type",
+                        e.format.ext().to_uppercase(),
+                        A::Format,
+                    ))
+                    .child(button(
+                        "sheet-export-run",
+                        if self.exporting.is_some() {
+                            "Cancel"
+                        } else {
+                            "Write copy"
+                        }
+                        .into(),
+                        A::Export,
+                    ))
+                    .child(button(
+                        "sheet-header-toggle",
+                        if self.header {
+                            "Header on"
+                        } else {
+                            "Header off"
+                        }
+                        .into(),
+                        A::Header,
+                    ));
+                if matches!(e.format, Format::Json | Format::Jsonl) {
+                    options = options
+                        .child(button(
+                            "sheet-nulls",
+                            if e.nulls {
+                                "Empty → null"
+                            } else {
+                                "Empty → string"
+                            }
+                            .into(),
+                            A::Nulls,
+                        ))
+                        .child(button(
+                            "sheet-keys",
+                            if e.letters {
+                                "Column letters"
+                            } else {
+                                "Suffix duplicate keys"
+                            }
+                            .into(),
+                            A::Keys,
+                        ));
+                }
+                if e.format == Format::Xlsx {
+                    options = options.child(button(
+                        "sheet-types",
+                        if e.all_text {
+                            "All text"
+                        } else {
+                            "Keep numbers and booleans"
+                        }
+                        .into(),
+                        A::Types,
+                    ));
+                }
+                surface = surface.child(options);
+                if let Some((rows, cols)) = self.export_bounds() {
+                    let all = matches!(e.scope, Scope::Sheet | Scope::Workbook);
+                    let sample = rows
+                        .clone()
+                        .take(4)
+                        .map(|r| if all { r } else { self.order[r] })
+                        .collect::<Vec<_>>();
+                    // Limit preview work for wide sheets. The writer always
+                    // processes the full requested rectangle.
+                    let sample_cols = cols.start..cols.end.min(cols.start + 12);
+                    let data = ExportData {
+                        sheet,
+                        edits: &self.edits,
+                        index: self.sheet,
+                        rows: &sample,
+                        cols: sample_cols,
+                        header: self.header,
+                    };
+                    let preview = data
+                        .encode(e, true)
+                        .map(|b| {
+                            String::from_utf8_lossy(&b)
+                                .chars()
+                                .take(600)
+                                .collect::<String>()
+                        })
+                        .unwrap_or_else(|e| e.to_string());
+                    let range = match e.scope {
+                        Scope::Selection => self.selection_label().unwrap_or_default(),
+                        Scope::Workbook => format!("{} sheets", sheet.sheet_names.len()),
+                        _ => format!("{} × {}", rows.len(), cols.len()),
+                    };
+                    let hidden = if e.scope == Scope::Workbook {
+                        "all sheets including hidden"
+                    } else if all {
+                        "includes filtered rows"
+                    } else {
+                        "visible order only"
+                    };
+                    let destination = name(&self.path);
+                    let revision = self.edits.revision();
+                    let details =
+                        format!("Revision {revision} · {range} · {hidden} · beside {destination}");
+                    let losses = "Values only · formulas, macros, styles and objects omitted · dates as text";
+                    surface = surface
+                        .child(bar("sheet-export-range").child(details))
+                        .child(bar("sheet-export-loss").child(losses));
+                    if sheet.delimited.is_none() {
+                        surface = surface.child(
+                            bar("sheet-export-hidden")
+                                .child("Rows hidden by the workbook are included"),
+                        );
+                    }
+                    if matches!(e.format, Format::Csv | Format::Tsv) {
+                        surface = surface.child(bar("sheet-open-risk").child(
+                            "Spreadsheet apps may interpret text as formulas, dates or numbers",
+                        ));
+                    }
+                    surface = surface.child(
+                        bar("sheet-preview").child(format!("Sample · {}", visible_text(&preview))),
+                    );
+                } else {
+                    surface = surface
+                        .child(bar("sheet-no-range").child("Select cells to preview and export"));
+                }
+            }
+        }
+        if let Some(msg) = &self.save_status {
+            surface = surface.child(bar("sheet-status").child(msg.clone()));
+        }
+        surface.into_any_element()
+    }
+}
+
 impl Render for SheetView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.bind_editor(window, cx);
         let run_cb = self.workspace_run.clone();
         let is_editing = self.editing;
+        let export_only = self
+            .loaded
+            .as_ref()
+            .is_some_and(|sheet| sheet.refusal(&self.path).is_some());
         let context_menu = move |mut menu: PopupMenu,
                                  w: &mut Window,
                                  _: &mut Context<PopupMenu>| {
@@ -1697,6 +2957,8 @@ impl Render for SheetView {
             );
             let edit_label = if is_editing {
                 "View Spreadsheet"
+            } else if export_only {
+                "Edit Values Copy"
             } else {
                 "Edit Spreadsheet"
             };
@@ -1756,7 +3018,7 @@ impl Render for SheetView {
         } else if !self.probed {
             div().size_full().into_any_element()
         } else {
-            let row_count = self.loaded.as_ref().map_or(0, |s| s.rows as usize);
+            let row_count = self.order.len();
             let weak = cx.weak_entity();
             let empty = self.loaded.as_ref().is_some_and(|s| s.is_empty());
             let list = uniform_list(
@@ -1764,7 +3026,7 @@ impl Render for SheetView {
                 row_count,
                 cx.processor(|this, range: Range<usize>, _, cx| {
                     range
-                        .filter(|i| this.loaded.as_ref().is_some_and(|s| *i < s.rows as usize))
+                        .filter(|i| *i < this.order.len())
                         .collect::<Vec<_>>()
                         .into_iter()
                         .map(|i| this.render_sheet_row(i, cx))
@@ -1791,6 +3053,7 @@ impl Render for SheetView {
                     div()
                         .absolute()
                         .inset_0()
+                        .top(px(STRIP_HEIGHT as f32))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1800,89 +3063,6 @@ impl Render for SheetView {
             }
             body.into_any_element()
         };
-
-        let edit_bar = self.editing.then(|| {
-            let cell_ref = self
-                .selection
-                .map(|(_, head)| format!("{}{}", column_label(head.1), head.0 + 1))
-                .unwrap_or_else(|| "A1".into());
-            let status = self.save_status.clone().unwrap_or_else(|| {
-                if self.edits.is_dirty() {
-                    "Unsaved"
-                } else {
-                    "Edit mode"
-                }
-                .into()
-            });
-            div()
-                .h(px(34.))
-                .flex_shrink_0()
-                .px_2()
-                .flex()
-                .items_center()
-                .gap_2()
-                .bg(cx.theme().muted)
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(div().text_size(px(12.)).child(cell_ref))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(120.))
-                        .child(gpui_component::input::Input::new(&self.edit_input).small()),
-                )
-                .child(
-                    Button::new("sheet-apply-cell")
-                        .label("Apply")
-                        .xsmall()
-                        .on_click(cx.listener(|this, _, _, cx| this.apply_inline_edit(cx))),
-                )
-                .child(
-                    Button::new("sheet-undo-cell")
-                        .label("Undo")
-                        .xsmall()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.edits.undo().is_some() {
-                                this.save_status = Some("Undid edit".into());
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("sheet-redo-cell")
-                        .label("Redo")
-                        .xsmall()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.edits.redo().is_some() {
-                                this.save_status = Some("Redid edit".into());
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("sheet-save-file")
-                        .label("Save")
-                        .xsmall()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_edits(cx).detach();
-                        })),
-                )
-                .child(
-                    Button::new("sheet-done-edit")
-                        .label("View")
-                        .xsmall()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.editing = false;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(status),
-                )
-        });
 
         let surface = div()
             .id("sheet-viewer-surface")
@@ -1899,7 +3079,7 @@ impl Render for SheetView {
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
-            .children(edit_bar)
+            .child(self.controls(cx))
             .child(div().flex_1().min_h_0().relative().child(content));
 
         div()
@@ -1933,7 +3113,7 @@ mod tests {
         assert_eq!(trim_number(2.0), "2");
         assert_eq!(trim_number(-3.0), "-3");
         assert_eq!(trim_number(2.5), "2.5");
-        assert_eq!(trim_number(3.14159265), "3.141593");
+        assert_eq!(trim_number(3.14159265), "3.14159265");
         assert_eq!(trim_number(0.1), "0.1");
         assert_eq!(trim_number(-0.0), "0");
         assert_eq!(trim_number(1e20), "100000000000000000000");
@@ -2049,7 +3229,7 @@ mod tests {
         let path = dir.join("exports.csv");
         fs::write(&path, "Name,Qty\nWidget,4\nGadget,\n").unwrap();
         let stamp: FileStamp = None;
-        let outcome = load_delimited_sheet(&path, stamp, 0, 7);
+        let outcome = load_delimited_sheet(&path, stamp, 0, None);
         // The stale sheet index clamps to the single sheet.
         let (sheet, loaded) = match outcome.result {
             Ok((sheet, loaded)) => (sheet, loaded),
@@ -2065,7 +3245,10 @@ mod tests {
         // The used range renders through the same grid model and a
         // selection copies as TSV.
         let range = loaded.grid.clone();
-        assert_eq!(selection_tsv(&range, 0..2, 0..2), "Name\tQty\nWidget\t4");
+        assert_eq!(
+            selection_tsv(&[0, 1], 0..2, |r, c| &range[r][c].text),
+            "Name\tQty\nWidget\t4"
+        );
         fs::remove_dir_all(dir).ok();
     }
 
@@ -2081,10 +3264,10 @@ mod tests {
             text.push_str("1,2,3\n");
         }
         fs::write(&path, text).unwrap();
-        let outcome = load_delimited_sheet(&path, None, 0, 0);
+        let outcome = load_delimited_sheet(&path, None, 0, None);
         match outcome.result {
             Err(LoadError::TooLarge { cells }) => assert!(cells > MAX_SHEET_CELLS),
-            other => panic!("past the cap must reject"),
+            _ => panic!("past the cap must reject"),
         }
         fs::remove_dir_all(dir).ok();
     }
@@ -2092,9 +3275,15 @@ mod tests {
     #[::core::prelude::v1::test]
     fn selection_copies_tsv_rows_and_cells() {
         let grid = grid_from(&[&["Name", "Qty"], &["Widget", "4"], &["Gadget", ""]]);
-        assert_eq!(selection_tsv(&grid, 0..2, 0..2), "Name\tQty\nWidget\t4");
-        assert_eq!(selection_tsv(&grid, 1..3, 0..2), "Widget\t4\nGadget\t");
-        assert_eq!(selection_tsv(&grid, 0..1, 1..2), "Qty");
+        assert_eq!(
+            selection_tsv(&[0, 1], 0..2, |r, c| &grid[r][c].text),
+            "Name\tQty\nWidget\t4"
+        );
+        assert_eq!(
+            selection_tsv(&[1, 2], 0..2, |r, c| &grid[r][c].text),
+            "Widget\t4\nGadget\t"
+        );
+        assert_eq!(selection_tsv(&[0], 1..2, |r, c| &grid[r][c].text), "Qty");
     }
 
     fn write_fixture(path: &Path, build: impl FnOnce(&mut rust_xlsxwriter::Workbook)) {
@@ -2307,74 +3496,14 @@ mod tests {
             used_cells: 1,
             container,
             has_formulas: false,
+            inventory: Inventory::default(),
+            delimited: None,
         }
     }
 
     #[::core::prelude::v1::test]
-    fn save_actions_follow_loaded_types_not_parse_attempts() {
-        // Loaded strings stay strings verbatim — no parse coercion.
-        assert_eq!(
-            save_action(CellKind::Text, "00123", "00123"),
-            SaveAction::Text
-        );
-        // A numeric cell re-parses the edited text.
-        assert_eq!(
-            save_action(CellKind::Number(123.0), "123", "00123"),
-            SaveAction::Number(123.0)
-        );
-        assert_eq!(
-            save_action(CellKind::Number(4.0), "4", "abc"),
-            SaveAction::Text
-        );
-        assert_eq!(
-            save_action(CellKind::Number(4.0), "4", "inf"),
-            SaveAction::Text
-        );
-        // Blank cells: typed numbers become numbers, text stays text.
-        assert_eq!(save_action(CellKind::Blank, "", "hello"), SaveAction::Text);
-        assert_eq!(
-            save_action(CellKind::Blank, "", "42"),
-            SaveAction::Number(42.0)
-        );
-        // Bools: TRUE/FALSE spellings persist as bools, anything else text.
-        assert_eq!(
-            save_action(CellKind::Bool(false), "FALSE", "TRUE"),
-            SaveAction::Bool(true)
-        );
-        assert_eq!(
-            save_action(CellKind::Bool(false), "FALSE", "maybe"),
-            SaveAction::Text
-        );
-        // Untouched datetimes keep their exact serial and display format;
-        // edited ones fall back to the numeric/text rules.
-        assert_eq!(
-            save_action(
-                CellKind::Serial(45000.0, DATE_NUM_FORMAT),
-                "2023-03-15",
-                "2023-03-15"
-            ),
-            SaveAction::Serial(45000.0, DATE_NUM_FORMAT)
-        );
-        assert_eq!(
-            save_action(
-                CellKind::Serial(45000.0, DATE_NUM_FORMAT),
-                "2023-03-15",
-                "2023"
-            ),
-            SaveAction::Number(2023.0)
-        );
-        // Empty stays empty.
-        assert_eq!(save_action(CellKind::Text, "x", ""), SaveAction::Skip);
-        assert_eq!(save_action(CellKind::Blank, "", ""), SaveAction::Skip);
-    }
-
-    #[::core::prelude::v1::test]
     fn save_refusal_prioritizes_reasons() {
-        // An allowed plain single-sheet xlsx has no refusal.
-        assert_eq!(
-            save_refusal(1, Path::new("a.xlsx"), WorkbookContainer::Xlsx, false),
-            None
-        );
+        assert!(save_refusal(1, Path::new("a.xlsx"), WorkbookContainer::Xlsx, false).is_some());
         assert_eq!(
             save_refusal(1, Path::new("a.csv"), WorkbookContainer::Delimited, false),
             None
@@ -2517,7 +3646,7 @@ mod tests {
         }
         assert_eq!(fs::read(&path).unwrap(), bytes_before);
 
-        // A formula-free single sheet scans clean and stays saveable.
+        // Even a formula-free workbook may contain unsupported parts.
         let clean = dir.join("clean.xlsx");
         write_fixture(&clean, |book| {
             let sheet = book.add_worksheet().set_name("Data").unwrap();
@@ -2531,103 +3660,7 @@ mod tests {
             &omni_core::sheet_edit::SheetEdits::new(),
             0,
         )
-        .expect("formula-free single sheet saves");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[::core::prelude::v1::test]
-    fn round_trip_preserves_loaded_cell_types_verbatim() {
-        let dir = std::env::temp_dir().join(format!("omni-xlsx-types-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let path = dir.join("types.xlsx");
-        write_fixture(&path, |book| {
-            let sheet = book.add_worksheet().set_name("Data").unwrap();
-            sheet.write_string(0, 0, "00123").unwrap();
-            sheet.write(0, 1, 4).unwrap();
-            // (0,2) stays empty inside the used range.
-            sheet.write_string(0, 3, "z").unwrap();
-            sheet.write_boolean(1, 0, true).unwrap();
-            let date_fmt = rust_xlsxwriter::Format::new().set_num_format("yyyy-mm-dd");
-            sheet
-                .write_number_with_format(2, 0, 45000.0, &date_fmt)
-                .unwrap();
-        });
-
-        let (_, loaded) = load_workbook_sheet(&path, 0).result.expect("load");
-        assert_eq!(loaded.container, WorkbookContainer::Xlsx);
-        assert!(!loaded.has_formulas);
-        perform_save(&path, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0)
-            .expect("single-sheet plain xlsx saves");
-
-        let mut wb = calamine::open_workbook_auto(&path).expect("reopen");
-        let range = wb.worksheet_range("Data").expect("Data sheet");
-        assert_eq!(
-            range.get_value((0, 0)),
-            Some(&Data::String("00123".to_owned()))
-        );
-        assert!(matches!(range.get_value((0, 1)), Some(Data::Float(f)) if *f == 4.0));
-        // Empty stays empty.
-        assert!(matches!(range.get_value((0, 2)), None | Some(Data::Empty)));
-        assert_eq!(range.get_value((0, 3)), Some(&Data::String("z".to_owned())));
-        assert_eq!(range.get_value((1, 0)), Some(&Data::Bool(true)));
-        match range.get_value((2, 0)) {
-            Some(Data::DateTime(dt)) => assert!((dt.as_f64() - 45000.0).abs() < 1e-9),
-            other => panic!("date cell must survive as a date-formatted serial, got {other:?}"),
-        }
-
-        // Edited cells keep their loaded type: a string cell edited stays a
-        // string, a numeric cell edited to non-numeric text becomes text,
-        // and numeric edits stay numeric.
-        let (_, reloaded) = load_workbook_sheet(&path, 0).result.expect("reload");
-        let mut edits = omni_core::sheet_edit::SheetEdits::new();
-        assert!(edits.set_cell(0, 0, 0, "00123", "00124".to_owned()));
-        assert!(edits.set_cell(0, 0, 1, "4", "not-a-number".to_owned()));
-        perform_save(&path, &reloaded, &edits, 0).expect("edited save");
-
-        let mut wb = calamine::open_workbook_auto(&path).expect("reopen edited");
-        let range = wb.worksheet_range("Data").expect("Data sheet");
-        assert_eq!(
-            range.get_value((0, 0)),
-            Some(&Data::String("00124".to_owned()))
-        );
-        assert_eq!(
-            range.get_value((0, 1)),
-            Some(&Data::String("not-a-number".to_owned()))
-        );
-
-        // A cell that reached disk as text keeps text type: the loaded
-        // variant rules, so a numeric-looking edit into it never flips the
-        // column back silently.
-        let (_, reloaded) = load_workbook_sheet(&path, 0).result.expect("reload 2");
-        let mut edits = omni_core::sheet_edit::SheetEdits::new();
-        assert!(edits.set_cell(0, 0, 1, "not-a-number", "7.25".to_owned()));
-        perform_save(&path, &reloaded, &edits, 0).expect("text-cell numeric edit save");
-        let mut wb = calamine::open_workbook_auto(&path).expect("reopen text-cell");
-        let range = wb.worksheet_range("Data").expect("Data sheet");
-        assert_eq!(
-            range.get_value((0, 1)),
-            Some(&Data::String("7.25".to_owned()))
-        );
-
-        // A numeric cell edited to another number writes back as a number.
-        // The fixture's only cell sits at absolute (0,1) = relative (0,0).
-        let types2 = dir.join("types2.xlsx");
-        write_fixture(&types2, |book| {
-            let sheet = book.add_worksheet().set_name("Data").unwrap();
-            sheet.write(0, 1, 4).unwrap();
-        });
-        let (_, reloaded) = load_workbook_sheet(&types2, 0).result.expect("reload 3");
-        assert_eq!(reloaded.start, (0, 1));
-        let mut edits = omni_core::sheet_edit::SheetEdits::new();
-        assert!(edits.set_cell(0, 0, 0, "4", "9.5".to_owned()));
-        perform_save(&types2, &reloaded, &edits, 0).expect("numeric edit save");
-        let mut wb = calamine::open_workbook_auto(&types2).expect("reopen numeric");
-        let range = wb.worksheet_range("Data").expect("Data sheet");
-        match range.get_value((0, 1)) {
-            Some(Data::Float(f)) if *f == 9.5 => {}
-            other => panic!("numeric edit must write a number, got {other:?}"),
-        }
-
+        .expect_err("formula-free workbooks are still export only");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2635,11 +3668,8 @@ mod tests {
     fn unique_temp_sibling_beats_a_preempted_name() {
         let dir = std::env::temp_dir().join(format!("omni-xlsx-tempt-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let path = dir.join("raced.xlsx");
-        write_fixture(&path, |book| {
-            let sheet = book.add_worksheet().set_name("Data").unwrap();
-            sheet.write(0, 0, "v1").unwrap();
-        });
+        let path = dir.join("raced.csv");
+        fs::write(&path, "v1").unwrap();
         // Pre-create exactly the temp name the next save would mint: the
         // save must advance past it, never truncate it, and still succeed.
         let preempted = save_temp_sibling(&path);
@@ -2649,11 +3679,7 @@ mod tests {
         perform_save(&path, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0)
             .expect("save succeeds past a preempted temp name");
 
-        // rust_xlsxwriter output is deterministic, so an unchanged rewrite is
-        // byte-identical — verify the atomic rewrite by re-parsing instead.
-        let mut saved = calamine::open_workbook_auto(&path).expect("reparse saved target");
-        let range = saved.worksheet_range("Data").expect("Data sheet");
-        assert_eq!(range.get((0, 0)).map(|v| v.to_string()), Some("v1".into()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "v1");
         assert_eq!(
             fs::read(&preempted).unwrap(),
             b"sentinel-content",
@@ -2687,5 +3713,152 @@ mod tests {
         // Delimited text is written verbatim — no numeric coercion.
         assert_eq!(saved, "Name,Qty\nWidget,00123\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn save_and_tsv_agree_before_after_and_across_conflict() {
+        let dir = std::env::temp_dir().join(format!("omni-sheet-fidelity-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.csv");
+        let original = "\u{feff}Id;Text;Tag\r\n00123;\"first\nsecond\"\r\nend";
+        fs::write(&path, original).unwrap();
+        let (_, sheet) = load_workbook_sheet(&path, 0).result.unwrap();
+        let mut edits = SheetEdits::new();
+        edits.set_cell(0, 1, 1, "first\nsecond", "x\ty\nz".into());
+        let copy =
+            |edits: &SheetEdits| selection_tsv(&[1], 0..2, |r, c| sheet.value(edits, 0, r, c));
+        assert_eq!(copy(&edits), "00123\t\"x\ty\nz\"");
+        let saved = save_checked(&path, &sheet, &edits, 0, original).unwrap();
+        assert_eq!(&*saved, "\u{feff}Id;Text;Tag\r\n00123;\"x\ty\nz\"\r\nend");
+        edits.clear_dirty();
+        assert_eq!(copy(&edits), "00123\t\"x\ty\nz\"");
+        edits.undo();
+        fs::write(&path, b"external").unwrap();
+        assert!(save_checked(&path, &sheet, &edits, 0, &saved).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        assert!(edits.is_dirty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn styled_merges_are_export_only_and_named_ranges_are_visible() {
+        let dir = std::env::temp_dir().join(format!("omni-sheet-merge-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rich.xlsx");
+        write_fixture(&path, |book| {
+            let sheet = book.add_worksheet().set_name("Data").unwrap();
+            sheet
+                .merge_range(
+                    3,
+                    2,
+                    3,
+                    4,
+                    "Title",
+                    &rust_xlsxwriter::Format::new().set_bold(),
+                )
+                .unwrap();
+            sheet.write_number(4, 2, 1.23456789).unwrap();
+            book.define_name("Heading", "=Data!$C$4").unwrap();
+        });
+        let original = fs::read(&path).unwrap();
+        let (_, sheet) = load_workbook_sheet(&path, 0).result.unwrap();
+        assert_eq!(sheet.inventory.merges.as_ref().unwrap()[0].start, (3, 2));
+        assert!(sheet.inventory.names.iter().any(|n| n.contains("Heading")));
+        let mut edits = SheetEdits::new();
+        edits.set_cell(0, 0, 0, "Title", "00123".into());
+        assert!(perform_save(&path, &sheet, &edits, 0).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let data = ExportData {
+            sheet: &sheet,
+            edits: &edits,
+            index: 0,
+            rows: &[0, 1],
+            cols: 0..1,
+            header: false,
+        };
+        let bytes = data
+            .encode(
+                Export {
+                    format: Format::Xlsx,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        let out = publish_export(&path, 0, Format::Xlsx, &bytes).unwrap();
+        let second = publish_export(&path, 0, Format::Xlsx, &bytes).unwrap();
+        assert_ne!(out, second);
+        let mut book = open_workbook_auto(&out).unwrap();
+        let values = book.worksheet_range_at(0).unwrap().unwrap();
+        assert_eq!(values.get((0, 0)), Some(&Data::String("00123".into())));
+        assert_eq!(values.get((1, 0)), Some(&Data::Float(1.23456789)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn formula_inspection_uses_absolute_coordinates_on_hidden_sheet() {
+        let dir = std::env::temp_dir().join(format!("omni-sheet-hidden-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hidden.xlsx");
+        write_fixture(&path, |book| {
+            book.add_worksheet().write(0, 0, "Data").unwrap();
+            let hidden = book
+                .add_worksheet()
+                .set_name("Hidden")
+                .unwrap()
+                .set_hidden(true);
+            hidden.write(1, 1, "ID").unwrap();
+            hidden
+                .write_formula(3, 2, rust_xlsxwriter::Formula::new("=2+3").set_result("5"))
+                .unwrap();
+        });
+        let (_, sheet) = load_workbook_sheet(&path, 1).result.unwrap();
+        assert_eq!(sheet.formula(2, 1), Some("=2+3"));
+        assert_eq!(sheet.inventory.hidden, ["Hidden"]);
+        assert_eq!(sheet.cell((3, 2)).text, "5");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn json_headers_nulls_and_escaped_table_output() {
+        let mut sheet = manual_loaded(WorkbookContainer::Delimited);
+        sheet.grid = grid_from(&[
+            &["id", "id", "id_2"],
+            &["00123", "", "<x>|"],
+            &["02", "a", "b"],
+        ]);
+        let edits = SheetEdits::new();
+        let data = ExportData {
+            sheet: &sheet,
+            edits: &edits,
+            index: 0,
+            rows: &[2, 1],
+            cols: 0..3,
+            header: true,
+        };
+        let encode = |format| {
+            String::from_utf8(
+                data.encode(
+                    Export {
+                        format,
+                        nulls: true,
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let json: serde_json::Value = serde_json::from_str(&encode(Format::Json)).unwrap();
+        assert_eq!(json[0]["id"], "02");
+        assert_eq!(
+            json[1],
+            serde_json::json!({"id":"00123","id_2":null,"id_2_2":"<x>|"})
+        );
+        assert_eq!(encode(Format::Jsonl).lines().count(), 2);
+        assert!(encode(Format::Html).contains("&lt;x&gt;"));
+        assert!(encode(Format::Markdown).contains("&lt;x&gt;\\|"));
+        assert_eq!(encode(Format::Csv), "02,a,b\n00123,,<x>|\n");
     }
 }

@@ -698,7 +698,17 @@ impl TabView {
             }
             Self::Sheet(view) => {
                 let sheet = view.read(cx);
-                if let Some(address) = sheet.footer_selection() {
+                if let Some(delimiter) = sheet.delimiter_label() {
+                    info.prepend(delimiter);
+                }
+                if let TabSummary::Sheet {
+                    rows: Some(rows), ..
+                } = &summary
+                    && sheet.visible_rows() != *rows as usize
+                {
+                    info.prepend(&format!("{} visible", sheet.visible_rows()));
+                }
+                if let Some(address) = sheet.selection_label() {
                     info.prepend(&address);
                 }
                 sheet.footer_error()
