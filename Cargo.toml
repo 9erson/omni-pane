@@ -18,3 +18,12 @@ toml = "0.9"
 [profile.dev]
 debug = 0
 incremental = false
+
+# Perf: hot third-party parsers stay optimized in dev builds so debug-run
+# latency matches what users feel (see docs/perf/final.md).
+[profile.dev.package."serde_json"]
+opt-level = 3
+[profile.dev.package."pulldown-cmark"]
+opt-level = 3
+[profile.dev.package."png"]
+opt-level = 3
