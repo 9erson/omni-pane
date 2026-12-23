@@ -6,6 +6,7 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{Cursor, Read, Seek, SeekFrom},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 use zip::ZipArchive;
@@ -554,4 +555,50 @@ fn document_text(bytes: &[u8]) -> Result<String> {
 fn extracts_body_without_code() {
     let body=document_text(b"<!DOCTYPE html><html><head><title>Title</title></head><body><p>Hello</p><script>ignored</script></body></html>").unwrap();
     assert_eq!(body, "Hello\n");
+}
+
+/// Open the EPUB package at `path` for the dedicated reading surface (#383):
+/// package metadata, spine and navigation resolved through the same bounded
+/// parser the pager uses. `Ok(None)` when the archive is recognized but is
+/// not an EPUB.
+pub(super) fn epub_book(path: &Path, cancelled: &AtomicBool) -> Result<Option<epub::EpubBook>> {
+    let mut file = File::open(path)?;
+    let mut head = vec![0u8; 512];
+    let read = file.read(&mut head)?;
+    head.truncate(read);
+    ensure!(recognized(&head), "Not an archive");
+    file.rewind()?;
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (index, mut zip) = zip_index(file, None, cancelled)?;
+    let enabled: HashSet<&str> = index
+        .entries
+        .iter()
+        .filter(|e| e.enabled())
+        .map(|e| e.name.as_str())
+        .collect();
+    if !epub::is_epub_archive(&extension, &mut zip, &enabled) {
+        return Ok(None);
+    }
+    let ordered: Vec<&str> = index.entries.iter().map(|e| e.name.as_str()).collect();
+    Ok(Some(epub::parse_package(
+        &mut zip, &enabled, &ordered, cancelled,
+    )?))
+}
+
+/// Extract the reading content for one EPUB chapter member (#383). A missing
+/// member resolves to [`epub::ChapterContent::Unavailable`]; a member the
+/// archive bounds refuse (encrypted, oversized, unsafe) errors and the
+/// reading surface degrades the same way.
+pub(super) fn epub_chapter_content(
+    path: &Path,
+    member: &str,
+    cancelled: &AtomicBool,
+) -> Result<epub::ChapterContent> {
+    let file = File::open(path)?;
+    let (index, _zip) = zip_index(file, Some(member), cancelled)?;
+    Ok(epub::chapter_content(index.selected.as_deref()))
 }

@@ -3,10 +3,27 @@
 mod archive;
 mod epub;
 pub use epub::{
-    ChapterContent, EpubBook, ResolvedChapter, chapter_content, next_chapter, previous_chapter,
+    ChapterContent, EpubBook, EpubChapter, ResolvedChapter, TocEntry, chapter_content,
+    next_chapter, previous_chapter,
 };
 mod sqlite;
 pub mod video;
+
+/// Open the EPUB package at `path` for the dedicated reading surface (#383).
+/// `Ok(None)` when the archive is recognized but is not an EPUB.
+pub fn epub_book(path: &Path, cancelled: &AtomicBool) -> Result<Option<EpubBook>> {
+    archive::epub_book(path, cancelled)
+}
+
+/// Extract the reading content for one EPUB chapter member (#383). A missing
+/// or unextractable member resolves to [`ChapterContent::Unavailable`].
+pub fn epub_chapter_content(
+    path: &Path,
+    member: &str,
+    cancelled: &AtomicBool,
+) -> Result<ChapterContent> {
+    archive::epub_chapter_content(path, member, cancelled)
+}
 
 use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};

@@ -170,6 +170,13 @@ pub(super) enum Command {
     /// Run the active file-backed `.py` document in a fresh terminal tab.
     RunPythonScript,
     CloseFindRoots,
+    /// EPUB reading surface navigation (#383): previous chapter of the
+    /// active tab's reader, clamped at the start. Registered under
+    /// `EpubReader`; keyboard, palette and the reader context menu share it.
+    PreviousChapter,
+    /// EPUB reading surface navigation (#383): next chapter of the active
+    /// tab's reader, clamped at the end.
+    NextChapter,
     Viewer(crate::viewer_commands::ViewerCommand),
 }
 
@@ -1566,6 +1573,19 @@ impl Workspace {
                 }
                 if let Some(crate::tab_view::TabView::Browser(browser)) = self.views.get(&current) {
                     browser.update(cx, |browser, cx| browser.run_command(nav, w, cx));
+                }
+            }
+            Command::NextChapter | Command::PreviousChapter => {
+                // EPUB reading-surface navigation (#383): the applicability
+                // guard scopes the commands to paged EPUB tabs, so the same
+                // registry row is a no-op everywhere else.
+                let current = self.state.current();
+                let active = self.state.tab(current);
+                if !command_applies(active, None, None, None, false, &[], &cmd) {
+                    return;
+                }
+                if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
+                    view.update(cx, |large, cx| large.chapter_command(cmd, cx));
                 }
             }
             Command::Viewer(viewer_command) => {

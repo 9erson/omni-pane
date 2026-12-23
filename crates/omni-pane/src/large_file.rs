@@ -1,3 +1,4 @@
+use crate::epub_reader::{ReaderContent, ReaderState};
 use crate::file_watch::{FileWatch, Stamp};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Render, Window,
@@ -7,6 +8,7 @@ use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::Button,
     input::{Input, InputState},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
 };
 use omni_core::pager::{self, Encoding, Mode, Preview, Request, Search};
 use std::{
@@ -25,6 +27,10 @@ pub struct LargeFile {
     request: Request,
     last_find: Option<String>,
     preview: Option<Preview>,
+    /// The dedicated EPUB reading surface's state (#383): `Some` once the
+    /// pager classifies the file as an EPUB book and its resolved chapter
+    /// list is parsed; purely additive over the pager surfaces.
+    reader: Option<ReaderState>,
     size: u64,
     initial_size: Option<u64>,
     error: Option<String>,
@@ -59,6 +65,7 @@ impl LargeFile {
             request: Request::default(),
             last_find: None,
             preview: None,
+            reader: None,
             size: 0,
             initial_size: None,
             error: None,
@@ -154,6 +161,7 @@ impl LargeFile {
         // Clear the entire snapshot (including export actions and footer) before
         // submitting the read. A failed read never inherits the previous range.
         self.preview = None;
+        self.reader = None;
         self.error = None;
         self.notice = None;
         self.size = 0;
@@ -198,6 +206,12 @@ impl LargeFile {
                             this.request.offset = view.offset;
                         } else if this.request.tail {
                             this.request.offset = view.offset;
+                        }
+                        // The pager classified the file as an EPUB book
+                        // overview (#383): swap in the dedicated reading
+                        // surface and parse its resolved chapter list.
+                        if view.mode == Mode::Archive(None) && view.summary.starts_with("EPUB") {
+                            this.open_reader(cx);
                         }
                         let text = std::mem::take(&mut view.text);
                         this.input
@@ -291,6 +305,100 @@ impl LargeFile {
             cx,
         );
     }
+
+    // --- EPUB reading surface (#383) ---
+
+    /// The live reader state, for dispatch tests and toolbar rendering.
+    pub(crate) fn reader(&self) -> Option<&ReaderState> {
+        self.reader.as_ref()
+    }
+
+    /// Parse the book's package + navigation off the main thread and adopt
+    /// the resolved chapter list. A book that no longer parses keeps the
+    /// pager's own surface (reader stays `None`).
+    fn open_reader(&mut self, cx: &mut Context<Self>) {
+        let generation = self.watch.generation();
+        let path = self.watch.path().to_owned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let work = cx
+            .background_executor()
+            .spawn(async move { omni_core::pager::epub_book(&path, &cancel).ok().flatten() });
+        cx.spawn(async move |weak, cx| {
+            let book = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.watch.fresh(generation) {
+                    return;
+                }
+                let Some(book) = book else {
+                    return;
+                };
+                this.reader = Some(ReaderState::from_book(&book));
+                this.fetch_chapter(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fetch the current chapter's content off the main thread. A stale
+    /// result (the selection moved mid-read) is dropped by the generation
+    /// guard inside the reader state.
+    fn fetch_chapter(&mut self, cx: &mut Context<Self>) {
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        let Some(member) = reader.current_member().map(str::to_owned) else {
+            return;
+        };
+        let generation = reader.current;
+        let path = self.watch.path().to_owned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let work = cx
+            .background_executor()
+            .spawn(async move { omni_core::pager::epub_chapter_content(&path, &member, &cancel) });
+        cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(reader) = &mut this.reader {
+                    match result {
+                        Ok(content) => reader.apply_seam(generation, content),
+                        Err(_) => reader.apply_unavailable(generation),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Registry-routed chapter navigation (#383): prev/next clamp at both
+    /// ends and trigger the chapter reload. A no-op without a reader.
+    pub(crate) fn chapter_command(
+        &mut self,
+        cmd: crate::commands::Command,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        match cmd {
+            crate::commands::Command::NextChapter => reader.go_next(),
+            crate::commands::Command::PreviousChapter => reader.go_previous(),
+            _ => return,
+        }
+        self.fetch_chapter(cx);
+        cx.notify();
+    }
+
+    /// A chapter picker pick: jump to the entry and reload its content.
+    pub(crate) fn chapter_selected(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        reader.select(index);
+        self.fetch_chapter(cx);
+        cx.notify();
+    }
 }
 
 impl Focusable for LargeFile {
@@ -328,7 +436,13 @@ impl Render for LargeFile {
         if let Some(view) = view
             && view.mode == Mode::Video
         {
-            return self.render_video_card(view, cx);
+            return self.render_video_card(view, cx).into_any_element();
+        }
+        // The dedicated EPUB reading surface (#383): replaces the generic
+        // pager body only once the resolved chapter list is parsed; the
+        // Auto/Hex/Archive pager paths stay reachable from its toolbar.
+        if self.reader.is_some() {
+            return self.render_epub_reader(cx).into_any_element();
         }
         let has_text = !self.input.read(cx).value().is_empty();
         let mut nav = bar("page-controls");
@@ -627,11 +741,187 @@ impl Render for LargeFile {
         if let Some(message) = &self.notice {
             body = body.child(div().px_2().truncate().child(message.clone()));
         }
-        body
+        body.into_any_element()
     }
 }
 
 impl LargeFile {
+    /// The dedicated EPUB reading surface (#383): compact themed toolbar
+    /// (previous / chapter picker / next, plus the pager's Auto and Hex
+    /// entries) over a reading column, with an inline notice for a missing
+    /// or unextractable chapter. Every color and size comes from the GPUI
+    /// theme so both appearances stay legible.
+    fn render_epub_reader(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let reader = self.reader.as_ref().expect("reader present");
+        let navigable = reader.navigable();
+        let current_title = reader
+            .chapters
+            .get(reader.current)
+            .map(|ch| ch.title.clone())
+            .unwrap_or_else(|| "No chapters".to_owned());
+
+        // Chapter picker: a bounded dropdown over the resolved chapter
+        // list, disabled when there is nothing to navigate.
+        let weak = cx.weak_entity();
+        let entries = reader.chapters.clone();
+        let picker = Button::new("chapter-picker")
+            .label(format!(
+                "{} / {} · {}",
+                reader.current + 1,
+                entries.len(),
+                current_title
+            ))
+            .small()
+            .disabled(!navigable)
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for (index, chapter) in entries.iter().enumerate() {
+                    let weak = weak.clone();
+                    let title = chapter.title.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("{}. {}", index + 1, title)).on_click(
+                            move |_, _, cx| {
+                                let _ =
+                                    weak.update(cx, |this, cx| this.chapter_selected(index, cx));
+                            },
+                        ),
+                    );
+                }
+                menu
+            });
+
+        let mut nav = bar("epub-controls")
+            .child(
+                button("Previous", cx, |this, _, cx| {
+                    this.chapter_command(crate::commands::Command::PreviousChapter, cx)
+                })
+                .disabled(!reader.can_previous()),
+            )
+            .child(picker)
+            .child(
+                button("Next", cx, |this, _, cx| {
+                    this.chapter_command(crate::commands::Command::NextChapter, cx)
+                })
+                .disabled(!reader.can_next()),
+            )
+            .child(button("Auto", cx, |this, w, cx| {
+                this.load(Request::default(), w, cx)
+            }))
+            .child(button("Hex", cx, |this, w, cx| {
+                this.load(
+                    Request {
+                        mode: Mode::Bytes(Encoding::Hex),
+                        offset: 0,
+                        ..Request::default()
+                    },
+                    w,
+                    cx,
+                )
+            }))
+            .child(button("Refresh", cx, |this, w, cx| {
+                this.load(this.request.clone(), w, cx)
+            }));
+        for (label, cmd) in [
+            ("Open With…", crate::commands::Command::OpenWith),
+            ("Show in Finder", crate::commands::Command::ShowInFinder),
+        ] {
+            nav = nav.child(button(label, cx, move |this, w, cx| {
+                if let Some(run) = &this.workspace_run {
+                    run(cmd, w, cx)
+                }
+            }));
+        }
+
+        // Chapter body: themed reading column, or an inline notice when
+        // the chapter file is missing / unextractable — never a blank
+        // surface, never a panic.
+        let theme = cx.theme();
+        let mut content = div()
+            .id("epub-content")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_2()
+            .py_3();
+        if !navigable {
+            content = content.child(
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .p_2()
+                    .text_color(theme.muted_foreground)
+                    .child("This book has no navigable chapters."),
+            );
+        } else {
+            match &reader.content {
+                ReaderContent::Loading => {
+                    content = content.child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child("Loading chapter…"),
+                    );
+                }
+                ReaderContent::Available(text) => {
+                    content = content.child(
+                        div()
+                            .max_w(px(720.))
+                            .text_size(px(14.))
+                            .text_color(theme.foreground)
+                            .child(text.clone()),
+                    );
+                }
+                ReaderContent::Unavailable => {
+                    content = content.child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.muted)
+                            .p_2()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "This chapter's file is missing or could not be extracted. \
+                                 Use the chapter picker to choose another chapter.",
+                            ),
+                    );
+                }
+            }
+        }
+
+        // Context menu: the same registry rows the palette and shortcuts
+        // show, plus the shared external-handoff tail.
+        let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+            matches!(
+                c,
+                crate::commands::Command::NextChapter | crate::commands::Command::PreviousChapter
+            )
+        })
+        .build();
+        let run_cb = self.workspace_run.clone();
+        div()
+            .id("epub-surface")
+            .key_context(crate::command_registry::KEY_CTX_EPUB)
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .text_size(px(13.))
+            .overflow_hidden()
+            .child(nav)
+            .child(content)
+            .when_some(self.notice.clone(), |surface, message| {
+                surface.child(div().px_2().truncate().child(message))
+            })
+            .context_menu(move |menu, w, cx| {
+                crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
+            })
+            .into_any_element()
+    }
+
     fn render_video_card(&self, view: &Preview, cx: &mut Context<Self>) -> gpui::Div {
         let mut nav = bar("video-controls")
             .child(button("Open With…", cx, |this, w, cx| {

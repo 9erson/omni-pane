@@ -494,12 +494,13 @@ fn video_containers_parse_metadata_read_only_without_clobbering() -> Result<()> 
     Ok(())
 }
 
-#[test]
-fn epub_extracts_metadata_spine_outline_chapters_and_blocks_zip_slip() -> Result<()> {
+/// One shared EPUB fixture (#383): a nav-backed two-chapter book with a
+/// spine-only third chapter, a zip-slip entry, and ZIP order differing from
+/// spine order. The reading-surface seam tests and the legacy pager test
+/// both consume it.
+fn write_epub_fixture(path: &std::path::Path) -> Result<()> {
     use zip::{ZipWriter, write::SimpleFileOptions};
-    let dir = tempdir()?;
-    let path = dir.path().join("handbook.epub");
-    let mut zip = ZipWriter::new(File::create(&path)?);
+    let mut zip = ZipWriter::new(File::create(path)?);
     let opts = SimpleFileOptions::default();
 
     zip.start_file("mimetype", opts)?;
@@ -564,6 +565,14 @@ fn epub_extracts_metadata_spine_outline_chapters_and_blocks_zip_slip() -> Result
     zip.start_file("../outside.xhtml", opts)?;
     zip.write_all(b"<p>nope</p>")?;
     zip.finish()?;
+    Ok(())
+}
+
+#[test]
+fn epub_extracts_metadata_spine_outline_chapters_and_blocks_zip_slip() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("handbook.epub");
+    write_epub_fixture(&path)?;
 
     let original = fs::read(&path)?;
     let overview = preview(&path, Request::default())?;
@@ -640,5 +649,57 @@ fn epub_extracts_metadata_spine_outline_chapters_and_blocks_zip_slip() -> Result
         .is_err()
     );
     assert_eq!(fs::read(&path)?, original);
+    Ok(())
+}
+
+#[test]
+fn epub_reading_surface_seam_resolves_chapters_and_content() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("handbook.epub");
+    write_epub_fixture(&path)?;
+
+    // The book seam classifies the archive and resolves the navigation-backed
+    // chapter list, not raw spine order.
+    let book = epub_book(&path, &Arc::default())?.expect("epub archive classifies as a book");
+    let resolved = book.resolved_chapters();
+    assert_eq!(
+        resolved
+            .iter()
+            .map(|ch| ch.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Getting Started", "Deep Dive"]
+    );
+    // The seam's navigation helpers clamp both ends over the same list.
+    assert_eq!(previous_chapter(0, &resolved), 0);
+    assert_eq!(next_chapter(1, &resolved), 1);
+
+    // Chapter content extraction returns clean plain text for a real member.
+    let content = epub_chapter_content(&path, "OEBPS/ch1.xhtml", &Arc::default())?;
+    let ChapterContent::Available { plain, .. } = content else {
+        panic!("a present chapter must extract");
+    };
+    assert!(plain.contains("Hello reader"));
+    assert!(!plain.contains("evil()"));
+
+    // A missing member degrades to Unavailable instead of erroring.
+    assert_eq!(
+        epub_chapter_content(&path, "OEBPS/missing.xhtml", &Arc::default())?,
+        ChapterContent::Unavailable
+    );
+    assert_eq!(fs::read(&path)?, fs::read(&path)?);
+    Ok(())
+}
+
+#[test]
+fn epub_reading_surface_seam_rejects_non_epub_archives() -> Result<()> {
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let dir = tempdir()?;
+    let path = dir.path().join("plain.zip");
+    let mut zip = ZipWriter::new(File::create(&path)?);
+    zip.start_file("notes.txt", SimpleFileOptions::default())?;
+    zip.write_all(b"plain notes")?;
+    zip.finish()?;
+
+    assert!(matches!(epub_book(&path, &Arc::default())?, None));
     Ok(())
 }

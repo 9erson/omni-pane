@@ -18,6 +18,11 @@ mod editor_token_test;
 #[cfg(test)]
 mod editor_watch_test;
 #[cfg(test)]
+mod epub_dispatch_test;
+mod epub_reader;
+#[cfg(test)]
+mod epub_reader_test;
+#[cfg(test)]
 mod explorer_focus_test;
 #[cfg(test)]
 mod favorites_expansion_test;
