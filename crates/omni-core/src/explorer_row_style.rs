@@ -342,10 +342,10 @@ mod tests {
     }
 
     /// The six built-in palettes, mirroring the exact values from the
-    /// omni-pane theme tables (`bg`, `fg`, `muted_fg`, `accent`), with
-    /// `list_hover` as the subtle bg-toward-fg nudge the themes use.
+    /// omni-pane theme tables (`bg`, `fg`, `muted_fg`, `accent`, and the
+    /// `surface` that ships as `list.hover.background` for `list_hover`).
     fn palette_cases() -> Vec<PaletteCase> {
-        let make = |name: &'static str, dark, bg, fg, muted, accent| PaletteCase {
+        let make = |name: &'static str, dark, bg, fg, muted, accent, hover| PaletteCase {
             name,
             palette: ThemePaletteInput {
                 is_dark: dark,
@@ -353,7 +353,7 @@ mod tests {
                 fg: rgb(fg),
                 muted_fg: rgb(muted),
                 primary: rgb(accent),
-                list_hover: rgb(bg).blend(rgb(fg), 0.06),
+                list_hover: rgb(hover),
             },
         };
         vec![
@@ -364,6 +364,7 @@ mod tests {
                 0x24292f,
                 0x57606a,
                 0x0969da,
+                0xf6f8fa,
             ),
             make(
                 "Catppuccin Latte",
@@ -372,6 +373,7 @@ mod tests {
                 0x4c4f69,
                 0x6c6f85,
                 0x1e66f5,
+                0xdce0e8,
             ),
             make(
                 "Atom One Light",
@@ -380,8 +382,17 @@ mod tests {
                 0x383a42,
                 0x696c77,
                 0x4078f2,
+                0xeaeaeb,
             ),
-            make("Tokyo Night", true, 0x1a1b26, 0xc0caf5, 0x565f89, 0x7aa2f7),
+            make(
+                "Tokyo Night",
+                true,
+                0x1a1b26,
+                0xc0caf5,
+                0x565f89,
+                0x7aa2f7,
+                0x24283b,
+            ),
             make(
                 "Catppuccin Mocha",
                 true,
@@ -389,8 +400,17 @@ mod tests {
                 0xcdd6f4,
                 0x6c7086,
                 0x89b4fa,
+                0x313244,
             ),
-            make("One Dark Pro", true, 0x282c34, 0xabb2bf, 0x5c6370, 0x61afef),
+            make(
+                "One Dark Pro",
+                true,
+                0x282c34,
+                0xabb2bf,
+                0x5c6370,
+                0x61afef,
+                0x2c313c,
+            ),
         ]
     }
 

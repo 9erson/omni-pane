@@ -1505,6 +1505,11 @@ impl Files {
                 let selectable = listing::selectable_paths(&self.rows);
                 self.selected = Some(path.clone());
                 self.selection.select_single(&path, &selectable);
+                // The survivor is rendered in `self.rows` here, so re-sync
+                // the single mirror's section synchronously — a band-crossing
+                // trash must not render the advanced row unselected until the
+                // follow-up refresh lands.
+                self.sync_collapse_section();
                 if self.history.current().is_none() && !is_folder {
                     cx.emit(FileEvent::SidebarPreview(path));
                 }

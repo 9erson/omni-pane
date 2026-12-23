@@ -478,3 +478,64 @@ fn directory_tab_rows_resolve_theme_aware_styles(cx: &mut TestAppContext) {
         assert_eq!(unselected.star_fg, None);
     });
 }
+
+#[gpui::test]
+fn no_accent_edge_border_reaches_rendered_row_styles(cx: &mut TestAppContext) {
+    // Selection styling must come from the seam's opaque primary-tinted
+    // blends — never from an accent-edge bar, a border, or a raw token
+    // substitution. `ResolvedRowStyle` structurally carries no border field
+    // (the literal construction pins that), and the selected row's fill is
+    // asserted to be exactly the theme `bg`+`primary` blend at the seam's
+    // weight, which no accent/background token equals in general.
+    let _ = omni_core::explorer_row_style::ResolvedRowStyle {
+        bg: None,
+        hover_bg: omni_core::explorer_row_style::Rgb::new(0.0, 0.0, 0.0),
+        fg: omni_core::explorer_row_style::Rgb::new(0.0, 0.0, 0.0),
+        secondary_fg: omni_core::explorer_row_style::Rgb::new(0.0, 0.0, 0.0),
+        star_fg: None,
+    };
+    let f = setup("no-accent-edge", &[], cx);
+    f.files
+        .update(cx, |files, cx| files.navigate(f.root.clone(), cx));
+    cx.run_until_parked();
+    f.files.update(cx, |files, cx| {
+        files.select(&f.a.clone(), RowSection::Entry, cx);
+    });
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let theme = crate::files::view::theme_palette(cx);
+        let (rest_t, hover_t) = if theme.is_dark {
+            (0.34, 0.39)
+        } else {
+            (0.26, 0.31)
+        };
+        let expected_rest = theme.bg.blend(theme.primary, rest_t);
+        let expected_hover = theme.bg.blend(theme.primary, hover_t);
+        let files = f.files.read(cx);
+        let i = files
+            .rows
+            .iter()
+            .position(|r| r.path == f.a && r.section == RowSection::Entry)
+            .unwrap();
+        assert_eq!(
+            files.row_selection_state(&files.rows[i]),
+            RowSelectionState::Primary,
+            "the clicked row is primary"
+        );
+        let style = files.resolved_row_style(&files.rows[i], cx);
+        assert_eq!(
+            style.bg,
+            Some(expected_rest),
+            "the selected fill is the seam blend, not a token"
+        );
+        assert_eq!(
+            style.hover_bg, expected_hover,
+            "the selected hover deepens via the seam blend"
+        );
+        // A genuine mix is distinct from both raw tokens, so no accent-edge
+        // or background token substitution could satisfy the assertions.
+        assert_ne!(style.bg, Some(theme.bg));
+        assert_ne!(style.hover_bg, theme.primary);
+    });
+}

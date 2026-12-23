@@ -893,23 +893,26 @@ impl Files {
     /// legacy single-selection mirror requires a path *and* section match.
     pub(crate) fn row_selection_state(&self, row: &Row) -> RowSelectionState {
         let path_str = row.path.to_string_lossy().into_owned();
-        let selected_str = self
-            .selected
-            .as_ref()
-            .map(|s| s.to_string_lossy().into_owned());
+        // The single mirror matches on exact `Path` equality — lossy string
+        // comparison could collide distinct non-UTF-8 paths — so the mirror
+        // strings are only surfaced for the exactly-matching row. Multi-
+        // selection membership already compares `PathBuf`s exactly.
+        let selected_str =
+            (self.selected.as_deref() == Some(row.path.as_path())).then_some(path_str.as_str());
         let primary_str = self
             .selection
             .primary()
-            .map(|s| s.to_string_lossy().into_owned());
+            .is_some_and(|p| p == row.path)
+            .then_some(path_str.as_str());
         let input = RowSelectionInput {
             path: &path_str,
             section: row.section,
             is_empty_placeholder: row.placeholder,
-            selected_path: selected_str.as_deref(),
+            selected_path: selected_str,
             selected_section: Some(self.selected_section),
             selection_len: self.selection.len(),
             is_selected_member: self.selection.contains(&row.path),
-            primary_path: primary_str.as_deref(),
+            primary_path: primary_str,
         };
         classify_row_selection(&input)
     }
@@ -3198,7 +3201,7 @@ fn token_hsla(c: Rgb) -> Hsla {
 
 /// #358: the active theme's row-relevant tokens, read-only — global theme
 /// token definitions stay untouched so every other surface keeps its colors.
-fn theme_palette(cx: &App) -> ThemePaletteInput {
+pub(crate) fn theme_palette(cx: &App) -> ThemePaletteInput {
     let t = cx.theme();
     ThemePaletteInput {
         is_dark: t.is_dark(),
