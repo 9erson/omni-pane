@@ -13,6 +13,19 @@ pub(crate) mod rename;
 mod tree_selection_test;
 mod view;
 use crate::icons;
+
+/// #355: the path-bar dotfiles eye's tooltip — the next action's label plus
+/// the shortcut resolved live from the window keymap (Settings overrides
+/// included), falling back to the plain action label when unbound.
+/// `hidden` is the Files surface's show-state, matching
+/// [`Files::shows_hidden`].
+pub(crate) fn hidden_files_tooltip(hidden: bool, w: &Window) -> String {
+    crate::tooltip::format_tooltip(
+        crate::tooltip::toggle_action(hidden, "Show Hidden Files", "Hide Hidden Files"),
+        crate::commands::resolved_shortcut(crate::commands::Command::ToggleHiddenFiles, w)
+            .as_deref(),
+    )
+}
 use folder_counts::{FolderCounts, FsCountSource, apply_folder_count, folders_needing_counts};
 use folder_sizes::{FolderSizes, FsSizeSource, apply_folder_size};
 use gpui::{prelude::*, *};
