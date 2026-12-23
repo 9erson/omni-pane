@@ -13,8 +13,9 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::audio_edit::{
-    AudioBuffer, MAX_EDIT_BYTES, WavInfo,
+    AudioBuffer, AudioSelection, Handle, MAX_EDIT_BYTES, PressKind, WavInfo,
     convert::{self, Conversion, Stage, Target},
+    selection::CLICK_SLOP_PX,
 };
 use omni_core::{
     MediaState, Resource,
@@ -898,8 +899,8 @@ pub struct AudioView {
     workspace: gpui::WeakEntity<crate::Workspace>,
     stream: usize,
     solo: Option<usize>,
-    loop_start: Option<u64>,
-    loop_end: Option<u64>,
+    /// Shared Play/Edit selection over the file timeline (#367).
+    selection: AudioSelection,
     markers: Vec<u64>,
     spectrum: bool,
     exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -908,7 +909,7 @@ pub struct AudioView {
     edit_baseline: Option<(Stamp, u64)>,
     edit_peaks: Vec<f32>,
     edit_bounds: Rc<Cell<Bounds<Pixels>>>,
-    edit_dragging: bool,
+    timeline_drag: Option<TimelineDrag>,
     tag_fields: Option<[gpui::Entity<InputState>; 3]>,
     show_tags: bool,
 
@@ -923,8 +924,16 @@ pub struct AudioView {
 
     editing: bool,
     edit_buffer: Option<omni_core::audio_edit::AudioBuffer>,
-    edit_sel: (f32, f32),
     edit_status: Option<String>,
+}
+
+/// In-progress timeline gesture: a grabbed handle, or a press that becomes a
+/// sweep after `CLICK_SLOP_PX` and otherwise ends as a click-to-seek.
+#[derive(Clone, Copy)]
+enum TimelineDrag {
+    Handle(Handle),
+    Press { x_px: f64, at_ms: u64 },
+    Sweep,
 }
 
 impl AudioView {
@@ -958,8 +967,7 @@ impl AudioView {
             workspace,
             stream: 0,
             solo: None,
-            loop_start: None,
-            loop_end: None,
+            selection: AudioSelection::new(),
             markers: vec![],
             spectrum: false,
             exporting: None,
@@ -968,7 +976,7 @@ impl AudioView {
             edit_baseline: None,
             edit_peaks: vec![],
             edit_bounds: Rc::new(Cell::new(Bounds::default())),
-            edit_dragging: false,
+            timeline_drag: None,
             tag_fields: None,
             show_tags: false,
             peaks_generation: 1,
@@ -979,7 +987,6 @@ impl AudioView {
             seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             editing: false,
             edit_buffer: None,
-            edit_sel: (0.0, 1.0),
             edit_status: None,
         };
         cx.on_release(|this, _| {
@@ -1037,14 +1044,26 @@ impl AudioView {
         self.playing
     }
 
+    /// The timeline the shared selection and playhead map onto: the decoded
+    /// edit buffer's (possibly trimmed) timeline while editing, otherwise the
+    /// probed file duration.
+    fn timeline_ms(&self) -> u64 {
+        if self.editing
+            && let Some(buf) = self.edit_buffer.as_ref()
+        {
+            return buf.duration_ms();
+        }
+        self.duration_ms()
+    }
+
     pub(super) fn footer_edit_range(&self) -> Option<String> {
-        let buffer = self.edit_buffer.as_ref().filter(|_| self.editing)?;
-        let (start, end) = self.edit_frame_range();
-        let rate = u64::from(buffer.sample_rate()).max(1);
+        let duration = self.selection.duration_ms().filter(|&d| d > 0)?;
+        let total = self.timeline_ms();
         Some(format!(
-            "{} ms selected · {}",
-            (end - start) as u64 * 1000 / rate,
-            format_audio_time(buffer.duration_ms())
+            "{} – {} · {} selected",
+            format_audio_time(self.selection.start_ms()),
+            format_audio_time(self.selection.end_ms()),
+            format_audio_time(duration.min(total))
         ))
     }
 
@@ -1203,7 +1222,7 @@ impl AudioView {
         let range_ms = if disk_only || clip.is_some() {
             None
         } else {
-            self.loop_start.zip(self.loop_end)
+            self.selection.range_ms().filter(|(a, b)| b > a)
         };
         let job = Conversion {
             target,
@@ -1299,27 +1318,8 @@ impl AudioView {
         cx: &mut Context<Self>,
     ) {
         use AudioCommand::*;
-        if self.editing
-            && matches!(
-                cmd,
-                PlayPause
-                    | SeekBackward
-                    | SeekForward
-                    | GoToStart
-                    | GoToEnd
-                    | SetLoop
-                    | NextChannel
-                    | NextTrack
-                    | LoopChapter
-                    | NextMarker
-                    | AddMarker
-                    | ToggleSpectrum
-            )
-        {
-            self.edit_status = Some("Switch to Play to use playback controls".into());
-            cx.notify();
-            return;
-        }
+        // #367: transport, looping and view controls stay live in Edit mode —
+        // both modes share one timeline, selection and player.
         match cmd {
             EditWavCopy => self.export(Target::EditWav, window, cx),
             ExportWav => self.export(Target::Wav(self.meta.bits.max(16)), window, cx),
@@ -1387,16 +1387,14 @@ impl AudioView {
                 self.refresh_playback(window, cx);
             }
             SetLoop => {
-                match (self.loop_start, self.loop_end) {
-                    (Some(_), Some(_)) => {
-                        self.loop_start = None;
-                        self.loop_end = None;
-                    }
-                    (Some(a), None) if self.position_ms > a => {
-                        self.loop_end = Some(self.position_ms);
+                let timeline = self.timeline_ms();
+                match self.selection.range_ms() {
+                    Some((a, b)) if b > a => self.selection.clear(),
+                    Some((a, _)) if self.position_ms > a => {
+                        self.selection.set_end(self.position_ms, timeline);
                         self.seek_to_ms(a, window, cx);
                     }
-                    _ => self.loop_start = Some(self.position_ms),
+                    _ => self.selection.set_start(self.position_ms, timeline),
                 }
                 cx.notify();
             }
@@ -1416,8 +1414,9 @@ impl AudioView {
                 if let Some((a, b)) =
                     chapter_range(boundaries, self.position_ms, self.duration_ms())
                 {
-                    self.loop_start = Some(a);
-                    self.loop_end = Some(b);
+                    let timeline = self.timeline_ms();
+                    self.selection.begin_sweep(a, timeline);
+                    self.selection.extend_sweep(b, timeline);
                     self.seek_to_ms(a, window, cx);
                     self.edit_status =
                         Some("Chapter selected · audio exports use this range".into());
@@ -1443,6 +1442,19 @@ impl AudioView {
             }
             ToggleSpectrum => {
                 self.spectrum = !self.spectrum;
+                cx.notify();
+            }
+            SetSelectionStart => {
+                self.selection
+                    .set_start(self.position_ms, self.timeline_ms());
+                cx.notify();
+            }
+            SetSelectionEnd => {
+                self.selection.set_end(self.position_ms, self.timeline_ms());
+                cx.notify();
+            }
+            ClearSelection => {
+                self.selection.clear();
                 cx.notify();
             }
 
@@ -1485,9 +1497,8 @@ impl AudioView {
                 self.refresh_playback(window, cx);
             }
         } else if self.edit_buffer.is_some() {
-            if self.playing {
-                self.toggle_play(window, cx);
-            }
+            // Playback keeps running across the mode switch (#367): both modes
+            // share one timeline and one transport.
             self.editing = true;
             self.edit_status = None;
         } else {
@@ -1518,18 +1529,14 @@ impl AudioView {
     fn finish_edit_load(
         &mut self,
         result: anyhow::Result<(AudioBuffer, (Stamp, u64))>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
             Ok((buf, revision)) => {
-                if self.playing {
-                    self.toggle_play(window, cx);
-                }
                 self.edit_baseline = Some(revision);
                 self.edit_peaks = buf.peaks(96);
                 self.edit_buffer = Some(buf);
-                self.edit_sel = (0., 1.);
                 self.editing = true;
                 self.edit_status = None;
             }
@@ -1556,10 +1563,8 @@ impl AudioView {
         let Some(buf) = self.edit_buffer.as_ref() else {
             return (0, 0);
         };
-        let frames = buf.frame_count();
-        let a = ((self.edit_sel.0.clamp(0.0, 1.0)) * frames as f32).round() as usize;
-        let b = ((self.edit_sel.1.clamp(0.0, 1.0)) * frames as f32).round() as usize;
-        (a.min(b), a.max(b))
+        let timeline = buf.duration_ms().max(1);
+        self.selection.frame_range(buf.frame_count(), timeline)
     }
 
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
@@ -1633,77 +1638,16 @@ impl AudioView {
             as f32
     }
 
+    /// Timeline position under a pointer x within the shared canvas bounds.
+    fn pointer_ms(&self, x: Pixels) -> u64 {
+        (self.selection_fraction(x) as f64 * self.timeline_ms() as f64) as u64
+    }
+
     fn selected_ms(&self) -> u64 {
-        let (a, b) = self.edit_frame_range();
-        self.edit_buffer
-            .as_ref()
-            .map_or(0, |buf| (b - a) as u64 * 1000 / buf.sample_rate() as u64)
+        self.selection.duration_ms().unwrap_or(0)
     }
 
     fn render_edit_mode(&self, cx: &mut Context<Self>) -> AnyElement {
-        let peaks = self.edit_peaks.clone();
-        let bounds = self.edit_bounds.clone();
-        let status = self
-            .edit_status
-            .clone()
-            .unwrap_or_else(|| "Edit mode".into());
-        let (sel_start, sel_end) = (
-            self.edit_sel.0.min(self.edit_sel.1),
-            self.edit_sel.0.max(self.edit_sel.1),
-        );
-        let bar_count = peaks.len().max(1);
-        let waveform = div()
-            .id("audio-edit-selection")
-            .relative()
-            .child(
-                canvas(move |rect, _, _| bounds.set(rect), |_, _, _, _| {})
-                    .absolute()
-                    .inset_0(),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    let x = this.selection_fraction(event.position.x);
-                    this.edit_sel = (x, x);
-                    this.edit_dragging = true;
-                    cx.notify();
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if this.edit_dragging && event.dragging() {
-                    this.edit_sel.1 = this.selection_fraction(event.position.x);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.edit_dragging = false),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.edit_dragging = false),
-            )
-            .w_full()
-            .h(px(120.))
-            .px_2()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().muted)
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .children(peaks.into_iter().enumerate().map(|(i, amp)| {
-                let frac = i as f32 / bar_count as f32;
-                let selected = frac >= sel_start && frac <= sel_end;
-                let h = (amp * 96.0).max(4.0);
-                div().flex_1().h(px(h)).rounded_sm().bg(if selected {
-                    cx.theme().accent
-                } else {
-                    cx.theme().muted_foreground.opacity(0.45)
-                })
-            }));
-
         use EditAction::*;
         let fixed = self
             .edit_buffer
@@ -1737,6 +1681,7 @@ impl AudioView {
                                     return;
                                 }
                                 let (a, b) = this.edit_frame_range();
+                                let timeline = this.timeline_ms();
                                 let Some(buf) = this.edit_buffer.as_mut() else {
                                     return;
                                 };
@@ -1750,10 +1695,13 @@ impl AudioView {
                                     FadeOut => buf.fade(a, b, false),
                                     Undo => buf.undo(),
                                     Redo => buf.redo(),
-                                    SelectAll => true,
+                                    SelectAll => {
+                                        this.selection.select_all(timeline);
+                                        true
+                                    }
                                 };
-                                if done && matches!(action, Trim | SelectAll) {
-                                    this.edit_sel = (0., 1.);
+                                if done && matches!(action, Trim) {
+                                    this.selection.select_all(buf.duration_ms());
                                 }
                                 if done && !matches!(action, Copy | SelectAll) {
                                     this.edit_peaks = buf.peaks(96);
@@ -1775,13 +1723,6 @@ impl AudioView {
             ));
         let lock_reason =
             "Length locked to preserve cues or extra chunks. Export a selection to change length.";
-        let selection = format!(
-            "{} ms · {}%–{}% · {}",
-            self.selected_ms(),
-            (sel_start * 100.).round() as i32,
-            (sel_end * 100.).round() as i32,
-            status
-        );
         div()
             .id("audio-edit-view")
             .size_full()
@@ -1790,6 +1731,7 @@ impl AudioView {
             .flex()
             .flex_col()
             .gap_3()
+            .child(self.render_selection_bar(cx))
             .child(controls)
             .child(self.render_tags())
             .when(self.exporting.is_some(), |el| {
@@ -1800,14 +1742,8 @@ impl AudioView {
                 ))
             })
             .when(fixed, |el| el.child(lock_reason))
-            .child("Drag to select · exports omit original tags, cues and artwork")
-            .child(waveform)
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(selection),
-            )
+            .child("[ pins start · ] pins end · Shift+Click extends · drag a handle to adjust")
+            .child(self.render_analysis(cx))
             .into_any_element()
     }
 
@@ -1997,9 +1933,7 @@ impl AudioView {
             self.playing = playing_now;
             changed = true;
             if !playing_now && empty {
-                if let (Some(a), Some(_)) = (self.loop_start, self.loop_end)
-                    && !self.editing
-                {
+                if let Some((a, _)) = self.selection.range_ms().filter(|(a, b)| b > a) {
                     self.rearm(a, true, window, cx);
                     return;
                 }
@@ -2012,14 +1946,13 @@ impl AudioView {
         }
         if playing_now {
             let pos = progress_to_file_ms(player.get_pos(), self.speed);
-            if let (Some(a), Some(b)) = (self.loop_start, self.loop_end)
+            if let Some((a, b)) = self.selection.range_ms().filter(|(a, b)| b > a)
                 && pos >= b
             {
                 if player.try_seek(file_to_progress_ms(a, self.speed)).is_ok() {
                     self.position_ms = a;
                 } else {
-                    self.loop_start = None;
-                    self.loop_end = None;
+                    self.selection.clear();
                 }
                 cx.notify();
                 return;
@@ -2045,8 +1978,7 @@ impl AudioView {
         }
         self.stream = 0;
         self.solo = None;
-        self.loop_start = None;
-        self.loop_end = None;
+        self.selection.clear();
         self.markers.clear();
         self.refresh_playback(window, cx);
     }
@@ -2162,22 +2094,33 @@ impl AudioView {
     }
 
     fn render_analysis(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(wave) = self.peaks.clone() else {
+        let duration = self.timeline_ms();
+        if duration == 0 {
             return div().into_any_element();
-        };
+        }
         let spectrum = self.spectrum;
         let muted = cx.theme().muted_foreground;
         let accent = cx.theme().accent;
-        let duration = self.duration_ms().max(1);
-        let position = self.position_ms as f32 / duration as f32;
+        let position = (self.position_ms.min(duration) as f32 / duration as f32).clamp(0., 1.);
+        let (sel_start, sel_end, sel_active) = if self.selection.is_active() {
+            (
+                self.selection.start_ms() as f32 / duration as f32,
+                self.selection.end_ms() as f32 / duration as f32,
+                true,
+            )
+        } else {
+            (0., 0., false)
+        };
         let marks: Vec<_> = self
             .markers
             .iter()
             .copied()
             .chain(self.meta.markers.iter().map(|v| v.0))
-            .chain(self.loop_start)
-            .chain(self.loop_end)
             .collect();
+        // Edit mode renders its decoded-buffer peaks; Play mode renders the
+        // multi-channel waveform or spectrogram probe. Same timeline either way.
+        let edit_lanes: Option<Vec<Vec<f32>>> = self.editing.then(|| vec![self.edit_peaks.clone()]);
+        let wave = self.peaks.clone();
         let bounds = self.edit_bounds.clone();
         let chart = canvas(
             move |rect, _, _| bounds.set(rect),
@@ -2193,47 +2136,104 @@ impl AudioView {
                         color,
                     ))
                 };
-                let covered = width * wave.coverage as f32;
-                if spectrum {
-                    let cols = (covered / 3.).ceil().clamp(1., 360.) as usize;
-                    for i in 0..cols {
-                        let bins = &wave.spectrum[i * wave.spectrum.len() / cols];
-                        let w = covered / cols as f32;
-                        let h = height / bins.len() as f32;
-                        for (j, &v) in bins.iter().rev().enumerate() {
-                            if v > 0.04 {
-                                paint(i as f32 * w, j as f32 * h, w, h, accent.opacity(v));
+                // Selection shading spans the full canvas height.
+                if sel_active {
+                    let x0 = sel_start * width;
+                    let x1 = sel_end * width;
+                    paint(x0, 0., (x1 - x0).max(1.), height, accent.opacity(0.18));
+                }
+                let covered = match (&edit_lanes, &wave) {
+                    (Some(lanes), _) => {
+                        let rows = lanes.len().max(1) as f32;
+                        for (row, lane) in lanes.iter().enumerate() {
+                            if lane.is_empty() {
+                                continue;
+                            }
+                            let h = height / rows;
+                            let count = lane.len();
+                            let pitch = width / count as f32;
+                            for (i, &v) in lane.iter().enumerate() {
+                                let x = i as f32 * pitch;
+                                let bar = (v * h * 0.9).max(1.);
+                                paint(
+                                    x,
+                                    (row as f32 + 0.5) * h - bar / 2.,
+                                    (pitch - 1.).max(1.),
+                                    bar,
+                                    muted,
+                                );
                             }
                         }
+                        width
                     }
-                } else {
-                    let h = height / wave.channels.len().max(1) as f32;
-                    let count = (covered / 3.).ceil().clamp(1., 1000.) as usize;
-                    let pitch = covered / count as f32;
-                    for (row, channel) in wave.channels.iter().enumerate() {
-                        for (i, v) in visible_bar_peaks(channel, count).into_iter().enumerate() {
-                            let x = i as f32 * pitch;
-                            let bar = (v * h * 0.9).max(1.);
-                            paint(
-                                x,
-                                (row as f32 + 0.5) * h - bar / 2.,
-                                (pitch - 1.).max(1.),
-                                bar,
-                                if x <= position * width { accent } else { muted },
-                            );
+                    (None, Some(wave)) => {
+                        if spectrum {
+                            let covered = width * wave.coverage as f32;
+                            let cols = (covered / 3.).ceil().clamp(1., 360.) as usize;
+                            for i in 0..cols {
+                                let bins = &wave.spectrum[i * wave.spectrum.len() / cols];
+                                let w = covered / cols as f32;
+                                let h = height / bins.len() as f32;
+                                for (j, &v) in bins.iter().rev().enumerate() {
+                                    if v > 0.04 {
+                                        paint(i as f32 * w, j as f32 * h, w, h, accent.opacity(v));
+                                    }
+                                }
+                            }
+                            covered
+                        } else {
+                            let covered = width * wave.coverage as f32;
+                            let h = height / wave.channels.len().max(1) as f32;
+                            let count = (covered / 3.).ceil().clamp(1., 1000.) as usize;
+                            let pitch = covered / count as f32;
+                            for (row, channel) in wave.channels.iter().enumerate() {
+                                for (i, v) in
+                                    visible_bar_peaks(channel, count).into_iter().enumerate()
+                                {
+                                    let x = i as f32 * pitch;
+                                    let bar = (v * h * 0.9).max(1.);
+                                    paint(
+                                        x,
+                                        (row as f32 + 0.5) * h - bar / 2.,
+                                        (pitch - 1.).max(1.),
+                                        bar,
+                                        if x <= position * width { accent } else { muted },
+                                    );
+                                }
+                            }
+                            covered
                         }
                     }
-                }
+                    (None, None) => width,
+                };
                 for at in marks {
                     paint(at as f32 / duration as f32 * width, 0., 1., height, muted);
                 }
+                if sel_active {
+                    // Independent draggable Start/End handles.
+                    for (edge, handle_start) in [(sel_start, true), (sel_end, false)] {
+                        let x = edge * width;
+                        paint(
+                            x - 2.,
+                            0.,
+                            4.,
+                            height,
+                            if handle_start {
+                                accent
+                            } else {
+                                accent.opacity(0.7)
+                            },
+                        );
+                    }
+                }
                 paint(position * width, 0., 2., height, accent);
+                let _ = covered;
             },
         )
         .absolute()
         .inset_0();
         div()
-            .id("audio-analysis")
+            .id("audio-timeline")
             .relative()
             .w_full()
             .h(px(132.))
@@ -2243,14 +2243,138 @@ impl AudioView {
             .rounded_md()
             .cursor_pointer()
             .child(chart)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, w, cx| {
-                    let target = (this.selection_fraction(event.position.x) as f64
-                        * this.duration_ms() as f64) as u64;
-                    this.seek_to_ms(target, w, cx);
-                }),
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_timeline_down))
+            .on_mouse_move(cx.listener(Self::on_timeline_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_timeline_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_timeline_up))
+            .into_any_element()
+    }
+
+    /// Timeline press: Shift+Click extends the selection, a handle grab drags
+    /// that boundary, and anything else stays a pending press until the drag
+    /// distance classifies it as a sweep or a click-to-seek.
+    fn on_timeline_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.edit_bounds.get();
+        let width = px_f64(bounds.size.width);
+        if width <= 1.0 {
+            return;
+        }
+        let timeline = self.timeline_ms();
+        let x = px_f64(event.position.x);
+        if event.modifiers.shift {
+            self.selection
+                .extend_to(self.pointer_ms(event.position.x), timeline);
+            cx.notify();
+            return;
+        }
+        match AudioSelection::press_kind(
+            self.selection.is_active(),
+            x,
+            px_f64(bounds.origin.x),
+            width,
+            self.selection.start_ms(),
+            self.selection.end_ms(),
+            timeline,
+        ) {
+            Some(PressKind::DragHandle(handle)) => {
+                self.selection
+                    .drag_handle(handle, self.pointer_ms(event.position.x), timeline);
+                self.timeline_drag = Some(TimelineDrag::Handle(handle));
+            }
+            _ => {
+                self.timeline_drag = Some(TimelineDrag::Press {
+                    x_px: x,
+                    at_ms: self.pointer_ms(event.position.x),
+                });
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_timeline_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.timeline_drag else {
+            return;
+        };
+        let timeline = self.timeline_ms();
+        match drag {
+            TimelineDrag::Handle(handle) => {
+                self.selection
+                    .drag_handle(handle, self.pointer_ms(event.position.x), timeline);
+                cx.notify();
+            }
+            TimelineDrag::Press { x_px, at_ms } => {
+                if (px_f64(event.position.x) - x_px).abs() >= CLICK_SLOP_PX {
+                    self.selection.begin_sweep(at_ms, timeline);
+                    self.selection
+                        .extend_sweep(self.pointer_ms(event.position.x), timeline);
+                    self.timeline_drag = Some(TimelineDrag::Sweep);
+                    cx.notify();
+                }
+            }
+            TimelineDrag::Sweep => {
+                self.selection
+                    .extend_sweep(self.pointer_ms(event.position.x), timeline);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Gesture end: a press that never grew past the click slop was a
+    /// click-to-seek and leaves the selection untouched.
+    fn on_timeline_up(
+        &mut self,
+        _: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(TimelineDrag::Press { at_ms, .. }) = self.timeline_drag {
+            self.seek_to_ms(at_ms, window, cx);
+        }
+        self.timeline_drag = None;
+        cx.notify();
+    }
+
+    /// Mode header plus live selection readout above the shared timeline.
+    fn render_selection_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mode = if self.editing { "Edit" } else { "Play" };
+        let (start, end, duration, status) = if self.selection.is_active() {
+            (
+                format_audio_time(self.selection.start_ms()),
+                format_audio_time(self.selection.end_ms()),
+                format_audio_time(self.selected_ms()),
+                "selected",
             )
+        } else {
+            (
+                format_audio_time(self.position_ms),
+                "—".into(),
+                "no selection".into(),
+                "click to seek · drag to select",
+            )
+        };
+        div()
+            .id("audio-selection-bar")
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .text_size(px(12.))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(mode))
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{start} – {end} · {duration}")),
+            )
+            .when_some(self.edit_status.clone(), |el, status| {
+                el.child(div().text_color(cx.theme().muted_foreground).child(status))
+            })
+            .child(div().text_color(cx.theme().muted_foreground).child(status))
             .into_any_element()
     }
 
@@ -2301,12 +2425,12 @@ impl AudioView {
         if let Some(solo) = self.solo {
             parts.push(format!("Solo channel {}", solo + 1));
         }
-        if let Some(a) = self.loop_start {
-            let b = self
-                .loop_end
-                .map(format_audio_time)
-                .unwrap_or_else(|| "…".into());
-            parts.push(format!("A/B {}–{b}", format_audio_time(a)));
+        if let Some((a, b)) = self.selection.range_ms() {
+            parts.push(format!(
+                "A/B {}–{}",
+                format_audio_time(a),
+                format_audio_time(b)
+            ));
         }
         if !self.markers.is_empty() {
             parts.push(format!("{} markers", self.markers.len()));
@@ -2320,10 +2444,10 @@ impl AudioView {
             parts.push("Spectrogram · first channel".into());
         }
         let subtitle = parts.join(" · ");
-        let loop_label = match (self.loop_start, self.loop_end) {
-            (None, _) => "Set A",
-            (_, None) => "Set B",
-            _ => "Clear loop",
+        let loop_label = match self.selection.range_ms() {
+            Some((a, b)) if b > a => "Clear loop",
+            Some(_) => "Set B",
+            None => "Set A",
         };
         let controls = div()
             .flex()
@@ -2422,6 +2546,7 @@ impl AudioView {
                     .text_color(cx.theme().muted_foreground)
                     .child(subtitle),
             )
+            .child(self.render_selection_bar(cx))
             .child(self.render_analysis(cx))
             .child(controls)
             .when_some(self.meta.edit_refusal.clone(), |el, reason| {
@@ -2444,7 +2569,8 @@ impl AudioView {
     }
 
     fn render_transport(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.editing || self.error.is_some() || !self.probed || self.player.is_none() {
+        // #367: the transport is always accessible — Play and Edit share it.
+        if self.error.is_some() || !self.probed || self.player.is_none() {
             return div().into_any_element();
         }
         // Deliberate exception to the 2s fade: while playing the transport
