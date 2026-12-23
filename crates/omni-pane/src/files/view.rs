@@ -661,14 +661,21 @@ impl Files {
                         self.refresh(cx);
                     }
                 }
-                NavDecision::OpenFile(p) => {
-                    // #335: Enter on a file inside a multi-selection opens
-                    // the whole selection as one batch.
+                NavDecision::RenameFile(p) => {
+                    // #335 first: Enter on a file inside a multi-selection
+                    // batch-opens the whole selection instead of renaming.
                     if self.batch_open(&p, cx) {
                         cx.stop_propagation();
                         return;
                     }
-                    // Enter/⌘Down on a file: permanent open-and-focus.
+                    // #373: Enter on a single selected file starts the
+                    // in-row rename edit (same path as the context menu).
+                    self.command(Command::Rename, p, w, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                NavDecision::OpenFile(p) => {
+                    // ⌘Down on a file: permanent open-and-focus.
                     // #228: the sidebar goes through the non-focus-stealing
                     // seam.
                     if tree {
