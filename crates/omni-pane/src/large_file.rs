@@ -44,6 +44,11 @@ pub struct LargeFile {
     /// #396: trailing-edge debounce for per-book preference saves. Bumped
     /// on every preference change so a superseded timer never writes.
     prefs_generation: u64,
+    /// #397: scroll state of the chapter body. GPUI applies wheel deltas
+    /// to this handle's shared offset; the debounced save reads the final
+    /// offset here at wake time, so listener-vs-scroller ordering never
+    /// matters and the saved value is always the settled scroll position.
+    epub_scroll: gpui::ScrollHandle,
     size: u64,
     initial_size: Option<u64>,
     error: Option<String>,
@@ -84,6 +89,7 @@ impl LargeFile {
             epub_sel_drag: false,
             epub_sel_line_bounds: Arc::new(Mutex::new(Vec::new())),
             prefs_generation: 0,
+            epub_scroll: gpui::ScrollHandle::new(),
             size: 0,
             initial_size: None,
             error: None,
@@ -369,6 +375,11 @@ impl LargeFile {
                         &crate::files::reader_prefs_dir(),
                         &canonical,
                     ));
+                // #397: land where reading stopped — the clamped chapter
+                // and the staged scroll offset. A moved book has a new
+                // canonical path, hence no sidecar, hence defaults: it
+                // starts fresh instead of mis-restoring.
+                reader.restore_position();
                 this.reader = Some(reader);
                 this.fetch_chapter(cx);
                 cx.notify();
@@ -409,6 +420,16 @@ impl LargeFile {
                         ReaderContent::Available(text) => Some(ChapterLineMap::new(text)),
                         _ => None,
                     };
+                    // #397: apply the staged scroll offset when the
+                    // chapter's content arrives — a restore target on open,
+                    // a reset to the top on navigation. GPUI clamps the
+                    // offset against the available content at paint, so an
+                    // out-of-range offset lands at the end instead of
+                    // breaking the restore. Dropped when the chapter is
+                    // unavailable so it can never leak to another chapter.
+                    let scroll_top = reader.take_pending_scroll().unwrap_or(0.0);
+                    this.epub_scroll
+                        .set_offset(gpui::point(gpui::px(0.), gpui::px(-scroll_top)));
                     cx.notify();
                 }
             });
@@ -435,6 +456,7 @@ impl LargeFile {
         self.epub_sel.clear();
         self.epub_sel_drag = false;
         self.fetch_chapter(cx);
+        self.schedule_position_save_if_dirty(cx);
         cx.notify();
     }
 
@@ -448,6 +470,7 @@ impl LargeFile {
         self.epub_sel.clear();
         self.epub_sel_drag = false;
         self.fetch_chapter(cx);
+        self.schedule_position_save_if_dirty(cx);
         cx.notify();
     }
 
@@ -494,6 +517,19 @@ impl LargeFile {
         cx.notify();
     }
 
+    /// #397: a navigation or scroll marked the position dirty — schedule
+    /// the same debounced save the preferences ride, so chapter moves and
+    /// scroll drifts collapse into one atomic write.
+    fn schedule_position_save_if_dirty(&mut self, cx: &mut Context<Self>) {
+        let dirty = self
+            .reader
+            .as_mut()
+            .is_some_and(ReaderState::take_position_dirty);
+        if dirty {
+            self.schedule_prefs_save(cx);
+        }
+    }
+
     /// Trailing-edge debounced save (#396): one atomic write
     /// [`omni_core::epub_prefs::SAVE_DEBOUNCE_MS`] after the last
     /// preference change. Each change bumps a generation; a superseded
@@ -516,6 +552,20 @@ impl LargeFile {
             let _ = weak.update(cx, |this, cx| {
                 if this.prefs_generation != generation {
                     return;
+                }
+                let mut prefs = prefs;
+                // #397: the position rides the same sidecar. GPUI applies
+                // wheel deltas to the scroll handle in its own event
+                // handler, so the offset is read here at wake time — after
+                // the last event — rather than racing the listener; the
+                // chapter index is likewise read fresh so a save never
+                // persists a stale one.
+                if let Some(reader) = &this.reader
+                    && matches!(reader.content, ReaderContent::Available(_))
+                {
+                    prefs.last_chapter = reader.prefs.last_chapter;
+                    prefs.last_scroll_offset =
+                        f32::from((-this.epub_scroll.offset().y).max(px(0.)));
                 }
                 let path = this.watch.path().to_owned();
                 let canonical = path.canonicalize().unwrap_or(path);
@@ -1225,8 +1275,21 @@ impl LargeFile {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.epub_scroll)
             .px_2()
             .py_3()
+            // #397: wheel events over a displayed chapter mark the reading
+            // position dirty for the debounced save. GPUI's own handler
+            // applies the delta to the tracked scroll handle; the save reads
+            // the settled offset at wake time, so this listener only marks.
+            .on_scroll_wheel(cx.listener(|this, _: &gpui::ScrollWheelEvent, _, cx| {
+                if let Some(reader) = &mut this.reader
+                    && matches!(reader.content, ReaderContent::Available(_))
+                {
+                    reader.position_dirty = true;
+                    this.schedule_prefs_save(cx);
+                }
+            }))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {

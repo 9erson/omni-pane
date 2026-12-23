@@ -39,6 +39,14 @@ pub const DEFAULT_FONT_SIZE: u8 = 16;
 /// change; rapid toolbar edits collapse into a single disk write.
 pub const SAVE_DEBOUNCE_MS: u64 = 400;
 
+/// The chapter index a stored position lands on: the stored index when it
+/// is inside the resolved chapter list, the first chapter otherwise
+/// (#397) — a book whose chapters resolved differently never mis-lands on
+/// a foreign entry, and an empty list has nowhere to land at all.
+pub fn clamp_restored_chapter(stored: usize, chapter_count: usize) -> usize {
+    if stored < chapter_count { stored } else { 0 }
+}
+
 /// Reader-scoped appearance: applies only inside the reading surface's
 /// chapter body. Never the app-wide appearance setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -81,8 +89,12 @@ impl ReaderAppearance {
 }
 
 /// Per-book reader preferences: everything the reading surface needs to
-/// render the chapter body, in both the chapter-picker and focused modes.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// render the chapter body, in both the chapter-picker and focused modes,
+/// plus the reading position (#397) — the last chapter index and the
+/// in-chapter scroll offset (scroll-top pixels, never negative) written
+/// debounced while reading. Absent fields deserialize to their defaults,
+/// so sidecars written before the position fields existed stay readable.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ReaderPreferences {
     /// Family name; must be a member of [`READER_FONT_FAMILIES`] to load.
@@ -91,6 +103,13 @@ pub struct ReaderPreferences {
     pub font_size: u8,
     /// Reader-scoped appearance of the chapter body.
     pub appearance: ReaderAppearance,
+    /// #397: the chapter index last displayed. Clamped into the resolved
+    /// chapter list on restore, never persisted out of range.
+    pub last_chapter: usize,
+    /// #397: the in-chapter scroll offset (scroll-top in px, from the
+    /// chapter body's top). Applied best-effort on restore; a stored value
+    /// beyond the available content simply clamps.
+    pub last_scroll_offset: f32,
 }
 
 impl Default for ReaderPreferences {
@@ -99,6 +118,8 @@ impl Default for ReaderPreferences {
             font_family: DEFAULT_FONT_FAMILY.to_owned(),
             font_size: DEFAULT_FONT_SIZE,
             appearance: ReaderAppearance::Light,
+            last_chapter: 0,
+            last_scroll_offset: 0.0,
         }
     }
 }
@@ -114,6 +135,11 @@ impl ReaderPreferences {
         }
         if !(MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&self.font_size) {
             self.font_size = DEFAULT_FONT_SIZE;
+        }
+        // #397: the scroll offset is a distance from the chapter top — a
+        // negative or non-finite stored value is corrupt, not far down.
+        if !self.last_scroll_offset.is_finite() || self.last_scroll_offset < 0.0 {
+            self.last_scroll_offset = 0.0;
         }
         self
     }
@@ -267,6 +293,8 @@ mod tests {
             font_family: family.to_owned(),
             font_size: size,
             appearance,
+            last_chapter: 0,
+            last_scroll_offset: 0.0,
         }
     }
 
@@ -387,6 +415,64 @@ mod tests {
             load_reader_prefs(&tmp.path()),
             prefs(DEFAULT_FONT_FAMILY, 18, ReaderAppearance::Dark)
         );
+    }
+
+    #[test]
+    fn position_fields_round_trip_through_the_sidecar() {
+        let tmp = TempDir::new();
+        let mut state = prefs("Georgia", 16, ReaderAppearance::Light);
+        state.last_chapter = 3;
+        state.last_scroll_offset = 512.5;
+        save_reader_prefs(&tmp.path(), &state).unwrap();
+        assert_eq!(load_reader_prefs(&tmp.path()), state);
+    }
+
+    #[test]
+    fn positionless_sidecars_load_with_position_defaults() {
+        // The exact shape the preferences ticket (#396) wrote: appearance
+        // fields only, no position.
+        let tmp = TempDir::new();
+        fs::write(
+            tmp.path(),
+            r#"{"font_family":"Palatino","font_size":22,"appearance":"Sepia"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_reader_prefs(&tmp.path()),
+            prefs("Palatino", 22, ReaderAppearance::Sepia)
+        );
+        let loaded = load_reader_prefs(&tmp.path());
+        assert_eq!(loaded.last_chapter, 0);
+        assert_eq!(loaded.last_scroll_offset, 0.0);
+    }
+
+    #[test]
+    fn non_finite_or_negative_scroll_offsets_fall_back_to_zero() {
+        for offset in [-120.0f32, f32::NAN, f32::INFINITY] {
+            let loaded = prefs("Georgia", 16, ReaderAppearance::Light);
+            let loaded = ReaderPreferences {
+                last_scroll_offset: offset,
+                ..loaded
+            }
+            .validated();
+            assert_eq!(loaded.last_scroll_offset, 0.0, "offset {offset} clamps");
+            assert_eq!(loaded.font_family, "Georgia", "other fields survive");
+        }
+        let ok = ReaderPreferences {
+            last_scroll_offset: 740.25,
+            ..prefs("Georgia", 16, ReaderAppearance::Light)
+        }
+        .validated();
+        assert_eq!(ok.last_scroll_offset, 740.25, "finite offset stays");
+    }
+
+    #[test]
+    fn clamp_restored_chapter_lands_in_the_resolved_list() {
+        assert_eq!(clamp_restored_chapter(0, 5), 0);
+        assert_eq!(clamp_restored_chapter(4, 5), 4, "in range stays");
+        assert_eq!(clamp_restored_chapter(5, 5), 0, "one past clamps to first");
+        assert_eq!(clamp_restored_chapter(99, 5), 0, "far past clamps to first");
+        assert_eq!(clamp_restored_chapter(0, 0), 0, "empty book stays put");
     }
 
     #[test]

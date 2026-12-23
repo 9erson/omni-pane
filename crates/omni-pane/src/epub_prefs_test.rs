@@ -58,6 +58,8 @@ fn prefs(family: &str, size: u8, appearance: ReaderAppearance) -> ReaderPreferen
         font_family: family.to_owned(),
         font_size: size,
         appearance,
+        last_chapter: 0,
+        last_scroll_offset: 0.0,
     }
 }
 

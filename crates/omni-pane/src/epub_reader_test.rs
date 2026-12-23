@@ -236,3 +236,109 @@ fn export_plan_lists_chapters_in_reading_order_or_refuses() {
     let empty = ReaderState::new(Vec::new(), Vec::new());
     assert_eq!(empty.export_plan(), None);
 }
+
+// --- Reading-position restore (#397) ---
+
+fn prefs_with(chapter: usize, offset: f32) -> omni_core::epub_prefs::ReaderPreferences {
+    omni_core::epub_prefs::ReaderPreferences {
+        last_chapter: chapter,
+        last_scroll_offset: offset,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn restore_lands_on_the_stored_chapter_and_stages_the_offset() {
+    let mut reader = state(&["One", "Two", "Three", "Four"]);
+    reader.prefs = prefs_with(2, 384.0);
+    reader.restore_position();
+    assert_eq!(reader.current, 2);
+    assert_eq!(reader.content, ReaderContent::Loading);
+    assert_eq!(reader.pending_scroll, Some(384.0));
+    assert!(!reader.focused, "focused mode stays runtime-only");
+}
+
+#[test]
+fn out_of_range_stored_chapter_clamps_to_the_first() {
+    let mut reader = state(&["One", "Two", "Three"]);
+    reader.prefs = prefs_with(3, 1e6);
+    reader.restore_position();
+    assert_eq!(reader.current, 0, "past the list clamps to first");
+    assert_eq!(reader.prefs.last_chapter, 0, "clamped value persists");
+
+    // An empty book has nowhere to land.
+    let mut empty = state(&[]);
+    empty.prefs = prefs_with(2, 10.0);
+    empty.restore_position();
+    assert_eq!(empty.current, 0);
+    assert_eq!(empty.pending_scroll, Some(10.0));
+}
+
+#[test]
+fn chapter_navigation_marks_position_dirty_and_resets_the_offset() {
+    let mut reader = state(&["One", "Two", "Three"]);
+    reader.prefs = prefs_with(0, 250.0);
+    reader.content = ReaderContent::Available("body".to_owned());
+    assert!(reader.note_chapter_change(1));
+    assert_eq!(reader.prefs.last_chapter, 1);
+    assert_eq!(reader.prefs.last_scroll_offset, 0.0);
+    assert_eq!(reader.pending_scroll, Some(0.0));
+    assert!(reader.take_position_dirty(), "dirty after navigation");
+    assert!(!reader.take_position_dirty(), "flag consumed once");
+
+    // The navigation transition completes in select(); a re-pick of the
+    // chapter already displayed is a no-op for the position.
+    reader.current = 1;
+    reader.select(1);
+    assert!(!reader.take_position_dirty(), "same chapter is a no-op");
+    // Out-of-range picks never dirty the position either.
+    reader.select(9);
+    assert_eq!(reader.current, 1, "out-of-range picks change nothing");
+    assert!(!reader.take_position_dirty());
+
+    // The picker path rides the same dirty marking through select().
+    reader.select(2);
+    assert!(reader.take_position_dirty());
+    assert_eq!(reader.current, 2);
+    assert_eq!(reader.pending_scroll, Some(0.0));
+}
+
+#[test]
+fn scrolling_a_displayed_chapter_marks_position_dirty() {
+    let mut reader = state(&["One", "Two"]);
+    reader.content = ReaderContent::Available("body".to_owned());
+    assert!(reader.note_scroll(120.0));
+    assert_eq!(reader.prefs.last_scroll_offset, 120.0);
+    assert!(reader.take_position_dirty());
+
+    assert!(reader.note_scroll(0.0), "scrolling back up still dirties");
+    assert_eq!(reader.prefs.last_scroll_offset, 0.0);
+    assert!(reader.take_position_dirty());
+
+    // A negative scroll-top is corrupt, not far up: it clamps to the top
+    // and dirties. Repeating it changes nothing further.
+    assert!(reader.note_scroll(300.0));
+    assert!(reader.take_position_dirty());
+    assert!(reader.note_scroll(-30.0));
+    assert_eq!(reader.prefs.last_scroll_offset, 0.0);
+    assert!(reader.take_position_dirty());
+    assert!(!reader.note_scroll(-30.0), "no further change at the top");
+    assert!(!reader.take_position_dirty());
+    // Non-finite values are rejected outright.
+    assert!(!reader.note_scroll(f32::NAN));
+    assert!(!reader.take_position_dirty());
+
+    // No scroll bookkeeping before the chapter content is displayed.
+    let mut loading = state(&["One", "Two"]);
+    assert!(!loading.note_scroll(90.0));
+    assert!(!loading.take_position_dirty());
+}
+
+#[test]
+fn pending_scroll_is_consumed_once() {
+    let mut reader = state(&["One", "Two"]);
+    reader.prefs = prefs_with(1, 64.0);
+    reader.restore_position();
+    assert_eq!(reader.take_pending_scroll(), Some(64.0));
+    assert_eq!(reader.take_pending_scroll(), None);
+}
