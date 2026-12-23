@@ -1205,6 +1205,9 @@ impl LargeFile {
                     | crate::commands::Command::PreviousChapter
                     | crate::commands::Command::ExportEpubPdf
                     | crate::commands::Command::ToggleFocusedReading
+                    | crate::commands::Command::ExportEpubText(_)
+                    | crate::commands::Command::ExportEpubMarkdown(_)
+
             )
         })
         .build();

@@ -51,6 +51,180 @@ pub fn export_book_pdf(
     crate::epub_pdf::export_epub_pdf(&chapters)
 }
 
+/// Output format of the whole-book and per-chapter text exports (#398).
+/// Both variants come straight from the pager seam's per-chapter
+/// extraction — no conversion logic of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpubTextFormat {
+    /// The per-chapter plain-text extraction.
+    Text,
+    /// The per-chapter Markdown projection.
+    Markdown,
+}
+
+impl EpubTextFormat {
+    /// Save-dialog file extension for the chosen format.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Text => "txt",
+            Self::Markdown => "md",
+        }
+    }
+}
+
+/// Output cap of the text/Markdown exports (#398), mirroring the archive
+/// reader's on-disk budget: pagination stops here and the summary notes it.
+pub const MAX_TEXT_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Result of a successful text/Markdown export (#398).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpubTextExport {
+    pub bytes: Vec<u8>,
+    /// Chapters whose extraction was written.
+    pub chapters_exported: usize,
+    /// Chapters that were missing or unextractable (omitted and counted).
+    pub chapters_skipped: usize,
+    /// True when output stopped at [`MAX_TEXT_EXPORT_BYTES`] with content
+    /// left over.
+    pub truncated: bool,
+}
+
+/// Human-readable completion summary for a finished text/Markdown export
+/// (#398): the exported chapter count always, plus skipped-chapter and
+/// truncation notices when they apply.
+pub fn text_export_summary(export: &EpubTextExport) -> String {
+    let mut out = format!(
+        "Exported {} chapter{}",
+        export.chapters_exported,
+        if export.chapters_exported == 1 {
+            ""
+        } else {
+            "s"
+        }
+    );
+    if export.chapters_skipped > 0 {
+        out.push_str(&format!(
+            " · {} chapter{} skipped",
+            export.chapters_skipped,
+            if export.chapters_skipped == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
+    }
+    if export.truncated {
+        out.push_str(&format!(
+            " · stopped at the {} MiB cap",
+            MAX_TEXT_EXPORT_BYTES / (1024 * 1024)
+        ));
+    }
+    out
+}
+
+/// Export the whole EPUB book at `path` as plain text or Markdown (#398).
+/// `order` is the reading surface's resolved chapter plan in reading order
+/// as `(title, member)` pairs; every chapter is re-extracted from the
+/// archive, and members that are missing or unextractable are omitted and
+/// counted instead of failing the export. Refuses with a clear error —
+/// writing nothing — when no chapter is readable.
+pub fn export_book_text(
+    path: &Path,
+    order: &[(String, String)],
+    format: EpubTextFormat,
+    cancelled: &AtomicBool,
+) -> Result<EpubTextExport> {
+    let chapters = order.iter().map(|(_, member)| member.as_str());
+    export_epub_text(path, chapters, cancelled, format)
+}
+
+/// Export the single chapter at `index` of the reading-order plan as plain
+/// text or Markdown (#398). Out-of-range indexes and unreadable chapters
+/// refuse with a clear error — writing nothing.
+pub fn export_chapter_text(
+    path: &Path,
+    index: usize,
+    order: &[(String, String)],
+    format: EpubTextFormat,
+    cancelled: &AtomicBool,
+) -> Result<EpubTextExport> {
+    let member = order
+        .get(index)
+        .map(|(_, member)| member.as_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Chapter {} is outside this book's {} chapters",
+                index + 1,
+                order.len()
+            )
+        })?;
+    export_epub_text(path, std::iter::once(member), cancelled, format)
+}
+
+/// Shared text/Markdown extraction: re-reads each planned member from the
+/// archive, joins the extractions in order, counts skips, refuses a
+/// zero-readable run before anything is written, and bounds the output at
+/// [`MAX_TEXT_EXPORT_BYTES`].
+fn export_epub_text<'a>(
+    path: &Path,
+    members: impl Iterator<Item = &'a str>,
+    cancelled: &AtomicBool,
+    format: EpubTextFormat,
+) -> Result<EpubTextExport> {
+    let mut bytes = Vec::new();
+    let mut exported = 0;
+    let mut skipped = 0;
+    let mut truncated = false;
+    for member in members {
+        ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
+        let content = epub_chapter_content(path, member, cancelled).ok();
+        let Some(ChapterContent::Available { plain, markdown }) = content else {
+            skipped += 1;
+            continue;
+        };
+        let text = match format {
+            EpubTextFormat::Text => plain,
+            EpubTextFormat::Markdown => markdown,
+        };
+        if text.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        // One blank line between consecutive chapters; the extraction of
+        // each chapter already ends with exactly one newline.
+        let mut chunk = String::new();
+        if !bytes.is_empty() && !bytes.ends_with(b"\n\n") {
+            chunk.push('\n');
+        }
+        chunk.push_str(&text);
+        let room = MAX_TEXT_EXPORT_BYTES - bytes.len();
+        if chunk.len() > room {
+            let cut = (0..=room)
+                .rev()
+                .find(|i| chunk.as_bytes().get(*i).is_none_or(|b| *b & 0xC0 != 0x80))
+                .unwrap_or(0);
+            bytes.extend_from_slice(&chunk.as_bytes()[..cut]);
+            truncated = true;
+            if cut > 0 {
+                exported += 1;
+            }
+            break;
+        }
+        bytes.extend_from_slice(chunk.as_bytes());
+        exported += 1;
+    }
+    ensure!(
+        exported > 0,
+        "No readable chapters in this book — nothing to export"
+    );
+    Ok(EpubTextExport {
+        bytes,
+        chapters_exported: exported,
+        chapters_skipped: skipped,
+        truncated,
+    })
+}
+
 use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use memchr::{memchr_iter, memmem};

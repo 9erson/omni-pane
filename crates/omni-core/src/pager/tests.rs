@@ -1156,3 +1156,156 @@ fn rar_split_volumes_are_refused() -> Result<()> {
     }
     Ok(())
 }
+/// The reading surface's plan for the handbook fixture, plus a trailing
+/// unreadable member the way a damaged book presents one.
+fn handbook_order(path: &std::path::Path) -> Vec<(String, String)> {
+    let book = epub_book(path, &Arc::default()).unwrap().unwrap();
+    let mut order: Vec<(String, String)> = book
+        .resolved_chapters()
+        .iter()
+        .map(|ch| (ch.title.clone(), book.chapters[ch.spine_index].path.clone()))
+        .collect();
+    order.push(("Ghost".to_string(), "OEBPS/missing.xhtml".to_string()));
+    order
+}
+
+fn handbook_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    let path = dir.path().join("handbook.epub");
+    write_epub_fixture(&path).unwrap();
+    path
+}
+
+#[test]
+fn epub_exports_whole_book_to_text_and_markdown_in_reading_order() -> Result<()> {
+    let dir = tempdir()?;
+    let path = handbook_path(&dir);
+    let order = handbook_order(&path);
+
+    let text = export_book_text(&path, &order, EpubTextFormat::Text, &Arc::default())?;
+    assert_eq!(text.chapters_exported, 2);
+    assert_eq!(text.chapters_skipped, 1);
+    assert!(!text.truncated);
+    let body = String::from_utf8(text.bytes)?;
+    // Reading order, plain extraction verbatim per chapter: ch1 then ch2.
+    let ch1 = "First\n\nHello reader—welcome!\n";
+    let ch2 = "Second\n\nBody two.\n";
+    assert!(body.contains(ch1));
+    assert!(body.contains(ch2));
+    assert!(body.find(ch1).unwrap() < body.find(ch2).unwrap());
+    // Skipped chapter contributes nothing, not even a placeholder heading.
+    assert!(!body.contains("Ghost"));
+
+    let markdown = export_book_text(&path, &order, EpubTextFormat::Markdown, &Arc::default())?;
+    assert_eq!(markdown.chapters_exported, 2);
+    assert_eq!(markdown.chapters_skipped, 1);
+    let body = String::from_utf8(markdown.bytes)?;
+    assert!(body.contains("# First\n"));
+    assert!(body.contains("# Second\n"));
+    assert!(body.find("# First").unwrap() < body.find("# Second").unwrap());
+    Ok(())
+}
+
+#[test]
+fn epub_exports_single_chapter_text_and_markdown_from_the_plan() -> Result<()> {
+    let dir = tempdir()?;
+    let path = handbook_path(&dir);
+    let order = handbook_order(&path);
+
+    let text = export_chapter_text(&path, 1, &order, EpubTextFormat::Text, &Arc::default())?;
+    assert_eq!(text.chapters_exported, 1);
+    assert_eq!(text.chapters_skipped, 0);
+    assert_eq!(String::from_utf8(text.bytes)?, "Second\n\nBody two.\n");
+
+    let markdown =
+        export_chapter_text(&path, 0, &order, EpubTextFormat::Markdown, &Arc::default())?;
+    assert_eq!(
+        String::from_utf8(markdown.bytes)?,
+        "# First\n\nHello reader—welcome!\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn epub_chapter_export_refuses_out_of_range_and_unreadable_chapters() -> Result<()> {
+    let dir = tempdir()?;
+    let path = handbook_path(&dir);
+    let order = handbook_order(&path);
+
+    let err =
+        export_chapter_text(&path, 3, &order, EpubTextFormat::Text, &Arc::default()).unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("chapter"));
+
+    // The trailing plan entry is the missing member: a chapter-scoped
+    // export of it refuses instead of writing an empty file.
+    let err =
+        export_chapter_text(&path, 2, &order, EpubTextFormat::Text, &Arc::default()).unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("readable"));
+    Ok(())
+}
+
+#[test]
+fn epub_text_exports_refuse_books_with_zero_readable_chapters() -> Result<()> {
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let dir = tempdir()?;
+    let path = dir.path().join("blank.epub");
+    let mut zip = ZipWriter::new(File::create(&path)?);
+    let opts = SimpleFileOptions::default();
+    zip.start_file("mimetype", opts)?;
+    zip.write_all(b"application/epub+zip")?;
+    zip.start_file("META-INF/container.xml", opts)?;
+    zip.write_all(
+        br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+    )?;
+    zip.start_file("OEBPS/content.opf", opts)?;
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Blank</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+    )?;
+    zip.start_file("OEBPS/ch1.xhtml", opts)?;
+    zip.write_all(b"<html xmlns='http://www.w3.org/1999/xhtml'><body></body></html>")?;
+    zip.finish()?;
+
+    let order = [("Only".to_string(), "OEBPS/ch1.xhtml".to_string())];
+    for format in [EpubTextFormat::Text, EpubTextFormat::Markdown] {
+        let err = export_book_text(&path, &order, format, &Arc::default()).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("readable chapters"));
+    }
+    // An empty plan refuses the same way.
+    let err = export_book_text(&path, &[], EpubTextFormat::Text, &Arc::default()).unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("readable chapters"));
+    Ok(())
+}
+
+#[test]
+fn epub_text_export_summary_is_a_pure_seam() {
+    let plain = text_export_summary(&EpubTextExport {
+        bytes: Vec::new(),
+        chapters_exported: 1,
+        chapters_skipped: 0,
+        truncated: false,
+    });
+    assert_eq!(plain, "Exported 1 chapter");
+    let full = text_export_summary(&EpubTextExport {
+        bytes: Vec::new(),
+        chapters_exported: 3,
+        chapters_skipped: 2,
+        truncated: true,
+    });
+    assert_eq!(
+        full,
+        "Exported 3 chapters · 2 chapters skipped · stopped at the 32 MiB cap"
+    );
+}
+

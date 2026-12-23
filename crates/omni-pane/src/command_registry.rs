@@ -3,7 +3,7 @@
 //! global default shortcuts, and viewer context bindings.
 
 use crate::browser::BrowserCommand;
-use crate::commands::Command;
+use crate::commands::{Command, EpubExportScope};
 use crate::viewer_commands::{
     AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
 };
@@ -1009,6 +1009,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ToggleFocusedReading,
         CommandScope::EpubReader,
     ),
+    spec(
+        "Export Book as Text…",
+        Command::ExportEpubText(EpubExportScope::Book),
+        CommandScope::EpubReader,
+    ),
+    spec(
+        "Export Book as Markdown…",
+        Command::ExportEpubMarkdown(EpubExportScope::Book),
+        CommandScope::EpubReader,
+    ),
+    spec(
+        "Export Chapter as Text…",
+        Command::ExportEpubText(EpubExportScope::Chapter),
+        CommandScope::EpubReader,
+    ),
+    spec(
+        "Export Chapter as Markdown…",
+        Command::ExportEpubMarkdown(EpubExportScope::Chapter),
+        CommandScope::EpubReader,
+    ),
 ];
 
 /// #395: commands that belong on the Shortcuts cheatsheet despite carrying
@@ -1375,6 +1395,8 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         // #395: the toggle carries no default binding, so the context
         // lookup simply resolves to an empty shortcut label.
         Command::ToggleFocusedReading => Some(KEY_CTX_EPUB),
+        Command::ExportEpubText(_) | Command::ExportEpubMarkdown(_) => Some(KEY_CTX_EPUB),
+
         _ => None,
     }
 }

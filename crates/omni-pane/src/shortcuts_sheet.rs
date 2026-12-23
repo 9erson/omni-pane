@@ -397,6 +397,16 @@ pub(crate) const fn categorize(command: &Command) -> ShortcutCategory {
     }
 }
 
+/// Viewer commands surfaced in the cheatsheet without a default binding
+/// (#398): the four EPUB text/Markdown exports list under Viewers with a
+/// `—` shortcut column, so discovery never invents a keybinding.
+const UNBOUND_EPUB_EXPORTS: [Command; 4] = [
+    Command::ExportEpubText(crate::commands::EpubExportScope::Book),
+    Command::ExportEpubMarkdown(crate::commands::EpubExportScope::Book),
+    Command::ExportEpubText(crate::commands::EpubExportScope::Chapter),
+    Command::ExportEpubMarkdown(crate::commands::EpubExportScope::Chapter),
+];
+
 /// Action label for a viewer context-binding command: the palette label when
 /// one exists, otherwise a per-variant name for registry-only verbs.
 fn viewer_action_label(command: &Command) -> Option<String> {
@@ -570,6 +580,28 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
             section.entries.push(ShortcutEntry {
                 action: action.to_owned(),
                 shortcut: String::new(),
+                raw_keys: Vec::new(),
+            });
+        }
+    }
+    // The #398 EPUB text/Markdown exports: registered rows with no default
+    // binding, listed so the cheatsheet stays in registry parity.
+    if let Some(section) = sections
+        .iter_mut()
+        .find(|section| section.category == ShortcutCategory::Viewers)
+    {
+        for command in UNBOUND_EPUB_EXPORTS {
+            let Some(action) = palette_label(&command) else {
+                continue;
+            };
+            section.entries.push(ShortcutEntry {
+                action: action.to_owned(),
+                shortcut: "—".to_owned(),
+                raw_keys: Vec::new(),
+            });
+        }
+    }
+
                 raw_keys: Vec::new(),
             });
         }

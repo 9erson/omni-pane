@@ -195,7 +195,23 @@ pub(super) enum Command {
     /// no default keybinding; runtime-only, so the mode is never persisted
     /// and toggling never changes the chapter or clears a live selection.
     ToggleFocusedReading,
+    /// EPUB reading-surface exports (#398): write the whole book or the
+    /// current chapter as plain text or Markdown to a user-chosen new path,
+    /// straight from the pager seam's per-chapter extraction. Registered
+    /// under `EpubReader`; palette, the reader context menu and the
+    /// shortcuts cheatsheet share it. No default keybinding.
+    ExportEpubText(EpubExportScope),
+    ExportEpubMarkdown(EpubExportScope),
+
     Viewer(crate::viewer_commands::ViewerCommand),
+}
+
+/// Scope of an EPUB text/Markdown export (#398): the whole book in reading
+/// order, or the chapter the reading surface is currently showing.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub(super) enum EpubExportScope {
+    Book,
+    Chapter,
 }
 
 impl Workspace {
@@ -246,27 +262,84 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let answer = cx.prompt_for_new_path(&directory, Some(suggested));
+        self.export_epub_file(
+            directory,
+            suggested.to_owned(),
+            move |dest| {
+                let export = omni_core::pager::export_book_pdf(
+                    &path,
+                    &plan,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )?;
+                omni_core::export::write_copy(&dest, &export.bytes)?;
+                Ok(omni_core::epub_pdf::export_summary(&export))
+            },
+            w,
+            cx,
+        );
+    }
+
+    /// Export the active EPUB book or its current chapter as plain text or
+    /// Markdown (#398). Same no-clobber flow as the PDF export: a
+    /// user-chosen new path, extraction plus the write on the background
+    /// executor, and a completion toast carrying the exported and skipped
+    /// chapter counts. A book with zero readable chapters refuses with a
+    /// clear toast and writes no file.
+    fn export_epub_text(
+        &self,
+        directory: PathBuf,
+        suggested: String,
+        path: PathBuf,
+        plan: Vec<(String, String)>,
+        chapter: Option<usize>,
+        format: omni_core::pager::EpubTextFormat,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_epub_file(
+            directory,
+            suggested,
+            move |dest| {
+                let cancelled = std::sync::atomic::AtomicBool::new(false);
+                let export = match chapter {
+                    Some(index) => omni_core::pager::export_chapter_text(
+                        &path, index, &plan, format, &cancelled,
+                    )?,
+                    None => omni_core::pager::export_book_text(&path, &plan, format, &cancelled)?,
+                };
+                omni_core::export::write_copy(&dest, &export.bytes)?;
+                Ok(omni_core::pager::text_export_summary(&export))
+            },
+            w,
+            cx,
+        );
+    }
+
+    /// The save-dialog + no-clobber + background-write flow shared by every
+    /// EPUB export (#384/#398): the native save panel opens first, then
+    /// `convert` runs on the background executor with the chosen path and
+    /// produces the completion-summary string; only a successful conversion
+    /// writes anything, through the never-overwrite [`omni_core::export::write_copy`].
+    fn export_epub_file(
+        &self,
+        directory: PathBuf,
+        suggested: String,
+        convert: impl FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = cx.prompt_for_new_path(&directory, Some(suggested.as_str()));
         cx.spawn_in(w, async move |weak, cx| {
             let Ok(Ok(Some(dest))) = answer.await else {
                 return;
             };
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    omni_core::pager::export_book_pdf(
-                        &path,
-                        &plan,
-                        &std::sync::atomic::AtomicBool::new(false),
-                    )
-                    .and_then(|export| {
-                        omni_core::export::write_copy(&dest, &export.bytes).map(|_| export)
-                    })
-                })
+                .spawn(async move { convert(dest) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let message = match result {
-                    Ok(export) => omni_core::epub_pdf::export_summary(&export),
+                    Ok(summary) => summary,
                     Err(e) => format!("Export failed — {e:#}"),
                 };
                 this.report_toast(message, cx);
@@ -1705,6 +1778,7 @@ impl Workspace {
                 // selection: silent no-op, no toast.
                 let current = self.state.current();
                 let active = self.state.tab(current);
+
                 if !command_applies(
                     active,
                     None,
@@ -1743,6 +1817,79 @@ impl Workspace {
                 if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
                     view.update(cx, |large, cx| large.toggle_epub_focused(cx));
                 }
+            }
+            Command::ExportEpubText(scope) | Command::ExportEpubMarkdown(scope) => {
+                // #398: same EPUB-tab gate as the PDF export; the plan comes
+                // from the reading surface's reader state, and the
+                // chapter-scoped rows take the surface's current chapter.
+                // Text and Markdown come straight from the pager seam's
+                // per-chapter extraction; the save dialog, no-clobber write,
+                // background conversion and summary toast are shared with
+                // the PDF flow.
+                let current = self.state.current();
+                let active = self.state.tab(current);
+                let format = match cmd {
+                    Command::ExportEpubText(_) => omni_core::pager::EpubTextFormat::Text,
+                    _ => omni_core::pager::EpubTextFormat::Markdown,
+                };
+                if !command_applies(
+                    active,
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &cmd,
+                    self.epub_reader_active(cx),
+                ) {
+                    return;
+                }
+                let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) else {
+                    return;
+                };
+                let Some(plan) = view.read(cx).epub_export_plan() else {
+                    return;
+                };
+                let current_index = view.read(cx).reader().map(|reader| reader.current);
+                let current_title = view.read(cx).reader().and_then(|reader| {
+                    reader
+                        .chapters
+                        .get(reader.current)
+                        .map(|ch| ch.title.clone())
+                });
+                let Some(path) = self.path(current) else {
+                    return;
+                };
+                let directory = path
+                    .parent()
+                    .map(|p| p.to_owned())
+                    .unwrap_or_else(crate::home);
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("book");
+                let ext = format.extension();
+                let suggested = match scope {
+                    EpubExportScope::Book => format!("{stem}.{ext}"),
+                    EpubExportScope::Chapter => {
+                        let title = current_title
+                            .unwrap_or_else(|| "chapter".to_owned())
+                            .replace(['/', ':'], " ");
+                        format!("{stem} - {title}.{ext}")
+                    }
+                };
+                let chapter = match scope {
+                    EpubExportScope::Book => None,
+                    EpubExportScope::Chapter => current_index,
+                };
+                self.export_epub_text(
+                    directory,
+                    suggested,
+                    path.clone(),
+                    plan,
+                    chapter,
+                    format,
+                    w,
+                    cx,
+                );
+
             }
             Command::Viewer(viewer_command) => {
                 // Image transform presets execute in the shell against the
