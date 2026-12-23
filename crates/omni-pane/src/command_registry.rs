@@ -1075,6 +1075,8 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Export Chapter as Markdown…",
         Command::ExportEpubMarkdown(EpubExportScope::Chapter),
+        CommandScope::EpubReader,
+    ),
     // #396: per-book reader preferences. Same EpubReader gate, no default
     // keybindings; the toolbar's preference controls dispatch these same
     // rows.
@@ -1096,7 +1098,6 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Cycle Reader Appearance",
         Command::CycleReaderAppearance,
-
         CommandScope::EpubReader,
     ),
 ];
