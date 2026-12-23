@@ -1453,9 +1453,72 @@ impl Render for Workspace {
                                     cx,
                                 ))
                                 .when(sections.metadata, |d| {
-                                    d.children(metadata.into_iter().map(|(label, value)| {
-                                        div().mt_2().flex().flex_col().child(label).child(value)
-                                    }))
+                                    // #399: every row resolves its anatomy
+                                    // through the pure descriptor at this
+                                    // single builder site, so no Inspector
+                                    // surface can drift. Heading rows keep
+                                    // their pre-#399 stacked style.
+                                    d.children(metadata.into_iter().enumerate().map(
+                                        |(i, (label, value))| {
+                                            let style = crate::inspector::metadata_row_style(
+                                                &label, &value,
+                                            );
+                                            if style.role
+                                                == crate::inspector::MetadataRowRole::Heading
+                                            {
+                                                return div()
+                                                    .mt_2()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(label)
+                                                    .child(value)
+                                                    .into_any_element();
+                                            }
+                                            let mut label_el = div();
+                                            if style.label_truncates {
+                                                label_el = label_el
+                                                    .w(px(
+                                                        crate::inspector::METADATA_LABEL_COLUMN_PX,
+                                                    ))
+                                                    .flex_shrink_0()
+                                                    .truncate();
+                                            }
+                                            if style.label_class
+                                                == crate::inspector::MetadataTextClass::QuietMeta
+                                            {
+                                                label_el = label_el
+                                                    .text_size(px(11.))
+                                                    .text_color(cx.theme().muted_foreground);
+                                            }
+                                            let mut value_el = div()
+                                                .id(("inspector-meta-value", i))
+                                                .flex_1()
+                                                .min_w_0();
+                                            if style.value_truncates {
+                                                value_el = value_el.truncate();
+                                            }
+                                            // The same tooltip machinery the
+                                            // file lists use for truncated
+                                            // names: only truncated values
+                                            // carry the full untruncated text.
+                                            if let Some(tip) = &style.tooltip_text {
+                                                let tip = tip.clone();
+                                                value_el = value_el.tooltip(
+                                                    move |w: &mut Window, cx: &mut App| {
+                                                        Tooltip::new(tip.clone()).build(w, cx)
+                                                    },
+                                                );
+                                            }
+                                            div()
+                                                .mt_2()
+                                                .flex()
+                                                .min_w_0()
+                                                .gap_2()
+                                                .child(label_el.child(label))
+                                                .child(value_el.child(value))
+                                                .into_any_element()
+                                        },
+                                    ))
                                 }),
                         )
                     }),

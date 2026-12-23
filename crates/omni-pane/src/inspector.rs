@@ -366,6 +366,94 @@ fn project_rows(path: &Path) -> Vec<(String, String)> {
     rows
 }
 
+/// #399: text emphasis class for one metadata row's cells. Pure presentation
+/// tokens — rendering maps them to the active theme's colors (muted vs.
+/// ambient foreground), so light and dark appearances each resolve a
+/// readable hierarchy with no hardcoded colors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetadataTextClass {
+    /// Quiet emphasis: the theme's muted foreground at the small meta size.
+    QuietMeta,
+    /// Strong emphasis: the theme's foreground at the Inspector's standard
+    /// text size.
+    StrongStandard,
+}
+
+/// #399: which anatomy one Inspector metadata row uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetadataRowRole {
+    /// A multi-selection summary heading — keeps its pre-#399 stacked style;
+    /// only the rows below adopt the two-column anatomy.
+    Heading,
+    /// A failure notice (the unreadable-metadata count) — its value keeps
+    /// the strong emphasis and is never truncated or hidden behind a
+    /// tooltip, so the failure state stays fully visible.
+    Notice,
+    /// A standard key/value row.
+    Standard,
+}
+
+/// Pure, GPUI-free style decision for one Inspector metadata row (#399).
+/// Computed at the single metadata-row builder site in the workspace UI
+/// assembly, so every Inspector surface inherits the same anatomy and
+/// cannot drift per surface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetadataRowStyle {
+    pub(crate) role: MetadataRowRole,
+    pub(crate) label_class: MetadataTextClass,
+    pub(crate) value_class: MetadataTextClass,
+    /// The label ellipsizes inside its bounded column.
+    pub(crate) label_truncates: bool,
+    /// The value ellipsizes on one line within the remaining width.
+    pub(crate) value_truncates: bool,
+    /// The full untruncated value text when a hover tooltip is warranted.
+    pub(crate) tooltip_text: Option<String>,
+}
+
+/// Bounded width of the label column, in px. Fixed-capped so values keep
+/// most of the row and long labels ellipsize instead of widening the row.
+pub(crate) const METADATA_LABEL_COLUMN_PX: f32 = 96.0;
+
+/// Char budget past which a value is assumed to ellipsize in a narrow
+/// sidebar (value column ≈ sidebar width minus the bounded label column,
+/// at the Inspector's standard text size) and carries a hover tooltip.
+const METADATA_VALUE_TRUNCATE_CHARS: usize = 24;
+
+/// Failure-notice rows whose values must never truncate or hide behind a
+/// tooltip — failure states are not visually demoted.
+fn is_failure_notice(label: &str) -> bool {
+    label == "Unreadable metadata"
+}
+
+/// Resolves the #399 two-column row style for one metadata row: a quiet
+/// muted small label in a bounded column and a strong full-size value
+/// filling the rest, with a tooltip warranted exactly when the value is
+/// expected to truncate. Heading rows (empty value) keep their current
+/// style; failure notices stay fully visible.
+pub(crate) fn metadata_row_style(label: &str, value: &str) -> MetadataRowStyle {
+    let role = if value.is_empty() {
+        MetadataRowRole::Heading
+    } else if is_failure_notice(label) {
+        MetadataRowRole::Notice
+    } else {
+        MetadataRowRole::Standard
+    };
+    let value_truncates =
+        role == MetadataRowRole::Standard && value.chars().count() > METADATA_VALUE_TRUNCATE_CHARS;
+    MetadataRowStyle {
+        role,
+        label_class: if role == MetadataRowRole::Heading {
+            MetadataTextClass::StrongStandard
+        } else {
+            MetadataTextClass::QuietMeta
+        },
+        value_class: MetadataTextClass::StrongStandard,
+        label_truncates: role != MetadataRowRole::Heading,
+        value_truncates,
+        tooltip_text: value_truncates.then(|| value.to_string()),
+    }
+}
+
 /// Filesystem metadata rows for an Inspector bound to an arbitrary path
 /// via the Get Info override (#309). Pure std, no GPUI; missing paths
 /// still produce the identity rows so the section never goes blank.
@@ -1068,6 +1156,74 @@ mod tests {
         assert_eq!(rows[0].1, "gone.txt");
         assert_eq!(rows[1].1, "File");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn standard_row_label_is_quiet_small_and_value_is_strong_standard() {
+        let style = metadata_row_style("Path", "/tmp/notes.md");
+        assert_eq!(style.role, MetadataRowRole::Standard);
+        assert_eq!(style.label_class, MetadataTextClass::QuietMeta);
+        assert_eq!(style.value_class, MetadataTextClass::StrongStandard);
+        // Hierarchy is expressed purely in emphasis classes — no colors —
+        // so light and dark themes each resolve a readable contrast pair.
+        assert_ne!(style.label_class, style.value_class);
+    }
+
+    #[test]
+    fn long_values_ellipsize_and_preserve_the_full_text_for_the_tooltip() {
+        let long = "/Users/gerson/very/deeply/nested/library/project/folder/example.txt";
+        let style = metadata_row_style("Path", long);
+        assert!(style.value_truncates, "long values ellipsize on one line");
+        assert_eq!(style.tooltip_text.as_deref(), Some(long));
+    }
+
+    #[test]
+    fn a_tooltip_is_warranted_exactly_when_the_value_truncates() {
+        for value in ["5 bytes", "", "Folder", "Video · H.264 · 1920×1080"] {
+            let style = metadata_row_style("Kind", value);
+            assert_eq!(
+                style.tooltip_text.is_some(),
+                style.value_truncates,
+                "no tooltip for untruncated {value:?}"
+            );
+        }
+        let style = metadata_row_style(
+            "Path",
+            "/usr/local/share/overly/long/path/that/certainly/ellipsizes",
+        );
+        assert!(style.value_truncates);
+        assert!(style.tooltip_text.is_some());
+    }
+
+    #[test]
+    fn long_labels_follow_the_same_truncation_policy() {
+        let style = metadata_row_style("Package-relative source", "src/inspector.rs");
+        assert!(style.label_truncates, "labels ellipsize in their column");
+        assert_eq!(style.role, MetadataRowRole::Standard);
+    }
+
+    #[test]
+    fn summary_heading_keeps_its_current_style_and_adopts_no_row_anatomy() {
+        let style = metadata_row_style("3 items selected", "");
+        assert_eq!(style.role, MetadataRowRole::Heading);
+        // The heading is unchanged: strong full-size text, no truncation,
+        // no tooltip — only the rows below adopt the two-column anatomy.
+        assert_eq!(style.label_class, MetadataTextClass::StrongStandard);
+        assert!(!style.label_truncates);
+        assert!(!style.value_truncates);
+        assert_eq!(style.tooltip_text, None);
+    }
+
+    #[test]
+    fn unreadable_metadata_notice_stays_fully_visible() {
+        let style = metadata_row_style("Unreadable metadata", "2");
+        assert_eq!(style.role, MetadataRowRole::Notice);
+        // Failure states are not visually demoted: the value keeps the
+        // strong emphasis and is never truncated or hidden behind a
+        // tooltip, so the count is always fully readable.
+        assert_eq!(style.value_class, MetadataTextClass::StrongStandard);
+        assert!(!style.value_truncates);
+        assert_eq!(style.tooltip_text, None);
     }
 
     #[test]
