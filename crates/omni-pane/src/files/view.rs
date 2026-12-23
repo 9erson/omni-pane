@@ -2538,36 +2538,40 @@ impl Files {
             }
             bar = bar.child(creation);
         }
-        // #354: the path-bar control dispatches the unified global Toggle
-        // Hidden Files workspace command so every surface and window stays
-        // in sync (a later ticket replaces the label with a Lucide eye
-        // icon). The tooltip's shortcut resolves live from the window's
-        // keymap, so Settings overrides flow in automatically.
-        let hidden_label = if self.hidden {
-            "Hide Hidden Files"
-        } else {
-            "Show Hidden Files"
-        };
-        let hidden_tooltip = crate::tooltip::format_tooltip(
-            hidden_label,
-            crate::commands::resolved_shortcut(crate::commands::Command::ToggleHiddenFiles, w)
-                .as_deref(),
-        );
+        // #355: the dotfiles control is a compact symbolic Lucide eye in a
+        // fixed 22×22 slot beside Refresh, replacing #354's text label.
+        // Shown state: the active accent fill and accent foreground of the
+        // `+` creation button, with hover gated to the inactive state so
+        // hovering never washes out the highlight. Hidden state: a quiet
+        // transparent slot with a muted crossed eye and a subtle hover.
+        // Both dispatch the unified Toggle Hidden Files workspace command;
+        // the tooltip resolves live from the window's keymap so Settings
+        // overrides flow in automatically.
+        let hidden = self.hidden;
+        let accent = cx.theme().accent;
+        let accent_fg = cx.theme().accent_foreground;
         bar.child(
             div()
                 .id("file-control-4")
-                .px_1()
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
                 .rounded_sm()
-                .truncate()
-                .hover(move |s| s.bg(hover))
                 .cursor_pointer()
-                .text_size(px(11.))
-                .text_color(cx.theme().muted_foreground)
-                .child(if self.hidden {
-                    "Hide Dotfiles"
-                } else {
-                    "Dotfiles"
+                .when(hidden, |el| el.bg(accent).text_color(accent_fg))
+                .when(!hidden, |el| {
+                    el.hover(move |s| s.bg(hover))
+                        .text_color(cx.theme().muted_foreground)
                 })
+                .child(
+                    Icon::new(if hidden {
+                        IconName::Eye
+                    } else {
+                        IconName::EyeOff
+                    })
+                    .size(px(14.)),
+                )
                 .on_click(cx.listener(|_, _, w, cx| {
                     w.dispatch_action(
                         Box::new(crate::commands::Run {
@@ -2576,7 +2580,12 @@ impl Files {
                         cx,
                     );
                 }))
-                .tooltip(tooltip(hidden_tooltip)),
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(crate::files::hidden_files_tooltip(
+                        hidden, window,
+                    ))
+                    .build(window, cx)
+                }),
         )
         .child(
             button(5, "↻".into(), Refresh, current.clone())

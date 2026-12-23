@@ -260,6 +260,177 @@ fn toggle_persists_to_settings_and_new_surfaces_inherit(cx: &mut TestAppContext)
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// #355: the Settings row's click handler — flip the saved preference and
+/// push it through the shared `update_preferences` path — must sync every
+/// open Explorer surface across windows and persist to disk, exactly like
+/// the workspace command does.
+#[gpui::test]
+fn settings_row_preferences_path_toggles_and_syncs(cx: &mut TestAppContext) {
+    let dir = temp_tree("settings-row");
+    let settings_path = std::env::temp_dir().join(format!(
+        "omni-hidden-row-{}-{}.toml",
+        std::process::id(),
+        crate::epoch_ms()
+    ));
+    let _ = std::fs::remove_file(&settings_path);
+    set_test_settings_file(settings_path.clone());
+
+    let (a, b, dir_a, dir_b) = two_windows("row", cx);
+    let (ws_a, ws_b) = (workspace(&a, cx), workspace(&b, cx));
+
+    // The row's click handler, verbatim: clone, flip, update_preferences.
+    ws_a.update(cx, |this, cx| {
+        let mut settings = this.settings().clone();
+        settings.show_hidden_files = !settings.show_hidden_files;
+        this.update_preferences(settings, cx);
+    });
+    cx.run_until_parked();
+
+    let surfaces = |ws: &Entity<Workspace>, cx: &mut TestAppContext| -> Vec<bool> {
+        ws.update(cx, |this, cx| {
+            let mut shown = vec![this.explorer.read(cx).shows_hidden()];
+            shown.extend(
+                this.directory_files()
+                    .iter()
+                    .map(|f| f.read(cx).shows_hidden()),
+            );
+            shown
+        })
+    };
+    assert!(
+        surfaces(&ws_a, cx).iter().all(|shown| *shown),
+        "window A's surfaces flipped via the preferences path"
+    );
+    assert!(
+        surfaces(&ws_b, cx).iter().all(|shown| *shown),
+        "window B's surfaces synced via the preferences path"
+    );
+    let written = std::fs::read_to_string(&settings_path).expect("settings written");
+    assert!(
+        Settings::parse(&written).expect("parse").show_hidden_files,
+        "the row's flip persists"
+    );
+
+    clear_test_settings_file();
+    let _ = std::fs::remove_file(&settings_path);
+    std::fs::remove_dir_all(&dir_a).ok();
+    std::fs::remove_dir_all(&dir_b).ok();
+    let _ = dir;
+}
+
+/// #355: the path-bar eye tooltip resolves `Show Hidden Files` /
+/// `Hide Hidden Files` from the live state, with the default `cmd-.`
+/// binding appended from the window keymap.
+#[gpui::test]
+fn eye_tooltip_resolves_labels_and_default_binding(cx: &mut TestAppContext) {
+    let (a, _b, dir_a, dir_b) = two_windows("tooltip", cx);
+    cx.update(|cx| {
+        a.update(cx, |_, window, _| {
+            assert_eq!(
+                crate::files::hidden_files_tooltip(false, window),
+                "Show Hidden Files (⌘.)",
+                "hidden files off offers Show with the default binding"
+            );
+            assert_eq!(
+                crate::files::hidden_files_tooltip(true, window),
+                "Hide Hidden Files (⌘.)",
+                "hidden files on offers Hide with the default binding"
+            );
+        })
+        .expect("tooltip probe");
+    });
+    std::fs::remove_dir_all(&dir_a).ok();
+    std::fs::remove_dir_all(&dir_b).ok();
+}
+
+/// #355: a Settings shortcut override for ToggleHiddenFiles flows into the
+/// tooltip live (replacing the default binding), and a keymap with no
+/// binding at all renders the plain action label.
+#[gpui::test]
+fn eye_tooltip_reflects_overrides_and_unbound_keymap(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+    let dir = temp_tree("tooltip-override");
+    let root = dir.clone();
+    let overrides = BTreeMap::from([("ToggleHiddenFiles".to_string(), "ctrl-shift-h".to_string())]);
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(omni_core::Settings {
+            shortcuts: overrides,
+            ..Default::default()
+        }));
+        cx.set_global(Database(
+            omni_core::Store::open(std::path::Path::new(":memory:")).expect("store"),
+        ));
+        crate::commands::install(cx);
+    });
+    let window = cx.add_window(move |window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, Session::default(), vec![root.clone()], window, cx));
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        window
+            .update(cx, |_, window, _| {
+                let text = crate::files::hidden_files_tooltip(false, window);
+                assert!(
+                    text.starts_with("Show Hidden Files ("),
+                    "override keeps the parenthesized format: {text}"
+                );
+                assert!(
+                    !text.contains("⌘."),
+                    "the Settings override replaces the default binding: {text}"
+                );
+                assert_eq!(
+                    text, "Show Hidden Files (⌃⇧H)",
+                    "the custom keystroke is displayed: {text}"
+                );
+            })
+            .expect("override probe");
+    });
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// #355: with no key bindings installed at all (no `commands::install`),
+/// the tooltip falls back to the plain action label.
+#[gpui::test]
+fn eye_tooltip_falls_back_to_plain_label_when_unbound(cx: &mut TestAppContext) {
+    let dir = temp_tree("tooltip-unbound");
+    let root = dir.clone();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(
+            omni_core::Store::open(std::path::Path::new(":memory:")).expect("store"),
+        ));
+        // Deliberately no crate::commands::install(cx): the keymap is empty.
+    });
+    let window = cx.add_window(move |window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, Session::default(), vec![root.clone()], window, cx));
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(
+                    crate::files::hidden_files_tooltip(false, window),
+                    "Show Hidden Files",
+                    "unbound keymap renders the plain action label"
+                );
+                assert_eq!(
+                    crate::files::hidden_files_tooltip(true, window),
+                    "Hide Hidden Files",
+                    "the hide label falls back the same way"
+                );
+            })
+            .expect("unbound probe");
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[gpui::test]
 fn failed_settings_write_rolls_back_cleanly(cx: &mut TestAppContext) {
     let dir = temp_tree("rollback");

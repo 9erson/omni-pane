@@ -695,6 +695,25 @@ pub(crate) fn render_overlay_settings(
                     })),
             )
         })
+        .when("show hidden files".contains(&query), |el| {
+            el.child(
+                div()
+                    .id("settings-hidden-files")
+                    .child(format!(
+                        "Show hidden files: {}",
+                        if settings.show_hidden_files {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.show_hidden_files = !settings.show_hidden_files;
+                        this.update_preferences(settings, cx);
+                    })),
+            )
+        })
         .when("font size".contains(&query), |el| {
             el.child(
                 div()
