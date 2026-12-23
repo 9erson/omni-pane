@@ -3235,9 +3235,8 @@ fn explorer_menu_hint(
                 .or_else(|| display(true, false, "i"))
                 .or_else(|| default.map(str::to_string))
         }
-        ExplorerMenuAction::Rename => {
-            display(false, false, "f2").or_else(|| default.map(str::to_string))
-        }
+        // #374: Rename keeps the builder's resolved ↩ hint (single regular
+        // file only) — F2 is retired, so no table lookup runs here.
         ExplorerMenuAction::Duplicate => {
             display(true, false, "d").or_else(|| default.map(str::to_string))
         }

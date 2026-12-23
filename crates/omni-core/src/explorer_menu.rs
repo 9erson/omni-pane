@@ -109,13 +109,15 @@ impl Default for ExplorerMenuFlags {
 /// resolver may override any hint with a live registry/table lookup.
 fn default_hint(action: ExplorerMenuAction) -> Option<&'static str> {
     match action {
-        ExplorerMenuAction::Open => Some("↩"),
+        ExplorerMenuAction::Open => Some("⌘↓"),
         ExplorerMenuAction::OpenWith => None,
         ExplorerMenuAction::ShowInFinder => Some("⌥⌘R"),
         ExplorerMenuAction::CopyPath => Some("⌥⌘C"),
         ExplorerMenuAction::CopyPosixPath => Some("⌥⌘⇧C"),
         ExplorerMenuAction::CopyName => None,
-        ExplorerMenuAction::Rename => Some("F2"),
+        // #374: Rename carries no fixed default — its ↩ hint applies only
+        // to a single regular file, resolved per target in the builder.
+        ExplorerMenuAction::Rename => None,
         ExplorerMenuAction::Duplicate => Some("⌘D"),
         ExplorerMenuAction::QuickLook => Some("Space"),
         ExplorerMenuAction::GetInfo => Some("⌘I"),
@@ -328,11 +330,13 @@ pub fn build_explorer_menu(
         None,
     );
     entries.push(MenuEntry::Separator);
+    // #374: Rename hints ↩ only on a single regular file — Enter starts the
+    // in-row rename there; folders and multi-selections carry no hint.
     item(
         &mut entries,
         ExplorerMenuAction::Rename,
         single && !protected && target.exists && target.parent_writable,
-        None,
+        (!target.folder && single).then_some("↩"),
     );
     item(
         &mut entries,
@@ -683,7 +687,9 @@ mod tests {
         let expect = [
             (ExplorerMenuAction::ShowInFinder, Some("⌥⌘R")),
             (ExplorerMenuAction::CopyPath, Some("⌥⌘C")),
-            (ExplorerMenuAction::Rename, Some("F2")),
+            (ExplorerMenuAction::Open, Some("⌘↓")),
+            // #374: a single regular file renames with Enter.
+            (ExplorerMenuAction::Rename, Some("↩")),
             (ExplorerMenuAction::Duplicate, Some("⌘D")),
             (ExplorerMenuAction::QuickLook, Some("Space")),
             (ExplorerMenuAction::GetInfo, Some("⌘I")),
@@ -699,6 +705,65 @@ mod tests {
                 hint,
                 "{action:?}"
             );
+        }
+    }
+
+    #[test]
+    fn rename_hints_enter_only_on_single_regular_files() {
+        // #374: folders and multi-selections carry no Rename hint; a single
+        // regular file shows ↩ (Enter starts the in-row rename).
+        let hint = |t: &ExplorerTarget| {
+            build_explorer_menu_default(ExplorerSurface::Sidebar, t, Default::default(), false, &[])
+                .items()
+                .find(|i| i.command == ExplorerMenuAction::Rename)
+                .unwrap()
+                .shortcut
+                .clone()
+        };
+        let mut folder = target();
+        folder.folder = true;
+        assert_eq!(hint(&folder), None);
+        let mut multi = target();
+        multi.selection_count = 2;
+        assert_eq!(hint(&multi), None);
+        let mut folder_multi = target();
+        folder_multi.folder = true;
+        folder_multi.selection_count = 3;
+        assert_eq!(hint(&folder_multi), None);
+        assert_eq!(hint(&target()), Some("↩".to_owned()));
+    }
+
+    #[test]
+    fn open_hints_cmd_down_and_f2_never_appears() {
+        // #374: Open carries the ⌘↓ binding and F2 is retired everywhere.
+        for target in [
+            target(),
+            {
+                let mut t = target();
+                t.folder = true;
+                t
+            },
+            {
+                let mut t = target();
+                t.selection_count = 2;
+                t
+            },
+        ] {
+            let d = build_explorer_menu_default(
+                ExplorerSurface::DirectoryTab,
+                &target,
+                Default::default(),
+                false,
+                &[],
+            );
+            let open = d
+                .items()
+                .find(|i| i.command == ExplorerMenuAction::Open)
+                .unwrap();
+            assert_eq!(open.shortcut.as_deref(), Some("⌘↓"));
+            for item in d.items() {
+                assert_ne!(item.shortcut.as_deref(), Some("F2"), "{:?}", item.command);
+            }
         }
     }
 
