@@ -330,9 +330,28 @@ impl Files {
     ) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx));
         cx.subscribe_in(&input, window, |this, input, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let value = input.read(cx).value().to_string();
-                this.submit(value, window, cx);
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    let value = input.read(cx).value().to_string();
+                    // Enter commits the rename and hands keyboard focus back
+                    // to the Explorer list (#372).
+                    this.submit(value, true, window, cx);
+                }
+                // #372: an inline rename commits on blur but must not steal
+                // keyboard focus back to the Explorer list — whatever took
+                // focus keeps it. Non-rename inline edits keep their existing
+                // blur behavior (stay open).
+                InputEvent::Blur => {
+                    let rename = this
+                        .edit
+                        .as_ref()
+                        .is_some_and(|(cmd, _)| *cmd == Command::Rename);
+                    if rename {
+                        let value = input.read(cx).value().to_string();
+                        this.submit(value, false, window, cx);
+                    }
+                }
+                _ => {}
             }
         })
         .detach();
@@ -705,6 +724,58 @@ impl Files {
     #[cfg(test)]
     pub(crate) fn path_input_for_test(&self) -> Entity<InputState> {
         self.path_input.clone()
+    }
+    /// #372 windowed-test seams: the active inline edit (command + target),
+    /// the shared inline input entity, and the submit path including the
+    /// blur variant's `refocus` flag.
+    #[cfg(test)]
+    pub(crate) fn inline_edit_for_test(&self) -> Option<(Command, PathBuf)> {
+        self.edit.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn scroll_offset_for_test(&self) -> f32 {
+        -f32::from(self.scroll.0.borrow().base_handle.offset().y)
+    }
+    #[cfg(test)]
+    pub(crate) fn selected_section_for_test(&self) -> omni_core::favorites::RowSection {
+        self.selected_section
+    }
+    #[cfg(test)]
+    pub(crate) fn rows_sections_for_test(
+        &self,
+    ) -> Vec<(PathBuf, omni_core::favorites::RowSection)> {
+        self.rows
+            .iter()
+            .map(|r| (r.path.clone(), r.section))
+            .collect()
+    }
+    /// The row hosting the inline rename field under the live edit state
+    /// (#372), resolved through the same pure function render uses.
+    #[cfg(test)]
+    pub(crate) fn inline_rename_slot_for_test(&self) -> Option<usize> {
+        view::inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows)
+    }
+    #[cfg(test)]
+    pub(crate) fn inline_input_for_test(&self) -> Entity<InputState> {
+        self.input.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn inline_input_focused_for_test(&self, w: &Window, cx: &App) -> bool {
+        self.input.focus_handle(cx).is_focused(w)
+    }
+    #[cfg(test)]
+    pub(crate) fn explorer_focused_for_test(&self, w: &Window, cx: &App) -> bool {
+        self.focus.is_focused(w)
+    }
+    #[cfg(test)]
+    pub(crate) fn submit_for_test(
+        &mut self,
+        value: &str,
+        refocus: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit(value.to_owned(), refocus, w, cx)
     }
     /// Windowed-test seam for the `+` creation menu (#274): highlight state
     /// and the inline edit the last New File / New Folder dispatch opened.
@@ -2287,7 +2358,13 @@ impl Files {
             }
         }
     }
-    fn submit(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit(
+        &mut self,
+        value: String,
+        refocus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use Command::*;
         let Some((cmd, p)) = self.edit.clone() else {
             return;
@@ -2368,12 +2445,16 @@ impl Files {
             self.error = Some(e.to_string());
             if cmd == Rename {
                 self.edit = None;
-                window.focus(&self.focus);
+                if refocus {
+                    window.focus(&self.focus);
+                }
             }
         } else {
             self.edit = None;
             self.error = None;
-            window.focus(&self.focus)
+            if refocus {
+                window.focus(&self.focus)
+            }
         }
         cx.notify()
     }

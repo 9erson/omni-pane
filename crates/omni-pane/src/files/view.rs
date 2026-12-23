@@ -275,6 +275,26 @@ impl Files {
                     input.set_value(value, w, cx);
                     input.focus(w, cx)
                 });
+                // #372: Rename renders inline inside the target row instead
+                // of the top-bar input strip. Scroll the target row into
+                // view, then schedule a deferred ⌘A so the full filename is
+                // selected for immediate replacement — gated on the input
+                // still holding focus when the keystroke lands.
+                if cmd == Rename {
+                    if let Some(i) =
+                        inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows)
+                    {
+                        self.scroll.scroll_to_item(i, ScrollStrategy::Center);
+                    }
+                    if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+                        let rename_input = self.input.read(cx).focus_handle(cx);
+                        w.defer(cx, move |w, cx| {
+                            if rename_input.is_focused(w) {
+                                w.dispatch_keystroke(select_all, cx);
+                            }
+                        });
+                    }
+                }
             }
             // #228: a sidebar-originated open keeps Explorer focus and skips
             // the reveal; directory tabs keep the ordinary open policies.
@@ -412,6 +432,9 @@ impl Files {
         if self.edit.is_some() {
             if k.key == "escape" {
                 self.edit = None;
+                // #372: Escape also clears the input's selection so a stale
+                // highlight never survives the cancelled edit.
+                self.input.update(cx, |input, cx| input.unselect(w, cx));
                 w.focus(&self.focus);
                 cx.notify();
                 cx.stop_propagation()
@@ -865,6 +888,24 @@ fn inline_new_folder_slot(
     Some((parent_idx + 1, rows[parent_idx].depth + 1))
 }
 
+/// #372: which rendered row hosts the inline rename field, if any. A
+/// favorited file appears in both the Favorites and Workspace bands, so the
+/// row must match both the target path and the selected row's section; the
+/// first bare path match falls back only when no row matches both.
+pub(crate) fn inline_rename_slot(
+    edit: Option<&(Command, PathBuf)>,
+    selected_section: RowSection,
+    rows: &[Row],
+) -> Option<usize> {
+    let (cmd, target) = edit?;
+    if *cmd != Command::Rename {
+        return None;
+    }
+    rows.iter()
+        .position(|r| &r.path == target && r.section == selected_section)
+        .or_else(|| rows.iter().position(|r| &r.path == target))
+}
+
 impl Files {
     fn inline_new_folder_row(&self, depth: usize, _cx: &mut Context<Self>) -> AnyElement {
         div()
@@ -1016,6 +1057,21 @@ impl Files {
         let external = p.clone();
         let secondary_target = p.clone();
         let secondary_section = row.section;
+        // #372: this row hosts the inline rename field when it matches the
+        // active `Command::Rename` target. Section-aware disambiguation: a
+        // favorited file renders in both the Favorites and Workspace bands,
+        // so only the band matching the selected row's section edits; the
+        // first bare path match wins only when no row matches both.
+        let mut inline_rename = false;
+        if let Some((Command::Rename, t)) = self.edit.as_ref() {
+            if t == &p {
+                let section_match = self
+                    .rows
+                    .iter()
+                    .any(|r| &r.path == t && r.section == self.selected_section);
+                inline_rename = row.section == self.selected_section || !section_match;
+            }
+        }
         // #210: resolve the column layout once per row; directory-tab rows
         // drop the flex gap so metadata cells line up with the header, and
         // the Name group gets a bounded container matching the header cell.
@@ -1420,16 +1476,36 @@ impl Files {
                 .rounded_full()
                 .bg(color)
         });
+        // #372: while the inline rename field is active in this row, the
+        // trailing decorations (count badge, git dot, favorite star) hide so
+        // the field has clean room; the row's structural slots stay.
+        let name_area: AnyElement = if inline_rename {
+            div()
+                .id(("rename-field", i))
+                .flex_1()
+                .min_w_0()
+                // Pointer isolation: clicks, double-clicks and right-clicks
+                // inside the field edit text — they never reach the row's
+                // selection, preview, open, drag or context-menu handlers.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(Input::new(&self.input).small())
+                .into_any_element()
+        } else {
+            name_text
+        };
         if tree {
-            line = line.child(icon_slot).child(name_text);
-            if let Some(badge) = count_badge {
-                line = line.child(badge);
-            }
-            if let Some(dot) = git_dot {
-                line = line.child(dot);
-            }
-            if let Some(star) = star {
-                line = line.child(star)
+            line = line.child(icon_slot).child(name_area);
+            if !inline_rename {
+                if let Some(badge) = count_badge {
+                    line = line.child(badge);
+                }
+                if let Some(dot) = git_dot {
+                    line = line.child(dot);
+                }
+                if let Some(star) = star {
+                    line = line.child(star)
+                }
             }
         } else {
             // #210: the Name group lives inside a container sized to the
@@ -1443,15 +1519,17 @@ impl Files {
                 .w(px(r.name_width))
                 .flex_shrink_0()
                 .child(icon_slot)
-                .child(name_text);
-            if let Some(badge) = count_badge {
-                name_cell = name_cell.child(badge);
-            }
-            if let Some(dot) = git_dot {
-                name_cell = name_cell.child(dot);
-            }
-            if let Some(star) = star {
-                name_cell = name_cell.child(star);
+                .child(name_area);
+            if !inline_rename {
+                if let Some(badge) = count_badge {
+                    name_cell = name_cell.child(badge);
+                }
+                if let Some(dot) = git_dot {
+                    name_cell = name_cell.child(dot);
+                }
+                if let Some(star) = star {
+                    name_cell = name_cell.child(star);
+                }
             }
             line = line.child(name_cell);
         }
@@ -2761,7 +2839,12 @@ impl Render for Files {
             self.history.current().is_none(),
             &self.rows,
         );
+        // #372: an active Rename renders inline inside its row instead of
+        // the top-bar input strip; every other command keeps the strip.
+        let rename_inline_active =
+            inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows).is_some();
         if inline_slot.is_none()
+            && !rename_inline_active
             && let Some((cmd, _)) = &self.edit
         {
             let label = match cmd {
@@ -3370,5 +3453,40 @@ mod tests {
             inline_new_folder_slot(Some(&edit), true, &rows),
             Some((2, 2))
         );
+    }
+
+    /// #372: section-aware inline-rename slot resolution. A favorited file
+    /// renders in both bands; only the band matching the selected row's
+    /// section edits, with a bare path match as the fallback.
+    #[test]
+    fn inline_rename_slot_is_section_aware_with_path_fallback() {
+        let mut fav = row("/root/note.txt", false, 0);
+        fav.section = omni_core::favorites::RowSection::Favorite;
+        let mut work = row("/root/note.txt", false, 0);
+        work.section = omni_core::favorites::RowSection::Entry;
+        let rows = vec![row("/root", true, 0), fav, work];
+        let edit = (Rename, PathBuf::from("/root/note.txt"));
+        // The selected section wins over order.
+        assert_eq!(
+            inline_rename_slot(Some(&edit), RowSection::Entry, &rows),
+            Some(2)
+        );
+        assert_eq!(
+            inline_rename_slot(Some(&edit), RowSection::Favorite, &rows),
+            Some(1)
+        );
+        // No section-matching row: fall back to the first path match.
+        assert_eq!(
+            inline_rename_slot(Some(&edit), RowSection::FavoritesHeader, &rows),
+            Some(1)
+        );
+        // Non-rename edits never host an inline rename field.
+        let other = (NewFile, PathBuf::from("/root/note.txt"));
+        assert_eq!(
+            inline_rename_slot(Some(&other), RowSection::Entry, &rows),
+            None
+        );
+        // No edit at all.
+        assert_eq!(inline_rename_slot(None, RowSection::Entry, &rows), None);
     }
 }
