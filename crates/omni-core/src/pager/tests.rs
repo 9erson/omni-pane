@@ -703,3 +703,77 @@ fn epub_reading_surface_seam_rejects_non_epub_archives() -> Result<()> {
     assert!(matches!(epub_book(&path, &Arc::default())?, None));
     Ok(())
 }
+
+#[test]
+fn epub_exports_whole_book_to_pdf_in_reading_order() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("handbook.epub");
+    write_epub_fixture(&path)?;
+
+    // The reading surface's plan drives the export: resolved chapters in
+    // reading order as (title, member) pairs, an unreadable member among
+    // them counted as skipped rather than failing the run.
+    let book = epub_book(&path, &Arc::default())?.expect("epub classifies as a book");
+    let order: Vec<(String, String)> = book
+        .resolved_chapters()
+        .iter()
+        .map(|ch| (ch.title.clone(), book.chapters[ch.spine_index].path.clone()))
+        .chain(std::iter::once((
+            "Ghost".to_string(),
+            "OEBPS/missing.xhtml".to_string(),
+        )))
+        .collect();
+
+    let export = export_book_pdf(&path, &order, &Arc::default())?;
+    assert_eq!(export.chapters_skipped, 1);
+    assert!(export.page_count >= 1);
+    assert!(export.bytes.starts_with(b"%PDF-1.4"));
+    let text = String::from_utf8_lossy(&export.bytes);
+    assert!(text.contains("Getting Started"));
+    assert!(text.contains("Deep Dive"));
+    Ok(())
+}
+
+#[test]
+fn epub_export_refuses_books_with_zero_readable_chapters() -> Result<()> {
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let dir = tempdir()?;
+    let path = dir.path().join("blank.epub");
+    let mut zip = ZipWriter::new(File::create(&path)?);
+    let opts = SimpleFileOptions::default();
+    zip.start_file("mimetype", opts)?;
+    zip.write_all(b"application/epub+zip")?;
+    zip.start_file("META-INF/container.xml", opts)?;
+    zip.write_all(
+        br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+    )?;
+    zip.start_file("OEBPS/content.opf", opts)?;
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Blank</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+    )?;
+    zip.start_file("OEBPS/ch1.xhtml", opts)?;
+    zip.write_all(b"<html xmlns='http://www.w3.org/1999/xhtml'><body></body></html>")?;
+    zip.finish()?;
+
+    let err = export_book_pdf(
+        &path,
+        &[("Only".to_string(), "OEBPS/ch1.xhtml".to_string())],
+        &Arc::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("readable chapters"));
+    Ok(())
+}

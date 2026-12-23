@@ -68,6 +68,29 @@ impl ReaderState {
         !self.chapters.is_empty()
     }
 
+    /// The whole-book export plan (#384): `(title, member)` pairs in the
+    /// picker's reading order. `None` when the book has no chapters at all,
+    /// which refuses the export before any file is written; chapters whose
+    /// member is missing or unextractable stay in the plan and surface as
+    /// skipped counts in the completion summary.
+    pub(crate) fn export_plan(&self) -> Option<Vec<(String, String)>> {
+        if self.chapters.is_empty() {
+            return None;
+        }
+        Some(
+            self.chapters
+                .iter()
+                .enumerate()
+                .map(|(index, chapter)| {
+                    (
+                        chapter.title.clone(),
+                        self.members.get(index).cloned().unwrap_or_default(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
     pub(crate) fn can_previous(&self) -> bool {
         self.current > 0
     }

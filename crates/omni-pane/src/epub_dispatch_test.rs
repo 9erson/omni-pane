@@ -16,7 +16,7 @@ type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
 
 /// Write a minimal nav-backed two-chapter EPUB (same shape as the omni-core
 /// pager fixture, trimmed to what the reading surface needs).
-fn write_epub(path: &std::path::Path) {
+pub(crate) fn write_epub(path: &std::path::Path) {
     use std::io::Write as _;
     use zip::{ZipWriter, write::SimpleFileOptions};
     let mut zip = ZipWriter::new(std::fs::File::create(path).unwrap());
