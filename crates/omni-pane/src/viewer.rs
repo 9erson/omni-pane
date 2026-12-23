@@ -828,10 +828,12 @@ impl ImageView {
     }
 
     pub(super) fn footer_notice(&self) -> Option<&str> {
+        // #379: blocked-split notices (oversized / non-UTF-8 source) must stay
+        // visible even though the split never opened.
+        if let Some(notice) = self.svg_footer_notice.as_deref() {
+            return Some(notice);
+        }
         if self.svg_split {
-            if let Some(notice) = self.svg_footer_notice.as_deref() {
-                return Some(notice);
-            }
             if self.svg_preview_stale {
                 return Some("Stale preview");
             }
@@ -859,6 +861,23 @@ impl ImageView {
     /// loaded SVG tabs.
     pub(super) fn svg_raster_target(&self) -> (u32, u32) {
         self.downscale_target
+    }
+
+    /// Test visibility for the #379 source-split and live-preview states.
+    pub(super) fn svg_split_open(&self) -> bool {
+        self.svg_split
+    }
+
+    pub(super) fn svg_split_status(&self) -> Option<&str> {
+        self.svg_status.as_deref()
+    }
+
+    pub(super) fn svg_preview_is_stale(&self) -> bool {
+        self.svg_preview_stale
+    }
+
+    pub(super) fn svg_preview_image(&self) -> Option<&Arc<RenderImage>> {
+        self.svg_preview_image.as_ref()
     }
 
     /// Safe Inspector preview (#378): a loaded SVG tab hands its already
@@ -1024,20 +1043,51 @@ impl ImageView {
         if self.svg_split {
             self.svg_split = false;
             self.svg_render_task = None;
+            self.svg_footer_notice = None;
+            self.svg_status = None;
             window.focus(&self.shell.focus);
             cx.notify();
             return;
         }
-        let initial = self
-            .svg_text
-            .clone()
-            .or_else(|| {
-                fs::metadata(&self.path)
-                    .ok()
-                    .filter(|m| m.len() <= MAX_SVG_SPLIT_BYTES)
-                    .and_then(|_| fs::read_to_string(&self.path).ok())
-            })
-            .unwrap_or_default();
+        // Source-split gate (#379): prefer the already-inspected text, but
+        // never open a blank editor silently — oversized or non-UTF-8 sources
+        // surface a clear notice instead.
+        let initial = if let Some(text) = self.svg_text.clone() {
+            if text.len() as u64 > MAX_SVG_SPLIT_BYTES {
+                self.block_svg_split(&Self::svg_split_oversized_notice(text.len() as u64), cx);
+                return;
+            }
+            Some(text)
+        } else {
+            match fs::metadata(&self.path) {
+                Ok(m) if m.len() > MAX_SVG_SPLIT_BYTES => {
+                    self.block_svg_split(&Self::svg_split_oversized_notice(m.len()), cx);
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.block_svg_split(
+                        &format!(
+                            "Source view unavailable: {}",
+                            crate::file_watch::short_error(&err.to_string(), "file cannot be read")
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+            }
+            match fs::read_to_string(&self.path) {
+                Ok(text) => Some(text),
+                Err(_) => {
+                    self.block_svg_split(
+                        "Source view unavailable: file is not valid UTF-8 text",
+                        cx,
+                    );
+                    return;
+                }
+            }
+        };
+        let initial = initial.unwrap_or_default();
         if self.svg_editor.is_none() {
             let text_for_editor = initial.clone();
             let editor = cx.new(|cx| {
@@ -1063,7 +1113,24 @@ impl ImageView {
         cx.notify();
     }
 
-    fn reset_svg_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Refuse to open the source split (#379): keep the viewer closed, surface
+    /// the reason in both the split status slot and the tab footer notice, and
+    /// leave the original file untouched.
+    fn block_svg_split(&mut self, notice: &str, cx: &mut Context<Self>) {
+        self.svg_status = Some(notice.to_string());
+        self.svg_footer_notice = Some(notice.to_string());
+        cx.notify();
+    }
+
+    fn svg_split_oversized_notice(len: u64) -> String {
+        format!(
+            "Source view unavailable: file is {} bytes, above the {} MiB source-split limit",
+            len,
+            MAX_SVG_SPLIT_BYTES / (1024 * 1024)
+        )
+    }
+
+    pub(super) fn reset_svg_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let initial = self
             .svg_text
             .clone()
@@ -1100,7 +1167,7 @@ impl ImageView {
         .detach();
     }
 
-    fn schedule_svg_live_preview(
+    pub(super) fn schedule_svg_live_preview(
         &mut self,
         text: String,
         window: &mut Window,
@@ -1122,34 +1189,32 @@ impl ImageView {
         self.svg_footer_notice = None;
         self.svg_info = Some(info);
         let generation = self.shell.watch.generation();
-        let renderer = cx.svg_renderer();
         self.svg_render_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            Timer::after(Duration::from_millis(150)).await;
+            // Executor timer (not a real-time `smol::Timer`) so tests can drive
+            // the debounce deterministically via the test dispatcher clock.
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            // #379: live previews go through the same safe rasterizer as the
+            // main viewer — bounded raster-target planner, `xmlns` normalized
+            // in memory, external hrefs blocked — never GPUI's unguarded SVG
+            // image loader.
             let rendered = cx
                 .background_executor()
-                .spawn(async move {
-                    gpui::Image::from_bytes(gpui::ImageFormat::Svg, text.into_bytes())
-                        .to_image_data(renderer)
-                        .map_err(|e| {
-                            crate::file_watch::short_error(&e.to_string(), "Unable to decode image")
-                        })
-                })
+                .spawn(async move { crate::svg_raster::rasterize_svg(&text) })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) || !this.svg_split {
-                    if let Ok(image) = rendered {
-                        cx.drop_image(image, Some(window));
+                    if let Ok(raster) = rendered {
+                        cx.drop_image(raster.image, Some(window));
                     }
                     return;
                 }
                 match rendered {
-                    Ok(image) => {
-                        let size = image.size(0);
-                        let w = size.width.0.max(1) as u32;
-                        let h = size.height.0.max(1) as u32;
-                        this.dimensions = Some((w, h));
+                    Ok(raster) => {
+                        this.dimensions = Some(raster.logical);
                         this.clamp_current_pan();
-                        if let Some(old) = this.svg_preview_image.replace(image) {
+                        if let Some(old) = this.svg_preview_image.replace(raster.image) {
                             cx.drop_image(old, Some(window));
                         }
                         this.svg_preview_stale = false;
