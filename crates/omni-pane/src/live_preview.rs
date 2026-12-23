@@ -227,6 +227,54 @@ impl Workspace {
             .is_some_and(|p| !p.json && p.mode == Mode::Split)
     }
 
+    /// `(has_outline, outline_open, split, follow)` for the contextual Markdown
+    /// toolbar. Only visible in Preview or Split mode.
+    pub(super) fn markdown_toolbar_state(&self, tab: Id) -> (bool, bool, bool, bool) {
+        let Some(p) = self
+            .previews
+            .get(&tab)
+            .filter(|p| !p.json && p.mode != Mode::Source)
+        else {
+            return (false, false, false, false);
+        };
+        let has_outline = matches!(
+            &p.model,
+            Some(Model::Markdown(index, _))
+                if !(index.headings.is_empty() && index.tasks.is_empty())
+        );
+        (has_outline, p.outline, p.mode == Mode::Split, p.follow)
+    }
+
+    pub(super) fn toggle_markdown_outline(&mut self, cx: &mut Context<Self>) {
+        let tab = self.state.current();
+        if let Some(p) = self
+            .previews
+            .get_mut(&tab)
+            .filter(|p| !p.json && p.mode != Mode::Source)
+        {
+            p.outline = !p.outline;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_markdown_follow(&mut self, cx: &mut Context<Self>) {
+        let tab = self.state.current();
+        if let Some(p) = self
+            .previews
+            .get_mut(&tab)
+            .filter(|p| !p.json && p.mode == Mode::Split)
+        {
+            p.follow = !p.follow;
+            if p.follow
+                && let Some(Model::Markdown(index, _)) = &p.model
+            {
+                p.scroll
+                    .scroll_to_top_of_item(index.current(p.cursor).map_or(0, |h| h.block));
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn switch_preview(
         &mut self,
         command: Command,

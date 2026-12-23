@@ -866,6 +866,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::MarkdownSource,
     ),
     spec(
+        "Toggle Markdown Outline",
+        Command::ToggleMarkdownOutline,
+        CommandScope::MarkdownSource,
+    ),
+    spec(
+        "Toggle Markdown Heading Follow",
+        Command::ToggleMarkdownFollow,
+        CommandScope::MarkdownSource,
+    ),
+    spec(
         "Run Python Script",
         Command::RunPythonScript,
         CommandScope::PythonEditor,
@@ -1827,6 +1837,24 @@ mod tests {
             false,
             &[],
             &Command::PreviewMarkdown
+        ));
+        assert!(command_applies(
+            Some(&editor),
+            Some("text"),
+            Some("text"),
+            Some(Path::new("/tmp/notes.md")),
+            false,
+            &[],
+            &Command::ToggleMarkdownOutline
+        ));
+        assert!(command_applies(
+            Some(&editor),
+            Some("text"),
+            Some("text"),
+            Some(Path::new("/tmp/notes.md")),
+            false,
+            &[],
+            &Command::ToggleMarkdownFollow
         ));
         assert!(command_applies(
             Some(&md_preview),

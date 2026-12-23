@@ -17,6 +17,7 @@ pub struct MarkdownIndex {
 pub struct Heading {
     pub byte: usize,
     pub block: usize,
+    pub level: u8,
     pub title: String,
 }
 
@@ -57,11 +58,12 @@ impl MarkdownIndex {
                                 | Tag::Table(_)
                         )
                     {
-                        if let Tag::Heading { .. } = tag {
+                        if let Tag::Heading { level, .. } = tag {
                             let line = text[abs_start..abs_end].lines().next().unwrap_or_default();
                             index.headings.push(Heading {
                                 byte: abs_start,
                                 block,
+                                level: level as u8,
                                 title: short(line.trim().trim_matches('#').trim()),
                             });
                         }
