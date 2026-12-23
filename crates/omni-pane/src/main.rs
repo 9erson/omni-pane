@@ -1,6 +1,5 @@
 mod audio;
 #[cfg(test)]
-#[cfg(test)]
 mod audio_dispatch_test;
 mod browser;
 mod command_registry;
@@ -28,6 +27,7 @@ mod epub_reader;
 mod epub_reader_test;
 #[cfg(test)]
 mod epub_selection_test;
+#[cfg(test)]
 mod epub_text_export_test;
 
 #[cfg(test)]

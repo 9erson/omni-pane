@@ -601,11 +601,6 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
             });
         }
     }
-
-                raw_keys: Vec::new(),
-            });
-        }
-    }
     sections
 }
 
