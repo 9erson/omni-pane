@@ -435,6 +435,19 @@ impl LargeFile {
         cx.notify();
     }
 
+    /// #395: flip the per-tab focused reading mode through the shared
+    /// command registry. Runtime-only: the chapter, its content state and
+    /// any live selection are untouched, and the flag never persists — a
+    /// reopened book always lands in the chapter-picker surface. A no-op
+    /// without a reader.
+    pub(crate) fn toggle_epub_focused(&mut self, cx: &mut Context<Self>) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        reader.toggle_focused();
+        cx.notify();
+    }
+
     // --- Chapter text selection (#394) ---
 
     /// Whether a live (non-collapsed) chapter selection exists — the gate
@@ -973,57 +986,94 @@ impl LargeFile {
                 menu
             });
 
-        let mut nav = bar("epub-controls")
-            .child(
-                button("Previous", cx, |this, _, cx| {
-                    this.chapter_command(crate::commands::Command::PreviousChapter, cx)
-                })
-                .disabled(!reader.can_previous()),
-            )
-            .child(picker)
-            .child(
-                button("Next", cx, |this, _, cx| {
-                    this.chapter_command(crate::commands::Command::NextChapter, cx)
-                })
-                .disabled(!reader.can_next()),
-            )
-            .child(button("Auto", cx, |this, w, cx| {
-                this.load(Request::default(), w, cx)
-            }))
-            .child(button("Hex", cx, |this, w, cx| {
-                this.load(
-                    Request {
-                        mode: Mode::Bytes(Encoding::Hex),
-                        offset: 0,
-                        ..Request::default()
-                    },
-                    w,
-                    cx,
+        // #395: focused mode swaps the full chrome bar for a compact
+        // reading strip — prev/next, the chapter picker, Copy Selection and
+        // the exit toggle — so navigation and copy stay reachable inside
+        // the mode while the pager controls fade away. Every entry point
+        // rides the same registry commands as the default surface.
+        let has_selection = self.epub_selection_live();
+        let nav = if reader.focused {
+            bar("epub-controls")
+                .child(
+                    button("Previous", cx, |this, _, cx| {
+                        this.chapter_command(crate::commands::Command::PreviousChapter, cx)
+                    })
+                    .disabled(!reader.can_previous()),
                 )
-            }))
-            .child(button("Refresh", cx, |this, w, cx| {
-                this.load(this.request.clone(), w, cx)
-            }));
-        // #384: Export PDF rides the same registry command as the keyboard,
-        // palette and context menu, so every entry point stays identical.
-        nav = nav.child(
-            button("Export PDF", cx, |this, w, cx| {
-                if let Some(run) = &this.workspace_run {
-                    run(crate::commands::Command::ExportEpubPdf, w, cx)
-                }
-            })
-            .disabled(!navigable),
-        );
-        for (label, cmd) in [
-            ("Open With…", crate::commands::Command::OpenWith),
-            ("Show in Finder", crate::commands::Command::ShowInFinder),
-        ] {
-            nav = nav.child(button(label, cx, move |this, w, cx| {
-                if let Some(run) = &this.workspace_run {
-                    run(cmd, w, cx)
-                }
-            }));
-        }
+                .child(picker)
+                .child(
+                    button("Next", cx, |this, _, cx| {
+                        this.chapter_command(crate::commands::Command::NextChapter, cx)
+                    })
+                    .disabled(!reader.can_next()),
+                )
+                .child(
+                    button("Copy Selection", cx, |this, w, cx| {
+                        if let Some(run) = &this.workspace_run {
+                            run(crate::commands::Command::CopyEpubSelection, w, cx)
+                        }
+                    })
+                    .disabled(!has_selection),
+                )
+                .child(button("Exit Focus", cx, |this, w, cx| {
+                    if let Some(run) = &this.workspace_run {
+                        run(crate::commands::Command::ToggleFocusedReading, w, cx)
+                    }
+                }))
+        } else {
+            let mut nav = bar("epub-controls")
+                .child(
+                    button("Previous", cx, |this, _, cx| {
+                        this.chapter_command(crate::commands::Command::PreviousChapter, cx)
+                    })
+                    .disabled(!reader.can_previous()),
+                )
+                .child(picker)
+                .child(
+                    button("Next", cx, |this, _, cx| {
+                        this.chapter_command(crate::commands::Command::NextChapter, cx)
+                    })
+                    .disabled(!reader.can_next()),
+                )
+                .child(button("Auto", cx, |this, w, cx| {
+                    this.load(Request::default(), w, cx)
+                }))
+                .child(button("Hex", cx, |this, w, cx| {
+                    this.load(
+                        Request {
+                            mode: Mode::Bytes(Encoding::Hex),
+                            offset: 0,
+                            ..Request::default()
+                        },
+                        w,
+                        cx,
+                    )
+                }))
+                .child(button("Refresh", cx, |this, w, cx| {
+                    this.load(this.request.clone(), w, cx)
+                }));
+            // #384: Export PDF rides the same registry command as the keyboard,
+            // palette and context menu, so every entry point stays identical.
+            nav = nav.child(
+                button("Export PDF", cx, |this, w, cx| {
+                    if let Some(run) = &this.workspace_run {
+                        run(crate::commands::Command::ExportEpubPdf, w, cx)
+                    }
+                })
+                .disabled(!navigable),
+            );
+            for (label, cmd) in [
+                ("Open With…", crate::commands::Command::OpenWith),
+                ("Show in Finder", crate::commands::Command::ShowInFinder),
+            ] {
+                nav = nav.child(button(label, cx, move |this, w, cx| {
+                    if let Some(run) = &this.workspace_run {
+                        run(cmd, w, cx)
+                    }
+                }));
+            }
+            nav
+        };
 
         // Chapter body: themed reading column, or an inline notice when
         // the chapter file is missing / unextractable — never a blank
@@ -1143,8 +1193,8 @@ impl LargeFile {
 
         // Context menu: the same registry rows the palette and shortcuts
         // show, plus the shared external-handoff tail. Copy Selection
-        // appears only while a chapter selection is live (#394).
-        let has_selection = self.epub_selection_live();
+        // appears only while a chapter selection is live (#394); the
+        // focused-reading toggle is present in both surfaces (#395).
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
             if matches!(c, crate::commands::Command::CopyEpubSelection) {
                 return has_selection;
@@ -1154,6 +1204,7 @@ impl LargeFile {
                 crate::commands::Command::NextChapter
                     | crate::commands::Command::PreviousChapter
                     | crate::commands::Command::ExportEpubPdf
+                    | crate::commands::Command::ToggleFocusedReading
             )
         })
         .build();

@@ -5,7 +5,8 @@
 //! thin overlay-host pass over these plain values.
 
 use crate::command_registry::{
-    CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_FILES, KEY_CTX_FILES_NON_INPUT, palette_label,
+    CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_FILES, KEY_CTX_FILES_NON_INPUT,
+    UNBOUND_CHEATSHEET_COMMANDS, palette_label,
 };
 use crate::commands::Command;
 use crate::files::Command as FilesCommand;
@@ -546,6 +547,23 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
                 action,
                 shortcut,
                 raw_keys: keys,
+            });
+        }
+    }
+    // Unbound registry rows (#395): palette commands with no default
+    // keybinding still list under Viewers with an empty shortcut column.
+    for &command in UNBOUND_CHEATSHEET_COMMANDS {
+        let Some(action) = palette_label(&command) else {
+            continue;
+        };
+        if let Some(section) = sections
+            .iter_mut()
+            .find(|section| section.category == ShortcutCategory::Viewers)
+        {
+            section.entries.push(ShortcutEntry {
+                action: action.to_owned(),
+                shortcut: String::new(),
+                raw_keys: Vec::new(),
             });
         }
     }

@@ -122,6 +122,45 @@ fn seam_classified_unavailable_content_is_adopted_explicitly() {
     );
 }
 
+// #395: the focused reading mode is a runtime-only per-tab flag. Toggling
+// in and out never moves the current chapter, never resets content state,
+// and navigation inside the mode behaves exactly as in the picker surface.
+#[test]
+fn focused_mode_toggles_in_and_out_without_losing_place() {
+    let mut reader = state(&["One", "Two", "Three"]);
+    assert!(!reader.focused, "the picker surface is the default view");
+    reader.content = ReaderContent::Available("body".to_owned());
+
+    reader.toggle_focused();
+    assert!(reader.focused);
+    // Toggling in alone never resets the chapter content.
+    assert_eq!(reader.content, ReaderContent::Available("body".to_owned()));
+
+    // Navigation inside the mode: same clamped transitions as ever.
+    reader.go_next();
+    reader.go_next();
+    assert_eq!(reader.current, 2);
+
+    // Toggling back out keeps the place; the flag flip itself touches
+    // nothing but the mode (a chapter switch reloads on its own).
+    reader.toggle_focused();
+    assert!(!reader.focused);
+    assert_eq!(reader.current, 2, "toggling out never changes the chapter");
+}
+
+#[test]
+fn focused_mode_starts_off_and_never_survives_a_rebuild() {
+    let mut reader = state(&["One"]);
+    reader.toggle_focused();
+    assert!(reader.focused);
+    // A rebuilt reader state (a fresh open of the same book) always
+    // lands in the default chapter-picker surface.
+    let fresh = ReaderState::new(resolved(&["One"]), members(1));
+    assert!(!fresh.focused);
+    let from_book = ReaderState::from_book(&omni_core::pager::EpubBook::default());
+    assert!(!from_book.focused);
+}
+
 #[test]
 fn from_book_uses_resolved_titles_with_spine_member_paths() {
     let mut book = omni_core::pager::EpubBook::default();

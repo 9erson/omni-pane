@@ -26,6 +26,9 @@ pub(crate) struct ReaderState {
     members: Vec<String>,
     pub(crate) current: usize,
     pub(crate) content: ReaderContent,
+    /// #395: opt-in focused reading mode. Runtime-only and per-tab — never
+    /// persisted — so every fresh open lands in the chapter-picker surface.
+    pub(crate) focused: bool,
 }
 
 impl ReaderState {
@@ -48,6 +51,7 @@ impl ReaderState {
             members,
             current: 0,
             content: ReaderContent::Loading,
+            focused: false,
         }
     }
 
@@ -59,7 +63,15 @@ impl ReaderState {
             members,
             current: 0,
             content: ReaderContent::Loading,
+            focused: false,
         }
+    }
+
+    /// #395: flip the focused reading mode. Deliberately touches nothing
+    /// else: the current chapter, its content state and any live selection
+    /// survive every transition.
+    pub(crate) fn toggle_focused(&mut self) {
+        self.focused = !self.focused;
     }
 
     /// False when the book exposes no navigable chapters: the picker and

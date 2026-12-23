@@ -991,7 +991,20 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::CopyEpubSelection,
         CommandScope::EpubReader,
     ),
+    // #395: the opt-in focused reading view. Same EpubReader gate (live
+    // reader presence, never the extension), and deliberately no default
+    // keybinding anywhere — global or reader-context.
+    spec(
+        "Toggle Focused Reading",
+        Command::ToggleFocusedReading,
+        CommandScope::EpubReader,
+    ),
 ];
+
+/// #395: commands that belong on the Shortcuts cheatsheet despite carrying
+/// no default keybinding. They render under Viewers with an empty shortcut
+/// column; Settings overrides do not apply (there is nothing to override).
+pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[Command::ToggleFocusedReading];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
 /// `low_precedence` entries install before custom overrides so GPUI's
@@ -1330,6 +1343,9 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::NextChapter | Command::PreviousChapter => Some(KEY_CTX_EPUB),
         Command::ExportEpubPdf => Some(KEY_CTX_EPUB),
         Command::CopyEpubSelection => Some(KEY_CTX_EPUB),
+        // #395: the toggle carries no default binding, so the context
+        // lookup simply resolves to an empty shortcut label.
+        Command::ToggleFocusedReading => Some(KEY_CTX_EPUB),
         _ => None,
     }
 }

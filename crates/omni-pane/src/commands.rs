@@ -189,6 +189,12 @@ pub(super) enum Command {
     /// selection exists. The surface stays read-only — this never dirties
     /// the tab or writes the book.
     CopyEpubSelection,
+    /// EPUB focused reading view (#395): flip the active tab's per-tab
+    /// reader between the default chapter-picker surface and the opt-in
+    /// distraction-free reading column. Registered under `EpubReader` with
+    /// no default keybinding; runtime-only, so the mode is never persisted
+    /// and toggling never changes the chapter or clears a live selection.
+    ToggleFocusedReading,
     Viewer(crate::viewer_commands::ViewerCommand),
 }
 
@@ -1713,6 +1719,29 @@ impl Workspace {
                 }
                 if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
                     view.update(cx, |large, cx| large.copy_epub_selection(cx));
+                }
+            }
+            Command::ToggleFocusedReading => {
+                // #395: same EPUB-tab gate as chapter navigation (live
+                // reader presence, never the extension). The flip is
+                // runtime-only reader state — chapter and selection are
+                // untouched — so the dispatch is a plain view update.
+                let current = self.state.current();
+                let active = self.state.tab(current);
+                if !command_applies(
+                    active,
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &cmd,
+                    self.epub_reader_active(cx),
+                ) {
+                    return;
+                }
+                if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
+                    view.update(cx, |large, cx| large.toggle_epub_focused(cx));
                 }
             }
             Command::Viewer(viewer_command) => {
