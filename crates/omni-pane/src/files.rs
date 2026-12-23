@@ -156,6 +156,30 @@ fn explorer_state_file() -> PathBuf {
     }
     home().join("Library/Application Support/Omni Pane/explorer-state.json")
 }
+/// Root directory of the per-book EPUB reader-preference sidecars (#396),
+/// inside the app's Application Support directory.
+pub(crate) fn reader_prefs_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_READER_PREFS_DIR.with(|slot| slot.borrow().clone()) {
+        return p;
+    }
+    home().join("Library/Application Support/Omni Pane/reader-prefs")
+}
+// Windowed tests redirect the reader-preference store to a temp directory
+// so they never read or write the real user state (thread-local: each
+// `cargo test` runs on its own thread, so the default is `None` per test).
+#[cfg(test)]
+thread_local! {
+    static TEST_READER_PREFS_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_test_reader_prefs_dir(path: PathBuf) {
+    TEST_READER_PREFS_DIR.with(|slot| *slot.borrow_mut() = Some(path));
+}
+#[cfg(test)]
+pub(crate) fn clear_test_reader_prefs_dir() {
+    TEST_READER_PREFS_DIR.with(|slot| *slot.borrow_mut() = None);
+}
 /// The shared last-folder → Downloads → Home fallback chain (#316), resolved
 /// against persisted explorer state. `None` when no candidate is accessible —
 /// callers degrade to their own last resort without erroring.

@@ -41,6 +41,9 @@ pub struct LargeFile {
     epub_sel_map: Option<ChapterLineMap>,
     epub_sel_drag: bool,
     epub_sel_line_bounds: Arc<Mutex<Vec<gpui::Bounds<Pixels>>>>,
+    /// #396: trailing-edge debounce for per-book preference saves. Bumped
+    /// on every preference change so a superseded timer never writes.
+    prefs_generation: u64,
     size: u64,
     initial_size: Option<u64>,
     error: Option<String>,
@@ -80,6 +83,7 @@ impl LargeFile {
             epub_sel_map: None,
             epub_sel_drag: false,
             epub_sel_line_bounds: Arc::new(Mutex::new(Vec::new())),
+            prefs_generation: 0,
             size: 0,
             initial_size: None,
             error: None,
@@ -353,7 +357,19 @@ impl LargeFile {
                 let Some(book) = book else {
                     return;
                 };
-                this.reader = Some(ReaderState::from_book(&book));
+                // #396: restore this book's reader preferences from its
+                // sidecar before the first render — a corrupt, truncated or
+                // missing sidecar degrades to the validated defaults, so
+                // reading never blocks on local state.
+                let mut reader = ReaderState::from_book(&book);
+                let path = this.watch.path().to_owned();
+                let canonical = path.canonicalize().unwrap_or(path);
+                reader.prefs =
+                    omni_core::epub_prefs::load_reader_prefs(&omni_core::epub_prefs::sidecar_path(
+                        &crate::files::reader_prefs_dir(),
+                        &canonical,
+                    ));
+                this.reader = Some(reader);
                 this.fetch_chapter(cx);
                 cx.notify();
             });
@@ -448,6 +464,76 @@ impl LargeFile {
         cx.notify();
     }
 
+    /// The live reader's per-book preferences (#396), for dispatch tests.
+    #[cfg(test)]
+    pub(crate) fn reader_prefs(&self) -> Option<&omni_core::epub_prefs::ReaderPreferences> {
+        self.reader.as_ref().map(|reader| &reader.prefs)
+    }
+
+    /// Registry-routed preference changes (#396): the omni-core model owns
+    /// the bounded stepping and validation; a real change schedules the
+    /// debounced atomic sidecar save. A no-op without a reader.
+    pub(crate) fn reader_pref_command(
+        &mut self,
+        cmd: crate::commands::Command,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        let changed = match cmd {
+            crate::commands::Command::IncreaseReaderFontSize => reader.prefs.step_font_size(true),
+            crate::commands::Command::DecreaseReaderFontSize => reader.prefs.step_font_size(false),
+            crate::commands::Command::CycleReaderFontFamily => reader.prefs.cycle_font_family(),
+            crate::commands::Command::CycleReaderAppearance => reader.prefs.cycle_appearance(),
+            _ => return,
+        };
+        if changed {
+            self.schedule_prefs_save(cx);
+        }
+        cx.notify();
+    }
+
+    /// Trailing-edge debounced save (#396): one atomic write
+    /// [`omni_core::epub_prefs::SAVE_DEBOUNCE_MS`] after the last
+    /// preference change. Each change bumps a generation; a superseded
+    /// timer's wake-up finds itself stale and skips before touching disk,
+    /// so rapid toolbar edits collapse into a single disk write of the
+    /// latest values — and never a stale overwrite of them. The write
+    /// itself is the core store's atomic temp-file-plus-rename of a tiny
+    /// JSON sidecar, on the wake-up path like the explorer-state store.
+    fn schedule_prefs_save(&mut self, cx: &mut Context<Self>) {
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        let prefs = reader.prefs.clone();
+        self.prefs_generation += 1;
+        let generation = self.prefs_generation;
+        let delay = std::time::Duration::from_millis(omni_core::epub_prefs::SAVE_DEBOUNCE_MS);
+        let timer = cx.background_executor().timer(delay);
+        cx.spawn(async move |weak, cx| {
+            timer.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.prefs_generation != generation {
+                    return;
+                }
+                let path = this.watch.path().to_owned();
+                let canonical = path.canonicalize().unwrap_or(path);
+                let sidecar = omni_core::epub_prefs::sidecar_path(
+                    &crate::files::reader_prefs_dir(),
+                    &canonical,
+                );
+                if let Err(error) = omni_core::epub_prefs::save_reader_prefs(&sidecar, &prefs) {
+                    // A failed save never surfaces as a blocker: the
+                    // in-memory preferences still rule the surface.
+                    this.notice = Some(format!("Could not save reader preferences · {error}"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // --- Chapter text selection (#394) ---
 
     /// Whether a live (non-collapsed) chapter selection exists — the gate
@@ -486,10 +572,22 @@ impl LargeFile {
         if line.is_empty() {
             return Some((line_no, 0));
         }
+        // Measure with the live reader typography (#396) so hit-testing
+        // stays accurate as family and size change.
+        let (family, size) = self
+            .reader
+            .as_ref()
+            .map(|reader| {
+                (
+                    reader.prefs.font_family.clone(),
+                    f32::from(reader.prefs.font_size),
+                )
+            })
+            .unwrap_or_else(|| (".SystemUIFont".to_owned(), 14.0));
         let local_x = position.x - bounds[best.0].origin.x;
         let run = gpui::TextRun {
             len: line.len(),
-            font: gpui::font(".SystemUIFont"),
+            font: gpui::font(family),
             color: gpui::black(),
             background_color: None,
             underline: None,
@@ -497,7 +595,7 @@ impl LargeFile {
         };
         let layout = window
             .text_system()
-            .layout_line(line, px(14.0), &[run], None);
+            .layout_line(line, px(size), &[run], None);
         Some((line_no, layout.closest_index_for_x(local_x).min(line.len())))
     }
 
@@ -1062,6 +1160,40 @@ impl LargeFile {
                 })
                 .disabled(!navigable),
             );
+            // #396: per-book reader preferences ride the same registry
+            // commands as every other entry point — bounded size stepping,
+            // family cycling within the installed list, and the
+            // Light/Dark/Sepia reader appearance.
+            let prefs = &reader.prefs;
+            nav = nav
+                .child(button("A−", cx, |this, _, cx| {
+                    this.reader_pref_command(crate::commands::Command::DecreaseReaderFontSize, cx)
+                }))
+                .child(button("A+", cx, |this, _, cx| {
+                    this.reader_pref_command(crate::commands::Command::IncreaseReaderFontSize, cx)
+                }))
+                .child(
+                    Button::new("reader-font")
+                        .label(format!("Font: {}", prefs.font_family))
+                        .small()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reader_pref_command(
+                                crate::commands::Command::CycleReaderFontFamily,
+                                cx,
+                            )
+                        })),
+                )
+                .child(
+                    Button::new("reader-appearance")
+                        .label(format!("Appearance: {}", prefs.appearance.label()))
+                        .small()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reader_pref_command(
+                                crate::commands::Command::CycleReaderAppearance,
+                                cx,
+                            )
+                        })),
+                );
             for (label, cmd) in [
                 ("Open With…", crate::commands::Command::OpenWith),
                 ("Show in Finder", crate::commands::Command::ShowInFinder),
@@ -1080,7 +1212,14 @@ impl LargeFile {
         // surface, never a panic. Text renders as selectable line boxes
         // (#394): pointer events on the scroll container map into the pure
         // selection model, and selected lines get per-line highlights.
+        //
+        // #396: the reader appearance is reader-scoped — family, size and
+        // Light/Dark/Sepia colors land on this one shared element that both
+        // the chapter-picker and focused modes render through, and never
+        // touch the app-wide appearance setting or any other surface.
         let theme = cx.theme();
+        let reader_prefs = reader.prefs.clone();
+        let (reader_bg, reader_fg) = reader_prefs.appearance.colors();
         let mut content = div()
             .id("epub-content")
             .flex_1()
@@ -1107,7 +1246,11 @@ impl LargeFile {
                 cx.listener(|this, _: &MouseUpEvent, _, _| {
                     this.epub_selection_release();
                 }),
-            );
+            )
+            .bg(rgba(reader_bg))
+            .text_color(rgba(reader_fg))
+            .font_family(reader_prefs.font_family.clone())
+            .text_size(px(f32::from(reader_prefs.font_size)));
         if !navigable {
             content = content.child(
                 div()
@@ -1122,11 +1265,8 @@ impl LargeFile {
         } else {
             match &reader.content {
                 ReaderContent::Loading => {
-                    content = content.child(
-                        div()
-                            .text_color(theme.muted_foreground)
-                            .child("Loading chapter…"),
-                    );
+                    // Inherits the reader-scoped foreground (#396).
+                    content = content.child(div().child("Loading chapter…"));
                 }
                 ReaderContent::Available(text) => {
                     // Selectable line boxes (#394): one div per rendered
@@ -1150,8 +1290,8 @@ impl LargeFile {
                     let bounds_arc = self.epub_sel_line_bounds.clone();
                     let mut column = div()
                         .max_w(px(720.))
-                        .text_size(px(14.))
-                        .text_color(theme.foreground)
+                        // Family, size and reader-scoped color inherit from
+                        // the shared chapter-body container (#396).
                         .on_children_prepainted(move |children, _, _| {
                             if let Ok(mut slot) = bounds_arc.lock() {
                                 *slot = children;

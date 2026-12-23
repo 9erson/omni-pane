@@ -29,6 +29,11 @@ pub(crate) struct ReaderState {
     /// #395: opt-in focused reading mode. Runtime-only and per-tab — never
     /// persisted — so every fresh open lands in the chapter-picker surface.
     pub(crate) focused: bool,
+    /// #396: per-book reader preferences (font family, bounded size,
+    /// Light/Dark/Sepia reader appearance), validated by the omni-core
+    /// model and applied to the chapter body in both modes. Restored from
+    /// the book's sidecar on open; changed values save back debounced.
+    pub(crate) prefs: omni_core::epub_prefs::ReaderPreferences,
 }
 
 impl ReaderState {
@@ -52,6 +57,7 @@ impl ReaderState {
             current: 0,
             content: ReaderContent::Loading,
             focused: false,
+            prefs: Default::default(),
         }
     }
 
@@ -64,6 +70,7 @@ impl ReaderState {
             current: 0,
             content: ReaderContent::Loading,
             focused: false,
+            prefs: Default::default(),
         }
     }
 

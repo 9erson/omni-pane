@@ -203,6 +203,17 @@ pub(super) enum Command {
     ExportEpubText(EpubExportScope),
     ExportEpubMarkdown(EpubExportScope),
 
+    /// EPUB per-book reader preferences (#396): bounded font-size stepping,
+    /// family cycling within the installed bounded list, and the
+    /// Light/Dark/Sepia reader appearance. Registered under `EpubReader`
+    /// with no default keybinding; changes apply to the chapter body in
+    /// both modes and persist debounced in the book's atomic sidecar. The
+    /// app-wide appearance setting never moves.
+    IncreaseReaderFontSize,
+    DecreaseReaderFontSize,
+    CycleReaderFontFamily,
+    CycleReaderAppearance,
+
     Viewer(crate::viewer_commands::ViewerCommand),
 }
 
@@ -1889,6 +1900,33 @@ impl Workspace {
                     w,
                     cx,
                 );
+            }
+            Command::IncreaseReaderFontSize
+            | Command::DecreaseReaderFontSize
+            | Command::CycleReaderFontFamily
+            | Command::CycleReaderAppearance => {
+                // #396: same EPUB-tab gate as chapter navigation (live
+                // reader presence, never the extension). The omni-core
+                // model owns the bounded stepping and validation; a real
+                // change schedules the debounced atomic sidecar save.
+                let current = self.state.current();
+                let active = self.state.tab(current);
+                if !command_applies(
+                    active,
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &cmd,
+                    self.epub_reader_active(cx),
+                ) {
+                    return;
+                }
+                if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
+                    view.update(cx, |large, cx| large.reader_pref_command(cmd, cx));
+                }
+
             }
             Command::Viewer(viewer_command) => {
                 // Image transform presets execute in the shell against the

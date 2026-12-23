@@ -22,6 +22,8 @@ mod epub_dispatch_test;
 mod epub_export_test;
 #[cfg(test)]
 mod epub_focus_test;
+#[cfg(test)]
+mod epub_prefs_test;
 mod epub_reader;
 #[cfg(test)]
 mod epub_reader_test;

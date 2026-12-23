@@ -1075,6 +1075,28 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Export Chapter as Markdown…",
         Command::ExportEpubMarkdown(EpubExportScope::Chapter),
+    // #396: per-book reader preferences. Same EpubReader gate, no default
+    // keybindings; the toolbar's preference controls dispatch these same
+    // rows.
+    spec(
+        "Increase Reader Font Size",
+        Command::IncreaseReaderFontSize,
+        CommandScope::EpubReader,
+    ),
+    spec(
+        "Decrease Reader Font Size",
+        Command::DecreaseReaderFontSize,
+        CommandScope::EpubReader,
+    ),
+    spec(
+        "Next Reader Font",
+        Command::CycleReaderFontFamily,
+        CommandScope::EpubReader,
+    ),
+    spec(
+        "Cycle Reader Appearance",
+        Command::CycleReaderAppearance,
+
         CommandScope::EpubReader,
     ),
 ];
@@ -1082,7 +1104,14 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
 /// #395: commands that belong on the Shortcuts cheatsheet despite carrying
 /// no default keybinding. They render under Viewers with an empty shortcut
 /// column; Settings overrides do not apply (there is nothing to override).
-pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[Command::ToggleFocusedReading];
+pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
+    Command::ToggleFocusedReading,
+    // #396: per-book reader preferences ride the cheatsheet unbound too.
+    Command::IncreaseReaderFontSize,
+    Command::DecreaseReaderFontSize,
+    Command::CycleReaderFontFamily,
+    Command::CycleReaderAppearance,
+];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
 /// `low_precedence` entries install before custom overrides so GPUI's
@@ -1488,6 +1517,12 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         // lookup simply resolves to an empty shortcut label.
         Command::ToggleFocusedReading => Some(KEY_CTX_EPUB),
         Command::ExportEpubText(_) | Command::ExportEpubMarkdown(_) => Some(KEY_CTX_EPUB),
+
+        // #396: per-book reader preferences, same reader context.
+        Command::IncreaseReaderFontSize
+        | Command::DecreaseReaderFontSize
+        | Command::CycleReaderFontFamily
+        | Command::CycleReaderAppearance => Some(KEY_CTX_EPUB),
 
         _ => None,
     }
