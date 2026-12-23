@@ -633,6 +633,73 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         audio(AudioCommand::ToggleEdit),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
+    // #371: Edit-buffer verbs — one registry truth shared by the Edit
+    // toolbar, palette, shortcuts, Inspector and context menus.
+    spec(
+        "Cut Audio Selection",
+        audio(AudioCommand::Cut),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Copy Audio Selection",
+        audio(AudioCommand::Copy),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Paste into Audio Selection",
+        audio(AudioCommand::Paste),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Trim Audio to Selection",
+        audio(AudioCommand::Trim),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Normalize Audio Selection",
+        audio(AudioCommand::Normalize),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Fade Audio Selection In",
+        audio(AudioCommand::FadeIn),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Fade Audio Selection Out",
+        audio(AudioCommand::FadeOut),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Undo Audio Edit",
+        audio(AudioCommand::Undo),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Redo Audio Edit",
+        audio(AudioCommand::Redo),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Select All Audio",
+        audio(AudioCommand::SelectAll),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Pin Audio Selection Start",
+        audio(AudioCommand::SetSelectionStart),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Pin Audio Selection End",
+        audio(AudioCommand::SetSelectionEnd),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Clear Audio Selection",
+        audio(AudioCommand::ClearSelection),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
     spec(
         "Edit a WAV Copy",
         audio(AudioCommand::EditWavCopy),

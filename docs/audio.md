@@ -8,9 +8,13 @@ The Inspector separates format, stream codec, bit depth, channel layout and tags
 
 ## Edit and save
 
-Edit requires a writable PCM16 RIFF/WAVE file up to 128 MiB. Drag over the waveform to select, or click to set the paste point. Fades, normalization, cuts, trims and pastes use the same undo history. Play auditions the saved file while retaining pending waveform edits.
+One shared canvas serves Play and Edit: the same timeline, selection and transport stay live across the mode switch, and playback continues over the edited samples. Edit requires a writable PCM16 RIFF/WAVE file up to 128 MiB. Drag over the waveform to select, or click to set the paste point. `[` pins the selection start and `]` pins the end at the playhead; Escape clears the selection. Select All selects the whole timeline.
 
-Save preserves RIFF chunks, their order and padding. When a cue, loop or unrecognized chunk might depend on sample positions, editing keeps the timeline length fixed. Export a selection to start a new timeline. Save checks the loaded revision, including a fingerprint of the entire file, even after a disk change has been reported. If the file changed, select all and export a WAV copy to keep both versions.
+Every edit verb — Cut, Copy, Paste, Trim, Normalize, Fade In, Fade Out, Undo, Redo and Select All — is one registered `AudioCommand`. The Edit toolbar buttons, Command Palette, Inspector, Shortcuts cheatsheet, right-click context menu and the standard workspace shortcuts (⌘Z undo, ⌘⇧Z redo, ⌘X cut, ⌘C copy, ⌘V paste, ⌘A select all) all dispatch the same commands, so availability and behavior are identical everywhere. The standard verbs act on the audio buffer whenever the audio viewer holds focus; a focused inline tag field keeps its usual text editing keys. Fades, normalization, cuts, trims and pastes share one undo history, and every change re-renders the waveform, spectrogram and meters.
+
+Save preserves RIFF chunks, their order and padding; ⌘S saves pending edits in place. When a cue, loop or unrecognized chunk might depend on sample positions, editing keeps the timeline length fixed and Cut, Paste and Trim stay unavailable. Export a selection to start a new timeline. Save checks the loaded revision, including a fingerprint of the entire file, even after a disk change has been reported. If the file changed, select all and export a WAV copy to keep both versions.
+
+The Edit-mode header labels how saves work for the open format: Save in place (native PCM/float WAV), Save in place · FFmpeg (compressed formats re-encoded in place), Copy only (no in-place save; export a `-copy` instead) or Save unavailable.
 
 ## Export a copy
 

@@ -193,6 +193,19 @@ pub(crate) enum AudioCommand {
     SetSelectionEnd,
     /// `Escape` — clear the selection.
     ClearSelection,
+    // #371: Edit-mode buffer verbs. One registry truth — the Edit toolbar
+    // buttons, palette rows, Inspector transforms, ⌘X/⌘C/⌘V/⌘Z shortcuts and
+    // context menus all dispatch through these variants.
+    Cut,
+    Copy,
+    Paste,
+    Trim,
+    Normalize,
+    FadeIn,
+    FadeOut,
+    Undo,
+    Redo,
+    SelectAll,
 }
 
 /// The wrapped viewer command: the payload names its owning viewer by type.

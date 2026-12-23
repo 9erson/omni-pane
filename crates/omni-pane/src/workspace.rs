@@ -768,6 +768,15 @@ impl Workspace {
         self.views.get(&self.state.current())
     }
 
+    /// Windowed-test access to the active audio viewer (#371).
+    #[cfg(test)]
+    pub(crate) fn active_audio_view(&self) -> Option<Entity<crate::audio::AudioView>> {
+        match self.active_view() {
+            Some(TabView::Audio(view)) => Some(view.clone()),
+            _ => None,
+        }
+    }
+
     fn insert(&mut self, resource: Resource, preview: bool) -> Id {
         self.state.insert_tab(resource, preview)
     }
