@@ -101,7 +101,6 @@ fn rar_split(head: &[u8]) -> bool {
     } else {
         false
     }
->>>>>>> cc710302 (Implement #411 Open RAR archives with split-volume refusal)
 }
 
 // Never hand member names to the filesystem, even for safe entries. A selected
