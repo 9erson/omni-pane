@@ -34,31 +34,16 @@ impl MarkdownIndex {
             words: text.split_whitespace().count(),
             ..Self::default()
         };
-        let mut lines = text.split_inclusive('\n');
-        let mut front_end = 0;
-        if let Some(first) = lines.next().filter(|l| l.trim_end() == "---") {
-            let mut end = first.len();
-            let mut properties = Vec::new();
-            for raw in lines.take(64) {
-                end += raw.len();
-                let line = raw.trim_end();
-                if matches!(line, "---" | "...") {
-                    front_end = end;
-                    index.front_matter = properties;
-                    break;
-                }
-                if !line.starts_with(char::is_whitespace)
-                    && let Some((key, _)) = line.split_once(':')
-                {
-                    properties.push(short(key.trim()));
-                }
-            }
-        }
+        let (front_end, properties) = crate::markdown::scan_front_matter(text);
+        index.front_matter = properties.into_iter().map(|k| short(&k)).collect();
+        let body = &text[front_end..];
         let mut block = 0;
         let mut depth = 0usize;
         let options =
             Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-        for (event, span) in Parser::new_ext(text, options).into_offset_iter() {
+        for (event, span) in Parser::new_ext(body, options).into_offset_iter() {
+            let abs_start = front_end + span.start;
+            let abs_end = front_end + span.end;
             match event {
                 Event::Start(tag) => {
                     if depth == 0
@@ -72,12 +57,10 @@ impl MarkdownIndex {
                                 | Tag::Table(_)
                         )
                     {
-                        if let Tag::Heading { .. } = tag
-                            && span.start >= front_end
-                        {
-                            let line = text[span.clone()].lines().next().unwrap_or_default();
+                        if let Tag::Heading { .. } = tag {
+                            let line = text[abs_start..abs_end].lines().next().unwrap_or_default();
                             index.headings.push(Heading {
-                                byte: span.start,
+                                byte: abs_start,
                                 block,
                                 title: short(line.trim().trim_matches('#').trim()),
                             });
@@ -91,11 +74,14 @@ impl MarkdownIndex {
                     }
                     depth += 1;
                 }
+                Event::Rule if depth == 0 => {
+                    block += 1;
+                }
                 Event::End(_) => depth = depth.saturating_sub(1),
                 Event::TaskListMarker(done) => {
-                    let title = text[span.end..].lines().next().unwrap_or_default().trim();
-                    if let Some(start) = text[span.clone()].find('[') {
-                        index.tasks.push((span.start + start, done, short(title)));
+                    let title = text[abs_end..].lines().next().unwrap_or_default().trim();
+                    if let Some(start) = text[abs_start..abs_end].find('[') {
+                        index.tasks.push((abs_start + start, done, short(title)));
                     }
                 }
                 _ => {}
