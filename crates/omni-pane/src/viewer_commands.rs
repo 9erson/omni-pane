@@ -87,6 +87,13 @@ pub(crate) enum PdfCommand {
     ZoomActual,
     NextPage,
     PreviousPage,
+    /// Go Back over the PDF's internal jump history (#436): the prior page
+    /// recorded by internal link clicks and TOC bookmark jumps. Scoped to the
+    /// PDF viewer so browser and directory history stay untouched; a silent
+    /// no-op on an empty history.
+    GoBack,
+    /// Go Forward, symmetric to [`PdfCommand::GoBack`].
+    GoForward,
     OpenFind,
     FindNext,
     FindPrevious,

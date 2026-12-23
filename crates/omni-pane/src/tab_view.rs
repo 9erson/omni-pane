@@ -318,8 +318,11 @@ impl TabView {
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
+        // #436: external PDF links share the browser handoff with the Word
+        // and Markdown viewers.
+        let open_url = browser_opener(cx.weak_entity());
         let on_command = command_callback(cx.weak_entity(), tab);
-        let view = cx.new(|cx| PdfView::new(path, zoom, page, on_command, w, cx));
+        let view = cx.new(|cx| PdfView::new(path, zoom, page, open_url, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Pdf(view)
     }

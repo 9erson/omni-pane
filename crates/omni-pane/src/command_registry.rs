@@ -425,6 +425,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "PDF Go Back",
+        pdf(PdfCommand::GoBack),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "PDF Go Forward",
+        pdf(PdfCommand::GoForward),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Fit Page",
         pdf(PdfCommand::ZoomFitPage),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -1058,7 +1068,12 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("down", img(ImageViewCommand::PanDown), KEY_CTX_IMAGE),
     ("left", img(ImageViewCommand::PanLeft), KEY_CTX_IMAGE),
     ("right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
-    // PDF viewer (24)
+    // PDF viewer (26)
+    // #436: ⌘[ / ⌘] mirror the browser's Go Back / Go Forward glyphs over the
+    // PDF's internal jump history; the PDF key context keeps them from
+    // clobbering browser and directory navigation bindings.
+    ("cmd-[", pdf(PdfCommand::GoBack), KEY_CTX_PDF),
+    ("cmd-]", pdf(PdfCommand::GoForward), KEY_CTX_PDF),
     // #350: ⌘C copies the drag text selection; the non-input context keeps
     // HUD input fields' own ⌘C (their text copy) untouched.
     (

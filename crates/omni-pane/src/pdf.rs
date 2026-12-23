@@ -278,6 +278,15 @@ struct PageInfo {
     notes: Vec<String>,
 }
 
+/// Everything the worker extracts for one page on an `ExtractText` request:
+/// inspector metadata, the selection text layout, and the page's safe link
+/// annotations (unsafe actions dropped at extraction).
+struct ExtractedPage {
+    info: PageInfo,
+    layout: Option<omni_core::pdf_selection::PageTextLayout>,
+    links: Vec<omni_core::pdf_links::PdfLink>,
+}
+
 struct OpenedPdf {
     info: DocumentInfo,
     page_sizes: Vec<(f64, f64)>,
@@ -327,8 +336,7 @@ enum WorkerReq {
         page_index: u32,
         expected_gen: u64,
         active_gen: Arc<AtomicU64>,
-        reply:
-            oneshot::Sender<Option<(PageInfo, Option<omni_core::pdf_selection::PageTextLayout>)>>,
+        reply: oneshot::Sender<Option<ExtractedPage>>,
     },
     Close {
         doc_id: u64,
@@ -510,8 +518,11 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                     continue;
                 }
                 let result = match docs.get(&doc_id) {
-                    Some(doc) => page_info(doc, page_index)
-                        .map(|info| (info, extract_page_text_in_worker(doc, page_index))),
+                    Some(doc) => page_info(doc, page_index).map(|info| ExtractedPage {
+                        layout: extract_page_text_in_worker(doc, page_index),
+                        links: extract_page_links_in_worker(doc, page_index),
+                        info,
+                    }),
                     None => None,
                 };
                 if active_gen.load(Ordering::Relaxed) == expected_gen {
@@ -996,6 +1007,72 @@ fn extract_page_text_in_worker(
     Some(layout)
 }
 
+/// Extract a page's safe link annotations (#436). Only two action shapes
+/// survive: local destinations inside this document (internal jumps) and
+/// http/https URI actions (external in-app-browser opens). JavaScript, launch
+/// and file-execution actions — anything pdfium reports as an unsupported or
+/// launch action — are dropped here and never reach the viewer. Rects use the
+/// same normalized page-relative space as the selection text layout so click
+/// hit-testing stays zoom-stable.
+fn extract_page_links_in_worker(
+    doc: &PdfDocument<'_>,
+    page_index: u32,
+) -> Vec<omni_core::pdf_links::PdfLink> {
+    use omni_core::pdf_links::{PdfLink, PdfLinkTarget};
+
+    let Ok(idx) = u16::try_from(page_index) else {
+        return Vec::new();
+    };
+    let Ok(page) = doc.pages().get(idx) else {
+        return Vec::new();
+    };
+    let page_count = u32::from(doc.pages().len());
+    let ref_cfg = PdfRenderConfig::new().set_fixed_size(10_000, 10_000);
+
+    let mut links = Vec::new();
+    for annotation in page.annotations().iter().take(4096) {
+        let Some(link_ann) = annotation.as_link_annotation() else {
+            continue;
+        };
+        let Ok(link) = link_ann.link() else {
+            continue;
+        };
+        // (dest_page, uri) candidates, action first, direct destination as the
+        // fallback. Everything else maps to (None, None) and is ignored.
+        let (dest_page, uri) = match link.action() {
+            Some(PdfAction::LocalDestination(action)) => (
+                action.destination().ok().and_then(|d| d.page_index().ok()),
+                None,
+            ),
+            Some(PdfAction::Uri(action)) => (None, action.uri().ok()),
+            // Remote/embedded destinations leave the document; launch and
+            // unsupported actions (including JavaScript) must never run.
+            Some(_) | None => match link.destination() {
+                Some(dest) => (dest.page_index().ok(), None),
+                None => (None, None),
+            },
+        };
+        let target = PdfLinkTarget::classify(dest_page.map(u32::from), uri.as_deref(), page_count);
+        let Some(target) = target else {
+            continue;
+        };
+        let Ok(rect) = link.rect() else {
+            continue;
+        };
+        let normalized = normalize_segment_rect(&page, rect, &ref_cfg);
+        links.push(PdfLink {
+            rect: omni_core::pdf_selection::SelectionRect {
+                x: normalized.x,
+                y: normalized.y,
+                w: normalized.w,
+                h: normalized.h,
+            },
+            target,
+        });
+    }
+    links
+}
+
 fn target_raster_dimensions(
     page_w: f64,
     page_h: f64,
@@ -1178,6 +1255,16 @@ pub struct PdfView {
     selection_page: Option<u32>,
     selection_model: omni_core::pdf_selection::SelectionModel,
     selection_drag: Option<u32>,
+
+    /// Safe link annotations per page (#436), extracted alongside the text
+    /// layout for visible pages; keyed by page index and cleared on reload.
+    link_cache: HashMap<u32, Vec<omni_core::pdf_links::PdfLink>>,
+    /// Per-tab Go Back / Go Forward jump history (#436) over page indices,
+    /// fed by internal link clicks and TOC bookmark jumps only.
+    jump_history: omni_core::pdf_links::JumpHistory,
+    /// Shared open-url handoff: external http/https PDF links open in an
+    /// in-app browser tab through the same seam as Word and Markdown viewers.
+    open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
 }
 
 impl PdfView {
@@ -1185,6 +1272,7 @@ impl PdfView {
         path: PathBuf,
         zoom: ZoomState,
         page: u32,
+        open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
         on_command: Arc<dyn Fn(Command, &mut Window, &mut App)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1287,6 +1375,9 @@ impl PdfView {
             selection_page: None,
             selection_model: omni_core::pdf_selection::SelectionModel::default(),
             selection_drag: None,
+            link_cache: HashMap::new(),
+            jump_history: omni_core::pdf_links::JumpHistory::new(page),
+            open_url,
         };
         cx.on_release(|this, cx| {
             this.cancel_export();
@@ -1765,6 +1856,8 @@ impl PdfView {
             }
             PdfCommand::NextPage => self.step_page(1, window, cx),
             PdfCommand::PreviousPage => self.step_page(-1, window, cx),
+            PdfCommand::GoBack => self.jump_history_step(true, window, cx),
+            PdfCommand::GoForward => self.jump_history_step(false, window, cx),
             PdfCommand::ToggleThumbnails => self.toggle_rail(Rail::Thumbnails, cx),
             PdfCommand::ToggleBookmarks => self.toggle_rail(Rail::Bookmarks, cx),
             PdfCommand::ToggleNotes => self.toggle_rail(Rail::Notes, cx),
@@ -2348,6 +2441,9 @@ impl PdfView {
         }
         self.text_cache.clear();
         self.text_in_flight.clear();
+        // Link annotations come from the old document's page dictionaries;
+        // the reload re-extracts them for visible pages (#436).
+        self.link_cache.clear();
 
         let path = self.path.clone();
         let doc_id = NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed);
@@ -2697,7 +2793,12 @@ impl PdfView {
                 this.text_in_flight.remove(&page_index);
                 let fresh =
                     this.shell.watch.fresh(generation) && this.raster_generation == raster_gen;
-                if let (true, Some((info, layout))) = (fresh, outcome) {
+                if let (true, Some(extracted)) = (fresh, outcome) {
+                    let ExtractedPage {
+                        info,
+                        layout,
+                        links,
+                    } = extracted;
                     let info_bytes = info.notes.iter().map(|s| s.len() + 32).sum::<usize>() + 1024;
                     this.page_info
                         .insert((page_index, 0), (info_bytes / 4) as u32, 1, info);
@@ -2709,6 +2810,9 @@ impl PdfView {
                     let bytes = layout.text.len().max(1) + layout.chars.len() * 32;
                     this.text_cache
                         .insert((page_index, 0), (bytes / 4).max(1) as u32, 1, layout);
+                    // Safe link annotations share the extraction pass; empty
+                    // sets still overwrite so stale links never linger.
+                    this.link_cache.insert(page_index, links);
                 }
             });
         })
@@ -2744,6 +2848,65 @@ impl PdfView {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// The safe link target under a page-relative point, if any. Pure
+    /// hit-testing over the extracted link rectangles (#436).
+    fn link_target_at(
+        &self,
+        page: u32,
+        x: f32,
+        y: f32,
+    ) -> Option<&omni_core::pdf_links::PdfLinkTarget> {
+        let links = self.link_cache.get(&page)?;
+        let idx = omni_core::pdf_links::hit_test_link(links, x, y)?;
+        Some(&links[idx].target)
+    }
+
+    /// Activate a link's safe target (#436): internal jumps record the current
+    /// page in Go Back history before scrolling; external http/https opens go
+    /// through the shared in-app-browser handoff. Activating a link never
+    /// leaves a text selection behind.
+    fn activate_link(
+        &mut self,
+        target: &omni_core::pdf_links::PdfLinkTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_selection();
+        match target {
+            omni_core::pdf_links::PdfLinkTarget::Internal(page) => {
+                self.jump_history.visit(*page);
+                self.jump(*page, ScrollStrategy::Top);
+                self.reveal_hud(w, cx);
+                cx.notify();
+                w.focus(&self.shell.focus);
+            }
+            omni_core::pdf_links::PdfLinkTarget::External(url) => {
+                (self.open_url)(url, w, cx);
+            }
+        }
+    }
+
+    /// Go Back / Go Forward over the internal jump history (#436). Empty
+    /// history is a silent no-op, and the commands live only in the PDF
+    /// command scope, so browser and directory history semantics stay
+    /// untouched.
+    fn jump_history_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        let target = if back {
+            self.jump_history.go_back()
+        } else {
+            self.jump_history.go_forward()
+        };
+        let Some(page) = target else {
+            return;
+        };
+        self.jump(page, ScrollStrategy::Top);
+        self.reveal_hud(window, cx);
+        cx.notify();
     }
 
     /// Map a window position to the page row it lands on and the
@@ -2813,6 +2976,11 @@ impl PdfView {
         if self.two_page {
             self.current_page = page;
             self.pinned_scroll_y = Some(None);
+        }
+        // A press on a clickable link dispatches the link (the overlay's
+        // on_click handler) and must not start a text selection (#436).
+        if self.link_target_at(page, x, y).is_some() {
+            return;
         }
         // Pages without a text layer (or whose layout has not been extracted
         // yet) quietly do nothing.
@@ -3032,6 +3200,40 @@ impl PdfView {
             }
         }
 
+        // Clickable PDF links (#436): one interactive overlay per safe link
+        // annotation, above every highlight. Pointer hover shows a pointer
+        // cursor plus the target hint; clicks dispatch internal jumps and
+        // external in-app-browser opens through `activate_link`. The page's
+        // global press handler skips selection over these rects.
+        if let Some(links) = self.link_cache.get(&page_u32) {
+            for (link_idx, link) in links.iter().enumerate() {
+                let hint = omni_core::pdf_links::link_hint(&link.target);
+                let target = link.target.clone();
+                let rx = (link.rect.x as f64 * dw) as f32;
+                let ry = (link.rect.y as f64 * dh) as f32;
+                let rw = (link.rect.w as f64 * dw).max(2.0) as f32;
+                let rh = (link.rect.h as f64 * dh).max(2.0) as f32;
+                card = card.child(
+                    div()
+                        .id(("pdf-link", link_idx))
+                        .absolute()
+                        .left(px(rx))
+                        .top(px(ry))
+                        .w(px(rw))
+                        .h(px(rh))
+                        .cursor_pointer()
+                        .rounded(px(2.))
+                        .hover(|el| el.bg(gpui::rgba(0x3b82f61a)))
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.activate_link(&target, w, cx);
+                        })),
+                );
+            }
+        }
+
         div()
             .id(("pdf-page-row", index))
             .w(px(row_w as f32))
@@ -3064,6 +3266,9 @@ impl PdfView {
             Rail::Bookmarks => self.info.bookmarks[index].clone(),
             Rail::Notes => unreachable!(),
         };
+        // TOC bookmark jumps feed the Go Back / Go Forward jump history (#436);
+        // thumbnail navigation is plain paging and does not.
+        let records_history = rail == Rail::Bookmarks;
         let mut row = div()
             .id(("pdf-rail-row", index))
             .flex()
@@ -3075,6 +3280,9 @@ impl PdfView {
             .overflow_hidden()
             .when(page == self.current_page, |el| el.bg(cx.theme().accent))
             .on_click(cx.listener(move |this, _, w, cx| {
+                if records_history {
+                    this.jump_history.visit(page);
+                }
                 this.jump(page, ScrollStrategy::Top);
                 w.focus(&this.shell.focus);
                 this.reveal_hud(w, cx);
@@ -3955,9 +4163,14 @@ mod tests {
                 reply: ttx,
             })
             .unwrap();
-        let (info, layout) = smol::block_on(trx)
+        let ExtractedPage {
+            info,
+            layout,
+            links,
+        } = smol::block_on(trx)
             .unwrap()
             .expect("page 0 should have a text layer");
+        assert!(links.is_empty(), "fixture has no annotations");
         assert!(
             info.fields
                 .iter()
@@ -3994,6 +4207,255 @@ mod tests {
         assert_eq!(rects[0].line, 0);
 
         worker.tx.send(WorkerReq::Close { doc_id: 9300 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two-page hand-built PDF whose first page carries four link annotations:
+    /// an internal destination, an https URI action, a JavaScript action and a
+    /// launch action. The last two must never surface as links.
+    fn build_linked_test_pdf() -> Vec<u8> {
+        let stream1 = "BT /F1 24 Tf 72 720 Td (first) Tj ET";
+        let stream2 = "BT /F1 24 Tf 72 720 Td (second) Tj ET";
+        let objects: Vec<String> = vec![
+            // 1: Catalog, 2: Pages, 3: Font, 4: Info
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 2 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            "<< /Title (Omni Link Spec) >>".into(),
+            // 5: Page 1 with its four link annotations, 6: content stream
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 6 0 R /Annots [9 0 R 10 0 R 11 0 R 12 0 R] >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream1}\nendstream", stream1.len()),
+            // 7: Page 2, 8: content stream
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 8 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream2}\nendstream", stream2.len()),
+            // 9: internal destination link (top of page 1)
+            "<< /Type /Annot /Subtype /Link /Rect [72 690 300 710] /Dest [7 0 R /XYZ null null null] >>".into(),
+            // 10: external https URI link
+            "<< /Type /Annot /Subtype /Link /Rect [72 650 300 670] /A << /S /URI /URI (https://example.com/omni) >> >>".into(),
+            // 11: JavaScript action — must be ignored
+            "<< /Type /Annot /Subtype /Link /Rect [72 610 300 630] /A << /S /JavaScript /JS (app.alert(1)) >> >>".into(),
+            // 12: launch action — must be ignored
+            "<< /Type /Annot /Subtype /Link /Rect [72 570 300 590] /A << /S /Launch /F (/bin/evil.sh) >> >>".into(),
+        ];
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize];
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for &off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_extracts_safe_links_and_ignores_unsafe_actions_when_engine_present() {
+        let Ok(worker) = ensure_engine() else {
+            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-links-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("linked.pdf");
+        fs::write(&pdf_path, build_linked_test_pdf()).unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9400,
+                password: None,
+                path: pdf_path,
+                reply: tx,
+            })
+            .unwrap();
+        smol::block_on(rx).unwrap().result.expect("PDF opens");
+
+        let active_gen = Arc::new(AtomicU64::new(1));
+        for page_index in 0..2u32 {
+            let (ttx, trx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::ExtractText {
+                    doc_id: 9400,
+                    page_index,
+                    expected_gen: 1,
+                    active_gen: active_gen.clone(),
+                    reply: ttx,
+                })
+                .unwrap();
+            let ExtractedPage { links, .. } =
+                smol::block_on(trx).unwrap().expect("page extraction");
+            if page_index == 0 {
+                // Only the safe actions survive: the internal destination and
+                // the https URI. JavaScript and launch never become links.
+                assert_eq!(links.len(), 2, "unsafe actions must be dropped");
+                assert!(
+                    links
+                        .iter()
+                        .any(|l| l.target == omni_core::pdf_links::PdfLinkTarget::Internal(1))
+                );
+                assert!(links.iter().any(|l| l.target
+                    == omni_core::pdf_links::PdfLinkTarget::External(
+                        "https://example.com/omni".into()
+                    )));
+                for l in &links {
+                    // Rects are normalized page-relative within 0..1 with extent.
+                    assert!(l.rect.x >= 0.0 && l.rect.x <= 1.0, "x {}", l.rect.x);
+                    assert!(l.rect.y >= 0.0 && l.rect.y <= 1.0, "y {}", l.rect.y);
+                    assert!(l.rect.w > 0.0, "w {}", l.rect.w);
+                    assert!(l.rect.h > 0.0, "h {}", l.rect.h);
+                }
+            } else {
+                assert!(links.is_empty(), "page 2 has no annotations");
+            }
+        }
+
+        worker.tx.send(WorkerReq::Close { doc_id: 9400 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn link_click_dispatch_jumps_records_history_and_hands_off_urls(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("omni-pdf-linkui-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("linkui.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4 placeholder").unwrap();
+
+        let opened: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let open_url: Arc<dyn Fn(&str, &mut Window, &mut App)> = {
+            let opened = opened.clone();
+            Arc::new(move |url, _, _| {
+                *opened.lock().unwrap() = Some(url.to_owned());
+            })
+        };
+        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> = Arc::new(|_, _, _| {});
+        cx.update(|cx| gpui_component::init(cx));
+        let window = cx.add_window(|window, cx| {
+            PdfView::new(
+                pdf_path.clone(),
+                ZoomState::default(),
+                0,
+                open_url,
+                on_command,
+                window,
+                cx,
+            )
+        });
+        let _ = &pdf_path;
+
+        window
+            .update(cx, |this, window, cx| {
+                // Deterministic viewer state without touching the pdfium worker.
+                this.zoom.set_scale(1.0);
+                this.probed = true;
+                this.page_sizes = vec![(612.0, 792.0), (612.0, 792.0)];
+                this.viewport_bounds = Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: gpui::size(px(800.), px(600.)),
+                };
+                this.link_cache.insert(
+                    0,
+                    vec![
+                        omni_core::pdf_links::PdfLink {
+                            rect: omni_core::pdf_selection::SelectionRect::new(0.1, 0.1, 0.3, 0.05),
+                            target: omni_core::pdf_links::PdfLinkTarget::Internal(1),
+                        },
+                        omni_core::pdf_links::PdfLink {
+                            rect: omni_core::pdf_selection::SelectionRect::new(0.1, 0.3, 0.3, 0.05),
+                            target: omni_core::pdf_links::PdfLinkTarget::External(
+                                "https://example.com/omni".into(),
+                            ),
+                        },
+                    ],
+                );
+
+                // Hit-testing inside the link rects resolves their targets.
+                assert_eq!(
+                    this.link_target_at(0, 0.2, 0.12),
+                    Some(&omni_core::pdf_links::PdfLinkTarget::Internal(1))
+                );
+                assert_eq!(
+                    this.link_target_at(0, 0.2, 0.32),
+                    Some(&omni_core::pdf_links::PdfLinkTarget::External(
+                        "https://example.com/omni".into()
+                    ))
+                );
+                assert_eq!(this.link_target_at(0, 0.5, 0.5), None);
+                assert_eq!(this.link_target_at(1, 0.2, 0.12), None);
+
+                // Screen point for a normalized page point at scale 1 over the
+                // same layout constants as the selection test (viewport 800x600).
+                let screen_point = |rx: f64, ry: f64| -> gpui::Point<Pixels> {
+                    let dw = 612.0f64;
+                    let dh = 792.0f64;
+                    let row_w = 800.0f64.max(dw + PAGE_SIDE_PAD_PX);
+                    let slot_h = dh.max(24.0) + PAGE_GAP_PX;
+                    point(
+                        px(((row_w - dw) / 2.0 + rx * dw) as f32),
+                        px(((slot_h - dh) / 2.0 + ry * dh) as f32),
+                    )
+                };
+
+                // A press on a link rect never starts a text selection.
+                this.selection_press(screen_point(0.2, 0.12), false);
+                assert_eq!(this.selection_page, None);
+                assert_eq!(this.selection_model.selection(), None);
+
+                // Internal link click: jumps and records the previous page.
+                let target = this
+                    .link_target_at(0, 0.2, 0.12)
+                    .cloned()
+                    .expect("internal link hit");
+                this.activate_link(&target, window, cx);
+                assert_eq!(this.current_page, 1);
+                assert_eq!(this.jump_history.current(), Some(1));
+                assert!(this.jump_history.can_go_back());
+                assert!(!this.jump_history.can_go_forward());
+                assert_eq!(this.selection_model.selection(), None);
+
+                // Go Back returns to the recorded prior page; Go Forward
+                // returns across the swap.
+                this.apply_pdf_command(crate::viewer_commands::PdfCommand::GoBack, window, cx);
+                assert_eq!(this.current_page, 0);
+                assert!(this.jump_history.can_go_forward());
+
+                this.apply_pdf_command(crate::viewer_commands::PdfCommand::GoForward, window, cx);
+                assert_eq!(this.current_page, 1);
+
+                // External https link click hands the URL to the in-app
+                // browser seam and leaves the page alone.
+                let target = this
+                    .link_target_at(0, 0.2, 0.32)
+                    .cloned()
+                    .expect("external link hit");
+                this.activate_link(&target, window, cx);
+                assert_eq!(
+                    opened.lock().unwrap().as_deref(),
+                    Some("https://example.com/omni")
+                );
+                assert_eq!(this.current_page, 1);
+
+                // TOC bookmark clicks record history the same way links do.
+                this.jump_history.visit(0);
+                assert_eq!(this.jump_history.current(), Some(0));
+                assert!(this.jump_history.can_go_back());
+            })
+            .unwrap();
+
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4241,6 +4703,7 @@ mod tests {
         let pdf_path = dir.join("sel.pdf");
         fs::write(&pdf_path, b"%PDF-1.4 placeholder").unwrap();
 
+        let open_url: Arc<dyn Fn(&str, &mut Window, &mut App)> = Arc::new(|_, _, _| {});
         let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> = Arc::new(|_, _, _| {});
         cx.update(|cx| gpui_component::init(cx));
         let window = cx.add_window(|window, cx| {
@@ -4248,6 +4711,7 @@ mod tests {
                 pdf_path.clone(),
                 ZoomState::default(),
                 0,
+                open_url,
                 on_command,
                 window,
                 cx,
