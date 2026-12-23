@@ -78,6 +78,10 @@ pub(crate) enum CommandScope {
     /// Browser navigation verbs (#218): the active tab is a browser tab.
     Browser,
     Viewer(ViewerKind),
+    /// DOCX-only viewer verbs (#402): the active tab is a doc tab whose file
+    /// carries the `.docx` extension, so review panels and Word exports stay
+    /// off ODT tabs while shared doc rows remain.
+    DocxDocument,
     /// EPUB chapter navigation (#383): the active tab is a paged file tab
     /// whose file is an EPUB the pager classifies.
     EpubReader,
@@ -638,69 +642,72 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
-        "Edit / Preview Word Document",
+        "Edit / Preview Document",
         doc(DocCommand::ToggleEdit),
         CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
-        "Save Word Document",
+        "Save Document",
         doc(DocCommand::SaveEdits),
         CommandScope::Viewer(ViewerKind::Doc),
     ),
+    // #402: the review panels and Word exports are DOCX-only verbs; the
+    // `DocxDocument` scope keeps them off ODT tabs while the shared rows
+    // above stay format-neutral.
     spec(
         "Word Outline",
         doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Word Comments",
         doc(DocCommand::Review(crate::docx::DocPanel::Comments)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Word Revisions",
         doc(DocCommand::Review(crate::docx::DocPanel::Revisions)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Word Embedded Media",
         doc(DocCommand::Review(crate::docx::DocPanel::Assets)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Compare Word Draft with Loaded Text",
         doc(DocCommand::Review(crate::docx::DocPanel::Compare)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Extract Text from Word…",
         doc(DocCommand::Export(crate::docx::DocExport::Text)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Save Simplified Copy of Word Document…",
         doc(DocCommand::Export(crate::docx::DocExport::Simplified)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Export Word as Markdown…",
         doc(DocCommand::Export(crate::docx::DocExport::Markdown)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Export Word as HTML…",
         doc(DocCommand::Export(crate::docx::DocExport::Html)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Export Word Tables as CSV…",
         doc(DocCommand::Export(crate::docx::DocExport::Csv)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Export Word Media as ZIP…",
         doc(DocCommand::Export(crate::docx::DocExport::Media)),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::DocxDocument,
     ),
     spec(
         "Play/Pause Audio",
@@ -1606,6 +1613,18 @@ pub(crate) fn scope_applies(
                 ..
             }) if state.kind() == kind
         ),
+        // #402: a doc tab whose file is a `.docx`. Gate on the tab's own
+        // extension — the format the viewer loaded — not on the active path.
+        CommandScope::DocxDocument => matches!(
+            tab,
+            Some(Tab {
+                resource: Resource::Media { path, state },
+                ..
+            }) if state.kind() == ViewerKind::Doc
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+        ),
         // #383/#380: the gate mirrors the reading surface's live reader
         // state — pager classification of the file — rather than an
         // extension guess, so mimetype-classified EPUBs keep their
@@ -1646,6 +1665,25 @@ pub(crate) fn command_applies(
             file_targets,
             false,
         ) {
+            return false;
+        }
+        // Viewer commands honor their palette row's own scope too, so
+        // per-format gating (e.g. #402's DOCX-only review/export rows on
+        // `DocxDocument`) applies wherever `command_applies` drives menus.
+        if let Some(spec) = PALETTE_COMMANDS
+            .iter()
+            .find(|spec| spec.command == *command)
+            && !scope_applies(
+                tab,
+                spec.scope,
+                sniffed_json_language,
+                pathed_json_language,
+                active_path,
+                explorer_selection,
+                file_targets,
+                false,
+            )
+        {
             return false;
         }
         // Transform presets additionally require a static raster source for
@@ -2175,6 +2213,49 @@ mod tests {
                 false
             ));
             assert_eq!(palette_label(&cmd).is_some(), true);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #402: shared doc rows (edit/preview, save, zoom) apply on every doc
+    /// tab; DOCX-only review/export rows apply on `.docx` tabs only and
+    /// stay off `.odt` tabs.
+    #[test]
+    fn docx_only_rows_apply_on_docx_tabs_and_stay_off_odt_tabs() {
+        let dir = std::env::temp_dir().join(format!("omni-odt-cmds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("report.docx");
+        std::fs::write(&docx_path, b"stub").unwrap();
+        let odt_path = dir.join("notes.odt");
+        std::fs::write(&odt_path, b"stub").unwrap();
+        let tab = |path: std::path::PathBuf| Tab {
+            resource: Resource::Media {
+                path,
+                state: MediaState::for_kind(ViewerKind::Doc),
+            },
+            pinned: false,
+            preview: false,
+        };
+        let docx_tab = tab(docx_path);
+        let odt_tab = tab(odt_path);
+        let applies = |tab: Option<&Tab>, cmd| {
+            command_applies(tab, None, None, None, false, &[], &cmd, false)
+        };
+        for cmd in [
+            doc(DocCommand::ToggleEdit),
+            doc(DocCommand::SaveEdits),
+            doc(DocCommand::ZoomIn),
+        ] {
+            assert!(applies(Some(&docx_tab), cmd), "{cmd:?} on docx");
+            assert!(applies(Some(&odt_tab), cmd), "{cmd:?} on odt");
+        }
+        for cmd in [
+            doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
+            doc(DocCommand::Export(crate::docx::DocExport::Text)),
+        ] {
+            assert!(applies(Some(&docx_tab), cmd), "{cmd:?} on docx");
+            assert!(!applies(Some(&odt_tab), cmd), "{cmd:?} on odt");
+            assert!(!applies(None, cmd));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

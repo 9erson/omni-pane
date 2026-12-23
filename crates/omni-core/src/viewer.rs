@@ -1162,11 +1162,17 @@ pub fn audio_format_from_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// Word document label used by the inspector, from the extension only. Legacy
-/// binary `.doc` stays out of scope and maps to `None`.
+/// Word/OpenDocument label used by the inspector, from the extension only.
+/// Legacy binary `.doc` stays out of scope and maps to `None`.
 pub fn doc_format_from_extension(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
-    ext.eq_ignore_ascii_case("docx").then_some("DOCX")
+    if ext.eq_ignore_ascii_case("docx") {
+        Some("DOCX")
+    } else if ext.eq_ignore_ascii_case("odt") {
+        Some("ODT")
+    } else {
+        None
+    }
 }
 
 /// `infer` reports specific audio types (matched before any generic container
@@ -1231,11 +1237,17 @@ fn is_spreadsheet_mime(mime: &str) -> bool {
     )
 }
 
-/// `infer` reports the Word OOXML type (matched before its generic zip rule),
-/// so docx bytes win over misnamed extensions. Legacy `application/msword`
-/// (binary `.doc`) stays out of scope and never opens the doc viewer.
+/// `infer` reports the Word OOXML and OpenDocument Text types (matched before
+/// its generic zip rule; the ODT rule reads the package's stored `mimetype`
+/// member), so docx/odt bytes win over misnamed extensions. Legacy
+/// `application/msword` (binary `.doc`) stays out of scope and never opens
+/// the doc viewer.
 fn is_doc_mime(mime: &str) -> bool {
-    mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | crate::odt::ODT_MIMETYPE
+    )
 }
 
 fn read_magic_head(path: &Path) -> Result<Option<Vec<u8>>, ()> {
@@ -1563,6 +1575,7 @@ fn magic_label(mime: &str) -> Option<&'static str> {
         "image/x-icns" => "ICNS",
         m if m.starts_with("image/") => "Image",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "DOCX",
+        "application/vnd.oasis.opendocument.text" => "ODT",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "XLSX",
         "application/vnd.ms-excel" => "XLS",
         "application/zip" => "ZIP",
@@ -2840,6 +2853,73 @@ mod tests {
         head
     }
 
+    fn odt_head() -> Vec<u8> {
+        let mut head = zip_local_entry(b"mimetype", crate::odt::ODT_MIMETYPE.as_bytes());
+        head.extend_from_slice(&zip_local_entry(
+            b"content.xml",
+            b"<office:document-content/>",
+        ));
+        head
+    }
+
+    #[test]
+    fn detects_odt_kind_from_extension_and_zip_mimetype() {
+        // The hand-built header must match infer's real odt classification,
+        // which reads the stored zip `mimetype` member at a fixed offset.
+        assert_eq!(
+            infer::get(&odt_head()).map(|ty| ty.mime_type()),
+            Some(crate::odt::ODT_MIMETYPE)
+        );
+
+        let head = odt_head();
+        // ODT content wins over misnamed extensions: the zip mimetype member
+        // routes any extension to the doc viewer.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("notes.bin"), Some(&head)),
+            Some(ViewerKind::Doc)
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("notes.zip"), Some(&head)),
+            Some(ViewerKind::Doc)
+        );
+
+        // Corrupt bytes with an .odt extension still classify as Doc so the
+        // viewer renders its error card.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("broken.odt"), Some(b"not-an-odt")),
+            Some(ViewerKind::Doc)
+        );
+
+        // A generic zip (no leading stored mimetype member for infer's fixed
+        // offset) keeps the .odt extension eligible for the doc viewer, whose
+        // error card handles archives that are not documents after all.
+        let plain_zip = zip_local_entry(b"content.xml", &[b'<'; 4096]);
+        assert_eq!(
+            infer::get(&plain_zip).map(|ty| ty.mime_type()),
+            Some("application/zip")
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("big.odt"), Some(&plain_zip)),
+            Some(ViewerKind::Doc)
+        );
+
+        // Extension fallback keeps restored tabs' kinds when bytes are missing.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("/nonexistent/restored.odt"), None),
+            Some(ViewerKind::Doc)
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("/nonexistent/restored.ODT"), None),
+            Some(ViewerKind::Doc)
+        );
+
+        // Format labels: ODT alongside DOCX, case-insensitive.
+        assert_eq!(doc_format_from_extension(Path::new("a.odt")), Some("ODT"));
+        assert_eq!(doc_format_from_extension(Path::new("a.ODT")), Some("ODT"));
+        assert_eq!(doc_format_from_extension(Path::new("a.docx")), Some("DOCX"));
+        assert_eq!(doc_format_from_extension(Path::new("a.doc")), None);
+    }
+
     #[test]
     fn detects_docx_kind_and_rejects_legacy_doc() {
         // The hand-built header must match infer's real docx classification.
@@ -3385,6 +3465,7 @@ mod tests {
             ),
             (&xlsx, "XLSX"),
             (&docx, "DOCX"),
+            (&odt_head(), "ODT"),
             (b"\x1f\x8b\x08\x00rest", "GZIP"),
             (b"Rar!\x1a\x07\x01\x00rest", "RAR"),
             (b"7z\xbc\xaf\x27\x1crest", "7Z"),

@@ -134,6 +134,50 @@ fn literal_search_line_filter_tail_and_exact_slice() -> Result<()> {
     Ok(())
 }
 
+fn select_member(path: &std::path::Path, name: &str) -> Result<Preview> {
+    preview(
+        path,
+        Request {
+            mode: Mode::Archive(Some(name.into())),
+            ..Request::default()
+        },
+    )
+}
+
+/// #402: `.odt` files route to the doc viewer, so the archive pager's raw
+/// `content.xml` body extraction is retired for them; `.odp` keeps it.
+#[test]
+fn odt_pager_body_is_retired_but_odp_keeps_content_xml() -> Result<()> {
+    use crate::odt::ODT_MIMETYPE;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let dir = tempdir()?;
+    let mut zip = ZipWriter::new(File::create(dir.path().join("doc.odt"))?);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("mimetype", stored)?;
+    zip.write_all(ODT_MIMETYPE.as_bytes())?;
+    zip.start_file("content.xml", SimpleFileOptions::default())?;
+    zip.write_all(
+        br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"><office:body><office:text><text:p xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">hello odt</text:p></office:text></office:body></office:document-content>"#,
+    )?;
+    zip.finish()?;
+    let odt = select_member(&dir.path().join("doc.odt"), "content.xml")?;
+    // Retired: content.xml pages as raw text with no body-extraction surface.
+    assert!(odt.text.contains("hello odt"));
+    assert!(!odt.outputs.iter().any(|o| o.label == "Export text"));
+    assert!(
+        !odt.warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Text extraction"))
+    );
+
+    // The same package named .odp keeps the body extraction.
+    fs::copy(dir.path().join("doc.odt"), dir.path().join("show.odp"))?;
+    let odp = select_member(&dir.path().join("show.odp"), "content.xml")?;
+    assert_eq!(odp.text, "hello odt\n");
+    assert!(odp.outputs.iter().any(|o| o.label == "Export text"));
+    Ok(())
+}
+
 #[test]
 fn zip_manifest_preview_and_unsafe_entries() -> Result<()> {
     use zip::{ZipWriter, write::SimpleFileOptions};

@@ -55,6 +55,7 @@ pub fn sniffed_kind_uttype(kind: &str) -> &'static str {
     match kind {
         "PDF" => "com.adobe.pdf",
         "DOCX" => "org.openxmlformats.wordprocessingml.document",
+        "ODT" => "org.opendocument.text",
         "XLSX" => "org.openxmlformats.spreadsheetml.sheet",
         "XLS" => "com.microsoft.excel.xls",
         "ZIP" => "public.zip-archive",

@@ -125,7 +125,10 @@ impl InspectorPreview {
                 }
             }
             TabSummary::Doc {
-                paragraphs, images, ..
+                paragraphs,
+                images,
+                format,
+                ..
             } => {
                 let mut parts = Vec::new();
                 if let Some(p) = paragraphs {
@@ -136,7 +139,7 @@ impl InspectorPreview {
                 }
                 Self::Card {
                     icon: IconName::File,
-                    badge: "DOCX".into(),
+                    badge: format.into(),
                     subtitle: join(parts),
                 }
             }
@@ -1210,6 +1213,7 @@ mod tests {
             paragraphs: None,
             tables: None,
             images: None,
+            format: "ODT".into(),
             file_size: 0,
             has_size: false,
         };
@@ -1217,7 +1221,7 @@ mod tests {
             InspectorPreview::Card {
                 badge, subtitle, ..
             } => {
-                assert_eq!(badge, "DOCX");
+                assert_eq!(badge, "ODT");
                 assert_eq!(subtitle, "");
             }
             InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {

@@ -137,6 +137,53 @@ pub(crate) struct DocxDocument {
     pub tables: u32,
     pub images_shown: u32,
     pub truncated: bool,
+    /// ODT only (#402): the save-honesty refusal when the reader reported
+    /// features outside the bounded model; surfaced through the notices.
+    save_refusal: Option<String>,
+}
+
+/// Which word-processor format a doc tab holds (#402). DOCX keeps its
+/// review panels and Word exports; ODT shares the reading/edit/save
+/// lifecycle with per-format gating for the DOCX-only verbs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DocFormat {
+    Docx,
+    Odt,
+}
+
+impl DocFormat {
+    pub(crate) fn from_path(path: &Path) -> Self {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("odt"))
+        {
+            Self::Odt
+        } else {
+            Self::Docx
+        }
+    }
+
+    /// Label used in viewer status messages ("Word document"/"ODT document").
+    fn label(self) -> &'static str {
+        match self {
+            Self::Docx => "Word document",
+            Self::Odt => "ODT document",
+        }
+    }
+}
+
+/// #402 per-format applicability for doc viewer menu rows: the shared rows
+/// (zoom, edit/preview toggle, save) apply on every doc tab, while the
+/// DOCX-only review panels and Word exports never appear on ODT tabs.
+pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands::Command) -> bool {
+    let crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(cmd)) = command
+    else {
+        return false;
+    };
+    match cmd {
+        DocCommand::Review(_) | DocCommand::Export(_) => format == DocFormat::Docx,
+        _ => true,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -591,6 +638,9 @@ impl DocxDocument {
             notes
                 .push("Preview truncated. Text editing and body exports are disabled.".to_string());
         }
+        if let Some(refusal) = &self.save_refusal {
+            notes.push(refusal.clone());
+        }
         if !self.review.revisions.is_empty() {
             notes.push("Revision preview includes insertions and move destinations, hides deletions and move sources. Formatting and table changes are approximate.".into());
         }
@@ -758,6 +808,7 @@ impl Parser {
                 tables: 0,
                 images_shown: 0,
                 truncated: false,
+                save_refusal: None,
             },
             styles,
             numbering,
@@ -1273,6 +1324,151 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
 }
 
 // ---------------------------------------------------------------------------
+// ODT loading (#402)
+// ---------------------------------------------------------------------------
+
+/// Format dispatch for the shared document viewer: `.odt` reads through the
+/// omni-core ODT seam, everything else keeps the DOCX parser.
+pub(crate) fn load_doc(path: &Path) -> Result<(DocxDocument, Stamp), String> {
+    match DocFormat::from_path(path) {
+        DocFormat::Odt => load_odt(path),
+        DocFormat::Docx => load_docx(path),
+    }
+}
+
+/// Loads an `.odt` package through `omni_core::odt` and maps the shared
+/// document-text model into the viewer's local blocks.
+fn load_odt(path: &Path) -> Result<(DocxDocument, Stamp), String> {
+    let meta = fs::metadata(path).map_err(|err| {
+        crate::file_watch::short_error(&err.to_string(), "Unable to open document")
+    })?;
+    if !meta.is_file() {
+        return Err("Not a regular file".into());
+    }
+    if meta.len() == 0 {
+        return Err("File is empty".into());
+    }
+    let stamp = Stamp::read(path);
+    let bytes = fs::read(path).map_err(|err| {
+        crate::file_watch::short_error(&err.to_string(), "Unable to open document")
+    })?;
+    let odt = omni_core::odt::read_odt(&bytes).map_err(|err| err.to_string())?;
+    let doc = doc_document_from_odt(odt);
+    crate::file_watch::check_save_conflict(path, Some(stamp))?;
+    Ok((doc, stamp))
+}
+
+/// Maps an omni-core ODT document into the viewer's local block types.
+/// Headings, styled runs and list marks carry over directly; ordered-list
+/// numbers are assigned here (per depth, reset when nesting drops), and
+/// table cells keep one paragraph per cell line at colspan 1.
+fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
+    let mut counters = ListCounters::default();
+    let mut paragraphs = 0u32;
+    let mut tables = 0u32;
+    let blocks: Vec<Block> = odt
+        .model
+        .blocks
+        .iter()
+        .map(|block| match block {
+            omni_core::document_text::Block::Heading { level, runs } => {
+                paragraphs += 1;
+                Block::Paragraph(Paragraph {
+                    heading: Some(match level {
+                        0 => Heading::Title,
+                        n => Heading::H(*n),
+                    }),
+                    runs: local_runs(runs),
+                    list: None,
+                })
+            }
+            omni_core::document_text::Block::Paragraph(paragraph) => {
+                paragraphs += 1;
+                let number = match paragraph.list {
+                    Some(omni_core::document_text::ListMark { depth, .. }) => {
+                        counters.next_number(1, depth)
+                    }
+                    None => 0,
+                };
+                Block::Paragraph(Paragraph {
+                    heading: None,
+                    runs: local_runs(&paragraph.runs),
+                    list: paragraph.list.map(|mark| match mark.kind {
+                        omni_core::document_text::ListKind::Ordered => {
+                            (ListKind::Ordered, mark.depth, number)
+                        }
+                        omni_core::document_text::ListKind::Bullet => {
+                            (ListKind::Bullet, mark.depth, 0)
+                        }
+                    }),
+                })
+            }
+            omni_core::document_text::Block::Table { rows } => {
+                tables += 1;
+                Block::Table {
+                    rows: rows
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|cell| Cell {
+                                    paragraphs: cell
+                                        .paragraphs
+                                        .iter()
+                                        .map(|paragraph| Paragraph {
+                                            runs: local_runs(&paragraph.runs),
+                                            heading: None,
+                                            list: None,
+                                        })
+                                        .collect(),
+                                    colspan: 1,
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                }
+            }
+        })
+        .collect();
+    let (mode, save_refusal) = match omni_core::odt::save_verdict(&odt) {
+        omni_core::odt::SaveVerdict::Editable => (EditMode::Styled, None),
+        omni_core::odt::SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
+    };
+    let mut doc = DocxDocument {
+        blocks,
+        words: 0,
+        text: String::new(),
+        model: SharedDocument::default(),
+        mode,
+        review: Review::default(),
+        images: Vec::new(),
+        title: None,
+        creator: None,
+        paragraphs,
+        tables,
+        images_shown: 0,
+        truncated: false,
+        save_refusal,
+    };
+    doc.collect_text();
+    doc
+}
+
+/// Maps shared-model runs into the viewer's local run type.
+fn local_runs(runs: &[omni_core::document_text::Run]) -> Vec<Run> {
+    runs.iter()
+        .map(|run| match run {
+            omni_core::document_text::Run::Span { text, style } => Run {
+                text: text.clone(),
+                bold: style.bold,
+                italic: style.italic,
+                underline: style.underline,
+                link: style.link.clone(),
+            },
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Reading view
 // ---------------------------------------------------------------------------
 
@@ -1555,6 +1751,9 @@ impl DocxDocument {
 
 pub struct DocxView {
     path: PathBuf,
+    /// Which word-processor format this tab holds (#402); decides the save
+    /// writer and which viewer verbs apply.
+    format: DocFormat,
     zoom: omni_core::ZoomState,
     pub(crate) shell: crate::viewer_shell::ViewerShell,
     doc: Option<Arc<DocxDocument>>,
@@ -1606,6 +1805,7 @@ impl DocxView {
         let (editor, _editor_sub) = Self::make_editor(window, cx);
         let shell = crate::viewer_shell::ViewerShell::new(&path, on_command, cx);
         let mut this = Self {
+            format: DocFormat::from_path(&path),
             path,
             zoom,
             shell,
@@ -1654,6 +1854,7 @@ impl DocxView {
 
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
+            self.format = DocFormat::from_path(&path);
             self.path = path;
             self.shell.watch.set_path(self.path.clone());
             self.reload(window, cx);
@@ -1701,7 +1902,10 @@ impl DocxView {
                     self.panel = (self.panel != Some(panel)).then_some(panel);
                     cx.notify();
                 } else {
-                    self.status("Load a Word document before reviewing it.", cx);
+                    self.status(
+                        format!("Load a {} before reviewing it.", self.format.label()),
+                        cx,
+                    );
                 }
             }
             DocCommand::Export(format) => self.export(format, window, cx),
@@ -1745,7 +1949,10 @@ impl DocxView {
         if !self.editing && !self.edit_loaded {
             let Some(doc) = &self.doc else {
                 self.status(
-                    "Cannot edit until the Word document loads successfully.",
+                    format!(
+                        "Cannot edit until the {} loads successfully.",
+                        self.format.label()
+                    ),
                     cx,
                 );
                 return;
@@ -1772,10 +1979,20 @@ impl DocxView {
     }
 
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        let copy_only_message = |doc: &DocxDocument, format: DocFormat| match format {
+            DocFormat::Docx => {
+                "Cannot replace this Word document. Use Save Simplified Copy or Extract Text."
+                    .to_owned()
+            }
+            DocFormat::Odt => doc
+                .save_refusal
+                .clone()
+                .unwrap_or_else(|| "Cannot save this ODT document.".into()),
+        };
         let failure = if self.saving {
-            Some("A Word save is already in progress.")
+            Some("A save is already in progress.".to_owned())
         } else if !self.edit_loaded || self.doc.is_none() || self.loaded_stamp.is_none() {
-            Some("Load the document in Edit before saving.")
+            Some("Load the document in Edit before saving.".to_owned())
         } else if !self.is_dirty(cx) {
             self.status("No unsaved changes.", cx);
             return gpui::Task::ready(Ok(()));
@@ -1784,24 +2001,38 @@ impl DocxView {
             .as_ref()
             .is_some_and(|d| d.mode == EditMode::CopyOnly)
         {
-            Some("Cannot replace this Word document. Use Save Simplified Copy or Extract Text.")
+            let format = self.format;
+            self.doc.as_ref().map(|d| copy_only_message(d, format))
         } else {
             None
         };
         if let Some(message) = failure {
-            self.status(message, cx);
-            return gpui::Task::ready(Err(message.into()));
+            self.status(message.clone(), cx);
+            return gpui::Task::ready(Err(message));
         }
         let path = self.path.clone();
         let generation = self.shell.watch.generation();
         let expected = self.loaded_stamp.unwrap();
         let doc = self.doc.clone().unwrap();
+        let format = self.format;
         let text = self.editor.read(cx).value().to_string();
         self.saving = true;
         self.status("Saving…", cx);
         let work = cx.background_executor().spawn(async move {
-            docx_edit::save_docx_atomic(&path, expected, &doc.text, &text)
-                .map_err(|err| format!("Save failed: {err}"))
+            let result = match format {
+                DocFormat::Docx => docx_edit::save_docx_atomic(&path, expected, &doc.text, &text)
+                    .map_err(|err| format!("Save failed: {err}")),
+                DocFormat::Odt => {
+                    crate::odt_edit::save_odt_atomic(&path, expected, &doc.model, &text)
+                        .map(|(saved, stamp)| (doc_document_from_odt(saved), stamp))
+                        .map_err(|err| format!("Save failed: {err}"))
+                }
+            };
+            result.map(|(mut doc, stamp)| {
+                // ODT saves carry no inline images; keep the drain uniform.
+                doc.images.clear();
+                (doc, stamp)
+            })
         });
         cx.spawn(async move |weak, cx| {
             let result = work.await;
@@ -1810,7 +2041,8 @@ impl DocxView {
                 let result = result.and_then(|(doc, stamp)| {
                     if !this.shell.watch.fresh(generation) {
                         return Err(
-                            "Word path changed during save. Check the original and draft.".into(),
+                            "Document path changed during save. Check the original and draft."
+                                .into(),
                         );
                     }
                     this.shell.watch.observe(stamp);
@@ -1832,7 +2064,7 @@ impl DocxView {
                 );
                 result
             })
-            .unwrap_or_else(|_| Err("Word viewer closed during save".into()))
+            .unwrap_or_else(|_| Err("Document viewer closed during save".into()))
         })
     }
 
@@ -1854,6 +2086,9 @@ impl DocxView {
             paragraphs,
             tables,
             images,
+            format: doc_format_from_extension(&self.path)
+                .unwrap_or("Doc")
+                .to_owned(),
             file_size: self.file_size,
             has_size: (self.doc.is_some() || !self.probed || self.error.is_some())
                 && (self.file_size > 0 || self.error.is_none()),
@@ -1892,26 +2127,38 @@ impl DocxView {
                 rows.push(("Language".into(), language.clone()));
             }
             rows.push(("Words in preview".into(), doc.words.to_string()));
-            rows.push(("Editing".into(), doc.mode.label().into()));
-            rows.push(("Comments".into(), doc.review.comments.len().to_string()));
             rows.push((
-                "Tracked changes".into(),
-                doc.review.revisions.len().to_string(),
+                "Editing".into(),
+                match (self.format, doc.mode) {
+                    (DocFormat::Odt, EditMode::CopyOnly) => "Save refused".into(),
+                    _ => doc.mode.label().into(),
+                },
             ));
-            rows.push(("Embedded media".into(), doc.review.assets.len().to_string()));
-            rows.push(("Headings".into(), doc.review.outline.len().to_string()));
-            for heading in doc.review.outline.iter().take(12) {
-                rows.push(("Outline".into(), heading.clone()));
-            }
-            if doc.review.outline.len() > 12 {
-                rows.push(("Outline".into(), "See Word Outline for all headings".into()));
+            // Review-derived rows are DOCX-only (#402): ODT has no review
+            // comments, revisions, embedded-media inventory or outline panel.
+            if self.format == DocFormat::Docx {
+                rows.push(("Comments".into(), doc.review.comments.len().to_string()));
+                rows.push((
+                    "Tracked changes".into(),
+                    doc.review.revisions.len().to_string(),
+                ));
+                rows.push(("Embedded media".into(), doc.review.assets.len().to_string()));
+                rows.push(("Headings".into(), doc.review.outline.len().to_string()));
+                for heading in doc.review.outline.iter().take(12) {
+                    rows.push(("Outline".into(), heading.clone()));
+                }
+                if doc.review.outline.len() > 12 {
+                    rows.push(("Outline".into(), "See Word Outline for all headings".into()));
+                }
             }
             if !doc.notice().is_empty() {
                 rows.push(("Preview limits".into(), doc.notice()));
             }
             rows.push(("Paragraphs".into(), doc.paragraphs.to_string()));
             rows.push(("Tables".into(), doc.tables.to_string()));
-            rows.push(("Images".into(), doc.images_shown.to_string()));
+            if self.format == DocFormat::Docx || doc.images_shown > 0 {
+                rows.push(("Images".into(), doc.images_shown.to_string()));
+            }
         } else if self.probed && self.error.is_none() {
             return rows;
         }
@@ -1954,7 +2201,7 @@ impl DocxView {
 
         let path = self.path.clone();
         let work = cx.background_executor().spawn(async move {
-            load_docx(&path).map(|(mut doc, stamp)| {
+            load_doc(&path).map(|(mut doc, stamp)| {
                 let images = doc
                     .images
                     .drain(..)
@@ -2450,7 +2697,13 @@ impl Render for DocxView {
         }
         if let Some(doc) = &self.doc {
             if self.editing {
-                messages.push(doc.mode.label().to_string());
+                // The CopyOnly label's "export a copy" guidance is a DOCX
+                // verb; ODT refusals point at the save-honesty reason.
+                match (self.format, doc.mode) {
+                    (DocFormat::Odt, EditMode::CopyOnly) => messages
+                        .push("Save refused — this document has features that would drop.".into()),
+                    _ => messages.push(doc.mode.label().to_string()),
+                }
             } else if self.is_dirty(cx) && self.panel != Some(DocPanel::Compare) {
                 messages.push("Showing the loaded version. Unsaved edits remain in Edit.".into());
             }
@@ -2488,10 +2741,7 @@ impl Render for DocxView {
             "Edit Document".to_owned()
         };
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            matches!(
-                c,
-                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(_))
-            )
+            doc_menu_row_applies(self.format, c)
         })
         .label_for(toggle_edit, edit_label)
         .separator_before(crate::commands::Command::Viewer(
@@ -3321,5 +3571,163 @@ mod tests {
         // A text file misnamed .docx for the error-card check.
         fs::write("/tmp/omni-doc-corrupt.docx", b"plain text, not a document").unwrap();
         println!("corrupt fixture written to /tmp/omni-doc-corrupt.docx");
+    }
+
+    // -- #402: ODT opens through the same document viewer --------------------
+
+    #[test]
+    fn odt_tabs_gate_docx_only_menu_rows() {
+        use crate::commands::Command;
+        use crate::viewer_commands::{DocCommand, ViewerCommand};
+        let cmd = |c: DocCommand| Command::Viewer(ViewerCommand::Doc(c));
+        // Shared rows apply on every doc tab.
+        for command in [
+            cmd(DocCommand::ToggleEdit),
+            cmd(DocCommand::SaveEdits),
+            cmd(DocCommand::ZoomIn),
+        ] {
+            assert!(doc_menu_row_applies(DocFormat::Odt, &command));
+            assert!(doc_menu_row_applies(DocFormat::Docx, &command));
+        }
+        // DOCX-only rows never appear on ODT tabs, and non-doc commands
+        // stay out of the doc context menu entirely.
+        for command in [
+            cmd(DocCommand::Review(DocPanel::Outline)),
+            cmd(DocCommand::Export(DocExport::Text)),
+        ] {
+            assert!(!doc_menu_row_applies(DocFormat::Odt, &command));
+            assert!(doc_menu_row_applies(DocFormat::Docx, &command));
+        }
+        assert!(!doc_menu_row_applies(
+            DocFormat::Odt,
+            &Command::Viewer(ViewerCommand::Image(
+                crate::viewer_commands::ImageViewCommand::ZoomIn
+            ))
+        ));
+    }
+
+    /// Builds a minimal ODT package with the given `content.xml` body.
+    fn build_odt(path: &Path, body: &str, styles: &str) {
+        let content = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" office:version="1.2"><office:automatic-styles>{styles}</office:automatic-styles><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
+        );
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("mimetype", stored).unwrap();
+        zip.write_all(omni_core::odt::ODT_MIMETYPE.as_bytes())
+            .unwrap();
+        zip.start_file("content.xml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    const ODT_STYLES: &str = r#"
+        <style:style style:name="T1" style:family="text">
+            <style:text-properties fo:font-weight="bold"/>
+        </style:style>
+        <text:list-style style:name="L1">
+            <text:list-level-style-number text:level="1" style:num-format="1"/>
+        </text:list-style>
+    "#;
+
+    #[test]
+    fn load_odt_maps_the_shared_model_into_the_reading_view() {
+        let dir = std::env::temp_dir().join(format!("omni-doc-odt-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.odt");
+        build_odt(
+            &path,
+            r#"<text:h text:outline-level="1">Report</text:h>
+               <text:p>plain <text:span text:style-name="T1">bold</text:span> tail</text:p>
+               <text:list text:style-name="L1">
+                   <text:list-item><text:p>one</text:p></text:list-item>
+                   <text:list-item><text:p>two</text:p></text:list-item>
+               </text:list>
+               <table:table table:name="Grid"><table:table-column/><table:table-column/>
+                   <table:table-row>
+                       <table:table-cell><text:p>a</text:p></table:table-cell>
+                       <table:table-cell><text:p>b</text:p></table:table-cell>
+                   </table:table-row>
+               </table:table>
+               <text:p>after</text:p>"#,
+            ODT_STYLES,
+        );
+        let (doc, stamp) = load_doc(&path).expect("odt loads");
+        assert!(stamp.exists);
+        // The reading view flattens to exactly the shared model's text.
+        assert_eq!(document_text::plain_text(&doc.model), doc.text);
+        assert_eq!(
+            doc.text,
+            "Report\n\nplain bold tail\n\none\n\ntwo\n\na\tb\n\nafter"
+        );
+        // Headings, styled runs, ordered numbering and bounded tables map
+        // into the viewer's local blocks.
+        assert!(
+            matches!(&doc.blocks[0], Block::Paragraph(p) if matches!(p.heading, Some(Heading::H(1))))
+        );
+        assert!(matches!(&doc.blocks[1], Block::Paragraph(p) if p.runs.len() == 3));
+        let plain_run = |text: &str| Run {
+            text: text.into(),
+            bold: false,
+            italic: false,
+            underline: false,
+            link: None,
+        };
+        match (&doc.blocks[2], &doc.blocks[3]) {
+            (Block::Paragraph(one), Block::Paragraph(two)) => {
+                assert_eq!(one.runs, &[plain_run("one")]);
+                assert_eq!(one.list, Some((ListKind::Ordered, 0, 1)));
+                assert_eq!(two.runs, &[plain_run("two")]);
+                assert_eq!(two.list, Some((ListKind::Ordered, 0, 2)));
+            }
+            _ => panic!("expected ordered list paragraphs"),
+        }
+        match &doc.blocks[4] {
+            Block::Table { rows } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].len(), 2);
+                assert_eq!(rows[0][0].colspan, 1);
+            }
+            _ => panic!("expected a table"),
+        }
+        // An editable document opens in styled edit mode with no notices.
+        assert_eq!(doc.mode, EditMode::Styled);
+        assert!(doc.notice().is_empty());
+        assert_eq!(doc.paragraphs, 5);
+        assert_eq!(doc.tables, 1);
+        assert_eq!(doc.images_shown, 0);
+        assert!(!doc.truncated);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_odt_reports_save_refusals_as_notice_and_copy_only() {
+        let dir = std::env::temp_dir().join(format!("omni-doc-odt-ro-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("complex.odt");
+        build_odt(
+            &path,
+            r#"<text:p>kept</text:p><draw:frame><draw:text-box><text:p>framed</text:p></draw:text-box></draw:frame>"#,
+            "",
+        );
+        let (doc, _) = load_doc(&path).expect("odt loads");
+        assert_eq!(doc.mode, EditMode::CopyOnly);
+        assert!(doc.notice().contains("Saving would drop frames"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_odt_surfaces_reader_errors_like_docx() {
+        let dir = std::env::temp_dir().join(format!("omni-doc-odt-err-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broken.odt");
+        fs::write(&path, b"plain text, not a package").unwrap();
+        let err = load_doc(&path).err().expect("broken odt refuses");
+        assert!(!err.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

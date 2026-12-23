@@ -107,6 +107,8 @@ pub enum TabSummary {
         paragraphs: Option<usize>,
         tables: Option<usize>,
         images: Option<usize>,
+        /// Word-processor format label (`DOCX`, `ODT`); shown as-is.
+        format: String,
         file_size: u64,
         has_size: bool,
     },
@@ -314,6 +316,7 @@ impl TabFooterInfo {
                 paragraphs,
                 tables,
                 images,
+                format,
                 file_size,
                 has_size,
             } => {
@@ -331,9 +334,9 @@ impl TabFooterInfo {
                     left_parts.push(format!("{i} images"));
                 }
                 if left_parts.is_empty() {
-                    left_parts.push("DOCX".to_owned());
+                    left_parts.push(format.clone());
                 }
-                right_parts.push("DOCX".to_owned());
+                right_parts.push(format.clone());
                 if *has_size {
                     right_parts.push(format_bytes(*file_size));
                 }
@@ -638,11 +641,24 @@ mod tests {
             paragraphs: Some(12),
             tables: Some(2),
             images: Some(0),
+            format: "DOCX".into(),
             file_size: 4096,
             has_size: true,
         });
         assert_eq!(doc.left, "12 paragraphs · 2 tables");
         assert_eq!(doc.right, "DOCX · 4.0 KB");
+
+        // #402: ODT tabs share the doc summary shape with their own label.
+        let odt = TabFooterInfo::from_summary(&TabSummary::Doc {
+            paragraphs: Some(3),
+            tables: Some(0),
+            images: Some(0),
+            format: "ODT".into(),
+            file_size: 8192,
+            has_size: true,
+        });
+        assert_eq!(odt.left, "3 paragraphs");
+        assert_eq!(odt.right, "ODT · 8.0 KB");
 
         let err = TabFooterInfo::from_summary(&TabSummary::Error);
         assert_eq!(err.left, "Error");

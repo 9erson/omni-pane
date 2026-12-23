@@ -33,6 +33,9 @@ mod epub_reader_test;
 mod epub_selection_test;
 #[cfg(test)]
 mod epub_text_export_test;
+#[cfg(test)]
+mod odt_dispatch_test;
+mod odt_edit;
 
 #[cfg(test)]
 mod explorer_focus_test;
