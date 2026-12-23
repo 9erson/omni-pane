@@ -2,6 +2,9 @@
 //! File offsets are zero-based, with an exclusive end.
 mod archive;
 mod epub;
+pub use epub::{
+    ChapterContent, EpubBook, ResolvedChapter, chapter_content, next_chapter, previous_chapter,
+};
 mod sqlite;
 pub mod video;
 

@@ -172,6 +172,94 @@ impl EpubBook {
     }
 }
 
+/// One entry of the resolved chapter list: a display title and the index of the
+/// spine chapter it renders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedChapter {
+    pub title: String,
+    pub spine_index: usize,
+}
+
+/// Text content for the current chapter. `Unavailable` marks a chapter whose
+/// bytes are missing or unextractable; navigation continues around it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChapterContent {
+    Available { plain: String, markdown: String },
+    Unavailable,
+}
+
+impl EpubBook {
+    /// Resolve the ordered chapter list the reading surface presents: the book's
+    /// own navigation (EPUB 3 nav / EPUB 2 NCX) entries whose paths resolve to
+    /// spine chapters, deduplicated and ordered by spine position, falling back
+    /// to spine chapters in reading order when navigation is missing or yields
+    /// no resolvable entries.
+    pub fn resolved_chapters(&self) -> Vec<ResolvedChapter> {
+        let by_path: HashMap<&str, usize> = self
+            .chapters
+            .iter()
+            .enumerate()
+            .map(|(i, ch)| (ch.path.as_str(), i))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut resolved: Vec<ResolvedChapter> = Vec::new();
+        for entry in &self.toc {
+            if let Some(path) = entry.path.as_deref()
+                && let Some(&spine_index) = by_path.get(path)
+                && seen.insert(spine_index)
+            {
+                resolved.push(ResolvedChapter {
+                    title: entry.title.clone(),
+                    spine_index,
+                });
+            }
+            if resolved.len() >= MAX_SPINE_ITEMS {
+                break;
+            }
+        }
+        resolved.sort_by_key(|ch| ch.spine_index);
+        if resolved.is_empty() {
+            resolved = self
+                .chapters
+                .iter()
+                .enumerate()
+                .map(|(spine_index, ch)| ResolvedChapter {
+                    title: ch.title.clone(),
+                    spine_index,
+                })
+                .collect();
+        }
+        resolved
+    }
+}
+
+/// Previous chapter index within the resolved list, clamped at the start.
+pub fn previous_chapter(current: usize, resolved: &[ResolvedChapter]) -> usize {
+    current
+        .saturating_sub(1)
+        .min(resolved.len().saturating_sub(1))
+}
+
+/// Next chapter index within the resolved list, clamped at the end.
+pub fn next_chapter(current: usize, resolved: &[ResolvedChapter]) -> usize {
+    match resolved.len() {
+        0 => 0,
+        len => (current + 1).min(len - 1),
+    }
+}
+
+/// Resolve the content for a chapter from its extracted bytes, tolerating a
+/// missing or unextractable chapter file as an explicit unavailable state.
+pub fn chapter_content(bytes: Option<&[u8]>) -> ChapterContent {
+    let Some(bytes) = bytes else {
+        return ChapterContent::Unavailable;
+    };
+    match extract_chapter(bytes) {
+        Ok((plain, markdown)) => ChapterContent::Available { plain, markdown },
+        Err(_) => ChapterContent::Unavailable,
+    }
+}
+
 /// Normalize and validate an archive-relative EPUB path against zip-slip attacks.
 /// Rejects absolute paths, backslashes, drive colons, control chars, NUL bytes,
 /// percent-encoded traversal escapes, and paths escaping above archive root.
@@ -860,6 +948,200 @@ mod tests {
         assert_eq!(resolve_epub_path("", "bad\\path.xhtml"), None);
         assert_eq!(resolve_epub_path("", "bad\x00name.xhtml"), None);
         assert_eq!(resolve_epub_path("", "#only-fragment"), None);
+    }
+
+    fn book_with_spine(paths: &[(&str, &str)]) -> EpubBook {
+        let mut book = EpubBook::default();
+        for (i, (title, path)) in paths.iter().enumerate() {
+            book.chapters.push(EpubChapter {
+                number: i + 1,
+                path: (*path).to_owned(),
+                title: (*title).to_owned(),
+            });
+        }
+        book
+    }
+
+    #[test]
+    fn resolve_chapter_list_prefers_navigation_entries_resolved_to_spine() {
+        let mut book = book_with_spine(&[
+            ("Intro", "OEBPS/text/intro.xhtml"),
+            ("Cover", "OEBPS/text/cover.xhtml"),
+            ("Finale", "OEBPS/text/finale.xhtml"),
+        ]);
+        book.toc = vec![
+            TocEntry {
+                depth: 0,
+                title: "Cover".into(),
+                path: Some("OEBPS/text/cover.xhtml".into()),
+            },
+            // Not in spine: must be dropped.
+            TocEntry {
+                depth: 1,
+                title: "Ghost".into(),
+                path: Some("OEBPS/text/ghost.xhtml".into()),
+            },
+            // No path: must be dropped.
+            TocEntry {
+                depth: 1,
+                title: "Section".into(),
+                path: None,
+            },
+            TocEntry {
+                depth: 0,
+                title: "Finale".into(),
+                path: Some("OEBPS/text/finale.xhtml".into()),
+            },
+            // Duplicate of the first entry: must be deduplicated.
+            TocEntry {
+                depth: 1,
+                title: "Cover again".into(),
+                path: Some("OEBPS/text/cover.xhtml".into()),
+            },
+        ];
+        let resolved = book.resolved_chapters();
+        assert_eq!(
+            resolved,
+            vec![
+                ResolvedChapter {
+                    title: "Cover".into(),
+                    spine_index: 1
+                },
+                ResolvedChapter {
+                    title: "Finale".into(),
+                    spine_index: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_chapter_list_orders_navigation_entries_by_spine_position() {
+        let mut book = book_with_spine(&[
+            ("First", "c1.xhtml"),
+            ("Second", "c2.xhtml"),
+            ("Third", "c3.xhtml"),
+        ]);
+        book.toc = vec![
+            TocEntry {
+                depth: 0,
+                title: "Third".into(),
+                path: Some("c3.xhtml".into()),
+            },
+            TocEntry {
+                depth: 0,
+                title: "First".into(),
+                path: Some("c1.xhtml".into()),
+            },
+        ];
+        let resolved = book.resolved_chapters();
+        assert_eq!(
+            resolved,
+            vec![
+                ResolvedChapter {
+                    title: "First".into(),
+                    spine_index: 0
+                },
+                ResolvedChapter {
+                    title: "Third".into(),
+                    spine_index: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_chapter_list_falls_back_to_spine_order_without_navigation() {
+        let book = book_with_spine(&[("One", "c1.xhtml"), ("Two", "c2.xhtml")]);
+        assert_eq!(
+            book.resolved_chapters(),
+            vec![
+                ResolvedChapter {
+                    title: "One".into(),
+                    spine_index: 0
+                },
+                ResolvedChapter {
+                    title: "Two".into(),
+                    spine_index: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_chapter_list_falls_back_when_navigation_yields_nothing_resolvable() {
+        let mut book = book_with_spine(&[("One", "c1.xhtml"), ("Two", "c2.xhtml")]);
+        book.toc = vec![
+            TocEntry {
+                depth: 0,
+                title: "Ghost".into(),
+                path: Some("elsewhere.xhtml".into()),
+            },
+            TocEntry {
+                depth: 0,
+                title: "Untethered".into(),
+                path: None,
+            },
+        ];
+        assert_eq!(
+            book.resolved_chapters(),
+            vec![
+                ResolvedChapter {
+                    title: "One".into(),
+                    spine_index: 0
+                },
+                ResolvedChapter {
+                    title: "Two".into(),
+                    spine_index: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_chapter_list_of_empty_book_is_empty() {
+        assert!(EpubBook::default().resolved_chapters().is_empty());
+    }
+
+    #[test]
+    fn chapter_navigation_clamps_at_both_ends() {
+        let list = book_with_spine(&[
+            ("One", "c1.xhtml"),
+            ("Two", "c2.xhtml"),
+            ("Three", "c3.xhtml"),
+        ])
+        .resolved_chapters();
+        assert_eq!(previous_chapter(0, &list), 0);
+        assert_eq!(next_chapter(2, &list), 2);
+        assert_eq!(previous_chapter(2, &list), 1);
+        assert_eq!(next_chapter(0, &list), 1);
+    }
+
+    #[test]
+    fn chapter_navigation_never_panics_on_empty_or_single_chapter_books() {
+        let empty: Vec<ResolvedChapter> = Vec::new();
+        assert_eq!(next_chapter(0, &empty), 0);
+        assert_eq!(previous_chapter(0, &empty), 0);
+        let single = book_with_spine(&[("Only", "c1.xhtml")]).resolved_chapters();
+        assert_eq!(next_chapter(0, &single), 0);
+        assert_eq!(previous_chapter(0, &single), 0);
+    }
+
+    #[test]
+    fn chapter_content_reports_unavailable_for_missing_or_unextractable_bytes() {
+        assert_eq!(chapter_content(None), ChapterContent::Unavailable);
+        assert_eq!(
+            chapter_content(Some(b"not xhtml at all <<<".as_slice())),
+            ChapterContent::Unavailable
+        );
+        let ok = extract_chapter(b"<html><body><p>Hi</p></body></html>").unwrap();
+        assert_eq!(
+            chapter_content(Some(b"<html><body><p>Hi</p></body></html>")),
+            ChapterContent::Available {
+                plain: ok.0,
+                markdown: ok.1
+            }
+        );
     }
 
     #[test]
