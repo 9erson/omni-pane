@@ -99,9 +99,26 @@ pub(crate) enum PdfCommand {
     FindPrevious,
     CloseFind,
     ToggleThumbnails,
+    /// Toggle the document's read-only Table of Contents outline rail.
     ToggleBookmarks,
     ToggleNotes,
+    /// Toggle the personal Bookmarks rail (#437): the user's own page marks,
+    /// kept separately from the read-only Table of Contents outline.
+    ToggleBookmarksRail,
+    /// Legacy two-page spread toggle, kept for its existing shortcut: flips
+    /// between Two Pages and Continuous Scroll (#437).
     ToggleTwoPage,
+    /// Set the page layout mode (#437): Continuous Scroll, Single Page,
+    /// Two Pages or Contact Sheet.
+    SetLayout(omni_core::pdf_reading::PdfLayoutMode),
+    /// Use Dark Appearance for PDF (#437): a live, non-destructive display
+    /// transform over rastered pages; the file on disk is never modified.
+    ToggleDarkAppearance,
+    /// Add or remove the personal bookmark (#437) on the current page.
+    ToggleBookmark,
+    /// Cycle the PDF Metrics Inspector unit (#437):
+    /// points → inches → centimeters → points.
+    CycleMetricsUnit,
     ExportPdf,
     ExportRotated,
     MergePdf,

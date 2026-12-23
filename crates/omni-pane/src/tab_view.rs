@@ -799,6 +799,8 @@ impl TabView {
                     },
                 ) = (pdf.footer_page(), &summary)
                 {
+                    // #437: the page slot carries the logical label (e.g.
+                    // `iv`) when the document defines /PageLabels.
                     info.left = format!("Page {page}/{total} · {zoom_label}");
                 }
                 pdf.footer_error()

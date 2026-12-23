@@ -480,13 +480,61 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
-        "Toggle PDF Bookmarks",
+        "Toggle PDF Table of Contents",
         pdf(PdfCommand::ToggleBookmarks),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
         "Toggle PDF Annotations and Forms",
         pdf(PdfCommand::ToggleNotes),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Toggle PDF Bookmarks",
+        pdf(PdfCommand::ToggleBookmarksRail),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Add or Remove Bookmark on Current Page",
+        pdf(PdfCommand::ToggleBookmark),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Continuous Scroll Layout",
+        pdf(PdfCommand::SetLayout(
+            omni_core::pdf_reading::PdfLayoutMode::Continuous,
+        )),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Single Page Layout",
+        pdf(PdfCommand::SetLayout(
+            omni_core::pdf_reading::PdfLayoutMode::SinglePage,
+        )),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Two Pages Layout",
+        pdf(PdfCommand::SetLayout(
+            omni_core::pdf_reading::PdfLayoutMode::TwoPages,
+        )),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Contact Sheet Layout",
+        pdf(PdfCommand::SetLayout(
+            omni_core::pdf_reading::PdfLayoutMode::ContactSheet,
+        )),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Use Dark Appearance for PDF",
+        pdf(PdfCommand::ToggleDarkAppearance),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Cycle PDF Metrics Unit",
+        pdf(PdfCommand::CycleMetricsUnit),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
@@ -1143,6 +1191,50 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("cmd-0", pdf(PdfCommand::ZoomFit), KEY_CTX_PDF),
     ("cmd-1", pdf(PdfCommand::ZoomActual), KEY_CTX_PDF),
     ("cmd-2", pdf(PdfCommand::ZoomFitPage), KEY_CTX_PDF),
+    // #437 reading ergonomics: layout modes on ⌥⌘1-4 mirroring the palette
+    // order, dark appearance and metrics unit on ⌥⌘D / ⌥⌘M, personal
+    // bookmarks on ⌘B (shadowing the global Explorer toggle inside the PDF
+    // viewer) and their rail on ⌥⌘B.
+    (
+        "cmd-alt-1",
+        pdf(PdfCommand::SetLayout(
+            omni_core::pdf_reading::PdfLayoutMode::Continuous,
+        )),
+        KEY_CTX_PDF,
+    ),
+    (
+        "cmd-alt-2",
+        pdf(PdfCommand::SetLayout(
+            omni_core::pdf_reading::PdfLayoutMode::SinglePage,
+        )),
+        KEY_CTX_PDF,
+    ),
+    (
+        "cmd-alt-3",
+        pdf(PdfCommand::SetLayout(
+            omni_core::pdf_reading::PdfLayoutMode::TwoPages,
+        )),
+        KEY_CTX_PDF,
+    ),
+    (
+        "cmd-alt-4",
+        pdf(PdfCommand::SetLayout(
+            omni_core::pdf_reading::PdfLayoutMode::ContactSheet,
+        )),
+        KEY_CTX_PDF,
+    ),
+    (
+        "cmd-alt-d",
+        pdf(PdfCommand::ToggleDarkAppearance),
+        KEY_CTX_PDF,
+    ),
+    ("cmd-alt-m", pdf(PdfCommand::CycleMetricsUnit), KEY_CTX_PDF),
+    ("cmd-b", pdf(PdfCommand::ToggleBookmark), KEY_CTX_PDF),
+    (
+        "cmd-alt-b",
+        pdf(PdfCommand::ToggleBookmarksRail),
+        KEY_CTX_PDF,
+    ),
     ("cmd-f", pdf(PdfCommand::OpenFind), KEY_CTX_PDF),
     ("enter", pdf(PdfCommand::FindNext), KEY_CTX_PDF_NON_INPUT),
     ("cmd-g", pdf(PdfCommand::FindNext), KEY_CTX_PDF),
@@ -2169,7 +2261,17 @@ mod tests {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleThumbnails)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleBookmarks)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleNotes)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleBookmarksRail)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleBookmark)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleTwoPage)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::SetLayout(
+                omni_core::pdf_reading::PdfLayoutMode::SinglePage,
+            ))),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::SetLayout(
+                omni_core::pdf_reading::PdfLayoutMode::ContactSheet,
+            ))),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleDarkAppearance)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::CycleMetricsUnit)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPdf)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportRotated)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdf)),

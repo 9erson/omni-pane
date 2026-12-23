@@ -42,6 +42,8 @@ const MAX_PAGE_BITMAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PAGE_BITMAP_DIM: u32 = 4096;
 const PAGE_GAP_PX: f64 = 16.0;
 const PAGE_SIDE_PAD_PX: f64 = 24.0;
+/// Wheel travel (approx px) that turns one page in Single Page mode (#437).
+const SINGLE_PAGE_WHEEL_STEP: f64 = 80.0;
 const ZOOM_DEBOUNCE_MS: u64 = 400;
 const HUD_FADE_DELAY_MS: u64 = 2000;
 const ENGINE_NOT_FOUND_REASON: &str = "PDF engine not found";
@@ -119,6 +121,12 @@ impl<V> PageBitmapLru<V> {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Read without promoting recency, so read-only paths (the Inspector's
+    /// metadata rows) never churn the LRU.
+    pub fn peek(&self, key: CacheKey) -> Option<&V> {
+        self.entries.get(&key).map(|entry| &entry.value)
     }
 
     pub fn contains(&self, key: CacheKey) -> bool {
@@ -276,6 +284,10 @@ struct DocumentInfo {
 struct PageInfo {
     fields: Vec<(String, String)>,
     notes: Vec<String>,
+    /// Media and crop boxes in PDF points `(l, b, r, t)` for the metrics
+    /// inspector (#437); `None` when the page reports no such box.
+    media_box: Option<(f64, f64, f64, f64)>,
+    crop_box: Option<(f64, f64, f64, f64)>,
 }
 
 /// Everything the worker extracts for one page on an `ExtractText` request:
@@ -290,6 +302,10 @@ struct ExtractedPage {
 struct OpenedPdf {
     info: DocumentInfo,
     page_sizes: Vec<(f64, f64)>,
+    /// One logical label per page (#437); decimal fallbacks where the
+    /// document defines none. `PageLabels::from_labels` decides whether the
+    /// sequence carries meaningful logical numbering.
+    page_labels: Vec<String>,
     max_page_width: f64,
     max_page_height: f64,
     title: Option<String>,
@@ -675,6 +691,27 @@ fn open_document_in_worker<'a>(
 
     let title = clean_meta_value(&doc, PdfDocumentMetadataTagType::Title);
     let author = clean_meta_value(&doc, PdfDocumentMetadataTagType::Author);
+    // Logical page labels (#437): one label per page straight from the
+    // document's /PageLabels tree via pdfium. Capped so a pathological
+    // catalog never stalls the open; past the cap the decimal identity is
+    // used, which PageLabels treats as "no logical numbering".
+    const LABEL_EXTRACTION_PAGE_CAP: i32 = 4096;
+    let page_labels: Vec<String> = if count as i64 <= i64::from(LABEL_EXTRACTION_PAGE_CAP) {
+        (0..count)
+            .map(|i| {
+                doc.pages()
+                    .get(u16::try_from(i).unwrap_or(u16::MAX))
+                    .ok()
+                    .and_then(|page| {
+                        page.label()
+                            .map(|label| label.trim().chars().take(64).collect())
+                    })
+                    .unwrap_or_else(|| (i + 1).to_string())
+            })
+            .collect()
+    } else {
+        (1..=count).map(|n| n.to_string()).collect()
+    };
     if stamp.changed_from(&Stamp::read(path)) {
         return OpenOutcome {
             stamp,
@@ -754,6 +791,7 @@ fn open_document_in_worker<'a>(
         result: Ok(OpenedPdf {
             info,
             page_sizes,
+            page_labels,
             max_page_width: max_w,
             max_page_height: max_h,
             title,
@@ -792,10 +830,28 @@ fn raster_page_in_worker(
     })
 }
 
+/// A pdfium page-box rectangle as `(l, b, r, t)` in PDF points.
+fn box_points(rect: &pdfium_render::prelude::PdfRect) -> (f64, f64, f64, f64) {
+    (
+        f64::from(rect.left().value),
+        f64::from(rect.bottom().value),
+        f64::from(rect.right().value),
+        f64::from(rect.top().value),
+    )
+}
+
 /// Run only for visible pages, alongside text extraction.
 fn page_info(doc: &PdfDocument<'_>, index: u32) -> Option<PageInfo> {
     let page = doc.pages().get(index.try_into().ok()?).ok()?;
     let mut info = PageInfo::default();
+    // Page boxes in PDF points for the metrics inspector (#437).
+    let boundaries = page.boundaries();
+    if let Ok(media) = boundaries.media() {
+        info.media_box = Some(box_points(&media.bounds));
+    }
+    if let Ok(crop) = boundaries.crop() {
+        info.crop_box = Some(box_points(&crop.bounds));
+    }
     if let Ok(rotation) = page.rotation() {
         info.fields
             .push(("Rotation".into(), format!("{}°", rotation.as_degrees())));
@@ -1117,15 +1173,19 @@ fn parse_zoom_percent(text: &str) -> Option<f64> {
     Some(ZoomState::clamp_scale(value / 100.0))
 }
 
-/// Parse a HUD page-jump field (`"12"`, `"12 of 50"`) into a clamped zero-based
-/// page index. The leading integer wins; out-of-range pages clamp to the ends.
-fn parse_page_number(text: &str, total_pages: usize) -> Option<usize> {
+/// HUD/footer page indicator under logical page labels (#437): with logical
+/// numbering on, the current page shows its label (`iv of 50`); otherwise the
+/// plain 1-based number (`4 of 50`).
+fn page_indicator(
+    labels: &omni_core::pdf_reading::PageLabels,
+    current_page: u32,
+    total_pages: usize,
+) -> String {
     if total_pages == 0 {
-        return None;
+        return String::new();
     }
-    let token = text.trim().split_whitespace().next()?;
-    let page: u64 = token.parse().ok()?;
-    Some((page.max(1) as usize).min(total_pages) - 1)
+    let clamped = current_page.min(total_pages as u32 - 1);
+    format!("{} of {}", labels.label_for(clamped as usize), total_pages)
 }
 
 /// Hand `path` to macOS Preview via `open -a Preview`. Fire-and-forget; any
@@ -1170,10 +1230,13 @@ impl UniformListDecoration for VisibilityTracker {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rail {
     Thumbnails,
-    Bookmarks,
+    /// The document's read-only Table of Contents outline.
+    Toc,
+    /// Personal bookmarks (#437), distinct from the TOC outline.
+    Marks,
     Notes,
 }
 
@@ -1199,7 +1262,24 @@ pub struct PdfView {
     rail: Option<Rail>,
     rail_scroll: UniformListScrollHandle,
     thumbnails: PageBitmapLru<Arc<RenderImage>>,
-    two_page: bool,
+    /// Page layout mode (#437): Continuous Scroll, Single Page, Two Pages or
+    /// Contact Sheet. Switched live from the palette, shortcuts and the
+    /// registry-generated context menu.
+    layout: omni_core::pdf_reading::PdfLayoutMode,
+    /// Use Dark Appearance for PDF (#437): non-destructive display transform
+    /// over freshly rastered bitmaps; the file on disk is never modified.
+    dark_appearance: bool,
+    /// Personal bookmarks (#437), user-created and separate from the
+    /// document's read-only Table of Contents outline.
+    bookmarks: omni_core::pdf_reading::PdfBookmarks,
+    /// Metrics Inspector unit (#437): points, inches or centimeters.
+    metrics_unit: omni_core::pdf_reading::MetricsUnit,
+    /// Logical page labels (#437) from the document's /PageLabels tree;
+    /// decimal identity when the document defines none.
+    page_labels: omni_core::pdf_reading::PageLabels,
+    /// Accumulated wheel travel in Single Page mode (#437); a full step
+    /// turns one page and resets.
+    wheel_page_travel: f64,
     doc: Option<Arc<PdfDocHandle>>,
     worker: Option<PdfWorker>,
     page_sizes: Vec<(f64, f64)>,
@@ -1335,7 +1415,12 @@ impl PdfView {
             rail: None,
             rail_scroll: UniformListScrollHandle::new(),
             thumbnails: PageBitmapLru::new(8 * 1024 * 1024),
-            two_page: false,
+            layout: omni_core::pdf_reading::PdfLayoutMode::Continuous,
+            dark_appearance: false,
+            bookmarks: omni_core::pdf_reading::PdfBookmarks::default(),
+            metrics_unit: omni_core::pdf_reading::MetricsUnit::Points,
+            page_labels: omni_core::pdf_reading::PageLabels::default(),
+            wheel_page_travel: 0.0,
             doc: None,
             worker: None,
             page_sizes: Vec::new(),
@@ -1435,9 +1520,15 @@ impl PdfView {
         }
     }
 
-    pub(super) fn footer_page(&self) -> Option<usize> {
-        (self.probed && !self.page_sizes.is_empty())
-            .then(|| (self.current_page as usize + 1).min(self.page_sizes.len()))
+    /// Footer page indicator (#437): the current page's logical label when
+    /// the document defines one, else the 1-based number.
+    pub(super) fn footer_page(&self) -> Option<String> {
+        (self.probed && !self.page_sizes.is_empty()).then(|| {
+            let clamped = self
+                .current_page
+                .min((self.page_sizes.len().max(1) - 1) as u32);
+            self.page_labels.label_for(clamped as usize)
+        })
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
@@ -1462,6 +1553,29 @@ impl PdfView {
         if self.probed && self.error.is_none() {
             rows.push(("Pages".into(), format!("{}", self.page_sizes.len())));
             rows.extend(self.info.fields.iter().cloned());
+            // PDF Metrics Inspector (#437): page boxes and the active
+            // selection, in the user-chosen unit. Selection coordinates are
+            // measured from the selection's own page.
+            let unit = self.metrics_unit;
+            if let Some(&(w, h)) = self.page_sizes.get(self.current_page as usize) {
+                rows.push(("Media Box".into(), unit.format_size(w, h)));
+            }
+            if let Some(entry) = self.page_info.entries.get(&(self.current_page, 0))
+                && let Some((l, b, r, t)) = entry.value.crop_box
+            {
+                rows.push(("Crop Box".into(), unit.format_box(l, b, r, t)));
+            }
+            if self.selection_page == Some(self.current_page)
+                && let Some(sel) = self.selection_model.selection()
+                && sel.start < sel.end
+                && let Some(layout) = self.text_cache.peek((self.current_page, 0))
+                && let Some(bounds) = omni_core::pdf_reading::selection_bounds(
+                    &omni_core::pdf_selection::selection_rects(layout, sel),
+                )
+                && let Some(&(pw, ph)) = self.page_sizes.get(self.current_page as usize)
+            {
+                rows.push(("Selection".into(), unit.format_selection(&bounds, pw, ph)));
+            }
             if let Some(scan) = self
                 .scans
                 .as_ref()
@@ -1498,11 +1612,7 @@ impl PdfView {
     }
 
     fn columns(&self) -> usize {
-        if self.two_page && self.page_sizes.len() > 1 {
-            2
-        } else {
-            1
-        }
+        self.layout.columns(self.page_sizes.len())
     }
 
     fn column_width(&self, scale: f64) -> f64 {
@@ -1763,9 +1873,11 @@ impl PdfView {
         if self.zoom_editing {
             self.zoom_editing = false;
         }
-        let page_num = (self.current_page + 1).min(self.page_sizes.len() as u32);
+        let page_num = self.current_page.min(self.page_sizes.len() as u32 - 1);
         self.page_input.update(cx, |input, cx| {
-            input.set_value(&page_num.to_string(), window, cx);
+            // Seed with the logical label (#437): under logical numbering the
+            // draft shows e.g. `iv`, matching what the HUD displays.
+            input.set_value(&self.page_labels.label_for(page_num as usize), window, cx);
             input.focus(window, cx);
         });
         self.page_editing = true;
@@ -1780,7 +1892,9 @@ impl PdfView {
         }
         self.page_editing = false;
         let text = self.page_input.read(cx).value().to_string();
-        if let Some(page_index) = parse_page_number(&text, self.page_sizes.len()) {
+        // Go to Page accepts both plain numbers and logical labels (#437);
+        // decimal input keeps the same clamping as before.
+        if let Some(page_index) = self.page_labels.parse_input(&text, self.page_sizes.len()) {
             let page = page_index as u32;
             if page != self.current_page {
                 self.jump(page, ScrollStrategy::Top);
@@ -1859,12 +1973,38 @@ impl PdfView {
             PdfCommand::GoBack => self.jump_history_step(true, window, cx),
             PdfCommand::GoForward => self.jump_history_step(false, window, cx),
             PdfCommand::ToggleThumbnails => self.toggle_rail(Rail::Thumbnails, cx),
-            PdfCommand::ToggleBookmarks => self.toggle_rail(Rail::Bookmarks, cx),
+            PdfCommand::ToggleBookmarks => self.toggle_rail(Rail::Toc, cx),
             PdfCommand::ToggleNotes => self.toggle_rail(Rail::Notes, cx),
-            PdfCommand::ToggleTwoPage => {
-                self.two_page = !self.two_page;
-                self.jump(self.current_page, ScrollStrategy::Top);
-                self.schedule_zoom_reraster(window, cx);
+            PdfCommand::ToggleBookmarksRail => self.toggle_rail(Rail::Marks, cx),
+            PdfCommand::ToggleTwoPage => self.set_layout(
+                if self.layout == omni_core::pdf_reading::PdfLayoutMode::TwoPages {
+                    omni_core::pdf_reading::PdfLayoutMode::Continuous
+                } else {
+                    omni_core::pdf_reading::PdfLayoutMode::TwoPages
+                },
+                window,
+                cx,
+            ),
+            PdfCommand::SetLayout(mode) => self.set_layout(mode, window, cx),
+            PdfCommand::ToggleDarkAppearance => {
+                self.set_dark_appearance(!self.dark_appearance, window, cx)
+            }
+            PdfCommand::ToggleBookmark => {
+                if self.probed && self.error.is_none() {
+                    self.bookmarks.toggle(self.current_page);
+                    if self.rail == Some(Rail::Marks) {
+                        self.rail_scroll.scroll_to_item(
+                            self.bookmarks.pages().len().saturating_sub(1),
+                            ScrollStrategy::Bottom,
+                        );
+                    }
+                    self.reveal_hud(window, cx);
+                }
+                cx.notify();
+            }
+            PdfCommand::CycleMetricsUnit => {
+                self.metrics_unit = self.metrics_unit.cycle();
+                self.reveal_hud(window, cx);
                 cx.notify();
             }
             PdfCommand::ExportCurrentPageAsPng => {
@@ -2531,6 +2671,8 @@ impl PdfView {
                         this.max_page_width = opened.max_page_width;
                         this.max_page_height = opened.max_page_height;
                         this.info = opened.info;
+                        this.page_labels =
+                            omni_core::pdf_reading::PageLabels::from_labels(opened.page_labels);
                         this.title = opened.title;
                         this.author = opened.author;
                         this.error = None;
@@ -2651,7 +2793,10 @@ impl PdfView {
             }
             // At high zoom a two-page spread and both neighbors can exceed
             // the cache budget. Don't continually evict a visible page to prefetch.
-            if !visible_range.contains(&page_ix) && (self.two_page || visible_range.len() >= 2) {
+            if !visible_range.contains(&page_ix)
+                && (self.layout == omni_core::pdf_reading::PdfLayoutMode::TwoPages
+                    || visible_range.len() >= 2)
+            {
                 continue;
             }
             let key = (page_ix as u32, scale_key);
@@ -2705,6 +2850,9 @@ impl PdfView {
         let raster_gen = self.raster_generation;
         let active_gen = self.active_raster_gen.clone();
         let doc_id = doc.id;
+        // Dark appearance (#437) transforms bitmaps at raster time so the
+        // toggle is live without touching the file on disk.
+        let dark = self.dark_appearance;
 
         let work = cx.background_executor().spawn(async move {
             let (tx, rx) = oneshot::channel();
@@ -2721,7 +2869,11 @@ impl PdfView {
                 })
                 .ok()?;
             let bitmap = rx.await.ok()?.ok()?;
-            let buf = RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra)?;
+            let mut bgra = bitmap.bgra;
+            if dark {
+                omni_core::pdf_reading::dark_appearance_bgra(&mut bgra);
+            }
+            let buf = RgbaImage::from_raw(bitmap.width, bitmap.height, bgra)?;
             let render_image = Arc::new(RenderImage::new([Frame::new(buf)]));
             Some((bitmap.width, bitmap.height, render_image))
         });
@@ -2973,7 +3125,7 @@ impl PdfView {
             return;
         };
         let page = page as u32;
-        if self.two_page {
+        if self.layout == omni_core::pdf_reading::PdfLayoutMode::TwoPages {
             self.current_page = page;
             self.pinned_scroll_y = Some(None);
         }
@@ -3058,6 +3210,29 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) {
         if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        // Single Page (#437) is non-continuous: plain wheel and trackpad
+        // scrolling turn pages instead of scrolling between them; pinch-zoom
+        // still rescales the lone page.
+        if self.layout == omni_core::pdf_reading::PdfLayoutMode::SinglePage
+            && crate::viewer::scroll_zoom_factor(event).is_none()
+        {
+            let dy = match event.delta {
+                gpui::ScrollDelta::Pixels(p) => f64::from(p.y),
+                gpui::ScrollDelta::Lines(l) => f64::from(l.y) * 40.0,
+            };
+            if dy != 0.0 {
+                self.wheel_page_travel = (self.wheel_page_travel + dy).clamp(-240.0, 240.0);
+                if self.wheel_page_travel <= -SINGLE_PAGE_WHEEL_STEP {
+                    self.wheel_page_travel = 0.0;
+                    self.step_page(1, window, cx);
+                } else if self.wheel_page_travel >= SINGLE_PAGE_WHEEL_STEP {
+                    self.wheel_page_travel = 0.0;
+                    self.step_page(-1, window, cx);
+                }
+                cx.stop_propagation();
+            }
             return;
         }
         let Some(factor) = crate::viewer::scroll_zoom_factor(event) else {
@@ -3254,6 +3429,49 @@ impl PdfView {
         cx.notify();
     }
 
+    /// Switch the page layout mode (#437). Same-mode switches are inert; a
+    /// real switch re-anchors the current page at the top of its new slot
+    /// track and re-rasters, because the per-column fit scale changes with
+    /// the slot count.
+    fn set_layout(
+        &mut self,
+        mode: omni_core::pdf_reading::PdfLayoutMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
+            return;
+        }
+        if self.layout == mode {
+            return;
+        }
+        self.layout = mode;
+        self.jump(self.current_page, ScrollStrategy::Top);
+        self.schedule_zoom_reraster(window, cx);
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
+    /// Toggle Use Dark Appearance for PDF (#437). The transform applies at
+    /// raster time, so existing bitmaps are dropped and the raster generation
+    /// bumped: every visible page re-renders transformed on the next frame.
+    /// The file on disk is never touched.
+    fn set_dark_appearance(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dark_appearance == on {
+            return;
+        }
+        self.dark_appearance = on;
+        self.bump_raster_generation();
+        for img in self.page_cache.clear() {
+            cx.drop_image(img, Some(window));
+        }
+        for img in self.thumbnails.clear() {
+            cx.drop_image(img, Some(window));
+        }
+        self.reveal_hud(window, cx);
+        cx.notify();
+    }
+
     fn rail_row(
         &mut self,
         rail: Rail,
@@ -3262,13 +3480,18 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (label, page) = match rail {
-            Rail::Thumbnails => (format!("{}", index + 1), index as u32),
-            Rail::Bookmarks => self.info.bookmarks[index].clone(),
+            Rail::Thumbnails => (self.page_labels.label_for(index), index as u32),
+            Rail::Toc => self.info.bookmarks[index].clone(),
+            Rail::Marks => {
+                let page = self.bookmarks.pages()[index];
+                (self.page_labels.label_for(page as usize), page)
+            }
             Rail::Notes => unreachable!(),
         };
-        // TOC bookmark jumps feed the Go Back / Go Forward jump history (#436);
-        // thumbnail navigation is plain paging and does not.
-        let records_history = rail == Rail::Bookmarks;
+        // TOC outline and personal-bookmark jumps feed the Go Back / Go
+        // Forward jump history (#436); thumbnail navigation is plain paging
+        // and does not.
+        let records_history = rail == Rail::Toc || rail == Rail::Marks;
         let mut row = div()
             .id(("pdf-rail-row", index))
             .flex()
@@ -3304,12 +3527,12 @@ impl PdfView {
             }
             row = row.h(px(140.)).child(slot);
         } else {
-            row = row.h(px(34.)).child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .child(format!("{} · {label}", page + 1)),
-            );
+            row = row
+                .h(px(34.))
+                .child(div().w_full().truncate().child(format!(
+                    "{} · {label}",
+                    self.page_labels.label_for(page as usize)
+                )));
             return row.into_any_element();
         }
         row.child(label).into_any_element()
@@ -3318,7 +3541,8 @@ impl PdfView {
     fn render_rail(&mut self, rail: Rail, cx: &mut Context<Self>) -> AnyElement {
         let (heading, count) = match rail {
             Rail::Thumbnails => ("Pages", self.page_sizes.len()),
-            Rail::Bookmarks => ("Bookmarks", self.info.bookmarks.len()),
+            Rail::Toc => ("Table of Contents", self.info.bookmarks.len()),
+            Rail::Marks => ("Bookmarks", self.bookmarks.pages().len()),
             Rail::Notes => ("Annotations and forms", 0),
         };
         let body = if rail == Rail::Notes {
@@ -3344,7 +3568,12 @@ impl PdfView {
             }
             notes.into_any_element()
         } else if count == 0 {
-            div().p_2().child("No local bookmarks").into_any_element()
+            let empty = match rail {
+                Rail::Toc => "No table of contents",
+                Rail::Marks => "No bookmarks yet. Press ⌘B on a page to add one.",
+                _ => "Nothing to show",
+            };
+            div().p_2().child(empty).into_any_element()
         } else {
             let list = uniform_list(
                 ("pdf-rail", rail as usize),
@@ -3475,7 +3704,11 @@ impl PdfView {
                     .min_w(px(64.))
                     .text_color(cx.theme().foreground)
                     .on_click(cx.listener(|this, _, w, cx| this.begin_page_edit(w, cx)))
-                    .child(format!("{page_num} of {total_pages}"))
+                    .child(page_indicator(
+                        &self.page_labels,
+                        self.current_page,
+                        total_pages,
+                    ))
                     .into_any_element()
             })
             .child(
@@ -3840,23 +4073,38 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn page_jump_parses_and_clamps() {
-        // 1-based page numbers map to zero-based indices.
-        assert_eq!(parse_page_number("1", 50), Some(0));
-        assert_eq!(parse_page_number("25", 50), Some(24));
-        assert_eq!(parse_page_number("50", 50), Some(49));
-        // "N of M" form keeps the leading integer.
-        assert_eq!(parse_page_number("12 of 50", 50), Some(11));
-        assert_eq!(parse_page_number("  12  ", 50), Some(11));
-        // Out-of-range pages clamp to the ends.
-        assert_eq!(parse_page_number("0", 50), Some(0));
-        assert_eq!(parse_page_number("9999", 50), Some(49));
-        // Negative numbers are invalid input: revert, like garbage text.
-        assert_eq!(parse_page_number("-3", 50), None);
-        // Unparseable and empty documents revert.
-        assert_eq!(parse_page_number("", 50), None);
-        assert_eq!(parse_page_number("page 3", 50), None);
-        assert_eq!(parse_page_number("1", 0), None);
+    fn page_indicator_and_label_jump_parity() {
+        // Decimal identity: plain 1-based numbering, unchanged display.
+        let plain = omni_core::pdf_reading::PageLabels::default();
+        assert_eq!(page_indicator(&plain, 0, 50), "1 of 50");
+        assert_eq!(page_indicator(&plain, 24, 50), "25 of 50");
+        // The jump field still accepts plain numbers with the same clamping.
+        assert_eq!(plain.parse_input("1", 50), Some(0));
+        assert_eq!(plain.parse_input("12 of 50", 50), Some(11));
+        assert_eq!(plain.parse_input("9999", 50), Some(49));
+        assert_eq!(plain.parse_input("0", 50), Some(0));
+        assert_eq!(plain.parse_input("-3", 50), None);
+        assert_eq!(plain.parse_input("page 3", 50), None);
+        assert_eq!(plain.parse_input("1", 0), None);
+
+        // Logical labels surface verbatim in the indicator...
+        let labels = omni_core::pdf_reading::PageLabels::from_labels(vec![
+            "Cover".into(),
+            "i".into(),
+            "ii".into(),
+            "1".into(),
+            "2".into(),
+        ]);
+        assert_eq!(page_indicator(&labels, 0, 5), "Cover of 5");
+        assert_eq!(page_indicator(&labels, 1, 5), "i of 5");
+        // ...clamp out-of-range pages like the numeric form...
+        assert_eq!(page_indicator(&labels, 99, 5), "2 of 5");
+        // ...and the jump field accepts labels case-insensitively while
+        // numeric input keeps winning for decimal-looking tokens.
+        assert_eq!(labels.parse_input("cover", 5), Some(0));
+        assert_eq!(labels.parse_input("II of 5", 5), Some(2));
+        assert_eq!(labels.parse_input("3", 5), Some(2));
+        assert_eq!(labels.parse_input("vii", 5), None);
     }
 
     #[::core::prelude::v1::test]
@@ -4210,6 +4458,120 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Four-page PDF with a `/PageLabels` number tree (page 0 = "Cover",
+    /// pages 2-3 = lowercase roman i-ii) and a `/CropBox` inset on every
+    /// page, exercising logical page numbers and the metrics inspector's
+    /// page boxes.
+    fn build_labeled_test_pdf() -> Vec<u8> {
+        let mut objects: Vec<String> = Vec::new();
+        objects.push(
+            "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /P (Cover) >> 2 << /S /r >>] >> >>"
+                .into(),
+        );
+        let mut kids = Vec::new();
+        for i in 0..4 {
+            kids.push(format!("{} 0 R", 5 + i * 2));
+        }
+        objects.push(format!(
+            "<< /Type /Pages /Kids [{}] /Count 4 >>",
+            kids.join(" ")
+        ));
+        objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
+        objects.push("<< /Title (Labeled Fixture) >>".into());
+        for i in 0..4 {
+            let page_obj_num = 5 + i * 2;
+            let content_obj_num = page_obj_num + 1;
+            let stream = format!("BT /F1 24 Tf 72 720 Td (page {}) Tj ET", i + 1);
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /CropBox [18 18 594 774] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_num} 0 R >>"
+            ));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{stream}\nendstream",
+                stream.len()
+            ));
+        }
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize];
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for &off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_extracts_logical_page_labels_and_page_boxes_when_engine_present() {
+        let Ok(worker) = ensure_engine() else {
+            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-labels-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("labels.pdf");
+        fs::write(&pdf_path, build_labeled_test_pdf()).unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9500,
+                password: None,
+                path: pdf_path,
+                reply: tx,
+            })
+            .unwrap();
+        let opened = smol::block_on(rx).unwrap().result.expect("PDF opens");
+        // Labels follow the /PageLabels Nums tree: the "Cover" prefix range
+        // extends through page 1 (until the next range starts), then roman
+        // numerals from page 2.
+        assert_eq!(
+            opened.page_labels,
+            vec![
+                "Cover".to_owned(),
+                "Cover".to_owned(),
+                "i".to_owned(),
+                "ii".to_owned()
+            ]
+        );
+        let labels = omni_core::pdf_reading::PageLabels::from_labels(opened.page_labels.clone());
+        assert!(labels.is_logical());
+        assert_eq!(labels.label_for(2), "i");
+
+        let active_gen = Arc::new(AtomicU64::new(1));
+        let (ttx, trx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExtractText {
+                doc_id: 9500,
+                page_index: 0,
+                expected_gen: 1,
+                active_gen,
+                reply: ttx,
+            })
+            .unwrap();
+        let ExtractedPage { info, .. } = smol::block_on(trx).unwrap().expect("page 0 extracts");
+        // Page boxes in PDF points for the metrics inspector.
+        assert_eq!(info.media_box, Some((0.0, 0.0, 612.0, 792.0)));
+        assert_eq!(info.crop_box, Some((18.0, 18.0, 594.0, 774.0)));
+
+        worker.tx.send(WorkerReq::Close { doc_id: 9500 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Two-page hand-built PDF whose first page carries four link annotations:
     /// an internal destination, an https URI action, a JavaScript action and a
     /// launch action. The last two must never surface as links.
@@ -4457,6 +4819,302 @@ mod tests {
             .unwrap();
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    // #437: deterministic layout-mode toggle parity without touching the
+    // pdfium worker, mirroring the link-dispatch test's seeding.
+    fn layout_parity_test_view(
+        cx: &mut gpui::TestAppContext,
+        tag: &str,
+    ) -> (std::path::PathBuf, gpui::WindowHandle<PdfView>) {
+        let dir = std::env::temp_dir().join(format!("omni-pdf-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("layoutui.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4 placeholder").unwrap();
+        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> = Arc::new(|_, _, _| {});
+        let open_url: Arc<dyn Fn(&str, &mut Window, &mut App)> = Arc::new(|_, _, _| {});
+        cx.update(|cx| gpui_component::init(cx));
+        let window = cx.add_window(|window, cx| {
+            PdfView::new(
+                pdf_path.clone(),
+                ZoomState::default(),
+                0,
+                open_url,
+                on_command,
+                window,
+                cx,
+            )
+        });
+        window
+            .update(cx, |this, _window, _cx| {
+                this.zoom.set_scale(1.0);
+                this.probed = true;
+                this.page_sizes = vec![(612.0, 792.0); 6];
+                this.viewport_bounds = Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: gpui::size(px(800.), px(600.)),
+                };
+            })
+            .unwrap();
+        (dir, window)
+    }
+
+    #[gpui::test]
+    fn layout_mode_toggles_drive_columns_and_are_inert_when_unchanged(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::viewer_commands::PdfCommand;
+        use omni_core::pdf_reading::PdfLayoutMode;
+        let (dir, window) = layout_parity_test_view(cx, "layout-parity-a");
+        window
+            .update(cx, |this, window, cx| {
+                // Default is Continuous Scroll with one page per row.
+                assert_eq!(this.layout, PdfLayoutMode::Continuous);
+                assert_eq!(this.columns(), 1);
+
+                // Palette/shortcut/context-menu route: explicit SetLayout.
+                this.apply_pdf_command(PdfCommand::SetLayout(PdfLayoutMode::TwoPages), window, cx);
+                assert_eq!(this.layout, PdfLayoutMode::TwoPages);
+                assert_eq!(this.columns(), 2);
+
+                // Contact Sheet is a four-across overview grid.
+                this.apply_pdf_command(
+                    PdfCommand::SetLayout(PdfLayoutMode::ContactSheet),
+                    window,
+                    cx,
+                );
+                assert_eq!(this.layout, PdfLayoutMode::ContactSheet);
+                assert_eq!(this.columns(), 4);
+
+                // Single Page is non-continuous: still one slot per row.
+                this.apply_pdf_command(
+                    PdfCommand::SetLayout(PdfLayoutMode::SinglePage),
+                    window,
+                    cx,
+                );
+                assert_eq!(this.layout, PdfLayoutMode::SinglePage);
+                assert_eq!(this.columns(), 1);
+
+                // Same-mode switches are inert (no raster churn).
+                let generation = this.raster_generation;
+                this.apply_pdf_command(
+                    PdfCommand::SetLayout(PdfLayoutMode::SinglePage),
+                    window,
+                    cx,
+                );
+                assert_eq!(this.raster_generation, generation);
+
+                // The legacy two-page toggle flips Two Pages ↔ Continuous.
+                this.apply_pdf_command(PdfCommand::SetLayout(PdfLayoutMode::TwoPages), window, cx);
+                this.apply_pdf_command(PdfCommand::ToggleTwoPage, window, cx);
+                assert_eq!(this.layout, PdfLayoutMode::Continuous);
+                this.apply_pdf_command(PdfCommand::ToggleTwoPage, window, cx);
+                assert_eq!(this.layout, PdfLayoutMode::TwoPages);
+            })
+            .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn dark_appearance_toggle_is_live_and_never_touches_cached_files(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::viewer_commands::PdfCommand;
+        let (dir, window) = layout_parity_test_view(cx, "layout-parity-b");
+        window
+            .update(cx, |this, window, cx| {
+                // A stale pre-toggle bitmap must not survive the switch.
+                this.page_cache
+                    .insert((0, 1000), 10, 10, Arc::new(empty_render_image()));
+
+                let generation_before = this.raster_generation;
+                this.apply_pdf_command(PdfCommand::ToggleDarkAppearance, window, cx);
+                assert!(this.dark_appearance, "toggle turns dark appearance on");
+                assert_eq!(
+                    this.raster_generation,
+                    generation_before + 1,
+                    "toggle bumps the raster generation so pages re-render"
+                );
+                assert!(
+                    !this.page_cache.contains((0, 1000)),
+                    "untransformed bitmaps are dropped, not reinterpreted"
+                );
+
+                // Toggling twice is inert on state but re-rasters once more.
+                this.apply_pdf_command(PdfCommand::ToggleDarkAppearance, window, cx);
+                assert!(!this.dark_appearance);
+            })
+            .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn personal_bookmarks_toggle_rail_and_metrics_units_change_inspector_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::viewer_commands::PdfCommand;
+        let (dir, window) = layout_parity_test_view(cx, "layout-parity-c");
+        window
+            .update(cx, |this, window, cx| {
+                this.page_sizes = vec![(612.0, 792.0); 2];
+
+                // Personal bookmarks add, show in their own rail, and remove
+                // — independent of the read-only TOC outline.
+                assert!(this.bookmarks.pages().is_empty());
+                this.apply_pdf_command(PdfCommand::ToggleBookmark, window, cx);
+                assert_eq!(this.bookmarks.pages(), &[0]);
+                this.apply_pdf_command(PdfCommand::ToggleBookmarksRail, window, cx);
+                assert_eq!(this.rail, Some(Rail::Marks));
+                this.apply_pdf_command(PdfCommand::ToggleBookmark, window, cx);
+                assert!(
+                    this.bookmarks.pages().is_empty(),
+                    "second toggle on the page removes the bookmark"
+                );
+
+                // TOC outline stays untouched by personal bookmarks.
+                assert!(this.info.bookmarks.is_empty());
+
+                // Metrics Inspector: page boxes and unit cycling.
+                this.page_info.insert(
+                    (0, 0),
+                    256,
+                    1,
+                    PageInfo {
+                        media_box: Some((0.0, 0.0, 612.0, 792.0)),
+                        crop_box: Some((18.0, 18.0, 594.0, 774.0)),
+                        ..PageInfo::default()
+                    },
+                );
+                let find = |rows: &Vec<(String, String)>, key: &str| {
+                    rows.iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| panic!("missing {key} row"))
+                };
+                let rows = this.metadata();
+                assert_eq!(find(&rows, "Media Box"), "612 × 792 pt");
+                assert_eq!(find(&rows, "Crop Box"), "18 × 18 → 594 × 774 pt");
+
+                this.apply_pdf_command(PdfCommand::CycleMetricsUnit, window, cx);
+                let rows = this.metadata();
+                assert_eq!(find(&rows, "Media Box"), "8.50 × 11.00 in");
+                assert_eq!(find(&rows, "Crop Box"), "0.25 × 0.25 → 8.25 × 10.75 in");
+
+                this.apply_pdf_command(PdfCommand::CycleMetricsUnit, window, cx);
+                let rows = this.metadata();
+                assert_eq!(find(&rows, "Media Box"), "21.59 × 27.94 cm");
+
+                // Cycling a third time returns to points.
+                this.apply_pdf_command(PdfCommand::CycleMetricsUnit, window, cx);
+                let rows = this.metadata();
+                assert_eq!(find(&rows, "Media Box"), "612 × 792 pt");
+
+                // Active-selection measurements: drag a selection over the
+                // middle of page 0 and the Inspector reports its bounds.
+                fn grid_layout() -> omni_core::pdf_selection::PageTextLayout {
+                    let mut layout = omni_core::pdf_selection::PageTextLayout::default();
+                    for (line_no, line) in ["aaaa", "bbbb", "cccc"].iter().enumerate() {
+                        for (i, ch) in line.chars().enumerate() {
+                            let index = layout.text.len();
+                            layout.text.push(ch);
+                            layout.chars.push(omni_core::pdf_selection::CharBox {
+                                index,
+                                rect: omni_core::pdf_selection::SelectionRect::new(
+                                    i as f32 * 0.1,
+                                    line_no as f32 * 0.1,
+                                    0.1,
+                                    0.05,
+                                ),
+                                line: line_no,
+                            });
+                        }
+                    }
+                    layout
+                }
+                let layout = grid_layout();
+                this.text_cache
+                    .insert((0, 0), (layout.text.len() as u32).max(1), 1, layout);
+                // Page 0 at scale 1 in the 800×600 viewport: card origin
+                // (94, 8), so page-relative (0.2, 0.02) is screen (216, 24).
+                this.selection_press(point(px(216.), px(24.)), false);
+                // Drag to page-relative (0.35, 0.12) → screen (308, 103).
+                this.selection_drag_to(point(px(308.), px(103.)), true);
+                let rows = this.metadata();
+                let selection_row = find(&rows, "Selection");
+                assert!(
+                    selection_row.contains("at ") && selection_row.contains("pt"),
+                    "selection row carries point measurements: {selection_row}"
+                );
+                this.apply_pdf_command(PdfCommand::CycleMetricsUnit, window, cx);
+                let rows = this.metadata();
+                let selection_row = find(&rows, "Selection");
+                assert!(
+                    selection_row.contains("in"),
+                    "selection row follows the metrics unit: {selection_row}"
+                );
+                // Clearing the selection drops the row entirely.
+                this.clear_selection();
+                assert!(
+                    !this.metadata().iter().any(|(k, _)| k == "Selection"),
+                    "cleared selection drops the metrics row"
+                );
+            })
+            .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn logical_labels_drive_hud_footer_and_jump_input(cx: &mut gpui::TestAppContext) {
+        let (dir, window) = layout_parity_test_view(cx, "layout-parity-d");
+        window
+            .update(cx, |this, window, cx| {
+                this.page_sizes = vec![(612.0, 792.0); 5];
+                this.page_labels = omni_core::pdf_reading::PageLabels::from_labels(vec![
+                    "Cover".into(),
+                    "i".into(),
+                    "ii".into(),
+                    "1".into(),
+                    "2".into(),
+                ]);
+
+                // HUD indicator shows labels; footer_page carries the same.
+                assert_eq!(page_indicator(&this.page_labels, 0, 5), "Cover of 5");
+                assert_eq!(this.footer_page().as_deref(), Some("Cover"));
+                this.current_page = 1;
+                assert_eq!(this.footer_page().as_deref(), Some("i"));
+
+                // Go to Page accepts labels through the HUD edit path.
+                this.page_editing = true;
+                this.page_input.update(cx, |input, cx| {
+                    input.set_value("ii", window, cx);
+                });
+                this.commit_page_edit(window, cx);
+                assert_eq!(this.current_page, 2, "label `ii` jumps to page 3");
+                assert!(!this.page_editing);
+
+                // Decimal input keeps its old clamping behavior.
+                this.page_editing = true;
+                this.page_input.update(cx, |input, cx| {
+                    input.set_value("9999", window, cx);
+                });
+                this.commit_page_edit(window, cx);
+                assert_eq!(this.current_page, 4);
+
+                // Command-driven navigation stays label-agnostic.
+                this.apply_pdf_command(
+                    crate::viewer_commands::PdfCommand::PreviousPage,
+                    window,
+                    cx,
+                );
+                assert_eq!(this.current_page, 3);
+            })
+            .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// One-pixel placeholder bitmap for cache-seeding assertions.
+    fn empty_render_image() -> RenderImage {
+        RenderImage::new([Frame::new(RgbaImage::new(1, 1))])
     }
 
     #[::core::prelude::v1::test]
@@ -4768,7 +5426,7 @@ mod tests {
                     origin: point(px(0.), px(0.)),
                     size: gpui::size(px(800.), px(600.)),
                 };
-                this.two_page = true;
+                this.layout = omni_core::pdf_reading::PdfLayoutMode::TwoPages;
                 assert_eq!(this.columns(), 2);
                 assert_eq!(
                     this.pdf_page_point(point(px(700.), px(60.)), false)
@@ -4782,7 +5440,7 @@ mod tests {
                         .0,
                     0
                 );
-                this.two_page = false;
+                this.layout = omni_core::pdf_reading::PdfLayoutMode::Continuous;
                 let layout = text_layout_of(&["abc", "def"]);
                 this.text_cache
                     .insert((0, 0), (layout.text.len() as u32).max(1), 1, layout);

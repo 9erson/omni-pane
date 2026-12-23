@@ -1,10 +1,20 @@
 # Reading and exporting PDFs
 
-Open the PDF context menu or the command palette to toggle thumbnails, bookmarks, two-page reading, or the current page’s annotations and forms. Bookmarks navigate to pages in the same document. The annotations panel lists comments and form field names for inspection. Use Open in Preview for editing or filling a form.
+Open the PDF context menu or the command palette to toggle thumbnails, bookmarks, reading layouts, or the current page’s annotations and forms. Bookmarks navigate to pages in the same document. The annotations panel lists comments and form field names for inspection. Use Open in Preview for editing or filling a form.
+
+Four reading layouts (#437) switch live from the palette, shortcuts (⌥⌘1–4), or the context menu: **Continuous Scroll** stacks every page in one track, **Single Page** turns one page at a time (wheel and trackpad scrolling page through the document instead of scrolling between pages), **Two Pages** pairs consecutive pages starting with pages 1 and 2, and **Contact Sheet** shows a four-across overview grid. Click either page of a spread to make it current. Page jumps, search results, selection, and the single-page PNG command still address individual pages.
+
+**Use Dark Appearance for PDF** (⌥⌘D) renders bright pages comfortably in dark themes by inverting each rastered page at display time. It is a live, non-destructive transform — the file on disk is never modified, and toggling off restores the original colors.
+
+Documents that define logical page labels (a `/PageLabels` tree, such as roman-numeral front matter) show those labels in the HUD page indicator, the footer, thumbnails, the Table of Contents, and Go to Page, which accepts labels (`iv`) as well as plain numbers. Documents without labels keep plain 1-based numbering everywhere.
+
+Personal **Bookmarks** (⌘B adds or removes one on the current page; ⌥⌘B opens their rail) are your own page marks, listed separately from the document's read-only Table of Contents outline. Both rails jump to pages and feed Go Back / Go Forward.
+
+**PDF Metrics** in the Inspector shows the Media Box, Crop Box, and the active selection's coordinates and size. A palette command cycles the unit between points, inches, and centimeters (⌥⌘M); every value carries its unit.
 
 PDF-compatible **Adobe Illustrator** files (`.ai` with an embedded PDF stream) open here with the full viewer — search, zoom and text selection included. Illustrator files saved without a PDF stream stay out of the viewer and open as a read-only notice in the paged viewer instead. Apple **Localized PDF bundles** (`.lpdf`) resolve the localized PDF matching the system locale (falling back to English, then the first PDF inside the bundle) and open read-only here; the bundle's other locales stay untouched on disk.
 
-Two-page reading pairs consecutive pages starting with pages 1 and 2. Click either page to make it current. Page jumps, search results, selection, and the single-page PNG command still address individual pages. The Inspector shows dimensions, rotation, text coverage, fonts, and annotation and form counts for the current page as it loads. It also shows the PDF version, access state, producer, creator, and document dates when available. The viewer examines the first 2,048 bookmarks and lists up to 256 annotations and 16 fonts per page.
+The Inspector also shows dimensions, rotation, text coverage, fonts, and annotation and form counts for the current page as it loads. It also shows the PDF version, access state, producer, creator, and document dates when available. The viewer examines the first 2,048 bookmarks and lists up to 256 annotations and 16 fonts per page.
 
 For a locked PDF, enter the password in the masked field. An explicit unlock reads up to 128 MiB and lasts only until the document reloads or closes. Protected documents are view only. Copy, export, and OCR are unavailable even after unlocking.
 
