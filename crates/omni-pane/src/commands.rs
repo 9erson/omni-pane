@@ -22,6 +22,7 @@ use serde::Deserialize;
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, command_applies, label_context, palette_iter, palette_label,
 };
+use crate::viewer_commands::{AudioCommand, ViewerCommand};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub(super) enum Command {
@@ -586,6 +587,39 @@ impl Workspace {
     ) {
         self.run_with_targets(action.command, Some(action.targets.clone()), w, cx);
     }
+    /// #371: map a standard Edit verb onto the focused audio viewer's edit
+    /// buffer. Some audio command when the active tab is an `AudioView` in
+    /// Edit mode and focus does not live elsewhere — an inline tag input or
+    /// any other surface keeps its standard text-editing dispatch
+    /// (⌘Z/⌘⇧Z/⌘X/⌘C/⌘V/⌘A); otherwise `None`.
+    fn audio_edit_verb(&self, cmd: Command, w: &Window, cx: &App) -> Option<AudioCommand> {
+        let view = match self.views.get(&self.state.current()) {
+            Some(crate::tab_view::TabView::Audio(audio)) => audio,
+            _ => return None,
+        };
+        let audio = view.read(cx);
+        if !audio.is_editing() {
+            return None;
+        }
+        // The audio-viewer && !Input isolation: route only when the audio
+        // surface owns focus or nothing does; a focused tag input (or any
+        // other focused element) falls through to the ordinary editor verbs.
+        if let Some(focused) = w.focused(cx)
+            && focused != gpui::Focusable::focus_handle(audio, cx)
+        {
+            return None;
+        }
+        match cmd {
+            Command::Undo => Some(AudioCommand::Undo),
+            Command::Redo => Some(AudioCommand::Redo),
+            Command::Cut => Some(AudioCommand::Cut),
+            Command::Copy => Some(AudioCommand::Copy),
+            Command::Paste => Some(AudioCommand::Paste),
+            Command::SelectAll => Some(AudioCommand::SelectAll),
+            _ => None,
+        }
+    }
+
     pub(super) fn run(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
         self.run_with_targets(cmd, None, w, cx)
     }
@@ -975,15 +1009,39 @@ impl Workspace {
                 self.close_many(targets, w, cx);
             }
             Command::Save => self.save(self.state.current(), false, false, w, cx),
-            // OS-integrated Edit verbs: forward to the focused element so the
-            // standard editor edit actions handle them exactly as their
-            // keyboard shortcuts do (no-op when nothing editable is focused).
-            Command::Undo => w.dispatch_action(Box::new(gpui_component::input::Undo), cx),
-            Command::Redo => w.dispatch_action(Box::new(gpui_component::input::Redo), cx),
-            Command::Cut => w.dispatch_action(Box::new(gpui_component::input::Cut), cx),
-            Command::Copy => w.dispatch_action(Box::new(gpui_component::input::Copy), cx),
-            Command::Paste => w.dispatch_action(Box::new(gpui_component::input::Paste), cx),
-            Command::SelectAll => w.dispatch_action(Box::new(gpui_component::input::SelectAll), cx),
+            // OS-integrated Edit verbs: with an audio tab in Edit mode focused
+            // (outside inline tag inputs), they act on the audio edit buffer
+            // through the unified AudioCommand registry (#371); otherwise they
+            // forward to the focused element so the standard editor edit
+            // actions handle them exactly as their keyboard shortcuts do
+            // (no-op when nothing editable is focused).
+            Command::Undo
+            | Command::Redo
+            | Command::Cut
+            | Command::Copy
+            | Command::Paste
+            | Command::SelectAll => {
+                if let Some(audio_cmd) = self.audio_edit_verb(cmd, w, cx) {
+                    self.run(Command::Viewer(ViewerCommand::Audio(audio_cmd)), w, cx);
+                } else {
+                    match cmd {
+                        Command::Undo => {
+                            w.dispatch_action(Box::new(gpui_component::input::Undo), cx)
+                        }
+                        Command::Redo => {
+                            w.dispatch_action(Box::new(gpui_component::input::Redo), cx)
+                        }
+                        Command::Cut => w.dispatch_action(Box::new(gpui_component::input::Cut), cx),
+                        Command::Copy => {
+                            w.dispatch_action(Box::new(gpui_component::input::Copy), cx)
+                        }
+                        Command::Paste => {
+                            w.dispatch_action(Box::new(gpui_component::input::Paste), cx)
+                        }
+                        _ => w.dispatch_action(Box::new(gpui_component::input::SelectAll), cx),
+                    }
+                }
+            }
             Command::Pin => {
                 self.state.toggle_pin(self.state.current());
                 self.sort_pins();

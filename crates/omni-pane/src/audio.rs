@@ -854,20 +854,6 @@ fn open_decoder(path: PathBuf) -> Result<Decoder<std::io::BufReader<std::fs::Fil
     Decoder::try_from(file).map_err(format_decoder_error)
 }
 
-#[derive(Clone, Copy)]
-enum EditAction {
-    Cut,
-    Copy,
-    Paste,
-    Trim,
-    Normalize,
-    FadeIn,
-    FadeOut,
-    Undo,
-    Redo,
-    SelectAll,
-}
-
 pub struct AudioView {
     path: PathBuf,
     format: String,
@@ -1468,6 +1454,10 @@ impl AudioView {
                 cx.notify();
             }
 
+            Cut | Copy | Paste | Trim | Normalize | FadeIn | FadeOut | Undo | Redo | SelectAll => {
+                self.edit_verb(cmd, cx);
+            }
+
             AudioCommand::PlayPause => self.toggle_play(window, cx),
             AudioCommand::SeekBackward => {
                 self.seek_to_ms(
@@ -1492,6 +1482,80 @@ impl AudioView {
             }
             AudioCommand::ToggleEdit => self.toggle_edit(window, cx),
         }
+    }
+
+    /// Edit-buffer verb body for the `AudioCommand` edit variants (#371).
+    /// Every source — Edit toolbar buttons, palette, shortcuts, Inspector and
+    /// context menus — lands here through `apply_audio_command`, so the
+    /// saving gate, fixed-timeline gating, status readout and #369 analysis
+    /// sync behave identically everywhere.
+    fn edit_verb(&mut self, cmd: AudioCommand, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let (label, fade_in) = match cmd {
+            AudioCommand::Cut => ("Cut", None),
+            AudioCommand::Copy => ("Copy", None),
+            AudioCommand::Paste => ("Paste", None),
+            AudioCommand::Trim => ("Trim", None),
+            AudioCommand::Normalize => ("Normalize", None),
+            AudioCommand::FadeIn => ("Fade In", Some(true)),
+            AudioCommand::FadeOut => ("Fade Out", Some(false)),
+            AudioCommand::Undo => ("Undo", None),
+            AudioCommand::Redo => ("Redo", None),
+            AudioCommand::SelectAll => ("Select All", None),
+            _ => return,
+        };
+        let fixed = self
+            .edit_buffer
+            .as_ref()
+            .is_some_and(AudioBuffer::fixed_timeline);
+        if fixed
+            && matches!(
+                cmd,
+                AudioCommand::Cut | AudioCommand::Trim | AudioCommand::Paste
+            )
+        {
+            self.edit_status = Some(format!(
+                "{label} unavailable · length locked (extra chunks or cues)"
+            ));
+            cx.notify();
+            return;
+        }
+        let (a, b) = self.edit_frame_range();
+        let timeline = self.timeline_ms();
+        let Some(buf) = self.edit_buffer.as_mut() else {
+            return;
+        };
+        let done = match cmd {
+            AudioCommand::Cut => buf.cut(a, b),
+            AudioCommand::Copy => buf.copy(a, b),
+            AudioCommand::Paste => buf.paste(a),
+            AudioCommand::Trim => buf.trim(a, b),
+            AudioCommand::Normalize => buf.normalize(a, b),
+            AudioCommand::FadeIn | AudioCommand::FadeOut => buf.fade(a, b, fade_in.unwrap()),
+            AudioCommand::Undo => buf.undo(),
+            AudioCommand::Redo => buf.redo(),
+            AudioCommand::SelectAll => {
+                self.selection.select_all(timeline);
+                true
+            }
+            _ => false,
+        };
+        if done && cmd == AudioCommand::Trim {
+            self.selection.select_all(buf.duration_ms());
+        }
+        // #369: every revision bump recomputes the waveform, spectrogram and
+        // meters; Copy and SelectAll leave the buffer untouched.
+        if done && !matches!(cmd, AudioCommand::Copy | AudioCommand::SelectAll) {
+            self.sync_edit(cx);
+        }
+        self.edit_status = Some(if done {
+            label.to_owned()
+        } else {
+            format!("{label} unavailable for this selection")
+        });
+        cx.notify();
     }
 
     fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1692,6 +1756,24 @@ impl AudioView {
         self.editing
     }
 
+    #[cfg(test)]
+    pub(crate) fn edit_buffer_dirty(&self) -> bool {
+        self.edit_buffer.as_ref().is_some_and(AudioBuffer::is_dirty)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_status_text(&self) -> Option<String> {
+        self.edit_status.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tag_input_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        self.tag_fields
+            .as_ref()
+            .and_then(|fields| fields.first())
+            .map(|field| field.read(cx).focus_handle(cx))
+    }
+
     fn edit_frame_range(&self) -> (usize, usize) {
         let Some(buf) = self.edit_buffer.as_ref() else {
             return (0, 0);
@@ -1856,11 +1938,14 @@ impl AudioView {
     }
 
     fn render_edit_mode(&self, cx: &mut Context<Self>) -> AnyElement {
-        use EditAction::*;
+        use AudioCommand::*;
         let fixed = self
             .edit_buffer
             .as_ref()
             .is_some_and(AudioBuffer::fixed_timeline);
+        // #371: the toolbar rows are the registry's Edit verbs — buttons,
+        // palette, shortcuts, Inspector and context menus dispatch one
+        // `AudioCommand` truth.
         let buttons = [
             ("audio-cut", "Cut", Cut),
             ("audio-copy", "Copy", Copy),
@@ -1881,50 +1966,8 @@ impl AudioView {
             .children(
                 buttons
                     .into_iter()
-                    .filter(move |(_, _, action)| !fixed || !matches!(action, Cut | Trim | Paste))
-                    .map(|(id, label, action)| {
-                        Button::new(id).small().label(label).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if this.saving {
-                                    return;
-                                }
-                                let (a, b) = this.edit_frame_range();
-                                let timeline = this.timeline_ms();
-                                let Some(buf) = this.edit_buffer.as_mut() else {
-                                    return;
-                                };
-                                let done = match action {
-                                    Cut => buf.cut(a, b),
-                                    Copy => buf.copy(a, b),
-                                    Paste => buf.paste(a),
-                                    Trim => buf.trim(a, b),
-                                    Normalize => buf.normalize(a, b),
-                                    FadeIn => buf.fade(a, b, true),
-                                    FadeOut => buf.fade(a, b, false),
-                                    Undo => buf.undo(),
-                                    Redo => buf.redo(),
-                                    SelectAll => {
-                                        this.selection.select_all(timeline);
-                                        true
-                                    }
-                                };
-                                if done && matches!(action, Trim) {
-                                    this.selection.select_all(buf.duration_ms());
-                                }
-                                // #369: every revision bump recomputes the
-                                // waveform, spectrogram and meters.
-                                if done && !matches!(action, Copy | SelectAll) {
-                                    this.sync_edit(cx);
-                                }
-                                this.edit_status = Some(if done {
-                                    label.to_owned()
-                                } else {
-                                    format!("{label} unavailable for this selection")
-                                });
-                                cx.notify();
-                            },
-                        ))
-                    }),
+                    .filter(move |(_, _, cmd)| !fixed || !matches!(cmd, Cut | Trim | Paste))
+                    .map(|(id, label, cmd)| self.command_button(id, label, cmd)),
             )
             .child(self.command_button(
                 "audio-clip",

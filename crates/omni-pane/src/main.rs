@@ -1,4 +1,7 @@
 mod audio;
+#[cfg(test)]
+#[cfg(test)]
+mod audio_dispatch_test;
 mod browser;
 mod command_registry;
 mod commands;
@@ -90,7 +93,6 @@ mod tooltip;
 mod ui;
 mod viewer;
 mod viewer_commands;
-#[cfg(test)]
 mod viewer_commands_test;
 #[cfg(test)]
 mod viewer_focus_test;
