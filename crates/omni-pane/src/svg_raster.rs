@@ -52,6 +52,37 @@ pub(crate) struct SvgRaster {
 /// Rasterize normalized SVG source into a GPUI render image. Pure with respect
 /// to the filesystem: normalization and namespace injection are in-memory only.
 pub(crate) fn rasterize_svg(text: &str) -> Result<SvgRaster, String> {
+    let prepared = prepare_source(text)?;
+    let options = svg_usvg_options();
+    let tree = usvg::Tree::from_str(&prepared, &options)
+        .map_err(|err| format!("Unable to parse SVG: {err}"))?;
+    let size = tree.size();
+    let logical = clamp_svg_logical_size(size.width() as f64, size.height() as f64);
+    let (target, capped) = plan_svg_raster_target(logical, SVG_RASTER_SCALE);
+    render_tree(tree, size, logical, target, capped)
+}
+
+/// Rasterize an SVG at an explicit zoom/viewport-planned target (#378). The
+/// target must come from [`omni_core::viewer::plan_svg_zoom_raster_target`],
+/// which already preserves aspect ratio and bounds every axis to
+/// `1..=SVG_RASTER_MAX_PX`. `capped` is the planner's downsampling verdict and
+/// is carried through so the viewer only reports `Downsampled` when the limit
+/// actually applied.
+pub(crate) fn rasterize_svg_for_target(
+    text: &str,
+    target: (u32, u32),
+    capped: bool,
+) -> Result<SvgRaster, String> {
+    let prepared = prepare_source(text)?;
+    let options = svg_usvg_options();
+    let tree = usvg::Tree::from_str(&prepared, &options)
+        .map_err(|err| format!("Unable to parse SVG: {err}"))?;
+    let size = tree.size();
+    let logical = clamp_svg_logical_size(size.width() as f64, size.height() as f64);
+    render_tree(tree, size, logical, target, capped)
+}
+
+fn prepare_source(text: &str) -> Result<String, String> {
     let prepared: omni_core::viewer::PreparedSvg =
         prepare_svg_for_render(text).map_err(|err: SvgXmlError| {
             format!(
@@ -59,12 +90,16 @@ pub(crate) fn rasterize_svg(text: &str) -> Result<SvgRaster, String> {
                 err.line, err.col, err.message
             )
         })?;
-    let options = svg_usvg_options();
-    let tree = usvg::Tree::from_str(&prepared.text, &options)
-        .map_err(|err| format!("Unable to parse SVG: {err}"))?;
-    let size = tree.size();
-    let logical = clamp_svg_logical_size(size.width() as f64, size.height() as f64);
-    let (target, capped) = plan_svg_raster_target(logical, SVG_RASTER_SCALE);
+    Ok(prepared.text)
+}
+
+fn render_tree(
+    tree: usvg::Tree,
+    size: usvg::Size,
+    logical: (u32, u32),
+    target: (u32, u32),
+    capped: bool,
+) -> Result<SvgRaster, String> {
     let mut pixmap = tiny_skia::Pixmap::new(target.0, target.1)
         .ok_or_else(|| "Invalid SVG raster target".to_string())?;
     let scale = if size.width() > 0.0 && size.height() > 0.0 {
@@ -133,6 +168,23 @@ mod tests {
         assert_eq!(raster.logical, (16, 16));
         assert_eq!(raster.target, (32, 32));
         assert!(!raster.capped);
+    }
+
+    #[::core::prelude::v1::test]
+    fn rasterizes_svg_for_target_at_the_requested_size() {
+        let source = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><rect width=\"5\" height=\"5\" fill=\"green\"/></svg>";
+        let raster = rasterize_svg_for_target(&source, (40, 80), false)
+            .expect("explicit target must render");
+        assert_eq!(raster.target, (40, 80));
+        assert!(!raster.capped);
+        // Aspect is letterboxed by the shared min-ratio scale, not stretched.
+        let bytes = raster.image.as_bytes(0).expect("frame");
+        assert!(bytes.chunks_exact(4).any(|p| p[3] != 0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn rasterize_svg_for_target_still_rejects_malformed_source() {
+        assert!(rasterize_svg_for_target("<svg>\n  <rect\n</svg>", (32, 32), false).is_err());
     }
 
     #[::core::prelude::v1::test]

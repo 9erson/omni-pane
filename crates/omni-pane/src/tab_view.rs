@@ -21,6 +21,12 @@ pub(super) enum InspectorPreview {
         path: PathBuf,
         subtitle: String,
     },
+    /// An already-decoded `Arc<RenderImage>` handed through by the viewer so
+    /// the Inspector never re-invokes GPUI's image loader (SVG tabs, #378).
+    RenderImage {
+        image: Arc<gpui::RenderImage>,
+        subtitle: String,
+    },
     Card {
         icon: IconName,
         badge: String,
@@ -668,6 +674,12 @@ impl TabView {
         path: Option<&std::path::Path>,
         cx: &App,
     ) -> InspectorPreview {
+        // Image tabs own the safe-vs-unguarded preview decision: a loaded SVG
+        // passes its rasterized image through, anything else falls back to the
+        // path thumbnail or a Card (#378).
+        if let Self::Image(view) = self {
+            return view.read(cx).inspector_preview(path);
+        }
         InspectorPreview::from_summary(path, &self.summary(path, cx))
     }
 
@@ -1087,7 +1099,9 @@ mod tests {
                 assert_eq!(badge, "PDF");
                 assert_eq!(subtitle, "12 · Annual Report");
             }
-            InspectorPreview::Image { .. } => panic!("expected card preview"),
+            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+                panic!("expected card preview")
+            }
         }
 
         let empty_doc = omni_core::tab_footer::TabSummary::Doc {
@@ -1104,7 +1118,9 @@ mod tests {
                 assert_eq!(badge, "DOCX");
                 assert_eq!(subtitle, "");
             }
-            InspectorPreview::Image { .. } => panic!("expected card preview"),
+            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+                panic!("expected card preview")
+            }
         }
 
         let directory = omni_core::tab_footer::TabSummary::Directory {
@@ -1123,7 +1139,9 @@ mod tests {
                 assert_eq!(badge, "Directory");
                 assert_eq!(subtitle, "project");
             }
-            InspectorPreview::Image { .. } => panic!("expected card preview"),
+            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+                panic!("expected card preview")
+            }
         }
 
         let video = omni_core::tab_footer::TabSummary::LargeFile {
@@ -1137,7 +1155,9 @@ mod tests {
                 assert_eq!(badge, "Video");
                 assert!(subtitle.contains("MP4 · 1920×1080"));
             }
-            InspectorPreview::Image { .. } => panic!("expected card preview"),
+            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+                panic!("expected card preview")
+            }
         }
 
         let epub = omni_core::tab_footer::TabSummary::LargeFile {
@@ -1146,7 +1166,9 @@ mod tests {
         };
         match InspectorPreview::from_summary(None, &epub) {
             InspectorPreview::Card { badge, .. } => assert_eq!(badge, "EPUB"),
-            InspectorPreview::Image { .. } => panic!("expected card preview"),
+            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+                panic!("expected card preview")
+            }
         }
     }
 
@@ -1167,7 +1189,9 @@ mod tests {
             InspectorPreview::Image { subtitle, .. } => {
                 assert_eq!(subtitle, "320 × 240 px · 12 frames");
             }
-            InspectorPreview::Card { .. } => panic!("expected image preview for GIF"),
+            InspectorPreview::Card { .. } | InspectorPreview::RenderImage { .. } => {
+                panic!("expected image preview for GIF")
+            }
         }
 
         let heic = omni_core::tab_footer::TabSummary::Image {
@@ -1185,7 +1209,9 @@ mod tests {
                 assert_eq!(badge, "HEIC");
                 assert_eq!(subtitle, "4032 × 3024 px");
             }
-            InspectorPreview::Image { .. } => panic!("expected card preview for HEIC"),
+            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+                panic!("expected card preview for HEIC")
+            }
         }
     }
 }

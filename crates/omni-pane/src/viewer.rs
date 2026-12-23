@@ -1,5 +1,7 @@
 use super::{Command, name};
 
+use crate::tab_view::InspectorPreview;
+
 use crate::file_watch::Stamp;
 use exif::{In, Reader as ExifReader, Tag};
 use futures::FutureExt;
@@ -27,7 +29,7 @@ use omni_core::{
     },
     viewer::{
         AnimationMetadata, MAX_SVG_INSPECT_BYTES, SvgInfo, detect_image_format,
-        inspect_image_animation, inspect_svg,
+        inspect_image_animation, inspect_svg, plan_svg_zoom_raster_target,
     },
 };
 use std::{
@@ -722,6 +724,7 @@ pub struct ImageView {
     svg_preview_image: Option<Arc<RenderImage>>,
     svg_preview_stale: bool,
     svg_render_task: Option<Task<()>>,
+    svg_zoom_debounce: Option<Task<()>>,
     svg_status: Option<String>,
     svg_footer_notice: Option<String>,
     error: Option<String>,
@@ -768,6 +771,7 @@ impl ImageView {
             svg_preview_image: None,
             svg_preview_stale: false,
             svg_render_task: None,
+            svg_zoom_debounce: None,
             svg_status: None,
             svg_footer_notice: None,
             error: None,
@@ -850,6 +854,39 @@ impl ImageView {
         }
     }
 
+    /// Current SVG raster target (the planned 2x/zoom-scaled dimensions the
+    /// displayed `Arc<RenderImage>` was rasterized at); meaningful only for
+    /// loaded SVG tabs.
+    pub(super) fn svg_raster_target(&self) -> (u32, u32) {
+        self.downscale_target
+    }
+
+    /// Safe Inspector preview (#378): a loaded SVG tab hands its already
+    /// rasterized `Arc<RenderImage>` through so the Inspector never invokes
+    /// GPUI's unguarded image loader on SVG files. While loading or in an
+    /// error state (including after a reload into an invalid file) it falls
+    /// back to the standard `Card` preview.
+    pub fn inspector_preview(&self, path: Option<&Path>) -> InspectorPreview {
+        if self.format == "SVG" {
+            let subtitle = self
+                .dimensions
+                .map(|(w, h)| format!("{w} × {h} px"))
+                .unwrap_or_else(|| "SVG".into());
+            if self.probed
+                && self.error.is_none()
+                && let Some(image) = self.large_image.clone()
+            {
+                return InspectorPreview::RenderImage { image, subtitle };
+            }
+            return InspectorPreview::Card {
+                icon: gpui_component::IconName::Frame,
+                badge: "SVG".into(),
+                subtitle,
+            };
+        }
+        InspectorPreview::from_summary(path, &self.summary())
+    }
+
     pub fn metadata(&self) -> Vec<(String, String)> {
         let mut rows = vec![
             ("Name".into(), name(&self.path)),
@@ -924,21 +961,31 @@ impl ImageView {
         use crate::viewer_commands::ImageViewCommand;
         let (iw, ih, vw, vh) = self.image_and_view_size();
         let current = self.current_effective_scale();
+        let mut zoomed = false;
         match cmd {
             ImageViewCommand::ZoomIn => {
                 self.zoom.zoom_in(current);
                 self.zoom.clamp_pan(iw, ih, vw, vh);
+                zoomed = true;
             }
             ImageViewCommand::ZoomOut => {
                 self.zoom.zoom_out(current);
                 self.zoom.clamp_pan(iw, ih, vw, vh);
+                zoomed = true;
             }
             ImageViewCommand::ZoomBy(factor) => {
                 self.zoom.zoom_by_factor(current, factor);
                 self.zoom.clamp_pan(iw, ih, vw, vh);
+                zoomed = true;
             }
-            ImageViewCommand::ZoomFit => self.zoom.reset_fit(),
-            ImageViewCommand::ZoomActual => self.zoom.set_actual_size(),
+            ImageViewCommand::ZoomFit => {
+                self.zoom.reset_fit();
+                zoomed = true;
+            }
+            ImageViewCommand::ZoomActual => {
+                self.zoom.set_actual_size();
+                zoomed = true;
+            }
             ImageViewCommand::PanLeft => self.zoom.pan_by(PAN_STEP_PX, 0.0, iw, ih, vw, vh),
             ImageViewCommand::PanRight => self.zoom.pan_by(-PAN_STEP_PX, 0.0, iw, ih, vw, vh),
             ImageViewCommand::PanUp => self.zoom.pan_by(0.0, PAN_STEP_PX, iw, ih, vw, vh),
@@ -960,6 +1007,12 @@ impl ImageView {
             | ImageViewCommand::CropSquare
             | ImageViewCommand::StripMetadata
             | ImageViewCommand::Compress => {}
+        }
+        // Shortcuts/palette zoom changes replan the SVG raster in the
+        // background (debounced; the scheduler no-ops when the target barely
+        // moved or the tab is not a loaded SVG).
+        if zoomed {
+            self.schedule_svg_rescale(window, cx);
         }
         cx.notify();
     }
@@ -1127,6 +1180,7 @@ impl ImageView {
         self.dimensions = None;
         self.resize_debounce = None;
         self.svg_render_task = None;
+        self.svg_zoom_debounce = None;
         if !self.svg_split {
             self.svg_editor = None;
             self.svg_editor_sub = None;
@@ -1295,6 +1349,71 @@ impl ImageView {
         }));
     }
 
+    /// Debounced background SVG re-rasterization (#378): when an SVG tab's
+    /// effective zoom or viewport size changes meaningfully, replan the raster
+    /// target with the zoom/viewport planner and re-render off the main thread
+    /// with the shared safe rasterizer. Superseded textures are dropped, the
+    /// watch generation guard discards results across reloads or tab closes,
+    /// and the `Downsampled` notice reflects the new plan's capping verdict.
+    fn schedule_svg_rescale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.format != "SVG"
+            || !self.probed
+            || self.error.is_some()
+            || self.svg_split
+            || self.svg_text.is_none()
+            || self.dimensions.is_none()
+        {
+            return;
+        }
+        let (logical_w, logical_h) = self.dimensions.unwrap();
+        let zoom = self.current_effective_scale();
+        let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
+        let vh = px_f64(self.viewport_bounds.size.height).max(1.0);
+        let (target, capped) = plan_svg_zoom_raster_target((logical_w, logical_h), zoom, (vw, vh));
+        if target.0.abs_diff(self.downscale_target.0) <= 16
+            && target.1.abs_diff(self.downscale_target.1) <= 16
+        {
+            return;
+        }
+        let generation = self.shell.watch.generation();
+        let text = self.svg_text.clone().unwrap_or_default();
+        self.svg_zoom_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
+            // Executor timer (not a real-time `smol::Timer`) so tests can drive
+            // the debounce deterministically via the test dispatcher clock.
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::svg_raster::rasterize_svg_for_target(&text, target, capped)
+                    })
+                    .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if !this.shell.watch.fresh(generation) || this.format != "SVG" {
+                    if let Ok(raster) = result {
+                        cx.drop_image(raster.image, Some(window));
+                    }
+                    return;
+                }
+                match result {
+                    Ok(raster) => {
+                        this.downscale_target = raster.target;
+                        this.is_large = raster.capped;
+                        if let Some(old) = this.large_image.replace(raster.image) {
+                            cx.drop_image(old, Some(window));
+                        }
+                    }
+                    Err(reason) => {
+                        this.error = Some(reason);
+                    }
+                }
+                this.svg_zoom_debounce = None;
+                cx.notify();
+            });
+        }));
+    }
+
     fn sync_cache_result(&mut self, cx: &mut Context<Self>) {
         if !self.probed || self.is_large || self.is_native_decoded || self.error.is_some() {
             return;
@@ -1321,7 +1440,7 @@ impl ImageView {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.error.is_some() || self.dimensions.is_none() {
             return;
         }
@@ -1331,6 +1450,8 @@ impl ImageView {
             let cursor_y = px_f64(event.position.y - self.viewport_bounds.origin.y);
             self.zoom
                 .zoom_around(factor, cursor_x, cursor_y, iw, ih, vw, vh);
+            // Scroll-wheel / trackpad pinch zoom replans the SVG raster too.
+            self.schedule_svg_rescale(window, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1404,7 +1525,10 @@ impl Render for ImageView {
                         this.viewport_bounds = bounds;
                         if size_changed {
                             this.clamp_current_pan();
+                            // Pane resizes replan rasters for both flavors:
+                            // downsampled rasters and zoom-aware SVG targets.
                             this.schedule_large_rescale(window, cx);
+                            this.schedule_svg_rescale(window, cx);
                         }
                         cx.notify();
                     }

@@ -1182,6 +1182,42 @@ impl Render for Workspace {
                                     )
                                 })
                                 .into_any_element(),
+                            // Same thumbnail surface as the path variant, but
+                            // drawing an already-rasterized image (#378 SVGs).
+                            crate::tab_view::InspectorPreview::RenderImage { image, subtitle } => {
+                                div()
+                                    .mt_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(120.))
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(cx.theme().muted)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(gpui::StyledImage::object_fit(
+                                                gpui::img(image).w_full().h_full(),
+                                                gpui::ObjectFit::Contain,
+                                            )),
+                                    )
+                                    .when(!subtitle.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(subtitle),
+                                        )
+                                    })
+                                    .into_any_element()
+                            }
                             crate::tab_view::InspectorPreview::Card {
                                 icon,
                                 badge,

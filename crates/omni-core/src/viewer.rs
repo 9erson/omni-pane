@@ -726,6 +726,49 @@ pub fn clamp_svg_logical_size(width: f64, height: f64) -> (u32, u32) {
     (clamp(width), clamp(height))
 }
 
+/// Initial re-rasterization multiplier over the displayed size (2x Retina),
+/// shared by the zoom/viewport planner and the pane-side rasterizer.
+pub const SVG_RASTER_SCALE: f64 = 2.0;
+
+/// Pure zoom/viewport raster-target planner (#378): given an SVG's clamped
+/// logical size, the current effective zoom scale, and the viewport bounds,
+/// plan the raster dimensions. The scale factor `SVG_RASTER_SCALE * zoom`
+/// preserves aspect ratio for both axes (one shared factor, never per-axis),
+/// and is reduced proportionally when the largest axis would exceed
+/// [`SVG_RASTER_MAX_PX`] so Metal texture limits are never exceeded. A
+/// non-finite or non-positive `zoom` falls back to the shrink-to-fit scale for
+/// `viewport` (never upscaling past 100%). Returns the raster target and
+/// whether the limit actually downscaled the zoomed target.
+pub fn plan_svg_zoom_raster_target(
+    logical: (u32, u32),
+    zoom: f64,
+    viewport: (f64, f64),
+) -> ((u32, u32), bool) {
+    let fit = ZoomState::fit_scale(logical.0 as f64, logical.1 as f64, viewport.0, viewport.1);
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        fit
+    };
+    let scale = zoom * SVG_RASTER_SCALE;
+    let scaled_w = logical.0 as f64 * scale;
+    let scaled_h = logical.1 as f64 * scale;
+    let max_axis = scaled_w.max(scaled_h);
+    let capped = max_axis > SVG_RASTER_MAX_PX as f64;
+    let reduce = if capped {
+        SVG_RASTER_MAX_PX as f64 / max_axis
+    } else {
+        1.0
+    };
+    let clamp = |v: f64| -> u32 {
+        if !v.is_finite() || v < 1.0 {
+            return 1;
+        }
+        ((v * reduce).round() as i64).clamp(1, SVG_RASTER_MAX_PX as i64) as u32
+    };
+    ((clamp(scaled_w), clamp(scaled_h)), capped)
+}
+
 /// Pure bounded raster-target planner (#377): scale the clamped logical size by
 /// `scale` (2x Retina) and clamp each axis to `1..=[SVG_RASTER_MAX_PX]`.
 /// Returns the raster target and whether the limit actually capped an axis
@@ -3364,6 +3407,56 @@ mod tests {
         assert_eq!(target, (SVG_RASTER_MAX_PX, 6));
         assert!(capped, "capped axis reports downsampling");
         assert_eq!(plan_svg_raster_target((1, 1), 2.0).0, (2, 2));
+    }
+
+    #[test]
+    fn svg_zoom_planner_scales_by_zoom_and_preserves_aspect() {
+        // 12x12 at 100% zoom plans a 2x Retina target.
+        assert_eq!(
+            plan_svg_zoom_raster_target((12, 12), 1.0, (800., 600.)),
+            ((24, 24), false)
+        );
+        // 100x50 at 4x zoom: 800x400, aspect preserved exactly.
+        let (target, capped) = plan_svg_zoom_raster_target((100, 50), 4.0, (800., 600.));
+        assert_eq!(target, (800, 400));
+        assert!(!capped);
+        // Fractional targets round consistently on both axes.
+        let (target, _) = plan_svg_zoom_raster_target((10, 6), 1.3, (800., 600.));
+        assert_eq!(target, (26, 16));
+    }
+
+    #[test]
+    fn svg_zoom_planner_caps_aspect_preserved_within_8192() {
+        // 2000x1000 at 8x zoom would be 32000x16000; both axes shrink by the
+        // same factor so the aspect ratio survives the 8192 cap.
+        let (target, capped) = plan_svg_zoom_raster_target((2000, 1000), 8.0, (800., 600.));
+        assert!(capped);
+        assert_eq!(target.0, SVG_RASTER_MAX_PX);
+        let expected_h = (1000.0 * 8.0 * SVG_RASTER_SCALE * (8192.0 / 32000.0)).round() as u32;
+        assert_eq!(target.1, expected_h);
+        assert!(
+            (target.0 as f64 / target.1 as f64 - 2.0).abs() < 0.01,
+            "aspect ratio preserved: {target:?}"
+        );
+        // Nothing may exceed the Metal texture limit.
+        assert!(target.0 <= SVG_RASTER_MAX_PX && target.1 <= SVG_RASTER_MAX_PX);
+    }
+
+    #[test]
+    fn svg_zoom_planner_falls_back_to_fit_for_invalid_zoom() {
+        // Non-finite/non-positive zoom falls back to shrink-to-fit against the
+        // viewport: a 4000x2000 SVG in an 800x400 viewport fits at 0.2 -> 2x
+        // Retina target 1600x800.
+        for zoom in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            let (target, capped) = plan_svg_zoom_raster_target((4000, 2000), zoom, (800., 400.));
+            assert_eq!(target, (1600, 800), "zoom {zoom}");
+            assert!(!capped);
+        }
+        // Non-finite viewport degrades fit_scale to 1.0 (never upscale past
+        // 100%), so the target is the plain 2x Retina raster.
+        let (target, capped) = plan_svg_zoom_raster_target((16, 16), 0.0, (f64::NAN, 600.));
+        assert_eq!(target, (32, 32));
+        assert!(!capped);
     }
 
     #[test]
