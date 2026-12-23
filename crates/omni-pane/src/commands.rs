@@ -1746,8 +1746,11 @@ impl Workspace {
             .views
             .get(&self.state.current())
             .is_some_and(|v| v.is_large());
+        let md_toolbar = self.markdown_toolbar_state(self.state.current());
         let gate = |command: &Command| {
             (*command != Command::CloseReading || self.readings.contains_key(&self.state.current()))
+                && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
+                && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
                 && !(paged && crate::command_registry::requires_loaded_view(command))
                 && command_applies(
                     active,

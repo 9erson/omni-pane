@@ -1509,10 +1509,10 @@ impl Workspace {
             };
         let mut toolbar = build_tab_toolbar(kind, edit_mode, dirty);
         if kind == ToolbarViewKind::Markdown {
-            let (has_outline, outline_open, split, follow) = self.markdown_toolbar_state(tab);
+            let md_state = self.markdown_toolbar_state(tab);
             toolbar = toolbar
-                .markdown_mode(self.preview_only(tab) || !edit_mode, split)
-                .markdown_controls(has_outline, outline_open, split, follow);
+                .markdown_mode(self.preview_only(tab) || !edit_mode, md_state.split)
+                .markdown_controls(md_state);
         }
         (!toolbar.is_empty()).then_some(toolbar)
     }
@@ -1544,6 +1544,9 @@ impl Workspace {
             ToolbarIcon::Validate => Some(IconName::CircleCheck),
             ToolbarIcon::Tree => Some(IconName::Frame),
             ToolbarIcon::Outline => Some(IconName::BookOpen),
+            // Follow/Unlink renders label-only to stay visually quiet beside
+            // the Preview eye icon.
+            ToolbarIcon::Follow => None,
             _ => None,
         };
         let left: Vec<AnyElement> = toolbar

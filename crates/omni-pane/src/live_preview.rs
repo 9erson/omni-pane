@@ -227,22 +227,30 @@ impl Workspace {
             .is_some_and(|p| !p.json && p.mode == Mode::Split)
     }
 
-    /// `(has_outline, outline_open, split, follow)` for the contextual Markdown
-    /// toolbar. Only visible in Preview or Split mode.
-    pub(super) fn markdown_toolbar_state(&self, tab: Id) -> (bool, bool, bool, bool) {
+    /// State controlling the contextual Markdown toolbar's navigation controls.
+    /// Only populated in Preview or Split mode.
+    pub(super) fn markdown_toolbar_state(
+        &self,
+        tab: Id,
+    ) -> omni_core::tab_toolbar::MarkdownToolbarState {
         let Some(p) = self
             .previews
             .get(&tab)
             .filter(|p| !p.json && p.mode != Mode::Source)
         else {
-            return (false, false, false, false);
+            return omni_core::tab_toolbar::MarkdownToolbarState::default();
         };
         let has_outline = matches!(
             &p.model,
             Some(Model::Markdown(index, _))
                 if !(index.headings.is_empty() && index.tasks.is_empty())
         );
-        (has_outline, p.outline, p.mode == Mode::Split, p.follow)
+        omni_core::tab_toolbar::MarkdownToolbarState {
+            has_outline,
+            outline_open: p.outline,
+            split: p.mode == Mode::Split,
+            follow: p.follow,
+        }
     }
 
     pub(super) fn toggle_markdown_outline(&mut self, cx: &mut Context<Self>) {
