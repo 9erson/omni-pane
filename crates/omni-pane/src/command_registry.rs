@@ -19,6 +19,9 @@ pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
 pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
 pub(crate) const KEY_CTX_AUDIO: &str = "AudioViewer";
 pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
+/// EPUB reading surface (#383): attached by the reader surface embedded in
+/// the paged view when the pager classifies the file as an EPUB.
+pub(crate) const KEY_CTX_EPUB: &str = "EpubReader";
 pub(crate) const KEY_CTX_FIND_ROOTS: &str = "FindRoots";
 pub(crate) const KEY_CTX_FILES: &str = "Files";
 
@@ -60,6 +63,9 @@ pub(crate) enum CommandScope {
     /// Browser navigation verbs (#218): the active tab is a browser tab.
     Browser,
     Viewer(ViewerKind),
+    /// EPUB chapter navigation (#383): the active tab is a paged file tab
+    /// whose file is an EPUB the pager classifies.
+    EpubReader,
 }
 
 /// One declarative palette command entry.
@@ -947,6 +953,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::RunPythonScript,
         CommandScope::PythonEditor,
     ),
+    spec(
+        "Previous Chapter",
+        Command::PreviousChapter,
+        CommandScope::EpubReader,
+    ),
+    spec(
+        "Next Chapter",
+        Command::NextChapter,
+        CommandScope::EpubReader,
+    ),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
@@ -1212,6 +1228,13 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     // #309: Get Info (⌘I) mirrors ⌘D: Files && !Input so it never shadows
     // text-editor shortcuts.
     ("cmd-i", Command::GetInfo, KEY_CTX_FILES_NON_INPUT),
+    // EPUB reading surface (#383): prev/next chapter under the reader's own
+    // key context, so ←/→ and PageUp/PageDown never shadow the pager or
+    // editor — they only bind while an EPUB reading surface is focused.
+    ("left", Command::PreviousChapter, KEY_CTX_EPUB),
+    ("pageup", Command::PreviousChapter, KEY_CTX_EPUB),
+    ("right", Command::NextChapter, KEY_CTX_EPUB),
+    ("pagedown", Command::NextChapter, KEY_CTX_EPUB),
 ];
 
 pub(crate) fn requires_loaded_view(command: &Command) -> bool {
@@ -1264,6 +1287,7 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::Duplicate => Some(KEY_CTX_FILES),
         Command::GetInfo => Some(KEY_CTX_FILES),
         Command::BrowserNav(_) => Some(KEY_CTX_BROWSER),
+        Command::NextChapter | Command::PreviousChapter => Some(KEY_CTX_EPUB),
         _ => None,
     }
 }
@@ -1343,6 +1367,15 @@ pub(crate) fn scope_applies(
                 resource: Resource::Media { state, .. },
                 ..
             }) if state.kind() == kind
+        ),
+        // #383: the active tab is a paged file tab whose file the pager
+        // classifies as an EPUB — the dedicated reading surface's tab kind.
+        CommandScope::EpubReader => matches!(
+            tab.map(|t| &t.resource),
+            Some(Resource::File(path))
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"))
         ),
     }
 }

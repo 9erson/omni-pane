@@ -578,6 +578,14 @@ impl TabView {
         }
     }
 
+    /// The embedded paged view, for EPUB reading-surface dispatch (#383).
+    pub(super) fn as_large(&self) -> Option<&Entity<LargeFile>> {
+        match self {
+            Self::Large(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_large(&self) -> bool {
         match self {
             Self::Large(_) => true,

@@ -1,0 +1,248 @@
+//! Registry-routed chapter navigation tests for the EPUB reading surface
+//! (#383): Next/Previous Chapter live in the shared command registry, apply
+//! only to paged EPUB tabs, and dispatch through the workspace runner to
+//! the reading surface's per-tab chapter state with clamped transitions.
+
+use gpui::{AppContext, Entity, TestAppContext};
+use gpui_component::Root;
+use omni_core::{Resource, Session, Store};
+use std::path::PathBuf;
+
+use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_EPUB, palette_label};
+use crate::commands::Command;
+use crate::{Database, Preferences, Workspace};
+
+type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
+
+/// Write a minimal nav-backed two-chapter EPUB (same shape as the omni-core
+/// pager fixture, trimmed to what the reading surface needs).
+fn write_epub(path: &std::path::Path) {
+    use std::io::Write as _;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let mut zip = ZipWriter::new(std::fs::File::create(path).unwrap());
+    let opts = SimpleFileOptions::default();
+    zip.start_file("mimetype", opts).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+    zip.start_file("META-INF/container.xml", opts).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/ch1.xhtml", opts).unwrap();
+    zip.write_all(
+        b"<html xmlns='http://www.w3.org/1999/xhtml'><body><h1>First</h1><p>Chapter one body.</p></body></html>",
+    )
+    .unwrap();
+    zip.start_file("OEBPS/ch2.xhtml", opts).unwrap();
+    zip.write_all(
+        b"<html xmlns='http://www.w3.org/1999/xhtml'><body><h1>Second</h1><p>Chapter two body.</p></body></html>",
+    )
+    .unwrap();
+    zip.start_file("OEBPS/nav.xhtml", opts).unwrap();
+    zip.write_all(
+        br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body><nav epub:type="toc"><ol>
+<li><a href="ch1.xhtml">Getting Started</a></li>
+<li><a href="ch2.xhtml">Deep Dive</a></li>
+</ol></nav></body></html>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/content.opf", opts).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Pocket Rust</dc:title>
+    <dc:creator>Ada Lovelace</dc:creator>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="c1"/>
+    <itemref idref="c2"/>
+  </spine>
+</package>"#,
+    )
+    .unwrap();
+    zip.finish().unwrap();
+}
+
+fn workspace_on(
+    cx: &mut TestAppContext,
+    tag: &str,
+    write_file: impl FnOnce(&std::path::Path),
+) -> (gpui::WindowHandle<Root>, Entity<Workspace>) {
+    let dir = std::env::temp_dir().join(format!("omni-{}-{}", tag, std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("book.epub");
+    write_file(&path);
+    let path: PathBuf = path.canonicalize().unwrap();
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        cx.set_global(Database(db));
+        crate::commands::install(cx);
+    });
+    let slot: WorkspaceSlot = Default::default();
+    let slot_for_window = slot.clone();
+    let window = cx.add_window(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], window, cx));
+        *slot_for_window.borrow_mut() = Some(workspace.clone());
+        Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = slot.borrow().clone().expect("workspace captured");
+    (window, workspace)
+}
+
+fn run_in_window(
+    window: &gpui::WindowHandle<Root>,
+    workspace: &Entity<Workspace>,
+    cx: &mut TestAppContext,
+    command: Command,
+) {
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.run(command, window, cx);
+            });
+        })
+        .unwrap();
+}
+
+/// The active tab's reading-surface chapter position.
+fn reader_current(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Option<usize> {
+    cx.update(|cx| {
+        let tab = workspace.read(cx).state.current();
+        workspace.read(cx).views.get(&tab).and_then(|view| {
+            view.as_large()
+                .and_then(|large| large.read(cx).reader())
+                .map(|reader| reader.current)
+        })
+    })
+}
+
+#[test]
+fn chapter_commands_are_registry_rows_with_epub_scope() {
+    assert_eq!(palette_label(&Command::NextChapter), Some("Next Chapter"));
+    assert_eq!(
+        palette_label(&Command::PreviousChapter),
+        Some("Previous Chapter")
+    );
+    assert!(
+        CONTEXT_BINDINGS
+            .iter()
+            .any(|(key, command, context)| *key == "right"
+                && *command == Command::NextChapter
+                && *context == KEY_CTX_EPUB)
+    );
+    assert!(
+        CONTEXT_BINDINGS
+            .iter()
+            .any(|(key, command, context)| *key == "left"
+                && *command == Command::PreviousChapter
+                && *context == KEY_CTX_EPUB)
+    );
+}
+
+#[test]
+fn chapter_commands_apply_only_to_epub_paged_tabs() {
+    let epub = std::env::temp_dir().join(format!("omni-epub-scope-{}.epub", std::process::id()));
+    write_epub(&epub);
+    let text = std::env::temp_dir().join(format!("omni-epub-scope-{}.txt", std::process::id()));
+    std::fs::write(&text, b"plain notes").unwrap();
+    let epub = epub.canonicalize().unwrap();
+    let text = text.canonicalize().unwrap();
+
+    let epub_tab = Some(&omni_core::Tab {
+        resource: Resource::File(epub),
+        pinned: false,
+        preview: false,
+    });
+    let text_tab = Some(&omni_core::Tab {
+        resource: Resource::File(text),
+        pinned: false,
+        preview: false,
+    });
+    assert!(crate::command_registry::command_applies(
+        epub_tab,
+        None,
+        None,
+        None,
+        false,
+        &[],
+        &Command::NextChapter
+    ));
+    assert!(!crate::command_registry::command_applies(
+        text_tab,
+        None,
+        None,
+        None,
+        false,
+        &[],
+        &Command::NextChapter
+    ));
+    assert!(!crate::command_registry::command_applies(
+        text_tab,
+        None,
+        None,
+        None,
+        false,
+        &[],
+        &Command::PreviousChapter
+    ));
+}
+
+#[gpui::test]
+fn next_and_previous_chapter_dispatch_move_the_reader_with_clamping(cx: &mut TestAppContext) {
+    let (window, workspace) = workspace_on(cx, "epub-dispatch", |path| write_epub(path));
+    cx.run_until_parked();
+
+    // Opening the EPUB lands in the dedicated reading surface with the
+    // resolved chapter list loaded at chapter 1.
+    assert_eq!(reader_current(&workspace, cx), Some(0));
+
+    run_in_window(&window, &workspace, cx, Command::NextChapter);
+    cx.run_until_parked();
+    assert_eq!(reader_current(&workspace, cx), Some(1));
+
+    // Clamped at the end.
+    run_in_window(&window, &workspace, cx, Command::NextChapter);
+    cx.run_until_parked();
+    assert_eq!(reader_current(&workspace, cx), Some(1));
+
+    run_in_window(&window, &workspace, cx, Command::PreviousChapter);
+    cx.run_until_parked();
+    assert_eq!(reader_current(&workspace, cx), Some(0));
+
+    // Clamped at the start.
+    run_in_window(&window, &workspace, cx, Command::PreviousChapter);
+    cx.run_until_parked();
+    assert_eq!(reader_current(&workspace, cx), Some(0));
+}
+
+#[gpui::test]
+fn chapter_commands_are_noops_without_a_reader(cx: &mut TestAppContext) {
+    // A plain-text paged tab never materializes a reader; the registry-scoped
+    // dispatch must be a clean no-op.
+    let (window, workspace) = workspace_on(cx, "epub-dispatch-text", |path| {
+        std::fs::write(path, b"plain notes").unwrap();
+    });
+    cx.run_until_parked();
+    run_in_window(&window, &workspace, cx, Command::NextChapter);
+    run_in_window(&window, &workspace, cx, Command::PreviousChapter);
+    cx.run_until_parked();
+    assert_eq!(reader_current(&workspace, cx), None);
+}

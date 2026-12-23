@@ -1,0 +1,171 @@
+//! Reader state transitions for the EPUB reading surface (#383): prev/next
+//! move through the picker's list order and clamp at both ends, a book with
+//! no navigable chapters disables everything, picker picks flag a reload,
+//! and stale background results never overwrite the displayed chapter.
+
+use crate::epub_reader::{ReaderContent, ReaderState};
+use omni_core::pager::{ResolvedChapter, chapter_content, next_chapter, previous_chapter};
+
+fn resolved(titles: &[&str]) -> Vec<ResolvedChapter> {
+    titles
+        .iter()
+        .enumerate()
+        .map(|(spine_index, title)| ResolvedChapter {
+            title: (*title).to_owned(),
+            spine_index,
+        })
+        .collect()
+}
+
+fn members(count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("OEBPS/ch{i}.xhtml")).collect()
+}
+
+fn state(titles: &[&str]) -> ReaderState {
+    ReaderState::new(resolved(titles), members(titles.len()))
+}
+
+#[test]
+fn prev_and_next_move_through_picker_order_and_clamp_at_both_ends() {
+    let mut reader = state(&["One", "Two", "Three"]);
+    assert_eq!(reader.current, 0);
+    assert!(reader.can_previous() == false);
+    reader.go_previous();
+    assert_eq!(reader.current, 0, "previous clamps at the start");
+    reader.go_next();
+    assert_eq!(reader.current, 1);
+    reader.go_next();
+    assert_eq!(reader.current, 2);
+    assert!(!reader.can_next(), "next disables at the end");
+    reader.go_next();
+    assert_eq!(reader.current, 2, "next clamps at the end");
+    reader.go_previous();
+    assert_eq!(reader.current, 1);
+}
+
+#[test]
+fn transitions_match_the_omni_core_navigation_seam() {
+    let resolved = resolved(&["One", "Two", "Three"]);
+    for current in 0..resolved.len() {
+        let mut reader = ReaderState::new(resolved.clone(), members(resolved.len()));
+        reader.current = current;
+        reader.go_previous();
+        assert_eq!(reader.current, previous_chapter(current, &resolved));
+        reader.current = current;
+        reader.go_next();
+        assert_eq!(reader.current, next_chapter(current, &resolved));
+    }
+}
+
+#[test]
+fn a_book_with_no_navigable_chapters_disables_every_control() {
+    let mut reader = ReaderState::new(Vec::new(), Vec::new());
+    assert!(!reader.navigable());
+    assert!(!reader.can_previous());
+    assert!(!reader.can_next());
+    assert_eq!(reader.current_member(), None);
+    reader.go_previous();
+    reader.go_next();
+    assert_eq!(reader.current, 0);
+    reader.select(3);
+    assert_eq!(reader.current, 0);
+}
+
+#[test]
+fn picker_selection_jumps_and_flags_a_reload() {
+    let mut reader = state(&["One", "Two", "Three"]);
+    reader.content = ReaderContent::Available("body".to_owned());
+    reader.select(2);
+    assert_eq!(reader.current, 2);
+    assert_eq!(reader.content, ReaderContent::Loading);
+    assert_eq!(reader.current_member(), Some("OEBPS/ch2.xhtml"));
+    // Out-of-range picks are ignored and never blank the surface.
+    reader.content = ReaderContent::Available("body".to_owned());
+    reader.select(9);
+    assert_eq!(reader.current, 2);
+    assert_eq!(reader.content, ReaderContent::Available("body".to_owned()));
+}
+
+#[test]
+fn stale_chapter_results_never_overwrite_the_displayed_chapter() {
+    let mut reader = state(&["One", "Two"]);
+    reader.select(1);
+    reader.apply_content(1, "second body".to_owned());
+    assert_eq!(
+        reader.content,
+        ReaderContent::Available("second body".to_owned())
+    );
+    // A result for the chapter the user left is dropped.
+    reader.apply_unavailable(0);
+    assert_eq!(
+        reader.content,
+        ReaderContent::Available("second body".to_owned())
+    );
+    // A failed read for the current chapter degrades explicitly.
+    reader.select(0);
+    reader.apply_unavailable(0);
+    assert_eq!(reader.content, ReaderContent::Unavailable);
+}
+
+#[test]
+fn seam_classified_unavailable_content_is_adopted_explicitly() {
+    let mut reader = state(&["One"]);
+    reader.apply_seam(0, chapter_content(None));
+    assert_eq!(reader.content, ReaderContent::Unavailable);
+    reader.apply_seam(
+        0,
+        chapter_content(Some(b"<html><body><p>Text</p></body></html>")),
+    );
+    assert_eq!(
+        reader.content,
+        ReaderContent::Available("Text\n".to_owned())
+    );
+}
+
+#[test]
+fn from_book_uses_resolved_titles_with_spine_member_paths() {
+    let mut book = omni_core::pager::EpubBook::default();
+    book.chapters = vec![
+        omni_core::pager::EpubChapter {
+            number: 1,
+            path: "OEBPS/ch1.xhtml".to_owned(),
+            title: "Spine One".to_owned(),
+        },
+        omni_core::pager::EpubChapter {
+            number: 2,
+            path: "OEBPS/ch2.xhtml".to_owned(),
+            title: "Spine Two".to_owned(),
+        },
+    ];
+    book.toc = vec![
+        omni_core::pager::TocEntry {
+            depth: 0,
+            title: "Nav Two".to_owned(),
+            path: Some("OEBPS/ch2.xhtml".to_owned()),
+        },
+        omni_core::pager::TocEntry {
+            depth: 0,
+            title: "Nav One".to_owned(),
+            path: Some("OEBPS/ch1.xhtml".to_owned()),
+        },
+    ];
+    let reader = ReaderState::from_book(&book);
+    assert_eq!(
+        reader.chapters,
+        vec![
+            ResolvedChapter {
+                title: "Nav One".to_owned(),
+                spine_index: 0
+            },
+            ResolvedChapter {
+                title: "Nav Two".to_owned(),
+                spine_index: 1
+            },
+        ]
+    );
+    assert_eq!(
+        reader.current_member(),
+        Some("OEBPS/ch1.xhtml"),
+        "picker order is resolved order, not navigation order"
+    );
+}
