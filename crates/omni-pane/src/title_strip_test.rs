@@ -186,7 +186,7 @@ fn toggle_clicks_do_not_reach_the_strip(cx: &mut TestAppContext) {
     // both toggles must fire and no strip gesture may dispatch.
     double_click(&window, cx, 85., 15.); // Explorer button, left edge
     double_click(&window, cx, width - 20., 15.); // Inspector button, right edge
-    let mut recorder = recorder.borrow_mut();
+    let recorder = recorder.borrow_mut();
     assert_eq!(
         recorder.toggles,
         vec!["explorer", "explorer", "inspector", "inspector"],

@@ -610,7 +610,7 @@ pub(crate) fn filter_cheatsheet(query: &str, sections: &[ShortcutSection]) -> Ve
 pub(crate) fn render_overlay_shortcuts(
     this: &crate::Workspace,
     overlay: &crate::commands::Overlay,
-    w: &gpui::Window,
+    _w: &gpui::Window,
     cx: &mut gpui::Context<crate::Workspace>,
 ) -> gpui::AnyElement {
     use gpui::prelude::{FluentBuilder as _, InteractiveElement as _, ParentElement as _};

@@ -6,7 +6,9 @@
 
 use crate::command_registry::{CommandScope, PALETTE_COMMANDS, command_applies};
 use crate::commands::Command;
-use omni_core::{MediaState, Resource, Tab};
+use omni_core::Tab;
+#[cfg(test)]
+use omni_core::{MediaState, Resource};
 use std::fs;
 use std::path::Path;
 
@@ -54,6 +56,7 @@ impl InspectorSections {
 /// #309: GPUI-free Inspector target resolution. The ephemeral Get Info
 /// inspected-path override wins when set; once cleared, the Inspector
 /// falls back cleanly to the active tab's path.
+#[cfg(test)]
 pub(crate) fn inspector_target<'a>(
     inspected_override: Option<&'a Path>,
     active_tab_path: Option<&'a Path>,

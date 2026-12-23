@@ -153,7 +153,7 @@ mod line_key {
 
     fn mix(bytes: &[u8]) -> u64 {
         let mut state = bytes.len() as u64;
-        let mut word_at = |at: usize| {
+        let word_at = |at: usize| {
             let end = (at + 8).min(bytes.len());
             let mut word = [0u8; 8];
             word[..end - at].copy_from_slice(&bytes[at..end]);

@@ -1306,7 +1306,7 @@ mod tests {
 
     #[test]
     fn double_click_resets_split_and_sidebar_widths() {
-        let mut s = Session::default();
+        let s = Session::default();
         let mut layout = s.layout().clone();
         layout.split(1, 100, Layout::single(2, 20), true, false);
         let mut s = Session {

@@ -35,7 +35,7 @@ pub(crate) fn resolved_target_key(targets: &[FileTarget]) -> Option<String> {
 /// The cached submenu state: the key it was built for and the discovered
 /// rows (empty when no applicable target).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct MenuState {
+pub(crate) struct MenuState {
     key: Option<String>,
     rows: Vec<SubmenuItem>,
 }

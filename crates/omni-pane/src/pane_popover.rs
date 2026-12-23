@@ -10,6 +10,7 @@
 use gpui::{AnyElement, Context, div, prelude::*, px, relative};
 use gpui_component::ActiveTheme;
 
+#[cfg(any(not(target_os = "macos"), test))]
 use omni_core::pane_menu::{ContentRect, PopupOrigin, TriggerRect, anchor_for};
 
 use crate::Workspace;
@@ -50,7 +51,8 @@ impl PaneMenuPopover {
     /// Snapshot `descriptor` and anchor the popover beneath `trigger` in the
     /// window's top-left-origin coordinate space. GPUI renders top-left
     /// origin, so the content rect is the full window and the anchor is
-    /// flipped via the shared pure [`popup_anchor`] conversion.
+    /// flipped via the shared pure [`anchor_for`] conversion.
+    #[cfg(any(not(target_os = "macos"), test))]
     pub(crate) fn open<T: Copy>(
         descriptor: &omni_core::pane_menu::MenuDescriptor<T>,
         trigger: TriggerRect,
@@ -71,6 +73,7 @@ impl PaneMenuPopover {
     /// conversion. The popover's open/close lifecycle still notifies the
     /// workspace shell's open-popover guard, so embedded browser views stay
     /// hidden beneath it for the whole duration.
+    #[cfg(any(not(target_os = "macos"), test))]
     pub(crate) fn open_at<T: Copy>(
         descriptor: &omni_core::pane_menu::MenuDescriptor<T>,
         origin: PopupOrigin,

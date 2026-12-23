@@ -9,8 +9,9 @@ use gpui_component::{
     tree::{TreeItem, TreeState, tree},
 };
 use omni_core::{MediaState, Resource, json::JsonTree};
+#[cfg(test)]
+use std::fs;
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };

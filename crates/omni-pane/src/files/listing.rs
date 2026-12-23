@@ -74,6 +74,7 @@ impl DirCanon {
 /// refreshes), then an exact case-sensitive filename tie-breaker. Stored
 /// paths keep the exact on-disk child entry casing — only the sort key is
 /// folded, never the row.
+#[cfg(test)]
 pub(super) fn compare_entries(
     a: &str,
     a_folder: bool,
@@ -1630,7 +1631,7 @@ mod favorites_listing_tests {
     fn missing_favorites_dim_and_never_expand() {
         let root = PathBuf::from("/mroot");
         let gone = PathBuf::from("/mroot-vanished");
-        let src = source_for(&[root.clone()]);
+        let _src = source_for(&[root.clone()]);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let src = CountingDirSource {
             data: HashMap::from([(root.clone(), Ok(vec![]))]),
@@ -1842,7 +1843,7 @@ mod item_count_tests {
         };
         let mut cache = ListingCache::default();
 
-        let mut expanded = HashSet::from([root.clone(), sub.clone()]);
+        let expanded = HashSet::from([root.clone(), sub.clone()]);
         let list = cache.load(
             std::slice::from_ref(&root),
             &[],
@@ -2247,9 +2248,9 @@ mod empty_placeholder_tests {
     /// and the footer counts.
     #[test]
     fn entry_predicate_rejects_placeholders_in_selection_and_counts() {
-        let mut ph = Row::placeholder(&PathBuf::from("/ep-parent"), 1);
+        let ph = Row::placeholder(&PathBuf::from("/ep-parent"), 1);
         assert!(!is_entry(&ph));
-        let mut real = folder_row(PathBuf::from("/ep-parent/kid"));
+        let real = folder_row(PathBuf::from("/ep-parent/kid"));
         assert!(is_entry(&real));
         let rows = vec![ph, real];
         assert_eq!(

@@ -10,7 +10,7 @@
 //! trash item back to the origin) has identical undo plumbing.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
@@ -154,7 +154,7 @@ fn undo_by_id_prunes_stale_entries_so_a_later_undo_cannot_move_the_restored_file
     // Trash is involved; pruning is path-set based and identical).
     window
         .update(cx, |_, _, cx| {
-            files.update(cx, |files, cx| {
+            files.update(cx, |files, _cx| {
                 files.push_undo_move_entry_for_test(beta.clone(), sideline.clone());
             });
         })
@@ -164,7 +164,7 @@ fn undo_by_id_prunes_stale_entries_so_a_later_undo_cannot_move_the_restored_file
     std::fs::rename(&beta, &removed).unwrap();
     window
         .update(cx, |_, _, cx| {
-            files.update(cx, |files, cx| {
+            files.update(cx, |files, _cx| {
                 files.push_undo_move_entry_for_test(removed.clone(), beta.clone());
             });
         })

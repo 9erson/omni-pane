@@ -10,9 +10,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui::{
-    AppContext as _, Focusable as _, IntoElement, ParentElement as _, Render, TestAppContext,
-};
+use gpui::{AppContext as _, IntoElement, ParentElement as _, Render, TestAppContext};
 use gpui_component::Root;
 
 use crate::files::{self, Files};

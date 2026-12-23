@@ -367,7 +367,7 @@ fn refresh_pruning_to_one_survivor_keeps_it_highlighted(cx: &mut TestAppContext)
     // Select {a, b, c} through the real test seam (a multi-selection), then
     // delete b.txt and c.txt externally: the refresh prunes the selection
     // down to the single a.txt survivor in the workspace band.
-    f.files.update(cx, |files, cx| {
+    f.files.update(cx, |files, _cx| {
         files.select_paths_for_test(&[f.a.clone(), f.b.clone(), f.c.clone()]);
     });
     std::fs::remove_file(&f.b).unwrap();

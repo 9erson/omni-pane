@@ -47,6 +47,7 @@ pub(crate) enum InlineEditEvent {
     CommitEnter,
     CommitBlur,
     CancelEsc,
+    #[allow(dead_code)]
     Failed,
 }
 

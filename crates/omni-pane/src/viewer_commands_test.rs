@@ -3,7 +3,7 @@
 //! image tab is active produces the expected zoom effect; the applicability
 //! guard makes the same command a no-op with a non-matching or absent tab.
 
-use gpui::{AppContext, Entity, Render, TestAppContext, Window};
+use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::Store;
 use std::path::PathBuf;
 
@@ -188,7 +188,7 @@ fn zoom_in_moves_the_zoom_label(cx: &mut TestAppContext) {
     let (window, _path, workspace) = image_workspace(cx);
     cx.run_until_parked();
     let before = zoom_label(cx, &window, &workspace);
-    window.update(cx, |_, window, cx| {
+    let _ = window.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.run(wrapped(ImageViewCommand::ZoomIn), window, cx);
         });
@@ -247,7 +247,7 @@ fn image_commands_are_noops_on_non_image_tabs(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let workspace = take_workspace(&slot);
-    window.update(cx, |_, window, cx| {
+    let _ = window.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.run(wrapped(ImageViewCommand::PanUp), window, cx);
             workspace.run(wrapped(ImageViewCommand::ZoomIn), window, cx);
@@ -271,7 +271,7 @@ fn sheet_pinch_zoom_updates_label_within_bounds(cx: &mut TestAppContext) {
     assert_eq!(zoom_label_of(cx, &window, &workspace), "100% (1:1)");
 
     let run = |factor: f64, cx: &mut TestAppContext| {
-        window.update(cx, |_, window, cx| {
+        let _ = window.update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.run(
                     Command::Viewer(ViewerCommand::Sheet(SheetCommand::ZoomBy(factor))),
@@ -304,7 +304,7 @@ fn sheet_pinch_zoom_updates_label_within_bounds(cx: &mut TestAppContext) {
     assert_eq!(zoom_label_of(cx, &window, &workspace), "300%");
 
     // Actual size resets to 1:1.
-    window.update(cx, |_, window, cx| {
+    let _ = window.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.run(
                 Command::Viewer(ViewerCommand::Sheet(SheetCommand::ZoomActual)),
@@ -330,7 +330,7 @@ fn doc_pinch_zoom_updates_label_within_bounds(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(zoom_label_of(cx, &window, &workspace), "100% (1:1)");
 
-    window.update(cx, |_, window, cx| {
+    let _ = window.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.run(
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ZoomBy(1.5))),
@@ -351,7 +351,7 @@ fn doc_pinch_zoom_updates_label_within_bounds(cx: &mut TestAppContext) {
         "clamped high"
     );
 
-    window.update(cx, |_, window, cx| {
+    let _ = window.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.run(
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ZoomActual)),
@@ -404,7 +404,7 @@ fn sheet_doc_zoom_commands_are_noops_on_non_matching_tabs(cx: &mut TestAppContex
     });
     cx.run_until_parked();
     let workspace = take_workspace(&slot);
-    window.update(cx, |_, window, cx| {
+    let _ = window.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.run(
                 Command::Viewer(ViewerCommand::Sheet(SheetCommand::ZoomBy(1.5))),

@@ -35,7 +35,6 @@ pub(crate) fn reveal_in_finder(targets: &[FileTarget]) -> bool {
 
 #[cfg(target_os = "macos")]
 fn reveal_paths(paths: &[&Path]) -> bool {
-    use objc2::AnyThread as _;
     use objc2::rc::Retained;
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSArray, NSURL};
@@ -46,7 +45,7 @@ fn reveal_paths(paths: &[&Path]) -> bool {
         .collect::<Option<Vec<Retained<NSURL>>>>()
     {
         let array = NSArray::from_retained_slice(&urls);
-        unsafe { NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&array) };
+        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&array);
         return true;
     }
     // Non-UTF-8 or otherwise unrepresentable path: `open -R` fallback.

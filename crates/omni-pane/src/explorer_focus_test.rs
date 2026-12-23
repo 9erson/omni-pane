@@ -5,7 +5,7 @@
 //!   collapsing when visible.
 //! - Clicking empty space inside the Explorer surface gives it focus.
 
-use gpui::{AppContext, Entity, Focusable as _, ParentElement as _, Styled as _, TestAppContext};
+use gpui::{AppContext, Entity, ParentElement as _, Styled as _, TestAppContext};
 use omni_core::Store;
 use std::path::PathBuf;
 

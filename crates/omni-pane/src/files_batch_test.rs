@@ -7,7 +7,7 @@
 //! shortcut table and menus do; one Undo restores the whole batch.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{

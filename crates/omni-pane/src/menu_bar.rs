@@ -39,6 +39,7 @@ pub(crate) enum MenuEntry {
     Separator,
     /// The native AppKit Services submenu (lives inside the app menu).
     Services,
+    #[allow(dead_code)]
     Submenu {
         label: &'static str,
         items: &'static [MenuEntry],
@@ -166,6 +167,7 @@ pub(crate) const fn menu_bar() -> &'static [MenuBarMenu] {
 /// Iterate actionable items (including through submenus) in display order.
 /// The dynamic [`MenuEntry::OpenWithMenu`] slot is skipped: its contents are
 /// discovered applications, not declared `Command` leaves.
+#[allow(dead_code)]
 pub(crate) fn items<'a>(entries: &'a [MenuEntry]) -> impl Iterator<Item = &'a MenuEntry> {
     entries.iter().flat_map(|entry| match entry {
         MenuEntry::Submenu { items: sub, .. } => {

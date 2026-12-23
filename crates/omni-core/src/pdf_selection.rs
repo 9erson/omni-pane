@@ -28,10 +28,6 @@ impl SelectionRect {
         self.x + self.w / 2.0
     }
 
-    fn center_y(&self) -> f32 {
-        self.y + self.h / 2.0
-    }
-
     fn union(&self, other: &SelectionRect) -> SelectionRect {
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
@@ -155,6 +151,7 @@ fn layout_chars(layout: &PageTextLayout) -> &[CharBox] {
     &layout.chars
 }
 
+#[cfg(test)]
 fn char_at_index(layout: &PageTextLayout, index: usize) -> Option<&CharBox> {
     layout_chars(layout)
         .binary_search_by(|c| c.index.cmp(&index))

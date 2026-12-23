@@ -2,7 +2,7 @@
 use crate::{Workspace, commands::Command};
 use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
 use gpui_component::{
-    ActiveTheme, Disableable,
+    ActiveTheme,
     input::{Input, InputState},
 };
 use omni_core::{Id, Resource};

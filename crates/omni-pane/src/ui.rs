@@ -68,6 +68,7 @@ impl Workspace {
     /// Tab label: the plain title. Dirty state is never spelled into the
     /// title (#286) — it lives in the fixed right-edge close slot; pinned
     /// state is likewise a dedicated button, not a `● ` prefix (#253).
+    #[cfg(test)]
     fn tab_label(title: &str) -> String {
         title.to_string()
     }
@@ -141,7 +142,7 @@ impl Workspace {
             // stays authoritative for rename, Inspector and persistence.
             let formatted_title = omni_core::tab_title::format_tab_title(&title);
             let display_title = formatted_title.display;
-            let title_truncated = formatted_title.truncated;
+            let _title_truncated = formatted_title.truncated;
             let title_tooltip = omni_core::tab_title::tab_title_tooltip(&title).map(|t| {
                 let t = t.to_string();
                 move |window: &mut Window, cx: &mut App| {

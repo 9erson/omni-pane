@@ -3909,7 +3909,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[::core::prelude::v1::test]
     #[test]
     fn load_edit_source_keeps_wavs_in_place_and_decodes_readonly_files_to_memory() {
         let dir = Stage::new(&std::env::temp_dir()).unwrap();
@@ -3921,7 +3920,7 @@ mod tests {
                 assert_eq!(buf.revision(), 1);
                 assert_eq!(baseline.0.len, wav.metadata().unwrap().len());
             }
-            other => panic!("expected in-place load"),
+            _ => panic!("expected in-place load"),
         }
         // A read-only file of identical PCM content decodes into a memory
         // copy instead of refusing to edit (#369).
@@ -3945,7 +3944,7 @@ mod tests {
                 assert_eq!(stamp.len, readonly.metadata().unwrap().len());
                 assert_eq!(fingerprint(&read_edit_bytes(&readonly).unwrap()), hash);
             }
-            other => panic!("expected memory load"),
+            _ => panic!("expected memory load"),
         }
         // Cancellation aborts the decode without inventing a buffer.
         assert!(load_edit_source(&readonly, None, &|| true).is_err());
@@ -4010,11 +4009,12 @@ mod tests {
                 assert!(buf.normalize(0, buf.frame_count()));
                 assert!(baseline.is_some(), "AIFF copies carry a save baseline");
             }
-            other => panic!("expected memory load"),
+            _ => panic!("expected memory load"),
         }
         drop(dir);
     }
 
+    #[test]
     fn probe_reports_clean_errors_for_missing_and_empty_files() {
         let dir = std::env::temp_dir().join(format!("omni-audio-probe-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();

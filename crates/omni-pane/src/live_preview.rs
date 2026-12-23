@@ -4,7 +4,7 @@
 use crate::{Workspace, commands::Command, tab_view::TabView};
 use gpui::{
     AnyElement, Context, Focusable, ScrollHandle, ScrollStrategy, Subscription, Task,
-    UniformListScrollHandle, Window, div, prelude::*, px,
+    UniformListScrollHandle, Window, div, prelude::*,
 };
 use gpui_component::{ActiveTheme, input::RopeExt};
 use omni_core::{

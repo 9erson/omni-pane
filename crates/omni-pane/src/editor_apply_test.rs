@@ -7,7 +7,6 @@
 
 use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, TestAppContext, Window, div,
-    prelude::*,
 };
 use gpui_component::input::{Input, InputState};
 use std::cell::Cell;
@@ -34,7 +33,7 @@ fn apply_language_flips_a_view_in_place(cx: &mut TestAppContext) {
         let input = cx.new(|cx| InputState::new(window, cx).code_editor("python"));
         Shell(input)
     });
-    window.update(cx, |shell, w, cx| {
+    let _ = window.update(cx, |shell, w, cx| {
         let view = shell.0.clone();
         let entity_id = view.entity_id();
         let text = "def abc():\n    pass\n";

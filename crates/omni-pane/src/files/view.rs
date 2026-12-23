@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 
 use super::Command;
 use super::Command::*;
-use super::operations::Operation;
 use super::{CLIP, FileEvent, Files, containing, git_status, home, listing::Row, name};
 use crate::icons;
 use gpui::prelude::{
@@ -12,11 +11,10 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DismissEvent, Div,
-    DragMoveEvent, ExternalPaths, Focusable as _, FontWeight, Hsla, Image, ImageFormat,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollStrategy,
-    Size, Stateful, UniformListDecoration, Window, anchored, canvas, deferred, div, img, px,
-    uniform_list,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, DragMoveEvent,
+    ExternalPaths, Focusable as _, FontWeight, Hsla, Image, ImageFormat, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollStrategy, Size, Stateful,
+    UniformListDecoration, Window, anchored, canvas, deferred, div, img, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable as _,
@@ -37,7 +35,7 @@ use omni_core::explorer_row_style::{
 };
 use omni_core::favorites::RowSection;
 use omni_core::marquee::{marquee_drag_started, marquee_row_range};
-use omni_core::pane_menu::{MenuDescriptor, MenuEntry};
+use omni_core::pane_menu::MenuDescriptor;
 use omni_core::row_click::{
     ClickPhase, RowClickOutcome, RowKind, RowModifiers, RowSurface, row_click_outcome,
 };
@@ -748,9 +746,9 @@ impl Files {
             // focus this surface and select the explicit target so target
             // resolution picks it, then dispatch like the shortcuts and
             // palette do.
-            let mut copy_path_menu = |mut menu: PopupMenu,
-                                      weak: gpui::WeakEntity<Files>,
-                                      menu_target: PathBuf|
+            let copy_path_menu = |menu: PopupMenu,
+                                  weak: gpui::WeakEntity<Files>,
+                                  menu_target: PathBuf|
              -> PopupMenu {
                 menu.item(PopupMenuItem::new("Copy Path").on_click(move |_, w, cx| {
                     let target = menu_target.clone();
@@ -939,7 +937,7 @@ impl Files {
     /// state. Section headers and `Empty` placeholders always classify
     /// Unselected; multi-selections distinguish primary from secondary; the
     /// legacy single-selection mirror requires a path *and* section match.
-    pub(crate) fn row_selection_state(&self, row: &Row) -> RowSelectionState {
+    pub(super) fn row_selection_state(&self, row: &Row) -> RowSelectionState {
         let path_str = row.path.to_string_lossy().into_owned();
         // The single mirror matches on exact `Path` equality — lossy string
         // comparison could collide distinct non-UTF-8 paths — so the mirror
@@ -968,7 +966,7 @@ impl Files {
     /// #358: the theme-aware visual style for one rendered row, resolved
     /// from the active GPUI theme tokens through the pure omni-core
     /// resolver. Global theme tokens are read, never mutated.
-    pub(crate) fn resolved_row_style(&self, row: &Row, cx: &App) -> ResolvedRowStyle {
+    pub(super) fn resolved_row_style(&self, row: &Row, cx: &App) -> ResolvedRowStyle {
         resolve_row_style(self.row_selection_state(row), &theme_palette(cx))
     }
 
@@ -1561,7 +1559,7 @@ impl Files {
         size: String,
         kind: String,
         fg: Hsla,
-        cx: &App,
+        _cx: &App,
     ) -> Stateful<Div> {
         // #225: header and rows share one pure layout model — widths,
         // alignment, padding and width-gating all come from omni-core.
@@ -1737,7 +1735,7 @@ impl Files {
     fn open_row_menu(
         &mut self,
         p: &Path,
-        folder: bool,
+        _folder: bool,
         at: Point<Pixels>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -2194,7 +2192,7 @@ impl Files {
         &mut self,
         sources: Vec<PathBuf>,
         dest: PathBuf,
-        w: &mut Window,
+        _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.drag_drop(sources, dest, false, false, true, false, cx)
@@ -2344,7 +2342,7 @@ impl Files {
             )
     }
 
-    fn toolbar(&self, w: &Window, cx: &mut Context<Self>) -> Div {
+    fn toolbar(&self, _w: &Window, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
             .items_center()
@@ -2499,7 +2497,7 @@ impl Files {
                                 )
                                 .on_mouse_up_out(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                    cx.listener(move |this, _, _, _cx| {
                                         // Released elsewhere: cancel rather
                                         // than step; the #281 machine drops
                                         // menu-consumed holds silently.
@@ -2521,7 +2519,7 @@ impl Files {
                                     }),
                                 )
                                 // Pointer leaving cancels any in-flight hold.
-                                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                                .on_hover(cx.listener(move |this, over: &bool, _, _cx| {
                                     if !*over {
                                         this.nav_gesture.cancel();
                                     }

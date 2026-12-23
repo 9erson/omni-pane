@@ -234,7 +234,7 @@ impl Terminal {
                     break;
                 }
             }
-            this.update(cx, |this, cx| {
+            let _ = this.update(cx, |this, cx| {
                 if let Some(command) = this.pending_seed.take()
                     && this.exit.is_none()
                     && let Some(session) = &this.session

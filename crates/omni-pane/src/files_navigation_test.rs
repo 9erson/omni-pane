@@ -166,7 +166,7 @@ fn keyboard_navigation_skips_section_headers(cx: &mut TestAppContext) {
     // via `next_selectable_index` so no empty header path ever enters the
     // selection.
     let recorder = Rc::new(RefCell::new(Recorder::default()));
-    let (window, files, root, _sub) = files_window("kbd-headers", recorder, cx);
+    let (window, files, _root, _sub) = files_window("kbd-headers", recorder, cx);
     window
         .update(cx, |_, window, cx| {
             let focus = files.read(cx).focus_handle(cx);
@@ -274,7 +274,7 @@ fn disabled_navigation_commands_are_completely_inert(cx: &mut TestAppContext) {
     let (window, files, root, sub) = files_window("disabled-inert", rec.clone(), cx);
 
     // A fresh directory tab has an empty history: both directions disabled.
-    let (back, forward, up, error) = cx.update(|cx| files.read(cx).nav_state_for_test());
+    let (back, forward, up, _error) = cx.update(|cx| files.read(cx).nav_state_for_test());
     assert!(!back && !forward, "fresh history disables both arrows");
     assert!(up, "the temp root has a parent, so Up starts enabled");
 

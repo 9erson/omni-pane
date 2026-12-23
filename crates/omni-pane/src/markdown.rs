@@ -633,30 +633,29 @@ impl MarkdownView {
                         .copied()
                         .unwrap_or(omni_core::markdown::Align::Left)
                 };
-                let mut render_cell =
-                    |runs: &[omni_core::markdown::Run],
-                     i: usize,
-                     header_cell: bool,
-                     ctx: &mut RenderCtx<'_>| {
-                        let base = div()
-                            .flex_1()
-                            .min_w(px(96.))
-                            .px_3()
-                            .py(if header_cell { px(8.) } else { px(6.) })
-                            .child(Self::render_inline(
-                                runs,
-                                12.5,
-                                1.4,
-                                ctx.palette.foreground,
-                                header_cell,
-                                ctx,
-                            ));
-                        match align_of(i) {
-                            omni_core::markdown::Align::Left => base.text_left(),
-                            omni_core::markdown::Align::Center => base.text_center(),
-                            omni_core::markdown::Align::Right => base.text_right(),
-                        }
-                    };
+                let render_cell = |runs: &[omni_core::markdown::Run],
+                                   i: usize,
+                                   header_cell: bool,
+                                   ctx: &mut RenderCtx<'_>| {
+                    let base = div()
+                        .flex_1()
+                        .min_w(px(96.))
+                        .px_3()
+                        .py(if header_cell { px(8.) } else { px(6.) })
+                        .child(Self::render_inline(
+                            runs,
+                            12.5,
+                            1.4,
+                            ctx.palette.foreground,
+                            header_cell,
+                            ctx,
+                        ));
+                    match align_of(i) {
+                        omni_core::markdown::Align::Left => base.text_left(),
+                        omni_core::markdown::Align::Center => base.text_center(),
+                        omni_core::markdown::Align::Right => base.text_right(),
+                    }
+                };
                 let header_row = div()
                     .flex()
                     .flex_row()
@@ -885,7 +884,7 @@ impl crate::Workspace {
         let blocks = MarkdownView::render_blocks(&doc.blocks, 0, &mut ctx);
         let mut headings = index.headings.iter().peekable();
         let blocks = blocks.into_iter().enumerate().map(|(i, block)| {
-            let mut wrapper = div().w_full().min_w_0().flex_shrink_0().child(block);
+            let wrapper = div().w_full().min_w_0().flex_shrink_0().child(block);
             if headings.peek().is_some_and(|h| h.block == i) {
                 let byte = headings.next().unwrap().byte;
                 if self.markdown_split(tab) {

@@ -420,7 +420,7 @@ fn only_the_selected_band_edits_when_a_favorite_shows_in_both(cx: &mut TestAppCo
     // section wins: the workspace band hosts the field, not the favorite
     // band.
     window
-        .update(cx, |_, window, cx| {
+        .update(cx, |_, _window, cx| {
             files.update(cx, |f, cx| f.select(&file, RowSection::Entry, cx));
         })
         .unwrap();

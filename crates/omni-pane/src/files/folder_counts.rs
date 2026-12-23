@@ -135,6 +135,7 @@ impl FolderCounts {
     }
 
     /// Drop every entry under `prefix` (a moved or trashed ancestor).
+    #[cfg(test)]
     pub(super) fn invalidate_under(&mut self, prefix: &Path) {
         self.entries
             .retain(|(path, _), _| !path.starts_with(prefix));

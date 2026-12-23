@@ -417,7 +417,7 @@ fn json_scratchpad_sniffs_and_includes_tree(cx: &mut TestAppContext) {
     run(cx, &window, &workspace, Command::NewTab);
     let scratch_id = cx.update(|cx| workspace.read(cx).state.current());
     cx.update(|cx| {
-        workspace.update(cx, |ws, cx| {
+        workspace.update(cx, |ws, _cx| {
             let doc = match ws.state.tab(scratch_id).unwrap().resource {
                 omni_core::Resource::Editor(doc) => doc,
                 _ => panic!("scratch is an editor"),
@@ -440,7 +440,7 @@ fn json_scratchpad_sniffs_and_includes_tree(cx: &mut TestAppContext) {
 
     // Non-sniffing scratchpad content keeps the tab chrome-free.
     cx.update(|cx| {
-        workspace.update(cx, |ws, cx| {
+        workspace.update(cx, |ws, _cx| {
             let doc = match ws.state.tab(scratch_id).unwrap().resource {
                 omni_core::Resource::Editor(doc) => doc,
                 _ => panic!("scratch is an editor"),

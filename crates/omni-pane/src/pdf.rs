@@ -4220,10 +4220,10 @@ mod tests {
         );
 
         // ...and clamped to the card edges for confined drags.
-        let (rx, ry) =
+        let (rx, _ry) =
             page_point_in_card(dw, dh, row_w, slot_h, sl, st, 10.0, 12.0, row, true).unwrap();
         assert_eq!(rx, 0.0);
-        let (rx, ry) =
+        let (_rx, ry) =
             page_point_in_card(dw, dh, row_w, slot_h, sl, st, 100.0, 900.0, row, true).unwrap();
         assert_eq!(ry, 1.0);
 

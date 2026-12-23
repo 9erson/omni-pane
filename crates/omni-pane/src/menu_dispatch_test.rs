@@ -33,8 +33,8 @@ fn setup(cx: &mut TestAppContext) -> (gpui::WindowHandle<Root>, Entity<Workspace
     let b = dir.join("b.txt");
     std::fs::write(&a, b"a").unwrap();
     std::fs::write(&b, b"b").unwrap();
-    let a = a.canonicalize().unwrap();
-    let b = b.canonicalize().unwrap();
+    let _a = a.canonicalize().unwrap();
+    let _b = b.canonicalize().unwrap();
 
     cx.update(|cx| {
         gpui_component::init(cx);

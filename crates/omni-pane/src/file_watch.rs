@@ -209,6 +209,7 @@ impl FileWatch {
         self.observed
     }
 
+    #[cfg(test)]
     pub fn loaded(&self) -> Option<Stamp> {
         self.loaded
     }

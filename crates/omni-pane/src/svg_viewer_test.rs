@@ -4,7 +4,7 @@
 //! rasterizer, and malformed SVGs surface the standard error card state.
 
 use gpui::{AppContext as _, Entity, TestAppContext};
-use omni_core::{Resource, Store};
+use omni_core::Store;
 use std::path::PathBuf;
 
 use crate::{Database, Preferences, Workspace, commands, viewer::ImageView};
@@ -189,7 +189,7 @@ fn loaded_svg_passes_safe_render_image_to_inspector_preview(cx: &mut TestAppCont
                     assert_eq!(size.height.0, 24);
                     assert_eq!(subtitle, "12 × 12 px");
                 }
-                other => panic!("expected a RenderImage preview, unexpected variant"),
+                _other => panic!("expected a RenderImage preview, unexpected variant"),
             }
         })
         .unwrap();
@@ -206,7 +206,7 @@ fn invalid_svg_falls_back_to_card_inspector_preview(cx: &mut TestAppContext) {
                 crate::tab_view::InspectorPreview::Card { badge, .. } => {
                     assert_eq!(badge, "SVG");
                 }
-                other => panic!("expected a Card fallback preview, unexpected variant"),
+                _other => panic!("expected a Card fallback preview, unexpected variant"),
             }
         })
         .unwrap();

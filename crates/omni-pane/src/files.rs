@@ -134,9 +134,9 @@ fn pins_file() -> PathBuf {
     }
     home().join("Library/Application Support/Omni Pane/favorites.json")
 }
-/// Windowed tests redirect the store to a temp file so they never read or
-/// write the real user state (thread-local: each `cargo test` runs on its
-/// own thread, so the default is `None` per test).
+// Windowed tests redirect the store to a temp file so they never read or
+// write the real user state (thread-local: each `cargo test` runs on its
+// own thread, so the default is `None` per test).
 #[cfg(test)]
 thread_local! {
     static TEST_STATE_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
@@ -296,6 +296,7 @@ pub struct Files {
     /// open (it only reacts to right-click), anchored at the press point.
     ctrl_menu: Option<(Point<Pixels>, Entity<PopupMenu>)>,
     /// Dismissal subscription for [`Self::ctrl_menu`]; dropped on replace.
+    #[allow(dead_code)]
     ctrl_menu_dismiss: Option<Subscription>,
     /// Press-and-hold / secondary-click gesture machine for the directory
     /// tab back/forward arrows (#281, host wiring #283). Milliseconds come
@@ -560,6 +561,7 @@ impl Files {
         self.favorites.paths().to_vec()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_favorite(&self, path: &Path) -> bool {
         self.favorites.contains(path)
     }
@@ -727,6 +729,8 @@ impl Files {
         )
     }
     #[cfg(test)]
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn path_input_for_test(&self) -> Entity<InputState> {
         self.path_input.clone()
     }
@@ -742,6 +746,8 @@ impl Files {
         -f32::from(self.scroll.0.borrow().base_handle.offset().y)
     }
     #[cfg(test)]
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn selected_section_for_test(&self) -> omni_core::favorites::RowSection {
         self.selected_section
     }
@@ -769,7 +775,7 @@ impl Files {
         self.input.focus_handle(cx).is_focused(w)
     }
     #[cfg(test)]
-    pub(crate) fn explorer_focused_for_test(&self, w: &Window, cx: &App) -> bool {
+    pub(crate) fn explorer_focused_for_test(&self, w: &Window, _cx: &App) -> bool {
         self.focus.is_focused(w)
     }
     #[cfg(test)]
@@ -800,6 +806,7 @@ impl Files {
     pub(crate) fn history_current_for_test(&self) -> Option<PathBuf> {
         self.history.current().map(|d| d.to_path_buf())
     }
+    #[cfg(test)]
     pub(crate) fn nav_state_for_test(&self) -> (bool, bool, bool, Option<String>) {
         (
             self.history.can_go_back(),
@@ -1276,6 +1283,7 @@ impl Files {
     }
 
     /// Row index of `path` in the current listing (top = 0), if visible.
+    #[cfg(test)]
     pub fn row_position(&self, path: &Path) -> Option<usize> {
         self.rows.iter().position(|r| r.path == path)
     }
@@ -1385,7 +1393,7 @@ impl Files {
     /// (#314). Only directory visits change the store; a no-op visit writes
     /// nothing. Lives outside per-window session records, so closing a clean
     /// window never erases it.
-    fn record_visited(&mut self, path: &Path, cx: &mut Context<Self>) {
+    fn record_visited(&mut self, path: &Path, _cx: &mut Context<Self>) {
         let mut state = load_explorer_state(&explorer_state_file());
         if record_visit(&mut state, path) {
             if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
@@ -1402,7 +1410,7 @@ impl Files {
     /// Rewrite the persisted `last_folder` across an internal move or rename
     /// (#314): exact matches and descendants under a moved ancestor re-anchor
     /// to the new path, saved atomically in one write.
-    fn rewrite_visited_move(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+    fn rewrite_visited_move(&mut self, from: &Path, to: &Path, _cx: &mut Context<Self>) {
         let mut state = load_explorer_state(&explorer_state_file());
         if rewrite_moved_folder(&mut state, from, to) {
             if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
@@ -2069,7 +2077,7 @@ impl Files {
     /// The pressed left button came back up over the arrow (#283): an
     /// unexpired hold is a single step through the ordinary Back/Forward
     /// command; a menu-consumed hold is inert.
-    pub(crate) fn nav_release(&mut self, arrow: NavArrow, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn nav_release(&mut self, _arrow: NavArrow, w: &mut Window, cx: &mut Context<Self>) {
         self.nav_clock += 1;
         if let NavGestureAction::Step { arrow, .. } = self.nav_gesture.release(self.nav_clock) {
             let current = self

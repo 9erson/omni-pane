@@ -5,12 +5,11 @@
 //! on the focused `AudioView` outside inline tag inputs, and the cheatsheet
 //! stays in parity with the registry.
 
-use gpui::{AppContext, Entity, Focusable as _, TestAppContext};
+use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::Store;
 use std::path::PathBuf;
 
 use crate::commands::Command;
-use crate::tab_view::TabView;
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 

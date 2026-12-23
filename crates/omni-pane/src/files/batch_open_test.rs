@@ -137,7 +137,9 @@ fn key(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext, keystroke: &s
 fn sidebar_context_menu_open_batch_opens_files_in_visual_order(cx: &mut TestAppContext) {
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files, _root, _sub, a, _b, c) = files_window("ctx-order", false, rec.clone(), cx);
-    files.update(cx, |f, cx| f.select_paths_for_test(&[a.clone(), c.clone()]));
+    files.update(cx, |f, _cx| {
+        f.select_paths_for_test(&[a.clone(), c.clone()])
+    });
     assert_eq!(selected_paths(&files, cx), vec![a.clone(), c.clone()]);
     window
         .update(cx, |_, window, cx| {
@@ -161,7 +163,7 @@ fn sidebar_context_menu_open_batch_opens_files_in_visual_order(cx: &mut TestAppC
 fn sidebar_batch_open_expands_selected_folders(cx: &mut TestAppContext) {
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files, _root, sub, a, _b, _c) = files_window("ctx-expand", false, rec.clone(), cx);
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         f.select_paths_for_test(&[sub.clone(), a.clone()])
     });
     assert_eq!(
@@ -190,7 +192,9 @@ fn sidebar_batch_open_expands_selected_folders(cx: &mut TestAppContext) {
 fn return_on_a_multi_selection_opens_the_whole_batch(cx: &mut TestAppContext) {
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files, _root, _sub, a, b, _c) = files_window("keyboard", false, rec.clone(), cx);
-    files.update(cx, |f, cx| f.select_paths_for_test(&[a.clone(), b.clone()]));
+    files.update(cx, |f, _cx| {
+        f.select_paths_for_test(&[a.clone(), b.clone()])
+    });
     // The keyboard matrix runs only while the Explorer holds focus.
     window
         .update(cx, |_, window, cx| {
@@ -210,7 +214,7 @@ fn return_on_a_multi_selection_opens_the_whole_batch(cx: &mut TestAppContext) {
 fn directory_tab_batch_open_opens_files_and_folders_as_tabs(cx: &mut TestAppContext) {
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files, _root, sub, a, b, _c) = files_window("dir-tab", true, rec.clone(), cx);
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         f.select_paths_for_test(&[a.clone(), b.clone(), sub.clone()])
     });
     window
@@ -234,7 +238,7 @@ fn directory_tab_batch_open_opens_files_and_folders_as_tabs(cx: &mut TestAppCont
 fn single_open_keeps_the_existing_seam(cx: &mut TestAppContext) {
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files, _root, _sub, a, _b, _c) = files_window("single", false, rec.clone(), cx);
-    files.update(cx, |f, cx| f.select_paths_for_test(&[a.clone()]));
+    files.update(cx, |f, _cx| f.select_paths_for_test(&[a.clone()]));
     assert_eq!(selected_paths(&files, cx), vec![a.clone()]);
     window
         .update(cx, |_, window, cx| {

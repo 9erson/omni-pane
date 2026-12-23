@@ -86,6 +86,7 @@ impl Workspace {
         }
     }
     /// Current Inspector section collapse snapshot (runtime-only state).
+    #[cfg(test)]
     pub(super) fn inspector_sections(&self) -> crate::inspector::InspectorSections {
         self.inspector_sections
     }
@@ -93,11 +94,13 @@ impl Workspace {
     /// The ephemeral Get Info inspected-path override (#309), if set.
     /// Runtime-only: populated by ⌘I / the Explorer menu's Get Info and
     /// cleared on tab activation or a selection change elsewhere.
+    #[allow(dead_code)]
     pub(super) fn inspected(&self) -> Option<&Path> {
         self.inspected.as_deref()
     }
 
     /// Toggle one Inspector section, returning the new expanded flag.
+    #[cfg(test)]
     pub(super) fn toggle_inspector_section(
         &mut self,
         section: crate::inspector::InspectorSection,
@@ -613,6 +616,7 @@ impl Workspace {
         self.activate_with_policies(id, OpenFocusPolicy::Always, OpenRevealPolicy::Reveal, w, cx);
     }
 
+    #[allow(dead_code)]
     fn activate_implicit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         self.activate_with_policies(
             id,
@@ -675,6 +679,7 @@ impl Workspace {
     /// Register a controlled popover opening (intent-named; callers never
     /// touch the counter directly). Re-synchronizes browser visibility so the
     /// popover cannot be covered by an embedded native view.
+    #[allow(dead_code)]
     pub(super) fn popover_opened(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.open_popovers.open();
         self.ensure_visible(w, cx);
@@ -691,6 +696,7 @@ impl Workspace {
     }
 
     /// Whether any controlled popover is currently registered open.
+    #[allow(dead_code)]
     pub(super) fn has_open_popovers(&self) -> bool {
         self.open_popovers.has_open()
     }
@@ -698,6 +704,7 @@ impl Workspace {
     /// Tear down the pane `⋯` popover if one is live, notifying the shell
     /// through [`Self::popover_closed`]. Called when a full workspace overlay
     /// opens or dismisses so the two never stack.
+    #[allow(dead_code)]
     pub(super) fn teardown_pane_menu_popover(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.pane_menu_popover.take().is_some() {
             self.popover_closed(w, cx);

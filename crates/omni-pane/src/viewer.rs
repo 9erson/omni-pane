@@ -859,23 +859,28 @@ impl ImageView {
     /// Current SVG raster target (the planned 2x/zoom-scaled dimensions the
     /// displayed `Arc<RenderImage>` was rasterized at); meaningful only for
     /// loaded SVG tabs.
+    #[cfg(test)]
     pub(super) fn svg_raster_target(&self) -> (u32, u32) {
         self.downscale_target
     }
 
     /// Test visibility for the #379 source-split and live-preview states.
+    #[cfg(test)]
     pub(super) fn svg_split_open(&self) -> bool {
         self.svg_split
     }
 
+    #[cfg(test)]
     pub(super) fn svg_split_status(&self) -> Option<&str> {
         self.svg_status.as_deref()
     }
 
+    #[cfg(test)]
     pub(super) fn svg_preview_is_stale(&self) -> bool {
         self.svg_preview_stale
     }
 
+    #[cfg(test)]
     pub(super) fn svg_preview_image(&self) -> Option<&Arc<RenderImage>> {
         self.svg_preview_image.as_ref()
     }

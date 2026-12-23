@@ -7,7 +7,7 @@
 //!   while keeping Explorer focus.
 //! - Ordinary opens keep revealing and focusing (policies unchanged).
 
-use gpui::{AppContext as _, Entity, Focusable as _, TestAppContext};
+use gpui::{AppContext as _, Entity, TestAppContext};
 use omni_core::{Resource, Store};
 use std::path::PathBuf;
 
@@ -90,7 +90,7 @@ fn show_explorer(f: &Fixture, cx: &mut TestAppContext) {
 /// Emit a sidebar event from the sidebar tree and let the subscription run.
 fn emit_sidebar(f: &Fixture, event: FileEvent, cx: &mut TestAppContext) {
     f.window
-        .update(cx, |_, window, cx| {
+        .update(cx, |_, _window, cx| {
             f.workspace.update(cx, |ws, cx| {
                 ws.sidebar().update(cx, |_, cx| cx.emit(event));
             });
@@ -113,7 +113,7 @@ fn open_tabs(f: &Fixture, cx: &mut TestAppContext) -> Vec<(PathBuf, bool)> {
     let mut entries = f
         .window
         .update(cx, |_, _, cx| {
-            f.workspace.update(cx, |ws, cx| {
+            f.workspace.update(cx, |ws, _cx| {
                 ws.state
                     .tabs()
                     .values()

@@ -129,7 +129,7 @@ fn footer_summary_transitions_0_1_multi_and_back(cx: &mut TestAppContext) {
     let (files, _sub, a, b) = directory_tab("transitions", cx);
     let footer = |files: &Entity<Files>, cx: &TestAppContext| {
         let (count, item) = footer(files, cx);
-        use omni_core::tab_footer::{SelectedItemSummary, TabSummary};
+        use omni_core::tab_footer::TabSummary;
         let summary = TabSummary::Directory {
             path: None,
             name: String::new(),
@@ -146,18 +146,18 @@ fn footer_summary_transitions_0_1_multi_and_back(cx: &mut TestAppContext) {
     assert_eq!(footer(&files, cx), "2 items");
     files.update(cx, |f, cx| f.select(&a, RowSection::Entry, cx));
     assert_eq!(footer(&files, cx), "a.txt · 1 B · TXT");
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         let selectable = super::listing::selectable_paths(&f.rows);
         f.selection.toggle(&b, &selectable);
     });
     assert_eq!(footer(&files, cx), "2 items, 2 selected");
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         let selectable = super::listing::selectable_paths(&f.rows);
         f.selection.toggle(&b, &selectable);
     });
     assert_eq!(footer(&files, cx), "a.txt · 1 B · TXT");
     files.update(cx, |f, cx| f.select(&a, RowSection::Entry, cx));
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         let selectable = super::listing::selectable_paths(&f.rows);
         f.selection.toggle(&a, &selectable);
     });
@@ -257,14 +257,14 @@ fn footer_summary_ignores_stale_and_non_entry_selection_paths(cx: &mut TestAppCo
     files.update(cx, |f, cx2| f.select(&a, RowSection::Entry, cx2));
     files.update(cx, |f, _cx| f.rows.clear());
     let stale = vec![a.clone()];
-    files.update(cx, |f, cx2| {
+    files.update(cx, |f, _cx2| {
         let (count, item) = f.selection_footer(&stale);
         assert_eq!(count, 0, "stale path must not count");
         assert!(item.is_none());
     });
     // A non-entry row (a Favorites band duplicate of the same path) never
     // counts either.
-    files.update(cx, |f, cx2| {
+    files.update(cx, |f, _cx2| {
         f.rows = vec![super::listing::Row {
             section: RowSection::Favorite,
             ..constructed_row(a.clone(), false, "TXT", "1 B")

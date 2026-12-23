@@ -178,7 +178,7 @@ fn scratchpad_watch_follows_save_as_and_detects_external_write(cx: &mut TestAppC
 
 #[gpui::test]
 fn save_as_rename_switches_detection_and_stops_watching_old_path(cx: &mut TestAppContext) {
-    let (window, path_a, workspace) = workspace_window(cx, "watch_a.txt", |p| {
+    let (_window, path_a, workspace) = workspace_window(cx, "watch_a.txt", |p| {
         std::fs::write(p, "one").unwrap();
     });
     // Workspace::new constructs the active editor view, which arms the

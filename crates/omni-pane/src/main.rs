@@ -105,6 +105,7 @@ mod tooltip;
 mod ui;
 mod viewer;
 mod viewer_commands;
+#[cfg(test)]
 mod viewer_commands_test;
 #[cfg(test)]
 mod viewer_focus_test;
@@ -140,10 +141,10 @@ fn home() -> PathBuf {
 fn support() -> PathBuf {
     home().join("Library/Application Support/Omni Pane")
 }
-/// Windowed tests redirect the settings file to a temp path (or an
-/// intentionally unwritable one for rollback tests) so they never touch the
-/// real user settings (thread-local: each `cargo test` runs on its own
-/// thread, so the default is `None` per test). #354 test-only seam.
+// Windowed tests redirect the settings file to a temp path (or an
+// intentionally unwritable one for rollback tests) so they never touch the
+// real user settings (thread-local: each `cargo test` runs on its own
+// thread, so the default is `None` per test). #354 test-only seam.
 #[cfg(test)]
 thread_local! {
     static TEST_SETTINGS_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };

@@ -13,9 +13,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{NSEventModifierFlags, NSMenu, NSMenuItem, NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSString};
 
-use omni_core::pane_menu::{
-    ContentRect, MenuDescriptor, MenuEntry, PopupOrigin, TriggerRect, anchor_for,
-};
+use omni_core::pane_menu::{ContentRect, MenuDescriptor, MenuEntry, PopupOrigin, anchor_for};
 use std::cell::Cell;
 
 /// Which entry a native menu selection resolved to (#324). Top-level items
@@ -116,18 +114,6 @@ pub fn parse_shortcut_hint(hint: &str) -> Option<(NSEventModifierFlags, String)>
     Some((flags, key.to_string()))
 }
 
-/// Present `descriptor` as a native AppKit popup anchored directly beneath
-/// `trigger` (top-left-origin window bounds, GPUI element bounds on macOS).
-/// Queries the host window's content view flippedness and bounds at click
-/// time. Returns the selected entry, or `None` when the menu was dismissed.
-pub fn show_native_menu<T>(
-    descriptor: &MenuDescriptor<T>,
-    trigger: TriggerRect,
-    window: &NSWindow,
-) -> Option<MenuSelection> {
-    show_native_menu_at(descriptor, PopupOrigin::Trigger(trigger), window)
-}
-
 /// Present `descriptor` as a native AppKit popup anchored at `origin`:
 /// either beneath a trigger's bounds or exactly at the pointer position
 /// (top-left-origin window coordinates). AppKit presents the popup above
@@ -148,7 +134,6 @@ pub fn show_native_menu_at<T>(
 
     let menu = NSMenu::new(mtm);
     let sink = MenuSelectionSink::new(mtm);
-    let target = unsafe { Retained::cast_unchecked::<AnyObject>(sink.clone()) };
     // Build one AppKit item from a descriptor row: shortcut hints flow into
     // AppKit's right-aligned key-equivalent slot when they parse to
     // modifier flags + one key; otherwise the hint rides along in the
@@ -212,8 +197,7 @@ pub fn show_native_menu_at<T>(
         }
     }
 
-    let popped =
-        unsafe { menu.popUpMenuPositioningItem_atLocation_inView(None, anchor, Some(&content)) };
+    let popped = menu.popUpMenuPositioningItem_atLocation_inView(None, anchor, Some(&content));
     if !popped {
         return None;
     }
@@ -282,7 +266,7 @@ fn anchor_in_content_view(origin: PopupOrigin, content: &NSView, window: &NSWind
     let flipped = content.isFlipped();
     // Content view rect in AppKit window-base (bottom-left-origin) coords,
     // then converted to top-left-origin window coordinates.
-    let base = unsafe { content.convertRect_toView(content.bounds(), None) };
+    let base = content.convertRect_toView(content.bounds(), None);
     let frame = window.frame();
     let content_top_left = ContentRect {
         x: base.origin.x,

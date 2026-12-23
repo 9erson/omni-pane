@@ -935,7 +935,7 @@ impl LargeFile {
             .when_some(self.notice.clone(), |surface, message| {
                 surface.child(div().px_2().truncate().child(message))
             })
-            .context_menu(move |menu, w, cx| {
+            .context_menu(move |menu, w, _cx| {
                 crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
             })
             .into_any_element()

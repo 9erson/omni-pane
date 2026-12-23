@@ -107,7 +107,7 @@ fn segment_count(path: &Path) -> usize {
 /// Label for `path` using the last `depth + 1` display segments (basename
 /// plus `depth` parent segments), joined with " / ".
 fn labeled(path: &Path, depth: usize) -> String {
-    let mut segments: Vec<String> = path
+    let segments: Vec<String> = path
         .components()
         .filter_map(|c| match c {
             Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
@@ -127,7 +127,7 @@ fn labeled(path: &Path, depth: usize) -> String {
 #[cfg(test)]
 mod tests {
     use crate::dir_history::DirHistory;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     fn hist(visits: &[&str]) -> DirHistory {
         let mut h = DirHistory::new(None);

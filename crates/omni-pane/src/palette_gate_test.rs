@@ -134,7 +134,7 @@ fn directory_selection_alone_shows_the_selection_rows(cx: &mut TestAppContext) {
                 ws.state.set_explorer(false);
                 let a = f.a.clone();
                 let b = f.b.clone();
-                dir.update(cx, |files, cx| files.select_paths_for_test(&[a, b]));
+                dir.update(cx, |files, _cx| files.select_paths_for_test(&[a, b]));
                 let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
                 window.focus(&handle);
             });
@@ -162,7 +162,7 @@ fn sidebar_selection_alone_shows_the_selection_rows(cx: &mut TestAppContext) {
                 window.focus(&explorer_focus);
                 let root = f.root.clone();
                 ws.sidebar()
-                    .update(cx, |files, cx| files.select_paths_for_test(&[root]));
+                    .update(cx, |files, _cx| files.select_paths_for_test(&[root]));
             });
         })
         .unwrap();
@@ -189,9 +189,9 @@ fn stale_sidebar_with_focused_directory_shows_rows_and_acts_on_the_directory(
                 // (b): rows appear and dispatch must act on the directory.
                 let a = f.a.clone();
                 ws.sidebar()
-                    .update(cx, |files, cx| files.select_paths_for_test(&[a]));
+                    .update(cx, |files, _cx| files.select_paths_for_test(&[a]));
                 let b = f.b.clone();
-                dir.update(cx, |files, cx| files.select_paths_for_test(&[b]));
+                dir.update(cx, |files, _cx| files.select_paths_for_test(&[b]));
                 let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
                 window.focus(&handle);
             });
@@ -223,9 +223,9 @@ fn no_selection_anywhere_hides_the_rows(cx: &mut TestAppContext) {
         .update(cx, |_, window, cx| {
             f.workspace.update(cx, |ws, cx| {
                 ws.state.set_explorer(true);
-                dir.update(cx, |files, cx| files.select_paths_for_test(&[]));
+                dir.update(cx, |files, _cx| files.select_paths_for_test(&[]));
                 ws.sidebar()
-                    .update(cx, |files, cx| files.select_paths_for_test(&[]));
+                    .update(cx, |files, _cx| files.select_paths_for_test(&[]));
                 let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
                 window.focus(&handle);
             });

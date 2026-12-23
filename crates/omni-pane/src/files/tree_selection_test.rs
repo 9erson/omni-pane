@@ -237,7 +237,7 @@ fn shift_down_extends_and_plain_down_collapses(cx: &mut TestAppContext) {
         "⇧Down extends the anchored range with scroll-into-view wiring"
     );
     key(&window, cx, "down");
-    let (root, _sub, _a0, _b0, c) = temp_tree("keyboard");
+    let (_root, _sub, _a0, _b0, c) = temp_tree("keyboard");
     assert_eq!(
         selected_paths(&files, cx),
         vec![c.clone()],
@@ -336,7 +336,7 @@ fn hidden_toggle_off_prunes_hidden_selections(cx: &mut TestAppContext) {
 #[gpui::test]
 fn external_deletion_prunes_and_repairs_anchor_and_primary(cx: &mut TestAppContext) {
     let rec: Rc<RefCell<Recorder>> = Rc::default();
-    let (window, files, a, b, c) = tree_window("external-delete", rec.clone(), cx);
+    let (window, files, a, b, _c) = tree_window("external-delete", rec.clone(), cx);
     let (root, _sub, _a0, _b0, _c0) = temp_tree("external-delete");
     let c = root.join("c.txt");
     click(&window, cx, &a, &files, false, false);

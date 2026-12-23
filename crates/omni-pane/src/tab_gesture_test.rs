@@ -97,7 +97,7 @@ impl TabStrip {
             })
             .on_click({
                 let recorder = recorder.clone();
-                move |_, _, cx| {
+                move |_, _, _cx| {
                     recorder.borrow_mut().activated.push(id);
                 }
             })

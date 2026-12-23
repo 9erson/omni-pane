@@ -108,7 +108,7 @@ fn transforms_dispatch_through_the_unified_runner_with_single_undo(cx: &mut Test
     // The active tab is a text editor: the descriptor offers exactly the
     // 8 text transforms and four export choices.
     let labels = cx.update(|cx| {
-        workspace.update(cx, |workspace, cx| {
+        workspace.update(cx, |workspace, _cx| {
             let current = workspace.state.current();
             let tab = workspace.state.tab(current);
             let (sniffed, pathed) = match tab.map(|t| &t.resource) {

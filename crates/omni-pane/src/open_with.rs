@@ -272,7 +272,7 @@ pub(crate) fn discover_apps(files: &[PathBuf]) -> Vec<SubmenuItem> {
         .filter(|f| f.exists())
         .map(|f| f.as_path())
         .collect();
-    let Some(lead) = existing.first() else {
+    let Some(_lead) = existing.first() else {
         return build_submenu(None, &[]);
     };
     let urls: Option<Vec<Retained<NSURL>>> = existing.iter().map(NSURL::from_file_path).collect();

@@ -38,7 +38,7 @@ fn two_windows(
 ) {
     let dir_a = temp_tree(&format!("{tag}-a"));
     let dir_b = temp_tree(&format!("{tag}-b"));
-    let roots = (dir_a.clone(), dir_b.clone());
+    let _roots = (dir_a.clone(), dir_b.clone());
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(Preferences(Default::default()));
@@ -626,7 +626,7 @@ fn reveal_of_hidden_path_keeps_preference_and_selection(cx: &mut TestAppContext)
 
     files.update(cx, |f, cx| f.reveal(dotfile.clone(), cx));
     cx.run_until_parked();
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         assert!(!f.shows_hidden(), "the preference must stay off");
         assert!(
             !f.rows_for_test().contains(&dotfile),
@@ -643,7 +643,7 @@ fn reveal_of_hidden_path_keeps_preference_and_selection(cx: &mut TestAppContext)
     // but the preference and the visible selection are untouched.
     files.update(cx, |f, cx| f.reveal(dotdir.clone(), cx));
     cx.run_until_parked();
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         assert!(!f.shows_hidden(), "folder reveal keeps the preference off");
         assert_eq!(
             f.selected(),
@@ -672,7 +672,7 @@ fn toggle_off_keeps_directory_tab_in_dot_folder_and_filters_children(cx: &mut Te
         f.apply_hidden_preference(false, cx);
     });
     cx.run_until_parked();
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         assert!(!f.shows_hidden());
         assert_eq!(
             f.directory(),
@@ -710,12 +710,12 @@ fn toggle_off_prunes_mixed_and_all_hidden_selections(cx: &mut TestAppContext) {
     let files = edge_files_window("prune", vec![], &[], Some(root.clone()), true, cx);
 
     // Mixed selection: only the visible row survives.
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         f.select_paths_for_test(&[visible.clone(), dotfile.clone()])
     });
     files.update(cx, |f, cx| f.apply_hidden_preference(false, cx));
     cx.run_until_parked();
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         assert_eq!(
             f.selected_paths(),
             vec![visible.clone()],
@@ -729,11 +729,11 @@ fn toggle_off_prunes_mixed_and_all_hidden_selections(cx: &mut TestAppContext) {
         f.apply_hidden_preference(true, cx);
     });
     cx.run_until_parked();
-    files.update(cx, |f, cx| f.select_paths_for_test(&[dotfile.clone()]));
+    files.update(cx, |f, _cx| f.select_paths_for_test(&[dotfile.clone()]));
     cx.update(|cx| assert_eq!(files.read(cx).selected_paths(), vec![dotfile.clone()]));
     files.update(cx, |f, cx| f.apply_hidden_preference(false, cx));
     cx.run_until_parked();
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         assert!(
             f.selected_paths().is_empty(),
             "an all-hidden selection clears completely"
@@ -769,7 +769,7 @@ fn sidebar_all_hidden_prune_clears_the_single_mirror(cx: &mut TestAppContext) {
     // Toggle off: the row vanishes, the mirror must clear completely.
     files.update(cx, |f, cx| f.apply_hidden_preference(false, cx));
     cx.run_until_parked();
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         assert!(
             f.selected_paths().is_empty(),
             "an all-hidden sidebar selection clears completely"
@@ -783,7 +783,7 @@ fn sidebar_all_hidden_prune_clears_the_single_mirror(cx: &mut TestAppContext) {
 
     // The mirror also survives a refresh that never had a selection: the
     // reveal-protection path (already-empty model) is untouched.
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         f.select_paths_for_test(&[visible.clone()]);
     });
     files.update(cx, |f, cx| f.apply_hidden_preference(true, cx));
@@ -792,7 +792,7 @@ fn sidebar_all_hidden_prune_clears_the_single_mirror(cx: &mut TestAppContext) {
         f.refresh(cx);
     });
     cx.run_until_parked();
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         assert_eq!(
             f.selected(),
             Some(visible.as_path()),
@@ -827,7 +827,7 @@ fn expanded_dot_folders_retain_expansion_across_toggles(cx: &mut TestAppContext)
 
     files.update(cx, |f, cx| f.apply_hidden_preference(false, cx));
     cx.run_until_parked();
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         assert!(
             !f.rows_for_test().contains(&inner),
             "children filter while hidden is off"
@@ -892,7 +892,7 @@ fn dot_named_favorites_and_roots_stay_listed_with_children_filtered(cx: &mut Tes
         f.apply_hidden_preference(true, cx);
     });
     cx.run_until_parked();
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         let rows = f.rows_for_test();
         assert!(
             rows.contains(&dotroot.join(".dotchild")),
@@ -924,7 +924,7 @@ fn dotfiles_only_folder_flips_placeholder_and_badges_match_visible_rows(cx: &mut
         assert!(rows.contains(&dotonly.join(".h1")) && rows.contains(&dotonly.join(".h2")));
         let annotations = f.row_annotations_for_test();
         assert!(
-            !annotations.iter().any(|(p, placeholder, _)| *placeholder),
+            !annotations.iter().any(|(_p, placeholder, _)| *placeholder),
             "no placeholder while real children render"
         );
         assert_eq!(
@@ -939,7 +939,7 @@ fn dotfiles_only_folder_flips_placeholder_and_badges_match_visible_rows(cx: &mut
         f.apply_hidden_preference(false, cx);
     });
     cx.run_until_parked();
-    files.update(cx, |f, cx| {
+    files.update(cx, |f, _cx| {
         let rows = f.rows_for_test();
         assert!(
             !rows.contains(&dotonly.join(".h1")) && !rows.contains(&dotonly.join(".h2")),

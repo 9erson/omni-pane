@@ -266,7 +266,7 @@ fn directory_tab_modifier_double_click_does_not_navigate(cx: &mut TestAppContext
         Some(root.clone()),
         cx,
     );
-    let sub = root.join("sub");
+    let _sub = root.join("sub");
     click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 1, true);
     click(&window, cx, DIR_ROW_X, DIR_FOLDER_Y, 2, true);
     assert_eq!(
@@ -318,7 +318,7 @@ fn directory_tab_file_double_click_opens_permanently_exactly_once(cx: &mut TestA
 #[gpui::test]
 fn directory_tab_modifier_double_click_does_not_open_file(cx: &mut TestAppContext) {
     let root = temp_tree("tab-file-mod");
-    let file = root.join("note.txt");
+    let _file = root.join("note.txt");
     let rec: Rc<RefCell<Recorder>> = Rc::default();
     let (window, files) = files_window(rec.clone(), vec![root.clone()], Some(root.clone()), cx);
     click(&window, cx, DIR_ROW_X, DIR_FILE_Y, 1, true);

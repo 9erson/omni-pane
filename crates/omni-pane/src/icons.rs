@@ -10,9 +10,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Logical slot in device-independent points; rasterization doubles it
-/// for 2× Retina.
-pub const SLOT_PX: u16 = 16;
 /// Rasterized bitmap edge (2× the 16pt logical slot).
 pub const BITMAP_PX: u16 = 32;
 /// Bounded in-memory cache size; entries never persist anywhere.
@@ -567,6 +564,7 @@ mod tests {
                 color: 7,
             }
         }
+        #[allow(dead_code)]
         fn hits(&self) -> usize {
             self.hits.load(std::sync::atomic::Ordering::SeqCst)
         }

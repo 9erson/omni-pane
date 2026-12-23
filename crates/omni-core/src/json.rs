@@ -119,7 +119,6 @@ mod scanner {
             depth: 0,
             mode,
             out,
-            seen: Vec::new(),
         };
         state.skip_ws();
         if state.value().is_none() {
@@ -140,10 +139,6 @@ mod scanner {
         depth: usize,
         mode: Mode,
         out: &'a mut String,
-        /// One entry per open object: hashes of the keys seen so far. A
-        /// hash hit means a duplicate key (or an extraordinary collision)
-        /// — either way we bail and let serde decide.
-        seen: Vec<Vec<u64>>,
     }
 
     impl<'a> ScanState<'a> {
@@ -557,7 +552,7 @@ mod scanner {
     fn key_hash(key: &str) -> u64 {
         let bytes = key.as_bytes();
         let mut state = bytes.len() as u64;
-        let mut word_at = |at: usize| {
+        let word_at = |at: usize| {
             let end = (at + 8).min(bytes.len());
             let mut word = [0u8; 8];
             word[..end - at].copy_from_slice(&bytes[at..end]);

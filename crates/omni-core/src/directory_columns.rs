@@ -584,7 +584,6 @@ mod tests {
         // 4-column (700), 3-column (440: no Kind), 2-column (300: Size only).
         for available in [700.0, 440.0, 300.0] {
             let snap = layout.start_drag(available, CHROME);
-            let before = layout.resolve(available, CHROME);
             // Interior borders: every visible trailing column, plus Name.
             for left in [
                 DirectoryColumn::Name,
