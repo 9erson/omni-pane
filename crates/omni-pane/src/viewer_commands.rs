@@ -145,6 +145,18 @@ pub(crate) enum SheetCommand {
     /// Continuous multiplicative pinch zoom from the current effective scale.
     ZoomBy(f64),
     ZoomActual,
+    /// Commit the open inline cell edit and move the selection down (#417).
+    /// Bound to Enter while the cell-edit input is focused; the movement
+    /// decision comes from `omni_core::sheet_edit::commit_move`.
+    CommitCellEditDown,
+    /// Commit the open inline cell edit and move the selection right,
+    /// wrapping to the next visual row's first cell (#417). Bound to Tab
+    /// while the cell-edit input is focused.
+    CommitCellEditRight,
+    /// Cancel the open inline cell edit, restore the pre-edit value and
+    /// refocus the grid (#417). Bound to Escape while the cell-edit input
+    /// is focused.
+    CancelCellEdit,
 }
 
 /// Word document viewer verbs. `ZoomBy` carries a continuous pinch factor

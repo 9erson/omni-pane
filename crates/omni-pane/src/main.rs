@@ -84,6 +84,8 @@ mod pane_popover;
 mod pdf;
 mod reading;
 mod settings_panel;
+#[cfg(test)]
+mod sheet_cell_edit_test;
 mod shortcuts_sheet;
 #[cfg(test)]
 mod sidebar_keyboard_test;

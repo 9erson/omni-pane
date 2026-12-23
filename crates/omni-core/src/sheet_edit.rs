@@ -218,9 +218,197 @@ pub fn visible_order<'a>(
     order
 }
 
+/// One in-flight inline cell edit (#417). The GPUI host owns the focused
+/// input; this session owns the decision: what the keystroke seeded, what
+/// commit writes back through `SheetEdits::set_cell` (the only write path),
+/// and what a cancel restores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellEditSession {
+    sheet: usize,
+    row: usize,
+    col: usize,
+    original: String,
+    draft: String,
+}
+
+/// Where the selection goes after a commit lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitMove {
+    /// Enter: the next visual row, same column.
+    Down,
+    /// Tab: the next column, wrapping to the next visual row's first cell.
+    Right,
+}
+
+impl CellEditSession {
+    /// Type-to-edit start: the keystroke replaces the cell content.
+    pub fn seeded(sheet: usize, row: usize, col: usize, current: &str, seed: char) -> Self {
+        Self {
+            sheet,
+            row,
+            col,
+            original: current.to_owned(),
+            draft: seed.to_string(),
+        }
+    }
+
+    /// Preserving start — reserved for the later double-click host; the
+    /// draft begins as the existing content instead of a keystroke.
+    pub fn preserved(sheet: usize, row: usize, col: usize, current: &str) -> Self {
+        Self {
+            sheet,
+            row,
+            col,
+            original: current.to_owned(),
+            draft: current.to_owned(),
+        }
+    }
+
+    /// The `(sheet, row, col)` the edit is bound to, for the host's
+    /// per-target input bookkeeping.
+    pub fn target(&self) -> (usize, usize, usize) {
+        (self.sheet, self.row, self.col)
+    }
+
+    pub fn draft(&self) -> &str {
+        &self.draft
+    }
+
+    /// The pre-edit value a cancel restores.
+    pub fn original(&self) -> &str {
+        &self.original
+    }
+
+    /// The host syncs the focused input's live text into the session.
+    pub fn set_draft(&mut self, draft: String) {
+        self.draft = draft;
+    }
+
+    /// Commit decision: the target plus the value the host writes through
+    /// `SheetEdits::set_cell`.
+    pub fn commit(self) -> (usize, usize, usize, String) {
+        let Self {
+            sheet,
+            row,
+            col,
+            draft,
+            ..
+        } = self;
+        (sheet, row, col, draft)
+    }
+
+    /// Cancel decision: the target plus the pre-edit value. The host never
+    /// wrote the draft, so restoring is the absence of a write.
+    pub fn cancel(self) -> (usize, usize, usize, String) {
+        let Self {
+            sheet,
+            row,
+            col,
+            original,
+            ..
+        } = self;
+        (sheet, row, col, original)
+    }
+}
+
+/// Resolve the post-commit movement through the sorted/filtered visual
+/// order so Enter/Tab land on the correct source cell. Returns
+/// `(visual_row, source_row, col)` of the next target, or `None` at the
+/// grid edge (last row, or last cell of the last row).
+pub fn commit_move(
+    order: &[usize],
+    source_row: usize,
+    col: usize,
+    cols: usize,
+    direction: CommitMove,
+) -> Option<(usize, usize, usize)> {
+    let visual = order.iter().position(|&r| r == source_row)?;
+    match direction {
+        CommitMove::Down => {
+            let next = *order.get(visual + 1)?;
+            Some((visual + 1, next, col))
+        }
+        CommitMove::Right => {
+            if col + 1 < cols {
+                Some((visual, source_row, col + 1))
+            } else {
+                let next = *order.get(visual + 1)?;
+                Some((visual + 1, next, 0))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_session_replaces_content_and_preserves_the_original() {
+        let session = CellEditSession::seeded(1, 2, 3, "42", 'x');
+        assert_eq!(session.target(), (1, 2, 3));
+        assert_eq!(session.draft(), "x", "the keystroke replaces the content");
+        assert_eq!(session.original(), "42");
+        assert_eq!(session.commit(), (1, 2, 3, "x".into()));
+    }
+
+    #[test]
+    fn preserved_session_starts_from_existing_content() {
+        let mut session = CellEditSession::preserved(0, 0, 0, "keep");
+        assert_eq!(session.draft(), "keep");
+        assert_eq!(session.original(), "keep");
+        session.set_draft("keep!".into());
+        assert_eq!(session.commit(), (0, 0, 0, "keep!".into()));
+    }
+
+    #[test]
+    fn cancel_restores_the_pre_edit_value() {
+        let mut session = CellEditSession::seeded(0, 1, 1, "old", 'n');
+        session.set_draft("new text".into());
+        assert_eq!(session.cancel(), (0, 1, 1, "old".into()));
+    }
+
+    #[test]
+    fn commit_move_down_follows_visual_order_and_stops_at_the_end() {
+        // Sorted view: visual rows are [2, 0, 1]; filtered-out source row 3
+        // is never a movement target.
+        let order = [2, 0, 1];
+        assert_eq!(
+            commit_move(&order, 2, 1, 4, CommitMove::Down),
+            Some((1, 0, 1)),
+            "Enter steps to the next visual row's same column"
+        );
+        assert_eq!(
+            commit_move(&order, 1, 1, 4, CommitMove::Down),
+            None,
+            "Enter on the last visual row stays put"
+        );
+        assert_eq!(
+            commit_move(&order, 3, 0, 4, CommitMove::Down),
+            None,
+            "a filtered-out source row has no movement"
+        );
+    }
+
+    #[test]
+    fn commit_move_right_advances_and_wraps_to_the_next_visual_row() {
+        let order = [2, 0, 1];
+        assert_eq!(
+            commit_move(&order, 2, 0, 3, CommitMove::Right),
+            Some((0, 2, 1)),
+            "Tab advances within the row"
+        );
+        assert_eq!(
+            commit_move(&order, 2, 2, 3, CommitMove::Right),
+            Some((1, 0, 0)),
+            "Tab past the last column wraps to the next visual row"
+        );
+        assert_eq!(
+            commit_move(&order, 1, 2, 3, CommitMove::Right),
+            None,
+            "Tab on the last cell of the last row stays put"
+        );
+    }
 
     #[test]
     fn cell_edits_overlay_baseline_and_track_dirty_and_undo() {

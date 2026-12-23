@@ -628,6 +628,14 @@ impl TabView {
         }
     }
 
+    /// The spreadsheet view, for #417 windowed tests and dispatch seams.
+    pub(super) fn as_sheet(&self) -> Option<&Entity<crate::xlsx::SheetView>> {
+        match self {
+            Self::Sheet(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_large(&self) -> bool {
         match self {
             Self::Large(_) => true,
@@ -948,7 +956,7 @@ impl TabView {
             Self::Sheet(view) => {
                 if let ViewerCommand::Sheet(sheet) = cmd {
                     let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_sheet_command(sheet, cx));
+                    view.update(cx, |view, cx| view.apply_sheet_command(sheet, w, cx));
                     true
                 } else {
                     false

@@ -35,6 +35,16 @@ pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
 pub(crate) const KEY_CTX_PDF_EDIT_INPUT: &str = "PdfHudEdit";
 pub(crate) const KEY_CTX_PDF_SEARCH_INPUT: &str = "PdfSearch > Input";
 pub(crate) const KEY_CTX_SHEET_NON_INPUT: &str = "SheetViewer && !Input";
+/// The inline cell-edit input wrapper inside the sheet viewer (#417). The
+/// descendant form matches at the input node's depth, equal to the input's
+/// own bindings, so the later-registered commit/cancel rows win the
+/// same-keystroke race (Enter, Tab, Escape would otherwise newline,
+/// indent or clear the draft first).
+pub(crate) const KEY_CTX_SHEET_EDIT_INPUT: &str = "SheetCellEdit > Input";
+/// The key context the cell-edit input's wrapper element carries; the
+/// binding rows use [`KEY_CTX_SHEET_EDIT_INPUT`] so the predicate's depth
+/// matches the input's own bindings and the later registration wins.
+pub(crate) const KEY_CTX_SHEET_EDIT_PRIMARY: &str = "SheetCellEdit";
 pub(crate) const KEY_CTX_AUDIO_NON_INPUT: &str = "AudioViewer && !Input";
 pub(crate) const KEY_CTX_FILES_NON_INPUT: &str = "Files && !Input";
 
@@ -1196,6 +1206,25 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("cmd-+", sheet(SheetCommand::ZoomIn), KEY_CTX_SHEET),
     ("cmd--", sheet(SheetCommand::ZoomOut), KEY_CTX_SHEET),
     ("cmd-0", sheet(SheetCommand::ZoomActual), KEY_CTX_SHEET),
+    // Inline cell-edit input (#417): Enter/Tab commit-and-move, Escape
+    // cancels. These must sit after `gpui_component::init` in install
+    // order so they win the same-depth keymap race against the input's own
+    // enter/tab/escape bindings.
+    (
+        "enter",
+        sheet(SheetCommand::CommitCellEditDown),
+        KEY_CTX_SHEET_EDIT_INPUT,
+    ),
+    (
+        "tab",
+        sheet(SheetCommand::CommitCellEditRight),
+        KEY_CTX_SHEET_EDIT_INPUT,
+    ),
+    (
+        "escape",
+        sheet(SheetCommand::CancelCellEdit),
+        KEY_CTX_SHEET_EDIT_INPUT,
+    ),
     // Word document viewer (5)
     ("cmd-shift-=", doc(DocCommand::ZoomIn), KEY_CTX_DOC),
     ("cmd-=", doc(DocCommand::ZoomIn), KEY_CTX_DOC),

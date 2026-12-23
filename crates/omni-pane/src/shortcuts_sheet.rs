@@ -428,6 +428,13 @@ fn viewer_action_label(command: &Command) -> Option<String> {
             );
         }
         Command::Viewer(ViewerCommand::Sheet(SheetCommand::ClearSelection)) => "Clear Selection",
+        Command::Viewer(ViewerCommand::Sheet(SheetCommand::CommitCellEditDown)) => {
+            "Commit Cell Edit and Move Down"
+        }
+        Command::Viewer(ViewerCommand::Sheet(SheetCommand::CommitCellEditRight)) => {
+            "Commit Cell Edit and Move Right"
+        }
+        Command::Viewer(ViewerCommand::Sheet(SheetCommand::CancelCellEdit)) => "Cancel Cell Edit",
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanUp)) => "Pan Image Up",
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanDown)) => "Pan Image Down",
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanLeft)) => "Pan Image Left",

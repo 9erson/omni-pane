@@ -1004,6 +1004,10 @@ pub struct SheetView {
     saving: bool,
     edit_target: Option<(usize, usize)>,
     edit_subscription: Option<gpui::Subscription>,
+    /// The in-flight inline cell edit (#417). `Some` exactly while the
+    /// shared per-target input is open; commit and cancel decisions come
+    /// from the pure `CellEditSession` in omni-core.
+    cell_edit: Option<omni_core::sheet_edit::CellEditSession>,
     order: Arc<Vec<usize>>,
     filter: String,
     sort: Option<(usize, bool)>,
@@ -1053,6 +1057,7 @@ impl SheetView {
             saving: false,
             edit_target: None,
             edit_subscription: None,
+            cell_edit: None,
             order: Arc::default(),
             filter: String::new(),
             sort: None,
@@ -1329,6 +1334,7 @@ impl SheetView {
     pub fn apply_sheet_command(
         &mut self,
         cmd: crate::viewer_commands::SheetCommand,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::viewer_commands::SheetCommand;
@@ -1366,7 +1372,7 @@ impl SheetView {
             }
             SheetCommand::ToggleEdit => {
                 self.editing = !self.editing;
-                self.edit_target = None;
+                self.close_editor();
                 self.formulas = false;
                 self.paste.clear();
                 if !self.editing {
@@ -1395,6 +1401,13 @@ impl SheetView {
                 self.zoom.set_actual_size();
                 cx.notify();
             }
+            SheetCommand::CommitCellEditDown => {
+                self.commit_cell_edit(Some(omni_core::sheet_edit::CommitMove::Down), window, cx)
+            }
+            SheetCommand::CommitCellEditRight => {
+                self.commit_cell_edit(Some(omni_core::sheet_edit::CommitMove::Right), window, cx)
+            }
+            SheetCommand::CancelCellEdit => self.cancel_cell_edit(window, cx),
         }
     }
 
@@ -1412,44 +1425,167 @@ impl SheetView {
 
     // Each input owns exactly one source coordinate, including in a sorted
     // view. A fresh input keeps text undo from crossing cell boundaries.
-    fn bind_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.editing.then(|| self.selected_source()).flatten();
-        if target == self.edit_target {
-            return;
-        }
-        self.edit_target = target;
-        self.edit_subscription = None;
+    // The editor exists only while a `CellEditSession` is open: typing a
+    // printable character on the focused grid opens it seeded (#417), and
+    // commit/cancel close it. Nothing writes through `set_cell` until the
+    // commit decision, so Escape restores by never having applied.
+    fn open_editor(
+        &mut self,
+        session: omni_core::sheet_edit::CellEditSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_editor();
+        let (_, r, c) = session.target();
+        let value = session.draft().to_owned();
+        self.cell_edit = Some(session);
+        self.edit_target = Some((r, c));
         self.paste.clear();
-        let Some((r, c)) = target else {
-            return;
-        };
-        let loaded = self.loaded.as_ref().unwrap();
-        let value = loaded.value(&self.edits, self.sheet, r, c).to_owned();
-        self.edit_input = cx.new(|cx| {
-            gpui_component::input::InputState::new(window, cx)
-                .multi_line(true)
-                .default_value(value)
+        self.edit_input =
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).default_value(value));
+        self.edit_input.update(cx, |input, cx| {
+            // Seeded edits append after the keystroke: park the cursor at
+            // the end of the seeded text (this also focuses the input).
+            input.set_cursor_position(
+                gpui_component::input::Position::new(0, u32::MAX),
+                window,
+                cx,
+            );
         });
         self.edit_subscription = Some(cx.subscribe(
             &self.edit_input,
             move |this, input, event, cx| {
+                // The draft lives in the session until commit; no write
+                // path touches `SheetEdits` while the edit is open.
                 if matches!(event, gpui_component::input::InputEvent::Change)
-                    && this.edit_target == Some((r, c))
+                    && let Some(session) = &mut this.cell_edit
                 {
-                    let Some(sheet) = &this.loaded else {
-                        return;
-                    };
-                    let text = input.read(cx).value().to_string();
-                    if this
-                        .edits
-                        .set_cell(this.sheet as usize, r, c, &sheet.grid[r][c].text, text)
-                    {
-                        this.save_status = Some("Unsaved changes".into());
-                        cx.notify();
-                    }
+                    session.set_draft(input.read(cx).value().to_string());
                 }
             },
         ));
+    }
+
+    fn close_editor(&mut self) {
+        self.cell_edit = None;
+        self.edit_target = None;
+        self.edit_subscription = None;
+    }
+
+    /// Type-to-edit start (#417): only in Edit mode, only while the sheet
+    /// grid holds focus, and only with no edit in progress. Printable
+    /// characters are not keystroke-bindable in the registry, so this is
+    /// an `on_key_down` listener on the sheet surface rather than a
+    /// keymap binding.
+    fn on_surface_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editing || self.cell_edit.is_some() {
+            return;
+        }
+        if !self.shell.focus.is_focused(window) {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.control
+            || keystroke.modifiers.alt
+            || keystroke.modifiers.platform
+            || keystroke.modifiers.function
+        {
+            return;
+        }
+        let key = keystroke.key.as_str();
+        let seed = match key {
+            "space" => ' ',
+            k if k.chars().count() == 1 => k.chars().next().unwrap(),
+            _ => return,
+        };
+        let seed = if keystroke.modifiers.shift {
+            seed.to_ascii_uppercase()
+        } else {
+            seed
+        };
+        let Some((r, c)) = self.selected_source() else {
+            return;
+        };
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let current = loaded.value(&self.edits, self.sheet, r, c).to_owned();
+        let session = omni_core::sheet_edit::CellEditSession::seeded(
+            self.sheet as usize,
+            r,
+            c,
+            &current,
+            seed,
+        );
+        self.open_editor(session, window, cx);
+        cx.notify();
+    }
+
+    /// Commit decision executed: write once through `SheetEdits::set_cell`,
+    /// then move the selection through the visual order when the pure
+    /// `commit_move` says so. Enter/Tab refocus the grid so typing starts
+    /// the next edit.
+    fn commit_cell_edit(
+        &mut self,
+        direction: Option<omni_core::sheet_edit::CommitMove>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut session) = self.cell_edit.take() else {
+            return;
+        };
+        // The Change subscription keeps the session draft in sync; reading
+        // the input here is the final word at commit time.
+        session.set_draft(self.edit_input.read(cx).value().to_string());
+        let (_, r, c) = session.target();
+        let (_, _, _, value) = session.commit();
+        self.close_editor();
+        self.paste.clear();
+        if let Some(sheet) = &self.loaded
+            && self
+                .edits
+                .set_cell(self.sheet as usize, r, c, &sheet.grid[r][c].text, value)
+        {
+            self.save_status = Some("Unsaved changes".into());
+        }
+        if let Some(direction) = direction
+            && let Some(sheet) = &self.loaded
+            && let Some((visual_row, _source_row, col)) = omni_core::sheet_edit::commit_move(
+                &self.order,
+                r,
+                c,
+                sheet.cols as usize,
+                direction,
+            )
+        {
+            let head = (
+                sheet.start.0 + visual_row as u32,
+                sheet.start.1 + col as u32,
+            );
+            self.selection = Some((head, head));
+            self.reveal_cell(head);
+        }
+        window.focus(&self.shell.focus);
+        cx.notify();
+    }
+
+    /// Cancel decision executed: the draft was never written, so restoring
+    /// the pre-edit value is the absence of a write; the grid takes focus
+    /// back so its bindings resume.
+    fn cancel_cell_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.cell_edit.take() else {
+            return;
+        };
+        let _ = session.cancel();
+        self.close_editor();
+        self.paste.clear();
+        window.focus(&self.shell.focus);
+        cx.notify();
     }
 
     fn refresh_order(&mut self) {
@@ -1813,8 +1949,7 @@ impl SheetView {
             return;
         }
         self.edits.reset();
-        self.edit_target = None;
-        self.edit_subscription = None;
+        self.close_editor();
         self.disk_source = None;
         self.filter.clear();
         self.sort = None;
@@ -2016,6 +2151,12 @@ impl SheetView {
         let Some(cell) = self.cell_at(event.position) else {
             return;
         };
+        // A click on another cell while an edit is open commits it instead
+        // of discarding the text: commit-then-select, never refocus while
+        // the edit is still open (#417).
+        if self.cell_edit.is_some() {
+            self.commit_cell_edit(None, window, cx);
+        }
         window.focus(&self.shell.focus);
         if event.modifiers.shift
             && let Some((anchor, _)) = self.selection
@@ -2399,7 +2540,7 @@ impl SheetView {
                     && sheet.refusal(&self.path).is_some()
                 {
                     self.edits.reset();
-                    self.edit_target = None;
+                    self.close_editor();
                     self.editing = false;
                     self.refresh_order();
                     self.save_status = Some("Returned to original values".into());
@@ -2411,7 +2552,7 @@ impl SheetView {
                 } else {
                     self.edits.redo();
                 }
-                self.edit_target = None;
+                self.close_editor();
                 self.paste.clear();
                 self.save_status = None;
             }
@@ -2458,7 +2599,7 @@ impl SheetView {
                             );
                         }
                     }
-                    self.edit_target = None;
+                    self.close_editor();
                     self.save_status = None;
                 }
             }
@@ -2591,8 +2732,49 @@ impl SheetView {
         }
         if let Some((r, c)) = self.edit_target {
             let at = address((sheet.start.0 + r as u32, sheet.start.1 + c as u32));
+            // The cell-edit input's wrapper carries the SheetCellEdit key
+            // context: the registry's Enter/Tab/Escape rows (#417) are bound
+            // to `Input && SheetCellEdit`, which the keymap resolves ahead
+            // of the input's own newline/indent/clear actions. The wrapper's
+            // Run listener commits and stops propagation so the input never
+            // mutates the draft first.
             surface = surface.child(
                 bar("sheet-edit")
+                    .key_context(crate::command_registry::KEY_CTX_SHEET_EDIT_PRIMARY)
+                    .on_action(
+                        cx.listener(|this, action: &crate::commands::Run, window, cx| {
+                            let crate::commands::Command::Viewer(
+                                crate::viewer_commands::ViewerCommand::Sheet(sheet_cmd),
+                            ) = action.command
+                            else {
+                                return;
+                            };
+                            use crate::viewer_commands::SheetCommand;
+                            match sheet_cmd {
+                                SheetCommand::CommitCellEditDown => {
+                                    this.commit_cell_edit(
+                                        Some(omni_core::sheet_edit::CommitMove::Down),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }
+                                SheetCommand::CommitCellEditRight => {
+                                    this.commit_cell_edit(
+                                        Some(omni_core::sheet_edit::CommitMove::Right),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }
+                                SheetCommand::CancelCellEdit => {
+                                    this.cancel_cell_edit(window, cx);
+                                    cx.stop_propagation();
+                                }
+                                _ => {}
+                            }
+                        }),
+                    )
                     .child(at)
                     .child(
                         div()
@@ -2852,9 +3034,70 @@ impl SheetView {
     }
 }
 
+/// Windowed-test seams for #417: read-only observation of the session
+/// state plus the two inputs the windowed flow needs (sort and click
+/// geometry). No production behavior lives here.
+#[cfg(test)]
+impl SheetView {
+    pub(crate) fn grid_focus_for_test(&self) -> gpui::FocusHandle {
+        self.shell.focus.clone()
+    }
+
+    pub(crate) fn selection_source_for_test(&self) -> Option<(usize, usize)> {
+        self.selected_source()
+    }
+
+    pub(crate) fn cell_value_for_test(&self, r: usize, c: usize) -> String {
+        let sheet = self.loaded.as_ref().expect("sheet loaded");
+        sheet.value(&self.edits, self.sheet, r, c).to_owned()
+    }
+
+    /// `(session target, live input text)` while an inline edit is open.
+    pub(crate) fn cell_edit_draft_for_test(
+        &self,
+        cx: &App,
+    ) -> Option<((usize, usize, usize), String)> {
+        let target = self.cell_edit.as_ref()?.target();
+        Some((target, self.edit_input.read(cx).value().to_string()))
+    }
+
+    pub(crate) fn editor_focus_for_test(&self, cx: &App) -> gpui::FocusHandle {
+        self.edit_input.read(cx).focus_handle(cx)
+    }
+
+    /// What the Find & sort panel's A–Z / Z–A buttons do to the visual
+    /// order, without routing through the toolbar UI.
+    pub(crate) fn sort_column_for_test(&mut self, col: usize, desc: bool) {
+        self.sort = Some((col, desc));
+        self.refresh_order();
+    }
+
+    /// The inverse of `cell_at`: the window point at the center of the
+    /// given `(visual_row, col)` cell, for synthesized clicks.
+    pub(crate) fn cell_point_for_test(
+        &self,
+        visual_row: usize,
+        col: usize,
+    ) -> Option<gpui::Point<gpui::Pixels>> {
+        let sheet = self.loaded.as_ref()?;
+        if visual_row >= self.order.len() || col >= sheet.cols as usize {
+            return None;
+        }
+        let z = self.zoom_scale();
+        let scroll_top = (-px_f64(self.scroll_offset.y)).max(0.0);
+        let x = px_f64(self.viewport_bounds.origin.x)
+            + GUTTER_WIDTH * z
+            + (col as f64 + 0.5) * (COL_WIDTH * z)
+            - self.scroll_left();
+        let y = px_f64(self.viewport_bounds.origin.y)
+            + (visual_row as f64 + 0.5) * (ROW_HEIGHT * z)
+            - scroll_top;
+        Some(point(px(x as f32), px(y as f32)))
+    }
+}
+
 impl Render for SheetView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.bind_editor(window, cx);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.shell.workspace_run.clone();
         let is_editing = self.editing;
         let export_only = self
@@ -2966,6 +3209,7 @@ impl Render for SheetView {
             .bg(cx.theme().background)
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_key_down(cx.listener(Self::on_surface_key_down))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
