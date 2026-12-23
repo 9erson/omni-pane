@@ -464,6 +464,55 @@ impl MediaState {
     }
 }
 
+/// Camera RAW subtype labels keyed by lowercase extension (#430): the
+/// ImageIO-decodable RAW subtypes the preview-parity slice enumerates.
+const RAW_EXTENSIONS: &[(&str, &str)] = &[
+    ("dng", "DNG"),
+    ("cr2", "CR2"),
+    ("cr3", "CR3"),
+    ("nef", "NEF"),
+    ("arw", "ARW"),
+    ("raf", "RAF"),
+    ("orf", "ORF"),
+    ("rw2", "RW2"),
+    ("pef", "PEF"),
+    ("srw", "SRW"),
+    ("fff", "FFF"),
+    ("3fr", "3FR"),
+    ("iiq", "IIQ"),
+    ("mos", "MOS"),
+    ("dcr", "DCR"),
+    ("erf", "ERF"),
+    ("mrw", "MRW"),
+    ("dxo", "DXO"),
+];
+
+/// Camera RAW subtype label for a file extension (case-insensitive), or `None`
+/// when the extension is not a recognized RAW subtype.
+pub fn raw_format_from_extension(ext: &str) -> Option<&'static str> {
+    RAW_EXTENSIONS
+        .iter()
+        .find(|(known, _)| ext.eq_ignore_ascii_case(known))
+        .map(|(_, label)| *label)
+}
+
+/// True when `label` is one of the Camera RAW subtype labels (or the generic
+/// Apple Raw JPEG label).
+pub fn is_raw_image_format(label: &str) -> bool {
+    label == "RAW" || RAW_EXTENSIONS.iter().any(|(_, l)| *l == label)
+}
+
+/// True when `label` names a format decoded in-process through the platform
+/// ImageIO seam ([`crate::image_decoder`]) rather than the `image` crate: the
+/// HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG 2000, OpenEXR, Radiance
+/// HDR, MPO, JPE, and Apple Raw JPEG (#430).
+pub fn is_imageio_decode_format(label: &str) -> bool {
+    matches!(
+        label,
+        "HEIC" | "HEIF" | "AVIF" | "JXL" | "JP2" | "EXR" | "HDR" | "MPO" | "JPE" | "RAW"
+    ) || is_raw_image_format(label)
+}
+
 fn format_from_extension(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("png") {
@@ -482,19 +531,50 @@ fn format_from_extension(path: &Path) -> Option<&'static str> {
         Some("SVG")
     } else if ext.eq_ignore_ascii_case("heic") {
         Some("HEIC")
-    } else if ext.eq_ignore_ascii_case("heif") {
+    } else if ext.eq_ignore_ascii_case("heif") || ext.eq_ignore_ascii_case("hif") {
         Some("HEIF")
     } else if ext.eq_ignore_ascii_case("avif") {
         Some("AVIF")
+    } else if ext.eq_ignore_ascii_case("heifs") {
+        // HEIF sequence container routes through the same ImageIO path (#430).
+        Some("HEIF")
+    } else if ext.eq_ignore_ascii_case("heics") {
+        Some("HEIC")
+    } else if ext.eq_ignore_ascii_case("avci") || ext.eq_ignore_ascii_case("avcs") {
+        // AVC still-image/sequence containers share the AVIF decode path.
+        Some("AVIF")
+    } else if ext.eq_ignore_ascii_case("jxl") {
+        Some("JXL")
+    } else if ext.eq_ignore_ascii_case("jp2")
+        || ext.eq_ignore_ascii_case("jpf")
+        || ext.eq_ignore_ascii_case("jpx")
+        || ext.eq_ignore_ascii_case("j2k")
+        || ext.eq_ignore_ascii_case("j2c")
+    {
+        Some("JP2")
+    } else if ext.eq_ignore_ascii_case("exr") {
+        Some("EXR")
+    } else if ext.eq_ignore_ascii_case("hdr") || ext.eq_ignore_ascii_case("pic") {
+        Some("HDR")
+    } else if ext.eq_ignore_ascii_case("mpo") {
+        Some("MPO")
+    } else if ext.eq_ignore_ascii_case("jpe") {
+        Some("JPE")
     } else {
-        None
+        raw_format_from_extension(ext)
     }
 }
 
 fn image_format_from_mime(mime: &str, ext_format: Option<&'static str>) -> Option<&'static str> {
     match mime {
         "image/png" => Some("PNG"),
-        "image/jpeg" => Some("JPEG"),
+        // MPO and JPE keep their own labels so the multi-picture container and
+        // the .jpe alias route through the ImageIO seam (#430).
+        "image/jpeg" => Some(match ext_format {
+            Some("MPO") => "MPO",
+            Some("JPE") => "JPE",
+            _ => "JPEG",
+        }),
         "image/webp" => Some("WebP"),
         "image/gif" => Some("GIF"),
         "image/bmp" => Some("BMP"),
@@ -505,6 +585,10 @@ fn image_format_from_mime(mime: &str, ext_format: Option<&'static str>) -> Optio
             "HEIC"
         }),
         "image/avif" => Some("AVIF"),
+        "image/jp2" => Some("JP2"),
+        "image/jxl" => Some("JXL"),
+        "image/x-exr" => Some("EXR"),
+        "image/vnd.radiance" => Some("HDR"),
         // XML-prefixed SVGs match infer's `text/xml` rule; keep SVG only for `.svg`.
         "text/xml" if ext_format == Some("SVG") => Some("SVG"),
         // Known non-image types (PDF, archives, executables, etc.) keep existing behavior.
@@ -513,8 +597,10 @@ fn image_format_from_mime(mime: &str, ext_format: Option<&'static str>) -> Optio
 }
 
 /// Detect ISO-BMFF `ftyp` still-image brands (`heic`, `heix`, `hevc`, `hevx`,
-/// `heim`, `heis`, `mif1`/`msf1`+HEIF/AVIF, `avif`/`avis`) that `infer` may
-/// not classify on its own (for example `mif1` with `heif` or `hevc` brands).
+/// `heim`, `heis`, `hevm`/`hevs`/`hevf` sequence brands, `mif1`/`msf1`+HEIF/AVIF,
+/// `avif`/`avis`, `avci`/`avcs`) that `infer` may not classify on its own (for
+/// example `mif1` with `heif` or `hevc` brands), plus the Canon RAW `crx`
+/// container (#430).
 fn detect_isobmff_image_format(
     buf: &[u8],
     ext_format: Option<&'static str>,
@@ -533,12 +619,15 @@ fn detect_isobmff_image_format(
     } else {
         "HEIC"
     };
-    if matches!(major, b"avif" | b"avis") {
+    if matches!(major, b"avif" | b"avis" | b"avci" | b"avcs") {
         return Some("AVIF");
+    }
+    if matches!(major, b"crx ") {
+        return Some("CR3");
     }
     if matches!(
         major,
-        b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis"
+        b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs" | b"hevf"
     ) {
         return Some(heif_label);
     }
@@ -546,12 +635,24 @@ fn detect_isobmff_image_format(
     let mut offset = 16;
     while offset + 4 <= end {
         let brand = &buf[offset..offset + 4];
-        if matches!(brand, b"avif" | b"avis") {
+        if matches!(brand, b"avif" | b"avis" | b"avci" | b"avcs") {
             return Some("AVIF");
+        }
+        if matches!(brand, b"crx ") {
+            return Some("CR3");
         }
         if matches!(
             brand,
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"heif"
+            b"heic"
+                | b"heix"
+                | b"hevc"
+                | b"hevx"
+                | b"heim"
+                | b"heis"
+                | b"heif"
+                | b"hevm"
+                | b"hevs"
+                | b"hevf"
         ) {
             has_heif = true;
         }
@@ -566,9 +667,66 @@ fn detect_isobmff_image_format(
     None
 }
 
+/// Magic-byte detection for ImageIO-seam formats `infer` does not know (#430):
+/// JPEG XL (codestream and container), JPEG 2000 (container and raw
+/// codestream), OpenEXR, Radiance HDR/PIC, Fujifilm RAF, Minolta MRW, Olympus
+/// ORF, and TIFF-family Camera RAW (refined by a recognized RAW extension,
+/// since TIFF magic alone cannot identify the subtype). Runs after
+/// [`detect_isobmff_image_format`], which covers CR3's `ftyp crx ` container.
+pub fn detect_imageio_magic_format(
+    buf: &[u8],
+    ext_format: Option<&'static str>,
+) -> Option<&'static str> {
+    // JPEG XL: raw codestream (FF 0A) and container (signature box "JXL ").
+    if buf.starts_with(&[0xFF, 0x0A]) {
+        return Some("JXL");
+    }
+    if buf.len() >= 12 && buf[..4] == [0x00, 0x00, 0x00, 0x0C] {
+        if &buf[4..12] == b"JXL \x0D\x0A\x87\x0A" {
+            return Some("JXL");
+        }
+        // JPEG 2000 container (jP signature box).
+        if &buf[4..12] == b"jP  \x0D\x0A\x87\x0A" {
+            return Some("JP2");
+        }
+    }
+    // Raw JPEG 2000 codestream.
+    if buf.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
+        return Some("JP2");
+    }
+    // OpenEXR.
+    if buf.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
+        return Some("EXR");
+    }
+    // Radiance HDR/PIC.
+    if buf.starts_with(b"#?RADIANCE") || buf.starts_with(b"#?RGBE") {
+        return Some("HDR");
+    }
+    // Fujifilm RAF.
+    if buf.starts_with(b"FUJIFILMCCD-RAW") {
+        return Some("RAF");
+    }
+    // Minolta MRW.
+    if buf.starts_with(&[0x00, b'M', b'R', b'M']) {
+        return Some("MRW");
+    }
+    // Olympus ORF (both byte orders of its TIFF-variant marker).
+    if buf.starts_with(b"IIRO") || buf.starts_with(b"IIRR") {
+        return Some("ORF");
+    }
+    // TIFF-family RAW: TIFF magic plus a recognized RAW extension names the
+    // subtype; a plain `.tif`/`.tiff` (or unknown extension) keeps TIFF.
+    let tiff =
+        buf.starts_with(&[0x49, 0x49, 0x2A, 0x00]) || buf.starts_with(&[0x4D, 0x4D, 0x00, 0x2A]);
+    if tiff && ext_format.is_some_and(is_raw_image_format) {
+        return ext_format;
+    }
+    None
+}
+
 /// Classify a supported image format using extension first, then `infer`
-/// magic-byte sniffing (plus ISO-BMFF HEIF/AVIF brand inspection) as the
-/// deciding/correcting step.
+/// magic-byte sniffing (plus ISO-BMFF HEIF/AVIF brand inspection and the
+/// ImageIO-seam magic set) as the deciding/correcting step.
 pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<&'static str> {
     let ext_format = format_from_extension(path);
     let Some(buf) = head else {
@@ -580,6 +738,16 @@ pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Optio
             if mime == "image/svg+xml" {
                 return Some("SVG");
             }
+            // Apple Raw JPEG: a JPEG container carrying Apple's raw payload;
+            // classify it as RAW so it routes through the ImageIO seam (#430).
+            if mime == "image/jpeg" && buf.windows(8).any(|w| w == b"AppleRaw") {
+                return Some("RAW");
+            }
+            // TIFF-family Camera RAW: the bytes are a TIFF container, but the
+            // recognized RAW extension names the subtype ImageIO decodes (#430).
+            if mime == "image/tiff" && ext_format.is_some_and(is_raw_image_format) {
+                return ext_format;
+            }
             // Known binary magic (images, PDF, archives, audio, executables)
             // wins over a misnamed extension: the format maps from the mime
             // alone, so a PNG named `.svg` stays `PNG` and PDF/zip content
@@ -587,6 +755,7 @@ pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Optio
             image_format_from_mime(mime, ext_format)
         }
         None => detect_isobmff_image_format(buf, ext_format)
+            .or_else(|| detect_imageio_magic_format(buf, ext_format))
             .or_else(|| {
                 // `.svg` files with textual SVG preambles (BOM, whitespace,
                 // XML declaration, DOCTYPE, comments, `<svg`) classify as SVG
@@ -1051,6 +1220,14 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
         Some(_) => None,
         None => detect_isobmff_image_format(buf, format_from_extension(path))
             .map(|_| ViewerKind::Image)
+            .or_else(|| {
+                // ImageIO-seam magic (#430): Camera RAW containers (RAF/MRW/
+                // ORF/TIFF-family RAW), JPEG XL, JPEG 2000, OpenEXR, Radiance
+                // HDR, and Apple Raw JPEG route to the Image viewer even with
+                // no recognized extension.
+                detect_imageio_magic_format(buf, format_from_extension(path))
+                    .map(|_| ViewerKind::Image)
+            })
             .or(ext_kind),
     }
 }
@@ -3638,5 +3815,252 @@ mod tests {
         let err_info = inspect_svg(broken);
         let err = err_info.xml_error.expect("malformed svg must report error");
         assert!(err.line >= 2);
+    }
+}
+
+#[cfg(test)]
+mod imageio_classification_tests {
+    use super::*;
+
+    fn labeled(path: &str, head: &[u8]) -> Option<&'static str> {
+        detect_image_format_from_bytes(Path::new(path), Some(head))
+    }
+
+    /// TIFF-variant head shared by DNG/CR2/NEF/ARW/RW2/PEF/SRW/3FR/IIQ/MOS/
+    /// DCR/ERF/DXO containers.
+    fn tiff_head() -> Vec<u8> {
+        vec![0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00]
+    }
+
+    fn ftyp(major: &[u8; 4]) -> Vec<u8> {
+        let mut buf = vec![0x00, 0x00, 0x00, 0x18];
+        buf.extend_from_slice(b"ftyp");
+        buf.extend_from_slice(major);
+        buf.extend_from_slice(b"\x00\x00\x00\x00mif1heic");
+        buf
+    }
+
+    #[test]
+    fn camera_raw_and_modern_extensions_classify_to_image_labels() {
+        let cases: &[(&str, &str)] = &[
+            ("photo.dng", "DNG"),
+            ("photo.cr2", "CR2"),
+            ("photo.cr3", "CR3"),
+            ("photo.nef", "NEF"),
+            ("photo.arw", "ARW"),
+            ("photo.raf", "RAF"),
+            ("photo.orf", "ORF"),
+            ("photo.rw2", "RW2"),
+            ("photo.pef", "PEF"),
+            ("photo.srw", "SRW"),
+            ("photo.fff", "FFF"),
+            ("photo.3fr", "3FR"),
+            ("photo.iiq", "IIQ"),
+            ("photo.mos", "MOS"),
+            ("photo.dcr", "DCR"),
+            ("photo.erf", "ERF"),
+            ("photo.mrw", "MRW"),
+            ("photo.dxo", "DXO"),
+            ("photo.jxl", "JXL"),
+            ("photo.jp2", "JP2"),
+            ("photo.jpf", "JP2"),
+            ("photo.jpx", "JP2"),
+            ("photo.j2k", "JP2"),
+            ("photo.j2c", "JP2"),
+            ("photo.exr", "EXR"),
+            ("photo.hdr", "HDR"),
+            ("photo.pic", "HDR"),
+            ("photo.heifs", "HEIF"),
+            ("photo.heics", "HEIC"),
+            ("photo.avci", "AVIF"),
+            ("photo.avcs", "AVIF"),
+            ("photo.hif", "HEIF"),
+            ("photo.mpo", "MPO"),
+            ("photo.jpe", "JPE"),
+        ];
+        for (name, want) in cases {
+            let got = detect_image_format_from_bytes(Path::new(name), None);
+            assert_eq!(got, Some(*want), "extension {name}");
+        }
+        // Case-insensitive.
+        assert_eq!(
+            detect_image_format_from_bytes(Path::new("PHOTO.NEF"), None),
+            Some("NEF")
+        );
+    }
+
+    #[test]
+    fn imageio_magic_classifies_modern_formats_without_extensions() {
+        assert_eq!(
+            labeled("jxl", &[0xFF, 0x0A, 0x00, 0x00]),
+            Some("JXL"),
+            "JXL raw codestream"
+        );
+        let jxl_container = [
+            0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+        ];
+        assert_eq!(
+            labeled("blob", &jxl_container),
+            Some("JXL"),
+            "JXL container"
+        );
+        let jp2_container = [
+            0x00, 0x00, 0x00, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+        ];
+        assert_eq!(labeled("blob", &jp2_container), Some("JP2"));
+        assert_eq!(
+            labeled("blob", &[0xFF, 0x4F, 0xFF, 0x51, 0x00]),
+            Some("JP2"),
+            "raw JPEG 2000 codestream"
+        );
+        assert_eq!(
+            labeled("blob", &[0x76, 0x2F, 0x31, 0x01, 0x00]),
+            Some("EXR"),
+            "OpenEXR"
+        );
+        assert_eq!(
+            labeled("blob", b"#?RADIANCE\nFORMAT=32-bit_rle_xyze\n"),
+            Some("HDR"),
+            "Radiance HDR"
+        );
+        assert_eq!(labeled("blob", b"#?RGBE\n"), Some("HDR"));
+        // Detect kind routes the same magic to the Image viewer.
+        for head in [
+            [0xFF, 0x0A, 0x00, 0x00].as_slice(),
+            jp2_container.as_slice(),
+            &[0x76, 0x2F, 0x31, 0x01, 0x00],
+            b"#?RADIANCE\n".as_slice(),
+        ] {
+            assert_eq!(
+                detect_kind_from_bytes(Path::new("blob"), Some(head)),
+                Some(ViewerKind::Image),
+                "head {head:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_magic_identifies_containers_and_extension_refines_tiff_family() {
+        // Fujifilm RAF, Minolta MRW, Olympus ORF carry self-identifying magic.
+        let mut raf = b"FUJIFILMCCD-RAW 0200FF455300".to_vec();
+        raf.extend_from_slice(&[0u8; 8]);
+        assert_eq!(labeled("blob", &raf), Some("RAF"));
+        assert_eq!(
+            labeled("blob", &[0x00, b'M', b'R', b'M', 0x00]),
+            Some("MRW")
+        );
+        assert_eq!(
+            labeled("blob", &[b'I', b'I', b'R', b'O', 0x00]),
+            Some("ORF")
+        );
+        assert_eq!(
+            labeled("blob", &[b'I', b'I', b'R', b'R', 0x00]),
+            Some("ORF"),
+            "ORF big-endian variant"
+        );
+        // Canon CR3: ISO-BMFF `ftyp crx ` container.
+        assert_eq!(labeled("blob", &ftyp(b"crx ")), Some("CR3"));
+
+        // TIFF magic alone stays TIFF...
+        let tiff = tiff_head();
+        assert_eq!(labeled("photo.tif", &tiff), Some("TIFF"));
+        assert_eq!(labeled("photo.tiff", &tiff), Some("TIFF"));
+        // ...but refines to the RAW subtype with a recognized RAW extension.
+        assert_eq!(labeled("photo.nef", &tiff), Some("NEF"));
+        assert_eq!(labeled("photo.dng", &tiff), Some("DNG"));
+        assert_eq!(labeled("photo.cr2", &tiff), Some("CR2"));
+        // And routes to the Image viewer regardless of extension presence.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("photo.nef"), Some(tiff.as_slice())),
+            Some(ViewerKind::Image)
+        );
+    }
+
+    #[test]
+    fn content_still_wins_over_new_extensions_for_known_types() {
+        // PNG bytes named .nef stay PNG (infer's magic wins).
+        let png_head = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        assert_eq!(labeled("photo.nef", &png_head), Some("PNG"));
+        // PDF bytes named .exr are not an image.
+        assert_eq!(
+            labeled("photo.exr", b"%PDF-1.4\n"),
+            None,
+            "PDF content named .exr must not classify as an image"
+        );
+        // PDF content named .jxl is not an image either.
+        assert_eq!(labeled("photo.jxl", b"%PDF-1.4\n"), None);
+    }
+
+    #[test]
+    fn isobmff_sequence_and_still_brands_classify() {
+        assert_eq!(labeled("blob", &ftyp(b"heic")), Some("HEIC"));
+        assert_eq!(
+            labeled("blob", &ftyp(b"hevs")),
+            Some("HEIC"),
+            "HEIF sequence"
+        );
+        assert_eq!(
+            labeled("blob", &ftyp(b"hevf")),
+            Some("HEIC"),
+            "HEIF sequence frame"
+        );
+        assert_eq!(labeled("blob", &ftyp(b"avci")), Some("AVIF"), "AVC still");
+        assert_eq!(
+            labeled("blob", &ftyp(b"avcs")),
+            Some("AVIF"),
+            "AVC sequence"
+        );
+        assert_eq!(labeled("blob", &ftyp(b"avif")), Some("AVIF"));
+        // hif extension maps to HEIF, so mif1+hif still routes like before.
+        assert_eq!(
+            detect_image_format_from_bytes(Path::new("photo.hif"), Some(&ftyp(b"mif1"))),
+            Some("HEIF")
+        );
+    }
+
+    #[test]
+    fn jpeg_variants_mpo_jpe_and_apple_raw_keep_their_labels() {
+        let jpeg_head = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00,
+        ];
+        // Plain JPEG bytes keep JPEG.
+        assert_eq!(labeled("photo.jpg", &jpeg_head), Some("JPEG"));
+        // MPO (multi-picture JPEG container) keeps its own label.
+        assert_eq!(labeled("photo.mpo", &jpeg_head), Some("MPO"));
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("photo.mpo"), Some(&jpeg_head)),
+            Some(ViewerKind::Image)
+        );
+        // .jpe alias keeps its label so it routes through the seam.
+        assert_eq!(labeled("photo.jpe", &jpeg_head), Some("JPE"));
+        // Apple Raw JPEG: JPEG container carrying Apple's raw payload.
+        let mut apple_raw = jpeg_head.to_vec();
+        apple_raw.extend_from_slice(b"\x00\x00AppleRaw  \x00\x01\x02\x03");
+        assert_eq!(labeled("photo.jpg", &apple_raw), Some("RAW"));
+        assert_eq!(labeled("blob", &apple_raw), Some("RAW"));
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("photo.jpg"), Some(apple_raw.as_slice())),
+            Some(ViewerKind::Image)
+        );
+    }
+
+    #[test]
+    fn seam_format_labels_drive_the_decode_route() {
+        for label in [
+            "HEIC", "HEIF", "AVIF", "JXL", "JP2", "EXR", "HDR", "MPO", "JPE", "RAW", "DNG", "CR2",
+            "CR3", "NEF", "ARW", "RAF", "ORF", "RW2", "PEF", "SRW", "FFF", "3FR", "IIQ", "MOS",
+            "DCR", "ERF", "MRW", "DXO",
+        ] {
+            assert!(
+                is_imageio_decode_format(label),
+                "{label} must decode through the seam"
+            );
+        }
+        for label in ["PNG", "JPEG", "WebP", "GIF", "BMP", "TIFF", "SVG"] {
+            assert!(
+                !is_imageio_decode_format(label),
+                "{label} must keep its existing decode path"
+            );
+        }
     }
 }

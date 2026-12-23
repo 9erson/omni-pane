@@ -380,8 +380,10 @@ pub fn convert_preset_applies(path: &Path, preset: MediaPreset) -> bool {
     presets_for(&MediaSource::StaticRaster { format }).contains(&preset)
 }
 
-/// Native platform image metadata extracted locally (e.g. via macOS `sips`)
-/// for container formats the `image` crate cannot probe directly (HEIC/HEIF/AVIF).
+/// Native platform image metadata extracted in-process (macOS ImageIO via the
+/// [`crate::image_decoder`] seam) for container formats the `image` crate
+/// cannot probe directly (HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG
+/// 2000, OpenEXR, Radiance HDR, MPO, Apple Raw JPEG).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeImageInfo {
     pub width: u32,
@@ -412,178 +414,28 @@ impl NativeImageInfo {
     }
 }
 
-/// Parse `key: value` lines emitted by `sips -g pixelWidth -g pixelHeight ...`.
-pub fn parse_sips_properties(stdout: &str) -> Option<NativeImageInfo> {
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-    let mut color_space: Option<String> = None;
-    let mut bits_per_sample: Option<u32> = None;
-    let mut has_alpha: Option<bool> = None;
-    let mut profile: Option<String> = None;
-
-    for line in stdout.lines() {
-        let Some((raw_key, raw_val)) = line.split_once(':') else {
-            continue;
-        };
-        let key = raw_key.trim();
-        let val = raw_val.trim();
-        if val.is_empty() || val.eq_ignore_ascii_case("<nil>") {
-            continue;
-        }
-        match key {
-            "pixelWidth" => width = val.parse().ok(),
-            "pixelHeight" => height = val.parse().ok(),
-            "space" => color_space = Some(val.to_owned()),
-            "bitsPerSample" => bits_per_sample = val.parse().ok(),
-            "hasAlpha" => {
-                if val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("true") {
-                    has_alpha = Some(true);
-                } else if val.eq_ignore_ascii_case("no") || val.eq_ignore_ascii_case("false") {
-                    has_alpha = Some(false);
-                }
-            }
-            "profile" => profile = Some(val.to_owned()),
-            _ => {}
-        }
-    }
-
-    let (width, height) = (width?, height?);
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some(NativeImageInfo {
-        width,
-        height,
-        color_space,
-        bits_per_sample,
-        has_alpha,
-        profile,
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn wait_with_timeout(
-    child: &mut std::process::Child,
-    timeout: std::time::Duration,
-) -> Result<std::process::ExitStatus, String> {
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            return Ok(status);
-        }
-        if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Local image decoder timed out".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
-    }
-}
-
-/// Probe image dimensions and color metadata locally via macOS `/usr/bin/sips`
-/// without decoding full pixel buffers. Returns `None` on non-macOS or failure.
+/// Probe image dimensions and color metadata in-process through the
+/// [`crate::image_decoder`] seam (macOS ImageIO by default) without decoding
+/// full pixel buffers. Returns `None` when no seam is available (non-macOS)
+/// or the file cannot be probed.
 pub fn probe_native_image_info(path: &Path) -> Option<NativeImageInfo> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::process::{Command, Stdio};
-        let sips = Path::new("/usr/bin/sips");
-        if !sips.is_file() {
-            return None;
-        }
-        let canonical = path.canonicalize().ok()?;
-        let stage = tempfile::tempdir().ok()?;
-        let out_file = stage.path().join("props.txt");
-        let stdout_file = std::fs::File::create(&out_file).ok()?;
-        let mut child = Command::new(sips)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(stdout_file)
-            .args([
-                "-g",
-                "pixelWidth",
-                "-g",
-                "pixelHeight",
-                "-g",
-                "space",
-                "-g",
-                "bitsPerSample",
-                "-g",
-                "hasAlpha",
-                "-g",
-                "profile",
-            ])
-            .arg(&canonical)
-            .spawn()
-            .ok()?;
-        let status = wait_with_timeout(&mut child, std::time::Duration::from_secs(10)).ok()?;
-        if !status.success() {
-            return None;
-        }
-        let text = std::fs::read_to_string(&out_file).ok()?;
-        parse_sips_properties(&text)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = path;
-        None
-    }
+    crate::image_decoder::image_decoder()?.probe(path)
 }
 
-/// Decode a HEIC, HEIF or AVIF image locally into a `DynamicImage` using macOS
-/// ImageIO (`/usr/bin/sips`) via a private temporary PNG staging file. When
-/// `max_dim` is `Some(n)`, asks `sips` to bound the longest edge to `n` pixels
-/// for bounded preview memory. Never modifies the source file.
+/// Decode a seam-format image (HEIC/HEIF/AVIF family, Camera RAW, JPEG XL,
+/// JPEG 2000, OpenEXR, Radiance HDR, MPO, Apple Raw JPEG) in-process through
+/// the [`crate::image_decoder`] seam (macOS ImageIO by default). When
+/// `max_dim` is `Some(n)`, the decoder bounds the longest edge to `n` pixels
+/// for bounded preview memory. Never modifies the source file and never
+/// spawns a subprocess or writes staging files.
 pub fn decode_native_image(
     path: &Path,
     max_dim: Option<u32>,
 ) -> Result<image::DynamicImage, String> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::process::{Command, Stdio};
-        let sips = Path::new("/usr/bin/sips");
-        if !sips.is_file() {
-            return Err(
-                "Local HEIC/HEIF/AVIF decoder (/usr/bin/sips) is unavailable; use Open With…"
-                    .into(),
-            );
-        }
-        let canonical = path.canonicalize().map_err(|e| e.to_string())?;
-        let stage = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let staged_png = stage.path().join("decoded.png");
-        let mut cmd = Command::new(sips);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .args(["-s", "format", "png"]);
-        if let Some(dim) = max_dim
-            && dim > 0
-        {
-            cmd.args(["-Z", &dim.to_string()]);
-        }
-        cmd.arg("-o").arg(&staged_png).arg(&canonical);
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        let status = wait_with_timeout(&mut child, std::time::Duration::from_secs(15))?;
-        if !status.success() || !staged_png.is_file() {
-            return Err(
-                "Unable to decode HEIC/HEIF/AVIF image locally; use Open With… or Show in Finder"
-                    .into(),
-            );
-        }
-        image::ImageReader::open(&staged_png)
-            .map_err(|e| e.to_string())?
-            .with_guessed_format()
-            .map_err(|e| e.to_string())?
-            .decode()
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (path, max_dim);
-        Err(
-            "HEIC/HEIF/AVIF local decode requires macOS ImageIO; use Open With… or Show in Finder"
-                .into(),
-        )
-    }
+    crate::image_decoder::image_decoder().ok_or_else(|| {
+        "In-process image decode (macOS ImageIO) is unavailable on this platform; use Open With… or Show in Finder".to_owned()
+    })?
+    .decode(path, max_dim)
 }
 
 /// Cheap header-only `(width, height)` probe of a raster file, used for the
@@ -1966,32 +1818,6 @@ mod tests {
         assert_eq!(source_dimensions(&png), Some((7, 5)));
         assert_eq!(source_dimensions(&dir.join("missing.png")), None);
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn parse_sips_properties_extracts_dimensions_color_and_profile() {
-        let sample = "\
-/tmp/photo.heic
-  pixelWidth: 4032
-  pixelHeight: 3024
-  space: RGB
-  bitsPerSample: 8
-  hasAlpha: no
-  profile: Display P3
-";
-        let info = parse_sips_properties(sample).expect("valid sips output");
-        assert_eq!(info.width, 4032);
-        assert_eq!(info.height, 3024);
-        assert_eq!(info.color_space.as_deref(), Some("RGB"));
-        assert_eq!(info.bits_per_sample, Some(8));
-        assert_eq!(info.has_alpha, Some(false));
-        assert_eq!(info.profile.as_deref(), Some("Display P3"));
-        let rows = info.inspector_rows();
-        assert!(rows.contains(&("Color Space".into(), "RGB".into())));
-        assert!(rows.contains(&("Bit Depth".into(), "8-bit".into())));
-        assert!(rows.contains(&("Alpha".into(), "No".into())));
-        assert!(rows.contains(&("Color Profile".into(), "Display P3".into())));
-        assert!(parse_sips_properties("pixelWidth: 0\npixelHeight: 10").is_none());
     }
 
     #[test]

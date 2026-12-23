@@ -22,6 +22,7 @@ pub mod explorer_state;
 pub mod export;
 pub mod external_open;
 pub mod favorites;
+pub mod image_decoder;
 pub mod json;
 pub mod languages;
 mod layout;

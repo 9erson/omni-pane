@@ -29,7 +29,8 @@ use omni_core::{
     },
     viewer::{
         AnimationMetadata, MAX_SVG_INSPECT_BYTES, SvgInfo, detect_image_format,
-        inspect_image_animation, inspect_svg, plan_svg_zoom_raster_target,
+        inspect_image_animation, inspect_svg, is_imageio_decode_format,
+        plan_svg_zoom_raster_target,
     },
 };
 use std::{
@@ -563,7 +564,11 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         };
     }
 
-    if matches!(format.as_str(), "HEIC" | "HEIF" | "AVIF") {
+    if is_imageio_decode_format(&format) {
+        // HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG 2000, OpenEXR,
+        // Radiance HDR, MPO, and Apple Raw JPEG all decode in-process through
+        // the injectable ImageIO seam (#430) — no sips subprocess and no
+        // temporary PNG staging files.
         let native_info = probe_native_image_info(path);
         let is_large = native_info
             .as_ref()
@@ -1984,6 +1989,43 @@ mod tests {
         // EXIF orientation helper labels non-upright orientations cleanly.
         assert_eq!(exif_orientation_label(1), None);
         assert_eq!(exif_orientation_label(6), Some("Rotated 90° CW (EXIF 6)"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// macOS integration (#430): seam formats route through the in-process
+    /// ImageIO decoder during the probe — TIFF bytes stored under a Camera RAW
+    /// extension decode natively (NativeDecoded, no GPUI asset load), while
+    /// corrupt containers land in the standard error-card path.
+    #[cfg(target_os = "macos")]
+    #[::core::prelude::v1::test]
+    fn probe_routes_seam_formats_through_imageio_in_process() {
+        let dir = std::env::temp_dir().join(format!("omni-viewer-seam-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // TIFF bytes under a Camera RAW extension decode through the seam.
+        let dng = dir.join("photo.dng");
+        DynamicImage::new_rgb8(10, 5)
+            .save_with_format(&dng, ImageFormat::Tiff)
+            .unwrap();
+        let outcome = probe_image_on_disk(&dng, (1024, 1024));
+        assert_eq!(outcome.format, "DNG");
+        let Ok(ProbedImage::NativeDecoded { dimensions, .. }) = outcome.result else {
+            panic!("RAW-family file must decode into ProbedImage::NativeDecoded");
+        };
+        assert_eq!(dimensions, (10, 5));
+        assert_eq!(
+            outcome.native_info.map(|i| (i.width, i.height)),
+            Some((10, 5))
+        );
+
+        // A corrupt seam container keeps its format label and errors cleanly.
+        let broken = dir.join("broken.heic");
+        fs::write(&broken, b"not-a-valid-heic").unwrap();
+        let outcome = probe_image_on_disk(&broken, (1024, 1024));
+        assert_eq!(outcome.format, "HEIC");
+        assert!(outcome.result.is_err());
+        assert!(outcome.native_info.is_none());
 
         fs::remove_dir_all(dir).unwrap();
     }
