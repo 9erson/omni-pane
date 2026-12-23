@@ -800,6 +800,14 @@ fn is_pdf_extension(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
+/// Extension match, ASCII-case-insensitive, used by the Preview document
+/// bundle routes (#435).
+fn extension_is(path: &Path, wanted: &str) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(wanted))
+}
+
 /// Spreadsheet file label used by the inspector, from the extension only.
 pub fn spreadsheet_format_from_extension(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
@@ -982,6 +990,13 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     ) {
         return Some(ViewerKind::Sheet);
     }
+    // PDF-compatible Adobe Illustrator files (#435): a leading `%PDF` stream
+    // opens the PDF viewer even when `infer`'s scan window misses it later in
+    // the file. Illustrator PostScript without a PDF stream stays `None` so
+    // `file_route` can send it to read-only inspection instead.
+    if extension_is(path, "ai") && head.is_some_and(|b| b.starts_with(b"%PDF")) {
+        return Some(ViewerKind::Pdf);
+    }
     let ext_kind = if is_pdf_extension(path) {
         Some(ViewerKind::Pdf)
     } else if spreadsheet_format_from_extension(path).is_some() {
@@ -1143,6 +1158,18 @@ pub fn file_route(path: &Path) -> FileRoute {
     let Ok(head) = read_magic_head(path) else {
         return FileRoute::Editor;
     };
+    // Preview's document bundle types (#435) never dead-end in the editor:
+    // PSET printer presets and OFD fixed-layout packages get structured
+    // read-only inspection in the pager, and Illustrator PostScript without
+    // an embedded PDF stream gets a read-only notice there instead of a
+    // blank PDF page. PDF-compatible AI (.ai with `%PDF`) keeps the PDF
+    // viewer via the classification above.
+    if extension_is(path, "pset") || extension_is(path, "ofd") {
+        return FileRoute::Paged;
+    }
+    if extension_is(path, "ai") && head.as_deref().is_some_and(|b| b.starts_with(b"%!")) {
+        return FileRoute::Paged;
+    }
     let kind = detect_kind_from_bytes(path, head.as_deref());
     let package = matches!(kind, Some(ViewerKind::Doc | ViewerKind::Sheet))
         && !matches!(spreadsheet_format_from_extension(path), Some("CSV" | "TSV"));
@@ -3217,6 +3244,69 @@ mod tests {
             serde_json::from_str::<MediaState>(&json).unwrap(),
             MediaState::Video {}
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ai_pset_and_ofd_files_route_to_pdf_viewer_or_readonly_inspection() {
+        // PDF-compatible Adobe Illustrator (#435): a leading %PDF stream opens
+        // the PDF viewer regardless of the .ai extension.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("logo.ai"), Some(PDF_HEAD)),
+            Some(ViewerKind::Pdf)
+        );
+        let dir = std::env::temp_dir().join(format!("omni-bundle-route-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ai_pdf = dir.join("logo.ai");
+        std::fs::write(&ai_pdf, PDF_HEAD).unwrap();
+        assert_eq!(file_route(&ai_pdf), FileRoute::Viewer(ViewerKind::Pdf));
+
+        // Illustrator PostScript without an embedded PDF stream gets read-only
+        // pager inspection (a clear notice) instead of a blank PDF page or the
+        // raw editor.
+        const PS_AI_HEAD: &[u8] = b"%!PS-Adobe-3.0\n%%Creator: Adobe Illustrator(R) 24.0\n";
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("legacy.ai"), Some(PS_AI_HEAD)),
+            None
+        );
+        let ai_ps = dir.join("legacy.ai");
+        std::fs::write(&ai_ps, PS_AI_HEAD).unwrap();
+        assert_eq!(file_route(&ai_ps), FileRoute::Paged);
+
+        // PSET printer presets (#435) get structured plist/XML inspection no
+        // matter what bytes they hold: XML plist, binary plist or garbage.
+        let pset_xml = dir.join("presets.pset");
+        std::fs::write(
+            &pset_xml,
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict/></plist>",
+        )
+        .unwrap();
+        assert_eq!(file_route(&pset_xml), FileRoute::Paged);
+        let pset_binary = dir.join("binary.pset");
+        std::fs::write(&pset_binary, b"bplist00\x00").unwrap();
+        assert_eq!(file_route(&pset_binary), FileRoute::Paged);
+        let pset_garbage = dir.join("damaged.pset");
+        std::fs::write(&pset_garbage, b"\x00\x01not-a-plist").unwrap();
+        assert_eq!(file_route(&pset_garbage), FileRoute::Paged);
+
+        // OFD fixed-layout packages (#435) open under the pager's bounded
+        // container inspection, malformed content included.
+        const ZIP_HEAD: &[u8] = b"PK\x03\x04placeholder";
+        let ofd_zip = dir.join("doc.ofd");
+        std::fs::write(&ofd_zip, ZIP_HEAD).unwrap();
+        assert_eq!(file_route(&ofd_zip), FileRoute::Paged);
+        let ofd_bad = dir.join("broken.ofd");
+        std::fs::write(&ofd_bad, b"garbage-not-a-zip").unwrap();
+        assert_eq!(file_route(&ofd_bad), FileRoute::Paged);
+
+        // Regular text keeps the editor; PDF keeps the PDF viewer.
+        let plain = dir.join("notes.txt");
+        std::fs::write(&plain, b"hello").unwrap();
+        assert_eq!(file_route(&plain), FileRoute::Editor);
+        let pdf = dir.join("manual.pdf");
+        std::fs::write(&pdf, PDF_HEAD).unwrap();
+        assert_eq!(file_route(&pdf), FileRoute::Viewer(ViewerKind::Pdf));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 

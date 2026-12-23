@@ -1158,7 +1158,18 @@ impl Workspace {
             self.state.set_doc_recovery(doc, Some(recovery));
             Resource::Editor(doc)
         } else if path.is_dir() {
-            Resource::Directory(path)
+            // Apple Localized PDF bundles (#435) resolve their best-matching
+            // localized PDF (system locale → English → first available) and
+            // open read-only in the PDF viewer; every other directory keeps
+            // the folder listing.
+            if let Some(pdf) = omni_core::bundles::resolve_lpdf_bundle(&path) {
+                Resource::Media {
+                    path: pdf,
+                    state: MediaState::for_kind(omni_core::viewer::ViewerKind::Pdf),
+                }
+            } else {
+                Resource::Directory(path)
+            }
         } else {
             use omni_core::viewer::{FileRoute, file_route};
             match file_route(&path) {

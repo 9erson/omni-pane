@@ -214,19 +214,47 @@ pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Resul
     let size = meta.len();
     let mut head = vec![0; size.min(512) as usize];
     file.read_exact(&mut head)?;
-    if request.mode == Mode::Detect && head.starts_with(b"bplist00") {
+    // Binary plists preview as XML everywhere (#435); PSET printer presets
+    // additionally parse XML plists so the file never lands in raw byte paging.
+    let pset = request.mode == Mode::Detect
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pset"));
+    let xml_plist = head.starts_with(b"<?xml")
+        && head[..head.len().min(512)]
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"<plist"));
+    if request.mode == Mode::Detect && (head.starts_with(b"bplist00") || (pset && xml_plist)) {
         ensure!(
             size <= 8 * 1024 * 1024,
-            "Binary property list exceeds 8 MiB. Use Hex to inspect bytes"
+            "Property list exceeds 8 MiB. Use Hex to inspect bytes"
         );
+        let binary = head.starts_with(b"bplist00");
         file.rewind()?;
-        let value = plist::Value::from_reader(file)?;
+        let value = if binary {
+            plist::Value::from_reader(file)?
+        } else {
+            plist::Value::from_reader_xml(file)?
+        };
         let mut xml = Vec::new();
         value.to_writer_xml(&mut xml)?;
         let mut preview = Preview {
-            summary: "Binary plist · XML preview".into(),
+            summary: if pset {
+                "Printer presets · XML preview".into()
+            } else {
+                "Binary plist · XML preview".into()
+            },
             text: String::from_utf8(xml.clone())?,
-            metadata: vec![("Format".into(), "Apple binary property list".into())],
+            metadata: vec![(
+                "Format".into(),
+                if binary {
+                    "Apple binary property list"
+                } else {
+                    "Apple XML property list"
+                }
+                .into(),
+            )],
             ..Default::default()
         };
         preview.output("Export XML", "copy.plist", xml);

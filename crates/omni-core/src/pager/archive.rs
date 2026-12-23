@@ -1,5 +1,5 @@
 use super::{Encoding, Mode, PAGE, Preview, Request, epub, page};
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use flate2::read::MultiGzDecoder;
 use serde::Serialize;
 use sevenz_rust2::{ArchiveReader, EncoderMethod, Password};
@@ -317,6 +317,13 @@ pub(super) fn browse(
         let (fmt, index) = gzip_index(file, selected, cancelled)?;
         (fmt, index, None)
     };
+    // Bounded OFD page plan (#435); unrecognized packages keep the generic
+    // archive listing.
+    let ofd = if extension == "ofd" {
+        zip_archive.as_mut().and_then(|z| ofd_plan(z, cancelled))
+    } else {
+        None
+    };
     let epub_book = if let Some(zip) = zip_archive.as_mut() {
         let enabled: HashSet<&str> = index
             .entries
@@ -340,6 +347,7 @@ pub(super) fn browse(
             .and_then(|s| s.strip_suffix(".xml"))
             .is_some_and(|n| n.parse::<usize>().is_ok()),
         "epub" => name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".htm"),
+        "ofd" => name.contains("/Pages/") && name.ends_with(".xml"),
         _ => false,
     };
     let mut metadata = epub_book
@@ -392,6 +400,11 @@ pub(super) fn browse(
             ("Member".into(), name.into()),
             ("Method".into(), entry.method.clone()),
         ]);
+        if let Some(ofd) = &ofd
+            && let Some(index) = ofd.pages.iter().position(|p| p == name)
+        {
+            view.metadata.push(("Page".into(), (index + 1).to_string()));
+        }
         view.text = content.text;
         view.warning = Some(format!(
             "{name} · {}{}",
@@ -554,23 +567,50 @@ pub(super) fn browse(
             entries.sort_by_key(|(_, name)| {
                 (
                     !body(name),
-                    name.strip_prefix("ppt/slides/slide")
-                        .and_then(|s| s.strip_suffix(".xml")?.parse::<usize>().ok())
-                        .unwrap_or_default(),
+                    match &ofd {
+                        // OFD pages stay in document order (#435).
+                        Some(plan) => plan
+                            .pages
+                            .iter()
+                            .position(|page| page == name)
+                            .unwrap_or(usize::MAX),
+                        None => name
+                            .strip_prefix("ppt/slides/slide")
+                            .and_then(|s| s.strip_suffix(".xml")?.parse::<usize>().ok())
+                            .unwrap_or_default(),
+                    },
                 )
             });
             for (label, name) in &mut entries {
                 if body(name) {
-                    *label = format!("Read text · {name}");
+                    *label = match &ofd {
+                        Some(plan) => format!(
+                            "Read page {} · {name}",
+                            plan.pages.iter().position(|p| p == name).unwrap_or(0) + 1
+                        ),
+                        None => format!("Read text · {name}"),
+                    };
                 }
             }
             view.metadata
                 .push(("Text sections".into(), sections.to_string()));
-            view.summary = format!(
-                "{} · {sections} text sections · {} entries",
-                extension.to_uppercase(),
-                entries.len()
-            );
+            view.summary = if let Some(plan) = &ofd {
+                view.metadata
+                    .push(("Pages".into(), plan.pages.len().to_string()));
+                view.metadata
+                    .push(("Document".into(), plan.doc_root.clone()));
+                format!(
+                    "OFD · {} pages · {} entries",
+                    plan.pages.len(),
+                    entries.len()
+                )
+            } else {
+                format!(
+                    "{} · {sections} text sections · {} entries",
+                    extension.to_uppercase(),
+                    entries.len()
+                )
+            };
         }
         view.list(entries, req.offset);
         view.output(
@@ -603,7 +643,10 @@ fn document_text(bytes: &[u8]) -> Result<String> {
             text.push_str(t);
             text.push(
                 if node.parent().is_some_and(|p| {
-                    matches!(p.tag_name().name(), "p" | "h" | "t" | "h1" | "h2" | "li")
+                    matches!(
+                        p.tag_name().name(),
+                        "p" | "h" | "t" | "h1" | "h2" | "li" | "TextCode"
+                    )
                 }) {
                     '\n'
                 } else {
@@ -614,6 +657,103 @@ fn document_text(bytes: &[u8]) -> Result<String> {
     }
     ensure!(!text.is_empty(), "No readable text");
     Ok(text)
+}
+
+/// Bounded OFD (GB/T 33190) page plan (#435): the root `OFD.xml` names a
+/// document whose `Page` entries reference page content members. `None` when
+/// the archive is not a recognizable OFD — the generic bounded archive
+/// listing covers it.
+struct OfdPlan {
+    doc_root: String,
+    /// Page content member paths in document order.
+    pages: Vec<String>,
+}
+
+fn ofd_plan(zip: &mut ZipArchive<File>, cancelled: &AtomicBool) -> Option<OfdPlan> {
+    ofd_plan_inner(zip, cancelled).ok()
+}
+
+fn ofd_plan_inner(zip: &mut ZipArchive<File>, cancelled: &AtomicBool) -> Result<OfdPlan> {
+    if !zip.file_names().any(|name| name == "OFD.xml") {
+        bail!("No OFD.xml root");
+    }
+    let root = read_member_bounded(zip, "OFD.xml")?;
+    let doc_root = ofd_doc_root(&root)?;
+    let document = read_member_bounded(zip, &doc_root)?;
+    let doc = roxmltree::Document::parse_with_options(
+        std::str::from_utf8(&document)?,
+        roxmltree::ParsingOptions {
+            nodes_limit: 100_000,
+            ..Default::default()
+        },
+    )?;
+    let mut pages = Vec::new();
+    for node in doc.root_element().descendants() {
+        ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
+        if node.tag_name().name() == "Page"
+            && let Some(base) = node.attribute("BaseLoc")
+        {
+            pages.push(join_member(&doc_root, base)?);
+        }
+    }
+    ensure!(!pages.is_empty(), "OFD document lists no pages");
+    Ok(OfdPlan { doc_root, pages })
+}
+
+/// Join a document-relative page `BaseLoc` into an exact archive member path,
+/// rejecting escapes and `..` traversal through the same [`safe`] rule the
+/// archive browser applies to every member.
+fn join_member(doc_root: &str, base: &str) -> Result<String> {
+    ensure!(base.len() <= 1024, "Oversized OFD page path");
+    let dir = doc_root.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut parts: Vec<&str> = dir
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    for part in base.split('/') {
+        ensure!(part != "..", "Unsafe OFD page path");
+        if !part.is_empty() && part != "." {
+            parts.push(part);
+        }
+    }
+    let joined = parts.join("/");
+    ensure!(safe(&joined), "Unsafe OFD page path");
+    Ok(joined)
+}
+
+/// One bounded member read: over-`MEMBER` entries and size mismatches fail
+/// instead of allocating.
+fn read_member_bounded(zip: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
+    let mut entry = zip.by_name(name)?;
+    let size = entry.size();
+    ensure!(size <= MEMBER, "Oversized OFD member");
+    let mut buf = Vec::new();
+    (&mut entry).take(MEMBER + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() as u64 == size, "Member size mismatch");
+    Ok(buf)
+}
+
+/// Parsed `<DocRoot>` reference from the OFD root: attribute form when
+/// present, otherwise the element text. Defaults to the standard layout.
+fn ofd_doc_root(bytes: &[u8]) -> Result<String> {
+    let doc = roxmltree::Document::parse_with_options(
+        std::str::from_utf8(bytes)?,
+        roxmltree::ParsingOptions {
+            nodes_limit: 10_000,
+            ..Default::default()
+        },
+    )?;
+    let node = doc
+        .root_element()
+        .descendants()
+        .find(|n| n.tag_name().name() == "DocRoot")
+        .ok_or_else(|| anyhow::anyhow!("OFD root names no document"))?;
+    let referenced = node
+        .attribute("DocRoot")
+        .or_else(|| node.text())
+        .unwrap_or("Doc_0/Document.xml");
+    ensure!(referenced.len() <= 1024, "Oversized OFD document root");
+    join_member("", referenced)
 }
 
 #[test]

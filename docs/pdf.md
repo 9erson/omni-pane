@@ -2,6 +2,8 @@
 
 Open the PDF context menu or the command palette to toggle thumbnails, bookmarks, two-page reading, or the current page’s annotations and forms. Bookmarks navigate to pages in the same document. The annotations panel lists comments and form field names for inspection. Use Open in Preview for editing or filling a form.
 
+PDF-compatible **Adobe Illustrator** files (`.ai` with an embedded PDF stream) open here with the full viewer — search, zoom and text selection included. Illustrator files saved without a PDF stream stay out of the viewer and open as a read-only notice in the paged viewer instead. Apple **Localized PDF bundles** (`.lpdf`) resolve the localized PDF matching the system locale (falling back to English, then the first PDF inside the bundle) and open read-only here; the bundle's other locales stay untouched on disk.
+
 Two-page reading pairs consecutive pages starting with pages 1 and 2. Click either page to make it current. Page jumps, search results, selection, and the single-page PNG command still address individual pages. The Inspector shows dimensions, rotation, text coverage, fonts, and annotation and form counts for the current page as it loads. It also shows the PDF version, access state, producer, creator, and document dates when available. The viewer examines the first 2,048 bookmarks and lists up to 256 annotations and 16 fonts per page.
 
 For a locked PDF, enter the password in the masked field. An explicit unlock reads up to 128 MiB and lasts only until the document reloads or closes. Protected documents are view only. Copy, export, and OCR are unavailable even after unlocking.

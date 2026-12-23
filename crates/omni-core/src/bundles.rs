@@ -1,0 +1,330 @@
+//! Bounded resolution for Preview's document bundle types (#435). LPDF
+//! (Apple Localized PDF) packages are directories whose localized PDFs live
+//! inside `<locale>.lproj` resource folders; resolution picks the best match
+//! for the requested locale, falls back to English, then to the first
+//! available PDF. Everything here is GPUI-free, deterministic and bounded:
+//! the walk never follows symlinks and never escapes the bundle.
+
+use std::path::{Path, PathBuf};
+
+/// Upper bound on entries inspected inside one bundle.
+const MAX_WALKED: usize = 4096;
+/// Upper bound on directory depth inside one bundle.
+const MAX_DEPTH: usize = 8;
+
+/// True when `path` is a directory carrying the `.lpdf` extension — Apple's
+/// Localized PDF package layout. Regular files named `.lpdf` are not bundles.
+pub fn is_lpdf_bundle(path: &Path) -> bool {
+    path.is_dir()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lpdf"))
+}
+
+/// Best-effort language subtag of the process locale environment
+/// (`LC_ALL` > `LC_MESSAGES` > `LANG`), defaulting to `en` when nothing
+/// usable is set. GPUI-free and filesystem-free.
+pub fn system_locale() -> String {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            let tag = normalize_locale_tag(&value);
+            if !tag.is_empty() {
+                return tag;
+            }
+        }
+    }
+    "en".to_owned()
+}
+
+/// Language tag used for matching: lowercase, codeset and modifier stripped
+/// (`en_US.UTF-8` → `en_us`), empty when the value carries no usable
+/// language subtag (`C`, empty strings).
+fn normalize_locale_tag(raw: &str) -> String {
+    let head = raw.split('.').next().unwrap_or(raw);
+    let head = head.split('@').next().unwrap_or(head);
+    let language = head.split(['_', '-']).next().unwrap_or_default();
+    if language.len() < 2 || !language.chars().all(|c| c.is_ascii_alphabetic()) {
+        return String::new();
+    }
+    head.to_ascii_lowercase()
+}
+
+/// `tag` covers `locale` when they are equal after normalization or when one
+/// is the bare language of the other (`en_us` matches `en` and vice versa).
+fn locale_matches(tag: &str, locale: &str) -> bool {
+    tag == locale || tag.split('_').next() == Some(locale) || locale.split('_').next() == Some(tag)
+}
+
+/// Resolve the localized PDF to open for the LPDF bundle at `bundle`,
+/// preferring the `locale` match (system locale, e.g. from
+/// [`system_locale`]), then English, then the first `.lproj` containing a
+/// PDF, then the first PDF anywhere inside the bundle. `None` when the path
+/// is not a bundle or holds no PDF within the walk bounds.
+pub fn resolve_lpdf_pdf(bundle: &Path, locale: &str) -> Option<PathBuf> {
+    if !is_lpdf_bundle(bundle) {
+        return None;
+    }
+    let locale = normalize_locale_tag(locale);
+    let empty = String::new();
+    let locale = if locale.is_empty() { &empty } else { &locale };
+    // Apple's layout keeps resources under Contents/Resources; scan the
+    // whole bundle when that folder is absent (third-party writers vary).
+    let root = if bundle.join("Contents/Resources").is_dir() {
+        bundle.join("Contents/Resources")
+    } else {
+        bundle.to_owned()
+    };
+    let mut lprojs: Vec<PathBuf> = Vec::new();
+    walk(&root, &mut |path, is_dir| {
+        if is_dir
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lproj"))
+        {
+            lprojs.push(path.to_owned());
+        }
+    });
+    lprojs.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    let stem = bundle
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let pdf_in = |lproj: &Path| pdf_in_folder(lproj, &stem);
+    let with_pdf: Vec<(&PathBuf, PathBuf)> = lprojs
+        .iter()
+        .filter_map(|lproj| pdf_in(lproj).map(|pdf| (lproj, pdf)))
+        .collect();
+    let tag_of = |path: &Path| {
+        normalize_locale_tag(
+            &path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        )
+    };
+    // Locale match, then English, then first available — in that order.
+    for want in [locale, "en"] {
+        if let Some((_, pdf)) = with_pdf
+            .iter()
+            .find(|(lproj, _)| locale_matches(&tag_of(lproj), want))
+        {
+            return Some(pdf.clone());
+        }
+    }
+    if let Some((_, pdf)) = with_pdf.first() {
+        return Some(pdf.clone());
+    }
+    // No usable `.lproj` PDF anywhere: the first bounded PDF anywhere in the
+    // bundle (the full bundle, not only Contents/Resources).
+    let mut pdfs: Vec<PathBuf> = Vec::new();
+    walk(bundle, &mut |path, is_dir| {
+        if !is_dir
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            pdfs.push(path.to_owned());
+        }
+    });
+    pdfs.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    pdfs.into_iter().next()
+}
+
+/// Resolve the localized PDF for `bundle` using the process locale
+/// environment.
+pub fn resolve_lpdf_bundle(bundle: &Path) -> Option<PathBuf> {
+    resolve_lpdf_pdf(bundle, &system_locale())
+}
+
+/// The PDF to open inside one `.lproj` folder: the bundle-stem-named PDF
+/// when present, otherwise the first PDF in sorted order. Bounded to one
+/// flat directory read.
+fn pdf_in_folder(folder: &Path, stem: &str) -> Option<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return None;
+    };
+    let mut names: Vec<_> = entries.flatten().collect();
+    names.sort_by_key(|e| e.file_name());
+    let mut first = None;
+    for entry in names {
+        let Ok(ty) = entry.file_type() else {
+            continue;
+        };
+        if ty.is_dir() || ty.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let is_pdf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if !is_pdf {
+            continue;
+        }
+        if entry.file_name().to_string_lossy() == format!("{stem}.pdf") {
+            return Some(path);
+        }
+        first = first.or(Some(path));
+    }
+    first
+}
+
+/// Bounded breadth-first walk of a bundle. Symlinks are never followed, and
+/// traversal stops after `MAX_WALKED` entries or deeper than `MAX_DEPTH`.
+fn walk(root: &Path, visit: &mut impl FnMut(&Path, bool)) {
+    let mut queue = std::collections::VecDeque::from([(root.to_owned(), 0usize)]);
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names: Vec<_> = entries.flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        for entry in names {
+            seen += 1;
+            if seen > MAX_WALKED {
+                return;
+            }
+            let Ok(ty) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = ty.is_dir();
+            visit(&entry.path(), is_dir);
+            if is_dir && depth < MAX_DEPTH {
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn make_bundle(root: &Path, name: &str, locales: &[(&str, &[&str])]) -> PathBuf {
+        let bundle = root.join(name);
+        let resources = bundle.join("Contents/Resources");
+        for (locale, pdfs) in locales {
+            let folder = resources.join(format!("{locale}.lproj"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for pdf in *pdfs {
+                std::fs::write(folder.join(pdf), b"%PDF-1.7\n").unwrap();
+            }
+        }
+        bundle
+    }
+
+    #[test]
+    fn lpdf_resolution_prefers_locale_then_english_then_first_available() {
+        let dir = tempdir().unwrap();
+        let bundle = make_bundle(
+            dir.path(),
+            "Manual.lpdf",
+            &[
+                ("ja", &["Manual.pdf"]),
+                ("en_US", &["Other.pdf", "Manual.pdf"]),
+                ("fr", &["Guide.pdf"]),
+            ],
+        );
+        let res = bundle.join("Contents/Resources");
+
+        // Exact locale match, and the bundle-stem PDF wins inside the folder.
+        assert_eq!(
+            resolve_lpdf_pdf(&bundle, "ja_JP"),
+            Some(res.join("ja.lproj/Manual.pdf"))
+        );
+        // Locale normalization runs through the public seam: "en_US.UTF-8"
+        // matches the en_US folder just like the bare tag.
+        assert_eq!(
+            resolve_lpdf_pdf(&bundle, "en_US.UTF-8"),
+            Some(res.join("en_US.lproj/Manual.pdf"))
+        );
+        // Unmatched locale falls back to English.
+        assert_eq!(
+            resolve_lpdf_pdf(&bundle, "de"),
+            Some(res.join("en_US.lproj/Manual.pdf"))
+        );
+        // Bare language matches a regional folder ("en" → en_US).
+        assert_eq!(
+            resolve_lpdf_pdf(&bundle, "en"),
+            Some(res.join("en_US.lproj/Manual.pdf"))
+        );
+        // Unmatched locale with no English anywhere takes the first
+        // available `.lproj` (sorted: fr before ja).
+        let no_english = make_bundle(
+            dir.path(),
+            "NoEnglish.lpdf",
+            &[("ja", &["Manual.pdf"]), ("fr", &["Guide.pdf"])],
+        );
+        assert_eq!(
+            resolve_lpdf_pdf(&no_english, "zh"),
+            Some(no_english.join("Contents/Resources/fr.lproj/Guide.pdf"))
+        );
+    }
+
+    #[test]
+    fn lpdf_falls_back_to_any_bounded_pdf_and_refuses_non_bundles() {
+        let dir = tempdir().unwrap();
+
+        // No `.lproj` layout: the first PDF in byte-sorted walk order wins
+        // (`Docs/…` sorts before lowercase `cover.pdf`).
+        let flat = make_bundle(dir.path(), "Flat.lpdf", &[]);
+        std::fs::create_dir_all(flat.join("Docs")).unwrap();
+        std::fs::write(flat.join("Docs/inner.pdf"), b"%PDF").unwrap();
+        std::fs::write(flat.join("cover.pdf"), b"%PDF").unwrap();
+        assert_eq!(
+            resolve_lpdf_pdf(&flat, "en"),
+            Some(flat.join("Docs/inner.pdf"))
+        );
+
+        // An `.lproj` without PDFs does not satisfy resolution; the loose PDF
+        // fallback covers it.
+        let empty_lproj = make_bundle(dir.path(), "Hollow.lpdf", &[("de", &[])]);
+        std::fs::write(empty_lproj.join("loose.pdf"), b"%PDF").unwrap();
+        assert_eq!(
+            resolve_lpdf_pdf(&empty_lproj, "en"),
+            Some(empty_lproj.join("loose.pdf"))
+        );
+
+        // No PDF anywhere → None.
+        let none = make_bundle(dir.path(), "Empty.lpdf", &[("de", &[])]);
+        assert_eq!(resolve_lpdf_pdf(&none, "en"), None);
+
+        // Regular file named `.lpdf` is not a bundle.
+        let file = dir.path().join("NotBundle.lpdf");
+        std::fs::write(&file, b"%PDF").unwrap();
+        assert_eq!(resolve_lpdf_pdf(&file, "en"), None);
+
+        // Malformed: empty `.lpdf` directory → None.
+        let bare = dir.path().join("Bare.lpdf");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert_eq!(resolve_lpdf_pdf(&bare, "en"), None);
+    }
+
+    #[test]
+    fn lpdf_walk_stays_bounded_and_never_follows_symlinks() {
+        let dir = tempdir().unwrap();
+        let bundle = make_bundle(dir.path(), "Symlinked.lpdf", &[("de", &["Guide.pdf"])]);
+        // A symlinked `.lproj` pointing outside the bundle is never followed.
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.pdf");
+            std::fs::write(&outside, b"%PDF").unwrap();
+            std::os::unix::fs::symlink(&outside, bundle.join("Contents/Resources/evil.lproj"))
+                .unwrap();
+            assert_eq!(
+                resolve_lpdf_pdf(&bundle, "en"),
+                Some(bundle.join("Contents/Resources/de.lproj/Guide.pdf"))
+            );
+        }
+        // The `.lproj` detection helper agrees on the bundle and refuses
+        // lookalikes.
+        assert!(is_lpdf_bundle(&bundle));
+        assert!(!is_lpdf_bundle(&dir.path().join("Manual.lpdf")));
+        assert!(!is_lpdf_bundle(&bundle.join("Contents")));
+    }
+}

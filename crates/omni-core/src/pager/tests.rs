@@ -395,6 +395,158 @@ fn binary_property_list_exposes_xml_copy() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn pset_printer_presets_inspect_as_xml_plist() -> Result<()> {
+    let dir = tempdir()?;
+
+    // XML plist PSET presets (#435) parse into a readable XML preview instead
+    // of raw byte paging.
+    let xml = dir.path().join("presets.pset");
+    fs::write(
+        &xml,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Default Printer</key><string>Office</string><key>Presets</key><array><string>Last Used</string></array></dict></plist>"#,
+    )?;
+    let view = preview(&xml, Request::default())?;
+    assert!(view.summary.contains("Printer presets"));
+    assert!(view.text.contains("<key>Default Printer</key>"));
+    assert!(view.text.contains("<string>Office</string>"));
+    assert_eq!(
+        view.metadata[0],
+        ("Format".into(), "Apple XML property list".into())
+    );
+    assert_eq!(view.outputs[0].data.as_ref(), view.text.as_bytes());
+
+    // Binary plist PSET gets the same structured XML treatment.
+    let bin = dir.path().join("binary.pset");
+    let value = plist::Value::Dictionary(
+        [("Paper".to_owned(), plist::Value::String("A4".into()))]
+            .into_iter()
+            .collect(),
+    );
+    let mut file = File::create(&bin)?;
+    value.to_writer_binary(&mut file)?;
+    drop(file);
+    let view = preview(&bin, Request::default())?;
+    assert!(view.summary.contains("Printer presets"));
+    assert!(view.text.contains("<key>Paper</key>"));
+
+    // Malformed PSET content degrades to the bounded byte view, not an error.
+    let bad = dir.path().join("damaged.pset");
+    fs::write(&bad, b"\x00\x01not-a-plist")?;
+    let view = preview(&bad, Request::default())?;
+    assert!(matches!(view.mode, Mode::Bytes(_)));
+    Ok(())
+}
+
+/// Minimal OFD (GB/T 33190) package: root OFD.xml → DocRoot → Document.xml
+/// listing two pages whose Content.xml files hold extractable text.
+fn write_ofd_fixture(path: &Path, broken_root: bool) -> Result<()> {
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let mut zip = ZipWriter::new(File::create(path)?);
+    let opts = SimpleFileOptions::default();
+    let mut add = |name: &str, data: &[u8]| -> Result<()> {
+        zip.start_file(name, opts)?;
+        zip.write_all(data)?;
+        Ok(())
+    };
+    if broken_root {
+        add("OFD.xml", b"<OFD><DocBody><DocRoot unbalanced=")?;
+    } else {
+        add(
+            "OFD.xml",
+            br#"<OFD xmlns="http://www.ofdspec.org/2016" DocType="OFD" Version="1.0">
+<DocBody><DocRoot DocRoot="Doc_0/Document.xml"/></DocBody></OFD>"#,
+        )?;
+    }
+    add(
+        "Doc_0/Document.xml",
+        br#"<Document xmlns="http://www.ofdspec.org/2016" DocType="OFD">
+<CommonData><MaxPageNo>2</MaxPageNo><PageWidth>21000</PageWidth><PageHeight>29700</PageHeight></CommonData>
+<Pages>
+<Page ID="0" BaseLoc="Pages/Page_0/Content.xml"/>
+<Page ID="1" BaseLoc="Pages/Page_1/Content.xml"/>
+</Pages></Document>"#,
+    )?;
+    add(
+        "Doc_0/Pages/Page_0/Content.xml",
+        br#"<Page xmlns="http://www.ofdspec.org/2016"><Content>
+<PageBlock><TextObject ID="1" Boundary="0 0 100 100">
+<TextCode Boundary="0 0 90 20">First page text</TextCode>
+</TextObject></PageBlock></Content></Page>"#,
+    )?;
+    add(
+        "Doc_0/Pages/Page_1/Content.xml",
+        br#"<Page xmlns="http://www.ofdspec.org/2016"><Content>
+<PageBlock><TextObject ID="1" Boundary="0 0 100 100">
+<TextCode Boundary="0 0 90 20">Second page text</TextCode>
+</TextObject></PageBlock></Content></Page>"#,
+    )?;
+    add("Doc_0/Res/res.dat", b"\x00\x01binary-resource")?;
+    zip.finish()?;
+    Ok(())
+}
+
+#[test]
+fn ofd_fixed_layout_packages_inspect_pages_bounded() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("doc.ofd");
+    write_ofd_fixture(&path, false)?;
+
+    // Overview: structured document/page inspection, not a flat zip dump.
+    let view = preview(&path, Request::default())?;
+    assert!(view.summary.contains("OFD"), "{}", view.summary);
+    assert!(view.summary.contains("2 pages"), "{}", view.summary);
+    assert!(
+        view.metadata.contains(&("Pages".into(), "2".into())),
+        "{:?}",
+        view.metadata
+    );
+    // Pages surface first, in document order, as readable choices.
+    assert!(
+        view.choices
+            .iter()
+            .any(|(label, name)| label.contains("page 1") && name.ends_with("Page_0/Content.xml")),
+        "{:?}",
+        view.choices
+    );
+    assert!(
+        view.choices
+            .iter()
+            .any(|(label, name)| label.contains("page 2") && name.ends_with("Page_1/Content.xml")),
+        "{:?}",
+        view.choices
+    );
+
+    // Selecting a page extracts its bounded text (TextCode elements).
+    let page = preview(
+        &path,
+        Request {
+            mode: Mode::Archive(Some("Doc_0/Pages/Page_1/Content.xml".to_owned())),
+            ..Request::default()
+        },
+    )?;
+    assert!(page.text.contains("Second page text"), "{}", page.text);
+    assert_eq!(
+        page.metadata.iter().find(|(k, _)| k == "Page").unwrap().1,
+        "2"
+    );
+
+    // Malformed OFD root degrades to the generic bounded archive listing: no
+    // page metadata, just the raw entry list.
+    let bad = dir.path().join("broken.ofd");
+    write_ofd_fixture(&bad, true)?;
+    let view = preview(&bad, Request::default())?;
+    assert!(view.summary.contains("entries"), "{}", view.summary);
+    assert!(
+        !view.metadata.iter().any(|(k, _)| k == "Pages"),
+        "{:?}",
+        view.metadata
+    );
+    Ok(())
+}
+
 fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());

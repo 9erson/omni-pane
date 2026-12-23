@@ -4,6 +4,7 @@ pub mod address_bar;
 pub mod audio_edit;
 pub mod browser_visibility;
 pub mod buffers;
+pub mod bundles;
 pub mod copy_name;
 pub mod copy_path;
 pub mod creation_menu;
