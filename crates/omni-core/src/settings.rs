@@ -42,6 +42,10 @@ pub struct Settings {
     pub log_level: observability::LogLevel,
     pub log_to_file: bool,
     pub log_to_stderr: bool,
+    /// Shared dot-prefixed (hidden) file visibility (#354): one saved
+    /// preference for the Explorer sidebar and every directory tab across
+    /// all windows. Defaults off; legacy files omitting the key parse as off.
+    pub show_hidden_files: bool,
     pub shortcuts: BTreeMap<String, String>,
 }
 
@@ -57,6 +61,7 @@ impl Default for Settings {
             log_level: observability::LogLevel::default(),
             log_to_file: true,
             log_to_stderr: false,
+            show_hidden_files: false,
             shortcuts: BTreeMap::new(),
         }
     }
@@ -70,5 +75,43 @@ impl Settings {
             "Font size must be between 9 and 36"
         );
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_omitting_show_hidden_files_parse_as_off() {
+        let settings = Settings::parse("wrap = false\nline_numbers = true\nfont_size = 13\n")
+            .expect("legacy file parses");
+        assert!(!settings.show_hidden_files);
+    }
+
+    #[test]
+    fn empty_settings_default_to_hidden_files_off() {
+        assert!(!Settings::parse("").expect("empty parses").show_hidden_files);
+    }
+
+    #[test]
+    fn explicit_show_hidden_files_values_round_trip() {
+        for expected in [true, false] {
+            let mut settings = Settings::default();
+            settings.show_hidden_files = expected;
+            let written = toml::to_string_pretty(&settings).expect("serialize");
+            let parsed = Settings::parse(&written).expect("re-parse");
+            assert_eq!(parsed.show_hidden_files, expected);
+            assert!(
+                written.contains(&format!("show_hidden_files = {expected}")),
+                "explicit value must persist verbatim"
+            );
+        }
+    }
+
+    #[test]
+    fn non_boolean_show_hidden_files_fails_parsing() {
+        assert!(Settings::parse("show_hidden_files = \"yes\"\n").is_err());
+        assert!(Settings::parse("show_hidden_files = 1\n").is_err());
     }
 }

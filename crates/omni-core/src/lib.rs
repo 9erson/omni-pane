@@ -1699,6 +1699,7 @@ font_size = 16
                 log_level: observability::LogLevel::Info,
                 log_to_file: true,
                 log_to_stderr: false,
+                show_hidden_files: false,
                 shortcuts: BTreeMap::new(),
             }
         );
@@ -1735,6 +1736,7 @@ font_size = 16
             log_level: observability::LogLevel::Info,
             log_to_file: true,
             log_to_stderr: false,
+            show_hidden_files: true,
             shortcuts: BTreeMap::from([("save".into(), "cmd-s".into())]),
         };
         let encoded = toml::to_string(&settings)?;

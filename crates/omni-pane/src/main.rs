@@ -44,6 +44,8 @@ mod find_roots;
 mod find_roots_panel_test;
 mod finder_reveal;
 mod gestures;
+#[cfg(test)]
+mod hidden_files_test;
 mod icons;
 mod inspector;
 #[cfg(test)]
@@ -124,7 +126,27 @@ fn home() -> PathBuf {
 fn support() -> PathBuf {
     home().join("Library/Application Support/Omni Pane")
 }
+/// Windowed tests redirect the settings file to a temp path (or an
+/// intentionally unwritable one for rollback tests) so they never touch the
+/// real user settings (thread-local: each `cargo test` runs on its own
+/// thread, so the default is `None` per test). #354 test-only seam.
+#[cfg(test)]
+thread_local! {
+    static TEST_SETTINGS_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_test_settings_file(path: PathBuf) {
+    TEST_SETTINGS_FILE.with(|slot| *slot.borrow_mut() = Some(path));
+}
+#[cfg(test)]
+pub(crate) fn clear_test_settings_file() {
+    TEST_SETTINGS_FILE.with(|slot| *slot.borrow_mut() = None);
+}
 fn settings_file() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_SETTINGS_FILE.with(|slot| slot.borrow().clone()) {
+        return p;
+    }
     support().join("settings.toml")
 }
 fn name(path: &Path) -> String {

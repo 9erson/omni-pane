@@ -175,15 +175,9 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         Some(FilesCommand::Up),
         false,
     ),
-    es(
-        true,
-        false,
-        false,
-        ".",
-        "Toggle Hidden Files",
-        Some(FilesCommand::Hidden),
-        false,
-    ),
+    // Toggle Hidden Files (⌘.) retired from this table (#354): it is the
+    // unified global workspace command, categorized under Explorer & Files
+    // from the registry's GLOBAL_SHORTCUTS row with live override support.
     es(
         true,
         false,
@@ -390,6 +384,9 @@ pub(crate) const fn categorize(command: &Command) -> ShortcutCategory {
         | Command::FocusNextPane
         | Command::FocusPreviousPane => ShortcutCategory::TabsPanes,
         Command::Viewer(_) => ShortcutCategory::Viewers,
+        // #354: the unified Toggle Hidden Files global command lists exactly
+        // once under Explorer & Files, straight from GLOBAL_SHORTCUTS.
+        Command::ToggleHiddenFiles => ShortcutCategory::ExplorerFiles,
         _ => ShortcutCategory::GeneralMenus,
     }
 }

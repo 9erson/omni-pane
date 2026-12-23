@@ -83,6 +83,11 @@ pub(super) enum Command {
     CloseTabsToRight(Id),
     /// Window-scoped Zen focus toggle (render-time collapse).
     Zen,
+    /// Unified global Toggle Hidden Files (#354): flips the single saved
+    /// `show_hidden_files` preference and live-syncs the Explorer sidebar
+    /// and every directory tab across all open windows via the shared
+    /// preferences observer. Bound globally to ⌘., always applicable.
+    ToggleHiddenFiles,
     Explorer,
     /// Reveal (if hidden) and focus the Explorer sidebar without collapsing.
     /// Always applicable; no default keybinding.
@@ -986,6 +991,18 @@ impl Workspace {
                 self.state.toggle_zen(&mut self.zen);
                 self.ensure_visible(w, cx);
                 self.changed(cx);
+            }
+            Command::ToggleHiddenFiles => {
+                // #354: flip the single saved preference through the shared
+                // write-before-publish path. `update_preferences` writes
+                // settings.toml first and only publishes the global on
+                // success, so a failed write leaves the in-memory preference
+                // and every open file surface untouched; on success the
+                // per-window preferences observers live-sync every Files
+                // surface in every open window.
+                let mut settings = cx.global::<Preferences>().0.clone();
+                settings.show_hidden_files = !settings.show_hidden_files;
+                self.update_preferences(settings, cx);
             }
             Command::Explorer => {
                 // #227: toggling is a focus hand-off, from every entry point
