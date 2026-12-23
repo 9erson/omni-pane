@@ -780,69 +780,34 @@ impl crate::Workspace {
             .min_h_0()
             .bg(cx.theme().background);
         let revision = preview.revision.unwrap_or_default();
-        let mut tools = div().flex().flex_wrap().px_2().gap_3().text_size(px(12.));
-        if !(index.headings.is_empty() && index.tasks.is_empty()) {
-            tools = tools.child(
-                div()
-                    .id(("md-outline", tab))
-                    .cursor_pointer()
-                    .text_color(cx.theme().link)
-                    .child(if preview.outline {
-                        "Hide outline"
-                    } else {
-                        "Outline & tasks"
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.previews.get_mut(&tab) {
-                            p.outline = !p.outline;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        if self.markdown_split(tab) {
-            tools = tools.child(
-                div()
-                    .id(("md-follow", tab))
-                    .cursor_pointer()
-                    .text_color(cx.theme().link)
-                    .child(if preview.follow {
-                        "Unlink heading"
-                    } else {
-                        "Follow heading"
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.previews.get_mut(&tab) {
-                            p.follow = !p.follow;
-                            if p.follow
-                                && let Some(crate::live_preview::Model::Markdown(index, _)) =
-                                    &p.model
-                            {
-                                p.scroll.scroll_to_top_of_item(
-                                    index.current(p.cursor).map_or(0, |h| h.block),
-                                );
-                            }
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        panel = panel.child(tools);
         if preview.outline {
             let mut outline = div()
                 .id(("md-outline-rows", tab))
-                .max_h(px(160.))
+                .max_h(px(180.))
                 .overflow_y_scroll()
-                .px_2()
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1()
                 .text_size(px(12.))
-                .bg(cx.theme().muted);
+                .bg(cx.theme().muted)
+                .border_b_1()
+                .border_color(cx.theme().border);
             for h in &index.headings {
                 let (byte, block) = (h.byte, h.block);
+                let indent = f32::from(h.level.saturating_sub(1)) * 12.0;
                 outline = outline.child(
                     div()
                         .id(("md-heading", byte))
+                        .pl(px(indent))
+                        .py_0p5()
+                        .px_1()
+                        .rounded_sm()
                         .truncate()
                         .cursor_pointer()
+                        .text_color(cx.theme().foreground)
+                        .hover(|s| s.bg(cx.theme().background))
                         .child(h.title.clone())
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if let Some(p) = this
@@ -863,9 +828,39 @@ impl crate::Workspace {
                 outline = outline.child(
                     div()
                         .id(("md-task", byte))
-                        .truncate()
+                        .py_0p5()
+                        .px_1()
+                        .rounded_sm()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
                         .cursor_pointer()
-                        .child(format!("{} {label}", if done { "☑" } else { "☐" }))
+                        .text_color(cx.theme().foreground)
+                        .hover(|s| s.bg(cx.theme().background))
+                        .child(
+                            div()
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(if done {
+                                    cx.theme().link
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .text_size(px(9.))
+                                .when(done, |el| {
+                                    el.bg(cx.theme().link)
+                                        .text_color(cx.theme().background)
+                                        .child("✓")
+                                }),
+                        )
+                        .child(div().min_w_0().truncate().child(label.clone()))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.jump_to_source(tab, revision, byte, true, w, cx)
                         })),

@@ -1046,6 +1046,8 @@ impl TabView {
             ToolbarAction::MarkdownPreview => Command::PreviewMarkdown,
             ToolbarAction::MarkdownEdit => Command::EditMarkdownSource,
             ToolbarAction::MarkdownSplit => Command::SplitMarkdown,
+            ToolbarAction::MarkdownToggleOutline => Command::ToggleMarkdownOutline,
+            ToolbarAction::MarkdownToggleFollow => Command::ToggleMarkdownFollow,
             ToolbarAction::JsonSource => Command::EditJsonSource,
             ToolbarAction::WordToggleEdit => {
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))

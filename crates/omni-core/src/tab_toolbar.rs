@@ -26,6 +26,10 @@ pub enum ToolbarAction {
     /// Edit Markdown source in place (same tab/buffer identity).
     MarkdownEdit,
     MarkdownSplit,
+    /// Toggle the Markdown outline and tasks drawer from the contextual toolbar.
+    MarkdownToggleOutline,
+    /// Toggle Split-mode heading tracking between source and preview.
+    MarkdownToggleFollow,
     JsonSource,
     /// Toggle Word document preview/edit.
     WordToggleEdit,
@@ -63,6 +67,10 @@ pub enum ToolbarIcon {
     Validate,
     /// Hierarchical tree glyph.
     Tree,
+    /// Outline drawer toggle glyph.
+    Outline,
+    /// Split heading-follow toggle glyph.
+    Follow,
 }
 
 /// A left-aligned tool button (currently: conditional Save in edit mode).
@@ -108,6 +116,56 @@ impl TabToolbar {
             views[0].active = preview;
             views[1].active = !preview && !split;
             views[2].active = split;
+        }
+        self
+    }
+
+    /// Append Markdown outline and Split heading-follow controls to the left
+    /// side of a Markdown toolbar so navigation lives in chrome, never as raw
+    /// text inside the rendered document.
+    pub fn markdown_controls(
+        mut self,
+        has_outline: bool,
+        outline_open: bool,
+        split: bool,
+        follow: bool,
+    ) -> Self {
+        if self
+            .views
+            .as_ref()
+            .is_none_or(|v| v.len() != 3 || v[2].action != ToolbarAction::MarkdownSplit)
+        {
+            return self;
+        }
+        if has_outline {
+            self.left.push(ToolbarButton {
+                label: if outline_open {
+                    "Hide Outline"
+                } else {
+                    "Outline"
+                },
+                icon: ToolbarIcon::Outline,
+                action: ToolbarAction::MarkdownToggleOutline,
+                tooltip: if outline_open {
+                    "Hide outline and tasks"
+                } else {
+                    "Show outline and tasks"
+                },
+                enabled: true,
+            });
+        }
+        if split {
+            self.left.push(ToolbarButton {
+                label: if follow { "Unlink" } else { "Follow" },
+                icon: ToolbarIcon::Follow,
+                action: ToolbarAction::MarkdownToggleFollow,
+                tooltip: if follow {
+                    "Stop following active heading"
+                } else {
+                    "Follow active heading in preview"
+                },
+                enabled: true,
+            });
         }
         self
     }
@@ -338,6 +396,38 @@ mod tests {
 
         let dirty = build_tab_toolbar(ToolbarViewKind::Markdown, true, true);
         assert!(dirty.left_buttons()[0].enabled);
+    }
+
+    #[test]
+    fn markdown_controls_add_outline_and_split_follow_to_toolbar() {
+        let bare = build_tab_toolbar(ToolbarViewKind::Markdown, false, false)
+            .markdown_mode(true, false)
+            .markdown_controls(false, false, false, true);
+        assert!(bare.left_buttons().is_empty());
+
+        let preview = build_tab_toolbar(ToolbarViewKind::Markdown, false, false)
+            .markdown_mode(true, false)
+            .markdown_controls(true, false, false, true);
+        assert_eq!(preview.left_buttons().len(), 1);
+        assert_eq!(
+            preview.left_buttons()[0].action,
+            ToolbarAction::MarkdownToggleOutline
+        );
+        assert_eq!(preview.left_buttons()[0].label, "Outline");
+
+        let split = build_tab_toolbar(ToolbarViewKind::Markdown, true, false)
+            .markdown_mode(false, true)
+            .markdown_controls(true, true, true, true);
+        assert_eq!(split.left_buttons().len(), 3);
+        assert_eq!(split.left_buttons()[0].action, ToolbarAction::Save);
+        assert_eq!(split.left_buttons()[1].label, "Hide Outline");
+        assert_eq!(split.left_buttons()[2].label, "Unlink");
+
+        let unlinked = build_tab_toolbar(ToolbarViewKind::Markdown, true, false)
+            .markdown_mode(false, true)
+            .markdown_controls(false, false, true, false);
+        assert_eq!(unlinked.left_buttons().len(), 2);
+        assert_eq!(unlinked.left_buttons()[1].label, "Follow");
     }
 
     #[test]

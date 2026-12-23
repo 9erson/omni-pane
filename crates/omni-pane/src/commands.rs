@@ -163,6 +163,8 @@ pub(super) enum Command {
     EditMarkdownSource,
     PreviewMarkdown,
     SplitMarkdown,
+    ToggleMarkdownOutline,
+    ToggleMarkdownFollow,
     EditJsonSource,
     /// Run the active file-backed `.py` document in a fresh terminal tab.
     RunPythonScript,
@@ -1252,6 +1254,8 @@ impl Workspace {
             | Command::SplitMarkdown
             | Command::EditJsonSource
             | Command::ShowJsonTree => self.switch_preview(cmd, w, cx),
+            Command::ToggleMarkdownOutline => self.toggle_markdown_outline(cx),
+            Command::ToggleMarkdownFollow => self.toggle_markdown_follow(cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
             Command::Palette | Command::FindFile | Command::Settings | Command::Shortcuts => {
                 // Preserve which Explorer surface (sidebar or directory tab)
