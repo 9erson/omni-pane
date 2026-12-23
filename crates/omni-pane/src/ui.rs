@@ -135,6 +135,7 @@ impl Workspace {
             }
             let active = pane.active == id;
             let (icon, title, pinned, dirty) = self.tab_visual(id, cx);
+            let is_preview = self.state.tab(id).is_some_and(|t| t.preview);
             // #230/#287: bounded two-layer truncation applies to every tab
             // kind — the display label is derived, the underlying title
             // stays authoritative for rename, Inspector and persistence.
@@ -232,6 +233,7 @@ impl Workspace {
                         // and slots stay separate non-shrinking siblings.
                         .max_w(px(omni_core::tab_title::TAB_TITLE_MAX_W_PX))
                         .truncate()
+                        .when(is_preview, |d| d.italic())
                         .when_some(
                             // #231: eligibility is decided by the pure
                             // seam (truncated or >16 scalars); suppressed

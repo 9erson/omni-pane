@@ -823,6 +823,11 @@ impl Workspace {
         } else {
             Vec::new()
         };
+        // #228: when a sidebar-originated preview replaces the previous
+        // preview tab, dropping the old view can release GPUI's window focus.
+        // Snapshot Explorer focus so we can restore it after the swap.
+        let keep_explorer_focus = focus == OpenFocusPolicy::Unchanged
+            && gpui::Focusable::focus_handle(self.explorer.read(cx), cx).is_focused(w);
         match self
             .state
             .try_append_to_active(resource.clone(), preview, &|id| dirty.contains(&id))
@@ -847,6 +852,12 @@ impl Workspace {
             }
         }
         self.focus_current_inner(focus, reveal, w, cx);
+        if keep_explorer_focus {
+            let explorer_handle = gpui::Focusable::focus_handle(self.explorer.read(cx), cx);
+            if !explorer_handle.is_focused(w) {
+                w.focus(&explorer_handle);
+            }
+        }
     }
 
     /// Re-run the open a refused dirty-preview replacement deferred to the

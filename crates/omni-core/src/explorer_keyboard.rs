@@ -567,4 +567,73 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn next_selection_after_trash_advances_forward_then_backward() {
+        let r = |p: &str, folder: bool, selectable: bool| NavRow {
+            path: PathBuf::from(p),
+            folder,
+            depth: 0,
+            selectable,
+        };
+        let rows = vec![
+            r("", false, false),
+            r("/a.png", false, true),
+            r("/b.png", false, true),
+            r("/c.png", false, true),
+        ];
+        // Trashing the middle row advances to the next selectable row.
+        assert_eq!(
+            next_selection_after_trash(&rows, &[PathBuf::from("/b.png")]),
+            Some((PathBuf::from("/c.png"), false))
+        );
+        // Trashing the last row falls back to the previous selectable row.
+        assert_eq!(
+            next_selection_after_trash(&rows, &[PathBuf::from("/c.png")]),
+            Some((PathBuf::from("/b.png"), false))
+        );
+        // Trashing multiple rows picks the first surviving row after the first trashed index.
+        assert_eq!(
+            next_selection_after_trash(&rows, &[PathBuf::from("/a.png"), PathBuf::from("/b.png")]),
+            Some((PathBuf::from("/c.png"), false))
+        );
+        // Trashing every selectable row yields None.
+        assert_eq!(
+            next_selection_after_trash(
+                &rows,
+                &[
+                    PathBuf::from("/a.png"),
+                    PathBuf::from("/b.png"),
+                    PathBuf::from("/c.png")
+                ]
+            ),
+            None
+        );
+    }
+}
+
+/// Choose the next row to select after one or more paths are trashed so
+/// keyboard triage keeps advancing through the listing: prefers the next
+/// surviving selectable row after the first trashed row, falling back to
+/// the nearest surviving selectable row before it. Returns `(path, is_folder)`.
+pub fn next_selection_after_trash(rows: &[NavRow], trashed: &[PathBuf]) -> Option<(PathBuf, bool)> {
+    if trashed.is_empty() {
+        return None;
+    }
+    let anchor = rows
+        .iter()
+        .position(|r| r.selectable && trashed.contains(&r.path))?;
+    // Forward search from the anchor.
+    if let Some(row) = rows[anchor + 1..]
+        .iter()
+        .find(|r| r.selectable && !trashed.contains(&r.path))
+    {
+        return Some((row.path.clone(), row.folder));
+    }
+    // Fall back to the nearest surviving selectable row before the anchor.
+    rows[..anchor]
+        .iter()
+        .rev()
+        .find(|r| r.selectable && !trashed.contains(&r.path))
+        .map(|row| (row.path.clone(), row.folder))
 }

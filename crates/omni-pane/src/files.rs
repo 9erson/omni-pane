@@ -1355,7 +1355,9 @@ impl Files {
                             this.undo.push((next_undo_id(), u));
                         }
                         let (selection, trashed) = this.apply_op_effects(&op, cx);
+                        let mut trashed_paths = Vec::new();
                         if let Operation::Trash(p) = &op {
+                            trashed_paths.push(p.clone());
                             let name = p
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
@@ -1365,7 +1367,7 @@ impl Files {
                         }
                         match selection {
                             Some(sel) => this.selected = Some(sel),
-                            None if trashed => this.selected = None,
+                            None if trashed => this.advance_after_trash(&trashed_paths, cx),
                             None => {}
                         }
                         cx.emit(FileEvent::Changed);
@@ -1378,6 +1380,35 @@ impl Files {
         .detach();
         cx.notify()
     }
+    /// Advance selection to the next surviving row after trashing so
+    /// keyboard triage keeps cycling through the listing.
+    fn advance_after_trash(&mut self, trashed_paths: &[PathBuf], cx: &mut Context<Self>) {
+        let nav_rows: Vec<omni_core::explorer_keyboard::NavRow> = self
+            .rows
+            .iter()
+            .map(|r| omni_core::explorer_keyboard::NavRow {
+                path: r.path.clone(),
+                folder: r.folder,
+                depth: r.depth,
+                selectable: listing::is_entry(r),
+            })
+            .collect();
+        match omni_core::explorer_keyboard::next_selection_after_trash(&nav_rows, trashed_paths) {
+            Some((path, is_folder)) => {
+                let selectable = listing::selectable_paths(&self.rows);
+                self.selected = Some(path.clone());
+                self.selection.select_single(&path, &selectable);
+                if self.history.current().is_none() && !is_folder {
+                    cx.emit(FileEvent::SidebarPreview(path));
+                }
+            }
+            None => {
+                self.selected = None;
+                self.selection.clear();
+            }
+        }
+    }
+
     /// Post-success state effects shared by single operations (`run`) and
     /// batch runs (`run_batch`) (#333): invalidate the touched ListingCache
     /// entries, clear a consumed Cut clipboard entry, rewrite pins, roots,
@@ -1540,11 +1571,13 @@ impl Files {
                 let mut selection = None;
                 let mut trashed = 0usize;
                 let mut trashed_name = None;
+                let mut trashed_paths = Vec::new();
                 for op in &outcome.succeeded {
                     let (sel, was_trash) = this.apply_op_effects(op, cx);
                     if was_trash {
                         trashed += 1;
                         if let Operation::Trash(p) = op {
+                            trashed_paths.push(p.clone());
                             trashed_name = p.file_name().map(|n| n.to_string_lossy().into_owned());
                         }
                     }
@@ -1558,7 +1591,7 @@ impl Files {
                     };
                     let undo_id = this.undo.last().map(|(id, _)| *id).unwrap_or(0);
                     cx.emit(FileEvent::Trashed { name, undo_id });
-                    this.selected = None;
+                    this.advance_after_trash(&trashed_paths, cx);
                 } else if let Some(sel) = selection {
                     this.selected = Some(sel);
                 }
