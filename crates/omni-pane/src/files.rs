@@ -176,7 +176,6 @@ pub(crate) enum Command {
     Pin,
     Remove,
     Open,
-    Hidden,
     Refresh,
     Back,
     Forward,
@@ -465,7 +464,13 @@ impl Files {
             selected_section: RowSection::Entry,
             selection: omni_core::selection_model::SelectionModel::default(),
             history: DirHistory::new(directory.clone()),
-            hidden: false,
+            // #354: every new surface — Explorer sidebar, new directory tab,
+            // lazily materialized session-restored tab — inherits the single
+            // saved `show_hidden_files` preference at creation.
+            hidden: cx
+                .try_global::<crate::Preferences>()
+                .map(|p| p.0.show_hidden_files)
+                .unwrap_or(false),
             rows: vec![],
             selected: None,
             scroll: UniformListScrollHandle::new(),
@@ -700,6 +705,25 @@ impl Files {
     /// Whether hidden (dot-prefixed) files are currently shown.
     pub fn shows_hidden(&self) -> bool {
         self.hidden
+    }
+    /// Apply the shared saved hidden-files preference (#354): flip the
+    /// in-memory visibility, clear the listing and folder-count caches
+    /// (both are keyed by hidden mode), and refresh. Expanded folder state
+    /// stays intact; the preference itself is never stored per-surface.
+    /// Publishing lives with the workspace command — this only mirrors it.
+    pub(crate) fn apply_hidden_preference(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.hidden = hidden;
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+        // #268: counts are keyed by hidden mode; a flip drops them all.
+        if let Ok(mut counts) = self.folder_counts.lock() {
+            counts.clear();
+        }
+        self.refresh(cx)
     }
     pub(crate) fn git_label(&self, path: &Path) -> Option<String> {
         self.git_badges.get(path).map(|badge| format!("{badge:?}"))

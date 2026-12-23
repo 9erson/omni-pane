@@ -247,6 +247,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec("Zen Mode", Command::Zen, CommandScope::Always),
     spec("Toggle Explorer", Command::Explorer, CommandScope::Always),
     spec(
+        "Toggle Hidden Files",
+        Command::ToggleHiddenFiles,
+        CommandScope::Always,
+    ),
+    spec(
         "Focus Explorer",
         Command::FocusExplorer,
         CommandScope::Always,
@@ -898,6 +903,9 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("ctrl-alt-right", Command::FocusNextPane, true),
     ("ctrl-alt-left", Command::FocusPreviousPane, true),
     ("cmd-b", Command::Explorer, false),
+    // #354: Toggle Hidden Files is global (⌘.) regardless of focused pane;
+    // the legacy Explorer-only ⌘. table row was retired for it.
+    ("cmd-.", Command::ToggleHiddenFiles, false),
     ("cmd-alt-c", Command::CopyPath, false),
     ("cmd-alt-shift-c", Command::CopyPosixPath, false),
     ("cmd-alt-b", Command::Inspector, false),
@@ -1323,6 +1331,103 @@ pub(crate) fn command_applies(
                 file_targets,
             )
         })
+}
+
+#[cfg(test)]
+mod toggle_hidden_files_tests {
+    use super::*;
+    use crate::commands::Command;
+    use std::collections::BTreeMap;
+
+    /// #354: Toggle Hidden Files is the single unified global command —
+    /// exactly one palette row (always applicable), exactly one global
+    /// ⌘. default, no Files-context binding, and exactly one Explorer &
+    /// Files cheatsheet row with canonical ⌘. glyph and live override
+    /// support.
+    #[test]
+    fn toggle_hidden_files_registers_once_and_globally() {
+        // Palette: exactly one row, always applicable.
+        let rows: Vec<_> = PALETTE_COMMANDS
+            .iter()
+            .filter(|spec| spec.command == Command::ToggleHiddenFiles)
+            .collect();
+        assert_eq!(rows.len(), 1, "exactly one palette row");
+        assert_eq!(rows[0].label, "Toggle Hidden Files");
+        assert_eq!(rows[0].scope, CommandScope::Always);
+        assert!(command_applies(
+            None,
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &Command::ToggleHiddenFiles
+        ));
+
+        // Global shortcuts: exactly one binding, cmd-., standard precedence.
+        let globals: Vec<_> = GLOBAL_SHORTCUTS
+            .iter()
+            .filter(|(_, c, _)| *c == Command::ToggleHiddenFiles)
+            .collect();
+        assert_eq!(globals.len(), 1, "exactly one global shortcut");
+        assert_eq!(globals[0].0, "cmd-.");
+        assert!(!globals[0].2, "cmd-. installs at standard precedence");
+        // No legacy Files-context binding remains.
+        assert!(
+            !CONTEXT_BINDINGS
+                .iter()
+                .any(|(_, c, _)| *c == Command::ToggleHiddenFiles)
+        );
+        // The legacy Explorer table row (a Files-private Hidden command) is
+        // retired: no table entry dispatches it.
+        for entry in crate::shortcuts_sheet::EXPLORER_SHORTCUTS {
+            assert!(
+                !(entry.action == "Toggle Hidden Files" && entry.files_command.is_some()),
+                "the legacy Explorer-only Toggle Hidden Files row must be retired"
+            );
+        }
+    }
+
+    #[test]
+    fn cheatsheet_lists_toggle_hidden_files_once_with_canonical_glyph_and_overrides() {
+        // Default: exactly one row, under Explorer & Files, rendered ⌘.
+        let sheet = crate::shortcuts_sheet::build_cheatsheet(&BTreeMap::new());
+        let mut rows = sheet
+            .iter()
+            .flat_map(|section| section.entries.iter())
+            .filter(|entry| entry.action == "Toggle Hidden Files")
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "exactly one cheatsheet row");
+        let row = rows.pop().expect("row");
+        let section = sheet
+            .iter()
+            .find(|section| {
+                section
+                    .entries
+                    .iter()
+                    .any(|entry| entry.action == "Toggle Hidden Files")
+            })
+            .expect("section");
+        assert_eq!(
+            section.category,
+            crate::shortcuts_sheet::ShortcutCategory::ExplorerFiles,
+            "Toggle Hidden Files lists under Explorer & Files"
+        );
+        assert_eq!(row.shortcut, "⌘.");
+        assert_eq!(row.raw_keys, vec!["cmd-."]);
+
+        // A Settings shortcut override flows into the cheatsheet.
+        let mut overrides = BTreeMap::new();
+        overrides.insert("ToggleHiddenFiles".to_string(), "cmd-shift-h".to_string());
+        let sheet = crate::shortcuts_sheet::build_cheatsheet(&overrides);
+        let rows: Vec<_> = sheet
+            .iter()
+            .flat_map(|section| section.entries.iter())
+            .filter(|entry| entry.action == "Toggle Hidden Files")
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].shortcut, "⇧⌘H");
+    }
 }
 
 #[cfg(test)]

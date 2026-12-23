@@ -339,17 +339,6 @@ impl Files {
                 self.refresh(cx);
                 cx.emit(FileEvent::Changed)
             }
-            Hidden => {
-                self.hidden = !self.hidden;
-                if let Ok(mut cache) = self.cache.lock() {
-                    cache.clear();
-                }
-                // #268: counts are keyed by hidden mode; a flip drops them.
-                if let Ok(mut counts) = self.folder_counts.lock() {
-                    counts.clear();
-                }
-                self.refresh(cx)
-            }
             Refresh => {
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.clear();
@@ -2202,7 +2191,7 @@ impl Files {
             )
     }
 
-    fn toolbar(&self, cx: &mut Context<Self>) -> Div {
+    fn toolbar(&self, w: &Window, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .flex()
             .items_center()
@@ -2549,28 +2538,45 @@ impl Files {
             }
             bar = bar.child(creation);
         }
-        // #302: the hidden-files tooltip is state-dependent — the click
-        // action it describes, not the current visibility.
+        // #354: the path-bar control dispatches the unified global Toggle
+        // Hidden Files workspace command so every surface and window stays
+        // in sync (a later ticket replaces the label with a Lucide eye
+        // icon). The tooltip's shortcut resolves live from the window's
+        // keymap, so Settings overrides flow in automatically.
         let hidden_label = if self.hidden {
             "Hide Hidden Files"
         } else {
             "Show Hidden Files"
         };
+        let hidden_tooltip = crate::tooltip::format_tooltip(
+            hidden_label,
+            crate::commands::resolved_shortcut(crate::commands::Command::ToggleHiddenFiles, w)
+                .as_deref(),
+        );
         bar.child(
-            button(
-                4,
-                if self.hidden {
+            div()
+                .id("file-control-4")
+                .px_1()
+                .rounded_sm()
+                .truncate()
+                .hover(move |s| s.bg(hover))
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(cx.theme().muted_foreground)
+                .child(if self.hidden {
                     "Hide Dotfiles"
                 } else {
                     "Dotfiles"
-                }
-                .into(),
-                Hidden,
-                current.clone(),
-            )
-            .text_size(px(11.))
-            .text_color(cx.theme().muted_foreground)
-            .tooltip(tooltip(tip(hidden_label, "Toggle Hidden Files"))),
+                })
+                .on_click(cx.listener(|_, _, w, cx| {
+                    w.dispatch_action(
+                        Box::new(crate::commands::Run {
+                            command: crate::commands::Command::ToggleHiddenFiles,
+                        }),
+                        cx,
+                    );
+                }))
+                .tooltip(tooltip(hidden_tooltip)),
         )
         .child(
             button(5, "↻".into(), Refresh, current.clone())
@@ -2585,7 +2591,7 @@ impl Files {
 }
 
 impl Render for Files {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
         let dir = self.history.current().map(Path::to_path_buf);
         let target = dir.clone();
@@ -2653,7 +2659,7 @@ impl Render for Files {
                 .w_full()
                 .h(px(0.)),
             )
-            .child(self.toolbar(cx));
+            .child(self.toolbar(w, cx));
         // #273: the dedicated Add Folder dialog card sits directly beneath
         // the Explorer header: label, pre-filled input, inline validation
         // error, and Add / Cancel buttons.

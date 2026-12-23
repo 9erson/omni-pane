@@ -149,6 +149,14 @@ impl Workspace {
         cx.observe_global_in::<Preferences>(w, |this, w, cx| {
             this.settings = cx.global::<Preferences>().0.clone();
             this.apply_editor_settings(w, cx);
+            // #354: live-sync the shared hidden-files preference to every
+            // Files surface in this window — the Explorer sidebar and every
+            // materialized directory tab. Surfaces in other windows run
+            // their own copy of this observer.
+            let hidden = this.settings.show_hidden_files;
+            for surface in this.favorites_surfaces() {
+                surface.update(cx, |files, cx| files.apply_hidden_preference(hidden, cx));
+            }
         })
         .detach();
         cx.on_app_quit(|this, cx| {
