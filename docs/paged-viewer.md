@@ -11,9 +11,9 @@ The paged viewer displays local snapshots. Editing the search or location fields
 
 ## Archives
 
-Classic ZIP, ustar TAR, gzip and gzipped TAR show a filterable list. Select a regular member for a one-page preview. **Extract copy** writes that whole member to a new file you choose. No archive path becomes a destination. A JSON manifest describes all entries, including unsafe or encrypted ones. Nested archives are never opened recursively.
+Classic ZIP, ustar TAR, gzip, gzipped TAR and 7z show a filterable list. Select a regular member for a one-page preview. **Extract copy** writes that whole member to a new file you choose. No archive path becomes a destination. A JSON manifest describes all entries, including unsafe or encrypted ones. Nested archives are never opened recursively.
 
-Limits are 128 MiB on disk, 64 MiB expanded, 2,048 entries, 32 path components and 8 MiB per selected member or single gzip payload. ZIP directories are limited to 4 MiB. ZIP64, multi-volume ZIP, encrypted content, links and unsafe paths cannot be extracted. ZIP decoding supports stored and deflated data. The TAR and gzip readers stream through the archive without unpacking a directory.
+Limits are 128 MiB on disk, 64 MiB expanded, 2,048 entries, 32 path components and 8 MiB per selected member or single gzip payload. ZIP directories are limited to 4 MiB. ZIP64, multi-volume ZIP, encrypted content, links and unsafe paths cannot be extracted. ZIP decoding supports stored and deflated data. The TAR and gzip readers stream through the archive without unpacking a directory. 7z archives index from header metadata only, so archives with encrypted content still list their entries as **Encrypted**; selecting such a member fails until the password flow unlocks it, and 7z decoding covers COPY, LZMA, LZMA2, bzip2, PPMd and AES256 (encrypted-header archives need the password flow first).
 
 ## SQLite
 

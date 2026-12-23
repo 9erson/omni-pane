@@ -2,6 +2,7 @@ use super::{Encoding, Mode, PAGE, Preview, Request, epub, page};
 use anyhow::{Result, ensure};
 use flate2::read::MultiGzDecoder;
 use serde::Serialize;
+use sevenz_rust2::{ArchiveReader, EncoderMethod, Password};
 use std::{
     collections::HashSet,
     fs::File,
@@ -22,8 +23,11 @@ fn is_zip(head: &[u8]) -> bool {
 fn is_tar(head: &[u8]) -> bool {
     head.get(257..262) == Some(b"ustar")
 }
+fn is_sevenz(head: &[u8]) -> bool {
+    head.starts_with(b"7z\xBC\xAF\x27\x1C")
+}
 pub(super) fn recognized(head: &[u8]) -> bool {
-    is_zip(head) || is_tar(head) || head.starts_with(&[0x1f, 0x8b])
+    is_zip(head) || is_tar(head) || is_sevenz(head) || head.starts_with(&[0x1f, 0x8b])
 }
 
 // Never hand member names to the filesystem, even for safe entries. A selected
@@ -164,6 +168,65 @@ fn zip_index(
     Ok((index, zip))
 }
 
+// 7z indexes from parsed header metadata only, so encrypted-content archives
+// still list (their entries surface as "Encrypted", never decoded without a
+// password). The selected member is decoded afterwards via read_file, which
+// rejects pick-time disabled entries upstream.
+// The 7z crate's Display mirrors its Debug ("PasswordRequired"); name the
+// password case plainly for the error card.
+fn sevenz_error(error: sevenz_rust2::Error) -> anyhow::Error {
+    match error {
+        sevenz_rust2::Error::PasswordRequired => {
+            anyhow::anyhow!("7z archive is password protected")
+        }
+        other => anyhow::anyhow!(other),
+    }
+}
+
+fn sevenz_index(file: File, member: Option<&str>, cancelled: &AtomicBool) -> Result<Index> {
+    let mut reader = ArchiveReader::new(file, Password::empty()).map_err(sevenz_error)?;
+    let archive = reader.archive().clone();
+    let mut index = Index::default();
+    for (i, entry) in archive.files.iter().enumerate() {
+        ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
+        let name = entry.name().to_owned();
+        let mut methods = Vec::new();
+        if entry.has_stream {
+            reader.file_compression_methods(entry.name(), &mut methods)?;
+        }
+        let pick = index.add(
+            Member {
+                packed: (entry.compressed_size > 0).then_some(entry.compressed_size),
+                method: sevenz_method(&methods),
+                encrypted: archive.is_file_encrypted(i),
+                regular: !entry.is_directory() && !entry.is_anti_item(),
+                unsafe_path: !safe(&name),
+                name,
+                size: entry.size(),
+            },
+            member,
+        )?;
+        if pick {
+            let data = reader.read_file(entry.name()).map_err(sevenz_error)?;
+            index.select(data.as_slice(), entry.size())?;
+        }
+    }
+    Ok(index)
+}
+
+// The status column names the compression step: crypto coders (AES) and BCJ /
+// DELTA filters are not compression methods, and stream-less entries stored
+// nothing. Unknown codec ids fall back to STORED.
+fn sevenz_method(methods: &[EncoderMethod]) -> String {
+    methods
+        .iter()
+        .map(EncoderMethod::name)
+        .find(|name| !name.starts_with("BCJ") && *name != "DELTA" && *name != "AES256_SHA256")
+        .or_else(|| methods.last().map(EncoderMethod::name))
+        .unwrap_or("STORED")
+        .to_owned()
+}
+
 fn tar_index(reader: impl Read, member: Option<&str>, cancelled: &AtomicBool) -> Result<Index> {
     let mut index = Index::default();
     let mut tar = tar::Archive::new(reader.take(EXPANDED + 1));
@@ -247,6 +310,8 @@ pub(super) fn browse(
         ("ZIP", index, Some(zip))
     } else if is_tar(head) {
         ("TAR", tar_index(file, selected, cancelled)?, None)
+    } else if is_sevenz(head) {
+        ("7Z", sevenz_index(file, selected, cancelled)?, None)
     } else {
         ensure!(head.starts_with(&[0x1f, 0x8b]), "Archive type changed");
         let (fmt, index) = gzip_index(file, selected, cancelled)?;

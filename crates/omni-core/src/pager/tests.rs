@@ -215,6 +215,121 @@ fn tar_tgz_gzip_and_expansion_limit() -> Result<()> {
     Ok(())
 }
 
+// Tiny committed fixtures generated once with sevenz-rust2's encoder; 7z
+// cannot be synthesized without its codecs. basic: folder "docs", files
+// "notes.txt" ("seven notes") and "docs/readme.md" ("# readme") stored with
+// COPY, plus traversal entry "../escape" ("evil"). lzma: "log.txt" of 4096
+// 'a' bytes compressed with LZMA2. encrypted: "vault.txt" ("hush hush")
+// encrypted with AES256 under the password "secret".
+const SEVENZ_BASIC: &[u8] = include_bytes!("testdata/basic.7z");
+const SEVENZ_LZMA: &[u8] = include_bytes!("testdata/lzma.7z");
+const SEVENZ_ENCRYPTED: &[u8] = include_bytes!("testdata/encrypted.7z");
+
+#[test]
+fn sevenz_listing_manifest_and_unsafe_entries() -> Result<()> {
+    let dir = tempdir()?;
+    let p = dir.path().join("bundle.7z");
+    fs::write(&p, SEVENZ_BASIC)?;
+    let original = fs::read(&p)?;
+    assert_eq!(
+        crate::viewer::file_route(&p),
+        crate::viewer::FileRoute::Paged
+    );
+    let view = preview(&p, Request::default())?;
+    assert_eq!(view.summary, "7Z · 4 of 4 entries · 23 B expanded");
+    assert_eq!(view.choices.len(), 4);
+    assert_eq!(view.choices[0].0, "docs · 0 B · Folder/link");
+    assert_eq!(view.choices[0].1, "");
+    assert_eq!(view.choices[1].0, "notes.txt · 11 B · COPY");
+    assert_eq!(view.choices[1].1, "notes.txt");
+    assert_eq!(view.choices[2].0, "docs/readme.md · 8 B · COPY");
+    assert_eq!(view.choices[2].1, "docs/readme.md");
+    assert_eq!(view.choices[3].0, "../escape · 4 B · Unsafe path");
+    assert_eq!(view.choices[3].1, "");
+    assert_eq!(
+        view.metadata
+            .iter()
+            .find(|(k, _)| k == "Unsafe paths")
+            .map(|(_, v)| v.as_str()),
+        Some("1")
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(&view.outputs[0].data)?;
+    assert_eq!(manifest[3]["unsafe_path"], true);
+    assert_eq!(manifest[3]["method"], "COPY");
+    let select = |s: &str| {
+        preview(
+            &p,
+            Request {
+                mode: Mode::Archive(Some(s.into())),
+                ..Request::default()
+            },
+        )
+    };
+    let picked = select("notes.txt")?;
+    assert_eq!(picked.text, "seven notes");
+    assert_eq!(&*picked.outputs[0].data, b"seven notes");
+    assert!(picked.summary.contains("7Z · 1 selected · 11 bytes"));
+    assert!(select("docs").is_err());
+    assert!(select("../escape").is_err());
+    assert_eq!(fs::read(&p)?, original);
+    fs::write(&p, b"7z\xBC\xAF\x27\x1Cbroken")?;
+    assert!(preview(&p, Request::default()).is_err());
+    assert!(
+        preview(
+            &p,
+            Request {
+                mode: Mode::Bytes(Encoding::Hex),
+                ..Request::default()
+            }
+        )
+        .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn sevenz_lzma_preview_encrypted_listing_and_routes() -> Result<()> {
+    let dir = tempdir()?;
+    let p = dir.path().join("log.7z");
+    fs::write(&p, SEVENZ_LZMA)?;
+    let view = preview(&p, Request::default())?;
+    assert_eq!(view.choices[0].0, "log.txt · 4096 B · LZMA2");
+    let picked = preview(
+        &p,
+        Request {
+            mode: Mode::Archive(Some("log.txt".into())),
+            ..Request::default()
+        },
+    )?;
+    assert_eq!(picked.text, "a".repeat(4096));
+    assert_eq!(&*picked.outputs[0].data, &[b'a'; 4096][..]);
+
+    let e = dir.path().join("vault.7z");
+    fs::write(&e, SEVENZ_ENCRYPTED)?;
+    let view = preview(&e, Request::default())?;
+    assert_eq!(view.choices.len(), 1);
+    assert_eq!(view.choices[0].0, "vault.txt · 9 B · Encrypted");
+    assert_eq!(view.choices[0].1, "");
+    assert_eq!(
+        view.metadata
+            .iter()
+            .find(|(k, _)| k == "Encrypted")
+            .map(|(_, v)| v.as_str()),
+        Some("1")
+    );
+    assert!(
+        preview(
+            &e,
+            Request {
+                mode: Mode::Archive(Some("vault.txt".into())),
+                ..Request::default()
+            },
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 fn sqlite_wal_schema_filter_and_export_snapshot() -> Result<()> {
     let dir = tempdir()?;
