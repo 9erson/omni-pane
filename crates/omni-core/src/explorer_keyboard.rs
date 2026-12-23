@@ -65,8 +65,9 @@ pub enum NavDecision {
     /// Left on an expanded folder: collapse it in place. The shell prunes
     /// its listing-cache entry with zero reads.
     Collapse(PathBuf),
-    /// Enter on a file, or Command+Down on a file: permanent
-    /// open-and-focus.
+    /// Enter on a file: start the in-row rename edit for it (#373).
+    RenameFile(PathBuf),
+    /// Command+Down on a file: permanent open-and-focus.
     OpenFile(PathBuf),
     /// Enter on a sidebar-tree folder: toggle its expansion state.
     ToggleFolder(PathBuf),
@@ -181,7 +182,9 @@ pub fn nav_decision(
             match (surface, row.folder) {
                 (RowSurface::DirectoryTab, true) => NavDecision::OpenFolder(row.path.clone()),
                 (_, true) => NavDecision::ToggleFolder(row.path.clone()),
-                (_, false) => NavDecision::OpenFile(row.path.clone()),
+                // #373: Enter on a file starts in-row rename; ⌘Down keeps
+                // opening it (see CommandDown below).
+                (_, false) => NavDecision::RenameFile(row.path.clone()),
             }
         }
         NavKey::CommandDown => {
@@ -408,10 +411,12 @@ mod tests {
     }
 
     #[test]
-    fn enter_open_file_vs_toggle_folder_vs_drill() {
+    /// #373: Enter on a file starts in-row rename on both surfaces; Enter
+    /// on folders keeps its per-surface behavior.
+    fn enter_rename_file_vs_toggle_folder_vs_drill() {
         assert_eq!(
             decide(SidebarTree, NavKey::Enter, Some(2)),
-            OpenFile("/ws/notes.txt".into())
+            RenameFile("/ws/notes.txt".into())
         );
         assert_eq!(
             decide(SidebarTree, NavKey::Enter, Some(1)),
@@ -423,7 +428,7 @@ mod tests {
         );
         assert_eq!(
             decide(DirectoryTab, NavKey::Enter, Some(2)),
-            OpenFile("/ws/notes.txt".into())
+            RenameFile("/ws/notes.txt".into())
         );
     }
 
@@ -433,6 +438,7 @@ mod tests {
             decide(SidebarTree, NavKey::CommandDown, Some(1)),
             OpenFolder("/ws".into())
         );
+        // ⌘Down on a file still opens it; only plain Enter renames (#373).
         assert_eq!(
             decide(SidebarTree, NavKey::CommandDown, Some(2)),
             OpenFile("/ws/notes.txt".into())

@@ -4,9 +4,11 @@
 //!   non-focus-stealing seam while keyboard focus stays in the Explorer.
 //! - Stepping onto a folder selects it without previewing, navigating or
 //!   altering expansion.
-//! - Enter on a file promotes it permanently (`SidebarOpen`); Enter on a
-//!   folder toggles expansion without navigation.
+//! - Enter on a file starts the in-row rename (`Command::Rename`, #373);
+//!   Enter on a folder toggles expansion without navigation.
+//! - Enter on a multi-selection batch-opens it instead of renaming (#335).
 //! - ⌘Down on a folder still opens it in a directory tab (`Navigate`);
+//!   ⌘Down on a file still opens it permanently (`SidebarOpen`).
 //!   modifier-bearing arrows (⌃/⌥) pass through without moving selection.
 //! - Pure selection moves perform zero refreshes (`Changed` never fires
 //!   during stepping).
@@ -21,7 +23,7 @@ use gpui::{
 };
 use gpui_component::Root;
 
-use crate::files::{self, FileEvent, Files};
+use crate::files::{self, Command, FileEvent, Files};
 
 /// root/{a.txt, clip.mp4, pic.png, sub/{deep.txt}}
 fn temp_tree(tag: &str) -> PathBuf {
@@ -277,14 +279,126 @@ fn enter_and_command_down_routes(cx: &mut TestAppContext) {
     press(&window, cx, "cmd-down");
     assert_eq!(rec.borrow().navigated, vec![sub.clone()]);
 
-    // Step onto a.txt and Enter: permanent open through the seam.
+    // Step onto a.txt and Enter: the in-row rename edit starts (#373);
+    // nothing opens through the seam.
     step_until(&window, cx, &files, "a.txt");
     let a = at(&selectable(&files, cx), "a.txt");
     press(&window, cx, "enter");
+    assert!(rec.borrow().opens.is_empty(), "Enter on a file never opens");
+    assert_eq!(
+        cx.update(|cx| files.read(cx).inline_edit_for_test()),
+        Some((Command::Rename, a.clone())),
+        "Enter on a single selected file starts the in-row rename"
+    );
+}
+
+#[gpui::test]
+fn enter_on_multi_selection_batch_opens_instead_of_renaming(cx: &mut TestAppContext) {
+    let (window, files, rec, root) = sidebar_window("enter-multi", cx);
+
+    // Multi-select two files via the selection-model seam.
+    expand_root(&window, cx, &files, &root);
+    let rows = selectable(&files, cx);
+    let a = at(&rows, "a.txt");
+    let clip = at(&rows, "clip.mp4");
+    window
+        .update(cx, |_, _, cx| {
+            files.update(cx, |f, _| {
+                f.select_paths_for_test(&[a.clone(), clip.clone()])
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Enter on a member file batch-opens the whole selection; no rename.
+    press(&window, cx, "enter");
+    assert_eq!(
+        rec.borrow().opens.clone(),
+        vec![a.clone(), clip.clone()],
+        "Enter on a multi-selection batch-opens it"
+    );
+    assert_eq!(
+        cx.update(|cx| files.read(cx).inline_edit_for_test()),
+        None,
+        "a multi-selection Enter never starts a rename"
+    );
+}
+
+#[gpui::test]
+fn command_down_on_file_still_opens(cx: &mut TestAppContext) {
+    let (window, files, rec, root) = sidebar_window("cmd-down-file", cx);
+
+    expand_root(&window, cx, &files, &root);
+    step_until(&window, cx, &files, "a.txt");
+    let a = at(&selectable(&files, cx), "a.txt");
+    press(&window, cx, "cmd-down");
     assert_eq!(
         rec.borrow().opens.clone(),
         vec![a],
-        "Enter on a file opens permanently"
+        "⌘Down on a file still opens it permanently"
+    );
+    assert_eq!(
+        cx.update(|cx| files.read(cx).inline_edit_for_test()),
+        None,
+        "⌘Down never starts a rename"
+    );
+}
+
+#[gpui::test]
+fn directory_tab_enter_renames_files_and_drills_folders(cx: &mut TestAppContext) {
+    let root = temp_tree("dirtab-enter");
+    let state_file = std::env::temp_dir().join("omni-sbkbd-state-dirtab.json");
+    let _ = std::fs::remove_file(&state_file);
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        files::set_test_state_file(state_file);
+    });
+    let slot: Rc<RefCell<Option<Entity<Files>>>> = Rc::default();
+    let slot2 = slot.clone();
+    let root2 = root.clone();
+    let window = cx.add_window(move |window, cx| {
+        let files = cx.new(|cx| Files::new(vec![root2.clone()], Some(root2.clone()), window, cx));
+        slot2.borrow_mut().replace(files.clone());
+        let host = cx.new(|_| Host {
+            files: files.clone(),
+        });
+        Root::new(host, window, cx)
+    });
+    cx.run_until_parked();
+    let files = slot.borrow().as_ref().unwrap().clone();
+    window
+        .update(cx, |_, window, cx| {
+            let focus = files.read(cx).focus_handle(cx);
+            window.focus(&focus);
+        })
+        .unwrap();
+
+    // Enter on the directory-tab root folder drills into it (Navigate):
+    // Down selects the first row (sub), Enter opens it as the directory.
+    press(&window, cx, "down");
+    press(&window, cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| files.read(cx).history_current_for_test()),
+        Some(root.join("sub")),
+        "Enter on a directory-tab folder navigates into it"
+    );
+
+    // Refocus, then Down onto deep.txt; Enter starts the in-row rename,
+    // never opening.
+    window
+        .update(cx, |_, window, cx| {
+            let focus = files.read(cx).focus_handle(cx);
+            window.focus(&focus);
+        })
+        .unwrap();
+    press(&window, cx, "down");
+    let deep = at(&selectable(&files, cx), "deep.txt");
+    press(&window, cx, "enter");
+    assert_eq!(
+        cx.update(|cx| files.read(cx).inline_edit_for_test()),
+        Some((Command::Rename, deep)),
+        "Enter on a directory-tab file starts the in-row rename"
     );
 }
 
