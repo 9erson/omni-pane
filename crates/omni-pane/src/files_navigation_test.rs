@@ -217,6 +217,52 @@ fn keyboard_navigation_skips_section_headers(cx: &mut TestAppContext) {
     }
 }
 
+// #374: F2 is retired. Pressing it on a selected file — even through the
+// real windowed key path — must be a complete no-op: no inline rename edit
+// starts, and no command dispatches.
+#[gpui::test]
+fn f2_press_is_a_no_op_on_a_selected_file(cx: &mut TestAppContext) {
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files, root, _sub) = files_window("f2-noop", rec.clone(), cx);
+    let a = root.join("a.txt");
+    window
+        .update(cx, |_, window, cx| {
+            let focus = files.read(cx).focus_handle(cx);
+            window.focus(&focus);
+        })
+        .unwrap();
+    // Select a.txt via plain Down steps (keyboard surface unchanged), then
+    // press F2.
+    let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
+    let mut selected = None;
+    for _ in 0..12 {
+        vtc.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("down").unwrap(),
+            is_held: false,
+        });
+        cx.run_until_parked();
+        selected = cx.update(|cx| files.read(cx).selected().map(Path::to_path_buf));
+        if selected == Some(a.clone()) {
+            break;
+        }
+    }
+    assert_eq!(selected, Some(a), "the plain Down steps land on a.txt");
+
+    vtc.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("f2").unwrap(),
+        is_held: false,
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|cx| files.read(cx).edit_for_test().is_none()),
+        "F2 must not start the in-row rename edit"
+    );
+    assert!(
+        rec.borrow().navigated.is_empty(),
+        "F2 dispatches no navigation"
+    );
+}
+
 // #279: the navigation arrows expose true disabled states. Back/Forward and
 // Up-at-root read their enable flags straight from the `DirHistory` model,
 // and a dispatch aimed at a disabled direction is completely inert — no

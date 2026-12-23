@@ -255,15 +255,9 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         Some(FilesCommand::QuickLook),
         true,
     ),
-    es(
-        false,
-        false,
-        false,
-        "f2",
-        "Rename",
-        Some(FilesCommand::Rename),
-        true,
-    ),
+    // #374: F2 is retired — Enter (↩) starts the in-row rename on a single
+    // selected file (#373), so the table only advertises the live binding.
+    esd(false, false, false, "enter", "Rename", None, true, "↩"),
     // Delete is dispatched through the workspace context bindings
     // (backspace / delete → DeleteFile in the Files && !Input context).
     es(false, false, false, "backspace", "Delete", None, true),
@@ -275,7 +269,18 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
     es(false, false, false, "up", "Select Previous Row", None, true),
     es(false, false, false, "left", "Collapse Folder", None, true),
     es(false, false, false, "right", "Expand Folder", None, true),
-    es(false, false, false, "enter", "Open Selected", None, true),
+    // #374: ⌘↓ keeps opening the selected item (folder or file) through the
+    // navigation match's CommandDown intent; the row documents it.
+    esd(
+        true,
+        false,
+        false,
+        "down",
+        "Open Selected",
+        None,
+        true,
+        "⌘↓",
+    ),
 ];
 
 /// The Explorer key handler's dispatch lookup: the first table entry whose
@@ -1063,6 +1068,34 @@ mod tests {
     }
 
     #[test]
+    fn enter_renames_and_cmd_down_opens_selected_with_f2_retired() {
+        // #374: the Enter row advertises the in-row rename; ⌘↓ advertises
+        // opening the selection through the navigation match.
+        let enter = EXPLORER_SHORTCUTS
+            .iter()
+            .find(|e| e.key == "enter")
+            .expect("enter row");
+        assert_eq!(enter.action, "Rename");
+        assert_eq!(enter.display, Some("↩"));
+        assert!(enter.needs_selection);
+        assert_eq!(enter.files_command, None);
+        let cmd_down = EXPLORER_SHORTCUTS
+            .iter()
+            .find(|e| e.cmd && e.key == "down")
+            .expect("cmd-down row");
+        assert_eq!(cmd_down.action, "Open Selected");
+        assert_eq!(cmd_down.display, Some("⌘↓"));
+        assert!(cmd_down.needs_selection);
+        assert_eq!(cmd_down.files_command, None);
+        assert!(
+            !EXPLORER_SHORTCUTS
+                .iter()
+                .any(|e| e.key == "f2" || e.action == "F2"),
+            "F2 must be retired from the Explorer table"
+        );
+    }
+
+    #[test]
     fn explorer_cheatsheet_glyphs_match_canonical_macos_symbols() {
         let sheet = build_cheatsheet(&BTreeMap::new());
         let explorer = sheet
@@ -1084,7 +1117,16 @@ mod tests {
         assert_eq!(find("Open Enclosing Folder"), "⌘↑");
         assert_eq!(find("Toggle Hidden Files"), "⌘.");
         assert_eq!(find("Quick Look"), "Space");
-        assert_eq!(find("Rename"), "F2");
+        assert_eq!(find("Rename"), "↩");
+        assert_eq!(find("Open Selected"), "⌘↓");
+        // #374: F2 is retired everywhere in the sheet.
+        assert!(
+            !sheet
+                .iter()
+                .flat_map(|s| &s.entries)
+                .any(|e| e.shortcut.contains("F2")),
+            "F2 must not appear in the cheatsheet"
+        );
         // Delete rows: one per physical key, both formatted as glyphs.
         let deletes: Vec<_> = explorer
             .entries

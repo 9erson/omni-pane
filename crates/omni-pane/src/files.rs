@@ -609,6 +609,11 @@ impl Files {
     pub(crate) fn rows_for_test(&self) -> Vec<PathBuf> {
         self.rows.iter().map(|r| r.path.clone()).collect()
     }
+    /// #374 windowed-test seam: the active inline edit (command + target).
+    #[cfg(test)]
+    pub(crate) fn edit_for_test(&self) -> Option<(Command, PathBuf)> {
+        self.edit.as_ref().map(|(cmd, p)| (*cmd, p.clone()))
+    }
     /// #356 windowed-test seam: expand a folder through the same expansion
     /// set the click handlers mutate, then refresh.
     #[cfg(test)]
