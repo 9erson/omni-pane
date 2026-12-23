@@ -33,6 +33,8 @@ use folder_sizes::{FolderSizes, FsSizeSource, apply_folder_size};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::PopupMenu;
+#[cfg(test)]
+use listing::ItemCount;
 use listing::{FsDirSource, Listing, ListingCache, Row};
 use notify::{RecursiveMode, Watcher};
 use omni_core::add_folder::{
@@ -588,6 +590,32 @@ impl Files {
     pub(crate) fn rows_for_test(&self) -> Vec<PathBuf> {
         self.rows.iter().map(|r| r.path.clone()).collect()
     }
+    /// #356 windowed-test seam: expand a folder through the same expansion
+    /// set the click handlers mutate, then refresh.
+    #[cfg(test)]
+    pub(crate) fn expand_for_test(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.expanded.insert(path);
+        self.refresh(cx)
+    }
+    /// #356 windowed-test seam: per-row placeholder flag and item-count
+    /// badge (exact count, or `usize::MAX` for the 10,000+ overflow).
+    #[cfg(test)]
+    pub(crate) fn row_annotations_for_test(&self) -> Vec<(PathBuf, bool, Option<usize>)> {
+        self.rows
+            .iter()
+            .map(|r| {
+                (
+                    r.path.clone(),
+                    r.placeholder,
+                    match r.item_count {
+                        Some(ItemCount::Exact(n)) => Some(n),
+                        Some(ItemCount::Overflow) => Some(usize::MAX),
+                        None => None,
+                    },
+                )
+            })
+            .collect()
+    }
     /// Move `path` to the Trash through the shared async operation runner
     /// (busy guard, undo entry, `FileEvent::Changed`, refresh, selection clear).
     pub fn trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -880,21 +908,18 @@ impl Files {
         } else {
             self.add_root(containing(&path), cx)
         }
-        if path
-            .components()
-            .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
-            && !self.hidden
+        // #356: a reveal never mutates the saved hidden-files preference or
+        // forces hidden rows into the listing. When the target is a hidden
+        // path that the visible rows filter out, the selection keeps its
+        // surviving primary instead of dangling on the invisible path; the
+        // refresh completion re-syncs the mirror from the multi-selection.
+        if self.hidden
+            || !path
+                .components()
+                .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
         {
-            self.hidden = true;
-            if let Ok(mut cache) = self.cache.lock() {
-                cache.clear();
-            }
-            // #268: counts are keyed by hidden mode; a flip drops them all.
-            if let Ok(mut counts) = self.folder_counts.lock() {
-                counts.clear();
-            }
+            self.selected = Some(path.clone());
         }
-        self.selected = Some(path);
         // #276: a reveal centers on the revealed selection instead of the
         // navigation scroll-to-top reset `navigate` marked.
         self.refresh_with(
