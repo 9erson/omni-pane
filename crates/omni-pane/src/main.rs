@@ -35,6 +35,8 @@ mod files_click_test;
 #[cfg(test)]
 mod files_creation_menu_test;
 #[cfg(test)]
+mod files_inline_rename_test;
+#[cfg(test)]
 mod files_navigation_test;
 #[cfg(test)]
 mod files_path_bar_test;
