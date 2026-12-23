@@ -3,7 +3,9 @@
 //! a zero-dependency WAV RIFF/PCM16 read/write codec.
 
 pub mod convert;
+pub mod selection;
 use anyhow::{Result, ensure};
+pub use selection::{AudioSelection, Handle, PressKind};
 use std::{
     io::{Read, Seek, SeekFrom},
     sync::Arc,

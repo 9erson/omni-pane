@@ -1099,6 +1099,22 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         audio(AudioCommand::GoToEnd),
         KEY_CTX_AUDIO_NON_INPUT,
     ),
+    // #367: bracket selection pins and escape clear, shared by Play and Edit.
+    (
+        "[",
+        audio(AudioCommand::SetSelectionStart),
+        KEY_CTX_AUDIO_NON_INPUT,
+    ),
+    (
+        "]",
+        audio(AudioCommand::SetSelectionEnd),
+        KEY_CTX_AUDIO_NON_INPUT,
+    ),
+    (
+        "escape",
+        audio(AudioCommand::ClearSelection),
+        KEY_CTX_AUDIO_NON_INPUT,
+    ),
     // File explorer & directory tabs (3)
     ("backspace", Command::DeleteFile, KEY_CTX_FILES_NON_INPUT),
     ("delete", Command::DeleteFile, KEY_CTX_FILES_NON_INPUT),
@@ -1445,6 +1461,25 @@ mod tests {
     use super::*;
     use gpui::KeyContext;
     use std::collections::HashSet;
+
+    /// #367: the shared selection pins live in the non-input audio context so
+    /// they work in Play and Edit without ever landing in an inline input.
+    #[test]
+    fn audio_selection_shortcuts_bind_in_the_non_input_context() {
+        for (key, cmd) in [
+            ("[", AudioCommand::SetSelectionStart),
+            ("]", AudioCommand::SetSelectionEnd),
+            ("escape", AudioCommand::ClearSelection),
+        ] {
+            let command = Command::Viewer(ViewerCommand::Audio(cmd));
+            assert!(
+                CONTEXT_BINDINGS
+                    .iter()
+                    .any(|&(k, c, ctx)| k == key && c == command && ctx == KEY_CTX_AUDIO_NON_INPUT),
+                "missing binding for {key}"
+            );
+        }
+    }
 
     #[test]
     fn global_shortcuts_are_unique_and_parse() {

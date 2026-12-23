@@ -187,6 +187,12 @@ pub(crate) enum AudioCommand {
     LoopChapter,
     ToggleSpectrum,
     CancelExport,
+    /// `[` — pin the selection start at the playhead.
+    SetSelectionStart,
+    /// `]` — pin the selection end at the playhead.
+    SetSelectionEnd,
+    /// `Escape` — clear the selection.
+    ClearSelection,
 }
 
 /// The wrapped viewer command: the payload names its owning viewer by type.
