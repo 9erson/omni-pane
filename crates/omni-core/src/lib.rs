@@ -44,6 +44,7 @@ pub mod pdf_selection;
 pub mod python_completions;
 pub mod python_indent;
 pub mod python_run;
+pub mod quartz_filters;
 pub mod reading;
 pub mod row_click;
 pub mod scan_generation;

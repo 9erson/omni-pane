@@ -57,6 +57,9 @@ pub(super) struct Export {
     pub pages: Vec<u32>,
     pub format: Format,
     pub append: Option<PathBuf>,
+    /// Local macOS Quartz filter (#441) applied to plain PDF copies; `None`
+    /// exports the pages as-is. Never touches the source document.
+    pub filter: Option<omni_core::quartz_filters::QuartzFilter>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -139,6 +142,12 @@ impl Export {
         {
             return Err("Invalid page selection".into());
         }
+        if let Some(filter) = &self.filter {
+            if self.format != Format::Pdf {
+                return Err("Quartz filters only apply to plain PDF copies".into());
+            }
+            return self.quartz_copy(filter);
+        }
         let saved = match self.format {
             Format::Recognize => return Err("Review scans before exporting".into()),
             Format::OcrText => {
@@ -160,6 +169,33 @@ impl Export {
             Format::Text | Format::Notes => self.extract(doc),
         }?;
         Ok(Output::Saved(saved))
+    }
+
+    /// Quartz-filtered copy (#441): re-renders the selected pages through the
+    /// filter off the main thread into a published sibling. The source is
+    /// only ever read. Runs on the PDF worker via `publish_copy`, so a
+    /// cancelled run never links a copy.
+    fn quartz_copy(
+        &self,
+        filter: &omni_core::quartz_filters::QuartzFilter,
+    ) -> Result<Output, String> {
+        let path = self.write(
+            &omni_core::quartz_filters::export_suffix(&filter.name),
+            |file| {
+                omni_core::quartz_filters::apply_filter_to_file(
+                    &filter.path,
+                    &self.source,
+                    file,
+                    &self.pages,
+                    || self.cancel.load(Ordering::Relaxed),
+                )
+            },
+        )?;
+        Ok(Output::Saved(format!(
+            "Saved {} · {} pages",
+            name(&path),
+            self.pages.len()
+        )))
     }
 
     fn review(&self) -> Result<&[ocr::Scan], String> {

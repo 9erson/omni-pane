@@ -1926,6 +1926,7 @@ impl Workspace {
                 if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
                     view.update(cx, |large, cx| large.reader_pref_command(cmd, cx));
                 }
+
             }
             Command::Viewer(viewer_command) => {
                 // Image transform presets execute in the shell against the

@@ -13,7 +13,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
-    button::Button,
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
 };
@@ -1256,6 +1256,11 @@ pub struct PdfView {
     password_input: Entity<InputState>,
     range_input: Entity<InputState>,
     export_format: Option<Format>,
+    /// Local Quartz filters (#441) for plain PDF copies, scanned from the
+    /// system and per-user `.qfilter` domains when a copy export opens.
+    /// Empty off macOS or with none installed: the selector stays hidden.
+    quartz_filters: Vec<omni_core::quartz_filters::QuartzFilter>,
+    selected_quartz: Option<String>,
     scans: Option<Arc<Vec<ocr::Scan>>>,
     exporting: Option<Arc<AtomicBool>>,
     next_batch: Option<(Format, usize)>,
@@ -1409,6 +1414,8 @@ impl PdfView {
             password_input,
             range_input,
             export_format: None,
+            quartz_filters: Vec::new(),
+            selected_quartz: None,
             scans: None,
             exporting: None,
             next_batch: None,
@@ -2091,6 +2098,14 @@ impl PdfView {
         self.next_batch = None;
         self.export_format = Some(format);
         self.scans = None;
+        // Quartz filters refresh on every copy export so user-installed
+        // filters show up without a restart; only plain PDF copies offer them.
+        self.quartz_filters = if format == Format::Pdf {
+            omni_core::quartz_filters::available_filters()
+        } else {
+            Vec::new()
+        };
+        self.selected_quartz = None;
         let range = if format == Format::Recognize {
             first.to_string()
         } else {
@@ -2168,6 +2183,13 @@ impl PdfView {
         } else {
             format!("{} selected", pages.len())
         };
+        let filter = if format == Format::Pdf {
+            self.selected_quartz
+                .as_deref()
+                .and_then(|name| self.quartz_filters.iter().find(|f| f.name == name).cloned())
+        } else {
+            None
+        };
         let export = Export {
             scans: self.scans.take(),
             source: self.path.clone(),
@@ -2175,6 +2197,7 @@ impl PdfView {
             pages,
             format,
             append,
+            filter,
             cancel: cancel.clone(),
         };
         if format == Format::Recognize {
@@ -2201,6 +2224,7 @@ impl PdfView {
         }
         self.exporting = Some(cancel);
         self.export_format = None;
+        self.selected_quartz = None;
         self.next_batch = None;
         self.export_message = Some(if format == Format::Recognize {
             format!("Recognizing {range}…")
@@ -2300,6 +2324,42 @@ impl PdfView {
                         })
                         .on_click(cx.listener(|this, _, w, cx| this.confirm_export(w, cx))),
                 );
+            // Quartz filter selector (#441): plain PDF copies only, and only
+            // when the machine has local filters. Off macOS this stays hidden.
+            if format == Format::Pdf && !self.quartz_filters.is_empty() {
+                panel = panel
+                    .child("Quartz filter · restyles a copy, original untouched")
+                    .child(
+                        div().flex().items_center().gap_1().flex_wrap().child(
+                            Button::new("pdf-quartz-none")
+                                .small()
+                                .label("None")
+                                .when(self.selected_quartz.is_none(), |b| b.primary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.selected_quartz = None;
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+                let mut options = div().flex().items_center().gap_1().flex_wrap();
+                for (index, filter) in self.quartz_filters.iter().enumerate() {
+                    let selected = self.selected_quartz.as_deref() == Some(filter.name.as_str());
+                    options = options.child(
+                        Button::new(("pdf-quartz", index))
+                            .small()
+                            .label(filter.name.clone())
+                            .when(selected, |b| b.primary())
+                            .on_click(cx.listener({
+                                let name = filter.name.clone();
+                                move |this, _, _, cx| {
+                                    this.selected_quartz = Some(name.clone());
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                panel = panel.child(options);
+            }
         }
         if let Some(scans) = &self.scans {
             let mut review = div().id("pdf-ocr-review").h(px(148.)).overflow_y_scroll();
@@ -5151,6 +5211,7 @@ mod tests {
                 pages,
                 format,
                 append: (format == Format::Merge).then(|| pdf_path.clone()),
+                filter: None,
                 cancel: Arc::new(AtomicBool::new(cancelled)),
             };
             worker
@@ -5293,6 +5354,7 @@ mod tests {
             pages: plan.page_indices,
             format: Format::Png,
             append: None,
+            filter: None,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         worker
@@ -5316,6 +5378,92 @@ mod tests {
         );
 
         worker.tx.send(WorkerReq::Close { doc_id: 9200 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #441: exporting a PDF copy through a local Quartz filter publishes a
+    /// never-overwrite sibling, leaves the source untouched, and the copy
+    /// reopens in the PDF worker. Cancellation publishes nothing.
+    #[::core::prelude::v1::test]
+    fn worker_applies_quartz_filter_to_a_readable_sibling_copy() {
+        let Ok(worker) = ensure_engine() else {
+            return;
+        };
+        let Some(gray_tone) = omni_core::quartz_filters::available_filters()
+            .into_iter()
+            .find(|f| f.name.contains("Gray Tone"))
+        else {
+            return; // No local Quartz filters: selector is hidden, nothing to do.
+        };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-quartz-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("report.pdf");
+        let pdf_bytes = build_searchable_test_pdf(&["alpha", "beta"]);
+        fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9500,
+                password: None,
+                path: pdf_path.clone(),
+                reply: tx,
+            })
+            .unwrap();
+        let opened = smol::block_on(rx).unwrap().result.expect("PDF opens");
+
+        let run = |pages: Vec<u32>, filter, cancelled| {
+            let (tx, rx) = oneshot::channel();
+            let export = Export {
+                scans: None,
+                source: pdf_path.clone(),
+                stamp: opened.info.stamp,
+                pages,
+                format: Format::Pdf,
+                append: None,
+                filter,
+                cancel: Arc::new(AtomicBool::new(cancelled)),
+            };
+            worker
+                .tx
+                .send(WorkerReq::ExportPages {
+                    doc_id: 9500,
+                    export,
+                    reply: tx,
+                })
+                .unwrap();
+            smol::block_on(rx).unwrap()
+        };
+
+        run(vec![1, 0], Some(gray_tone.clone()), false).unwrap();
+        let copy_path = dir.join("report-gray-tone.pdf");
+        assert!(copy_path.exists(), "sibling copy published");
+
+        // The copy reopens in the PDF worker with the selected page order.
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Open {
+                doc_id: 9501,
+                password: None,
+                path: copy_path.clone(),
+                reply: tx,
+            })
+            .unwrap();
+        let copy = smol::block_on(rx).unwrap().result.expect("copy reopens");
+        assert_eq!(copy.page_sizes.len(), 2);
+        worker.tx.send(WorkerReq::Close { doc_id: 9501 }).unwrap();
+
+        // The source bytes are untouched.
+        assert_eq!(fs::read(&pdf_path).unwrap(), pdf_bytes);
+
+        // Cancellation reports and publishes nothing new.
+        let files_before = fs::read_dir(&dir).unwrap().count();
+        assert!(run(vec![0], Some(gray_tone), true).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), files_before);
+
+        worker.tx.send(WorkerReq::Close { doc_id: 9500 }).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
