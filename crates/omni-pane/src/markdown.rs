@@ -1,35 +1,41 @@
 //! Read-only Markdown reading view: renders `omni_core::markdown`'s Block
-//! model styled from the active theme. Linked views reuse the editor
-//! watcher. Legacy disk viewers use the shared FileWatch seam. Raw HTML
-//! and image syntax contribute nothing; the model already dropped them.
-//! Link activation opens an in-app browser tab through the same open-url
+//! model styled from the active theme using native GPUI `StyledText` and
+//! `InteractiveText` (matching the Word viewer). Linked views reuse the
+//! editor watcher; disk viewers use the shared FileWatch seam. Raw HTML
+//! and remote image syntax contribute nothing; the model already dropped them.
+//! Link activation opens an in-app browser tab through the shared open-url
 //! seam the Word viewer uses; Wry isolation is unchanged.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    FocusHandle, Focusable, FontWeight, IntoElement, MouseButton, ParentElement, Render, Styled,
-    Window, div, prelude::*, px,
+    App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, IntoElement, MouseButton,
+    ParentElement, StrikethroughStyle, Styled, UnderlineStyle, Window, div, prelude::*, px,
+    relative,
 };
 use gpui_component::ActiveTheme;
 
 // Targeted imports (replacing the crate-root glob).
 use super::{MediaState, Resource};
-use gpui::{App, Context};
 
-/// Heading font sizes, scaling down by level; the base interface size is
-/// 13 px, so the smallest heading stays legible prose.
+/// Heading font sizes, scaling down by level; base body prose is 13.5 px.
 fn heading_size(level: u8) -> f32 {
     match level {
-        1 => 22.0,
-        2 => 19.0,
+        1 => 26.0,
+        2 => 21.0,
         3 => 17.0,
         4 => 15.0,
         5 => 14.0,
         _ => 13.0,
     }
 }
+
+/// Comfortable reading measure matching standard documentation layouts.
+const READING_MAX_WIDTH: f32 = 760.0;
+const BODY_FONT_SIZE: f32 = 13.5;
+const BODY_LINE_HEIGHT: f32 = 1.55;
+const HEADING_LINE_HEIGHT: f32 = 1.25;
 
 /// Bullet markers cycling per nesting level.
 const BULLETS: [&str; 3] = ["•", "◦", "▪"];
@@ -38,6 +44,145 @@ const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 /// would collapse plain leading runs otherwise.
 fn code_line(line: &str) -> String {
     line.replace(' ', "\u{00A0}")
+}
+
+/// Pure theme input for resolving legible Markdown preview colors.
+#[derive(Clone, Copy, Debug)]
+struct PaletteInput {
+    background: Hsla,
+    foreground: Hsla,
+    muted_foreground: Hsla,
+    secondary: Hsla,
+    secondary_foreground: Hsla,
+    muted: Hsla,
+    border: Hsla,
+    link: Hsla,
+    table_head: Hsla,
+    table_even: Hsla,
+}
+
+/// Resolved Markdown preview colors guaranteeing readable inline code and
+/// distinct chrome across both Light and Dark themes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MarkdownPalette {
+    foreground: Hsla,
+    muted_foreground: Hsla,
+    code_bg: Hsla,
+    code_fg: Hsla,
+    code_border: Hsla,
+    quote_border: Hsla,
+    quote_bg: Hsla,
+    border: Hsla,
+    table_header_bg: Hsla,
+    table_even_bg: Hsla,
+    link: Hsla,
+}
+
+fn hsla_to_rgb(c: Hsla) -> (f32, f32, f32) {
+    let h = (c.h.rem_euclid(1.0)) * 6.0;
+    let s = c.s.clamp(0.0, 1.0);
+    let l = c.l.clamp(0.0, 1.0);
+    let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = chroma * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
+    let m = l - chroma * 0.5;
+    let (r, g, b) = match h as u32 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    (r + m, g + m, b + m)
+}
+
+fn relative_luminance(c: Hsla) -> f32 {
+    let lin = |ch: f32| {
+        if ch <= 0.03928 {
+            ch / 12.92
+        } else {
+            ((ch + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (r, g, b) = hsla_to_rgb(c);
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn resolve_palette(input: PaletteInput) -> MarkdownPalette {
+    // Inline code previously paired `secondary` bg with `accent` text, which
+    // are identical (#f5f5f5 Light / #262626 Dark) in default themes. Always
+    // pick a foreground with strong contrast against the code surface.
+    let code_bg = input.secondary;
+    let code_fg = if contrast_ratio(input.secondary_foreground, code_bg) >= 4.5 {
+        input.secondary_foreground
+    } else {
+        input.foreground
+    };
+    let link = if contrast_ratio(input.link, input.background) >= 4.5 {
+        input.link
+    } else {
+        input.foreground
+    };
+    // Keep blockquote border visibly distinct from both background and quote fill.
+    let quote_border = if contrast_ratio(input.muted_foreground, input.background) >= 3.0 {
+        input.muted_foreground.alpha(0.5)
+    } else {
+        input.border
+    };
+    MarkdownPalette {
+        foreground: input.foreground,
+        muted_foreground: input.muted_foreground,
+        code_bg,
+        code_fg,
+        code_border: input.border,
+        quote_border,
+        quote_bg: input.muted.alpha(0.55),
+        border: input.border,
+        table_header_bg: input.table_head,
+        table_even_bg: input.table_even,
+        link,
+    }
+}
+
+fn theme_palette(theme: &gpui_component::Theme) -> MarkdownPalette {
+    resolve_palette(PaletteInput {
+        background: theme.background,
+        foreground: theme.foreground,
+        muted_foreground: theme.muted_foreground,
+        secondary: theme.secondary,
+        secondary_foreground: theme.secondary_foreground,
+        muted: theme.muted,
+        border: theme.border,
+        link: theme.link,
+        table_head: theme.table_head,
+        table_even: theme.table_even,
+    })
+}
+
+/// Optional live-preview task checkbox callback and preorder cursor.
+struct RenderCtx<'a> {
+    ids: usize,
+    palette: MarkdownPalette,
+    font_family: gpui::SharedString,
+    mono_font: gpui::SharedString,
+    open_url: &'a Arc<dyn Fn(&str, &mut Window, &mut App)>,
+    tasks: Option<&'a [(usize, bool, String)]>,
+    task_cursor: usize,
+    on_toggle_task: Option<&'a Arc<dyn Fn(usize, &mut Window, &mut App)>>,
+}
+
+impl<'a> RenderCtx<'a> {
+    fn next_id(&mut self) -> usize {
+        self.ids += 1;
+        self.ids
+    }
 }
 
 pub struct MarkdownView {
@@ -143,179 +288,331 @@ impl MarkdownView {
         ]
     }
 
-    fn render_run(
-        run: &omni_core::markdown::Run,
-        ids: &mut usize,
-        view: &Arc<dyn Fn(&str, &mut Window, &mut App)>,
-        cx: &gpui::App,
+    fn render_inline(
+        runs: &[omni_core::markdown::Run],
+        font_size: f32,
+        line_height: f32,
+        base_color: Hsla,
+        bold_base: bool,
+        ctx: &mut RenderCtx<'_>,
     ) -> gpui::AnyElement {
-        let foreground = cx.theme().foreground;
-        match run {
-            omni_core::markdown::Run::LocalImage(path) => {
-                *ids += 1;
-                gpui::img(path.clone())
-                    .id(("markdown-image", *ids))
-                    .object_fit(gpui::ObjectFit::Contain)
-                    .max_w_full()
-                    .max_h(px(320.))
-                    .into_any_element()
+        let mut segments: Vec<gpui::AnyElement> = Vec::new();
+        let mut text = String::new();
+        let mut highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::new();
+        let mut link_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut link_targets: Vec<String> = Vec::new();
+
+        let flush = |segments: &mut Vec<gpui::AnyElement>,
+                     text: &mut String,
+                     highlights: &mut Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>,
+                     link_ranges: &mut Vec<std::ops::Range<usize>>,
+                     link_targets: &mut Vec<String>,
+                     ctx: &mut RenderCtx<'_>| {
+            if text.is_empty() {
+                return;
             }
-            omni_core::markdown::Run::Span { text, style } => {
-                let mut el = div().child(text.clone());
-                if style.bold {
-                    el = el.font_weight(FontWeight::BOLD);
-                }
-                if style.italic {
-                    el = el.italic();
-                }
-                if style.strikethrough {
-                    el = el.line_through().text_color(cx.theme().muted_foreground);
+            let text_style = gpui::TextStyle {
+                color: base_color,
+                font_family: ctx.font_family.clone(),
+                font_size: px(font_size).into(),
+                line_height: relative(line_height),
+                font_weight: if bold_base {
+                    FontWeight::SEMIBOLD
                 } else {
-                    el = el.text_color(foreground);
-                }
-                if style.code {
-                    el = el
-                        .font_family("Menlo")
-                        .px_1()
-                        .rounded_sm()
-                        .bg(cx.theme().secondary)
-                        .text_color(cx.theme().secondary_foreground);
-                }
-                if let Some(target) = &style.link {
-                    *ids += 1;
-                    let id = *ids;
-                    let target = target.clone();
-                    let open = view.clone();
-                    return el
-                        .id(("markdown-link", id))
-                        .underline()
-                        .text_color(cx.theme().link)
-                        .on_click(move |_, w, cx| {
-                            cx.stop_propagation();
-                            open(&target, w, cx);
+                    FontWeight::NORMAL
+                },
+                ..Default::default()
+            };
+            let styled = gpui::StyledText::new(std::mem::take(text))
+                .with_default_highlights(&text_style, std::mem::take(highlights));
+            let ranges = std::mem::take(link_ranges);
+            let targets = std::mem::take(link_targets);
+            if ranges.is_empty() {
+                segments.push(styled.into_any_element());
+            } else {
+                let id = ctx.next_id();
+                let open_url = ctx.open_url.clone();
+                segments.push(
+                    gpui::InteractiveText::new(("md-text", id), styled)
+                        .on_click(ranges, move |index, window, cx| {
+                            if let Some(target) = targets.get(index) {
+                                open_url(target, window, cx);
+                            }
                         })
-                        .into_any_element();
-                }
-                el.into_any_element()
+                        .into_any_element(),
+                );
             }
+        };
+
+        for run in runs {
+            match run {
+                omni_core::markdown::Run::LocalImage(path) => {
+                    flush(
+                        &mut segments,
+                        &mut text,
+                        &mut highlights,
+                        &mut link_ranges,
+                        &mut link_targets,
+                        ctx,
+                    );
+                    let id = ctx.next_id();
+                    segments.push(
+                        gpui::img(path.clone())
+                            .id(("markdown-image", id))
+                            .object_fit(gpui::ObjectFit::Contain)
+                            .max_w_full()
+                            .max_h(px(360.))
+                            .rounded_sm()
+                            .into_any_element(),
+                    );
+                }
+                omni_core::markdown::Run::Span { text: span, style } => {
+                    if span.is_empty() {
+                        continue;
+                    }
+                    let start = text.len();
+                    text.push_str(span);
+                    let end = text.len();
+                    let mut hl = gpui::HighlightStyle::default();
+                    if style.bold || bold_base {
+                        hl.font_weight = Some(FontWeight::BOLD);
+                    }
+                    if style.italic {
+                        hl.font_style = Some(FontStyle::Italic);
+                    }
+                    if style.strikethrough {
+                        hl.color = Some(ctx.palette.muted_foreground);
+                        hl.strikethrough = Some(StrikethroughStyle {
+                            thickness: px(1.),
+                            color: Some(ctx.palette.muted_foreground),
+                        });
+                    }
+                    if style.code {
+                        hl.background_color = Some(ctx.palette.code_bg);
+                        hl.color = Some(ctx.palette.code_fg);
+                    }
+                    if let Some(target) = &style.link {
+                        hl.color = Some(ctx.palette.link);
+                        hl.underline = Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(ctx.palette.link),
+                            wavy: false,
+                        });
+                        link_ranges.push(start..end);
+                        link_targets.push(target.clone());
+                    }
+                    highlights.push((start..end, hl));
+                }
+            }
+        }
+        flush(
+            &mut segments,
+            &mut text,
+            &mut highlights,
+            &mut link_ranges,
+            &mut link_targets,
+            ctx,
+        );
+
+        if segments.len() == 1 {
+            segments.pop().unwrap()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .children(segments)
+                .into_any_element()
         }
     }
 
-    fn render_runs(
-        runs: &[omni_core::markdown::Run],
-        ids: &mut usize,
-        view: &Arc<dyn Fn(&str, &mut Window, &mut App)>,
-        cx: &gpui::App,
-    ) -> Vec<gpui::AnyElement> {
-        runs.iter()
-            .map(|run| Self::render_run(run, ids, view, cx))
-            .collect()
-    }
-
-    pub(super) fn render_blocks(
+    fn render_blocks(
         blocks: &[omni_core::markdown::Block],
         depth: usize,
-        ids: &mut usize,
-        view: &Arc<dyn Fn(&str, &mut Window, &mut App)>,
-        cx: &gpui::App,
+        ctx: &mut RenderCtx<'_>,
     ) -> Vec<gpui::AnyElement> {
         blocks
             .iter()
-            .map(|block| Self::render_block(block, depth, ids, view, cx))
+            .map(|block| Self::render_block(block, depth, ctx))
             .collect()
     }
 
     fn render_block(
         block: &omni_core::markdown::Block,
         depth: usize,
-        ids: &mut usize,
-        view: &Arc<dyn Fn(&str, &mut Window, &mut App)>,
-        cx: &gpui::App,
+        ctx: &mut RenderCtx<'_>,
     ) -> gpui::AnyElement {
         match block {
-            omni_core::markdown::Block::Heading { level, runs } => div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .text_size(px(heading_size(*level)))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(cx.theme().foreground)
-                .children(Self::render_runs(runs, ids, view, cx))
-                .into_any_element(),
+            omni_core::markdown::Block::Heading { level, runs } => {
+                let mut el = div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(if *level <= 2 { px(12.) } else { px(8.) })
+                    .child(Self::render_inline(
+                        runs,
+                        heading_size(*level),
+                        HEADING_LINE_HEIGHT,
+                        ctx.palette.foreground,
+                        true,
+                        ctx,
+                    ));
+                if *level <= 2 {
+                    el = el.pb(px(6.)).border_b_1().border_color(ctx.palette.border);
+                }
+                el.into_any_element()
+            }
             omni_core::markdown::Block::Paragraph { runs } => div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .text_size(px(13.))
-                .text_color(cx.theme().foreground)
-                .children(Self::render_runs(runs, ids, view, cx))
+                .w_full()
+                .min_w_0()
+                .child(Self::render_inline(
+                    runs,
+                    BODY_FONT_SIZE,
+                    BODY_LINE_HEIGHT,
+                    ctx.palette.foreground,
+                    false,
+                    ctx,
+                ))
                 .into_any_element(),
-            omni_core::markdown::Block::CodeBlock { text, .. } => div()
-                .font_family("Menlo")
-                .text_size(px(12.))
-                .p_3()
-                .rounded_md()
-                .bg(cx.theme().secondary)
-                .text_color(cx.theme().foreground)
-                .children(
-                    text.trim_end_matches('\n')
-                        .split('\n')
-                        .map(|line| div().child(code_line(line))),
+            omni_core::markdown::Block::CodeBlock { lang, text } => {
+                let id = ctx.next_id();
+                let mut card = div()
+                    .w_full()
+                    .min_w_0()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(ctx.palette.code_border)
+                    .bg(ctx.palette.code_bg)
+                    .overflow_hidden();
+                if let Some(lang) = lang {
+                    card = card.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(ctx.palette.code_border)
+                            .text_size(px(11.))
+                            .text_color(ctx.palette.muted_foreground)
+                            .child(lang.clone()),
+                    );
+                }
+                card.child(
+                    div()
+                        .id(("md-code", id))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .p_3()
+                        .font_family(ctx.mono_font.clone())
+                        .text_size(px(12.))
+                        .line_height(relative(1.5))
+                        .text_color(ctx.palette.foreground)
+                        .children(
+                            text.trim_end_matches('\n')
+                                .split('\n')
+                                .map(|line| div().whitespace_nowrap().child(code_line(line))),
+                        ),
                 )
-                .into_any_element(),
+                .into_any_element()
+            }
             omni_core::markdown::Block::Quote { blocks } => div()
-                .border_l_2()
-                .border_color(cx.theme().border)
-                .pl_3()
-                .ml_2()
+                .w_full()
+                .min_w_0()
+                .border_l_4()
+                .border_color(ctx.palette.quote_border)
+                .bg(ctx.palette.quote_bg)
+                .rounded_r_sm()
+                .px_3()
+                .py_2()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .text_color(cx.theme().muted_foreground)
-                .children(Self::render_blocks(blocks, depth, ids, view, cx))
+                .text_color(ctx.palette.muted_foreground)
+                .children(Self::render_blocks(blocks, depth, ctx))
                 .into_any_element(),
             omni_core::markdown::Block::Rule => div()
                 .w_full()
                 .h(px(1.))
                 .my_2()
-                .bg(cx.theme().border)
+                .bg(ctx.palette.border)
                 .into_any_element(),
             omni_core::markdown::Block::List { start, items } => div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_1p5()
                 .pl_4()
                 .children(items.iter().enumerate().map(|(index, item)| {
-                    let marker = match (item.task, start) {
-                        (Some(true), _) => "☑".to_string(),
-                        (Some(false), _) => "☐".to_string(),
-                        (None, Some(first)) => format!("{}.", first + index as u64),
-                        (None, None) => BULLETS[depth % BULLETS.len()].to_string(),
-                    };
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .text_size(px(13.))
-                        .text_color(cx.theme().foreground)
-                        .child(
+                    let marker = match item.task {
+                        Some(done) => {
+                            let task_byte = ctx
+                                .tasks
+                                .and_then(|tasks| tasks.get(ctx.task_cursor))
+                                .map(|t| t.0);
+                            ctx.task_cursor += 1;
+                            let mut box_el = div()
+                                .id(("md-checkbox", ctx.next_id()))
+                                .w(px(14.))
+                                .h(px(14.))
+                                .mt(px(3.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(if done {
+                                    ctx.palette.link
+                                } else {
+                                    ctx.palette.muted_foreground
+                                })
+                                .text_size(px(10.))
+                                .when(done, |el| {
+                                    el.bg(ctx.palette.link)
+                                        .text_color(ctx.palette.code_bg)
+                                        .child("✓")
+                                });
+                            if let (Some(byte), Some(toggle)) = (task_byte, ctx.on_toggle_task) {
+                                let toggle = toggle.clone();
+                                box_el = box_el.cursor_pointer().on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    toggle(byte, w, cx);
+                                });
+                            }
+                            box_el.into_any_element()
+                        }
+                        None => {
+                            let text = match start {
+                                Some(first) => format!("{}.", first + index as u64),
+                                None => BULLETS[depth % BULLETS.len()].to_string(),
+                            };
                             div()
                                 .min_w(px(16.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(marker),
-                        )
+                                .flex_shrink_0()
+                                .text_size(px(BODY_FONT_SIZE))
+                                .line_height(relative(BODY_LINE_HEIGHT))
+                                .text_color(ctx.palette.muted_foreground)
+                                .child(text)
+                                .into_any_element()
+                        }
+                    };
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_2()
+                        .child(marker)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap_1()
-                                .children(Self::render_blocks(
-                                    &item.blocks,
-                                    depth + 1,
-                                    ids,
-                                    view,
-                                    cx,
-                                )),
+                                .gap_1p5()
+                                .children(Self::render_blocks(&item.blocks, depth + 1, ctx)),
                         )
                 }))
                 .into_any_element(),
@@ -324,58 +621,81 @@ impl MarkdownView {
                 align,
                 rows,
             } => {
+                let id = ctx.next_id();
                 let align_of = |i: usize| {
                     align
                         .get(i)
                         .copied()
                         .unwrap_or(omni_core::markdown::Align::Left)
                 };
-                let mut cell = |runs: &[omni_core::markdown::Run], i: usize, header_cell: bool| {
-                    let base = div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .flex_1()
-                        .min_w_0()
-                        .px_2()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().foreground)
-                        .children(Self::render_runs(runs, ids, view, cx));
-                    let base = match align_of(i) {
-                        omni_core::markdown::Align::Left => base.justify_start(),
-                        omni_core::markdown::Align::Center => base.justify_center(),
-                        omni_core::markdown::Align::Right => base.justify_end(),
+                let mut render_cell =
+                    |runs: &[omni_core::markdown::Run],
+                     i: usize,
+                     header_cell: bool,
+                     ctx: &mut RenderCtx<'_>| {
+                        let base = div()
+                            .flex_1()
+                            .min_w(px(96.))
+                            .px_3()
+                            .py(if header_cell { px(8.) } else { px(6.) })
+                            .child(Self::render_inline(
+                                runs,
+                                12.5,
+                                1.4,
+                                ctx.palette.foreground,
+                                header_cell,
+                                ctx,
+                            ));
+                        match align_of(i) {
+                            omni_core::markdown::Align::Left => base.text_left(),
+                            omni_core::markdown::Align::Center => base.text_center(),
+                            omni_core::markdown::Align::Right => base.text_right(),
+                        }
                     };
-                    if header_cell {
-                        base.font_weight(FontWeight::SEMIBOLD)
-                    } else {
-                        base
-                    }
-                };
-                div()
+                let header_row = div()
                     .flex()
-                    .flex_col()
-                    .text_size(px(12.))
+                    .flex_row()
+                    .bg(ctx.palette.table_header_bg)
+                    .border_b_1()
+                    .border_color(ctx.palette.border)
+                    .children(
+                        header
+                            .iter()
+                            .enumerate()
+                            .map(|(i, runs)| render_cell(runs, i, true, ctx)),
+                    );
+                let body_rows: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(r, row)| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .when(r > 0, |el| el.border_t_1().border_color(ctx.palette.border))
+                            .when(r % 2 == 1, |el| el.bg(ctx.palette.table_even_bg))
+                            .children(
+                                row.iter()
+                                    .enumerate()
+                                    .map(|(i, runs)| render_cell(runs, i, false, ctx)),
+                            )
+                    })
+                    .collect();
+                div()
+                    .id(("md-table", id))
+                    .w_full()
+                    .overflow_x_scroll()
                     .child(
                         div()
+                            .w_full()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(ctx.palette.border)
+                            .overflow_hidden()
                             .flex()
-                            .flex_row()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .pb_1()
-                            .children(
-                                header
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, runs)| cell(runs, i, true)),
-                            ),
+                            .flex_col()
+                            .child(header_row)
+                            .children(body_rows),
                     )
-                    .children(rows.iter().map(|row| {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .children(row.iter().enumerate().map(|(i, runs)| cell(runs, i, false)))
-                    }))
                     .into_any_element()
             }
         }
@@ -391,9 +711,18 @@ impl Focusable for MarkdownView {
 impl Render for MarkdownView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let doc = self.doc.clone();
-        let view = self.open_url.clone();
-        let mut ids = 0usize;
-        let mut children = Self::render_blocks(&doc.blocks, 0, &mut ids, &view, cx);
+        let theme = cx.theme();
+        let mut ctx = RenderCtx {
+            ids: 0,
+            palette: theme_palette(theme),
+            font_family: theme.font_family.clone(),
+            mono_font: theme.mono_font_family.clone(),
+            open_url: &self.open_url,
+            tasks: None,
+            task_cursor: 0,
+            on_toggle_task: None,
+        };
+        let mut children = Self::render_blocks(&doc.blocks, 0, &mut ctx);
         if doc.truncated {
             children.push(
                 div()
@@ -420,7 +749,18 @@ impl Render for MarkdownView {
             .size_full()
             .bg(cx.theme().background)
             .overflow_y_scroll()
-            .child(div().flex().flex_col().gap_3().p_4().children(children))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(READING_MAX_WIDTH))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .px_6()
+                    .py_5()
+                    .children(children),
+            )
     }
 }
 
@@ -433,7 +773,12 @@ impl crate::Workspace {
         doc: &omni_core::markdown::Document,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let mut panel = div().flex().flex_col().flex_1().min_h_0();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .bg(cx.theme().background);
         let revision = preview.revision.unwrap_or_default();
         let mut tools = div().flex().flex_wrap().px_2().gap_3().text_size(px(12.));
         if !(index.headings.is_empty() && index.tasks.is_empty()) {
@@ -531,16 +876,36 @@ impl crate::Workspace {
         if doc.truncated || index.truncated {
             panel = panel.child(
                 div()
-                    .px_2()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(12.))
                     .text_color(cx.theme().warning)
                     .child("Preview or outline truncated"),
             );
         }
         let opener = crate::tab_view::browser_opener(cx.weak_entity());
-        let blocks = MarkdownView::render_blocks(&doc.blocks, 0, &mut 0, &opener, cx);
+        let workspace_weak = cx.weak_entity();
+        let toggle_task: Arc<dyn Fn(usize, &mut Window, &mut App)> =
+            Arc::new(move |byte, w, cx| {
+                let _ = workspace_weak.update(cx, |this, cx| {
+                    this.jump_to_source(tab, revision, byte, true, w, cx);
+                });
+            });
+        let theme = cx.theme();
+        let mut ctx = RenderCtx {
+            ids: 0,
+            palette: theme_palette(theme),
+            font_family: theme.font_family.clone(),
+            mono_font: theme.mono_font_family.clone(),
+            open_url: &opener,
+            tasks: preview.fresh().then_some(index.tasks.as_slice()),
+            task_cursor: 0,
+            on_toggle_task: preview.fresh().then_some(&toggle_task),
+        };
+        let blocks = MarkdownView::render_blocks(&doc.blocks, 0, &mut ctx);
         let mut headings = index.headings.iter().peekable();
         let blocks = blocks.into_iter().enumerate().map(|(i, block)| {
-            let mut wrapper = div().flex_shrink_0().child(block);
+            let mut wrapper = div().w_full().min_w_0().flex_shrink_0().child(block);
             if headings.peek().is_some_and(|h| h.block == i) {
                 let byte = headings.next().unwrap().byte;
                 if self.markdown_split(tab) {
@@ -552,7 +917,6 @@ impl crate::Workspace {
                         }))
                         .into_any_element();
                 }
-                wrapper = wrapper.font_weight(FontWeight::SEMIBOLD);
             }
             wrapper.into_any_element()
         });
@@ -560,16 +924,91 @@ impl crate::Workspace {
             .child(
                 div()
                     .id(("md-live", tab))
-                    .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .p_4()
-                    .gap_3()
+                    .w_full()
                     .overflow_y_scroll()
                     .track_scroll(&preview.scroll)
-                    .children(blocks),
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(READING_MAX_WIDTH))
+                            .mx_auto()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .px_6()
+                            .py_5()
+                            .children(blocks),
+                    ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::rgb;
+
+    fn light_default_input() -> PaletteInput {
+        PaletteInput {
+            background: rgb(0xffffff).into(),
+            foreground: rgb(0x0a0a0a).into(),
+            muted_foreground: rgb(0x737373).into(),
+            secondary: rgb(0xf5f5f5).into(),
+            secondary_foreground: rgb(0x171717).into(),
+            muted: rgb(0xf5f5f5).into(),
+            border: rgb(0xe5e5e5).into(),
+            link: rgb(0x0a0a0a).into(),
+            table_head: rgb(0xfafafa).into(),
+            table_even: rgb(0xfafafa).into(),
+        }
+    }
+
+    fn dark_default_input() -> PaletteInput {
+        PaletteInput {
+            background: rgb(0x0a0a0a).into(),
+            foreground: rgb(0xfafafa).into(),
+            muted_foreground: rgb(0xa3a3a3).into(),
+            secondary: rgb(0x262626).into(),
+            secondary_foreground: rgb(0xf5f5f5).into(),
+            muted: rgb(0x171717).into(),
+            border: rgb(0x262626).into(),
+            link: rgb(0xfafafa).into(),
+            table_head: rgb(0x171717).into(),
+            table_even: rgb(0x171717).into(),
+        }
+    }
+
+    #[test]
+    fn inline_code_is_high_contrast_in_default_light_and_dark_themes() {
+        for input in [light_default_input(), dark_default_input()] {
+            let p = resolve_palette(input);
+            assert_ne!(p.code_fg, p.code_bg, "inline code text must not match bg");
+            assert!(
+                contrast_ratio(p.code_fg, p.code_bg) >= 4.5,
+                "inline code contrast ratio was {:.2}",
+                contrast_ratio(p.code_fg, p.code_bg)
+            );
+            assert!(
+                contrast_ratio(p.link, input.background) >= 4.5,
+                "link contrast must stay legible"
+            );
+            assert!(
+                contrast_ratio(p.foreground, p.code_bg) >= 4.5,
+                "code block text must stay legible"
+            );
+        }
+    }
+
+    #[test]
+    fn low_contrast_secondary_foreground_falls_back_to_primary_foreground() {
+        let mut input = light_default_input();
+        // Simulate a broken theme where secondary_foreground matches secondary.
+        input.secondary_foreground = input.secondary;
+        let p = resolve_palette(input);
+        assert_eq!(p.code_fg, input.foreground);
+        assert!(contrast_ratio(p.code_fg, p.code_bg) >= 4.5);
     }
 }
