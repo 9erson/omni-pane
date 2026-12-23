@@ -1,21 +1,34 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{App, Context, FocusHandle, Focusable, IntoElement, Render, Window, div, prelude::*};
-use omni_core::{MediaState, Resource};
+use gpui::{
+    App, Bounds, Context, FocusHandle, Focusable, IntoElement, Render, Subscription, Window,
+    canvas, div, prelude::*,
+};
+use omni_core::{
+    MediaState, Resource,
+    video_host_policy::{self, VideoPlaybackAction},
+    viewer,
+};
 
 use crate::command_registry::KEY_CTX_VIDEO;
-use crate::file_watch::{self, FileWatch};
+use crate::file_watch;
 use crate::viewer_shell::{ViewerShell, render_error_card};
 
-/// Interim Video container tab (#407): routing slice only. The surface is
-/// an honest placeholder on the shared viewer-card scaffolding — it states
-/// plainly that playback is not wired up yet (never "unsupported
-/// container") while keeping the bounded container metadata lines that the
-/// native AVKit host ticket turns into the real player / error surface.
+use native::NativeVideoHost;
+
+/// Video container tab (#408): local MP4/MOV/M4V play through macOS's
+/// native AVKit `AVPlayerView` — play/pause, timeline seeking, elapsed/total
+/// time, volume and fullscreen come from the native control set, so the
+/// GPUI shell draws no transport. Codec honesty: MKV and WebM open the same
+/// viewer and show the unsupported-container card; a corrupt or truncated
+/// MP4 surfaces a playback-failure card, never a hang. Lifecycle is the
+/// omni-core host policy executed here: the native surface attaches only
+/// while this tab is its pane's active tab in a visible, active window;
+/// deactivation edges pause; an inactive tab tears the player down.
 /// Nothing persists: `MediaState::Video {}` carries no playback state, so
-/// closing and reopening starts clean and session restore brings the tab
-/// back without position, speed or play state.
+/// closing and reopening starts clean from the beginning and session
+/// restore brings the tab back without position, speed or play state.
 pub struct VideoView {
     path: PathBuf,
     shell: ViewerShell,
@@ -25,6 +38,22 @@ pub struct VideoView {
     rows: Vec<(String, String)>,
     file_size: u64,
     probed: bool,
+    /// The native AVKit host: `AVPlayerView` + `AVPlayer`, attached only
+    /// while the host policy says so.
+    host: NativeVideoHost,
+    /// Host-policy inputs delivered by the workspace sync.
+    tab_active: bool,
+    pane_visible: bool,
+    /// Set when AVFoundation reports the player item failed (corrupt or
+    /// truncated file): the surface swaps to the shared playback-failure
+    /// card and the native view is torn down.
+    playback_failed: Option<String>,
+    /// Last bounds seen by the paint probe, so the native view's frame is
+    /// only pushed (and the view only notified) when they change.
+    last_bounds: Option<Bounds<gpui::Pixels>>,
+    /// Window activation/deactivation edges re-run the policy even though
+    /// the workspace sync never fires for them.
+    _activation: Option<Subscription>,
 }
 
 impl VideoView {
@@ -35,6 +64,9 @@ impl VideoView {
         cx: &mut Context<Self>,
     ) -> Self {
         let shell = ViewerShell::new(&path, on_command, cx);
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.apply_policy(window, cx);
+        });
         let mut this = Self {
             path,
             shell,
@@ -42,6 +74,12 @@ impl VideoView {
             rows: Vec::new(),
             file_size: 0,
             probed: false,
+            host: NativeVideoHost::new(),
+            tab_active: true,
+            pane_visible: true,
+            playback_failed: None,
+            last_bounds: None,
+            _activation: Some(activation),
         };
         this.reload(window, cx);
         file_watch::poll_loop(
@@ -92,9 +130,78 @@ impl VideoView {
         rows
     }
 
+    /// Whether the native player is actually decoding right now (tab-label
+    /// liveness parity with the audio viewer). The rate lives inside the
+    /// native player, so this is a direct, cheap query — never a guess from
+    /// a GPUI-drawn transport we do not draw.
+    pub fn is_playing(&self) -> bool {
+        self.host.is_playing()
+    }
+
+    /// Receive the workspace-synced host-policy inputs and re-run the
+    /// policy. Tab switches, pane visibility and zen collapses all arrive
+    /// here; window activation arrives through the activation observer.
+    pub fn set_host_inputs(
+        &mut self,
+        tab_active: bool,
+        pane_visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_active != tab_active || self.pane_visible != pane_visible {
+            self.tab_active = tab_active;
+            self.pane_visible = pane_visible;
+            self.apply_policy(window, cx);
+        }
+    }
+
+    /// Execute the omni-core host policy against the native host. Attach
+    /// never resumes playback — resuming is a user action on the native
+    /// controls — and Pause/Detach are idempotent.
+    fn apply_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let action = video_host_policy::video_playback_policy(
+            self.tab_active,
+            self.pane_visible,
+            window.is_window_active(),
+        );
+        match action {
+            VideoPlaybackAction::Attach => self.attach_if_ready(window, cx),
+            VideoPlaybackAction::Pause => self.host.pause(),
+            VideoPlaybackAction::Detach => self.host.detach(),
+        }
+        cx.notify();
+    }
+
+    /// Attach the native surface when the probe has settled on an
+    /// AV-playable container with no recorded playback failure. Anything
+    /// else stays on the card surface — the honest fallback.
+    fn attach_if_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let attachable = self.probed
+            && self.playback_failed.is_none()
+            && viewer::av_playable_video_container(self.container.as_deref());
+        if !attachable || self.host.is_attached() {
+            return;
+        }
+        let Some(content) = crate::ui::native_window_view(window) else {
+            self.playback_failed = Some("The native video surface is unavailable.".into());
+            return;
+        };
+        match self.host.attach(&self.path, content) {
+            Ok(()) => self.schedule_failure_poll(cx),
+            Err(reason) => self.playback_failed = Some(reason),
+        }
+    }
+
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
+        // The native surface shows the file it was opened with; a reload
+        // (path change or on-disk edit) always tears it down so playback can
+        // never continue over changed content, then re-attaches from the
+        // beginning once the fresh probe settles.
+        self.host.detach();
+        self.playback_failed = None;
+        self.last_bounds = None;
         self.probed = false;
         let path = self.path.clone();
         // The probe is GPUI-free and bounded (`quick_metadata_rows` caps its
@@ -115,7 +222,7 @@ impl VideoView {
 
         cx.spawn_in(window, async move |weak, cx| {
             let (stamp, format, rows) = work.await;
-            let _ = weak.update_in(cx, |this, _window, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
                 }
@@ -126,21 +233,59 @@ impl VideoView {
                 this.container = format.map(str::to_owned);
                 this.rows = rows;
                 this.probed = true;
-                cx.notify();
+                this.apply_policy(window, cx);
             });
         })
         .detach();
     }
 
-    /// #407 dispatch stub: the verb set exists so key contexts, scopes and
-    /// the dispatcher have the route ready, but native playback is the
-    /// host ticket's work. Every verb is an explicit no-op.
+    /// After attach, poll the player item's status briefly so a corrupt or
+    /// truncated MP4 surfaces the playback-failure card instead of hanging
+    /// or going blank. Ready items stop the poll; a detached host stops it
+    /// too (manual playback behavior is otherwise exercised on macOS).
+    fn schedule_failure_poll(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            for _ in 0..12 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let settled = weak.update(cx, |this, cx| {
+                    if !this.host.is_attached() {
+                        return true;
+                    }
+                    if let Some(reason) = this.host.poll_failure() {
+                        this.host.detach();
+                        this.playback_failed = Some(reason);
+                        cx.notify();
+                        return true;
+                    }
+                    false
+                });
+                if matches!(settled, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// #407 dispatch seam, now live (#408): the verb set routes onto the
+    /// native player. The native control set stays the primary transport —
+    /// these verbs exist for key contexts, scopes and the dispatcher.
     pub fn apply_video_command(
         &mut self,
-        _cmd: crate::viewer_commands::VideoCommand,
+        cmd: crate::viewer_commands::VideoCommand,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        use crate::viewer_commands::VideoCommand;
+        match cmd {
+            VideoCommand::PlayPause => self.host.toggle_play(),
+            VideoCommand::SeekBackward => self.host.seek_by_seconds(-10.0),
+            VideoCommand::SeekForward => self.host.seek_by_seconds(10.0),
+            VideoCommand::SeekTo(ms) => self.host.seek_to_millis(ms),
+        }
+        cx.notify();
     }
 }
 
@@ -169,6 +314,52 @@ impl Render for VideoView {
         if !self.probed {
             meta_lines.clear();
         }
+
+        let attachable = self.probed
+            && self.playback_failed.is_none()
+            && viewer::av_playable_video_container(self.container.as_deref());
+        if attachable {
+            // The native surface region: the AVPlayerView is layered over
+            // this area by AppKit, so the shell only reserves a dark
+            // backdrop and tracks the pane bounds through the paint probe.
+            let weak = cx.weak_entity();
+            let probe = canvas(
+                move |bounds, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.last_bounds != Some(bounds) {
+                            this.last_bounds = Some(bounds);
+                            this.host.set_frame_window((
+                                bounds.origin.x.to_f64(),
+                                bounds.origin.y.to_f64(),
+                                bounds.size.width.to_f64(),
+                                bounds.size.height.to_f64(),
+                            ));
+                            cx.notify();
+                        }
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
+            let surface = self
+                .shell
+                .surface("video-viewer-surface", KEY_CTX_VIDEO)
+                .child(div().size_full().bg(gpui::black()).relative().child(probe));
+            return div().size_full().child(surface).into_element();
+        }
+
+        let reason = if let Some(failure) = &self.playback_failed {
+            failure.clone()
+        } else if !self.probed {
+            "Inspecting the container…".into()
+        } else {
+            let container = self.container.as_deref().unwrap_or("This container");
+            format!(
+                "{container} containers can't be played by the native player. \
+                 Use Open With… to hand the file to a player that can."
+            )
+        };
         let surface = self
             .shell
             .surface("video-viewer-surface", KEY_CTX_VIDEO)
@@ -177,11 +368,349 @@ impl Render for VideoView {
                 &meta_lines,
                 None,
                 None,
-                "Playback is not wired up yet.",
+                &reason,
                 |this, window, cx| this.reload(window, cx),
                 &self.shell,
                 cx,
             ));
         div().size_full().child(surface).into_element()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    //! The native AVKit host: raw objc2 messaging into AVKit/AVFoundation,
+    //! linked the way PDF OCR links Vision. GPUI-free — the GPUI shell calls
+    //! into this module's plain-Rust API and this module talks to AppKit.
+
+    use std::path::Path;
+
+    use objc2::encode::{Encode, Encoding};
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_app_kit::{NSView, NSWindow};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    // The established framework-link precedent (PDF OCR links Vision):
+    // link the two player frameworks plus CoreMedia for CMTime seeking.
+    #[link(name = "AVFoundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "AVKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "CoreMedia", kind = "framework")]
+    unsafe extern "C" {}
+
+    /// `CMTime`'s C struct layout (CoreMedia), for seek calls.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CMTime {
+        value: i64,
+        timescale: i32,
+        flags: u32,
+        epoch: i64,
+    }
+    unsafe impl Encode for CMTime {
+        const ENCODING: Encoding = Encoding::Struct(
+            "CMTime",
+            &[
+                Encoding::LongLong,
+                Encoding::Int,
+                Encoding::UInt,
+                Encoding::LongLong,
+            ],
+        );
+    }
+    unsafe extern "C" {
+        fn CMTimeMake(value: i64, timescale: i32) -> CMTime;
+    }
+
+    /// Adopt an `+1` (init/alloc-family) return.
+    ///
+    /// SAFETY: the selector must return a retained object (+1) or nil.
+    unsafe fn retained_from_init(ptr: *mut AnyObject) -> Option<Retained<AnyObject>> {
+        // SAFETY: caller guarantees a `+1` return.
+        unsafe { Retained::from_raw(ptr) }
+    }
+
+    /// Adopt a `+0` autoreleased return (plain factory/getter selectors).
+    ///
+    /// SAFETY: the selector must return an autoreleased object (+0) or nil.
+    unsafe fn retained_autoreleased(ptr: *mut AnyObject) -> Option<Retained<AnyObject>> {
+        // SAFETY: caller guarantees a `+0` autoreleased return.
+        unsafe { Retained::retain_autoreleased(ptr) }
+    }
+
+    /// Pure top-left-origin (GPUI window) to content-view frame conversion.
+    /// Mirrors the shared menu-anchor bridge: works for flipped and
+    /// unflipped content views and any non-zero content origin.
+    fn frame_in_content(
+        bounds: (f64, f64, f64, f64),
+        content_origin_top_left: (f64, f64),
+        content_size: (f64, f64),
+        flipped: bool,
+    ) -> (f64, f64, f64, f64) {
+        let (x, y, w, h) = bounds;
+        let fx = x - content_origin_top_left.0;
+        let fy = if flipped {
+            y - content_origin_top_left.1
+        } else {
+            content_size.1 - (y + h - content_origin_top_left.1)
+        };
+        (fx, fy, w, h)
+    }
+
+    /// One attached native player. Dropping it pauses playback and removes
+    /// the surface — closing the tab stops playback completely.
+    pub(super) struct NativeVideoHost {
+        /// The `AVPlayerView` (an `NSView` subclass) once attached.
+        view: Option<Retained<NSView>>,
+        /// The `AVPlayer` handed to the view.
+        player: Option<Retained<AnyObject>>,
+    }
+
+    impl NativeVideoHost {
+        pub(super) fn new() -> Self {
+            Self {
+                view: None,
+                player: None,
+            }
+        }
+
+        pub(super) fn is_attached(&self) -> bool {
+            self.view.is_some()
+        }
+
+        /// Build the player + view for the local file and add the view as a
+        /// subview of the host content view. Fails honestly (never hangs):
+        /// a nil player or view becomes the playback-failure card.
+        pub(super) fn attach(&mut self, path: &Path, content: &NSView) -> Result<(), String> {
+            self.detach();
+            let ns_path = objc2_foundation::NSString::from_str(&path.to_string_lossy());
+            let url = objc2_foundation::NSURL::fileURLWithPath(&ns_path);
+            // SAFETY: plain factory selector, `+0` autoreleased return.
+            let player_ptr: *mut AnyObject =
+                unsafe { msg_send![class!(AVPlayer), playerWithURL: &*url] };
+            let Some(player) = (unsafe { retained_autoreleased(player_ptr) }) else {
+                return Err("Playback failed — the file may be corrupt, truncated or \
+                            use an unsupported codec."
+                    .into());
+            };
+            // SAFETY: `alloc` returns a retained object (+1).
+            let alloc_ptr: *mut AnyObject = unsafe { msg_send![class!(AVPlayerView), alloc] };
+            let Some(allocated) = (unsafe { retained_from_init(alloc_ptr) }) else {
+                return Err("The native video surface is unavailable.".into());
+            };
+            // SAFETY: initializer returns a retained object (+1) or nil.
+            let init_ptr: *mut AnyObject =
+                unsafe { msg_send![&*allocated, initWithFrame: NSRect::ZERO] };
+            let Some(initialized) = (unsafe { retained_from_init(init_ptr) }) else {
+                return Err("The native video surface is unavailable.".into());
+            };
+            unsafe {
+                let _: () = msg_send![&*initialized, setPlayer: &*player];
+            }
+            // SAFETY: AVPlayerView is an NSView subclass.
+            let view = unsafe { Retained::cast_unchecked::<NSView>(initialized) };
+            // Flex with the pane so intermediate resizes never float or
+            // clip; the paint probe keeps the exact pane bounds synced.
+            view.setAutoresizingMask(
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                    | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+            content.addSubview(&view);
+            self.view = Some(view);
+            self.player = Some(player);
+            Ok(())
+        }
+
+        /// Tear the native surface down: pause the player (removing the
+        /// view alone would let audio keep playing) and remove the view.
+        pub(super) fn detach(&mut self) {
+            if let Some(player) = self.player.take() {
+                unsafe {
+                    let _: () = msg_send![&*player, pause];
+                }
+            }
+            if let Some(view) = self.view.take() {
+                view.removeFromSuperview();
+            }
+        }
+
+        pub(super) fn pause(&self) {
+            if let Some(player) = &self.player {
+                unsafe {
+                    let _: () = msg_send![&**player, pause];
+                }
+            }
+        }
+
+        pub(super) fn is_playing(&self) -> bool {
+            let Some(player) = &self.player else {
+                return false;
+            };
+            let rate: f32 = unsafe { msg_send![&**player, rate] };
+            rate > 0.0
+        }
+
+        pub(super) fn toggle_play(&self) {
+            if let Some(player) = &self.player {
+                unsafe {
+                    if self.is_playing() {
+                        let _: () = msg_send![&**player, pause];
+                    } else {
+                        let _: () = msg_send![&**player, play];
+                    }
+                }
+            }
+        }
+
+        pub(super) fn seek_by_seconds(&self, seconds: f64) {
+            let Some(player) = &self.player else {
+                return;
+            };
+            let current: CMTime = unsafe { msg_send![&**player, currentTime] };
+            let now = current.value as f64 / f64::from(current.timescale.max(1));
+            self.seek_to_seconds(player, (now + seconds).max(0.0));
+        }
+
+        pub(super) fn seek_to_millis(&self, millis: u64) {
+            let Some(player) = &self.player else {
+                return;
+            };
+            self.seek_to_seconds(player, millis as f64 / 1000.0);
+        }
+
+        fn seek_to_seconds(&self, player: &AnyObject, seconds: f64) {
+            unsafe {
+                let time = CMTimeMake((seconds * 1000.0) as i64, 1000);
+                let _: () = msg_send![player, seekTo: time];
+            }
+        }
+
+        /// `Some(reason)` when AVFoundation reports the current item failed
+        /// (corrupt/truncated file or undecodable track), `None` otherwise.
+        pub(super) fn poll_failure(&self) -> Option<String> {
+            let player = self.player.as_ref()?;
+            // SAFETY: plain getter, `+0` autoreleased return.
+            let item_ptr: *mut AnyObject = unsafe { msg_send![&**player, currentItem] };
+            let Some(item) = (unsafe { retained_autoreleased(item_ptr) }) else {
+                return None;
+            };
+            // AVPlayerItemStatus: 0 = unknown, 1 = readyToPlay, 2 = failed.
+            let status: isize = unsafe { msg_send![&*item, status] };
+            if status == 2 {
+                Some(
+                    "Playback failed — the file may be corrupt, truncated or \
+                      use an unsupported codec."
+                        .into(),
+                )
+            } else {
+                None
+            }
+        }
+
+        /// Push the pane bounds (top-left-origin window coordinates, GPUI
+        /// points) onto the native view, tracking pane resize and split.
+        pub(super) fn set_frame_window(&self, bounds: (f64, f64, f64, f64)) {
+            let Some(view) = &self.view else {
+                return;
+            };
+            let Some(window) = view.window() else {
+                return;
+            };
+            set_frame_in_window(view, &window, bounds);
+        }
+    }
+
+    fn set_frame_in_window(view: &NSView, window: &NSWindow, bounds: (f64, f64, f64, f64)) {
+        let Some(content) = window.contentView() else {
+            return;
+        };
+        // Content view rect in AppKit window-base coords, converted to
+        // top-left-origin window coordinates (the established menu-anchor
+        // bridge), then the pure GPUI-to-content conversion on top.
+        let base = content.convertRect_toView(content.bounds(), None);
+        let frame = window.frame();
+        let origin_top_left = (
+            base.origin.x,
+            frame.size.height - (base.origin.y + base.size.height),
+        );
+        let flipped = content.isFlipped();
+        let (fx, fy, fw, fh) = frame_in_content(
+            bounds,
+            origin_top_left,
+            (base.size.width, base.size.height),
+            flipped,
+        );
+        view.setFrame(NSRect::new(NSPoint::new(fx, fy), NSSize::new(fw, fh)));
+    }
+
+    impl Drop for NativeVideoHost {
+        fn drop(&mut self) {
+            self.detach();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::frame_in_content;
+
+        #[test]
+        fn frame_conversion_tracks_flippedness_and_content_origin() {
+            // GPUI window coords (100, 200, 320x180) in a flipped content
+            // view at origin (0, 0): unchanged.
+            assert_eq!(
+                frame_in_content((100., 200., 320., 180.), (0., 0.), (800., 600.), true),
+                (100., 200., 320., 180.)
+            );
+            // Unflipped content view: flip around the content height.
+            assert_eq!(
+                frame_in_content((100., 200., 320., 180.), (0., 0.), (800., 600.), false),
+                (100., 220., 320., 180.)
+            );
+            // Non-zero content origin (menu bar / title-bar insets): both
+            // axes subtract the content's top-left origin.
+            assert_eq!(
+                frame_in_content((100., 200., 320., 180.), (10., 28.), (800., 600.), true),
+                (90., 172., 320., 180.)
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod native {
+    //! Non-macOS stub: the video tab stays on the honest card surface (the
+    //! native AVKit host is a macOS capability; other platforms keep the
+    //! unsupported-container / inspecting card from the same shell logic).
+
+    use std::path::Path;
+
+    use objc2_app_kit::NSView;
+
+    pub(super) struct NativeVideoHost;
+
+    impl NativeVideoHost {
+        pub(super) fn new() -> Self {
+            Self
+        }
+        pub(super) fn is_attached(&self) -> bool {
+            false
+        }
+        pub(super) fn attach(&mut self, _path: &Path, _content: &NSView) -> Result<(), String> {
+            Err("Native playback is only available on macOS.".into())
+        }
+        pub(super) fn pause(&self) {}
+        pub(super) fn is_playing(&self) -> bool {
+            false
+        }
+        pub(super) fn toggle_play(&self) {}
+        pub(super) fn seek_by_seconds(&self, _: f64) {}
+        pub(super) fn seek_to_millis(&self, _: u64) {}
+        pub(super) fn poll_failure(&self) -> Option<String> {
+            None
+        }
+        pub(super) fn set_frame_window(&self, _: (f64, f64, f64, f64)) {}
     }
 }

@@ -444,6 +444,29 @@ impl Workspace {
             }
         }
         self.visible = visible;
+        // #408: execute the video host policy. Every live video tab gets
+        // its two workspace-owned inputs — whether it is its pane's active
+        // tab and whether that pane is visible (zen collapses the others);
+        // the third input (window activation) is read by the view itself,
+        // which also observes the window's activation edges directly.
+        for (&id, view) in &self.views {
+            if let Some(v) = view.as_video() {
+                let Some(pane) = self
+                    .state
+                    .layout()
+                    .panes()
+                    .into_iter()
+                    .find(|p| p.tabs.contains(&id))
+                else {
+                    continue;
+                };
+                let tab_active = pane.active == id;
+                let pane_visible = !self.zen.is_on() || pane.id == self.state.active();
+                v.update(cx, |v, cx| {
+                    v.set_host_inputs(tab_active, pane_visible, w, cx)
+                });
+            }
+        }
     }
 
     pub(super) fn focus_current(&mut self, w: &mut Window, cx: &mut Context<Self>) {

@@ -1074,6 +1074,15 @@ pub fn video_format_from_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Codec honesty (#408): whether a detected video container is one the
+/// native AVKit player can actually decode (`MP4`, `MOV`, `M4V`). `MKV`
+/// and `WebM` still open the Video viewer but must show the
+/// unsupported-container card instead of handing AVFoundation a file it
+/// cannot play.
+pub fn av_playable_video_container(format: Option<&str>) -> bool {
+    matches!(format, Some("MP4" | "MOV" | "M4V"))
+}
+
 /// Classify a supported video container (`MP4`, `M4V`, `MOV`, `MKV`, `WebM`)
 /// from magic bytes first so content overrides misnamed extensions, falling
 /// back to the extension when bytes are unavailable or unrecognized (so corrupt
@@ -3248,6 +3257,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn ai_pset_and_ofd_files_route_to_pdf_viewer_or_readonly_inspection() {
         // PDF-compatible Adobe Illustrator (#435): a leading %PDF stream opens
         // the PDF viewer regardless of the .ai extension.
@@ -3308,6 +3318,21 @@ mod tests {
         assert_eq!(file_route(&pdf), FileRoute::Viewer(ViewerKind::Pdf));
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codec_honesty_classifies_av_playable_containers() {
+        // #408: only the ISO-BMFF family hands its file URL to AVFoundation.
+        assert!(av_playable_video_container(Some("MP4")));
+        assert!(av_playable_video_container(Some("MOV")));
+        assert!(av_playable_video_container(Some("M4V")));
+        // MKV and WebM open the same viewer but stay on the
+        // unsupported-container card.
+        assert!(!av_playable_video_container(Some("MKV")));
+        assert!(!av_playable_video_container(Some("WebM")));
+        // Unprobed or unrecognized containers are not attachable either.
+        assert!(!av_playable_video_container(None));
+        assert!(!av_playable_video_container(Some("AVI")));
     }
 
     #[test]

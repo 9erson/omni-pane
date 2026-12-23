@@ -56,6 +56,7 @@ pub mod tab_title;
 pub mod tab_toolbar;
 pub mod transforms;
 pub mod ui_state;
+pub mod video_host_policy;
 pub mod viewer;
 pub mod window_chrome;
 use anyhow::{Result, ensure};

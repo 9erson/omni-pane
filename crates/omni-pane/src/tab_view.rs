@@ -599,6 +599,9 @@ impl TabView {
     pub(super) fn is_playing(&self, cx: &App) -> bool {
         match self {
             Self::Audio(v) => v.read(cx).is_playing(),
+            // #408: the native player is the transport, so liveness is
+            // queried from it directly (rate > 0), audio-viewer parity.
+            Self::Video(v) => v.read(cx).is_playing(),
             Self::Large(_)
             | Self::Image(_)
             | Self::Pdf(_)
@@ -606,7 +609,6 @@ impl TabView {
             | Self::Doc(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
-            | Self::Video(_)
             | Self::Editor(_)
             | Self::Directory(_)
             | Self::Terminal(_)
@@ -1064,6 +1066,27 @@ impl TabView {
             | Self::Editor(_)
             | Self::Directory(_)
             | Self::Terminal(_)
+            | Self::Error(_) => None,
+        }
+    }
+
+    /// The video view, for the #408 host-policy sync: the workspace
+    /// delivers tab-active/pane-visible inputs to every live video tab.
+    pub(super) fn as_video(&self) -> Option<&Entity<VideoView>> {
+        match self {
+            Self::Video(view) => Some(view),
+            Self::Large(_)
+            | Self::Image(_)
+            | Self::Pdf(_)
+            | Self::Sheet(_)
+            | Self::Audio(_)
+            | Self::Doc(_)
+            | Self::Markdown(_)
+            | Self::JsonTree(_)
+            | Self::Editor(_)
+            | Self::Directory(_)
+            | Self::Terminal(_)
+            | Self::Browser(_)
             | Self::Error(_) => None,
         }
     }
