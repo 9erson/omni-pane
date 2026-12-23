@@ -1391,7 +1391,16 @@ impl Files {
                         }
                         match selection {
                             Some(sel) => this.selected = Some(sel),
-                            None if trashed => this.advance_after_trash(&trashed_paths, cx),
+                            // A forward user-initiated trash advances to the
+                            // next surviving row so keyboard triage keeps
+                            // moving. An undo replay must not: its inverse
+                            // steps are Trash ops (undoing a create/duplicate
+                            // trashes the created item), and advancing there
+                            // would clobber the live multi-selection.
+                            None if trashed && undo_id.is_none() => {
+                                this.advance_after_trash(&trashed_paths, cx)
+                            }
+                            None if trashed => this.selected = None,
                             None => {}
                         }
                         cx.emit(FileEvent::Changed);
