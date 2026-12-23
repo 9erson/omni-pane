@@ -1,6 +1,6 @@
 //! Local, read-only previews. Every export belongs to the displayed snapshot.
 //! File offsets are zero-based, with an exclusive end.
-mod archive;
+pub(crate) mod archive;
 mod epub;
 pub use epub::{
     ChapterContent, EpubBook, EpubChapter, ResolvedChapter, TocEntry, chapter_content,

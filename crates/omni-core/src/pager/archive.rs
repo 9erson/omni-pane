@@ -12,27 +12,24 @@ use std::{
 };
 use zip::ZipArchive;
 
-const ENTRIES: usize = 2048;
-const PACKED: u64 = 128 << 20;
+pub(crate) const ENTRIES: usize = 2048;
+pub(crate) const PACKED: u64 = 128 << 20;
 const EXPANDED: u64 = 64 << 20;
 const MEMBER: u64 = 8 << 20;
 
-fn is_zip(head: &[u8]) -> bool {
+pub(crate) fn is_zip(head: &[u8]) -> bool {
     head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06")
 }
-fn is_tar(head: &[u8]) -> bool {
+pub(crate) fn is_tar(head: &[u8]) -> bool {
     head.get(257..262) == Some(b"ustar")
 }
-fn is_sevenz(head: &[u8]) -> bool {
-    head.starts_with(b"7z\xBC\xAF\x27\x1C")
-}
-pub(super) fn recognized(head: &[u8]) -> bool {
+pub(crate) fn recognized(head: &[u8]) -> bool {
     is_zip(head) || is_tar(head) || is_sevenz(head) || head.starts_with(&[0x1f, 0x8b])
 }
 
 // Never hand member names to the filesystem, even for safe entries. A selected
 // file becomes a bounded byte snapshot for the normal new-file dialog.
-fn safe(name: &str) -> bool {
+pub(crate) fn safe(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 1024
         && !name.contains([':', '\\'])
@@ -102,7 +99,7 @@ impl Index {
 
 // Bound central-directory allocation *before* ZipArchive builds its index.
 // Classic, single-volume ZIP only. Reject ZIP64 and ambiguous trailers.
-fn zip_count(file: &mut File) -> Result<usize> {
+pub(crate) fn zip_count(file: &mut File) -> Result<usize> {
     let size = file.metadata()?.len();
     let len = size.min(65535 + 22);
     file.seek(SeekFrom::Start(size - len))?;
