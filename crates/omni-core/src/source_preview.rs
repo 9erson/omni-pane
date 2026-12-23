@@ -40,6 +40,7 @@ impl MarkdownIndex {
         let body = &text[front_end..];
         let mut block = 0;
         let mut depth = 0usize;
+        let mut item_task_seen: Vec<bool> = Vec::new();
         let options =
             Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
         for (event, span) in Parser::new_ext(body, options).into_offset_iter() {
@@ -47,6 +48,9 @@ impl MarkdownIndex {
             let abs_end = front_end + span.end;
             match event {
                 Event::Start(tag) => {
+                    if matches!(tag, Tag::Item) {
+                        item_task_seen.push(false);
+                    }
                     if depth == 0
                         && matches!(
                             tag,
@@ -79,11 +83,19 @@ impl MarkdownIndex {
                 Event::Rule if depth == 0 => {
                     block += 1;
                 }
-                Event::End(_) => depth = depth.saturating_sub(1),
+                Event::End(tag_end) => {
+                    if matches!(tag_end, pulldown_cmark::TagEnd::Item) {
+                        item_task_seen.pop();
+                    }
+                    depth = depth.saturating_sub(1);
+                }
                 Event::TaskListMarker(done) => {
-                    let title = text[abs_end..].lines().next().unwrap_or_default().trim();
-                    if let Some(start) = text[abs_start..abs_end].find('[') {
-                        index.tasks.push((abs_start + start, done, short(title)));
+                    if item_task_seen.last() == Some(&false) {
+                        *item_task_seen.last_mut().unwrap() = true;
+                        let title = text[abs_end..].lines().next().unwrap_or_default().trim();
+                        if let Some(start) = text[abs_start..abs_end].find('[') {
+                            index.tasks.push((abs_start + start, done, short(title)));
+                        }
                     }
                 }
                 _ => {}

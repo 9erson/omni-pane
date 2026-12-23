@@ -557,30 +557,30 @@ fn markdown_outline_and_follow_toggle_through_toolbar_commands(cx: &mut TestAppC
         let ws = workspace.read(cx);
         ws.markdown_toolbar_state(ws.state.current())
     });
-    assert!(!initial.1, "outline starts closed");
-    assert!(initial.2, "split active");
-    assert!(initial.3, "follow starts enabled");
+    assert!(!initial.outline_open, "outline starts closed");
+    assert!(initial.split, "split active");
+    assert!(initial.follow, "follow starts enabled");
 
     run(cx, &window, &workspace, Command::ToggleMarkdownOutline);
     let after_outline = cx.update(|cx| {
         let ws = workspace.read(cx);
         ws.markdown_toolbar_state(ws.state.current())
     });
-    assert!(after_outline.1, "outline toggled open");
+    assert!(after_outline.outline_open, "outline toggled open");
 
     run(cx, &window, &workspace, Command::ToggleMarkdownFollow);
     let after_follow = cx.update(|cx| {
         let ws = workspace.read(cx);
         ws.markdown_toolbar_state(ws.state.current())
     });
-    assert!(!after_follow.3, "follow toggled off");
+    assert!(!after_follow.follow, "follow toggled off");
 
     run(cx, &window, &workspace, Command::ToggleMarkdownOutline);
     let closed_again = cx.update(|cx| {
         let ws = workspace.read(cx);
         ws.markdown_toolbar_state(ws.state.current())
     });
-    assert!(!closed_again.1, "outline toggled closed");
+    assert!(!closed_again.outline_open, "outline toggled closed");
 }
 
 #[gpui::test]

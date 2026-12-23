@@ -436,17 +436,32 @@ impl<'a> State<'a> {
         // pulldown-cmark splits text at emphasis/punctuation boundaries
         // (e.g. `_` inside `https://example.com/a_(b)`).
         let mut text_buf = String::new();
-        let mut text_style: Option<RunStyle> = None;
+        let mut text_style: Option<(RunStyle, bool)> = None;
 
-        let flush_text = |runs: &mut Vec<Run>, buf: &mut String, slot: &mut Option<RunStyle>| {
-            if let Some(style) = slot.take() {
-                if style.link.is_none() {
-                    push_autolinked(runs, buf, &style);
-                } else {
-                    push_span(runs, buf, style);
+        let flush_text =
+            |runs: &mut Vec<Run>, buf: &mut String, slot: &mut Option<(RunStyle, bool)>| {
+                if let Some((style, in_link)) = slot.take() {
+                    if !in_link {
+                        push_autolinked(runs, buf, &style);
+                    } else {
+                        push_span(runs, buf, style);
+                    }
+                    buf.clear();
                 }
-                buf.clear();
+            };
+
+        let push_text = |text: &str,
+                         buf: &mut String,
+                         slot: &mut Option<(RunStyle, bool)>,
+                         runs: &mut Vec<Run>,
+                         style: RunStyle,
+                         in_link: bool| {
+            let key = (style, in_link);
+            if slot.as_ref() != Some(&key) {
+                flush_text(runs, buf, slot);
+                *slot = Some(key);
             }
+            buf.push_str(text);
         };
 
         let current_style = |b: usize, i: usize, s: usize, links: &[Option<String>]| RunStyle {
@@ -548,11 +563,14 @@ impl<'a> State<'a> {
                 },
                 Event::Text(t) => {
                     let style = current_style(bold_depth, italic_depth, strike_depth, &link_stack);
-                    if text_style.as_ref() != Some(&style) {
-                        flush_text(&mut runs, &mut text_buf, &mut text_style);
-                        text_style = Some(style);
-                    }
-                    text_buf.push_str(&t);
+                    push_text(
+                        &t,
+                        &mut text_buf,
+                        &mut text_style,
+                        &mut runs,
+                        style,
+                        !link_stack.is_empty(),
+                    );
                 }
                 Event::Code(t) => {
                     flush_text(&mut runs, &mut text_buf, &mut text_style);
@@ -563,11 +581,14 @@ impl<'a> State<'a> {
                 }
                 Event::SoftBreak | Event::HardBreak => {
                     let style = current_style(bold_depth, italic_depth, strike_depth, &link_stack);
-                    if text_style.as_ref() != Some(&style) {
-                        flush_text(&mut runs, &mut text_buf, &mut text_style);
-                        text_style = Some(style);
-                    }
-                    text_buf.push(' ');
+                    push_text(
+                        " ",
+                        &mut text_buf,
+                        &mut text_style,
+                        &mut runs,
+                        style,
+                        !link_stack.is_empty(),
+                    );
                 }
                 Event::Html(_) | Event::InlineHtml(_) => {}
                 _ => {}
@@ -883,7 +904,7 @@ mod tests {
     #[test]
     fn bare_and_angle_bracket_http_autolinks_promote_safely() {
         let doc = parse(
-            "See https://example.com/a_(b). Also <https://angle.example>, ftp://nope.example, `https://in.code`, and foohttps://stuck.example!\n",
+            "See https://example.com/a_(b). Also <https://angle.example>, ftp://nope.example, [https://rejected.example](ftp://nope), `https://in.code`, and foohttps://stuck.example!\n",
         );
         let Block::Paragraph { runs } = &doc.blocks[0] else {
             panic!("expected a paragraph");
@@ -912,6 +933,11 @@ mod tests {
             r,
             Run::Span { text, style }
                 if text == "https://in.code" && style.code && style.link.is_none()
+        )));
+        assert!(runs.iter().any(|r| matches!(
+            r,
+            Run::Span { text, style }
+                if text.contains("https://rejected.example") && style.link.is_none()
         )));
     }
 

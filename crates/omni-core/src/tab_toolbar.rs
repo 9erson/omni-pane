@@ -106,6 +106,15 @@ impl Default for TabToolbar {
     }
 }
 
+/// Runtime state controlling optional Markdown toolbar navigation buttons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MarkdownToolbarState {
+    pub has_outline: bool,
+    pub outline_open: bool,
+    pub split: bool,
+    pub follow: bool,
+}
+
 impl TabToolbar {
     pub fn markdown_mode(mut self, preview: bool, split: bool) -> Self {
         if let Some(views) = self
@@ -123,30 +132,17 @@ impl TabToolbar {
     /// Append Markdown outline and Split heading-follow controls to the left
     /// side of a Markdown toolbar so navigation lives in chrome, never as raw
     /// text inside the rendered document.
-    pub fn markdown_controls(
-        mut self,
-        has_outline: bool,
-        outline_open: bool,
-        split: bool,
-        follow: bool,
-    ) -> Self {
-        if self
-            .views
-            .as_ref()
-            .is_none_or(|v| v.len() != 3 || v[2].action != ToolbarAction::MarkdownSplit)
-        {
-            return self;
-        }
-        if has_outline {
+    pub fn markdown_controls(mut self, state: MarkdownToolbarState) -> Self {
+        if state.has_outline {
             self.left.push(ToolbarButton {
-                label: if outline_open {
+                label: if state.outline_open {
                     "Hide Outline"
                 } else {
                     "Outline"
                 },
                 icon: ToolbarIcon::Outline,
                 action: ToolbarAction::MarkdownToggleOutline,
-                tooltip: if outline_open {
+                tooltip: if state.outline_open {
                     "Hide outline and tasks"
                 } else {
                     "Show outline and tasks"
@@ -154,12 +150,12 @@ impl TabToolbar {
                 enabled: true,
             });
         }
-        if split {
+        if state.split {
             self.left.push(ToolbarButton {
-                label: if follow { "Unlink" } else { "Follow" },
+                label: if state.follow { "Unlink" } else { "Follow" },
                 icon: ToolbarIcon::Follow,
                 action: ToolbarAction::MarkdownToggleFollow,
-                tooltip: if follow {
+                tooltip: if state.follow {
                     "Stop following active heading"
                 } else {
                     "Follow active heading in preview"
@@ -402,12 +398,22 @@ mod tests {
     fn markdown_controls_add_outline_and_split_follow_to_toolbar() {
         let bare = build_tab_toolbar(ToolbarViewKind::Markdown, false, false)
             .markdown_mode(true, false)
-            .markdown_controls(false, false, false, true);
+            .markdown_controls(MarkdownToolbarState {
+                has_outline: false,
+                outline_open: false,
+                split: false,
+                follow: true,
+            });
         assert!(bare.left_buttons().is_empty());
 
         let preview = build_tab_toolbar(ToolbarViewKind::Markdown, false, false)
             .markdown_mode(true, false)
-            .markdown_controls(true, false, false, true);
+            .markdown_controls(MarkdownToolbarState {
+                has_outline: true,
+                outline_open: false,
+                split: false,
+                follow: true,
+            });
         assert_eq!(preview.left_buttons().len(), 1);
         assert_eq!(
             preview.left_buttons()[0].action,
@@ -417,7 +423,12 @@ mod tests {
 
         let split = build_tab_toolbar(ToolbarViewKind::Markdown, true, false)
             .markdown_mode(false, true)
-            .markdown_controls(true, true, true, true);
+            .markdown_controls(MarkdownToolbarState {
+                has_outline: true,
+                outline_open: true,
+                split: true,
+                follow: true,
+            });
         assert_eq!(split.left_buttons().len(), 3);
         assert_eq!(split.left_buttons()[0].action, ToolbarAction::Save);
         assert_eq!(split.left_buttons()[1].label, "Hide Outline");
@@ -425,7 +436,12 @@ mod tests {
 
         let unlinked = build_tab_toolbar(ToolbarViewKind::Markdown, true, false)
             .markdown_mode(false, true)
-            .markdown_controls(false, false, true, false);
+            .markdown_controls(MarkdownToolbarState {
+                has_outline: false,
+                outline_open: false,
+                split: true,
+                follow: false,
+            });
         assert_eq!(unlinked.left_buttons().len(), 2);
         assert_eq!(unlinked.left_buttons()[1].label, "Follow");
     }

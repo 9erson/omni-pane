@@ -54,7 +54,6 @@ struct PaletteInput {
     muted_foreground: Hsla,
     secondary: Hsla,
     secondary_foreground: Hsla,
-    muted: Hsla,
     border: Hsla,
     link: Hsla,
     table_head: Hsla,
@@ -71,7 +70,7 @@ struct MarkdownPalette {
     code_fg: Hsla,
     code_border: Hsla,
     quote_border: Hsla,
-    quote_bg: Hsla,
+    checkbox_fg: Hsla,
     border: Hsla,
     table_header_bg: Hsla,
     table_even_bg: Hsla,
@@ -130,11 +129,16 @@ fn resolve_palette(input: PaletteInput) -> MarkdownPalette {
     } else {
         input.foreground
     };
-    // Keep blockquote border visibly distinct from both background and quote fill.
+    // Keep blockquote border visibly distinct from the background.
     let quote_border = if contrast_ratio(input.muted_foreground, input.background) >= 3.0 {
         input.muted_foreground.alpha(0.5)
     } else {
         input.border
+    };
+    let checkbox_fg = if contrast_ratio(input.background, link) >= 4.5 {
+        input.background
+    } else {
+        input.foreground
     };
     MarkdownPalette {
         foreground: input.foreground,
@@ -143,7 +147,7 @@ fn resolve_palette(input: PaletteInput) -> MarkdownPalette {
         code_fg,
         code_border: input.border,
         quote_border,
-        quote_bg: input.muted.alpha(0.55),
+        checkbox_fg,
         border: input.border,
         table_header_bg: input.table_head,
         table_even_bg: input.table_even,
@@ -158,12 +162,34 @@ fn theme_palette(theme: &gpui_component::Theme) -> MarkdownPalette {
         muted_foreground: theme.muted_foreground,
         secondary: theme.secondary,
         secondary_foreground: theme.secondary_foreground,
-        muted: theme.muted,
         border: theme.border,
         link: theme.link,
         table_head: theme.table_head,
         table_even: theme.table_even,
     })
+}
+
+fn render_checkbox(size: f32, done: bool, palette: MarkdownPalette) -> gpui::Div {
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(if done {
+            palette.link
+        } else {
+            palette.muted_foreground
+        })
+        .text_size(px(size - 4.0))
+        .when(done, |el| {
+            el.bg(palette.link)
+                .text_color(palette.checkbox_fg)
+                .child("✓")
+        })
 }
 
 /// Optional live-preview task checkbox callback and preorder cursor.
@@ -520,10 +546,8 @@ impl MarkdownView {
                 .min_w_0()
                 .border_l_4()
                 .border_color(ctx.palette.quote_border)
-                .bg(ctx.palette.quote_bg)
-                .rounded_r_sm()
-                .px_3()
-                .py_2()
+                .pl_4()
+                .py_1()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -551,28 +575,9 @@ impl MarkdownView {
                                 .and_then(|tasks| tasks.get(ctx.task_cursor))
                                 .map(|t| t.0);
                             ctx.task_cursor += 1;
-                            let mut box_el = div()
+                            let mut box_el = render_checkbox(14.0, done, ctx.palette)
                                 .id(("md-checkbox", ctx.next_id()))
-                                .w(px(14.))
-                                .h(px(14.))
-                                .mt(px(3.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(if done {
-                                    ctx.palette.link
-                                } else {
-                                    ctx.palette.muted_foreground
-                                })
-                                .text_size(px(10.))
-                                .when(done, |el| {
-                                    el.bg(ctx.palette.link)
-                                        .text_color(ctx.palette.code_bg)
-                                        .child("✓")
-                                });
+                                .mt(px(3.));
                             if let (Some(byte), Some(toggle)) = (task_byte, ctx.on_toggle_task) {
                                 let toggle = toggle.clone();
                                 box_el = box_el.cursor_pointer().on_click(move |_, w, cx| {
@@ -686,11 +691,10 @@ impl MarkdownView {
                     .overflow_x_scroll()
                     .child(
                         div()
-                            .w_full()
+                            .min_w_full()
                             .rounded_md()
                             .border_1()
                             .border_color(ctx.palette.border)
-                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .child(header_row)
@@ -824,6 +828,7 @@ impl crate::Workspace {
                         })),
                 );
             }
+            let palette = theme_palette(cx.theme());
             for &(byte, done, ref label) in &index.tasks {
                 outline = outline.child(
                     div()
@@ -838,28 +843,7 @@ impl crate::Workspace {
                         .cursor_pointer()
                         .text_color(cx.theme().foreground)
                         .hover(|s| s.bg(cx.theme().background))
-                        .child(
-                            div()
-                                .w(px(12.))
-                                .h(px(12.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(if done {
-                                    cx.theme().link
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .text_size(px(9.))
-                                .when(done, |el| {
-                                    el.bg(cx.theme().link)
-                                        .text_color(cx.theme().background)
-                                        .child("✓")
-                                }),
-                        )
+                        .child(render_checkbox(12.0, done, palette))
                         .child(div().min_w_0().truncate().child(label.clone()))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.jump_to_source(tab, revision, byte, true, w, cx)
@@ -887,15 +871,16 @@ impl crate::Workspace {
                 });
             });
         let theme = cx.theme();
+        let tasks_aligned = preview.fresh() && !doc.truncated && !index.truncated;
         let mut ctx = RenderCtx {
             ids: 0,
             palette: theme_palette(theme),
             font_family: theme.font_family.clone(),
             mono_font: theme.mono_font_family.clone(),
             open_url: &opener,
-            tasks: preview.fresh().then_some(index.tasks.as_slice()),
+            tasks: tasks_aligned.then_some(index.tasks.as_slice()),
             task_cursor: 0,
-            on_toggle_task: preview.fresh().then_some(&toggle_task),
+            on_toggle_task: tasks_aligned.then_some(&toggle_task),
         };
         let blocks = MarkdownView::render_blocks(&doc.blocks, 0, &mut ctx);
         let mut headings = index.headings.iter().peekable();
@@ -953,7 +938,6 @@ mod tests {
             muted_foreground: rgb(0x737373).into(),
             secondary: rgb(0xf5f5f5).into(),
             secondary_foreground: rgb(0x171717).into(),
-            muted: rgb(0xf5f5f5).into(),
             border: rgb(0xe5e5e5).into(),
             link: rgb(0x0a0a0a).into(),
             table_head: rgb(0xfafafa).into(),
@@ -968,7 +952,6 @@ mod tests {
             muted_foreground: rgb(0xa3a3a3).into(),
             secondary: rgb(0x262626).into(),
             secondary_foreground: rgb(0xf5f5f5).into(),
-            muted: rgb(0x171717).into(),
             border: rgb(0x262626).into(),
             link: rgb(0xfafafa).into(),
             table_head: rgb(0x171717).into(),
@@ -993,6 +976,10 @@ mod tests {
             assert!(
                 contrast_ratio(p.foreground, p.code_bg) >= 4.5,
                 "code block text must stay legible"
+            );
+            assert!(
+                contrast_ratio(p.checkbox_fg, p.link) >= 4.5,
+                "checked task checkmark must stay legible"
             );
         }
     }
