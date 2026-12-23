@@ -208,6 +208,21 @@ pub(crate) enum AudioCommand {
     SelectAll,
 }
 
+/// Video viewer verbs (#407). The minimal interim set for the routing
+/// slice: the dispatch arm is an explicit no-op stub until native AVKit
+/// playback lands in the host ticket, and there are no palette rows yet
+/// (registry parity is the third ticket).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum VideoCommand {
+    PlayPause,
+    /// Relative seek one step backwards.
+    SeekBackward,
+    /// Relative seek one step forwards.
+    SeekForward,
+    /// Absolute seek to a millisecond position from the start.
+    SeekTo(u64),
+}
+
 /// The wrapped viewer command: the payload names its owning viewer by type.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum ViewerCommand {
@@ -216,6 +231,7 @@ pub(crate) enum ViewerCommand {
     Sheet(SheetCommand),
     Audio(AudioCommand),
     Doc(DocCommand),
+    Video(VideoCommand),
 }
 
 impl ViewerCommand {
@@ -227,6 +243,7 @@ impl ViewerCommand {
             Self::Sheet(_) => omni_core::ViewerKind::Sheet,
             Self::Audio(_) => omni_core::ViewerKind::Audio,
             Self::Doc(_) => omni_core::ViewerKind::Doc,
+            Self::Video(_) => omni_core::ViewerKind::Video,
         }
     }
 }

@@ -105,6 +105,7 @@ mod terminal;
 mod title_strip_test;
 mod tooltip;
 mod ui;
+mod video;
 mod viewer;
 mod viewer_commands;
 #[cfg(test)]

@@ -19,6 +19,8 @@ pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
 pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
 pub(crate) const KEY_CTX_AUDIO: &str = "AudioViewer";
 pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
+/// #407: ready for later Video bindings and scope gating; no rows yet.
+pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
 /// EPUB reading surface (#383): attached by the reader surface embedded in
 /// the paged view when the pager classifies the file as an EPUB.
 pub(crate) const KEY_CTX_EPUB: &str = "EpubReader";
@@ -1297,6 +1299,7 @@ pub(crate) const fn viewer_context(kind: ViewerKind) -> Option<&'static str> {
         ViewerKind::Sheet => Some(KEY_CTX_SHEET),
         ViewerKind::Audio => Some(KEY_CTX_AUDIO),
         ViewerKind::Doc => Some(KEY_CTX_DOC),
+        ViewerKind::Video => Some(KEY_CTX_VIDEO),
         ViewerKind::Markdown | ViewerKind::Json => None,
     }
 }

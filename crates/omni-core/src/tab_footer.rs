@@ -124,6 +124,14 @@ pub enum TabSummary {
         file_size: u64,
         file_type: String,
     },
+    /// Video container tab (#407): the footer identifies the container
+    /// while playback is still unwired.
+    Video {
+        /// Detected container label (`MP4`, `MOV`, `M4V`, `MKV`, `WebM`).
+        container: String,
+        file_size: u64,
+        has_size: bool,
+    },
     Directory {
         path: Option<String>,
         name: String,
@@ -372,6 +380,17 @@ impl TabFooterInfo {
                 left_parts.push(file_type.clone());
                 right_parts.push("Large File".to_owned());
             }
+            TabSummary::Video {
+                container,
+                file_size,
+                has_size,
+            } => {
+                left_parts.push(container.clone());
+                right_parts.push("Video".to_owned());
+                if *has_size {
+                    right_parts.push(format_bytes(*file_size));
+                }
+            }
             TabSummary::Directory {
                 path,
                 name: _,
@@ -537,6 +556,25 @@ mod tests {
             TabFooterInfo::byte_range(64, 90, 90),
             "64–90 / 90 bytes · 100%"
         );
+    }
+
+    #[test]
+    fn video_summary_footer_identifies_the_container() {
+        let info = TabFooterInfo::from_summary(&TabSummary::Video {
+            container: "MP4".into(),
+            file_size: 2048,
+            has_size: true,
+        });
+        assert_eq!(info.left, "MP4");
+        assert_eq!(info.right, "Video · 2.0 KB");
+
+        let unknown = TabFooterInfo::from_summary(&TabSummary::Video {
+            container: "MKV".into(),
+            file_size: 0,
+            has_size: false,
+        });
+        assert_eq!(unknown.left, "MKV");
+        assert_eq!(unknown.right, "Video");
     }
 
     #[test]

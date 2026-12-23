@@ -1,7 +1,8 @@
 use crate::{
     Workspace, audio::AudioView, browser::Browser, commands::Command, docx::DocxView, files::Files,
     json_tree::JsonTreeView, large_file::LargeFile, markdown::MarkdownView, pdf::PdfView,
-    terminal::Terminal, viewer::ImageView, viewer_commands::ViewerCommand, xlsx::SheetView,
+    terminal::Terminal, video::VideoView, viewer::ImageView, viewer_commands::ViewerCommand,
+    xlsx::SheetView,
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, Window, div,
@@ -187,6 +188,15 @@ impl InspectorPreview {
                     subtitle: join(vec![format_bytes(*file_size), file_type.clone()]),
                 }
             }
+            TabSummary::Video {
+                container,
+                file_size,
+                ..
+            } => Self::Card {
+                icon: IconName::Frame,
+                badge: container.clone(),
+                subtitle: join(vec![format_bytes(*file_size), "Playback pending".into()]),
+            },
             TabSummary::Editor { language, metrics } => Self::Card {
                 icon: IconName::File,
                 badge: if language.is_empty() {
@@ -232,6 +242,7 @@ pub(super) enum TabView {
     Doc(Entity<DocxView>),
     Markdown(Entity<MarkdownView>),
     JsonTree(Entity<JsonTreeView>),
+    Video(Entity<VideoView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),
@@ -387,6 +398,20 @@ impl TabView {
         Self::Markdown(view)
     }
 
+    /// Video container tab (#407): honest playback placeholder until the
+    /// native AVKit host ticket lands.
+    pub(super) fn video(
+        path: PathBuf,
+        tab: Id,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let on_command = command_callback(cx.weak_entity(), tab);
+        let view = cx.new(|cx| VideoView::new(path, on_command, w, cx));
+        observe_changed(&view, cx);
+        Self::Video(view)
+    }
+
     pub(super) fn media(
         path: PathBuf,
         state: MediaState,
@@ -404,6 +429,7 @@ impl TabView {
             MediaState::Doc { zoom } => Self::doc(path, zoom, tab, w, cx),
             MediaState::Markdown {} => Self::markdown(path, tab, w, cx),
             MediaState::Json {} => Self::json_tree(path, tab, w, cx),
+            MediaState::Video {} => Self::video(path, tab, w, cx),
         }
     }
 
@@ -423,6 +449,7 @@ impl TabView {
             Self::Doc(v) => Some(v.read(cx).resource()),
             Self::Markdown(v) => Some(v.read(cx).resource()),
             Self::JsonTree(v) => Some(v.read(cx).resource()),
+            Self::Video(v) => Some(v.read(cx).resource()),
             Self::Large(_) | Self::Editor(_) | Self::Error(_) => None,
         }
     }
@@ -458,6 +485,10 @@ impl TabView {
                 let view = view.clone();
                 view.update(cx, |v, cx| v.set_path(updated, w, cx));
             }
+            Self::Video(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+            }
             Self::Large(view) => {
                 let view = view.clone();
                 view.update(cx, |v, cx| v.set_path(updated, w, cx));
@@ -480,6 +511,7 @@ impl TabView {
             Self::Doc(v) => Some(v.focus_handle(cx)),
             Self::Markdown(v) => Some(v.focus_handle(cx)),
             Self::JsonTree(v) => Some(v.focus_handle(cx)),
+            Self::Video(v) => Some(v.focus_handle(cx)),
             Self::Editor(v) => Some(v.focus_handle(cx)),
             Self::Directory(v) => Some(v.focus_handle(cx)),
             Self::Terminal(v) => Some(v.focus_handle(cx)),
@@ -500,6 +532,7 @@ impl TabView {
             | Self::Doc(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Editor(_)
             | Self::Directory(_)
             | Self::Error(_) => None,
@@ -517,6 +550,7 @@ impl TabView {
             | Self::Pdf(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Directory(_)
             | Self::Terminal(_)
             | Self::Browser(_)
@@ -535,6 +569,7 @@ impl TabView {
             | Self::Pdf(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Directory(_)
             | Self::Terminal(_)
             | Self::Browser(_)
@@ -553,6 +588,7 @@ impl TabView {
             | Self::Doc(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Editor(_)
             | Self::Directory(_)
             | Self::Browser(_)
@@ -570,6 +606,7 @@ impl TabView {
             | Self::Doc(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Editor(_)
             | Self::Directory(_)
             | Self::Terminal(_)
@@ -596,6 +633,7 @@ impl TabView {
             | Self::Doc(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Editor(_)
             | Self::Directory(_)
             | Self::Terminal(_)
@@ -619,6 +657,7 @@ impl TabView {
             Self::Doc(view) => view.read(cx).metadata(),
             Self::Markdown(view) => view.read(cx).metadata(),
             Self::JsonTree(view) => view.read(cx).metadata(),
+            Self::Video(view) => view.read(cx).metadata(),
             Self::Large(view) => view.read(cx).metadata(),
             Self::Editor(_) | Self::Directory(_) | Self::Error(_) => Vec::new(),
         }
@@ -645,6 +684,7 @@ impl TabView {
             Self::Doc(view) => view.read(cx).summary(),
             Self::Markdown(view) => view.read(cx).summary(),
             Self::JsonTree(view) => view.read(cx).summary(),
+            Self::Video(view) => view.read(cx).summary(),
             Self::Large(view) => view.read(cx).summary(),
             Self::Directory(view) => {
                 let files = view.read(cx);
@@ -843,7 +883,7 @@ impl TabView {
                 None
             }
             Self::Error(message) => Some(message.as_str()),
-            Self::Markdown(_) | Self::Editor(_) | Self::Directory(_) => None,
+            Self::Markdown(_) | Self::Editor(_) | Self::Directory(_) | Self::Video(_) => None,
         };
         if let Some(message) = error {
             info.left = message.lines().next().unwrap_or("Unavailable").to_owned();
@@ -868,6 +908,7 @@ impl TabView {
             Self::Doc(view) => view.clone().into_any_element(),
             Self::Markdown(view) => view.clone().into_any_element(),
             Self::JsonTree(view) => view.clone().into_any_element(),
+            Self::Video(view) => view.clone().into_any_element(),
             Self::Large(view) => view.clone().into_any_element(),
             Self::Error(error) => div().p_4().child(error.clone()).into_any_element(),
         }
@@ -926,6 +967,18 @@ impl TabView {
                     false
                 }
             }
+            Self::Video(view) => {
+                // #407 routing slice: accept the video verbs but dispatch is
+                // an explicit no-op stub — native playback lands with the
+                // host ticket.
+                if let ViewerCommand::Video(video) = cmd {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_video_command(video, w, cx));
+                    true
+                } else {
+                    false
+                }
+            }
             Self::Large(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
@@ -950,6 +1003,7 @@ impl TabView {
             | Self::Doc(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Directory(_)
             | Self::Terminal(_)
             | Self::Browser(_)
@@ -968,6 +1022,7 @@ impl TabView {
             | Self::Doc(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Editor(_)
             | Self::Terminal(_)
             | Self::Browser(_)
@@ -986,6 +1041,7 @@ impl TabView {
             | Self::Doc(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Editor(_)
             | Self::Directory(_)
             | Self::Browser(_)
@@ -1004,6 +1060,7 @@ impl TabView {
             | Self::Doc(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Editor(_)
             | Self::Directory(_)
             | Self::Terminal(_)
@@ -1047,6 +1104,7 @@ impl TabView {
             | Self::Image(_)
             | Self::Pdf(_)
             | Self::JsonTree(_)
+            | Self::Video(_)
             | Self::Editor(_)
             | Self::Directory(_)
             | Self::Terminal(_)

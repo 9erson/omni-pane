@@ -35,6 +35,7 @@ pub enum ViewerKind {
     Doc,
     Markdown,
     Json,
+    Video,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -343,6 +344,10 @@ pub enum MediaState {
     /// command; nothing to persist. `.json` files never classify as `Json`
     /// in `detect_kind` — the editor owns them.
     Json {},
+    /// Interim video container tab (#407): deliberately nothing to persist —
+    /// unlike [`MediaState::Audio`], no position or speed survives close,
+    /// so reopening starts clean until native playback lands.
+    Video {},
 }
 
 impl Default for MediaState {
@@ -425,6 +430,7 @@ impl MediaState {
             },
             ViewerKind::Markdown => Self::Markdown {},
             ViewerKind::Json => Self::Json {},
+            ViewerKind::Video => Self::Video {},
         }
     }
 
@@ -437,6 +443,7 @@ impl MediaState {
             Self::Doc { .. } => ViewerKind::Doc,
             Self::Markdown { .. } => ViewerKind::Markdown,
             Self::Json { .. } => ViewerKind::Json,
+            Self::Video { .. } => ViewerKind::Video,
         }
     }
 
@@ -452,7 +459,7 @@ impl MediaState {
             Self::Audio { speed, .. } => {
                 speed.is_finite() && (MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED).contains(speed)
             }
-            Self::Markdown { .. } | Self::Json { .. } => true,
+            Self::Markdown { .. } | Self::Json { .. } | Self::Video { .. } => true,
         }
     }
 }
@@ -1147,7 +1154,7 @@ pub fn file_route(path: &Path) -> FileRoute {
         return FileRoute::Paged;
     }
     if kind.is_none() && detect_video_format_from_bytes(path, head.as_deref()).is_some() {
-        return FileRoute::Paged;
+        return FileRoute::Viewer(ViewerKind::Video);
     }
     kind.map_or(FileRoute::Editor, FileRoute::Viewer)
 }
@@ -3165,17 +3172,50 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("omni-video-route-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mp4 = dir.join("movie.mp4");
-        std::fs::write(&mp4, MP4_HEAD).unwrap();
-        assert_eq!(file_route(&mp4), FileRoute::Paged);
+        // Every recognized video container routes to the Video viewer tab
+        // (#407) — never the paged metadata card.
+        for (name, head, container) in [
+            ("movie.mp4", MP4_HEAD, MP4_HEAD),
+            ("clip.mov", MOV_HEAD, MOV_HEAD),
+            ("clip.m4v", M4V_HEAD, M4V_HEAD),
+            ("clip.webm", WEBM_HEAD, WEBM_HEAD),
+            ("clip.mkv", MKV_HEAD, MKV_HEAD),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, container).unwrap();
+            assert_eq!(
+                file_route(&path),
+                FileRoute::Viewer(ViewerKind::Video),
+                "{name} must route to the Video viewer"
+            );
+        }
+        // Corrupt-header video keeps the extension fallback and still routes
+        // to the Video tab.
         let corrupt = dir.join("broken.webm");
         std::fs::write(&corrupt, b"not-ebml").unwrap();
-        assert_eq!(file_route(&corrupt), FileRoute::Paged);
+        assert_eq!(file_route(&corrupt), FileRoute::Viewer(ViewerKind::Video));
+        // M4A audio content misnamed .mp4 keeps its audio route.
+        let m4a_as_mp4 = dir.join("audio.mp4");
+        std::fs::write(&m4a_as_mp4, M4A_HEAD).unwrap();
+        assert_eq!(
+            file_route(&m4a_as_mp4),
+            FileRoute::Viewer(ViewerKind::Audio)
+        );
         let png_as_mp4 = dir.join("fake.mp4");
         std::fs::write(&png_as_mp4, PNG_HEAD).unwrap();
         assert_eq!(
             file_route(&png_as_mp4),
             FileRoute::Viewer(ViewerKind::Image)
+        );
+
+        // The persisted media state for a video tab carries no playback
+        // state (unlike `MediaState::Audio`) and round-trips as-is.
+        let state = MediaState::for_kind(ViewerKind::Video);
+        assert_eq!(state, MediaState::Video {});
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MediaState>(&json).unwrap(),
+            MediaState::Video {}
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
