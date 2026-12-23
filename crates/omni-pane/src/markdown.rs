@@ -160,50 +160,43 @@ impl MarkdownView {
                     .max_h(px(320.))
                     .into_any_element()
             }
-            omni_core::markdown::Run::Text(text) => div()
-                .text_color(foreground)
-                .child(text.clone())
-                .into_any_element(),
-            omni_core::markdown::Run::Bold(text) => div()
-                .font_weight(FontWeight::BOLD)
-                .text_color(foreground)
-                .child(text.clone())
-                .into_any_element(),
-            omni_core::markdown::Run::Italic(text) => div()
-                .italic()
-                .text_color(foreground)
-                .child(text.clone())
-                .into_any_element(),
-            omni_core::markdown::Run::Strikethrough(text) => div()
-                .line_through()
-                .text_color(cx.theme().muted_foreground)
-                .child(text.clone())
-                .into_any_element(),
-            omni_core::markdown::Run::Code(text) => div()
-                .font_family("Menlo")
-                .px_1()
-                .rounded_sm()
-                .bg(cx.theme().secondary)
-                .text_color(cx.theme().accent)
-                .child(text.clone())
-                .into_any_element(),
-            omni_core::markdown::Run::Link { target, text } => {
-                // The parser kept only http(s) targets; activation opens an
-                // in-app browser tab through the shared open-url seam.
-                *ids += 1;
-                let id = *ids;
-                let target = target.clone();
-                let open = view.clone();
-                div()
-                    .id(("markdown-link", id))
-                    .underline()
-                    .text_color(cx.theme().link)
-                    .child(text.clone())
-                    .on_click(move |_, w, cx| {
-                        cx.stop_propagation();
-                        open(&target, w, cx);
-                    })
-                    .into_any_element()
+            omni_core::markdown::Run::Span { text, style } => {
+                let mut el = div().child(text.clone());
+                if style.bold {
+                    el = el.font_weight(FontWeight::BOLD);
+                }
+                if style.italic {
+                    el = el.italic();
+                }
+                if style.strikethrough {
+                    el = el.line_through().text_color(cx.theme().muted_foreground);
+                } else {
+                    el = el.text_color(foreground);
+                }
+                if style.code {
+                    el = el
+                        .font_family("Menlo")
+                        .px_1()
+                        .rounded_sm()
+                        .bg(cx.theme().secondary)
+                        .text_color(cx.theme().secondary_foreground);
+                }
+                if let Some(target) = &style.link {
+                    *ids += 1;
+                    let id = *ids;
+                    let target = target.clone();
+                    let open = view.clone();
+                    return el
+                        .id(("markdown-link", id))
+                        .underline()
+                        .text_color(cx.theme().link)
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            open(&target, w, cx);
+                        })
+                        .into_any_element();
+                }
+                el.into_any_element()
             }
         }
     }
@@ -257,7 +250,7 @@ impl MarkdownView {
                 .text_color(cx.theme().foreground)
                 .children(Self::render_runs(runs, ids, view, cx))
                 .into_any_element(),
-            omni_core::markdown::Block::CodeBlock { text } => div()
+            omni_core::markdown::Block::CodeBlock { text, .. } => div()
                 .font_family("Menlo")
                 .text_size(px(12.))
                 .p_3()
@@ -272,7 +265,7 @@ impl MarkdownView {
                 .into_any_element(),
             omni_core::markdown::Block::Quote { blocks } => div()
                 .border_l_2()
-                .border_color(cx.theme().accent)
+                .border_color(cx.theme().border)
                 .pl_3()
                 .ml_2()
                 .flex()
@@ -281,40 +274,51 @@ impl MarkdownView {
                 .text_color(cx.theme().muted_foreground)
                 .children(Self::render_blocks(blocks, depth, ids, view, cx))
                 .into_any_element(),
-            omni_core::markdown::Block::List { start, items } => {
-                let _ = depth;
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .pl_4()
-                    .children(items.iter().enumerate().map(|(index, item)| {
-                        let marker = match start {
-                            Some(first) => format!("{}.", first + index as u64),
-                            None => BULLETS[depth % BULLETS.len()].to_string(),
-                        };
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .text_size(px(13.))
-                            .text_color(cx.theme().foreground)
-                            .child(
-                                div()
-                                    .min_w(px(16.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(marker),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .children(Self::render_blocks(item, depth + 1, ids, view, cx)),
-                            )
-                    }))
-                    .into_any_element()
-            }
+            omni_core::markdown::Block::Rule => div()
+                .w_full()
+                .h(px(1.))
+                .my_2()
+                .bg(cx.theme().border)
+                .into_any_element(),
+            omni_core::markdown::Block::List { start, items } => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pl_4()
+                .children(items.iter().enumerate().map(|(index, item)| {
+                    let marker = match (item.task, start) {
+                        (Some(true), _) => "☑".to_string(),
+                        (Some(false), _) => "☐".to_string(),
+                        (None, Some(first)) => format!("{}.", first + index as u64),
+                        (None, None) => BULLETS[depth % BULLETS.len()].to_string(),
+                    };
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .text_size(px(13.))
+                        .text_color(cx.theme().foreground)
+                        .child(
+                            div()
+                                .min_w(px(16.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(marker),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(Self::render_blocks(
+                                    &item.blocks,
+                                    depth + 1,
+                                    ids,
+                                    view,
+                                    cx,
+                                )),
+                        )
+                }))
+                .into_any_element(),
             omni_core::markdown::Block::Table {
                 header,
                 align,
@@ -326,18 +330,21 @@ impl MarkdownView {
                         .copied()
                         .unwrap_or(omni_core::markdown::Align::Left)
                 };
-                let cell = |text: &str, i: usize, header_cell: bool| {
+                let mut cell = |runs: &[omni_core::markdown::Run], i: usize, header_cell: bool| {
                     let base = div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
                         .flex_1()
                         .min_w_0()
                         .px_2()
                         .text_size(px(12.))
                         .text_color(cx.theme().foreground)
-                        .child(text.to_string());
+                        .children(Self::render_runs(runs, ids, view, cx));
                     let base = match align_of(i) {
-                        omni_core::markdown::Align::Left => base.text_left(),
-                        omni_core::markdown::Align::Center => base.text_center(),
-                        omni_core::markdown::Align::Right => base.text_right(),
+                        omni_core::markdown::Align::Left => base.justify_start(),
+                        omni_core::markdown::Align::Center => base.justify_center(),
+                        omni_core::markdown::Align::Right => base.justify_end(),
                     };
                     if header_cell {
                         base.font_weight(FontWeight::SEMIBOLD)
@@ -360,14 +367,14 @@ impl MarkdownView {
                                 header
                                     .iter()
                                     .enumerate()
-                                    .map(|(i, text)| cell(text, i, true)),
+                                    .map(|(i, runs)| cell(runs, i, true)),
                             ),
                     )
                     .children(rows.iter().map(|row| {
                         div()
                             .flex()
                             .flex_row()
-                            .children(row.iter().enumerate().map(|(i, text)| cell(text, i, false)))
+                            .children(row.iter().enumerate().map(|(i, runs)| cell(runs, i, false)))
                     }))
                     .into_any_element()
             }
