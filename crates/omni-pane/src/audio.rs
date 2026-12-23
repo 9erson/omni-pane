@@ -13,7 +13,8 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::audio_edit::{
-    AudioBuffer, AudioSelection, Handle, MAX_EDIT_BYTES, PressKind, WavInfo,
+    AudioBuffer, AudioSelection, BufferAnalysis, CLIP_THRESHOLD, Handle, MAX_EDIT_BYTES,
+    MAX_EDIT_SAMPLES, PressKind, SPECTRUM_BANDS, WavInfo,
     convert::{self, Conversion, Stage, Target},
     selection::CLICK_SLOP_PX,
 };
@@ -498,28 +499,14 @@ fn open_track(
 struct Waveform {
     peaks: Vec<f32>,
     channels: Vec<Vec<f32>>,
-    spectrum: Vec<[f32; 24]>,
+    spectrum: Vec<[f32; SPECTRUM_BANDS]>,
     peak: f32,
     rms: f64,
     clipped: u64,
     coverage: f64,
 }
-
 // A short Hann-windowed spectrum sampled at each timeline bucket, low to high.
-fn spectrum(samples: &[f32]) -> [f32; 24] {
-    std::array::from_fn(|band| {
-        let mut re = 0.;
-        let mut im = 0.;
-        for (i, &v) in samples.iter().enumerate() {
-            let t = std::f32::consts::TAU * i as f32 / 64.;
-            let x = v * (0.5 - 0.5 * t.cos());
-            let (s, c) = (t * (band + 1) as f32).sin_cos();
-            re += x * c;
-            im += x * s;
-        }
-        ((re.hypot(im) / 16.).max(1e-4).log10() / 4. + 1.).clamp(0., 1.)
-    })
-}
+use omni_core::audio_edit::spectrum_bins as spectrum;
 
 fn decode_peaks(path: &Path, expected_gen: u64, active_gen: &AtomicU64) -> Option<Waveform> {
     let (mut track, params) = open_track(path, None).ok()?;
@@ -589,7 +576,7 @@ fn decode_peaks(path: &Path, expected_gen: u64, active_gen: &AtomicU64) -> Optio
                 }
                 wave.peaks[b] = wave.peaks[b].max(v);
                 wave.peak = wave.peak.max(v);
-                wave.clipped += u64::from(v >= 32767. / 32768.);
+                wave.clipped += u64::from(v >= CLIP_THRESHOLD);
                 energy += f64::from(v).powi(2);
                 n += 1;
             }
@@ -925,6 +912,12 @@ pub struct AudioView {
     editing: bool,
     edit_buffer: Option<omni_core::audio_edit::AudioBuffer>,
     edit_status: Option<String>,
+    /// Analysis of the last synced `edit_buffer` revision (#369).
+    edit_analysis: Option<Arc<BufferAnalysis>>,
+    /// `edit_buffer.revision()` the analysis and playback source reflect.
+    synced_revision: u64,
+    /// True once the active `Player` runs on `SamplesBuffer` from `edit_buffer`.
+    buffer_playback: bool,
 }
 
 /// In-progress timeline gesture: a grabbed handle, or a press that becomes a
@@ -988,6 +981,9 @@ impl AudioView {
             editing: false,
             edit_buffer: None,
             edit_status: None,
+            edit_analysis: None,
+            synced_revision: 0,
+            buffer_playback: false,
         };
         cx.on_release(|this, _| {
             this.bump_peaks_generation();
@@ -1045,12 +1041,10 @@ impl AudioView {
     }
 
     /// The timeline the shared selection and playhead map onto: the decoded
-    /// edit buffer's (possibly trimmed) timeline while editing, otherwise the
-    /// probed file duration.
+    /// edit buffer's (possibly trimmed) timeline whenever it is loaded (#369),
+    /// otherwise the probed file duration.
     fn timeline_ms(&self) -> u64 {
-        if self.editing
-            && let Some(buf) = self.edit_buffer.as_ref()
-        {
+        if let Some(buf) = self.edit_buffer.as_ref() {
             return buf.duration_ms();
         }
         self.duration_ms()
@@ -1117,7 +1111,13 @@ impl AudioView {
             if self.meta.artwork {
                 rows.push(("Cover".into(), "Embedded · export as PNG".into()));
             }
-            if let Some(wave) = &self.peaks {
+            if let Some(analysis) = &self.edit_analysis {
+                // Meters follow the edited buffer (#369), not the file probe.
+                rows.push(("Waveform".into(), "Complete · edited buffer".into()));
+                rows.push(("Peak".into(), dbfs(analysis.peak as f64)));
+                rows.push(("RMS".into(), dbfs(analysis.rms)));
+                rows.push(("Full-scale samples".into(), analysis.clipped.to_string()));
+            } else if let Some(wave) = &self.peaks {
                 rows.push(("Waveform".into(), coverage_label(wave.coverage)));
                 rows.push(("Peak".into(), dbfs(wave.peak as f64)));
                 rows.push(("RMS".into(), dbfs(wave.rms)));
@@ -1155,7 +1155,14 @@ impl AudioView {
         rows
     }
 
+    /// Duration the transport and seek clamps use: the edited buffer's
+    /// timeline while it drives playback (#369), otherwise the probed file.
     fn duration_ms(&self) -> u64 {
+        if self.buffer_playback
+            && let Some(buf) = self.edit_buffer.as_ref()
+        {
+            return buf.duration_ms();
+        }
         self.meta.duration_ms
     }
 
@@ -1535,13 +1542,103 @@ impl AudioView {
         match result {
             Ok((buf, revision)) => {
                 self.edit_baseline = Some(revision);
-                self.edit_peaks = buf.peaks(96);
                 self.edit_buffer = Some(buf);
                 self.editing = true;
                 self.edit_status = None;
+                self.sync_edit(cx);
             }
             Err(e) => {
                 self.edit_status = Some(format!("Cannot edit in place · {e}. Try Edit a WAV Copy."))
+            }
+        }
+        cx.notify();
+    }
+
+    /// Recomputes analysis and swaps playback onto fresh samples whenever the
+    /// edit buffer's revision advanced (edit, undo, redo or reload) (#369).
+    fn sync_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(buf) = self.edit_buffer.as_ref() else {
+            return;
+        };
+        let revision = buf.revision();
+        if revision == self.synced_revision {
+            return;
+        }
+        self.synced_revision = revision;
+        // Cheap synchronous lane so the edit waveform never lags a keystroke;
+        // the full multi-channel analysis below lands a moment later.
+        self.edit_peaks = buf.peaks(96);
+        let snapshot = buf.snapshot();
+        let fresh = revision;
+        let speed = self.speed;
+        let volume = self.volume;
+        let rebuild = self.buffer_playback;
+        let autoplay = self.playing;
+        let resume = self.position_ms.min(snapshot.duration_ms());
+        let work = cx.background_executor().spawn(async move {
+            let analysis = snapshot.analyze(WAVEFORM_BUCKETS);
+            let player = if rebuild {
+                let (rate, channels, samples) = snapshot.into_playback();
+                build_buffer_player(samples, rate, channels, speed, volume).ok()
+            } else {
+                None
+            };
+            (analysis, player)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (analysis, player) = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this
+                    .edit_buffer
+                    .as_ref()
+                    .is_some_and(|b| b.revision() == fresh)
+                {
+                    this.edit_analysis = Some(Arc::new(analysis));
+                }
+                if let Some((player, source)) = player {
+                    this.attach_buffer_player(player, source, resume, autoplay, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Switches live playback onto `SamplesBuffer` from `edit_buffer`
+    /// (preserving position, speed, volume and the playing state) (#369).
+    fn adopt_buffer_playback(&mut self, cx: &mut Context<Self>) {
+        let Some(buf) = self.edit_buffer.as_ref() else {
+            return;
+        };
+        if buf.frame_count() == 0 {
+            return;
+        }
+        self.buffer_playback = true;
+        self.sync_edit(cx);
+    }
+
+    /// Attaches a freshly built buffer player to the shared output stream and
+    /// seeks it to `resume_ms` (in file space) once the audio thread polls it.
+    fn attach_buffer_player(
+        &mut self,
+        player: Arc<Player>,
+        source: rodio::queue::SourcesQueueOutput,
+        resume_ms: u64,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match ensure_output() {
+            Ok(mixer) => {
+                mixer.add(source);
+                let _ = player.try_seek(file_to_progress_ms(resume_ms, self.speed));
+                if autoplay {
+                    player.play();
+                }
+                self.player = Some(player);
+            }
+            Err(reason) => {
+                self.error = Some(reason);
+                self.playing = false;
             }
         }
         cx.notify();
@@ -1703,8 +1800,10 @@ impl AudioView {
                                 if done && matches!(action, Trim) {
                                     this.selection.select_all(buf.duration_ms());
                                 }
+                                // #369: every revision bump recomputes the
+                                // waveform, spectrogram and meters.
                                 if done && !matches!(action, Copy | SelectAll) {
-                                    this.edit_peaks = buf.peaks(96);
+                                    this.sync_edit(cx);
                                 }
                                 this.edit_status = Some(if done {
                                     label.to_owned()
@@ -1842,8 +1941,9 @@ impl AudioView {
         cx.notify();
     }
 
-    /// Re-opens a decoder and appends it to the same `Player`, starting paused
-    /// unless `autoplay` (a fresh source never auto-plays into the mixer).
+    /// Re-opens a decoder (or rebuilds the buffer source, #369) and appends it
+    /// to the same `Player`, starting paused unless `autoplay` (a fresh source
+    /// never auto-plays into the mixer).
     fn rearm(
         &mut self,
         target_ms: u64,
@@ -1854,6 +1954,36 @@ impl AudioView {
         let Some(player) = self.player.clone() else {
             return;
         };
+        if self.buffer_playback && self.edit_buffer.is_some() {
+            // Rebuild the SamplesBuffer source at the target position instead
+            // of reopening a file decoder over stale samples.
+            let target = clamp_audio_position(target_ms, self.duration_ms());
+            self.position_ms = target;
+            let snapshot = self.edit_buffer.as_ref().expect("checked above").snapshot();
+            let speed = self.speed;
+            let volume = self.volume;
+            let resume = target.min(snapshot.duration_ms());
+            let work = cx.background_executor().spawn(async move {
+                let (rate, channels, samples) = snapshot.into_playback();
+                build_buffer_player(samples, rate, channels, speed, volume)
+            });
+            cx.spawn_in(window, async move |weak, cx| {
+                let outcome = work.await;
+                let _ = weak.update_in(cx, |this, _, cx| match outcome {
+                    Ok((player, source)) => {
+                        this.attach_buffer_player(player, source, resume, autoplay, cx)
+                    }
+                    Err(reason) => {
+                        this.error = Some(reason);
+                        this.playing = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         let path = self.play_path.clone();
         let stage = self.stage.clone();
         let generation = self.shell.watch.generation();
@@ -1975,6 +2105,9 @@ impl AudioView {
             self.edit_baseline = None;
             self.editing = false;
             self.edit_peaks.clear();
+            self.edit_analysis = None;
+            self.synced_revision = 0;
+            self.buffer_playback = false;
         }
         self.stream = 0;
         self.solo = None;
@@ -1995,6 +2128,7 @@ impl AudioView {
         let expected = self.bump_peaks_generation();
         let active = self.active_peaks_gen.clone();
         let path = self.path.clone();
+        let observed = self.shell.watch.observed();
         let (stream, solo, speed, volume, resume) = (
             self.stream,
             self.solo,
@@ -2009,7 +2143,7 @@ impl AudioView {
         });
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
-            let _ = weak.update_in(cx, |this, _, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
                 }
@@ -2024,6 +2158,40 @@ impl AudioView {
                     Ok(player) => this.player = Some(player),
                     Err(reason) => this.error = Some(reason),
                 }
+                // #369: whenever an edit buffer is loaded, playback and exports
+                // are driven from it in both modes.
+                if this.edit_buffer.is_some() {
+                    this.adopt_buffer_playback(cx);
+                }
+                // Load (or reload) the edit buffer for every decodable source.
+                let edit_path = this.path.clone();
+                let edit_generation = this.shell.watch.generation();
+                let edit_work = cx
+                    .background_executor()
+                    .spawn(async move { load_edit_source(&edit_path, observed, &|| false) });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let load = edit_work.await;
+                    let _ = weak.update_in(cx, |this, _, cx| {
+                        if !this.shell.watch.fresh(edit_generation) {
+                            return;
+                        }
+                        match load {
+                            Ok(EditLoad::InPlace(buf, baseline)) => {
+                                this.edit_baseline = Some(baseline);
+                                this.edit_buffer = Some(buf);
+                                this.adopt_buffer_playback(cx);
+                            }
+                            Ok(EditLoad::Memory(buf)) => {
+                                this.edit_baseline = None;
+                                this.edit_buffer = Some(buf);
+                                this.adopt_buffer_playback(cx);
+                            }
+                            Ok(EditLoad::TooBig) | Err(_) => (),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
                 let active = this.active_peaks_gen.clone();
                 let path = this.play_path.clone();
                 let stage = this.stage.clone();
@@ -2117,9 +2285,20 @@ impl AudioView {
             .copied()
             .chain(self.meta.markers.iter().map(|v| v.0))
             .collect();
-        // Edit mode renders its decoded-buffer peaks; Play mode renders the
+        // Edit mode renders the edited buffer's multi-channel analysis
+        // (falling back to the synchronous peak lane); Play mode renders the
         // multi-channel waveform or spectrogram probe. Same timeline either way.
-        let edit_lanes: Option<Vec<Vec<f32>>> = self.editing.then(|| vec![self.edit_peaks.clone()]);
+        let edit_lanes: Option<Arc<BufferAnalysis>> = if self.editing {
+            Some(self.edit_analysis.clone().unwrap_or_else(|| {
+                Arc::new(BufferAnalysis {
+                    peaks: self.edit_peaks.clone(),
+                    channels: vec![self.edit_peaks.clone()],
+                    ..Default::default()
+                })
+            }))
+        } else {
+            None
+        };
         let wave = self.peaks.clone();
         let bounds = self.edit_bounds.clone();
         let chart = canvas(
@@ -2143,25 +2322,40 @@ impl AudioView {
                     paint(x0, 0., (x1 - x0).max(1.), height, accent.opacity(0.18));
                 }
                 let covered = match (&edit_lanes, &wave) {
-                    (Some(lanes), _) => {
-                        let rows = lanes.len().max(1) as f32;
-                        for (row, lane) in lanes.iter().enumerate() {
-                            if lane.is_empty() {
-                                continue;
+                    (Some(analysis), _) => {
+                        if spectrum {
+                            // Edited-buffer spectrogram, full width (#369).
+                            let cols = analysis.spectrum.len().max(1);
+                            let w = width / cols as f32;
+                            let h = height / SPECTRUM_BANDS as f32;
+                            for (i, bins) in analysis.spectrum.iter().enumerate() {
+                                for (j, &v) in bins.iter().rev().enumerate() {
+                                    if v > 0.04 {
+                                        paint(i as f32 * w, j as f32 * h, w, h, accent.opacity(v));
+                                    }
+                                }
                             }
-                            let h = height / rows;
-                            let count = lane.len();
-                            let pitch = width / count as f32;
-                            for (i, &v) in lane.iter().enumerate() {
-                                let x = i as f32 * pitch;
-                                let bar = (v * h * 0.9).max(1.);
-                                paint(
-                                    x,
-                                    (row as f32 + 0.5) * h - bar / 2.,
-                                    (pitch - 1.).max(1.),
-                                    bar,
-                                    muted,
-                                );
+                        } else {
+                            // One waveform lane per channel, up to 8 (#369).
+                            let rows = analysis.channels.len().max(1) as f32;
+                            for (row, lane) in analysis.channels.iter().enumerate() {
+                                if lane.is_empty() {
+                                    continue;
+                                }
+                                let h = height / rows;
+                                let count = lane.len();
+                                let pitch = width / count as f32;
+                                for (i, &v) in lane.iter().enumerate() {
+                                    let x = i as f32 * pitch;
+                                    let bar = (v * h * 0.9).max(1.);
+                                    paint(
+                                        x,
+                                        (row as f32 + 0.5) * h - bar / 2.,
+                                        (pitch - 1.).max(1.),
+                                        bar,
+                                        if x <= position * width { accent } else { muted },
+                                    );
+                                }
                             }
                         }
                         width
@@ -2869,6 +3063,136 @@ fn load_edit(path: &Path, expected: Option<Stamp>) -> anyhow::Result<(AudioBuffe
     Ok((buf, (stamp, fingerprint(&bytes))))
 }
 
+/// Result of loading a source into the edit buffer (#369). In-place WAV loads
+/// keep their save baseline; every other decodable format becomes a memory
+/// copy; files past `MAX_EDIT_SAMPLES` stay stream-only so playback is never
+/// blocked by an unbounded decode.
+enum EditLoad {
+    InPlace(AudioBuffer, (Stamp, u64)),
+    Memory(AudioBuffer),
+    TooBig,
+}
+
+/// Loads the edit buffer for any supported audio source: writable PCM/float
+/// WAVs in place, MP3/FLAC/OGG Vorbis/M4A-AAC via symphonia, and Opus, AIFF or
+/// CAF via an FFmpeg-decoded WAV copy when FFmpeg is installed.
+fn load_edit_source(
+    path: &Path,
+    expected: Option<Stamp>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<EditLoad, String> {
+    if editable_info(path).is_ok() {
+        return load_edit(path, expected)
+            .map(|(buf, baseline)| EditLoad::InPlace(buf, baseline))
+            .map_err(|e| e.to_string());
+    }
+    match decode_compressed(path, cancelled) {
+        Ok(Some(buf)) => return Ok(EditLoad::Memory(buf)),
+        Ok(None) => return Ok(EditLoad::TooBig),
+        Err(reason) if cancelled() => return Err(reason.to_string()),
+        Err(_) => (),
+    }
+    // symphonia cannot decode this container or codec (Opus, AIFF, CAF, ALAC):
+    // fall back to a bounded 16-bit WAV decode through the local FFmpeg.
+    let stage = Stage::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let job = Conversion {
+        target: Target::EditWav,
+        stream: 0,
+        solo: None,
+        range_ms: None,
+        tags: None,
+    };
+    let staged = job
+        .execute(path, &stage, cancelled)
+        .map_err(|e| format!("Decoder unavailable · {e}"))?;
+    let bytes = fs::read(&staged).map_err(|e| e.to_string())?;
+    drop(stage);
+    AudioBuffer::decode_wav_pcm16(&bytes)
+        .map(EditLoad::Memory)
+        .map_err(|e| e.to_string())
+}
+
+/// Decodes a symphonia-supported compressed file into `f32` samples, capped at
+/// `MAX_EDIT_SAMPLES`. `Ok(None)` means the file exceeds the edit capacity and
+/// should keep playing from its streaming decoder instead.
+fn decode_compressed(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> anyhow::Result<Option<AudioBuffer>> {
+    use symphonia::core::audio::SampleBuffer;
+    let (mut track, params) = open_track(path, None).map_err(anyhow::Error::msg)?;
+    let id = track
+        .default_track()
+        .map(|t| t.id)
+        .ok_or_else(|| anyhow::anyhow!("No audio streams found in file"))?;
+    let rate = params
+        .sample_rate
+        .filter(|r| *r > 0)
+        .ok_or_else(|| anyhow::anyhow!("Unknown sample rate"))?;
+    let mut decoder = get_codecs().make(&params, &Default::default())?;
+    let mut samples: Vec<f32> = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut spec = None;
+    loop {
+        anyhow::ensure!(!cancelled(), "Edit decode cancelled");
+        let Ok(packet) = track.next_packet() else {
+            break;
+        };
+        if packet.track_id() != id {
+            continue;
+        }
+        let Ok(decoded) = decoder.decode(&packet) else {
+            break;
+        };
+        let decoded_spec = *decoded.spec();
+        let channels = decoded_spec.channels.count();
+        anyhow::ensure!(channels > 0, "No decoded channels");
+        if let Some(spec) = spec {
+            anyhow::ensure!(spec == decoded_spec, "Changing stream layout");
+        } else {
+            spec = Some(decoded_spec);
+        }
+        let len = decoded.frames().max(1);
+        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::new(len as u64, decoded_spec));
+        if buf.capacity() < len * channels {
+            *buf = SampleBuffer::new(len as u64, decoded_spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+        anyhow::ensure!(
+            samples.len() + len as usize * channels <= MAX_EDIT_SAMPLES,
+            "Audio exceeds the edit sample capacity"
+        );
+        samples.extend_from_slice(buf.samples());
+    }
+    anyhow::ensure!(!samples.is_empty(), "No decoded samples");
+    let channels = u16::try_from(spec.unwrap().channels.count())?;
+    Ok(Some(AudioBuffer::from_decoded(rate, channels, samples)))
+}
+
+/// Builds a paused `Player` whose source is the edited buffer's samples
+/// (#369). Speed and volume apply immediately; the caller seeks *after*
+/// attaching the output, because `Player::try_seek` blocks on feedback from
+/// the audio thread, which only polls sources that reached a mixer.
+fn build_buffer_player(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    channels: u16,
+    speed: f32,
+    volume: f32,
+) -> Result<(Arc<Player>, rodio::queue::SourcesQueueOutput), String> {
+    use rodio::buffer::SamplesBuffer;
+    use std::num::{NonZeroU16, NonZeroU32};
+    let channels = NonZeroU16::new(channels.max(1)).ok_or("No audio channels".to_owned())?;
+    let rate = NonZeroU32::new(sample_rate.max(1)).ok_or("Invalid sample rate".to_owned())?;
+    let source = SamplesBuffer::new(channels, rate, samples);
+    let (player, output) = Player::new();
+    player.pause();
+    player.append(source);
+    player.set_speed(clamp_audio_speed(speed));
+    player.set_volume(volume);
+    Ok((Arc::new(player), output))
+}
+
 /// Unique temp path beside `path` for an atomic save: pid plus an invocation
 /// counter, mirroring `omni_core::store::save_text`, so overlapping saves
 /// never share (and truncate) one deterministic temp file.
@@ -3263,6 +3587,105 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    #[test]
+    fn load_edit_source_keeps_wavs_in_place_and_decodes_readonly_files_to_memory() {
+        let dir = Stage::new(&std::env::temp_dir()).unwrap();
+        let wav = dir.write("in-place.wav", &rising_sine_wav_bytes()).unwrap();
+        // A writable PCM WAV keeps its in-place save baseline.
+        match load_edit_source(&wav, None, &|| false).unwrap() {
+            EditLoad::InPlace(buf, baseline) => {
+                assert!(!buf.is_dirty());
+                assert_eq!(buf.revision(), 1);
+                assert_eq!(baseline.0.len, wav.metadata().unwrap().len());
+            }
+            other => panic!("expected in-place load"),
+        }
+        // A read-only file of identical PCM content decodes into a memory
+        // copy instead of refusing to edit (#369).
+        let readonly = dir.write("readonly.wav", &rising_sine_wav_bytes()).unwrap();
+        let mut permissions = fs::metadata(&readonly).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&readonly, permissions).unwrap();
+        match load_edit_source(&readonly, None, &|| false).unwrap() {
+            EditLoad::Memory(mut buf) => {
+                assert_eq!(buf.revision(), 1);
+                assert_eq!(buf.frame_count(), 44100);
+                assert!(!buf.fixed_timeline(), "decoded copies get a free timeline");
+                // Every edit operation works on the decoded copy.
+                assert!(buf.normalize(0, buf.frame_count()));
+                assert!(buf.cut(0, 100));
+                assert!(buf.undo());
+                assert!(buf.redo());
+            }
+            other => panic!("expected memory load"),
+        }
+        // Cancellation aborts the decode without inventing a buffer.
+        assert!(load_edit_source(&readonly, None, &|| true).is_err());
+        drop(dir);
+    }
+
+    #[test]
+    fn rodio_player_plays_from_edit_buffer_samples_when_device_present() {
+        let samples: Vec<f32> = (0..44100)
+            .map(|i| {
+                let t = i as f32 / 44100.;
+                0.9 * (t / 1.).max(0.05) * (2. * std::f32::consts::PI * 440. * t).sin()
+            })
+            .collect();
+        let Ok(mixer) = ensure_output() else {
+            // No audio device in this environment; the live checklist covers playback.
+            return;
+        };
+        let (player, source) =
+            build_buffer_player(samples, 44100, 1, 1.0, 0.0).expect("buffer player builds");
+        mixer.add(source);
+        assert!(player.is_paused(), "built players start paused");
+        assert_eq!(player.get_pos(), Duration::from_millis(0));
+
+        player.play();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!player.empty());
+        assert!(player.get_pos() >= Duration::from_millis(100));
+
+        // Seeking lands exactly, since SamplesBuffer seeks by sample index.
+        player.pause();
+        std::thread::sleep(Duration::from_millis(50));
+        player
+            .try_seek(Duration::from_millis(200))
+            .expect("buffer seeks");
+        assert_eq!(player.get_pos(), Duration::from_millis(200));
+
+        // Speed stays in progress space: at 2×, a 200ms file target reads back 100ms.
+        player.set_speed(2.0);
+        player
+            .try_seek(file_to_progress_ms(200, 2.0))
+            .expect("buffer seeks at 2x");
+        assert_eq!(player.get_pos(), Duration::from_millis(100));
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg to encode an AIFF fixture"]
+    fn load_edit_source_decodes_aiff_through_the_ffmpeg_fallback() {
+        let dir = Stage::new(&std::env::temp_dir()).unwrap();
+        let wav = dir.write("tone.wav", &rising_sine_wav_bytes()).unwrap();
+        let aiff = dir.write("tone.aiff", &[]).unwrap();
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&wav)
+            .arg(&aiff)
+            .status()
+            .expect("ffmpeg present");
+        assert!(status.success());
+        match load_edit_source(&aiff, None, &|| false).unwrap() {
+            EditLoad::Memory(mut buf) => {
+                assert_eq!(buf.frame_count(), 44100);
+                assert!(buf.normalize(0, buf.frame_count()));
+            }
+            other => panic!("expected memory load"),
+        }
+        drop(dir);
+    }
+
     fn probe_reports_clean_errors_for_missing_and_empty_files() {
         let dir = std::env::temp_dir().join(format!("omni-audio-probe-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();

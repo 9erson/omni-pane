@@ -20,6 +20,48 @@ pub const MAX_EDIT_SAMPLES: usize = 32 * 1024 * 1024;
 /// Undo/redo entries are full sample snapshots; evict the oldest past this bound.
 pub const MAX_HISTORY: usize = 64;
 
+/// Spectrogram bands per timeline bucket (low to high).
+pub const SPECTRUM_BANDS: usize = 24;
+/// Samples of the Hann window feeding each spectrogram bucket.
+const SPECTRUM_WINDOW: usize = 64;
+/// Full-scale sample magnitude that counts as clipped.
+pub const CLIP_THRESHOLD: f32 = 32767. / 32768.;
+
+/// Pure analysis snapshot of one `AudioBuffer` revision, GPUI-free so both the
+/// waveform/spectrogram canvas and the technical meters read the same values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BufferAnalysis {
+    /// Merged peak buckets normalized to the buffer's own peak (`0..=1`).
+    pub peaks: Vec<f32>,
+    /// Per-channel peak lanes (up to 8), normalized like `peaks`.
+    pub channels: Vec<Vec<f32>>,
+    /// One Hann-windowed spectrum per bucket, low to high, `0..=1`.
+    pub spectrum: Vec<[f32; SPECTRUM_BANDS]>,
+    /// Raw absolute peak amplitude (`0..=1`), for the dBFS meter.
+    pub peak: f32,
+    /// Root-mean-square of all samples.
+    pub rms: f64,
+    /// Samples at or above full scale.
+    pub clipped: u64,
+}
+
+/// A short Hann-windowed spectrum sampled over `window` (up to 64 channel-0
+/// samples), low to high. Kept identical to the streaming waveform's math.
+pub fn spectrum_bins(window: &[f32]) -> [f32; SPECTRUM_BANDS] {
+    std::array::from_fn(|band| {
+        let mut re = 0.;
+        let mut im = 0.;
+        for (i, &v) in window.iter().enumerate() {
+            let t = std::f32::consts::TAU * i as f32 / SPECTRUM_WINDOW as f32;
+            let x = v * (0.5 - 0.5 * t.cos());
+            let (s, c) = (t * (band + 1) as f32).sin_cos();
+            re += x * c;
+            im += x * s;
+        }
+        ((re.hypot(im) / 16.).max(1e-4).log10() / 4. + 1.).clamp(0., 1.)
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Original {
     prefix: Vec<u8>,
@@ -183,6 +225,15 @@ impl AudioBuffer {
             redo_stack: Vec::new(),
             dirty_steps: Some(0),
         }
+    }
+
+    /// Wraps freshly decoded (compressed or converted) samples as an editable
+    /// buffer: no original WAV chunks, a free timeline, and revision 1 so the
+    /// first load already reads as a reload to revision watchers.
+    pub fn from_decoded(sample_rate: u32, channels: u16, samples: Vec<f32>) -> Self {
+        let mut buffer = Self::new(sample_rate, channels, samples);
+        buffer.revision = 1;
+        buffer
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -395,6 +446,65 @@ impl AudioBuffer {
         self.original.as_ref().is_some_and(|o| o.fixed_timeline)
     }
 
+    /// Full analysis of the current samples: normalized multi-channel waveform
+    /// peaks (up to 8 lanes), a per-bucket Hann spectrum, RMS, raw peak and
+    /// clipping counts. Recompute whenever `revision` advances so visuals and
+    /// meters always match the edited buffer.
+    pub fn analyze(&self, buckets: usize) -> BufferAnalysis {
+        let mut analysis = BufferAnalysis::default();
+        let frames = self.frame_count();
+        if buckets == 0 || frames == 0 {
+            return analysis;
+        }
+        let count = buckets.min(frames);
+        let ch = usize::from(self.channels).max(1);
+        let lanes = ch.min(8);
+        analysis.channels = vec![vec![0.; count]; lanes];
+        analysis.peaks = vec![0.; count];
+        analysis.spectrum = vec![[0.; SPECTRUM_BANDS]; count];
+        let mut window: Vec<f32> = Vec::with_capacity(SPECTRUM_WINDOW);
+        let mut previous = 0usize;
+        let mut energy = 0f64;
+        let mut n = 0u64;
+        for frame in 0..frames {
+            let b = frame * count / frames;
+            if b != previous {
+                analysis.spectrum[previous] = spectrum_bins(&window);
+                window.clear();
+                previous = b;
+            }
+            let base = frame * ch;
+            for (i, &sample) in self.samples[base..base + ch].iter().enumerate() {
+                if !sample.is_finite() {
+                    continue;
+                }
+                let v = sample.abs();
+                if i == 0 && window.len() < SPECTRUM_WINDOW {
+                    window.push(sample);
+                }
+                if let Some(lane) = analysis.channels.get_mut(i) {
+                    lane[b] = lane[b].max(v);
+                }
+                analysis.peaks[b] = analysis.peaks[b].max(v);
+                analysis.peak = analysis.peak.max(v);
+                analysis.clipped += u64::from(v >= 32767. / 32768.);
+                energy += f64::from(v).powi(2);
+                n += 1;
+            }
+        }
+        analysis.spectrum[previous] = spectrum_bins(&window);
+        analysis.rms = (energy / n.max(1) as f64).sqrt();
+        // Normalize display lanes by the raw peak, matching the streaming
+        // waveform, so quiet files still draw visible bars.
+        let normalize = analysis.peak.max(1e-6);
+        for lane in std::iter::once(&mut analysis.peaks).chain(analysis.channels.iter_mut()) {
+            for value in lane.iter_mut() {
+                *value = (*value / normalize).clamp(0.0, 1.0);
+            }
+        }
+        analysis
+    }
+
     /// Snapshot only the current revision, never the clipboard or history.
     pub fn snapshot(&self) -> Self {
         let mut copy = Self::new(self.sample_rate, self.channels, self.samples.clone());
@@ -409,6 +519,12 @@ impl AudioBuffer {
     pub fn clip(&self, start: usize, end: usize) -> Option<Self> {
         let (a, b) = self.clamp_range(start, end);
         (a < b).then(|| Self::new(self.sample_rate, self.channels, self.samples[a..b].to_vec()))
+    }
+
+    /// Consumes a buffer into its playback parts so a `SamplesBuffer` source
+    /// can be built without another sample copy.
+    pub fn into_playback(self) -> (u32, u16, Vec<f32>) {
+        (self.sample_rate, self.channels, self.samples)
     }
 
     pub fn fade(&mut self, start: usize, end: usize, fade_in: bool) -> bool {
@@ -818,6 +934,86 @@ mod tests {
         // Snapshot carries the revision; a clip starts a fresh timeline.
         assert_eq!(buf.snapshot().revision(), buf.revision());
         assert_eq!(buf.clip(0, 1).unwrap().revision(), 0);
+    }
+
+    #[test]
+    fn from_decoded_starts_a_free_editable_timeline_at_revision_one() {
+        let mut buf = AudioBuffer::from_decoded(44100, 2, vec![0.1; 8]);
+        assert_eq!(buf.revision(), 1, "decode counts as a reload");
+        assert!(!buf.fixed_timeline());
+        assert_eq!((buf.encoding(), buf.bits()), (1, 16));
+        assert!(!buf.is_dirty());
+        // Length-changing edits work: no original WAV chunks pin the timeline.
+        assert!(buf.cut(0, 2));
+        assert!(buf.paste(0));
+        assert!(buf.trim(0, 2));
+        assert_eq!(buf.frame_count(), 2);
+    }
+
+    #[test]
+    fn analyze_tracks_peaks_spectrum_rms_and_clipping_per_channel() {
+        let samples: Vec<f32> = (0..8)
+            .flat_map(|frame| {
+                [
+                    (frame as f32 + 1.) / 8., // channel 0 rising to 1.0
+                    0.25,                     // channel 1 constant
+                    -1.0,                     // channel 2 clipped
+                    0.0,                      // channel 3 silent
+                ]
+            })
+            .collect();
+        let buf = AudioBuffer::from_decoded(8000, 4, samples);
+        let analysis = buf.analyze(4);
+        assert_eq!(analysis.channels.len(), 4, "one lane per channel");
+        assert_eq!(analysis.channels[0].len(), 4);
+        assert!(
+            (analysis.channels[0][3] - 1.).abs() < 1e-4,
+            "lane 0 loudest in the last bucket"
+        );
+        assert!((analysis.channels[2][0] - 1.).abs() < 1e-4);
+        assert!(analysis.channels[3].iter().all(|&v| v == 0.));
+        assert_eq!(
+            analysis.clipped, 9,
+            "ch 2 clips every frame plus ch 0's final full-scale sample"
+        );
+        assert!((analysis.peak - 1.).abs() < 1e-6);
+        assert!(analysis.rms > 0. && analysis.rms < 1.);
+        assert_eq!(analysis.spectrum.len(), 4);
+        assert_eq!(analysis.peaks.len(), 4);
+        // Every lane and the merged peaks normalize to the buffer's own peak.
+        let max: f32 = analysis.peaks.iter().copied().fold(0., f32::max);
+        assert!((max - 1.).abs() < 1e-4);
+        // A pure tone concentrates energy in matching low bands.
+        let tone: Vec<f32> = (0..64)
+            .map(|i| (std::f32::consts::TAU * i as f32 * 4. / 64.).sin())
+            .collect();
+        let bands = AudioBuffer::from_decoded(8000, 1, tone).analyze(1).spectrum[0];
+        assert!(bands[3] > bands[1] && bands[3] > bands[6]);
+        // Degenerate inputs stay quiet.
+        assert_eq!(
+            AudioBuffer::new(8000, 1, vec![]).analyze(10),
+            BufferAnalysis::default()
+        );
+        assert_eq!(
+            AudioBuffer::new(8000, 1, vec![0.5]).analyze(0).peaks.len(),
+            0
+        );
+    }
+
+    #[test]
+    fn analyze_reflects_edits_as_revision_advances() {
+        let mut buf = AudioBuffer::from_decoded(8000, 1, vec![0.1; 4]);
+        let before = buf.analyze(2);
+        assert!(
+            (before.peak - 0.1).abs() < 1e-4,
+            "raw peak reads the buffer"
+        );
+        buf.normalize(0, 4);
+        assert_eq!(buf.revision(), 2);
+        let after = buf.analyze(2);
+        assert!((after.peak - 0.99).abs() < 1e-3, "normalize shows up");
+        assert!(buf.undo());
+        assert_eq!(buf.analyze(2), before, "undo restores the analysis input");
     }
 
     #[test]
