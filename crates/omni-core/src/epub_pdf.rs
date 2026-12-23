@@ -180,6 +180,39 @@ pub struct EpubPdfExport {
     pub replacements: usize,
 }
 
+/// Human-readable completion summary for a finished export (#384): the
+/// page count always, plus skipped-chapter, replacement-character and
+/// page-cap truncation notices when they apply.
+pub fn export_summary(export: &EpubPdfExport) -> String {
+    let mut out = format!(
+        "Exported {} page{}",
+        export.page_count,
+        if export.page_count == 1 { "" } else { "s" }
+    );
+    if export.chapters_skipped > 0 {
+        out.push_str(&format!(
+            " · {} chapter{} skipped",
+            export.chapters_skipped,
+            if export.chapters_skipped == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
+    }
+    if export.replacements > 0 {
+        out.push_str(&format!(
+            " · {} character{} replaced",
+            export.replacements,
+            if export.replacements == 1 { "" } else { "s" }
+        ));
+    }
+    if export.truncated {
+        out.push_str(" · stopped at the 1,000-page cap");
+    }
+    out
+}
+
 /// Encodes one Unicode scalar as a WinAnsi (cp1252) byte, or `None` when
 /// the scalar has no WinAnsi mapping (callers replace it and count).
 pub fn winansi_encode(ch: char) -> Option<u8> {
@@ -624,6 +657,29 @@ mod tests {
         let out = export_epub_pdf(&[EpubChapter::new("", &text)]).unwrap();
         assert!(out.truncated);
         assert_eq!(out.page_count, MAX_PDF_PAGES);
+    }
+
+    #[test]
+    fn summary_surfaces_pages_skipped_replacements_and_truncation() {
+        let clean = export_epub_pdf(&[EpubChapter::new("One", "body")]).unwrap();
+        assert_eq!(export_summary(&clean), "Exported 1 page");
+
+        let messy = export_epub_pdf(&[
+            EpubChapter::new("One", "readable"),
+            EpubChapter::new("Two", "  "),
+            EpubChapter::new("Three", "caf\u{e9} \u{1f600}"),
+        ])
+        .unwrap();
+        assert_eq!(
+            export_summary(&messy),
+            "Exported 1 page · 1 chapter skipped · 1 character replaced"
+        );
+
+        let text: String = (0..MAX_PDF_PAGES * LINES_PER_PAGE + 5)
+            .map(|i| format!("line {i}\n"))
+            .collect();
+        let capped = export_epub_pdf(&[EpubChapter::new("", &text)]).unwrap();
+        assert!(export_summary(&capped).ends_with("stopped at the 1,000-page cap"));
     }
 
     #[test]

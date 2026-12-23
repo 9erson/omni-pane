@@ -25,6 +25,32 @@ pub fn epub_chapter_content(
     archive::epub_chapter_content(path, member, cancelled)
 }
 
+/// Export the whole EPUB book at `path` as a bounded PDF (#384). `order` is
+/// the reading surface's resolved chapter plan in reading order as
+/// `(title, member)` pairs; members that are missing or unextractable count
+/// as skipped chapters instead of failing the export. Refuses with a clear
+/// error — writing nothing — when no chapter is readable.
+pub fn export_book_pdf(
+    path: &Path,
+    order: &[(String, String)],
+    cancelled: &AtomicBool,
+) -> Result<crate::epub_pdf::EpubPdfExport> {
+    let chapters: Vec<crate::epub_pdf::EpubChapter> = order
+        .iter()
+        .map(|(title, member)| {
+            let text = epub_chapter_content(path, member, cancelled)
+                .ok()
+                .and_then(|content| match content {
+                    ChapterContent::Available { plain, .. } => Some(plain),
+                    ChapterContent::Unavailable => None,
+                })
+                .unwrap_or_default();
+            crate::epub_pdf::EpubChapter::new(title.clone(), text)
+        })
+        .collect();
+    crate::epub_pdf::export_epub_pdf(&chapters)
+}
+
 use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use memchr::{memchr_iter, memmem};

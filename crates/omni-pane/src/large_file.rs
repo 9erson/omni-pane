@@ -313,6 +313,13 @@ impl LargeFile {
         self.reader.as_ref()
     }
 
+    /// The whole-book PDF export plan (#384): the reading surface's
+    /// resolved `(title, member)` pairs in reading order, or `None` without
+    /// a reader or with zero chapters (which refuses the export).
+    pub(crate) fn epub_export_plan(&self) -> Option<Vec<(String, String)>> {
+        self.reader.as_ref().and_then(ReaderState::export_plan)
+    }
+
     /// Parse the book's package + navigation off the main thread and adopt
     /// the resolved chapter list. A book that no longer parses keeps the
     /// pager's own surface (reader stays `None`).
@@ -821,6 +828,16 @@ impl LargeFile {
             .child(button("Refresh", cx, |this, w, cx| {
                 this.load(this.request.clone(), w, cx)
             }));
+        // #384: Export PDF rides the same registry command as the keyboard,
+        // palette and context menu, so every entry point stays identical.
+        nav = nav.child(
+            button("Export PDF", cx, |this, w, cx| {
+                if let Some(run) = &this.workspace_run {
+                    run(crate::commands::Command::ExportEpubPdf, w, cx)
+                }
+            })
+            .disabled(!navigable),
+        );
         for (label, cmd) in [
             ("Open With…", crate::commands::Command::OpenWith),
             ("Show in Finder", crate::commands::Command::ShowInFinder),
@@ -895,7 +912,9 @@ impl LargeFile {
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
             matches!(
                 c,
-                crate::commands::Command::NextChapter | crate::commands::Command::PreviousChapter
+                crate::commands::Command::NextChapter
+                    | crate::commands::Command::PreviousChapter
+                    | crate::commands::Command::ExportEpubPdf
             )
         })
         .build();

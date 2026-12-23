@@ -963,6 +963,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::NextChapter,
         CommandScope::EpubReader,
     ),
+    spec(
+        "Export Book as PDF…",
+        Command::ExportEpubPdf,
+        CommandScope::EpubReader,
+    ),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
@@ -1235,6 +1240,9 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("pageup", Command::PreviousChapter, KEY_CTX_EPUB),
     ("right", Command::NextChapter, KEY_CTX_EPUB),
     ("pagedown", Command::NextChapter, KEY_CTX_EPUB),
+    // #384: Export Book as PDF under the reader's own key context so it
+    // never shadows editor shortcuts.
+    ("cmd-shift-e", Command::ExportEpubPdf, KEY_CTX_EPUB),
 ];
 
 pub(crate) fn requires_loaded_view(command: &Command) -> bool {
@@ -1288,6 +1296,7 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::GetInfo => Some(KEY_CTX_FILES),
         Command::BrowserNav(_) => Some(KEY_CTX_BROWSER),
         Command::NextChapter | Command::PreviousChapter => Some(KEY_CTX_EPUB),
+        Command::ExportEpubPdf => Some(KEY_CTX_EPUB),
         _ => None,
     }
 }

@@ -177,6 +177,11 @@ pub(super) enum Command {
     /// EPUB reading surface navigation (#383): next chapter of the active
     /// tab's reader, clamped at the end.
     NextChapter,
+    /// EPUB reading surface export (#384): write the whole book as a
+    /// bounded PDF to a user-chosen new path. Registered under
+    /// `EpubReader`; toolbar, keyboard, palette and the reader context menu
+    /// share it.
+    ExportEpubPdf,
     Viewer(crate::viewer_commands::ViewerCommand),
 }
 
@@ -205,6 +210,50 @@ impl Workspace {
             let _ = weak.update(cx, |this, cx| {
                 let message = match result {
                     Ok(path) => format!("Exported {}", path.display()),
+                    Err(e) => format!("Export failed — {e:#}"),
+                };
+                this.report_toast(message, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Export the active EPUB book as a bounded PDF (#384). Same
+    /// no-clobber flow as [`Self::export_snapshot`]: a user-chosen new
+    /// path, pagination plus serialization on the background executor, and
+    /// a completion toast carrying the page, skipped-chapter, replacement
+    /// and truncation counts. A book with zero readable chapters refuses
+    /// with a clear toast and writes no file.
+    fn export_epub_pdf(
+        &self,
+        directory: PathBuf,
+        suggested: &str,
+        path: PathBuf,
+        plan: Vec<(String, String)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = cx.prompt_for_new_path(&directory, Some(suggested));
+        cx.spawn_in(w, async move |weak, cx| {
+            let Ok(Ok(Some(dest))) = answer.await else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omni_core::pager::export_book_pdf(
+                        &path,
+                        &plan,
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                    .and_then(|export| {
+                        omni_core::export::write_copy(&dest, &export.bytes).map(|_| export)
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let message = match result {
+                    Ok(export) => omni_core::epub_pdf::export_summary(&export),
                     Err(e) => format!("Export failed — {e:#}"),
                 };
                 this.report_toast(message, cx);
@@ -1587,6 +1636,32 @@ impl Workspace {
                 if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
                     view.update(cx, |large, cx| large.chapter_command(cmd, cx));
                 }
+            }
+            Command::ExportEpubPdf => {
+                // #384: same EPUB-tab gate as chapter navigation, then the
+                // whole-book plan comes from the reading surface's reader
+                // state; the prompt, background write and summary toast run
+                // in the workspace like every other no-clobber export.
+                let current = self.state.current();
+                let active = self.state.tab(current);
+                if !command_applies(active, None, None, None, false, &[], &cmd) {
+                    return;
+                }
+                let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) else {
+                    return;
+                };
+                let Some(plan) = view.read(cx).epub_export_plan() else {
+                    return;
+                };
+                let Some(path) = self.path(current) else {
+                    return;
+                };
+                let directory = path
+                    .parent()
+                    .map(|p| p.to_owned())
+                    .unwrap_or_else(crate::home);
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("book");
+                self.export_epub_pdf(directory, &format!("{stem}.pdf"), path.clone(), plan, w, cx);
             }
             Command::Viewer(viewer_command) => {
                 // Image transform presets execute in the shell against the

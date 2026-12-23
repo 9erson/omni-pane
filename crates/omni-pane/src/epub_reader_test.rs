@@ -169,3 +169,31 @@ fn from_book_uses_resolved_titles_with_spine_member_paths() {
         "picker order is resolved order, not navigation order"
     );
 }
+
+#[test]
+fn export_plan_lists_chapters_in_reading_order_or_refuses() {
+    let chapters = vec![
+        ResolvedChapter {
+            title: "Nav One".to_owned(),
+            spine_index: 0,
+        },
+        ResolvedChapter {
+            title: "Nav Two".to_owned(),
+            spine_index: 1,
+        },
+    ];
+    let members = vec!["OEBPS/ch1.xhtml".to_owned(), "OEBPS/ch2.xhtml".to_owned()];
+    let reader = ReaderState::new(chapters, members);
+    assert_eq!(
+        reader.export_plan(),
+        Some(vec![
+            ("Nav One".to_owned(), "OEBPS/ch1.xhtml".to_owned()),
+            ("Nav Two".to_owned(), "OEBPS/ch2.xhtml".to_owned()),
+        ])
+    );
+
+    // A book with no chapters at all refuses the export before a file path
+    // is ever chosen.
+    let empty = ReaderState::new(Vec::new(), Vec::new());
+    assert_eq!(empty.export_plan(), None);
+}
