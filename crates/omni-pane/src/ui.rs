@@ -1493,10 +1493,14 @@ impl Render for Workspace {
                                             let mut value_el = div()
                                                 .id(("inspector-meta-value", i))
                                                 .flex_1()
-                                                .min_w_0();
-                                            if style.value_truncates {
-                                                value_el = value_el.truncate();
-                                            }
+                                                .min_w_0()
+                                                // #399 review: values ellipsize on
+                                                // one line unconditionally — the
+                                                // char budget only gates the
+                                                // tooltip, not the truncation, so
+                                                // wide glyphs and narrow sidebars
+                                                // still keep the row's shape.
+                                                .truncate();
                                             // The same tooltip machinery the
                                             // file lists use for truncated
                                             // names: only truncated values

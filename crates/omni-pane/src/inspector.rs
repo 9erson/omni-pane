@@ -184,7 +184,7 @@ pub(crate) fn summary_entries(
             }
         })
         .collect();
-    let mut rows = vec![("Unreadable metadata".into(), unreadable.to_string())];
+    let mut rows = vec![(UNREADABLE_METADATA_LABEL.into(), unreadable.to_string())];
     if let Some(parent) = paths.first().and_then(|p| p.parent()) {
         rows.push((
             "Parent".into(),
@@ -417,12 +417,24 @@ pub(crate) const METADATA_LABEL_COLUMN_PX: f32 = 96.0;
 /// Char budget past which a value is assumed to ellipsize in a narrow
 /// sidebar (value column ≈ sidebar width minus the bounded label column,
 /// at the Inspector's standard text size) and carries a hover tooltip.
+/// Approximation by design (GPUI-free): values are counted in scalars, so
+/// wide glyphs (CJK ≈ 13px/char) can show a tooltip while fully fitting,
+/// and a value that truncates in a very narrow sidebar under the budget
+/// goes without one. Render-side truncation is unconditional, so the only
+/// cost is tooltip accuracy.
 const METADATA_VALUE_TRUNCATE_CHARS: usize = 24;
 
+/// Label of the failure-notice row emitted by the multi-selection summary
+/// (and classified by `is_failure_notice`); one shared literal so a wording
+/// change can't silently demote the notice to a truncatable Standard row.
+pub(crate) const UNREADABLE_METADATA_LABEL: &str = "Unreadable metadata";
+
 /// Failure-notice rows whose values must never truncate or hide behind a
-/// tooltip — failure states are not visually demoted.
+/// tooltip — failure states are not visually demoted. Their labels also
+/// keep natural width: the fixed label column would ellipsize the failure's
+/// meaning with no tooltip to recover it.
 fn is_failure_notice(label: &str) -> bool {
-    label == "Unreadable metadata"
+    label == UNREADABLE_METADATA_LABEL
 }
 
 /// Resolves the #399 two-column row style for one metadata row: a quiet
@@ -448,7 +460,7 @@ pub(crate) fn metadata_row_style(label: &str, value: &str) -> MetadataRowStyle {
             MetadataTextClass::QuietMeta
         },
         value_class: MetadataTextClass::StrongStandard,
-        label_truncates: role != MetadataRowRole::Heading,
+        label_truncates: role == MetadataRowRole::Standard,
         value_truncates,
         tooltip_text: value_truncates.then(|| value.to_string()),
     }
