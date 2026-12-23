@@ -2,8 +2,11 @@
 //! every edit and selection verb is an `AudioCommand` registered in
 //! `PALETTE_COMMANDS` under the Audio viewer scope (no private edit-action
 //! enum), the standard workspace Edit verbs (⌘Z/⌘⇧Z/⌘X/⌘C/⌘V/⌘A) and ⌘S act
-//! on the focused `AudioView` outside inline tag inputs, and the cheatsheet
-//! stays in parity with the registry.
+//! on the focused `AudioView` outside inline tag inputs, the cheatsheet
+//! stays in parity with the registry, and Space is pinned as play/pause
+//! (#428): toggling on the focused audio surface in both modes, typing
+//! inside a focused inline tag input, and one keymap row under the audio
+//! non-input context feeding the play pill's tooltip hint.
 
 use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::Store;
@@ -14,6 +17,80 @@ use crate::viewer_commands::{AudioCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
+
+/// Dispatch one keystroke through the live keymap. Each stroke is its own
+/// update: a key event draws synchronously, and drawing inside an update
+/// double-leases the Root (see `files_path_bar_test`).
+fn dispatch_key(
+    window: &gpui::WindowHandle<gpui_component::Root>,
+    cx: &mut TestAppContext,
+    key: &str,
+) {
+    let _ = window.update(cx, |_, window, cx| {
+        window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+    });
+    cx.run_until_parked();
+}
+
+fn focus_audio(
+    workspace: &Entity<Workspace>,
+    window: &gpui::WindowHandle<gpui_component::Root>,
+    cx: &mut TestAppContext,
+) {
+    let _ = window.update(cx, |_, window, cx| {
+        // Keystroke-matched commands dispatch through the app-level `Run`
+        // action, which resolves the active window: tests must activate it.
+        window.activate_window();
+        let audio = workspace.read(cx).active_audio_view().expect("audio tab");
+        let focus = gpui::Focusable::focus_handle(audio.read(cx), cx);
+        window.focus(&focus);
+    });
+    cx.run_until_parked();
+}
+
+fn run_audio_cmd(
+    cmd: Command,
+    workspace: &Entity<Workspace>,
+    window: &gpui::WindowHandle<gpui_component::Root>,
+    cx: &mut TestAppContext,
+) {
+    let _ = window.update(cx, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.run(cmd, window, cx);
+        });
+    });
+    cx.run_until_parked();
+}
+
+fn audio_playing(
+    workspace: &Entity<Workspace>,
+    window: &gpui::WindowHandle<gpui_component::Root>,
+    cx: &mut TestAppContext,
+) -> bool {
+    cx.update(|cx| {
+        window
+            .update(cx, |_, _, cx| {
+                let audio = workspace.read(cx).active_audio_view().expect("audio tab");
+                audio.read(cx).is_playing()
+            })
+            .unwrap()
+    })
+}
+
+fn tag_title_text(
+    workspace: &Entity<Workspace>,
+    window: &gpui::WindowHandle<gpui_component::Root>,
+    cx: &mut TestAppContext,
+) -> Option<String> {
+    cx.update(|cx| {
+        window
+            .update(cx, |_, _, cx| {
+                let audio = workspace.read(cx).active_audio_view().expect("audio tab");
+                audio.read(cx).tag_input_text(cx)
+            })
+            .unwrap()
+    })
+}
 
 fn take_workspace(slot: &WorkspaceSlot) -> Entity<Workspace> {
     slot.borrow().clone().expect("workspace captured")
@@ -28,10 +105,27 @@ fn wav_workspace(
     PathBuf,
     Entity<Workspace>,
 ) {
+    wav_workspace_with(cx, tag, 4000)
+}
+
+/// `wav_workspace` over `sample_count` samples (8 kHz mono PCM16). The Space
+/// pins (#428) need a long track: playback runs on the real audio thread, so
+/// a half-second fixture would play out and end before the toggles are read.
+fn wav_workspace_with(
+    cx: &mut TestAppContext,
+    tag: &str,
+    sample_count: usize,
+) -> (
+    gpui::WindowHandle<gpui_component::Root>,
+    PathBuf,
+    Entity<Workspace>,
+) {
     let dir = std::env::temp_dir().join(format!("omni-{}-{}", tag, std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{tag}.wav"));
-    let samples: Vec<f32> = (0..4000).map(|i| ((i % 100) as f32) / 200.0).collect();
+    let samples: Vec<f32> = (0..sample_count)
+        .map(|i| ((i % 100) as f32) / 200.0)
+        .collect();
     let bytes = omni_core::audio_edit::AudioBuffer::new(8000, 1, samples)
         .encode_wav_pcm16()
         .expect("encode wav");
@@ -308,4 +402,111 @@ fn inline_tag_input_keeps_standard_edit_keys(cx: &mut TestAppContext) {
         "⌘C inside the tag input must not dispatch the audio Copy verb"
     );
     assert!(!dirty);
+}
+
+/// Space is guaranteed play/pause (#428): with the audio surface focused,
+/// dispatching the Space keystroke toggles playback both ways, in Play and
+/// in Edit mode — the play button's tooltip hint and the keymap cannot drift
+/// because the tooltip resolves the same live binding.
+#[gpui::test]
+fn space_toggles_playback_when_the_audio_surface_is_focused(cx: &mut TestAppContext) {
+    // 60 s at 8 kHz (~0.9 MiB PCM16, still under the synchronous edit-load
+    // threshold): real-time playback cannot exhaust the track mid-test.
+    let (window, _path, workspace) = wav_workspace_with(cx, "audio-space", 8000 * 60);
+    focus_audio(&workspace, &window, cx);
+
+    // The tooltip hint and the keymap share one source: the resolved Space
+    // binding for PlayPause must be live while the audio surface is focused.
+    let _ = window.update(cx, |_, window, _| {
+        let play_command = audio_cmd(AudioCommand::PlayPause);
+        assert_eq!(
+            crate::commands::resolved_shortcut(play_command, window).as_deref(),
+            Some("Space"),
+            "the play pill's tooltip hint must resolve the Space binding"
+        );
+    });
+
+    // Play mode: Space toggles playback, then toggles back.
+    let before = audio_playing(&workspace, &window, cx);
+    dispatch_key(&window, cx, "space");
+    assert_eq!(
+        audio_playing(&workspace, &window, cx),
+        !before,
+        "Space must toggle playback in Play mode"
+    );
+    dispatch_key(&window, cx, "space");
+    assert_eq!(
+        audio_playing(&workspace, &window, cx),
+        before,
+        "a second Space must toggle playback back"
+    );
+
+    // Edit mode shares the transport, so the pin holds there too.
+    run_audio_cmd(audio_cmd(AudioCommand::ToggleEdit), &workspace, &window, cx);
+    focus_audio(&workspace, &window, cx);
+    let before_edit = audio_playing(&workspace, &window, cx);
+    dispatch_key(&window, cx, "space");
+    assert_eq!(
+        audio_playing(&workspace, &window, cx),
+        !before_edit,
+        "Space must toggle playback in Edit mode"
+    );
+    dispatch_key(&window, cx, "space");
+    assert_eq!(
+        audio_playing(&workspace, &window, cx),
+        before_edit,
+        "a second Space must toggle playback back in Edit mode"
+    );
+}
+
+/// A focused inline tag input keeps Space for typing (#428, mirroring the
+/// #371 tag-input isolation): playback is untouched and the keystroke lands
+/// in the field as text.
+#[gpui::test]
+fn space_inside_the_tag_input_types_and_never_toggles_playback(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = wav_workspace(cx, "audio-space-input");
+    run_audio_cmd(audio_cmd(AudioCommand::ToggleEdit), &workspace, &window, cx);
+    run_audio_cmd(audio_cmd(AudioCommand::EditTags), &workspace, &window, cx);
+    let input_focus = cx.update(|cx| {
+        window
+            .update(cx, |_, _, cx| {
+                let audio = workspace.read(cx).active_audio_view().expect("audio tab");
+                audio
+                    .read(cx)
+                    .tag_input_focus(cx)
+                    .expect("tag input exists")
+            })
+            .unwrap()
+    });
+    let _ = window.update(cx, |_, window, _| window.focus(&input_focus));
+    cx.run_until_parked();
+
+    let before = audio_playing(&workspace, &window, cx);
+    dispatch_key(&window, cx, "space");
+    assert_eq!(
+        audio_playing(&workspace, &window, cx),
+        before,
+        "Space inside the tag input must not toggle playback"
+    );
+    let title = tag_title_text(&workspace, &window, cx).expect("tag title field");
+    assert!(
+        title.ends_with(' '),
+        "Space must reach the Title field as text entry"
+    );
+}
+
+/// The Space → PlayPause binding row stays pinned under the audio non-input
+/// key context (#428): the keymap row the tooltip resolves must exist so the
+/// most familiar media-player key cannot silently lose its binding.
+#[test]
+fn space_playpause_binding_is_pinned_to_the_audio_non_input_context() {
+    use crate::command_registry::KEY_CTX_AUDIO_NON_INPUT;
+    let row = crate::command_registry::CONTEXT_BINDINGS
+        .iter()
+        .find(|(key, cmd, _)| *key == "space" && *cmd == audio_cmd(AudioCommand::PlayPause))
+        .expect("Space → PlayPause binding row must exist");
+    assert_eq!(
+        row.2, KEY_CTX_AUDIO_NON_INPUT,
+        "Space play/pause must stay scoped to the audio non-input context"
+    );
 }

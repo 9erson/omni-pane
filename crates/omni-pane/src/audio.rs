@@ -603,7 +603,9 @@ fn decode_peaks(path: &Path, expected_gen: u64, active_gen: &AtomicU64) -> Optio
 }
 
 /// Downsamples fixed buckets into visible bars, taking the max of each range so
-/// narrow seek bars still show the loudest peak per bar.
+/// narrow timeline widths still show the loudest peak per bar (#428: the
+/// transport seek bar no longer paints bars — this helper serves the shared
+/// timeline only).
 fn visible_bar_peaks(peaks: &[f32], bar_count: usize) -> Vec<f32> {
     if peaks.is_empty() || bar_count == 0 {
         return Vec::new();
@@ -1774,6 +1776,16 @@ impl AudioView {
             .map(|field| field.read(cx).focus_handle(cx))
     }
 
+    /// Test seam for #428: the Title tag field's current text, so dispatch
+    /// tests can observe that Space reaches the input as text entry.
+    #[cfg(test)]
+    pub(crate) fn tag_input_text(&self, cx: &App) -> Option<String> {
+        self.tag_fields
+            .as_ref()
+            .and_then(|fields| fields.first())
+            .map(|field| field.read(cx).value().to_string())
+    }
+
     fn edit_frame_range(&self) -> (usize, usize) {
         let Some(buf) = self.edit_buffer.as_ref() else {
             return (0, 0);
@@ -2941,10 +2953,9 @@ impl AudioView {
             0.0
         };
         let playing = self.playing;
-        let peaks = self.peaks.clone().unwrap_or_default();
         let accent = cx.theme().accent;
         let track_color = cx.theme().border;
-        let bar_color = cx.theme().muted_foreground;
+        let playhead_color = cx.theme().foreground;
         let seek_bar_bounds = self.seek_bar_bounds.clone();
         let bar_canvas = canvas(
             move |bounds, _, _| {
@@ -2954,11 +2965,9 @@ impl AudioView {
                 paint_seek_bar(
                     bounds,
                     fraction,
-                    &peaks.peaks,
-                    peaks.coverage,
                     accent,
                     track_color,
-                    bar_color,
+                    playhead_color,
                     window,
                 );
             },
@@ -3066,18 +3075,17 @@ impl AudioView {
 fn paint_seek_bar(
     bounds: Bounds<Pixels>,
     fraction: f64,
-    peaks: &[f32],
-    coverage: f64,
     accent: gpui::Hsla,
     track_color: gpui::Hsla,
-    bar_color: gpui::Hsla,
+    playhead_color: gpui::Hsla,
     window: &mut Window,
 ) {
     let width = px_f64(bounds.size.width).max(1.0);
     let height = px_f64(bounds.size.height);
     let mid_y = px_f64(bounds.origin.y) + height / 2.0;
 
-    // Plain progress track (also the pre-waveform state).
+    // Plain progress track (#428): the shared timeline is the only waveform,
+    // so the bar never paints peak data.
     let track_h = 6.0_f64;
     let track_bounds = Bounds {
         origin: gpui::point(bounds.origin.x, px((mid_y - track_h / 2.0) as f32)),
@@ -3106,31 +3114,21 @@ fn paint_seek_bar(
         ));
     }
 
-    // Waveform bars overlay once peaks are ready, downsampled to visible bars.
-    let bar_w = 3.0_f64;
-    let bar_count = ((width * coverage / bar_w).floor() as usize)
-        .min(WAVEFORM_BUCKETS)
-        .max(1);
-    let bars = visible_bar_peaks(peaks, bar_count);
-    if bars.is_empty() {
-        return;
-    }
-    let bar_pitch = width * coverage / bars.len() as f64;
-    let max_h = (height - 8.0).max(4.0);
-    let mut muted = bar_color;
-    muted.a *= 0.6;
-    for (ix, &peak) in bars.iter().enumerate() {
-        let played = (ix as f64 + 0.5) * coverage / bars.len() as f64 <= fraction;
-        let bar_h = (2.0 + peak as f64 * max_h).max(2.0);
-        let x = px_f64(bounds.origin.x) + ix as f64 * bar_pitch;
-        window.paint_quad(fill(
-            Bounds {
-                origin: gpui::point(px(x as f32), px((mid_y - bar_h / 2.0) as f32)),
-                size: gpui::size(px((bar_pitch - 1.0).max(1.0) as f32), px(bar_h as f32)),
-            },
-            if played { accent } else { muted },
-        ));
-    }
+    // Distinct playhead marker at the current fraction, kept inside bounds
+    // even at 0 and 1.
+    let head_w = 2.0_f64;
+    let head_h = height.min(14.0).max(track_h + 2.0);
+    let center_x = (width * fraction).clamp(head_w / 2.0, width - head_w / 2.0);
+    window.paint_quad(fill(
+        Bounds {
+            origin: gpui::point(
+                px((px_f64(bounds.origin.x) + center_x - head_w / 2.0) as f32),
+                px((mid_y - head_h / 2.0) as f32),
+            ),
+            size: gpui::size(px(head_w as f32), px(head_h as f32)),
+        },
+        playhead_color,
+    ));
 }
 
 use crate::viewer::px_f64;

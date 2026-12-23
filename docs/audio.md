@@ -4,6 +4,8 @@
 
 Use Space to play or pause, click the channel display to seek, and use Set A and Set B to loop a range. The loop follows the playback timer and can overshoot by a tick. Add marker stores a timestamp for this tab. Next marker also visits WAV cues, FLAC tracks and chapters reported by the container. Loop chapter makes the current interval available for export. Changing the display to a spectrogram keeps the transport and loop intact.
 
+Exactly one waveform is drawn: the shared timeline canvas, in both Play and Edit modes. The transport's seek bar is a plain progress track — unplayed track, accent fill for the played portion and a distinct playhead marker at the current position — and clicking it seeks without selecting.
+
 The Inspector separates format, stream codec, bit depth, channel layout and tags when available. Copy Audio Technical Details copies the displayed fields. Analysis covers up to 30 minutes. The view leaves the remaining timeline blank and labels the unavailable tail. Peak, RMS level and the count of samples reaching full scale refer to the analyzed portion. The count flags potential clipping. The waveform shows up to eight channels. The spectrogram samples short windows of the first channel and serves as an overview.
 
 ## Edit and save
