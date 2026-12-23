@@ -279,6 +279,7 @@ pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Resul
         }
         Mode::Sqlite(table) => sqlite::browse(path, table, request, cancelled),
         Mode::Archive(member) => archive::browse(
+            path,
             &path
                 .extension()
                 .and_then(|s| s.to_str())

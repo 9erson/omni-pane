@@ -26,8 +26,82 @@ pub(crate) fn is_tar(head: &[u8]) -> bool {
 fn is_sevenz(head: &[u8]) -> bool {
     head.starts_with(b"7z\xBC\xAF\x27\x1C")
 }
+fn is_rar(head: &[u8]) -> bool {
+    head.starts_with(b"Rar!\x1a\x07")
+}
 pub(crate) fn recognized(head: &[u8]) -> bool {
-    is_zip(head) || is_tar(head) || is_sevenz(head) || head.starts_with(&[0x1f, 0x8b])
+    is_zip(head)
+        || is_tar(head)
+        || is_sevenz(head)
+        || is_rar(head)
+        || head.starts_with(&[0x1f, 0x8b])
+}
+
+/// Decode one RAR5 variable-length integer, returning its value and the
+/// position just past it.
+fn rar5_vint(head: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    while shift < 64 {
+        let byte = *head.get(pos)?;
+        value |= ((byte & 0x7f) as u64) << shift;
+        pos += 1;
+        if byte & 0x80 == 0 {
+            return Some((value, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// True when the archive header declares a split / multi-volume set, so the
+/// listing can refuse before the parser ever touches it. Pure header sniff:
+/// RAR4 volume flag lives in the main-header flags (bit 0), RAR5 in the main
+/// archive header's archive flags (bit 0) or the generic split flags.
+fn rar_split(head: &[u8]) -> bool {
+    if head.starts_with(b"Rar!\x1a\x07\x00") {
+        head.get(9) == Some(&0x73)
+            && head
+                .get(10..12)
+                .is_some_and(|flags| u16::from_le_bytes([flags[0], flags[1]]) & 0x0001 != 0)
+    } else if head.starts_with(b"Rar!\x1a\x07\x01\x00") {
+        // RAR5 generic header: CRC32(4), then vints HeaderSize, HeaderType,
+        // HeaderFlags, then optional area sizes and type-specific fields.
+        let Some((_, after_size)) = rar5_vint(head, 12) else {
+            return false;
+        };
+        let Some((ty, after_type)) = rar5_vint(head, after_size) else {
+            return false;
+        };
+        let Some((flags, mut pos)) = rar5_vint(head, after_type) else {
+            return false;
+        };
+        if flags & 0x0008 != 0 || flags & 0x0010 != 0 {
+            return true; // generic header split-before / split-after
+        }
+        if ty == 1 {
+            if flags & 0x0001 != 0 {
+                match rar5_vint(head, pos) {
+                    Some((_, next)) => pos = next,
+                    None => return false,
+                }
+            }
+            if flags & 0x0002 != 0 {
+                match rar5_vint(head, pos) {
+                    Some((_, next)) => pos = next,
+                    None => return false,
+                }
+            }
+            let Some((archive_flags, _)) = rar5_vint(head, pos) else {
+                return false;
+            };
+            return archive_flags & 0x0001 != 0;
+        }
+        false
+    } else {
+        false
+    }
+>>>>>>> cc710302 (Implement #411 Open RAR archives with split-volume refusal)
 }
 
 // Never hand member names to the filesystem, even for safe entries. A selected
@@ -293,7 +367,70 @@ fn gzip_index(
     Ok(("Gzip", index))
 }
 
+/// Build the bounded listing index for a RAR archive through the vendored
+/// UnRAR library. RAR offers no random access, so the selected member is read
+/// in a second streaming pass; caps, duplicate names and expanded bytes are
+/// enforced by [`Index::add`] exactly as for ZIP/TAR/GZ.
+fn rar_index(path: &Path, member: Option<&str>, cancelled: &AtomicBool) -> Result<Index> {
+    let mut index = Index::default();
+    {
+        let mut listing = unrar::Archive::new(path).open_for_listing()?;
+        for entry in &mut listing {
+            ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
+            let entry = entry?;
+            let name = entry.filename.to_string_lossy().into_owned();
+            index.add(
+                Member {
+                    name: name.clone(),
+                    size: entry.unpacked_size,
+                    packed: None,
+                    method: if entry.method == 0x30 {
+                        "STORE".into()
+                    } else {
+                        "RAR".into()
+                    },
+                    encrypted: entry.is_encrypted(),
+                    // unrar's is_file() is !is_directory(); say the positive
+                    // side so folder rows land on the "Folder/link" status.
+                    regular: !entry.is_directory(),
+                    unsafe_path: !safe(&name),
+                },
+                member,
+            )?;
+            ensure!(
+                !entry.is_split(),
+                "Split or multi-volume RAR archives are not supported"
+            );
+        }
+    }
+    if let Some(name) = member {
+        let mut archive = unrar::Archive::new(path).open_for_processing()?;
+        let mut data: Option<Vec<u8>> = None;
+        while data.is_none() {
+            let Some(cursor) = archive.read_header()? else {
+                break;
+            };
+            let selected = cursor.entry().filename == std::path::Path::new(name);
+            let expected = cursor.entry().unpacked_size;
+            let (bytes, rest) = if selected {
+                let (bytes, rest) = cursor.read()?;
+                ensure!(bytes.len() as u64 == expected, "Member size mismatch");
+                ensure!(bytes.len() as u64 <= MEMBER, "Member exceeds 8 MiB");
+                (Some(bytes), rest)
+            } else {
+                (None, cursor.skip()?)
+            };
+            archive = rest;
+            data = bytes;
+        }
+        index.selected =
+            Some(data.ok_or_else(|| anyhow::anyhow!("Selected archive member disappeared"))?);
+    }
+    Ok(index)
+}
+
 pub(super) fn browse(
+    path: &Path,
     extension: &str,
     mut file: File,
     head: &[u8],
@@ -312,6 +449,12 @@ pub(super) fn browse(
         ("TAR", tar_index(file, selected, cancelled)?, None)
     } else if is_sevenz(head) {
         ("7Z", sevenz_index(file, selected, cancelled)?, None)
+    } else if is_rar(head) {
+        ensure!(
+            !rar_split(head),
+            "Split or multi-volume RAR archives are not supported"
+        );
+        ("RAR", rar_index(path, selected, cancelled)?, None)
     } else {
         ensure!(head.starts_with(&[0x1f, 0x8b]), "Archive type changed");
         let (fmt, index) = gzip_index(file, selected, cancelled)?;

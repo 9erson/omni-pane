@@ -1044,3 +1044,115 @@ fn epub_export_refuses_books_with_zero_readable_chapters() -> Result<()> {
     assert!(err.to_string().to_lowercase().contains("readable chapters"));
     Ok(())
 }
+
+// Committed tiny binary fixtures (stored-method RAR4/RAR5 volumes crafted by
+// scripts; see fixtures/ provenance in #411). They exercise the real UnRAR
+// parser, which pure test code cannot synthesize.
+const RAR_BASIC: &[u8] = include_bytes!("fixtures/basic.rar");
+const RAR_BASIC5: &[u8] = include_bytes!("fixtures/basic5.rar");
+const RAR_FOLDERS: &[u8] = include_bytes!("fixtures/folders.rar");
+const RAR_SPLIT: &[u8] = include_bytes!("fixtures/split.rar");
+const RAR_SPLIT5: &[u8] = include_bytes!("fixtures/split5.rar");
+
+#[test]
+fn rar_listing_member_preview_and_read_only_source() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("basic.rar");
+    fs::write(&path, RAR_BASIC)?;
+    let original = fs::read(&path)?;
+    let view = preview(&path, Request::default())?;
+    assert!(
+        view.metadata
+            .iter()
+            .any(|(k, v)| k == "Container" && v == "RAR")
+    );
+    assert_eq!(view.choices[0].1, "docs/note.txt");
+    assert_eq!(view.choices[1].1, "readme.md");
+    let manifest: serde_json::Value = serde_json::from_slice(&view.outputs.last().unwrap().data)?;
+    assert_eq!(manifest[0]["name"], "docs/note.txt");
+    assert_eq!(manifest[0]["method"], "STORE");
+    let member = preview(
+        &path,
+        Request {
+            mode: Mode::Archive(Some("docs/note.txt".into())),
+            ..Request::default()
+        },
+    )?;
+    assert_eq!(member.text, "hello rar\n");
+    assert_eq!(&*member.outputs[0].data, b"hello rar\n");
+    // Browsing never modifies the source archive.
+    assert_eq!(fs::read(&path)?, original);
+    Ok(())
+}
+
+#[test]
+fn rar5_listing_matches_rar4_surface() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("basic5.rar");
+    fs::write(&path, RAR_BASIC5)?;
+    let view = preview(&path, Request::default())?;
+    assert!(
+        view.metadata
+            .iter()
+            .any(|(k, v)| k == "Container" && v == "RAR")
+    );
+    assert_eq!(view.choices[0].1, "docs/note.txt");
+    let member = preview(
+        &path,
+        Request {
+            mode: Mode::Archive(Some("docs/note.txt".into())),
+            ..Request::default()
+        },
+    )?;
+    assert_eq!(member.text, "hello rar\n");
+    Ok(())
+}
+
+#[test]
+fn rar_marks_unsafe_paths_and_folders() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("folders.rar");
+    fs::write(&path, RAR_FOLDERS)?;
+    let view = preview(&path, Request::default())?;
+    let find = |needle: &str| {
+        view.choices
+            .iter()
+            .find(|(label, _)| label.contains(needle))
+            .unwrap_or_else(|| panic!("entry {needle:?} missing in {:?}", view.choices))
+    };
+    let (folder_label, folder_key) = find("Folder/link");
+    assert!(folder_label.contains("docs") && folder_key.is_empty());
+    let (escape_label, escape_key) = find("Unsafe path");
+    assert!(escape_label.contains("outside.txt") && escape_key.is_empty());
+    let (deep_label, deep_key) = find("docs/deep.txt");
+    assert!(!deep_key.is_empty() && deep_label.contains("STORE"));
+    assert!(
+        preview(
+            &path,
+            Request {
+                mode: Mode::Archive(Some("docs/deep.txt".into())),
+                ..Request::default()
+            }
+        )?
+        .text
+        .contains("nested")
+    );
+    Ok(())
+}
+
+#[test]
+fn rar_split_volumes_are_refused() -> Result<()> {
+    for bytes in [RAR_SPLIT, RAR_SPLIT5] {
+        let dir = tempdir()?;
+        let path = dir.path().join("split.rar");
+        fs::write(&path, bytes)?;
+        let Err(err) = preview(&path, Request::default()) else {
+            panic!("split RAR must be refused");
+        };
+        assert!(
+            err.to_string().contains("Split or multi-volume RAR"),
+            "unexpected refusal message: {err}"
+        );
+    }
+    Ok(())
+}
