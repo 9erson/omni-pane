@@ -1889,7 +1889,6 @@ impl Workspace {
                     w,
                     cx,
                 );
-
             }
             Command::Viewer(viewer_command) => {
                 // Image transform presets execute in the shell against the

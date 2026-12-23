@@ -1308,4 +1308,3 @@ fn epub_text_export_summary_is_a_pure_seam() {
         "Exported 3 chapters · 2 chapters skipped · stopped at the 32 MiB cap"
     );
 }
-
