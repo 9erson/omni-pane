@@ -97,6 +97,8 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
         pinned: false,
         preview: false,
     });
+    // The scope gate mirrors the reading surface's live reader presence
+    // (pager mimetype classification), not the `.epub` extension.
     assert!(crate::command_registry::command_applies(
         epub_tab,
         None,
@@ -104,7 +106,8 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
         None,
         false,
         &[],
-        &Command::ExportEpubPdf
+        &Command::ExportEpubPdf,
+        true
     ));
     assert!(!crate::command_registry::command_applies(
         text_tab,
@@ -113,7 +116,8 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
         None,
         false,
         &[],
-        &Command::ExportEpubPdf
+        &Command::ExportEpubPdf,
+        false
     ));
 }
 
