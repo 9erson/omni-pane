@@ -1,6 +1,7 @@
 // Targeted imports (replacing the crate-root glob).
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::Command;
 use super::Command::*;
@@ -255,12 +256,9 @@ impl Files {
                     Move => folder.display().to_string(),
                     _ => String::new(),
                 };
-                // #406: extension length counts per character, not per byte,
-                // so Unicode names shift exactly one step per character.
-                let stem_chars = rename::rename_preselect(&value)
-                    .map(|r| value[..r.end].chars().count())
-                    .unwrap_or_else(|| value.chars().count());
-                let shift_lefts = value.chars().count() - stem_chars;
+                // #406: borrowed by the deferred selection batch below; the
+                // input closure takes ownership of the value itself.
+                let rename_value = value.clone();
                 if cmd == NewFolder
                     && self.history.current().is_none()
                     && self.expanded.insert(folder.clone())
@@ -288,6 +286,14 @@ impl Files {
                 // extension the burst degenerates to plain ⌘A. Gated on the
                 // input still holding focus when the keystrokes land.
                 if cmd == Rename {
+                    // #406: the selection shrinks one keystroke per extension
+                    // grapheme, not per byte or scalar — multi-scalar
+                    // graphemes (combining accents, ZWJ emoji, flags) move one
+                    // step each, matching gpui's shift-left granularity.
+                    let stem_graphemes = rename::rename_preselect(&rename_value)
+                        .map(|r| rename_value[..r.end].graphemes(true).count())
+                        .unwrap_or_else(|| rename_value.graphemes(true).count());
+                    let shift_lefts = rename_value.graphemes(true).count() - stem_graphemes;
                     if let Some(i) =
                         inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows)
                     {
