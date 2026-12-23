@@ -12,6 +12,7 @@ pub mod dir_history;
 pub mod dir_history_menu;
 pub mod directory_columns;
 pub mod epub_pdf;
+pub mod epub_selection;
 pub mod explorer_keyboard;
 pub mod explorer_menu;
 pub mod explorer_row_style;

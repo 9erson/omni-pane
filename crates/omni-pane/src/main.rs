@@ -25,6 +25,8 @@ mod epub_reader;
 #[cfg(test)]
 mod epub_reader_test;
 #[cfg(test)]
+mod epub_selection_test;
+#[cfg(test)]
 mod explorer_focus_test;
 #[cfg(test)]
 mod favorites_expansion_test;

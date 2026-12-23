@@ -1,8 +1,8 @@
 use crate::epub_reader::{ReaderContent, ReaderState};
 use crate::file_watch::{FileWatch, Stamp};
 use gpui::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Render, Window,
-    div, prelude::*, px,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, Pixels, Point, Render, Window, div, prelude::*, px, rgba,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
@@ -10,11 +10,12 @@ use gpui_component::{
     input::{Input, InputState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
 };
+use omni_core::epub_selection::{ChapterLineMap, ChapterSelectionModel};
 use omni_core::pager::{self, Encoding, Mode, Preview, Request, Search};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -31,6 +32,15 @@ pub struct LargeFile {
     /// pager classifies the file as an EPUB book and its resolved chapter
     /// list is parsed; purely additive over the pager surfaces.
     reader: Option<ReaderState>,
+    /// Chapter text selection (#394): the pure omni-core model over the
+    /// current chapter's line map, plus the rendered line bounds captured at
+    /// prepaint so pointer events map into (line, byte-in-line)
+    /// coordinates. Strictly read-only — selection never dirties the tab or
+    /// writes the book.
+    epub_sel: ChapterSelectionModel,
+    epub_sel_map: Option<ChapterLineMap>,
+    epub_sel_drag: bool,
+    epub_sel_line_bounds: Arc<Mutex<Vec<gpui::Bounds<Pixels>>>>,
     size: u64,
     initial_size: Option<u64>,
     error: Option<String>,
@@ -66,6 +76,10 @@ impl LargeFile {
             last_find: None,
             preview: None,
             reader: None,
+            epub_sel: ChapterSelectionModel::new(),
+            epub_sel_map: None,
+            epub_sel_drag: false,
+            epub_sel_line_bounds: Arc::new(Mutex::new(Vec::new())),
             size: 0,
             initial_size: None,
             error: None,
@@ -366,11 +380,19 @@ impl LargeFile {
         cx.spawn(async move |weak, cx| {
             let result = work.await;
             let _ = weak.update(cx, |this, cx| {
+                // New chapter content invalidates any selection (#394).
+                this.epub_sel.clear();
+                this.epub_sel_drag = false;
+                *this.epub_sel_line_bounds.lock().unwrap() = Vec::new();
                 if let Some(reader) = &mut this.reader {
                     match result {
                         Ok(content) => reader.apply_seam(generation, content),
                         Err(_) => reader.apply_unavailable(generation),
                     }
+                    this.epub_sel_map = match &reader.content {
+                        ReaderContent::Available(text) => Some(ChapterLineMap::new(text)),
+                        _ => None,
+                    };
                     cx.notify();
                 }
             });
@@ -393,6 +415,9 @@ impl LargeFile {
             crate::commands::Command::PreviousChapter => reader.go_previous(),
             _ => return,
         }
+        // A chapter switch clears the text selection (#394).
+        self.epub_sel.clear();
+        self.epub_sel_drag = false;
         self.fetch_chapter(cx);
         cx.notify();
     }
@@ -403,8 +428,159 @@ impl LargeFile {
             return;
         };
         reader.select(index);
+        // A chapter switch clears the text selection (#394).
+        self.epub_sel.clear();
+        self.epub_sel_drag = false;
         self.fetch_chapter(cx);
         cx.notify();
+    }
+
+    // --- Chapter text selection (#394) ---
+
+    /// Whether a live (non-collapsed) chapter selection exists — the gate
+    /// for the Copy Selection registry row and the copy dispatch itself.
+    pub(crate) fn epub_selection_live(&self) -> bool {
+        self.epub_sel_map.is_some() && self.epub_sel.selection().is_some_and(|s| s.end > s.start)
+    }
+
+    /// Map a window point into the chapter's (line, byte-in-line)
+    /// coordinates: nearest rendered line vertically (using the bounds
+    /// captured at prepaint), then nearest glyph boundary horizontally via
+    /// the text system's line layout. `None` without a live chapter map or
+    /// rendered lines.
+    fn epub_sel_hit(&self, position: Point<Pixels>, window: &Window) -> Option<(usize, usize)> {
+        let map = self.epub_sel_map.as_ref()?;
+        let bounds = self.epub_sel_line_bounds.lock().ok()?;
+        if bounds.is_empty() {
+            return None;
+        }
+        // Nearest line vertically by distance to its bounds.
+        let mut best = (0usize, Pixels::MAX);
+        for (i, b) in bounds.iter().enumerate() {
+            let d = if position.y < b.origin.y {
+                b.origin.y - position.y
+            } else if position.y > b.bottom() {
+                position.y - b.bottom()
+            } else {
+                Pixels::ZERO
+            };
+            if d < best.1 {
+                best = (i, d);
+            }
+        }
+        let line_no = best.0.min(map.line_count().saturating_sub(1));
+        let line = map.line_text(line_no);
+        if line.is_empty() {
+            return Some((line_no, 0));
+        }
+        let local_x = position.x - bounds[best.0].origin.x;
+        let run = gpui::TextRun {
+            len: line.len(),
+            font: gpui::font(".SystemUIFont"),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let layout = window
+            .text_system()
+            .layout_line(line, px(14.0), &[run], None);
+        Some((line_no, layout.closest_index_for_x(local_x).min(line.len())))
+    }
+
+    /// Left-press on the reading column: plain press starts a new selection
+    /// at the hit point; shift-press extends the existing selection from
+    /// its fixed anchor (PDF-viewer semantics). State half of the mouse
+    /// handler, testable without GPUI.
+    pub(crate) fn epub_selection_press(
+        &mut self,
+        position: Point<Pixels>,
+        shift: bool,
+        window: &Window,
+    ) {
+        if self.epub_sel_map.is_none() {
+            return;
+        }
+        let Some((line, byte)) = self.epub_sel_hit(position, window) else {
+            return;
+        };
+        let Some(map) = self.epub_sel_map.as_ref() else {
+            return;
+        };
+        if shift && !self.epub_sel.is_empty() {
+            self.epub_sel.extend(map, line, byte);
+        } else {
+            self.epub_sel.begin(map, line, byte);
+        }
+        self.epub_sel_drag = true;
+    }
+
+    /// Press-drag move: extends the selection head while the drag is live.
+    pub(crate) fn epub_selection_drag(
+        &mut self,
+        position: Point<Pixels>,
+        dragging: bool,
+        window: &Window,
+    ) {
+        if !self.epub_sel_drag {
+            return;
+        }
+        if !dragging {
+            self.epub_sel_drag = false;
+            return;
+        }
+        if self.epub_sel_map.is_none() {
+            return;
+        }
+        let Some((line, byte)) = self.epub_sel_hit(position, window) else {
+            return;
+        };
+        let Some(map) = self.epub_sel_map.as_ref() else {
+            return;
+        };
+        self.epub_sel.extend(map, line, byte);
+    }
+
+    /// Release ends the drag but keeps the selection.
+    pub(crate) fn epub_selection_release(&mut self) {
+        self.epub_sel_drag = false;
+    }
+
+    /// Copy the chapter selection to the clipboard in reading order (#394).
+    /// An empty or cleared selection is a silent no-op (no toast), and a
+    /// successful copy shows no toast either, mirroring the PDF and
+    /// spreadsheet copy paths. Read-only: never dirties the tab.
+    pub(crate) fn copy_epub_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.epub_selection_live() {
+            return;
+        }
+        let Some(map) = self.epub_sel_map.as_ref() else {
+            return;
+        };
+        let Some(sel) = self.epub_sel.selection() else {
+            return;
+        };
+        let text = omni_core::epub_selection::selection_text(map, sel);
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// Test seam: build a live multi-char selection over the first line so
+    /// windowed dispatch tests can exercise the Copy Selection gates
+    /// without synthesizing pointer geometry.
+    #[cfg(test)]
+    pub(crate) fn epub_selection_set_for_test(&mut self) {
+        let Some(map) = self.epub_sel_map.clone() else {
+            return;
+        };
+        let len = map.line_text(0).len();
+        if len == 0 {
+            return;
+        }
+        self.epub_sel.begin(&map, 0, 0);
+        self.epub_sel.extend(&map, 0, len);
     }
 }
 
@@ -851,7 +1027,9 @@ impl LargeFile {
 
         // Chapter body: themed reading column, or an inline notice when
         // the chapter file is missing / unextractable — never a blank
-        // surface, never a panic.
+        // surface, never a panic. Text renders as selectable line boxes
+        // (#394): pointer events on the scroll container map into the pure
+        // selection model, and selected lines get per-line highlights.
         let theme = cx.theme();
         let mut content = div()
             .id("epub-content")
@@ -859,7 +1037,27 @@ impl LargeFile {
             .min_h_0()
             .overflow_y_scroll()
             .px_2()
-            .py_3();
+            .py_3()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.epub_selection_press(event.position, event.modifiers.shift, window);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let was_drag = this.epub_sel_drag;
+                this.epub_selection_drag(event.position, event.dragging(), window);
+                if this.epub_sel_drag || (was_drag && !this.epub_sel_drag) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    this.epub_selection_release();
+                }),
+            );
         if !navigable {
             content = content.child(
                 div()
@@ -881,13 +1079,49 @@ impl LargeFile {
                     );
                 }
                 ReaderContent::Available(text) => {
-                    content = content.child(
-                        div()
-                            .max_w(px(720.))
-                            .text_size(px(14.))
-                            .text_color(theme.foreground)
-                            .child(text.clone()),
-                    );
+                    // Selectable line boxes (#394): one div per rendered
+                    // line, in reading order, so hit-testing and highlights
+                    // are line-accurate. Bounds are captured at prepaint so
+                    // the pointer handlers can map into (line, byte)
+                    // coordinates without re-walking the element tree.
+                    let map = ChapterLineMap::new(text);
+                    let mut selected = vec![false; map.line_count()];
+                    if self.epub_selection_live()
+                        && let Some(sel) = self.epub_sel.selection()
+                    {
+                        for (line, _, _) in
+                            omni_core::epub_selection::selection_line_spans(&map, sel)
+                        {
+                            if let Some(flag) = selected.get_mut(line) {
+                                *flag = true;
+                            }
+                        }
+                    }
+                    let bounds_arc = self.epub_sel_line_bounds.clone();
+                    let mut column = div()
+                        .max_w(px(720.))
+                        .text_size(px(14.))
+                        .text_color(theme.foreground)
+                        .on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut slot) = bounds_arc.lock() {
+                                *slot = children;
+                            }
+                        });
+                    for i in 0..map.line_count() {
+                        let line = map.line_text(i).to_owned();
+                        column = column.child(
+                            div()
+                                .id(("epub-line", i))
+                                .w_full()
+                                .when(selected[i], |row| row.bg(rgba(0x3b82f633)))
+                                .child(if line.is_empty() {
+                                    "\u{00a0}".to_owned()
+                                } else {
+                                    line
+                                }),
+                        );
+                    }
+                    content = content.child(column);
                 }
                 ReaderContent::Unavailable => {
                     content = content.child(
@@ -908,8 +1142,13 @@ impl LargeFile {
         }
 
         // Context menu: the same registry rows the palette and shortcuts
-        // show, plus the shared external-handoff tail.
+        // show, plus the shared external-handoff tail. Copy Selection
+        // appears only while a chapter selection is live (#394).
+        let has_selection = self.epub_selection_live();
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+            if matches!(c, crate::commands::Command::CopyEpubSelection) {
+                return has_selection;
+            }
             matches!(
                 c,
                 crate::commands::Command::NextChapter

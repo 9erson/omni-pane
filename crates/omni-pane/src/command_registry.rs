@@ -22,6 +22,9 @@ pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
 /// EPUB reading surface (#383): attached by the reader surface embedded in
 /// the paged view when the pager classifies the file as an EPUB.
 pub(crate) const KEY_CTX_EPUB: &str = "EpubReader";
+/// #394: ⌘C under the reader's own non-input context, so a focused edit
+/// input (chapter search fields etc.) keeps its own copy.
+pub(crate) const KEY_CTX_EPUB_NON_INPUT: &str = "EpubReader && !Input";
 pub(crate) const KEY_CTX_FIND_ROOTS: &str = "FindRoots";
 pub(crate) const KEY_CTX_FILES: &str = "Files";
 
@@ -968,6 +971,14 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ExportEpubPdf,
         CommandScope::EpubReader,
     ),
+    // #394: palette row gated additionally on a live chapter selection
+    // (the workspace's palette gate), mirroring the PDF viewer's Copy
+    // Selection row.
+    spec(
+        "Copy Selection",
+        Command::CopyEpubSelection,
+        CommandScope::EpubReader,
+    ),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
@@ -1243,6 +1254,9 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     // #384: Export Book as PDF under the reader's own key context so it
     // never shadows editor shortcuts.
     ("cmd-shift-e", Command::ExportEpubPdf, KEY_CTX_EPUB),
+    // #394: ⌘C copies the chapter text selection; the non-input context
+    // keeps a focused edit input's own ⌘C, mirroring the PDF viewer.
+    ("cmd-c", Command::CopyEpubSelection, KEY_CTX_EPUB_NON_INPUT),
 ];
 
 pub(crate) fn requires_loaded_view(command: &Command) -> bool {
@@ -1297,6 +1311,7 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::BrowserNav(_) => Some(KEY_CTX_BROWSER),
         Command::NextChapter | Command::PreviousChapter => Some(KEY_CTX_EPUB),
         Command::ExportEpubPdf => Some(KEY_CTX_EPUB),
+        Command::CopyEpubSelection => Some(KEY_CTX_EPUB),
         _ => None,
     }
 }

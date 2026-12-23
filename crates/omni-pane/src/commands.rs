@@ -182,6 +182,13 @@ pub(super) enum Command {
     /// `EpubReader`; toolbar, keyboard, palette and the reader context menu
     /// share it.
     ExportEpubPdf,
+    /// EPUB reading-surface copy (#394): copy the live chapter text
+    /// selection to the clipboard in reading order. Registered under
+    /// `EpubReader` with ⌘C outside focused inputs; a silent no-op without
+    /// a selection, and the palette/context-menu row only shows while a
+    /// selection exists. The surface stays read-only — this never dirties
+    /// the tab or writes the book.
+    CopyEpubSelection,
     Viewer(crate::viewer_commands::ViewerCommand),
 }
 
@@ -1685,6 +1692,29 @@ impl Workspace {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("book");
                 self.export_epub_pdf(directory, &format!("{stem}.pdf"), path.clone(), plan, w, cx);
             }
+            Command::CopyEpubSelection => {
+                // #394: same EPUB-tab gate as chapter navigation, plus the
+                // reading surface's own live-selection gate (the registry
+                // row only exists while a selection does). Empty or cleared
+                // selection: silent no-op, no toast.
+                let current = self.state.current();
+                let active = self.state.tab(current);
+                if !command_applies(
+                    active,
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &cmd,
+                    self.epub_reader_active(cx),
+                ) {
+                    return;
+                }
+                if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
+                    view.update(cx, |large, cx| large.copy_epub_selection(cx));
+                }
+            }
             Command::Viewer(viewer_command) => {
                 // Image transform presets execute in the shell against the
                 // tab's source path; every other viewer verb dispatches to
@@ -1910,6 +1940,17 @@ impl Workspace {
             .is_some_and(|large| large.read(cx).reader().is_some())
     }
 
+    /// Whether the active tab's EPUB reading surface holds a live chapter
+    /// text selection (#394) — the extra gate on top of `epub_reader_active`
+    /// that keeps the Copy Selection registry row out of the palette and
+    /// reader context menu until a selection exists.
+    pub(crate) fn epub_selection_live(&self, cx: &App) -> bool {
+        self.views
+            .get(&self.state.current())
+            .and_then(|v| v.as_large())
+            .is_some_and(|large| large.read(cx).epub_selection_live())
+    }
+
     pub(super) fn palette_matches(&self, w: &Window, cx: &App) -> Vec<(String, Command)> {
         use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
         // The active tab's ownership gate, shared by every Commands-mode
@@ -1938,6 +1979,9 @@ impl Workspace {
         let md_toolbar = self.markdown_toolbar_state(self.state.current());
         let gate = |command: &Command| {
             (*command != Command::CloseReading || self.readings.contains_key(&self.state.current()))
+                // #394: Copy Selection only exists while a chapter selection
+                // is live on the active reading surface.
+                && (*command != Command::CopyEpubSelection || self.epub_selection_live(cx))
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
                 && !(paged && crate::command_registry::requires_loaded_view(command))
