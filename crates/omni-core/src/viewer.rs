@@ -3257,7 +3257,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn ai_pset_and_ofd_files_route_to_pdf_viewer_or_readonly_inspection() {
         // PDF-compatible Adobe Illustrator (#435): a leading %PDF stream opens
         // the PDF viewer regardless of the .ai extension.
