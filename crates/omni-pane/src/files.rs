@@ -914,9 +914,12 @@ impl Files {
         // surviving primary instead of dangling on the invisible path; the
         // refresh completion re-syncs the mirror from the multi-selection.
         if self.hidden
-            || !path
-                .components()
-                .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+            || !path.components().any(|c| {
+                let bytes = c.as_os_str().as_encoded_bytes();
+                // A dot-prefixed name is at least "." + one byte, and the
+                // literal `.`/`..` traversal components are not names.
+                bytes.len() > 2 && bytes[0] == b'.'
+            })
         {
             self.selected = Some(path.clone());
         }
@@ -1006,7 +1009,7 @@ impl Files {
             }
         }
     }
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         // #276: ordinary refreshes (watcher, operations, toggles) leave any
         // pending navigation scroll reset alone.
         self.refresh_with(omni_core::scan_generation::ScrollIntent::Keep, cx)
@@ -1117,7 +1120,17 @@ impl Files {
                 } else {
                     let present = this.selectable_snapshot();
                     this.selection.retain_present(&present);
-                    if this.history.current().is_some() || !this.selection.is_empty() {
+                    if this.selection.is_empty() {
+                        // The prune emptied a previously non-empty model —
+                        // an all-hidden toggle-off, an external deletion, a
+                        // folder collapse. Clear the single mirror on BOTH
+                        // surfaces: a vanished path left in `selected` would
+                        // keep feeding Copy Path / Reveal / creation targets
+                        // as an invisible selection. A model that was
+                        // already empty never reaches this branch, so
+                        // reveal's standalone sidebar mirror stays protected.
+                        this.selected = None;
+                    } else {
                         this.selected = this.selection.primary().map(Path::to_path_buf);
                         // #358: pruning down to one survivor re-syncs the
                         // mirror so the lone row never loses its highlight.

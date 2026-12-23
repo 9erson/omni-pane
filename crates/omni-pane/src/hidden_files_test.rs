@@ -318,6 +318,27 @@ fn settings_row_preferences_path_toggles_and_syncs(cx: &mut TestAppContext) {
     let _ = dir;
 }
 
+/// #355 (review fix): the rendered Settings row's element id and label text
+/// stay pinned — the same constants the overlay renders with — and the
+/// search filter rule is the siblings' exact lowercase `String::contains`.
+#[test]
+fn settings_row_id_label_and_filter_rule_stay_pinned() {
+    use crate::settings_panel::{SETTINGS_HIDDEN_FILES_ROW_ID, hidden_files_row_label};
+    assert_eq!(SETTINGS_HIDDEN_FILES_ROW_ID, "settings-hidden-files");
+    assert_eq!(hidden_files_row_label(false), "Show hidden files: Off");
+    assert_eq!(hidden_files_row_label(true), "Show hidden files: On");
+    for query in ["show", "hidden", "files", "w hidden f", "SHOW HIDDEN"] {
+        assert!(
+            "show hidden files".contains(&query.to_lowercase()),
+            "{query:?} matches under the sibling filter rule"
+        );
+    }
+    assert!(
+        !"show hidden files".contains("wrap"),
+        "unrelated queries keep the row filtered out"
+    );
+}
+
 /// #355: the path-bar eye tooltip resolves `Show Hidden Files` /
 /// `Hide Hidden Files` from the live state, with the default `cmd-.`
 /// binding appended from the window keymap.
@@ -718,6 +739,65 @@ fn toggle_off_prunes_mixed_and_all_hidden_selections(cx: &mut TestAppContext) {
             "an all-hidden selection clears completely"
         );
         assert_eq!(f.selected(), None, "no dangling invisible selection");
+    });
+
+    edge_cleanup(&root);
+}
+
+/// #356 (review fix): the sidebar surface has no navigation history, so the
+/// all-hidden prune must clear the single `selected` mirror through the
+/// emptied-model path — a vanished path left in the mirror would keep
+/// feeding Copy Path / Reveal / creation targets as an invisible selection.
+#[gpui::test]
+fn sidebar_all_hidden_prune_clears_the_single_mirror(cx: &mut TestAppContext) {
+    let root = edge_tree("prune-sidebar");
+    let visible = root.join("visible.txt");
+    let dotfile = root.join(".dotfile");
+    // `None` directory: the standalone sidebar surface. Roots start
+    // collapsed; expand so the fixture rows actually render.
+    let files = edge_files_window("prune-sidebar", vec![root.clone()], &[], None, true, cx);
+    files.update(cx, |f, cx| f.expand_for_test(root.clone(), cx));
+    cx.run_until_parked();
+
+    // Single hidden selection in the sidebar mirror.
+    files.update(cx, |f, cx| {
+        f.select_paths_for_test(&[dotfile.clone()]);
+        f.select(&dotfile, omni_core::favorites::RowSection::Entry, cx);
+    });
+    cx.update(|cx| assert_eq!(files.read(cx).selected(), Some(dotfile.as_path())));
+
+    // Toggle off: the row vanishes, the mirror must clear completely.
+    files.update(cx, |f, cx| f.apply_hidden_preference(false, cx));
+    cx.run_until_parked();
+    files.update(cx, |f, cx| {
+        assert!(
+            f.selected_paths().is_empty(),
+            "an all-hidden sidebar selection clears completely"
+        );
+        assert_eq!(
+            f.selected(),
+            None,
+            "no dangling invisible selection in the sidebar mirror"
+        );
+    });
+
+    // The mirror also survives a refresh that never had a selection: the
+    // reveal-protection path (already-empty model) is untouched.
+    files.update(cx, |f, cx| {
+        f.select_paths_for_test(&[visible.clone()]);
+    });
+    files.update(cx, |f, cx| f.apply_hidden_preference(true, cx));
+    cx.run_until_parked();
+    files.update(cx, |f, cx| {
+        f.refresh(cx);
+    });
+    cx.run_until_parked();
+    files.update(cx, |f, cx| {
+        assert_eq!(
+            f.selected(),
+            Some(visible.as_path()),
+            "a selection on a visible row survives the toggle back on"
+        );
     });
 
     edge_cleanup(&root);

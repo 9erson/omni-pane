@@ -639,6 +639,17 @@ pub(crate) fn render_logging_section(
 
 use crate::Workspace;
 
+/// The Settings Show-hidden-files row's element id and label text, shared
+/// with the tests so the rendered wiring stays pinned without a UI pass.
+pub(crate) const SETTINGS_HIDDEN_FILES_ROW_ID: &str = "settings-hidden-files";
+
+pub(crate) fn hidden_files_row_label(show_hidden_files: bool) -> String {
+    format!(
+        "Show hidden files: {}",
+        if show_hidden_files { "On" } else { "Off" }
+    )
+}
+
 pub(crate) fn render_overlay_settings(
     this: &Workspace,
     overlay: &crate::commands::Overlay,
@@ -698,15 +709,8 @@ pub(crate) fn render_overlay_settings(
         .when("show hidden files".contains(&query), |el| {
             el.child(
                 div()
-                    .id("settings-hidden-files")
-                    .child(format!(
-                        "Show hidden files: {}",
-                        if settings.show_hidden_files {
-                            "On"
-                        } else {
-                            "Off"
-                        }
-                    ))
+                    .id(SETTINGS_HIDDEN_FILES_ROW_ID)
+                    .child(hidden_files_row_label(settings.show_hidden_files))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let mut settings = this.settings().clone();
                         settings.show_hidden_files = !settings.show_hidden_files;
