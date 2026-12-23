@@ -568,9 +568,180 @@ pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Optio
         return ext_format;
     };
     match infer::get(buf) {
-        Some(ty) => image_format_from_mime(ty.mime_type(), ext_format),
-        None => detect_isobmff_image_format(buf, ext_format).or(ext_format),
+        Some(ty) => {
+            let mime = ty.mime_type();
+            if mime == "image/svg+xml" {
+                return Some("SVG");
+            }
+            // Known binary magic (images, PDF, archives, audio, executables)
+            // wins over a misnamed extension: the format maps from the mime
+            // alone, so a PNG named `.svg` stays `PNG` and PDF/zip content
+            // named `.svg` never reaches the SVG image viewer (#377).
+            image_format_from_mime(mime, ext_format)
+        }
+        None => detect_isobmff_image_format(buf, ext_format)
+            .or_else(|| {
+                // `.svg` files with textual SVG preambles (BOM, whitespace,
+                // XML declaration, DOCTYPE, comments, `<svg`) classify as SVG
+                // even when `infer` sees no type; other text keeps the
+                // extension fallback.
+                (ext_format == Some("SVG") && looks_like_svg_preamble(buf)).then_some("SVG")
+            })
+            .or(ext_format),
     }
+}
+
+/// True when bytes plausibly begin SVG text: a UTF-8 or UTF-16 BOM, ASCII
+/// whitespace, an XML declaration, an SVG DOCTYPE, XML comments, or an `<svg`
+/// preamble tag. Only consulted for `.svg` extensions when no binary magic
+/// signature matched (#377).
+pub fn looks_like_svg_preamble(buf: &[u8]) -> bool {
+    let mut body = buf;
+    if let Some(rest) = body.strip_prefix(&[0xEF, 0xBB, 0xBF][..]) {
+        body = rest;
+    } else if body.starts_with(&[0xFF, 0xFE]) || body.starts_with(&[0xFE, 0xFF]) {
+        return true;
+    }
+    let trimmed = {
+        let mut start = 0;
+        while start < body.len() && (body[start] as char).is_ascii_whitespace() {
+            start += 1;
+        }
+        &body[start..]
+    };
+    let starts_with_ignore_case = |prefix: &[u8]| {
+        trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+    if starts_with_ignore_case(b"<svg") {
+        return true;
+    }
+    if starts_with_ignore_case(b"<?xml") || starts_with_ignore_case(b"<!--") {
+        return true;
+    }
+    if starts_with_ignore_case(b"<!doctype") {
+        let head_end = trimmed.len().min(1024);
+        let head = &trimmed[..head_end];
+        return head.windows(3).any(|w| w.eq_ignore_ascii_case(b"svg"));
+    }
+    false
+}
+
+const SVG_XMLNS: &str = "http://www.w3.org/2000/svg";
+
+/// A rendering-time SVG rejection or XML diagnostic.
+///
+/// Malformed XML keeps the exact `line`/`column` from the parser.
+pub type SvgPrepareError = SvgXmlError;
+
+fn svg_prepare_error(message: impl Into<String>) -> SvgPrepareError {
+    SvgPrepareError {
+        line: 1,
+        col: 1,
+        message: message.into(),
+    }
+}
+
+/// Prepared SVG source ready for safe rasterization.
+#[derive(Debug)]
+pub struct PreparedSvg {
+    /// Normalized source (the default SVG namespace is injected in memory when
+    /// the root `<svg>` element omits `xmlns`; the file on disk is untouched).
+    pub text: String,
+}
+
+/// Enforce the [`MAX_SVG_INSPECT_BYTES`] cap, reject non-SVG XML roots cleanly,
+/// preserve exact [`SvgXmlError`] line/column diagnostics on malformed XML, and
+/// inject the default SVG XML namespace in memory when the root `<svg>` element
+/// omits it. Pure: never touches the file on disk (#377).
+pub fn prepare_svg_for_render(text: &str) -> Result<PreparedSvg, SvgPrepareError> {
+    if text.len() > MAX_SVG_INSPECT_BYTES {
+        return Err(svg_prepare_error("SVG exceeds 4 MiB inspection limit"));
+    }
+    let doc = match roxmltree::Document::parse(text) {
+        Ok(doc) => doc,
+        Err(err) => {
+            let pos = err.pos();
+            return Err(SvgPrepareError {
+                line: pos.row as usize,
+                col: pos.col as usize,
+                message: err.to_string(),
+            });
+        }
+    };
+    let root = doc.root_element();
+    if root.tag_name().name() != "svg" {
+        return Err(svg_prepare_error(format!(
+            "Not an SVG document: root element is <{}>",
+            root.tag_name().name()
+        )));
+    }
+    let missing_ns = root.tag_name().namespace().is_none()
+        && !root
+            .attributes()
+            .any(|a| a.namespace().is_none() && a.name() == "xmlns");
+    if !missing_ns {
+        return Ok(PreparedSvg {
+            text: text.to_owned(),
+        });
+    }
+    // Inject `xmlns="http://www.w3.org/2000/svg"` into the opening `<svg` tag
+    // in memory only. usvg requires the namespace to parse the tree.
+    let mut out = String::with_capacity(text.len() + SVG_XMLNS.len() + 10);
+    let bytes = text.as_bytes();
+    let mut injected = false;
+    let mut i = 0;
+    while i < text.len() {
+        if !injected
+            && bytes[i..].starts_with(b"<svg")
+            && bytes
+                .get(i + 4)
+                .is_some_and(|c| c.is_ascii_whitespace() || *c == b'>' || *c == b'/')
+        {
+            out.push_str("<svg xmlns=\"");
+            out.push_str(SVG_XMLNS);
+            out.push('"');
+            injected = true;
+            i += 4;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    debug_assert!(injected, "root <svg> tag must exist in well-formed source");
+    Ok(PreparedSvg { text: out })
+}
+
+/// Maximum raster pixel size for one SVG axis, matching the raster-image cap.
+pub const SVG_RASTER_MAX_PX: u32 = 8192;
+
+/// Rounds and clamps SVG logical dimensions to at least 1×1 px.
+pub fn clamp_svg_logical_size(width: f64, height: f64) -> (u32, u32) {
+    let clamp = |v: f64| -> u32 {
+        if !v.is_finite() {
+            return 1;
+        }
+        (v.round() as i64).clamp(1, u32::MAX as i64) as u32
+    };
+    (clamp(width), clamp(height))
+}
+
+/// Pure bounded raster-target planner (#377): scale the clamped logical size by
+/// `scale` (2x Retina) and clamp each axis to `1..=[SVG_RASTER_MAX_PX]`.
+/// Returns the raster target and whether the limit actually capped an axis
+/// (only then may the viewer report downsampling).
+pub fn plan_svg_raster_target(logical: (u32, u32), scale: f64) -> ((u32, u32), bool) {
+    let cap = |v: f64| -> u32 {
+        if !v.is_finite() || v < 1.0 {
+            return 1;
+        }
+        (v.round() as u32).clamp(1, SVG_RASTER_MAX_PX)
+    };
+    let scaled_w = logical.0 as f64 * scale;
+    let scaled_h = logical.1 as f64 * scale;
+    let target = (cap(scaled_w), cap(scaled_h));
+    let capped = scaled_w > SVG_RASTER_MAX_PX as f64 || scaled_h > SVG_RASTER_MAX_PX as f64;
+    (target, capped)
 }
 
 fn is_pdf_extension(path: &Path) -> bool {
@@ -3068,6 +3239,131 @@ mod tests {
         assert!(!static_meta.is_animated());
         assert_eq!(static_meta.lossless, Some(false));
         assert_eq!(static_meta.duration_ms, None);
+    }
+
+    #[test]
+    fn svg_extension_with_binary_magic_stays_out_of_the_svg_viewer() {
+        // Known binary magic wins over a misnamed `.svg` extension: PNG/HEIC
+        // content is still routed by its real format; PDF stays None (never
+        // the SVG image viewer).
+        assert_eq!(
+            detect_image_format_from_bytes(Path::new("fake.svg"), Some(PNG_HEAD)),
+            Some("PNG")
+        );
+        assert_eq!(
+            detect_image_format_from_bytes(Path::new("fake.svg"), Some(PDF_HEAD)),
+            None
+        );
+        assert_eq!(
+            detect_image_format_from_bytes(Path::new("fake.svg"), Some(HEIC_HEAD)),
+            Some("HEIC")
+        );
+
+        // Text and SVG preambles keep the .svg classification.
+        assert_eq!(
+            detect_image_format_from_bytes(
+                Path::new("a.svg"),
+                Some(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+            ),
+            Some("SVG")
+        );
+    }
+
+    #[test]
+    fn svg_preamble_sniffing_accepts_headers_and_rejects_binary() {
+        assert!(looks_like_svg_preamble(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+        ));
+        assert!(looks_like_svg_preamble(b"<?xml version=\"1.0\"?><svg/>"));
+        assert!(looks_like_svg_preamble(b"\xEF\xBB\xBF<svg/>"));
+        assert!(looks_like_svg_preamble(b"\xFF\xFE<svg/>"));
+        assert!(looks_like_svg_preamble(b"\n  \t <svg/>"));
+        assert!(looks_like_svg_preamble(
+            b"<!-- generated icon --><svg viewBox=\"0 0 8 8\"/>"
+        ));
+        assert!(looks_like_svg_preamble(
+            b"<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\"><svg/>"
+        ));
+        assert!(!looks_like_svg_preamble(PNG_HEAD));
+        assert!(!looks_like_svg_preamble(PDF_HEAD));
+        assert!(!looks_like_svg_preamble(b""));
+    }
+
+    #[test]
+    fn prepare_svg_rejects_non_svg_roots_cap_and_malformed_xml() {
+        // Non-SVG XML root rejected cleanly.
+        let err = prepare_svg_for_render("<?xml version=\"1.0\"?><project/>").unwrap_err();
+        assert!(err.message.contains("project"), "got: {}", err.message);
+        assert_eq!((err.line, err.col), (1, 1));
+
+        // Malformed XML keeps exact line/column diagnostics (parity with
+        // inspect_svg's xml_error).
+        let broken = "<svg>\n  <rect\n</svg>";
+        let err = prepare_svg_for_render(broken).unwrap_err();
+        let inspected = inspect_svg(broken).xml_error.expect("parity error");
+        assert_eq!(err, inspected);
+
+        // Oversized source rejected at the 4 MiB cap.
+        let big = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">{}</svg>",
+            " ".repeat(MAX_SVG_INSPECT_BYTES)
+        );
+        let err = prepare_svg_for_render(&big).unwrap_err();
+        assert!(err.message.contains("4 MiB"));
+
+        // Valid source passes through unchanged.
+        let ok = prepare_svg_for_render(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>",
+        )
+        .unwrap();
+        assert_eq!(
+            ok.text,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>"
+        );
+    }
+
+    #[test]
+    fn prepare_svg_injects_missing_xmlns_in_memory_only() {
+        let cases = [
+            "<svg width=\"8\" height=\"8\"/>",
+            "<?xml version=\"1.0\"?>\n<svg width=\"8\" height=\"8\"/>",
+        ];
+        for src in cases {
+            let prepared = prepare_svg_for_render(src).unwrap();
+            assert!(
+                prepared
+                    .text
+                    .contains("<svg xmlns=\"http://www.w3.org/2000/svg\""),
+                "missing xmlns must be injected into: {}",
+                prepared.text
+            );
+            assert!(
+                prepared.text.contains("width=\"8\" height=\"8\"/>"),
+                "existing attributes preserved in: {}",
+                prepared.text
+            );
+        }
+        // Self-closing tag form also gets the namespace.
+        let prepared = prepare_svg_for_render("<svg/>").unwrap();
+        assert_eq!(prepared.text, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    }
+
+    #[test]
+    fn svg_raster_planner_rounds_clamps_and_reports_cap() {
+        // Sub-pixel sizes round up to at least 1x1 px.
+        assert_eq!(clamp_svg_logical_size(0.2, 0.4), (1, 1));
+        assert_eq!(clamp_svg_logical_size(15.6, 0.0), (16, 1));
+        assert_eq!(clamp_svg_logical_size(f64::NAN, 12.0), (1, 12));
+
+        // Initial 2x Retina target.
+        assert_eq!(plan_svg_raster_target((16, 16), 2.0).0, (32, 32));
+        assert!(!plan_svg_raster_target((16, 16), 2.0).1);
+
+        // Bounded to 1..=8192.
+        let (target, capped) = plan_svg_raster_target((20000, 3), 2.0);
+        assert_eq!(target, (SVG_RASTER_MAX_PX, 6));
+        assert!(capped, "capped axis reports downsampling");
+        assert_eq!(plan_svg_raster_target((1, 1), 2.0).0, (2, 2));
     }
 
     #[test]

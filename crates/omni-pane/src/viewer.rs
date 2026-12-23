@@ -26,7 +26,8 @@ use omni_core::{
         NativeImageInfo, decode_native_image, probe_native_image_info, write_svg_copy_exclusive,
     },
     viewer::{
-        AnimationMetadata, SvgInfo, detect_image_format, inspect_image_animation, inspect_svg,
+        AnimationMetadata, MAX_SVG_INSPECT_BYTES, SvgInfo, detect_image_format,
+        inspect_image_animation, inspect_svg,
     },
 };
 use std::{
@@ -41,7 +42,6 @@ use std::{
 const LARGE_IMAGE_LIMIT: u32 = 8192;
 const MAX_TAB_CACHE_ENTRIES: usize = 1;
 const PAN_STEP_PX: f64 = 40.0;
-const SVG_RASTER_SCALE: f32 = 2.0;
 const MAX_SVG_SPLIT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Per-tab bounded GPUI `ImageCache` so decoded textures are capped per tab and
@@ -189,6 +189,14 @@ enum ProbedImage {
         dimensions: (u32, u32),
         is_large: bool,
         target: (u32, u32),
+        image: Arc<RenderImage>,
+    },
+    /// Fully rasterized SVG: logical dimensions, planned raster target, and
+    /// the rendered image produced off the main thread (#377).
+    Svg {
+        dimensions: (u32, u32),
+        target: (u32, u32),
+        capped: bool,
         image: Arc<RenderImage>,
     },
 }
@@ -500,10 +508,46 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
 
     let exif = read_exif(path);
     if format == "SVG" {
-        let svg_text = (file_size <= MAX_SVG_SPLIT_BYTES)
-            .then(|| fs::read_to_string(path).ok())
-            .flatten();
+        // Inspect, normalize, and rasterize on this background thread (#377).
+        // Oversized SVGs never read past the cap; errors land in the standard
+        // ViewerShell error card.
+        if file_size > MAX_SVG_INSPECT_BYTES as u64 {
+            return empty_outcome(
+                stamp,
+                file_size,
+                format,
+                exif,
+                Err("SVG exceeds 4 MiB inspection limit".into()),
+            );
+        }
+        let svg_text = match fs::read(path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => Some(text),
+                Err(_) => None,
+            },
+            Err(err) => {
+                return empty_outcome(
+                    stamp,
+                    file_size,
+                    format,
+                    exif,
+                    Err(crate::file_watch::short_error(
+                        &err.to_string(),
+                        "Unable to decode image",
+                    )),
+                );
+            }
+        };
         let svg_info = svg_text.as_deref().map(inspect_svg);
+        let result = match svg_text.as_deref() {
+            Some(text) => crate::svg_raster::rasterize_svg(text).map(|raster| ProbedImage::Svg {
+                dimensions: raster.logical,
+                target: raster.target,
+                capped: raster.capped,
+                image: raster.image,
+            }),
+            None => Err("SVG file is not valid UTF-8".into()),
+        };
         return ProbeOutcome {
             stamp,
             file_size,
@@ -513,7 +557,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             native_info: None,
             svg_info,
             svg_text,
-            result: Ok(ProbedImage::Standard { dimensions: None }),
+            result,
         };
     }
 
@@ -1080,6 +1124,7 @@ impl ImageView {
         let generation = self.shell.watch.generation();
         self.probed = false;
         self.error = None;
+        self.dimensions = None;
         self.resize_debounce = None;
         self.svg_render_task = None;
         if !self.svg_split {
@@ -1108,7 +1153,9 @@ impl ImageView {
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     if let Ok(
-                        ProbedImage::Large { image, .. } | ProbedImage::NativeDecoded { image, .. },
+                        ProbedImage::Large { image, .. }
+                        | ProbedImage::NativeDecoded { image, .. }
+                        | ProbedImage::Svg { image, .. },
                     ) = outcome.result
                     {
                         cx.drop_image(image, Some(window));
@@ -1159,6 +1206,24 @@ impl ImageView {
                         image,
                     }) => {
                         this.is_large = is_large;
+                        this.is_native_decoded = true;
+                        this.dimensions = Some(dimensions);
+                        this.clamp_current_pan();
+                        this.downscale_target = target;
+                        if let Some(old) = this.large_image.replace(image) {
+                            cx.drop_image(old, Some(window));
+                        }
+                        this.error = None;
+                    }
+                    Ok(ProbedImage::Svg {
+                        dimensions,
+                        target,
+                        capped,
+                        image,
+                    }) => {
+                        // Rendered off the main thread; the SVG draws through
+                        // its own Arc<RenderImage> (no GPUI asset load).
+                        this.is_large = capped;
                         this.is_native_decoded = true;
                         this.dimensions = Some(dimensions);
                         this.clamp_current_pan();
@@ -1234,20 +1299,13 @@ impl ImageView {
         if !self.probed || self.is_large || self.is_native_decoded || self.error.is_some() {
             return;
         }
-        let is_svg = self.format == "SVG";
         let loaded = self.cache.update(cx, |cache, _| cache.poll_loaded());
         match loaded {
             Some(Ok(render_image)) => {
-                if is_svg || self.dimensions.is_none() {
+                if self.dimensions.is_none() {
                     let raw = render_image.size(0);
-                    let (w, h) = if is_svg {
-                        (
-                            ((raw.width.0 as f32) / SVG_RASTER_SCALE).round().max(1.0) as u32,
-                            ((raw.height.0 as f32) / SVG_RASTER_SCALE).round().max(1.0) as u32,
-                        )
-                    } else {
-                        (raw.width.0.max(1) as u32, raw.height.0.max(1) as u32)
-                    };
+                    let w = raw.width.0.max(1) as u32;
+                    let h = raw.height.0.max(1) as u32;
                     self.dimensions = Some((w, h));
                     self.clamp_current_pan();
                 }
@@ -1444,13 +1502,8 @@ impl Render for ImageView {
                 .h(px(dh as f32))
                 .into_any_element()
         } else {
-            // Unsized SVG before first rasterization completes: mount `img(path)` inside
-            // the tab cache so `BoundedTabImageCache::load` decodes and reports dimensions.
-            img(self.path.clone())
-                .id(("viewer-img", self.shell.watch.generation()))
-                .w(px(0.))
-                .h(px(0.))
-                .into_any_element()
+            // Probed but not yet displayable: nothing to draw this frame.
+            div().size_full().into_any_element()
         };
 
         let preview_surface = self
@@ -1681,7 +1734,7 @@ mod tests {
             })
         ));
 
-        // SVG defers dimensions to GPUI's resvg loader while populating static SVG info.
+        // SVG rasterizes on the probe thread with planned dimensions and info.
         let svg_path = dir.join("shape.svg");
         fs::write(
             &svg_path,
@@ -1690,13 +1743,42 @@ mod tests {
         .unwrap();
         let svg = probe_image_on_disk(&svg_path, (1024, 1024));
         assert_eq!(svg.format, "SVG");
-        assert!(matches!(
-            svg.result,
-            Ok(ProbedImage::Standard { dimensions: None })
-        ));
+        let Ok(ProbedImage::Svg {
+            dimensions, target, ..
+        }) = svg.result
+        else {
+            panic!("SVG must rasterize into ProbedImage::Svg");
+        };
+        assert_eq!(dimensions, (16, 16));
+        assert_eq!(target, (32, 32));
         let info = svg.svg_info.expect("svg static inspection");
         assert_eq!(info.view_box.as_deref(), Some("0 0 16 16"));
         assert_eq!(info.element_count, 2);
+
+        // SVG missing the xmlns attribute still rasterizes via in-memory
+        // namespace injection.
+        let ns_path = dir.join("no-xmlns.svg");
+        fs::write(
+            &ns_path,
+            b"<svg viewBox=\"0 0 8 8\" width=\"8\" height=\"8\"/>",
+        )
+        .unwrap();
+        let ns = probe_image_on_disk(&ns_path, (1024, 1024));
+        assert!(matches!(ns.result, Ok(ProbedImage::Svg { .. })));
+
+        // Malformed SVG reports a line/column diagnostic in the error card.
+        let bad_path = dir.join("broken.svg");
+        fs::write(&bad_path, b"<svg>\n  <rect\n</svg>").unwrap();
+        let bad = probe_image_on_disk(&bad_path, (1024, 1024));
+        let reason = bad.result.err().expect("malformed SVG must error");
+        assert!(reason.contains("line 3"), "got: {reason}");
+
+        // Non-SVG XML with an .svg extension rejects cleanly.
+        let xml_path = dir.join("project.svg");
+        fs::write(&xml_path, b"<?xml version=\"1.0\"?><project/>").unwrap();
+        let xml = probe_image_on_disk(&xml_path, (1024, 1024));
+        let reason = xml.result.err().expect("non-SVG root must error");
+        assert!(reason.contains("Not an SVG document"), "got: {reason}");
 
         // Corrupt HEIC keeps HEIC format label and surfaces a clean error card.
         let corrupt_heic = dir.join("broken.heic");
