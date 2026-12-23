@@ -1103,7 +1103,7 @@ impl AudioView {
                 self.meta
                     .edit_refusal
                     .clone()
-                    .unwrap_or_else(|| "PCM16 WAV".into()),
+                    .unwrap_or_else(|| "PCM/float WAV".into()),
             ));
             if self.meta.streams > 0 {
                 rows.push((
@@ -1569,7 +1569,7 @@ impl AudioView {
 
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
         let (Some(buf), Some(expected)) = (&self.edit_buffer, self.edit_baseline) else {
-            let reason = "Open a writable 16-bit PCM WAV in Edit before saving".to_owned();
+            let reason = "Open a writable PCM or float WAV in Edit before saving".to_owned();
             self.edit_status = Some(reason.clone());
             cx.notify();
             return Task::ready(Err(reason));
@@ -2967,11 +2967,67 @@ mod tests {
         let wrong = dir.write("bad.wav", b"ID3 invalid bytes").unwrap();
         assert!(load_edit(&wrong, None).is_err());
         let file = dir.write("audio.mp3", &rising_sine_wav_bytes()).unwrap();
-        assert!(load_edit(&file, None).is_ok(), "actual PCM16 matters");
+        assert!(load_edit(&file, None).is_ok(), "actual WAV content matters");
         let mut permissions = fs::metadata(&file).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&file, permissions).unwrap();
         assert!(load_edit(&file, None).is_err());
+    }
+
+    #[test]
+    fn load_edit_accepts_every_supported_wav_encoding() {
+        let dir = Stage::new(&std::env::temp_dir()).unwrap();
+        let wav = |encoding: u16, bits: u16, data: &[u8]| {
+            let align = bits / 8;
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"RIFF\0\0\0\0WAVEfmt ");
+            bytes.extend_from_slice(&16u32.to_le_bytes());
+            bytes.extend_from_slice(&encoding.to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&8000u32.to_le_bytes());
+            bytes.extend_from_slice(&(8000u32 * u32::from(align)).to_le_bytes());
+            bytes.extend_from_slice(&(align as u16).to_le_bytes());
+            bytes.extend_from_slice(&bits.to_le_bytes());
+            bytes.extend_from_slice(b"data");
+            bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                bytes.push(0); // RIFF pad byte
+            }
+            bytes.extend_from_slice(b"cue \x1c\0\0\0\x01\0\0\0");
+            bytes.extend_from_slice(&[0; 24]);
+            let size = (bytes.len() - 8) as u32;
+            bytes[4..8].copy_from_slice(&size.to_le_bytes());
+            bytes
+        };
+        for (encoding, bits, data) in [
+            (1u16, 8u16, &[128u8, 200, 55][..]),
+            (1, 16, &(-8192i16).to_le_bytes()),
+            (1, 24, &[0x00, 0x00, 0x80]),
+            (1, 32, &(1i32 << 30).to_le_bytes()),
+            (3, 32, &0.5f32.to_le_bytes()),
+        ] {
+            let path = dir
+                .write(
+                    &format!("enc-{encoding}-{bits}.wav"),
+                    &wav(encoding, bits, data),
+                )
+                .unwrap();
+            let (mut buffer, _) = load_edit(&path, None).unwrap();
+            assert_eq!(buffer.encoding(), encoding, "{encoding}/{bits}");
+            assert_eq!(buffer.bits(), bits);
+            assert!(!buffer.is_dirty());
+            // Normalize survives and the encoded WAV keeps the original format
+            // (prefix header and trailing cue chunk byte-identical lengths).
+            let frames = buffer.frame_count();
+            assert!(buffer.normalize(0, frames));
+            let bytes = buffer.encode_wav_pcm16().unwrap();
+            let expected_len = wav(encoding, bits, data).len();
+            assert_eq!(bytes.len(), expected_len);
+            assert_eq!(&bytes[..40], &wav(encoding, bits, data)[..40]);
+            let re = AudioBuffer::decode_wav_pcm16(&bytes).unwrap();
+            assert_eq!((re.encoding(), re.bits()), (encoding, bits));
+        }
     }
 
     #[test]
