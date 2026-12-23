@@ -3954,7 +3954,7 @@ mod tests {
         assert!(bands[3] > bands[1] && bands[3] > bands[6]);
     }
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn seek_steps_clamp_to_known_duration() {
         assert_eq!(step_position(30_000, -5_000, 120_000), 25_000);
         assert_eq!(step_position(3_000, -5_000, 120_000), 0);
@@ -3964,7 +3964,7 @@ mod tests {
         assert_eq!(step_position(3_000, -5_000, 0), 0);
     }
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn display_labels_match_transport_conventions() {
         assert_eq!(speed_label(1.0), "1×");
         assert_eq!(speed_label(0.5), "0.5×");
@@ -4001,7 +4001,7 @@ mod tests {
         assert_eq!(codec_label(CODEC_TYPE_OPUS, None), "Opus".to_owned());
     }
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn waveform_bars_downsample_preserving_loudest_peak() {
         let peaks = vec![0.1, 0.5, 0.2, 0.9, 0.3, 0.4];
         // Two visible bars cover 3 buckets each; each bar shows its loudest peak.
@@ -4045,7 +4045,7 @@ mod tests {
         wav
     }
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn waveform_peaks_stream_decode_normalize_and_bucket() {
         let dir = std::env::temp_dir().join(format!("omni-audio-peaks-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -4079,7 +4079,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn rodio_player_plays_seeks_pauses_and_speeds_when_device_present() {
         let dir = std::env::temp_dir().join(format!("omni-audio-play-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -4296,7 +4296,7 @@ mod tests {
 
     /// Every visible button carries the registered command the ticket pins:
     /// membership is per group, in the spec's order, one group per button.
-    #[::core::prelude::v1::test]
+    #[test]
     fn control_groups_pin_play_mode_membership_and_ordering() {
         let state = gating(true, true, true, true, true, true, true, true, true, false);
         let groups = control_groups(AudioMode::Play, state);
@@ -4352,7 +4352,7 @@ mod tests {
         );
     }
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn control_groups_pin_edit_mode_membership_and_ordering() {
         let state = gating(true, true, true, true, true, true, true, false, true, false);
         let groups = control_groups(AudioMode::Edit, state);
@@ -4388,7 +4388,7 @@ mod tests {
         );
     }
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn control_groups_hide_cut_trim_paste_on_a_fixed_timeline() {
         let locked = gating(
             false, false, false, false, false, false, false, false, false, true,
@@ -4405,7 +4405,7 @@ mod tests {
         assert_eq!(hidden, vec!["Cut", "Paste", "Trim"]);
     }
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn control_groups_resolve_conditional_entries_and_state_labels() {
         // Nothing is gated in: only the always-visible buttons survive.
         let bare = control_groups(AudioMode::Play, ControlGating::default());
