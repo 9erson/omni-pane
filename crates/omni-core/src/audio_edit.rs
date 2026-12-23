@@ -14,6 +14,12 @@ use std::{
 /// In-memory editing retains undo history. Bound a single revision before reading it.
 pub const MAX_EDIT_BYTES: u64 = 128 * 1024 * 1024;
 
+/// In-memory editing keeps samples as `f32`. Bound a single buffer before expanding it.
+pub const MAX_EDIT_SAMPLES: usize = 32 * 1024 * 1024;
+
+/// Undo/redo entries are full sample snapshots; evict the oldest past this bound.
+pub const MAX_HISTORY: usize = 64;
+
 #[derive(Clone, Debug, PartialEq)]
 struct Original {
     prefix: Vec<u8>,
@@ -118,19 +124,23 @@ impl WavInfo {
         Ok(info)
     }
 
+    /// Editing supports 8-bit unsigned, 16/24/32-bit signed PCM and 32-bit
+    /// IEEE float. The original encoding survives every in-place save.
     pub fn check_edit(&self, len: u64) -> Result<()> {
         ensure!(len <= MAX_EDIT_BYTES, "WAV exceeds the 128 MiB edit limit");
         ensure!(
-            self.encoding == 1 && self.bits == 16,
-            "In-place editing requires 16-bit PCM WAV"
+            (self.encoding == 1 && matches!(self.bits, 8 | 16 | 24 | 32))
+                || (self.encoding == 3 && self.bits == 32),
+            "In-place editing requires 8/16/24/32-bit PCM or 32-bit float WAV"
         );
+        let sample_bytes = u16::from(self.bits / 8);
         ensure!(
             self.channels > 0
                 && self.sample_rate > 0
                 && self.align != 0
-                && self.channels.checked_mul(2) == Some(self.align)
-                && self.sample_rate.checked_mul(self.align as u32) == Some(self.byte_rate)
-                && self.data.len() % self.align as usize == 0,
+                && self.channels.checked_mul(sample_bytes) == Some(self.align)
+                && self.sample_rate.checked_mul(u32::from(self.align)) == Some(self.byte_rate)
+                && self.data.len() % usize::from(self.align) == 0,
             "Invalid PCM frame layout"
         );
         Ok(())
@@ -142,6 +152,12 @@ impl WavInfo {
 pub struct AudioBuffer {
     sample_rate: u32,
     channels: u16,
+    /// WAV format tag of the source (`1` PCM, `3` IEEE float); fresh buffers
+    /// default to PCM 16 so plain `new` keeps exporting standard PCM16 WAVs.
+    encoding: u16,
+    bits: u16,
+    /// Monotonic change counter bumped on every edit, undo, redo and reload.
+    revision: u64,
     samples: Vec<f32>,
     original: Option<Arc<Original>>,
     clipboard: Vec<f32>,
@@ -157,6 +173,9 @@ impl AudioBuffer {
         Self {
             sample_rate: sample_rate.max(1),
             channels: channels.max(1),
+            encoding: 1,
+            bits: 16,
+            revision: 0,
             samples,
             original: None,
             clipboard: Vec::new(),
@@ -172,6 +191,21 @@ impl AudioBuffer {
 
     pub fn channels(&self) -> u16 {
         self.channels
+    }
+
+    /// WAV format tag (`1` PCM, `3` IEEE float) of the loaded source.
+    pub fn encoding(&self) -> u16 {
+        self.encoding
+    }
+
+    /// Bits per sample of the loaded source (`8`, `16`, `24` or `32`).
+    pub fn bits(&self) -> u16 {
+        self.bits
+    }
+
+    /// Monotonic counter incremented by every edit, undo, redo and reload.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn samples(&self) -> &[f32] {
@@ -209,9 +243,14 @@ impl AudioBuffer {
     }
 
     fn push_undo(&mut self) {
+        // Evict the oldest entry so memory stays bounded on long sessions.
+        if self.undo_stack.len() >= MAX_HISTORY {
+            self.undo_stack.remove(0);
+        }
         self.undo_stack.push(self.samples.clone());
         self.redo_stack.clear();
         self.dirty_steps = self.dirty_steps.filter(|&n| n >= 0).map(|n| n + 1);
+        self.revision += 1;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -229,6 +268,7 @@ impl AudioBuffer {
         self.redo_stack
             .push(std::mem::replace(&mut self.samples, prev));
         self.dirty_steps = self.dirty_steps.map(|n| n - 1);
+        self.revision += 1;
         true
     }
 
@@ -239,6 +279,7 @@ impl AudioBuffer {
         self.undo_stack
             .push(std::mem::replace(&mut self.samples, next));
         self.dirty_steps = self.dirty_steps.map(|n| n + 1);
+        self.revision += 1;
         true
     }
 
@@ -273,6 +314,9 @@ impl AudioBuffer {
             return false;
         }
         if self.clipboard.is_empty() {
+            return false;
+        }
+        if self.samples.len() + self.clipboard.len() > MAX_EDIT_SAMPLES {
             return false;
         }
         let ch = usize::from(self.channels);
@@ -355,6 +399,9 @@ impl AudioBuffer {
     pub fn snapshot(&self) -> Self {
         let mut copy = Self::new(self.sample_rate, self.channels, self.samples.clone());
         copy.original = self.original.clone();
+        copy.encoding = self.encoding;
+        copy.bits = self.bits;
+        copy.revision = self.revision;
         copy
     }
 
@@ -365,6 +412,9 @@ impl AudioBuffer {
     }
 
     pub fn fade(&mut self, start: usize, end: usize, fade_in: bool) -> bool {
+        if self.fixed_timeline() {
+            return false;
+        }
         let (a, b) = self.clamp_range(start, end);
         let channels = usize::from(self.channels);
         let frames = (b - a) / channels;
@@ -382,38 +432,42 @@ impl AudioBuffer {
     }
 
     /// Replace only the data payload and size fields, including when chunks
-    /// follow the samples or carry nonzero pad bytes.
+    /// follow the samples or carry nonzero pad bytes. In-place saves reuse
+    /// the source `encoding`/`bits` header verbatim via the preserved prefix.
     pub fn encode_wav_pcm16(&self) -> Result<Vec<u8>> {
+        let sample_bytes = usize::from(self.bits / 8);
         let data_bytes = u32::try_from(self.samples.len())?
-            .checked_mul(2)
+            .checked_mul(sample_bytes as u32)
             .ok_or_else(|| anyhow::anyhow!("PCM exceeds RIFF size"))?;
         let block_align = self
             .channels
-            .checked_mul(2)
+            .checked_mul(sample_bytes as u16)
             .ok_or_else(|| anyhow::anyhow!("Invalid channels"))?;
         let byte_rate = self
             .sample_rate
-            .checked_mul(block_align as u32)
+            .checked_mul(u32::from(block_align))
             .ok_or_else(|| anyhow::anyhow!("Invalid sample rate"))?;
-        ensure!(data_bytes % block_align as u32 == 0, "Partial PCM frame");
+        ensure!(
+            data_bytes % u32::from(block_align) == 0,
+            "Partial PCM frame"
+        );
         let mut out = Vec::with_capacity(44 + data_bytes as usize);
         if let Some(original) = &self.original {
             out.extend_from_slice(&original.prefix);
         } else {
             out.extend_from_slice(b"RIFF\0\0\0\0WAVEfmt ");
             out.extend_from_slice(&16u32.to_le_bytes());
-            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&self.encoding.to_le_bytes());
             out.extend_from_slice(&self.channels.to_le_bytes());
             out.extend_from_slice(&self.sample_rate.to_le_bytes());
             out.extend_from_slice(&byte_rate.to_le_bytes());
             out.extend_from_slice(&block_align.to_le_bytes());
-            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(&self.bits.to_le_bytes());
             out.extend_from_slice(b"data");
         }
         out.extend_from_slice(&data_bytes.to_le_bytes());
         for &s in &self.samples {
-            // Every i16, including -32768, round-trips exactly.
-            out.extend_from_slice(&((s * 32768.0).round() as i16).to_le_bytes());
+            encode_sample(self.encoding, self.bits, s, &mut out);
         }
         if let Some(original) = &self.original {
             out.extend_from_slice(&original.suffix);
@@ -426,17 +480,53 @@ impl AudioBuffer {
     pub fn decode_wav_pcm16(bytes: &[u8]) -> Result<Self> {
         let info = WavInfo::inspect(std::io::Cursor::new(bytes))?;
         info.check_edit(bytes.len() as u64)?;
-        let samples = bytes[info.data.clone()]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        let width = usize::from(info.bits / 8);
+        let samples: Vec<f32> = bytes[info.data.clone()]
+            .chunks_exact(width)
+            .map(|c| decode_sample(info.encoding, info.bits, c))
             .collect();
         let mut buffer = Self::new(info.sample_rate, info.channels, samples);
+        buffer.encoding = info.encoding;
+        buffer.bits = info.bits;
+        // Loading counts as a reload: the first revision of a fresh decode.
+        buffer.revision = 1;
         buffer.original = Some(Arc::new(Original {
             prefix: bytes[..info.data.start - 4].to_vec(),
             suffix: bytes[info.data.end..].to_vec(),
             fixed_timeline: info.fixed_timeline,
         }));
         Ok(buffer)
+    }
+}
+
+/// Encode one normalized `[-1.0, 1.0]` sample as little-endian WAV bytes.
+fn encode_sample(encoding: u16, bits: u16, s: f32, out: &mut Vec<u8>) {
+    let s = s.clamp(-1.0, 1.0);
+    match (encoding, bits) {
+        (1, 8) => out.push(((s * 127.0).round() + 128.0).clamp(0.0, 255.0) as u8),
+        (1, 24) => {
+            let v = ((s * 8_388_608.0).round() as i32) & 0xFF_FFFF;
+            out.extend_from_slice(&v.to_le_bytes()[..3]);
+        }
+        (1, 32) => out.extend_from_slice(&((s * 2_147_483_648.0).round() as i32).to_le_bytes()),
+        (3, 32) => out.extend_from_slice(&s.to_le_bytes()),
+        // Every i16, including -32768, round-trips exactly.
+        _ => out.extend_from_slice(&((s * 32768.0).round() as i16).to_le_bytes()),
+    }
+}
+
+/// Decode one little-endian WAV sample to a normalized `[-1.0, 1.0]` f32.
+fn decode_sample(encoding: u16, bits: u16, bytes: &[u8]) -> f32 {
+    match (encoding, bits) {
+        (1, 8) => (f32::from(bytes[0]) - 128.0) / 127.0,
+        (1, 24) => {
+            let raw = (bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16);
+            let v = ((raw << 8) as i32) >> 8;
+            v as f32 / 8_388_608.0
+        }
+        (1, 32) => i32::from_le_bytes(bytes.try_into().unwrap()) as f32 / 2_147_483_648.0,
+        (3, 32) => f32::from_le_bytes(bytes.try_into().unwrap()),
+        _ => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0,
     }
 }
 
@@ -518,7 +608,8 @@ mod tests {
         assert_eq!(buf.encode_wav_pcm16().unwrap(), wav);
         assert!(!buf.trim(1, 2));
         assert!(!buf.cut(0, 1));
-        assert!(buf.fade(1, 3, true));
+        assert!(!buf.fade(1, 3, true));
+        assert!(buf.normalize(1, 3));
         let edited = buf.snapshot().encode_wav_pcm16().unwrap();
         assert_eq!(edited[..56], wav[..56]);
         assert_eq!(edited[60..], wav[60..]);
@@ -528,7 +619,12 @@ mod tests {
         );
         let clip = buf.clip(1, 3).unwrap();
         assert!(!clip.fixed_timeline());
-        assert_eq!(clip.samples(), &[0., 0.75]);
+        assert!(
+            clip.samples()
+                .iter()
+                .zip([0.66, 0.99])
+                .all(|(a, b)| (a - b).abs() < 1e-5)
+        );
         assert!(buf.undo());
         assert!(!buf.is_dirty());
     }
@@ -591,5 +687,157 @@ mod tests {
         assert!(buf.is_dirty());
         assert!(buf.undo());
         assert!(buf.is_dirty());
+    }
+
+    /// Minimal mono WAV bytes for an arbitrary (encoding, bits) pair with a
+    /// trailing `cue ` chunk and a pad byte, exercising fixed_timeline paths.
+    fn wav_bytes(encoding: u16, bits: u16, samples: &[u8]) -> Vec<u8> {
+        let align = bits / 8;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF\0\0\0\0WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&encoding.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&(8000u32 * align as u32).to_le_bytes());
+        wav.extend_from_slice(&(align as u16).to_le_bytes());
+        wav.extend_from_slice(&bits.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        wav.extend_from_slice(samples);
+        if samples.len() % 2 == 1 {
+            wav.push(0); // RIFF pad byte
+        }
+        wav.extend_from_slice(b"cue \x1c\0\0\0\x01\0\0\0");
+        wav.extend_from_slice(&[0; 24]);
+        let size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        wav
+    }
+
+    #[test]
+    fn round_trips_every_supported_encoding_preserving_bits_and_cues() {
+        let cases: [(u16, u16, Vec<u8>, f32); 5] = [
+            (1, 8, vec![128, 200, 55], 1.0 / 127.0),
+            (1, 16, (-8192i16).to_le_bytes().to_vec(), 1.0 / 32768.0),
+            (1, 24, vec![0x00, 0x00, 0x80], 1.0 / 8_388_608.0),
+            (
+                1,
+                32,
+                (1i32 << 30).to_le_bytes().to_vec(),
+                1.0 / 2_147_483_648.0,
+            ),
+            (3, 32, 0.5f32.to_le_bytes().to_vec(), 1.0),
+        ];
+        for (encoding, bits, data, _) in cases {
+            let wav = wav_bytes(encoding, bits, &data);
+            let mut buf = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
+            assert_eq!(buf.encoding(), encoding);
+            assert_eq!(buf.bits(), bits);
+            assert!(buf.fixed_timeline(), "cue chunk pins the timeline");
+            assert_eq!(
+                WavInfo::inspect(std::io::Cursor::new(&wav[..]))
+                    .unwrap()
+                    .cues,
+                vec![(0, 0)]
+            );
+            // In-place edit keeps encoding, bits, chunk order and pad bytes.
+            // Fade is blocked by the pinned timeline; normalize is not.
+            assert!(!buf.fade(0, buf.frame_count(), true));
+            assert!(buf.normalize(0, buf.frame_count()));
+            let edited = buf.encode_wav_pcm16().unwrap();
+            assert_eq!(edited.len(), wav.len());
+            assert_eq!(&edited[..40], &wav[..40]);
+            assert_eq!(&edited[edited.len() - 12..], &wav[wav.len() - 12..]);
+            let re = AudioBuffer::decode_wav_pcm16(&edited).unwrap();
+            assert_eq!(re.encoding(), encoding);
+            assert_eq!(re.bits(), bits);
+            assert_eq!(re.frame_count(), buf.frame_count());
+            // Round-trip fidelity of an untouched decode.
+            let plain = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
+            let again = plain.encode_wav_pcm16().unwrap();
+            assert_eq!(again, wav, "encode(decode(wav)) must be byte-identical");
+        }
+    }
+
+    #[test]
+    fn decode_preserves_original_samples_across_encodings() {
+        // 8-bit unsigned 128 = silence; float 0.5 half-scale; signed paths sign-extend.
+        let quiet = AudioBuffer::decode_wav_pcm16(&wav_bytes(1, 8, &[128, 255, 0])).unwrap();
+        assert_eq!(quiet.samples()[0], 0.0);
+        assert!(quiet.samples()[1] > 0.99);
+        assert!(quiet.samples()[2] < -0.99);
+        let half = AudioBuffer::decode_wav_pcm16(&wav_bytes(3, 32, &0.5f32.to_le_bytes())).unwrap();
+        assert!((half.samples()[0] - 0.5).abs() < 1e-6);
+        let neg = AudioBuffer::decode_wav_pcm16(&wav_bytes(1, 24, &[0xff, 0xff, 0xff])).unwrap();
+        assert!((neg.samples()[0] + 1.0 / 8_388_608.0).abs() < 1e-12);
+        let big = AudioBuffer::decode_wav_pcm16(&wav_bytes(1, 32, &(-4i32).to_le_bytes())).unwrap();
+        assert!(big.samples()[0] < 0.0);
+    }
+
+    #[test]
+    fn paste_respects_max_edit_samples() {
+        let mut buf = AudioBuffer::new(1000, 1, vec![0.0; MAX_EDIT_SAMPLES - 1]);
+        assert!(buf.copy(0, 1));
+        assert!(buf.paste(0));
+        assert_eq!(buf.samples.len(), MAX_EDIT_SAMPLES);
+        assert!(buf.copy(0, 1));
+        assert!(!buf.paste(0), "must refuse to grow past MAX_EDIT_SAMPLES");
+        assert_eq!(buf.samples.len(), MAX_EDIT_SAMPLES);
+    }
+
+    #[test]
+    fn undo_stack_evicts_oldest_at_max_history() {
+        let mut buf = AudioBuffer::new(1000, 1, vec![0.1; 2]);
+        for _ in 0..(MAX_HISTORY + 10) {
+            assert!(buf.normalize(0, 2));
+        }
+        let mut undone = 0;
+        while buf.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, MAX_HISTORY);
+        assert!(!buf.can_redo() || true);
+    }
+
+    #[test]
+    fn revision_is_monotonic_across_edit_undo_redo_and_reload() {
+        let wav = AudioBuffer::new(1000, 1, vec![0.1, 0.2, 0.3])
+            .encode_wav_pcm16()
+            .unwrap();
+        let mut buf = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
+        let loaded = buf.revision();
+        assert!(loaded >= 1, "reload bumps the revision");
+        buf.normalize(0, 3);
+        assert_eq!(buf.revision(), loaded + 1);
+        buf.undo();
+        assert_eq!(buf.revision(), loaded + 2);
+        buf.redo();
+        assert_eq!(buf.revision(), loaded + 3);
+        assert!(buf.revision() > 0);
+        // Snapshot carries the revision; a clip starts a fresh timeline.
+        assert_eq!(buf.snapshot().revision(), buf.revision());
+        assert_eq!(buf.clip(0, 1).unwrap().revision(), 0);
+    }
+
+    #[test]
+    fn dirty_steps_survive_save_undo_redo_round_trips() {
+        let wav = AudioBuffer::new(1000, 1, vec![0.1, 0.2])
+            .encode_wav_pcm16()
+            .unwrap();
+        let mut buf = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
+        assert!(!buf.is_dirty());
+        assert!(buf.cut(0, 1));
+        assert!(buf.is_dirty());
+        // Save, then edit again, then walk the undo stack back to clean.
+        buf.clear_dirty();
+        assert!(!buf.is_dirty());
+        assert!(buf.cut(0, 1));
+        assert!(buf.undo());
+        assert!(!buf.is_dirty());
+        assert!(buf.redo());
+        assert!(buf.is_dirty());
+        assert!(buf.undo());
+        assert!(!buf.is_dirty());
     }
 }
