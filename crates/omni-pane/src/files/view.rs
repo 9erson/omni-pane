@@ -31,6 +31,10 @@ use omni_core::explorer_menu::{
     ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
     build_explorer_menu_multi,
 };
+use omni_core::explorer_row_style::{
+    ResolvedRowStyle, Rgb, RowSelectionInput, RowSelectionState, ThemePaletteInput,
+    classify_row_selection, resolve_row_style,
+};
 use omni_core::favorites::RowSection;
 use omni_core::marquee::{marquee_drag_started, marquee_row_range};
 use omni_core::pane_menu::{MenuDescriptor, MenuEntry};
@@ -476,6 +480,8 @@ impl Files {
             };
             if extended {
                 self.selected = self.selection.primary().map(Path::to_path_buf);
+                // #358: collapsing onto the anchor re-syncs the mirror.
+                self.sync_collapse_section();
                 if let Some(i) = self.index() {
                     self.scroll.scroll_to_item(i, ScrollStrategy::Center);
                 }
@@ -486,6 +492,7 @@ impl Files {
             if k.modifiers.platform && k.key == "a" {
                 self.selection.select_all(&selectable);
                 self.selected = self.selection.primary().map(Path::to_path_buf);
+                self.sync_collapse_section();
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -880,6 +887,40 @@ impl Files {
             .into_any_element()
     }
 
+    /// #358: pure omni-core classification of one rendered row's selection
+    /// state. Section headers and `Empty` placeholders always classify
+    /// Unselected; multi-selections distinguish primary from secondary; the
+    /// legacy single-selection mirror requires a path *and* section match.
+    pub(crate) fn row_selection_state(&self, row: &Row) -> RowSelectionState {
+        let path_str = row.path.to_string_lossy().into_owned();
+        let selected_str = self
+            .selected
+            .as_ref()
+            .map(|s| s.to_string_lossy().into_owned());
+        let primary_str = self
+            .selection
+            .primary()
+            .map(|s| s.to_string_lossy().into_owned());
+        let input = RowSelectionInput {
+            path: &path_str,
+            section: row.section,
+            is_empty_placeholder: row.placeholder,
+            selected_path: selected_str.as_deref(),
+            selected_section: Some(self.selected_section),
+            selection_len: self.selection.len(),
+            is_selected_member: self.selection.contains(&row.path),
+            primary_path: primary_str.as_deref(),
+        };
+        classify_row_selection(&input)
+    }
+
+    /// #358: the theme-aware visual style for one rendered row, resolved
+    /// from the active GPUI theme tokens through the pure omni-core
+    /// resolver. Global theme tokens are read, never mutated.
+    pub(crate) fn resolved_row_style(&self, row: &Row, cx: &App) -> ResolvedRowStyle {
+        resolve_row_style(self.row_selection_state(row), &theme_palette(cx))
+    }
+
     /// #239 fix: section header rows are display-only — no selection,
     /// preview, context menu or drag, and no empty-path payload. The
     /// Favorites header carries a chevron wired to the group toggle; the
@@ -957,20 +998,16 @@ impl Files {
                 .child(div().flex_1().min_w_0().truncate().child("Empty"))
                 .into_any_element();
         }
-        // #329: both surfaces highlight every selection-model member, so
-        // ⌘/⇧ multi-selections light up in the sidebar tree too. Non-entry
-        // rows never appear in the model's selectable set (headers are
-        // skipped by `selectable_paths`), so they never highlight. The
-        // legacy single-selection mirror additionally requires a section
-        // match, so a duplicate path highlighted in one band does not light
-        // the same path's row in the other band.
-        let selected = (self.selected.as_ref() == Some(&p) && row.section == self.selected_section)
-            || self.selection.contains(&p);
+        // #329/#358: both surfaces classify every row through omni-core's
+        // pure `explorer_row_style` module. Non-entry rows never appear in
+        // the model's selectable set (headers are skipped by
+        // `selectable_paths`), so they never highlight; the classifier keeps
+        // the section-aware single-selection mirror and the primary/
+        // secondary split for multi-selections. All colors resolve from the
+        // active theme tokens — global token definitions stay untouched.
+        let style = self.resolved_row_style(&row, cx);
         let expanded = self.expanded.contains(&p);
         let icon = self.icon(&row, cx);
-        let muted = cx.theme().muted_foreground;
-        let hover = cx.theme().list_hover;
-        let active = cx.theme().list_active;
         let target = p.clone();
         let completed = p.clone();
         let external = p.clone();
@@ -993,14 +1030,20 @@ impl Files {
         // never show one.
         let star = if !row.section.is_header() {
             let (tip, icon) = if row.favorite {
+                // #358: filled stars on selected rows switch to the theme's
+                // primary; unselected rows keep the accent.
+                let star_fg = style
+                    .star_fg
+                    .map(token_hsla)
+                    .unwrap_or_else(|| cx.theme().accent);
                 (
                     "Remove from Favorites",
-                    Icon::new(IconName::Star).text_color(cx.theme().accent),
+                    Icon::new(IconName::Star).text_color(star_fg),
                 )
             } else {
                 (
                     "Add to Favorites",
-                    Icon::new(IconName::StarOff).text_color(muted),
+                    Icon::new(IconName::StarOff).text_color(token_hsla(style.secondary_fg)),
                 )
             };
             let tooltip = |text: &'static str| {
@@ -1045,8 +1088,11 @@ impl Files {
             })
             .when(tree, |s| s.gap_1())
             .group("row")
-            .hover(move |s| s.bg(hover))
-            .when(selected, |s| s.bg(active))
+            // #358: hovering a selected row deepens its selected fill instead
+            // of reverting to the generic unselected hover; unselected rows
+            // keep `list_hover`. No accent-edge bar or border anywhere.
+            .hover(move |s| s.bg(token_hsla(style.hover_bg)))
+            .when_some(style.bg, |s, bg| s.bg(token_hsla(bg)))
             // #239 fix: missing-on-disk favorites render dimmed.
             .when(row.missing, |s| s.opacity(0.45))
             .on_mouse_down(
@@ -1081,6 +1127,8 @@ impl Files {
                         if e.modifiers.platform {
                             this.selection.toggle(&p, &selectable);
                             this.selected = this.selection.primary().map(Path::to_path_buf);
+                            // #358: toggling down to one row re-syncs the mirror.
+                            this.sync_collapse_section();
                             cx.emit(FileEvent::Selected);
                             cx.stop_propagation();
                             cx.notify();
@@ -1089,6 +1137,8 @@ impl Files {
                         if e.modifiers.shift {
                             this.selection.extend_to(&p, &selectable);
                             this.selected = this.selection.primary().map(Path::to_path_buf);
+                            // #358: collapsing onto the anchor re-syncs the mirror.
+                            this.sync_collapse_section();
                             cx.emit(FileEvent::Selected);
                             cx.stop_propagation();
                             cx.notify();
@@ -1287,7 +1337,7 @@ impl Files {
                 .id(("disclose", i))
                 .w(px(10.))
                 .flex_shrink_0()
-                .text_color(muted);
+                .text_color(token_hsla(style.secondary_fg));
             chevron = if row.folder {
                 chevron
                     .child(if expanded { "⌄" } else { "›" })
@@ -1314,11 +1364,16 @@ impl Files {
         // Header rows take another render path and `Empty` placeholders are
         // non-interactive, so only selectable rows get a tooltip.
         let full_name = name(&row.path);
+        // #358: the primary label uses the theme-aware selected foreground
+        // (brightened in Dark mode for AA contrast); unselected rows resolve
+        // to the ambient foreground, so resting rows are unchanged.
+        let name_fg = token_hsla(style.fg);
         let name_text: AnyElement = if row.placeholder {
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .text_color(cx.theme().muted_foreground)
                 .child(full_name)
                 .into_any_element()
         } else {
@@ -1328,6 +1383,7 @@ impl Files {
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .text_color(name_fg)
                 .child(full_name.clone())
                 .tooltip(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     gpui_component::tooltip::Tooltip::new(full_name.clone()).build(window, cx)
@@ -1335,14 +1391,16 @@ impl Files {
                 .into_any_element()
         };
         // #267: direct visible item-count badge for expanded folders — subtle
-        // 11 px muted text immediately after the name, ahead of trailing git
+        // 11 px text immediately after the name, ahead of trailing git
         // dots, stars and tab columns. Non-shrinking, so long names truncate
         // with an ellipsis first while the badge stays visible and unclipped.
+        // #358: the badge is secondary row chrome, so it follows
+        // `secondary_fg` (muted on unselected rows).
         let count_badge = row.item_count.map(|c| {
             div()
                 .flex_shrink_0()
                 .text_size(px(11.))
-                .text_color(muted)
+                .text_color(token_hsla(style.secondary_fg))
                 .child(c.label())
         });
         // Git status dot: one color for modified, another for untracked;
@@ -1401,6 +1459,7 @@ impl Files {
                 row.date,
                 row.size,
                 row.kind,
+                token_hsla(style.secondary_fg),
                 cx,
             )
         }
@@ -1413,6 +1472,7 @@ impl Files {
         date: String,
         size: String,
         kind: String,
+        fg: Hsla,
         cx: &App,
     ) -> Stateful<Div> {
         // #225: header and rows share one pure layout model — widths,
@@ -1426,14 +1486,17 @@ impl Files {
                 .find(|c| c.column == column)
                 .copied()
         };
+        // #358: metadata cells use the resolved secondary foreground so they
+        // stay legible on selected fills; the header row keeps
+        // `muted_foreground` (see its own call site).
         if let Some(col) = find(DirectoryColumn::DateModified) {
-            line = line.child(directory_cell(&col, date, cx))
+            line = line.child(directory_cell(&col, date, fg))
         }
         if let Some(col) = find(DirectoryColumn::Size) {
-            line = line.child(directory_cell(&col, size, cx))
+            line = line.child(directory_cell(&col, size, fg))
         }
         if let Some(col) = find(DirectoryColumn::Kind) {
-            line = line.child(directory_cell(&col, kind, cx))
+            line = line.child(directory_cell(&col, kind, fg))
         }
         line
     }
@@ -1539,7 +1602,7 @@ impl Files {
     /// update, so they never join the selection. Also restores the pre-drag
     /// snapshot on Esc: passing an empty range with `additive` yields
     /// exactly `baseline`.
-    fn apply_marquee(
+    pub(crate) fn apply_marquee(
         &mut self,
         range: std::ops::Range<usize>,
         baseline: &[PathBuf],
@@ -1564,6 +1627,8 @@ impl Files {
             self.selection.toggle(p, &selectable);
         }
         self.selected = self.selection.primary().map(Path::to_path_buf);
+        // #358: a marquee committing one row re-syncs the mirror.
+        self.sync_collapse_section();
         cx.emit(FileEvent::Selected);
     }
 
@@ -2762,7 +2827,11 @@ impl Render for Files {
                 };
                 header =
                     header.child(self.border_handle(id, border, snapshot.clone(), &start_x, cx));
-                header = header.child(directory_cell(col, col.column.label().to_string(), cx));
+                header = header.child(directory_cell(
+                    col,
+                    col.column.label().to_string(),
+                    cx.theme().muted_foreground,
+                ));
             }
             if !resolved.visible.is_empty() {
                 header = header.child(self.border_handle(
@@ -3110,15 +3179,48 @@ impl Render for ColumnResizeDrag {
     }
 }
 
+/// #358: convert a GPUI `Hsla` theme token to the pure sRGB type the
+/// omni-core style resolver consumes.
+fn token_rgb(c: Hsla) -> Rgb {
+    let rgba = c.to_rgb();
+    Rgb::new(rgba.r, rgba.g, rgba.b)
+}
+
+/// #358: convert a resolved pure sRGB color back to a GPUI paint color.
+fn token_hsla(c: Rgb) -> Hsla {
+    Hsla::from(gpui::Rgba {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: 1.0,
+    })
+}
+
+/// #358: the active theme's row-relevant tokens, read-only — global theme
+/// token definitions stay untouched so every other surface keeps its colors.
+fn theme_palette(cx: &App) -> ThemePaletteInput {
+    let t = cx.theme();
+    ThemePaletteInput {
+        is_dark: t.is_dark(),
+        bg: token_rgb(t.background),
+        fg: token_rgb(t.foreground),
+        muted_fg: token_rgb(t.muted_foreground),
+        primary: token_rgb(t.primary),
+        list_hover: token_rgb(t.list_hover),
+    }
+}
+
 /// One directory column cell, shared by the header row and data rows (#225).
-fn directory_cell(col: &ResolvedColumn, text: String, cx: &App) -> Div {
+/// #358: the text color is passed in — the header row keeps
+/// `muted_foreground`, data rows use the resolved `secondary_fg`.
+fn directory_cell(col: &ResolvedColumn, text: String, fg: Hsla) -> Div {
     let cell = div()
         .w(px(col.width))
         .flex_shrink_0()
         .px_2()
         .truncate()
         .text_size(px(12.))
-        .text_color(cx.theme().muted_foreground)
+        .text_color(fg)
         .child(text);
     match col.alignment {
         omni_core::directory_columns::ColumnAlignment::Left => cell,

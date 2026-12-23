@@ -10,6 +10,8 @@ mod listing;
 mod operations;
 pub(crate) mod rename;
 #[cfg(test)]
+mod row_style_test;
+#[cfg(test)]
 mod tree_selection_test;
 mod view;
 use crate::icons;
@@ -1092,6 +1094,9 @@ impl Files {
                     this.selection.retain_present(&present);
                     if this.history.current().is_some() || !this.selection.is_empty() {
                         this.selected = this.selection.primary().map(Path::to_path_buf);
+                        // #358: pruning down to one survivor re-syncs the
+                        // mirror so the lone row never loses its highlight.
+                        this.sync_collapse_section();
                     }
                 }
                 // #276: apply the completion's scroll intent — a navigation
@@ -1113,6 +1118,36 @@ impl Files {
         }));
         cx.notify()
     }
+    /// #358: any multi-selection transition that leaves a single surviving
+    /// row (⌘-click toggling down to one, ⇧-click/⇧-arrow collapsing onto
+    /// the anchor, a marquee committing one row, or refresh pruning to one
+    /// survivor) re-syncs the single-selection mirror with that survivor so
+    /// its highlight never disappears. The recorded section is kept when a
+    /// rendered row still matches the survivor in that band; a survivor
+    /// whose recorded band no longer renders falls back to its first
+    /// rendered row.
+    pub(crate) fn sync_collapse_section(&mut self) {
+        if self.selection.len() != 1 {
+            return;
+        }
+        let Some(primary) = self.selection.primary() else {
+            return;
+        };
+        if self.selected.as_deref() != Some(primary) {
+            self.selected = Some(primary.to_path_buf());
+        }
+        if self
+            .rows
+            .iter()
+            .any(|r| &r.path == primary && r.section == self.selected_section)
+        {
+            return;
+        }
+        if let Some(row) = self.rows.iter().find(|r| &r.path == primary) {
+            self.selected_section = row.section;
+        }
+    }
+
     fn index(&self) -> Option<usize> {
         let p = self.selected.as_ref()?;
         // Section-aware identity: prefer the row in the selected band, then
@@ -1156,6 +1191,7 @@ impl Files {
             self.selection.toggle(p, &selectable);
         }
         self.selected = self.selection.primary().map(Path::to_path_buf);
+        self.sync_collapse_section();
     }
 
     /// #297 directory-tab footer seam: takes a slice of selected paths (as
@@ -1503,6 +1539,7 @@ impl Files {
                 // otherwise prune the old path).
                 self.selection.rename_prefix(a, b);
                 self.selected = self.selection.primary().map(Path::to_path_buf);
+                self.sync_collapse_section();
                 for p in self.roots.iter_mut() {
                     if let Ok(suffix) = p.strip_prefix(a) {
                         *p = b.join(suffix)
