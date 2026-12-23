@@ -1323,6 +1323,13 @@ mod cache_tests {
             (".gitignore", false, "File"),
             ("Makefile", false, "File"),
             ("notes.äöü", false, "ÄÖÜ"),
+            // #431 design, icon, GPU texture, and legacy raster formats keep
+            // their uppercase-extension Kind labels.
+            ("art.psd", false, "PSD"),
+            ("icon.icns", false, "ICNS"),
+            ("icon.ico", false, "ICO"),
+            ("photo.tga", false, "TGA"),
+            ("tex.ktx2", false, "KTX2"),
         ];
         for (name, folder, expected) in cases {
             assert_eq!(kind_label(Path::new(name), folder), expected, "{name}");

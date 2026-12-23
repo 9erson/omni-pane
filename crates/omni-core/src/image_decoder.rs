@@ -169,6 +169,50 @@ mod imageio {
         unsafe { kCGImageSourceShouldCache }
     }
 
+    /// In-process fallback decode through the `image` crate for #431 formats
+    /// the host ImageIO runtime cannot decode: the Netpbm family (PBM/PGM/PPM)
+    /// and any other seam format whose signature the `image` crate recognizes
+    /// or whose extension names it (TGA carries no signature at all). Only
+    /// consulted after the platform decoder refuses, so host-decodable formats
+    /// keep their native metadata path.
+    fn decode_with_image_crate(
+        path: &Path,
+        max_dim: Option<u32>,
+    ) -> Result<image::DynamicImage, String> {
+        let refusal = "Unable to decode the image; use Open With… or Show in Finder".to_owned();
+        // First try what the `image` crate can recognize by signature.
+        let guessed = image::ImageReader::open(path)
+            .ok()
+            .and_then(|reader| reader.with_guessed_format().ok())
+            .and_then(|reader| reader.decode().ok());
+        let mut decoded = match guessed {
+            Some(decoded) => decoded,
+            None => {
+                // Signature-less formats (TGA) need the extension to name
+                // their decoder.
+                let format = image::ImageFormat::from_path(path).map_err(|_| refusal.clone())?;
+                let mut reader = image::ImageReader::open(path).map_err(|_| refusal.clone())?;
+                reader.set_format(format);
+                reader.decode().map_err(|_| refusal.clone())?
+            }
+        };
+        if let Some(bound) = max_dim.filter(|&d| d > 0) {
+            let (width, height) = image::GenericImageView::dimensions(&decoded);
+            let longest = width.max(height);
+            if longest > bound {
+                let scale = f64::from(bound) / f64::from(longest);
+                let next_width = ((f64::from(width) * scale).round() as u32).max(1);
+                let next_height = ((f64::from(height) * scale).round() as u32).max(1);
+                decoded = image::DynamicImage::ImageRgba8(image::imageops::resize(
+                    &decoded.to_rgba8(),
+                    next_width,
+                    next_height,
+                    image::imageops::FilterType::Triangle,
+                ));
+            }
+        }
+        Ok(decoded)
+    }
     impl ImageDecodeSeam for ImageIODecoder {
         fn probe(&self, path: &Path) -> Option<NativeImageInfo> {
             let source = source_for(path)?;
@@ -194,8 +238,12 @@ mod imageio {
         }
 
         fn decode(&self, path: &Path, max_dim: Option<u32>) -> Result<image::DynamicImage, String> {
-            let source = source_for(path)
-                .ok_or_else(|| "Unable to open the image with the platform decoder".to_owned())?;
+            let Some(source) = source_for(path) else {
+                // #431: formats the host ImageIO runtime lacks (Netpbm,
+                // signature-less TGA) fall back to an in-process `image`
+                // crate decode before reporting an honest error.
+                return decode_with_image_crate(path, max_dim);
+            };
             // Thumbnail options: always decode from the full image (never a
             // stale low-res preview), bake EXIF orientation into the pixels,
             // and bound the longest edge when asked — ImageIO performs the
@@ -216,10 +264,14 @@ mod imageio {
                 values.push(size);
             }
             let options = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
-            let thumbnail = unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }
-                .ok_or_else(|| {
-                    "Unable to decode the image; use Open With… or Show in Finder".to_owned()
-                })?;
+            let native_thumbnail =
+                unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) };
+            let Some(thumbnail) = native_thumbnail else {
+                // The host runtime has no codec for this container (or the
+                // file is corrupt): try the in-process fallback before the
+                // honest error.
+                return decode_with_image_crate(path, max_dim);
+            };
             let (width, height) = (
                 CGImage::width(Some(&thumbnail)),
                 CGImage::height(Some(&thumbnail)),
@@ -441,6 +493,108 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         assert!(seam.decode(&empty, None).is_err());
         assert!(seam.probe(&corrupt).is_none());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Minimal hand-built Photoshop fixture: 4x3 RGB8, one raw (uncompressed)
+    /// image data section with plane-sequential channel data.
+    fn psd_fixture(width: u32, height: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"8BPS");
+        b.extend_from_slice(&1u16.to_be_bytes()); // version
+        b.extend_from_slice(&[0u8; 6]); // reserved
+        b.extend_from_slice(&3u16.to_be_bytes()); // RGB channels
+        b.extend_from_slice(&height.to_be_bytes());
+        b.extend_from_slice(&width.to_be_bytes());
+        b.extend_from_slice(&8u16.to_be_bytes()); // depth
+        b.extend_from_slice(&3u16.to_be_bytes()); // RGB mode
+        b.extend_from_slice(&0u32.to_be_bytes()); // color mode data length
+        b.extend_from_slice(&0u32.to_be_bytes()); // image resources length
+        b.extend_from_slice(&0u32.to_be_bytes()); // layer & mask length
+        b.extend_from_slice(&0u16.to_be_bytes()); // compression: raw
+        let plane = (width * height) as usize;
+        for channel in [200u8, 20u8, 40u8] {
+            b.extend(std::iter::repeat(channel).take(plane));
+        }
+        b
+    }
+
+    /// Minimal hand-built Apple ICNS fixture: one `ic07` (128x128) icon
+    /// element carrying a PNG payload written by the `image` crate.
+    fn icns_fixture(dir: &Path) -> Vec<u8> {
+        let png_path = dir.join("icon-source.png");
+        image::DynamicImage::new_rgba8(128, 128)
+            .save_with_format(&png_path, image::ImageFormat::Png)
+            .unwrap();
+        let png = std::fs::read(&png_path).unwrap();
+        let mut b = Vec::new();
+        b.extend_from_slice(b"icns");
+        b.extend_from_slice(&((8 + 8 + png.len()) as u32).to_be_bytes());
+        b.extend_from_slice(b"ic07");
+        b.extend_from_slice(&((8 + png.len()) as u32).to_be_bytes());
+        b.extend_from_slice(&png);
+        b
+    }
+
+    /// macOS integration (#431): design, icon, and legacy fixtures decode
+    /// in-process — PSD and ICNS through the host ImageIO runtime, ICO/TGA
+    /// either natively or via the `image` crate fallback, and Netpbm PBM
+    /// through the `image` crate fallback (ImageIO has no Netpbm codec).
+    /// Formats absent from both runtimes error cleanly.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seam_decodes_design_icon_and_legacy_fixtures() {
+        let dir = std::env::temp_dir().join(format!("omni-design-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seam = ImageIODecoder;
+
+        // PSD: hand-built flattened composite decodes with exact dimensions.
+        let psd = dir.join("art.psd");
+        std::fs::write(&psd, psd_fixture(4, 3)).unwrap();
+        let probed = seam.probe(&psd).expect("PSD probe");
+        assert_eq!((probed.width, probed.height), (4, 3));
+        let decoded = seam.decode(&psd, None).expect("PSD decode");
+        assert_eq!(image::GenericImageView::dimensions(&decoded), (4, 3));
+
+        // ICNS: hand-built container with a PNG icon element.
+        let icns = dir.join("icon.icns");
+        std::fs::write(&icns, icns_fixture(&dir)).unwrap();
+        let decoded = seam.decode(&icns, None).expect("ICNS decode");
+        assert_eq!(image::GenericImageView::dimensions(&decoded), (128, 128));
+
+        // ICO: `image`-crate-written icon decodes through the seam.
+        let ico = dir.join("icon.ico");
+        image::DynamicImage::new_rgba8(8, 8)
+            .save_with_format(&ico, image::ImageFormat::Ico)
+            .unwrap();
+        let decoded = seam.decode(&ico, None).expect("ICO decode");
+        assert_eq!(image::GenericImageView::dimensions(&decoded), (8, 8));
+
+        // TGA: signature-less format decodes via the extension-forced
+        // fallback.
+        let tga = dir.join("photo.tga");
+        image::DynamicImage::new_rgb8(10, 6)
+            .save_with_format(&tga, image::ImageFormat::Tga)
+            .unwrap();
+        let decoded = seam.decode(&tga, None).expect("TGA decode");
+        assert_eq!(image::GenericImageView::dimensions(&decoded), (10, 6));
+
+        // PBM: ASCII Netpbm decodes via the `image` crate fallback.
+        let pbm = dir.join("bits.pbm");
+        std::fs::write(&pbm, b"P1\n4 2\n0 1 1 0\n1 0 0 1\n").unwrap();
+        let decoded = seam.decode(&pbm, None).expect("PBM decode");
+        assert_eq!(image::GenericImageView::dimensions(&decoded), (4, 2));
+
+        // Bounded decode through the fallback path keeps the aspect ratio.
+        let bounded = seam.decode(&tga, Some(5)).expect("bounded TGA decode");
+        assert_eq!(image::GenericImageView::dimensions(&bounded), (5, 3));
+
+        // Formats no runtime on the host decodes (XBM) error cleanly.
+        let xbm = dir.join("cursor.xbm");
+        std::fs::write(&xbm, b"#define cursor_width 8\n#define cursor_height 8\n").unwrap();
+        assert!(seam.decode(&xbm, None).is_err(), "XBM must error cleanly");
+        assert!(seam.probe(&xbm).is_none());
 
         std::fs::remove_dir_all(dir).unwrap();
     }

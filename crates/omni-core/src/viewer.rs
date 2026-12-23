@@ -487,6 +487,53 @@ const RAW_EXTENSIONS: &[(&str, &str)] = &[
     ("dxo", "DXO"),
 ];
 
+/// Design, icon, GPU texture, and legacy raster labels keyed by lowercase
+/// extension (#431): Adobe Photoshop (PSD), Apple Icon (ICNS), Windows Icon
+/// (ICO), Targa (TGA), Silicon Graphics (SGI), Netpbm (PBM/PGM/PPM/PFM),
+/// X Bitmap (XBM), DIB, GPU textures (KTX/KTX2/DDS/ASTC/PVR), and legacy
+/// QuickDraw/fax images (PICT, PNTG, FPX, FAX).
+const DESIGN_GPU_LEGACY_EXTENSIONS: &[(&str, &str)] = &[
+    ("psd", "PSD"),
+    ("icns", "ICNS"),
+    ("ico", "ICO"),
+    ("tga", "TGA"),
+    ("sgi", "SGI"),
+    ("rgb", "SGI"),
+    ("pbm", "PBM"),
+    ("pgm", "PGM"),
+    ("ppm", "PPM"),
+    ("pfm", "PFM"),
+    ("xbm", "XBM"),
+    ("dib", "DIB"),
+    ("ktx", "KTX"),
+    ("ktx2", "KTX2"),
+    ("dds", "DDS"),
+    ("astc", "ASTC"),
+    ("pvr", "PVR"),
+    ("pict", "PICT"),
+    ("pct", "PICT"),
+    ("pntg", "PNTG"),
+    ("fpx", "FPX"),
+    ("fax", "FAX"),
+];
+
+/// Design/icon/GPU/legacy label for a file extension (case-insensitive), or
+/// `None` when the extension belongs to none of them.
+pub fn design_gpu_legacy_format_from_extension(ext: &str) -> Option<&'static str> {
+    DESIGN_GPU_LEGACY_EXTENSIONS
+        .iter()
+        .find(|(known, _)| ext.eq_ignore_ascii_case(known))
+        .map(|(_, label)| *label)
+}
+
+/// True when `label` names a #431 design, icon, GPU texture, or legacy raster
+/// format routed through the platform decode seam.
+pub fn is_design_gpu_legacy_format(label: &str) -> bool {
+    DESIGN_GPU_LEGACY_EXTENSIONS
+        .iter()
+        .any(|(_, l)| *l == label)
+}
+
 /// Camera RAW subtype label for a file extension (case-insensitive), or `None`
 /// when the extension is not a recognized RAW subtype.
 pub fn raw_format_from_extension(ext: &str) -> Option<&'static str> {
@@ -505,12 +552,15 @@ pub fn is_raw_image_format(label: &str) -> bool {
 /// True when `label` names a format decoded in-process through the platform
 /// ImageIO seam ([`crate::image_decoder`]) rather than the `image` crate: the
 /// HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG 2000, OpenEXR, Radiance
-/// HDR, MPO, JPE, and Apple Raw JPEG (#430).
+/// HDR, MPO, JPE, Apple Raw JPEG (#430), and the #431 design, icon, GPU
+/// texture, and legacy raster set (PSD, ICNS, ICO, TGA, SGI, Netpbm, XBM,
+/// DIB, KTX/KTX2/DDS/ASTC/PVR, PICT, PNTG, FPX, FAX).
 pub fn is_imageio_decode_format(label: &str) -> bool {
     matches!(
         label,
         "HEIC" | "HEIF" | "AVIF" | "JXL" | "JP2" | "EXR" | "HDR" | "MPO" | "JPE" | "RAW"
     ) || is_raw_image_format(label)
+        || is_design_gpu_legacy_format(label)
 }
 
 fn format_from_extension(path: &Path) -> Option<&'static str> {
@@ -561,7 +611,7 @@ fn format_from_extension(path: &Path) -> Option<&'static str> {
     } else if ext.eq_ignore_ascii_case("jpe") {
         Some("JPE")
     } else {
-        raw_format_from_extension(ext)
+        raw_format_from_extension(ext).or_else(|| design_gpu_legacy_format_from_extension(ext))
     }
 }
 
@@ -589,6 +639,11 @@ fn image_format_from_mime(mime: &str, ext_format: Option<&'static str>) -> Optio
         "image/jxl" => Some("JXL"),
         "image/x-exr" => Some("EXR"),
         "image/vnd.radiance" => Some("HDR"),
+        // #431 design/icon formats `infer` identifies by magic: PSD and ICO
+        // bytes win over a misnamed extension with these mappings.
+        "image/vnd.adobe.photoshop" => Some("PSD"),
+        "image/vnd.microsoft.icon" => Some("ICO"),
+        "image/x-icns" => Some("ICNS"),
         // XML-prefixed SVGs match infer's `text/xml` rule; keep SVG only for `.svg`.
         "text/xml" if ext_format == Some("SVG") => Some("SVG"),
         // Known non-image types (PDF, archives, executables, etc.) keep existing behavior.
@@ -667,61 +722,140 @@ fn detect_isobmff_image_format(
     None
 }
 
+/// Content-only magic for the #431 design, icon, GPU texture, and legacy
+/// raster set: Photoshop (PSD), Apple ICNS, Khronos KTX/KTX2, DirectDraw
+/// Surface (DDS), ASTC, PowerVR (PVR), Silicon Graphics (SGI), the Netpbm
+/// family (PBM/PGM/PPM, PFM), MacPaint (PNTG), QuickDraw PICT v2, and X
+/// Bitmap (XBM). None of these need an extension, so they double as the
+/// extensionless Kind sniffer's magic table. Signature-less or weak-header
+/// formats (TGA, DIB, FPX, FAX) deliberately have no entry: classification
+/// falls back to the extension.
+fn detect_design_gpu_legacy_magic_format(buf: &[u8]) -> Option<&'static str> {
+    // Adobe Photoshop.
+    if buf.starts_with(b"8BPS") {
+        return Some("PSD");
+    }
+    // Apple Icon (container length follows the signature).
+    if buf.starts_with(b"icns") && buf.len() >= 8 {
+        return Some("ICNS");
+    }
+    // Khronos KTX and KTX2 container identifiers.
+    if buf.starts_with(&[
+        0xAB, b'K', b'T', b'X', b' ', b'1', b'1', 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+    ]) {
+        return Some("KTX");
+    }
+    if buf.starts_with(&[
+        0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+    ]) {
+        return Some("KTX2");
+    }
+    // DirectDraw Surface (signature plus full 128-byte header).
+    if buf.starts_with(b"DDS ") && buf.len() >= 128 {
+        return Some("DDS");
+    }
+    // Khronos ASTC.
+    if buf.starts_with(&[0x13, 0xAB, 0xA1, 0x5C]) {
+        return Some("ASTC");
+    }
+    // PowerVR: v3 signature (the legacy v2 header stores the same version
+    // word little-endian at offset 0).
+    if buf.starts_with(b"PVR\x03") {
+        return Some("PVR");
+    }
+    // Silicon Graphics RGB (0x01DA magic, sane storage/bytes-per-channel).
+    if buf.len() >= 4 && buf[0] == 0x01 && buf[1] == 0xDA && buf[2] <= 1 && buf[3] <= 3 {
+        return Some("SGI");
+    }
+    // Netpbm family: P1..P6 (PBM/PGM/PPM, ASCII and binary) and PFM float
+    // maps, each with a whitespace separator after the magic number.
+    if buf.len() >= 3
+        && buf[0] == b'P'
+        && buf[2].is_ascii_whitespace()
+        && matches!(buf[1], b'1'..=b'6' | b'F' | b'f')
+    {
+        return match buf[1] {
+            b'1' | b'4' => Some("PBM"),
+            b'2' | b'5' => Some("PGM"),
+            b'3' | b'6' => Some("PPM"),
+            _ => Some("PFM"),
+        };
+    }
+    // MacPaint: "PNTG" at the fixed offset 74 of the 512-byte header.
+    if buf.len() >= 78 && &buf[74..78] == b"PNTG" {
+        return Some("PNTG");
+    }
+    // QuickDraw PICT v2: Header op 0x0011 followed by VersionOp 0x02FF after
+    // the 512-byte reserved header.
+    if buf.len() >= 526 && &buf[512..514] == &[0x00, 0x11] && &buf[514..516] == &[0x02, 0xFF] {
+        return Some("PICT");
+    }
+    // X Bitmap: an ASCII `#define` naming the bitmap width. Checked after the
+    // binary magics so real image containers win.
+    if buf.starts_with(b"#define") && buf[..buf.len().min(256)].windows(6).any(|w| w == b"_width") {
+        return Some("XBM");
+    }
+    None
+}
+
 /// Magic-byte detection for ImageIO-seam formats `infer` does not know (#430):
 /// JPEG XL (codestream and container), JPEG 2000 (container and raw
 /// codestream), OpenEXR, Radiance HDR/PIC, Fujifilm RAF, Minolta MRW, Olympus
 /// ORF, and TIFF-family Camera RAW (refined by a recognized RAW extension,
 /// since TIFF magic alone cannot identify the subtype). Runs after
-/// [`detect_isobmff_image_format`], which covers CR3's `ftyp crx ` container.
+/// [`detect_isobmff_image_format`], which covers CR3's `ftyp crx ` container,
+/// and includes the #431 design/icon/GPU/legacy magic set.
 pub fn detect_imageio_magic_format(
     buf: &[u8],
     ext_format: Option<&'static str>,
 ) -> Option<&'static str> {
-    // JPEG XL: raw codestream (FF 0A) and container (signature box "JXL ").
-    if buf.starts_with(&[0xFF, 0x0A]) {
-        return Some("JXL");
-    }
-    if buf.len() >= 12 && buf[..4] == [0x00, 0x00, 0x00, 0x0C] {
-        if &buf[4..12] == b"JXL \x0D\x0A\x87\x0A" {
+    detect_design_gpu_legacy_magic_format(buf).or_else(|| {
+        // JPEG XL: raw codestream (FF 0A) and container (signature box "JXL ").
+        if buf.starts_with(&[0xFF, 0x0A]) {
             return Some("JXL");
         }
-        // JPEG 2000 container (jP signature box).
-        if &buf[4..12] == b"jP  \x0D\x0A\x87\x0A" {
+        if buf.len() >= 12 && buf[..4] == [0x00, 0x00, 0x00, 0x0C] {
+            if &buf[4..12] == b"JXL \x0D\x0A\x87\x0A" {
+                return Some("JXL");
+            }
+            // JPEG 2000 container (jP signature box).
+            if &buf[4..12] == b"jP  \x0D\x0A\x87\x0A" {
+                return Some("JP2");
+            }
+        }
+        // Raw JPEG 2000 codestream.
+        if buf.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
             return Some("JP2");
         }
-    }
-    // Raw JPEG 2000 codestream.
-    if buf.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
-        return Some("JP2");
-    }
-    // OpenEXR.
-    if buf.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
-        return Some("EXR");
-    }
-    // Radiance HDR/PIC.
-    if buf.starts_with(b"#?RADIANCE") || buf.starts_with(b"#?RGBE") {
-        return Some("HDR");
-    }
-    // Fujifilm RAF.
-    if buf.starts_with(b"FUJIFILMCCD-RAW") {
-        return Some("RAF");
-    }
-    // Minolta MRW.
-    if buf.starts_with(&[0x00, b'M', b'R', b'M']) {
-        return Some("MRW");
-    }
-    // Olympus ORF (both byte orders of its TIFF-variant marker).
-    if buf.starts_with(b"IIRO") || buf.starts_with(b"IIRR") {
-        return Some("ORF");
-    }
-    // TIFF-family RAW: TIFF magic plus a recognized RAW extension names the
-    // subtype; a plain `.tif`/`.tiff` (or unknown extension) keeps TIFF.
-    let tiff =
-        buf.starts_with(&[0x49, 0x49, 0x2A, 0x00]) || buf.starts_with(&[0x4D, 0x4D, 0x00, 0x2A]);
-    if tiff && ext_format.is_some_and(is_raw_image_format) {
-        return ext_format;
-    }
-    None
+        // OpenEXR.
+        if buf.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
+            return Some("EXR");
+        }
+        // Radiance HDR/PIC.
+        if buf.starts_with(b"#?RADIANCE") || buf.starts_with(b"#?RGBE") {
+            return Some("HDR");
+        }
+        // Fujifilm RAF.
+        if buf.starts_with(b"FUJIFILMCCD-RAW") {
+            return Some("RAF");
+        }
+        // Minolta MRW.
+        if buf.starts_with(&[0x00, b'M', b'R', b'M']) {
+            return Some("MRW");
+        }
+        // Olympus ORF (both byte orders of its TIFF-variant marker).
+        if buf.starts_with(b"IIRO") || buf.starts_with(b"IIRR") {
+            return Some("ORF");
+        }
+        // TIFF-family RAW: TIFF magic plus a recognized RAW extension names the
+        // subtype; a plain `.tif`/`.tiff` (or unknown extension) keeps TIFF.
+        let tiff = buf.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+            || buf.starts_with(&[0x4D, 0x4D, 0x00, 0x2A]);
+        if tiff && ext_format.is_some_and(is_raw_image_format) {
+            return ext_format;
+        }
+        None
+    })
 }
 
 /// Classify a supported image format using extension first, then `infer`
@@ -1388,6 +1522,12 @@ pub const SNIFF_FALLBACK_LABEL: &str = "File";
 /// precedence via `infer`, then a text/script heuristic. Never touches the
 /// filesystem, so it is testable in isolation and safe on any thread.
 pub fn sniff_kind_label_from_bytes(bytes: &[u8]) -> &'static str {
+    // #431 design/icon/GPU/legacy magic first: these formats carry defined
+    // signatures `infer` does not know, and the dedicated check names the
+    // subtype instead of a generic "Image".
+    if let Some(label) = detect_design_gpu_legacy_magic_format(bytes) {
+        return label;
+    }
     if let Some(ty) = infer::get(bytes) {
         let label = magic_label(ty.mime_type());
         if label.is_some() {
@@ -1418,6 +1558,9 @@ fn magic_label(mime: &str) -> Option<&'static str> {
         "image/tiff" => "TIFF",
         "image/heif" => "HEIC",
         "image/avif" => "AVIF",
+        "image/vnd.adobe.photoshop" => "PSD",
+        "image/vnd.microsoft.icon" => "ICO",
+        "image/x-icns" => "ICNS",
         m if m.starts_with("image/") => "Image",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "DOCX",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "XLSX",
@@ -1484,7 +1627,18 @@ pub fn sniff_file_kind(path: &Path) -> &'static str {
     };
     let mut buf = Vec::with_capacity(SNIFF_READ_CAP as usize);
     let _ = (&mut file).take(SNIFF_READ_CAP).read_to_end(&mut buf);
-    sniff_kind_label_from_bytes(&buf)
+    let label = sniff_kind_label_from_bytes(&buf);
+    if label != SNIFF_FALLBACK_LABEL {
+        return label;
+    }
+    // #431 extension fallback: signature-less or damaged design/icon/GPU/
+    // legacy files keep their format label so the Kind column and Inspector
+    // stay accurate without content. Deliberately restricted to that set —
+    // classic formats keep their content-only behavior.
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(design_gpu_legacy_format_from_extension)
+        .unwrap_or(label)
 }
 
 /// Maximum number of animation frames counted by [`inspect_gif_bytes`] and
@@ -3227,7 +3381,7 @@ mod tests {
             (AVIF_HEAD, "AVIF"),
             (
                 b"\x00\x00\x01\x00\x01\x00\x10\x10\x00\x00\x01\x00\x20\x00",
-                "Image",
+                "ICO",
             ),
             (&xlsx, "XLSX"),
             (&docx, "DOCX"),
@@ -3277,6 +3431,111 @@ mod tests {
         // Incomplete trailing multi-byte sequence truncated at the cap is text.
         assert_eq!(sniff_kind_label_from_bytes(&[b'a', 0xc3]), "Text");
         assert_eq!(sniff_kind_label_from_bytes(&[0xe2, 0x82]), "Text");
+    }
+
+    /// #431: design, icon, GPU texture, and legacy raster magic gets accurate
+    /// Kind labels for extensionless files in directory tabs and the Inspector.
+    #[test]
+    fn sniff_labels_cover_design_gpu_and_legacy_image_magic() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00", "PSD"),
+            (b"icns\x00\x00\x10\x00", "ICNS"),
+            (
+                b"\x00\x00\x01\x00\x01\x00\x10\x10\x00\x00\x01\x00\x20\x00",
+                "ICO",
+            ),
+            (
+                &[
+                    0xAB, b'K', b'T', b'X', b' ', b'1', b'1', 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+                ],
+                "KTX",
+            ),
+            (
+                &[
+                    0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+                ],
+                "KTX2",
+            ),
+            (
+                &{
+                    let mut dds = b"DDS ".to_vec();
+                    dds.resize(128, 0);
+                    dds
+                },
+                "DDS",
+            ),
+            (&[0x13, 0xAB, 0xA1, 0x5C, 0x00], "ASTC"),
+            (b"PVR\x03\x00\x00\x00\x00", "PVR"),
+            (&[0x01, 0xDA, 0x00, 0x01, 0x00, 0x00], "SGI"),
+            (b"P1\n4 2\n", "PBM"),
+            (b"P4\n4 2\n", "PBM"),
+            (b"P2\n4 2\n255\n", "PGM"),
+            (b"P5\n4 2\n255\n", "PGM"),
+            (b"P3\n4 2\n255\n", "PPM"),
+            (b"P6\n4 2\n255\n", "PPM"),
+            (b"PF\n4 2\n", "PFM"),
+            (b"Pf\n4 2\n", "PFM"),
+            (
+                &{
+                    let mut pntg = vec![0u8; 78];
+                    pntg[74..78].copy_from_slice(b"PNTG");
+                    pntg
+                },
+                "PNTG",
+            ),
+            (
+                &{
+                    let mut pict = vec![0u8; 526];
+                    pict[512..516].copy_from_slice(&[0x00, 0x11, 0x02, 0xFF]);
+                    pict
+                },
+                "PICT",
+            ),
+            (
+                b"#define blob_width 8\n#define blob_height 8\nstatic char bits[] = {0};\n",
+                "XBM",
+            ),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(
+                sniff_kind_label_from_bytes(bytes),
+                *expected,
+                "bytes {bytes:?}"
+            );
+        }
+    }
+
+    /// #431 extension fallback: signature-less or damaged files keep their
+    /// new-format label so Inspector/Kind stay accurate without content; the
+    /// fallback never applies to formats outside the #431 set.
+    #[test]
+    fn sniff_file_kind_extension_fallback_covers_new_formats_only() {
+        let dir = std::env::temp_dir().join(format!("omni-sniff-ext-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        // Signature-less TGA bytes under a .tga name label TGA. The fixture
+        // bytes are binary garbage (NUL-marked): recognizable text content
+        // keeps sniffing as Text even under a .tga name.
+        let tga = dir.join("photo.tga");
+        std::fs::write(&tga, b"\x00\x01\x02unrecognizable").unwrap();
+        assert_eq!(sniff_file_kind(&tga), "TGA");
+        // A damaged PSD keeps its label too.
+        let psd = dir.join("art.psd");
+        std::fs::write(&psd, b"\x00\x01\x02garbage").unwrap();
+        assert_eq!(sniff_file_kind(&psd), "PSD");
+        // Unknown extensions still fall back.
+        let notes = dir.join("notes.foo");
+        std::fs::write(&notes, b"\x00\x01\x02unrecognizable").unwrap();
+        assert_eq!(sniff_file_kind(&notes), "File");
+        // Classic formats keep their behavior: an unknown-extension text file
+        // is Text, not a misclassified image.
+        let text = dir.join("blob.bin");
+        std::fs::write(&text, b"plain text").unwrap();
+        assert_eq!(sniff_file_kind(&text), "Text");
+        // And text content under a #431 extension still sniffs as Text.
+        let texty_tga = dir.join("notes.tga");
+        std::fs::write(&texty_tga, b"plain text").unwrap();
+        assert_eq!(sniff_file_kind(&texty_tga), "Text");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4062,5 +4321,211 @@ mod imageio_classification_tests {
                 "{label} must keep its existing decode path"
             );
         }
+    }
+
+    /// #431 design, icon, GPU texture, and legacy raster formats: every new
+    /// extension classifies into the Image viewer with its own label, and every
+    /// new label routes through the platform decode seam.
+    #[test]
+    fn design_icon_gpu_and_legacy_extensions_classify_to_image_labels() {
+        let cases: &[(&str, &str)] = &[
+            ("art.psd", "PSD"),
+            ("icon.icns", "ICNS"),
+            ("icon.ico", "ICO"),
+            ("photo.tga", "TGA"),
+            ("render.sgi", "SGI"),
+            ("render.rgb", "SGI"),
+            ("bits.pbm", "PBM"),
+            ("gray.pgm", "PGM"),
+            ("color.ppm", "PPM"),
+            ("float.pfm", "PFM"),
+            ("cursor.xbm", "XBM"),
+            ("surface.dib", "DIB"),
+            ("tex.ktx", "KTX"),
+            ("tex.ktx2", "KTX2"),
+            ("tex.dds", "DDS"),
+            ("tex.astc", "ASTC"),
+            ("tex.pvr", "PVR"),
+            ("clip.pict", "PICT"),
+            ("clip.pct", "PICT"),
+            ("mac.pntg", "PNTG"),
+            ("photo.fpx", "FPX"),
+            ("sheet.fax", "FAX"),
+        ];
+        for (name, want) in cases {
+            let got = detect_image_format_from_bytes(Path::new(name), None);
+            assert_eq!(got, Some(*want), "extension {name}");
+            assert!(
+                is_imageio_decode_format(got.expect("label")),
+                "{name} must decode through the seam"
+            );
+            assert_eq!(
+                detect_kind_from_bytes(Path::new(name), None),
+                Some(ViewerKind::Image),
+                "kind for {name}"
+            );
+        }
+        // Case-insensitive.
+        assert_eq!(
+            detect_image_format_from_bytes(Path::new("ICON.ICO"), None),
+            Some("ICO")
+        );
+    }
+
+    /// Content-first magic detection for the #431 set: extensionless (or
+    /// misnamed) files whose bytes carry a defined signature classify by
+    /// content.
+    #[test]
+    fn design_gpu_and_legacy_magic_classifies_without_extensions() {
+        // PSD / Photoshop.
+        assert_eq!(
+            labeled("blob", b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00"),
+            Some("PSD")
+        );
+        // Apple ICNS.
+        assert_eq!(labeled("blob", b"icns\x00\x00\x10\x00"), Some("ICNS"));
+        // ICO via infer's icon magic.
+        assert_eq!(
+            labeled("blob", &[0x00, 0x00, 0x01, 0x00, 0x01, 0x00]),
+            Some("ICO")
+        );
+        // Khronos KTX and KTX2.
+        assert_eq!(
+            labeled(
+                "blob",
+                &[
+                    0xAB, b'K', b'T', b'X', b' ', b'1', b'1', 0xBB, 0x0D, 0x0A, 0x1A, 0x0A
+                ]
+            ),
+            Some("KTX")
+        );
+        assert_eq!(
+            labeled(
+                "blob",
+                &[
+                    0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, 0x0D, 0x0A, 0x1A, 0x0A
+                ]
+            ),
+            Some("KTX2")
+        );
+        // DirectDraw Surface: signature plus a full 128-byte header.
+        let mut dds = b"DDS ".to_vec();
+        dds.resize(128, 0);
+        assert_eq!(labeled("blob", &dds), Some("DDS"));
+        // ASTC magic.
+        assert_eq!(
+            labeled("blob", &[0x13, 0xAB, 0xA1, 0x5C, 0x00]),
+            Some("ASTC")
+        );
+        // PowerVR (v3 signature; the legacy v2 header stores the same bytes
+        // little-endian at offset 0).
+        assert_eq!(labeled("blob", b"PVR\x03\x00\x00\x00\x00"), Some("PVR"));
+        // Silicon Graphics RGB.
+        assert_eq!(
+            labeled("blob", &[0x01, 0xDA, 0x00, 0x01, 0x00, 0x00]),
+            Some("SGI")
+        );
+        // Netpbm family: P1..P6 with a whitespace separator, PFM via PF/Pf.
+        assert_eq!(labeled("blob", b"P1\n4 2\n"), Some("PBM"));
+        assert_eq!(labeled("blob", b"P4\n4 2\n"), Some("PBM"));
+        assert_eq!(labeled("blob", b"P2\n4 2\n"), Some("PGM"));
+        assert_eq!(labeled("blob", b"P5\n4 2\n"), Some("PGM"));
+        assert_eq!(labeled("blob", b"P3\n4 2\n"), Some("PPM"));
+        assert_eq!(labeled("blob", b"P6\n4 2\n"), Some("PPM"));
+        assert_eq!(labeled("blob", b"PF\n4 2\n"), Some("PFM"));
+        assert_eq!(labeled("blob", b"Pf\n4 2\n"), Some("PFM"));
+        // MacPaint: "PNTG" at the fixed header offset 74.
+        let mut pntg = vec![0u8; 78];
+        pntg[74..78].copy_from_slice(b"PNTG");
+        assert_eq!(labeled("blob", &pntg), Some("PNTG"));
+        // QuickDraw PICT v2: Header op 0x0011 + VersionOp 0x02FF after the
+        // 512-byte reserved header.
+        let mut pict = vec![0u8; 526];
+        pict[512..516].copy_from_slice(&[0x00, 0x11, 0x02, 0xFF]);
+        assert_eq!(labeled("blob", &pict), Some("PICT"));
+        // XBM: a text bitmap with the `#define …_width` shape.
+        assert_eq!(
+            labeled("blob", b"#define blob_width 8\n#define blob_height 8\n"),
+            Some("XBM")
+        );
+        // Each magic also routes to the Image viewer kind.
+        for head in [
+            b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00".as_slice(),
+            b"icns\x00\x00\x10\x00".as_slice(),
+            &[0x00u8, 0x00, 0x01, 0x00, 0x01, 0x00],
+            &[
+                0xAB, b'K', b'T', b'X', b' ', b'1', b'1', 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+            ],
+            &[0x13, 0xAB, 0xA1, 0x5C, 0x00],
+            b"P1\n4 2\n".as_slice(),
+            pntg.as_slice(),
+            pict.as_slice(),
+        ] {
+            assert_eq!(
+                detect_kind_from_bytes(Path::new("blob"), Some(head)),
+                Some(ViewerKind::Image),
+                "head {head:?}"
+            );
+        }
+    }
+
+    /// Misnamed-extension precedence holds for the #431 set: known binary
+    /// magic wins over a misnamed extension, and non-image content named with
+    /// a #431 extension never opens the image viewer.
+    #[test]
+    fn new_format_content_wins_over_misnamed_extensions() {
+        // PNG bytes named .psd stay PNG.
+        let png_head = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        assert_eq!(labeled("art.psd", &png_head), Some("PNG"));
+        // PSD bytes named .png are still PSD (magic wins).
+        assert_eq!(
+            labeled("art.png", b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00"),
+            Some("PSD")
+        );
+        // KTX bytes named .png classify by content.
+        let ktx = [
+            0xAB, b'K', b'T', b'X', b' ', b'1', b'1', 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+        ];
+        assert_eq!(labeled("tex.png", &ktx), Some("KTX"));
+        // PDF content named with #431 extensions is not an image.
+        for name in ["art.psd", "tex.ktx", "clip.pict", "photo.fax"] {
+            assert_eq!(
+                labeled(name, b"%PDF-1.4\n"),
+                None,
+                "PDF content named {name} must not classify as an image"
+            );
+            assert_eq!(
+                detect_kind_from_bytes(Path::new(name), Some(b"%PDF-1.4\n".as_slice())),
+                Some(ViewerKind::Pdf),
+                "PDF content named {name} must not open the Image viewer"
+            );
+        }
+        // Damaged (unrecognizable) bytes keep the extension fallback so the
+        // image viewer's error card still opens.
+        assert_eq!(
+            labeled("art.psd", b"not-a-valid-header"),
+            Some("PSD"),
+            "corrupt PSD bytes keep the extension fallback"
+        );
+    }
+
+    /// Signature-less formats (TGA/DIB/FPX/FAX) classify by extension only;
+    /// their unrecognizable bytes still fall back to the extension label.
+    #[test]
+    fn signature_less_formats_fall_back_to_extensions() {
+        for (name, want) in [
+            ("photo.tga", "TGA"),
+            ("surface.dib", "DIB"),
+            ("photo.fpx", "FPX"),
+            ("sheet.fax", "FAX"),
+        ] {
+            assert_eq!(
+                labeled(name, b"unrecognizable-bytes"),
+                Some(want),
+                "damaged {name} keeps its extension label"
+            );
+        }
+        // A text file with a random extension never becomes an image.
+        assert_eq!(labeled("notes.foo", b"plain text"), None);
     }
 }
