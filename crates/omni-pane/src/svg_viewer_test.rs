@@ -174,3 +174,133 @@ fn svg_reload_reprobes_and_restores_dimensions(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn loaded_svg_passes_safe_render_image_to_inspector_preview(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    let (view, _) = open_image_view(&f, f.valid.clone(), cx);
+    f.window
+        .update(cx, |_, _, cx| {
+            let preview = view.read(cx).inspector_preview(Some(f.valid.as_path()));
+            match preview {
+                crate::tab_view::InspectorPreview::RenderImage { image, subtitle } => {
+                    let size = image.size(0);
+                    assert_eq!(size.width.0, 24, "2x Retina raster of the 12px SVG");
+                    assert_eq!(size.height.0, 24);
+                    assert_eq!(subtitle, "12 × 12 px");
+                }
+                other => panic!("expected a RenderImage preview, unexpected variant"),
+            }
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn invalid_svg_falls_back_to_card_inspector_preview(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    let (view, _) = open_image_view(&f, f.invalid.clone(), cx);
+    f.window
+        .update(cx, |_, _, cx| {
+            let preview = view.read(cx).inspector_preview(Some(f.invalid.as_path()));
+            match preview {
+                crate::tab_view::InspectorPreview::Card { badge, .. } => {
+                    assert_eq!(badge, "SVG");
+                }
+                other => panic!("expected a Card fallback preview, unexpected variant"),
+            }
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn reload_into_invalid_svg_reverts_inspector_preview_to_card(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    let (view, _) = open_image_view(&f, f.valid.clone(), cx);
+    std::fs::write(&f.valid, INVALID_SVG).unwrap();
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| this.reload(window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, _, cx| {
+            assert!(view.read(cx).footer_error().is_some());
+            let preview = view.read(cx).inspector_preview(Some(f.valid.as_path()));
+            assert!(
+                matches!(
+                    &preview,
+                    crate::tab_view::InspectorPreview::Card { badge, .. }
+                        if badge == "SVG"
+                ),
+                "error state must fall back to the Card preview"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn zoom_schedules_debounced_background_rerasterization(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    let (view, _) = open_image_view(&f, f.valid.clone(), cx);
+    use crate::viewer_commands::ImageViewCommand;
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                assert_eq!(this.svg_raster_target(), (24, 24));
+                this.apply_image_command(ImageViewCommand::ZoomActual, window, cx);
+                // 100% keeps the planned target within the debounce threshold.
+                assert_eq!(this.svg_raster_target(), (24, 24));
+                // 1.25 * 1.5625 * 1.953125 ≈ 1.95x zoom plans a 47px target,
+                // far enough from 24 to schedule the debounced re-raster.
+                this.apply_image_command(ImageViewCommand::ZoomIn, window, cx);
+                this.apply_image_command(ImageViewCommand::ZoomIn, window, cx);
+                this.apply_image_command(ImageViewCommand::ZoomIn, window, cx);
+            });
+        })
+        .unwrap();
+    // The re-raster is debounced 400 ms on the executor's fake-clock timer.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, _, cx| {
+            let this = view.read(cx);
+            assert!(this.footer_error().is_none(), "re-raster must not error");
+            assert_eq!(this.svg_raster_target(), (47, 47), "replanned target");
+            assert!(!this.footer_notice().is_some_and(|n| n == "Downsampled"));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn reload_discards_a_pending_svg_reraster(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    let (view, _) = open_image_view(&f, f.valid.clone(), cx);
+    use crate::viewer_commands::ImageViewCommand;
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.apply_image_command(ImageViewCommand::ZoomActual, window, cx);
+                this.apply_image_command(ImageViewCommand::ZoomIn, window, cx);
+                this.apply_image_command(ImageViewCommand::ZoomIn, window, cx);
+                this.apply_image_command(ImageViewCommand::ZoomIn, window, cx);
+                // Reload bumps the watch generation; the pending debounce must
+                // be dropped and the superseded texture discarded.
+                this.reload(window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, _, cx| {
+            let this = view.read(cx);
+            assert!(this.footer_error().is_none());
+            assert_eq!(
+                this.svg_raster_target(),
+                (24, 24),
+                "reload restores the initial 2x Retina target"
+            );
+        })
+        .unwrap();
+}
