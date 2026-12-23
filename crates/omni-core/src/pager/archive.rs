@@ -23,6 +23,9 @@ pub(crate) fn is_zip(head: &[u8]) -> bool {
 pub(crate) fn is_tar(head: &[u8]) -> bool {
     head.get(257..262) == Some(b"ustar")
 }
+fn is_sevenz(head: &[u8]) -> bool {
+    head.starts_with(b"7z\xBC\xAF\x27\x1C")
+}
 pub(crate) fn recognized(head: &[u8]) -> bool {
     is_zip(head) || is_tar(head) || is_sevenz(head) || head.starts_with(&[0x1f, 0x8b])
 }
