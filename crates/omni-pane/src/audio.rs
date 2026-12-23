@@ -15,7 +15,10 @@ use gpui_component::{
 use omni_core::audio_edit::{
     AudioBuffer, AudioSelection, BufferAnalysis, CLIP_THRESHOLD, Handle, MAX_EDIT_BYTES,
     MAX_EDIT_SAMPLES, PressKind, SPECTRUM_BANDS, WavInfo,
-    convert::{self, Conversion, Stage, Target},
+    convert::{
+        self, Conversion, EditCapability, EditDecision, Stage, Target, classify_edit,
+        probe_encoders,
+    },
     selection::CLICK_SLOP_PX,
 };
 use omni_core::{
@@ -1650,6 +1653,39 @@ impl AudioView {
             .is_some_and(omni_core::audio_edit::AudioBuffer::is_dirty)
     }
 
+    /// Pure edit-capability classification for the active file (#370). The
+    /// encoder probe is cached process-wide; sample bounds come from the
+    /// loaded edit buffer when present.
+    fn edit_decision(&self) -> EditDecision {
+        let writable = fs::symlink_metadata(&self.path)
+            .map(|m| m.is_file() && !m.permissions().readonly())
+            .unwrap_or(false);
+        let encoders = probe_encoders();
+        classify_edit(
+            &self.format,
+            writable,
+            self.meta.streams,
+            self.edit_buffer.as_ref().map_or(0, |b| b.samples().len()),
+            self.file_size,
+            &encoders,
+        )
+    }
+
+    /// Header badge text for the mode bar (#370).
+    fn capability_label(&self) -> String {
+        let decision = self.edit_decision();
+        let label = match decision.capability {
+            EditCapability::InPlaceNative => "Save in place".into(),
+            EditCapability::InPlaceFfmpeg => "Save in place · FFmpeg".into(),
+            EditCapability::CopyOnly => "Copy only".into(),
+            EditCapability::Unavailable => "Save unavailable".into(),
+        };
+        match decision.reason {
+            Some(reason) => format!("{label} · {reason}"),
+            None => label,
+        }
+    }
+
     /// True while the audio view shows its waveform edit controls
     /// (Play|Edit toolbar segment and Save button reflect this).
     pub fn is_editing(&self) -> bool {
@@ -1677,6 +1713,22 @@ impl AudioView {
         if !buf.is_dirty() {
             return Task::ready(Ok(()));
         }
+        // #370: dispatch on the pure classification. FFmpeg-capable formats
+        // re-encode in place; CopyOnly formats keep the sibling -copy export.
+        let decision = self.edit_decision();
+        match decision.capability {
+            EditCapability::InPlaceFfmpeg => return self.save_edits_ffmpeg(cx),
+            EditCapability::CopyOnly | EditCapability::Unavailable if self.format != "WAV" => {
+                let reason = decision
+                    .reason
+                    .unwrap_or_else(|| "No in-place save for this format".into());
+                let message = format!("Cannot save in place · {reason}. Export a -copy instead.");
+                self.edit_status = Some(message.clone());
+                cx.notify();
+                return Task::ready(Err(message));
+            }
+            _ => (),
+        }
         self.saving = true;
         let snapshot = buf.snapshot();
         let path = self.path.clone();
@@ -1702,6 +1754,65 @@ impl AudioView {
                         }
                         this.refresh_after_save = !this.editing;
                         this.edit_status = Some("Saved WAV".into());
+                        Ok(())
+                    }
+                    other => {
+                        let reason = other
+                            .err()
+                            .unwrap_or_else(|| "Audio changed during save".into());
+                        this.edit_status = Some(format!("Save failed · {reason}"));
+                        Err(reason)
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?
+        })
+    }
+
+    /// Conflict-checked atomic in-place save for `InPlaceFfmpeg` formats
+    /// (#370): the edited samples re-encode through the local FFmpeg into the
+    /// same container, and the disk `Stamp` plus full-content fingerprint are
+    /// re-verified before the unique-temp rename so concurrent external edits
+    /// are never overwritten.
+    fn save_edits_ffmpeg(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        let Some(buf) = self.edit_buffer.as_ref() else {
+            let reason = "Open the file in Edit before saving".to_owned();
+            return Task::ready(Err(reason));
+        };
+        let Some(expected) = self.edit_baseline else {
+            let reason = "File too large to verify for an in-place save".to_owned();
+            self.edit_status = Some(reason.clone());
+            cx.notify();
+            return Task::ready(Err(reason));
+        };
+        if self.saving {
+            return Task::ready(Err("Save already in progress".into()));
+        }
+        self.saving = true;
+        let snapshot = buf.snapshot();
+        let format = self.format.clone();
+        let path = self.path.clone();
+        let work_format = format.clone();
+        let work_path = path.clone();
+        let work = cx.background_executor().spawn(async move {
+            let edited_wav = snapshot.encode_wav_pcm16().map_err(|e| e.to_string())?;
+            ffmpeg_inplace_save(&work_path, &work_format, &edited_wav, expected)
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            weak.update(cx, |this, cx| {
+                this.saving = false;
+                cx.notify();
+                match result {
+                    Ok(revision) if this.path == path && this.edit_baseline == Some(expected) => {
+                        this.shell.watch.observe(revision.0);
+                        this.file_size = revision.0.len;
+                        this.edit_baseline = Some(revision);
+                        if let Some(buf) = this.edit_buffer.as_mut() {
+                            buf.clear_dirty();
+                        }
+                        this.refresh_after_save = !this.editing;
+                        this.edit_status = Some(format!("Saved {format} in place"));
                         Ok(())
                     }
                     other => {
@@ -2181,8 +2292,8 @@ impl AudioView {
                                 this.edit_buffer = Some(buf);
                                 this.adopt_buffer_playback(cx);
                             }
-                            Ok(EditLoad::Memory(buf)) => {
-                                this.edit_baseline = None;
+                            Ok(EditLoad::Memory(buf, baseline)) => {
+                                this.edit_baseline = baseline;
                                 this.edit_buffer = Some(buf);
                                 this.adopt_buffer_playback(cx);
                             }
@@ -2560,6 +2671,13 @@ impl AudioView {
             .flex_wrap()
             .text_size(px(12.))
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(mode))
+            // EditCapability badge (#370): shows how saves work and why a
+            // format is CopyOnly or unavailable.
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.capability_label()),
+            )
             .child(
                 div()
                     .text_color(cx.theme().muted_foreground)
@@ -3069,8 +3187,18 @@ fn load_edit(path: &Path, expected: Option<Stamp>) -> anyhow::Result<(AudioBuffe
 /// blocked by an unbounded decode.
 enum EditLoad {
     InPlace(AudioBuffer, (Stamp, u64)),
-    Memory(AudioBuffer),
+    /// Memory copies carry a load-time baseline (Stamp plus content
+    /// fingerprint) so FFmpeg in-place saves can reject external writes (#370).
+    /// `None` when the file is too large to fingerprint.
+    Memory(AudioBuffer, Option<(Stamp, u64)>),
     TooBig,
+}
+
+/// Load-time baseline for a memory-copied source: the current `Stamp` plus the
+/// full-content fingerprint, bounded by the edit size limit.
+fn memory_baseline(path: &Path) -> Option<(Stamp, u64)> {
+    let bytes = read_edit_bytes(path).ok()?;
+    Some((Stamp::read(path), fingerprint(&bytes)))
 }
 
 /// Loads the edit buffer for any supported audio source: writable PCM/float
@@ -3087,7 +3215,7 @@ fn load_edit_source(
             .map_err(|e| e.to_string());
     }
     match decode_compressed(path, cancelled) {
-        Ok(Some(buf)) => return Ok(EditLoad::Memory(buf)),
+        Ok(Some(buf)) => return Ok(EditLoad::Memory(buf, memory_baseline(path))),
         Ok(None) => return Ok(EditLoad::TooBig),
         Err(reason) if cancelled() => return Err(reason.to_string()),
         Err(_) => (),
@@ -3107,8 +3235,9 @@ fn load_edit_source(
         .map_err(|e| format!("Decoder unavailable · {e}"))?;
     let bytes = fs::read(&staged).map_err(|e| e.to_string())?;
     drop(stage);
+    let baseline = memory_baseline(path);
     AudioBuffer::decode_wav_pcm16(&bytes)
-        .map(EditLoad::Memory)
+        .map(|buf| EditLoad::Memory(buf, baseline))
         .map_err(|e| e.to_string())
 }
 
@@ -3193,6 +3322,85 @@ fn build_buffer_player(
     Ok((Arc::new(player), output))
 }
 
+/// Background body of an `InPlaceFfmpeg` save (#370): verify the load-time
+/// `Stamp` and full-content fingerprint, transcode the *edited* samples
+/// (serialized as `edited_wav`) through the local FFmpeg into the same
+/// container, re-verify immediately before the rename, then publish atomically
+/// over `path`. Returns the new baseline.
+fn ffmpeg_inplace_save(
+    path: &Path,
+    format: &str,
+    edited_wav: &[u8],
+    expected: (Stamp, u64),
+) -> Result<(Stamp, u64), String> {
+    let verify = || -> Result<(), String> {
+        crate::file_watch::check_save_conflict(path, Some(expected.0))?;
+        if fingerprint(&read_edit_bytes(path).map_err(|e| e.to_string())?) != expected.1 {
+            return Err("File changed on disk. Export a copy to keep both versions.".into());
+        }
+        Ok(())
+    };
+    verify()?;
+    let stage = Stage::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let input = stage
+        .write("edited.wav", edited_wav)
+        .map_err(|e| e.to_string())?;
+    let job = Conversion {
+        target: ffmpeg_target(format),
+        stream: 0,
+        solo: None,
+        range_ms: None,
+        tags: None,
+    };
+    let staged = job
+        .execute(&input, &stage, &|| false)
+        .map_err(|e| e.to_string())?;
+    let bytes = fs::read(&staged).map_err(|e| e.to_string())?;
+    drop(stage);
+    if bytes.len() as u64 > MAX_EDIT_BYTES {
+        return Err("Encoded output exceeds the 128 MiB limit".into());
+    }
+    // Re-verify after the encode and immediately before the rename.
+    verify()?;
+    save_bytes_atomic(path, &bytes).map_err(|err| err.to_string())?;
+    Ok((Stamp::read(path), fingerprint(&bytes)))
+}
+
+/// The FFmpeg container each in-place format saves into (#370). Only formats
+/// `classify_edit` admitted as `InPlaceFfmpeg` reach this.
+fn ffmpeg_target(format: &str) -> Target {
+    match format {
+        "FLAC" => Target::Flac,
+        "MP3" => Target::Mp3,
+        "M4A" => Target::Aac,
+        "OPUS" => Target::Opus,
+        "OGG" => Target::Vorbis,
+        "AIFF" => Target::Aiff,
+        "CAF" => Target::Caf,
+        _ => Target::Flac,
+    }
+}
+
+/// Write `bytes` over `path` via a unique no-clobber temp file and rename.
+/// Conflict verification is the caller's job and happens before this runs.
+fn save_bytes_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let tmp = unique_temp_path(path, "ffmpeg");
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Unique temp path beside `path` for an atomic save: pid plus an invocation
 /// counter, mirroring `omni_core::store::save_text`, so overlapping saves
 /// never share (and truncate) one deterministic temp file.
@@ -3273,6 +3481,78 @@ mod tests {
         let leftovers = fs::read_dir(&dir).unwrap().count();
         assert_eq!(leftovers, 1, "temp files must not outlive the save");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ffmpeg_targets_map_every_in_place_format() {
+        for (format, target) in [
+            ("FLAC", Target::Flac),
+            ("MP3", Target::Mp3),
+            ("M4A", Target::Aac),
+            ("OPUS", Target::Opus),
+            ("OGG", Target::Vorbis),
+            ("AIFF", Target::Aiff),
+            ("CAF", Target::Caf),
+        ] {
+            assert_eq!(ffmpeg_target(format), target);
+        }
+    }
+
+    #[test]
+    fn ffmpeg_byte_saves_are_atomic_and_leave_no_debris() {
+        let dir =
+            std::env::temp_dir().join(format!("omni-audio-ffmpeg-save-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.flac");
+        save_bytes_atomic(&path, b"first").unwrap();
+        save_bytes_atomic(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp debris");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with the FLAC encoder"]
+    fn ffmpeg_inplace_save_round_trips_edits_and_rejects_external_changes() {
+        let dir = Stage::new(&std::env::temp_dir()).unwrap();
+        let wav = dir.write("tone.wav", &rising_sine_wav_bytes()).unwrap();
+        let flac = dir.write("tone.flac", &[]).unwrap();
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&wav)
+            .arg(&flac)
+            .status()
+            .expect("ffmpeg present");
+        assert!(status.success());
+        let original = fs::read(&flac).unwrap();
+        let baseline = (Stamp::read(&flac), fingerprint(&original));
+        let edited_wav = {
+            let mut buf = AudioBuffer::decode_wav_pcm16(&rising_sine_wav_bytes()).unwrap();
+            assert!(buf.normalize(0, buf.frame_count()));
+            buf.encode_wav_pcm16().unwrap()
+        };
+
+        // A concurrent external change after load is rejected, never overwritten.
+        fs::write(&flac, b"external edit").unwrap();
+        let err = ffmpeg_inplace_save(&flac, "FLAC", &edited_wav, baseline).unwrap_err();
+        assert!(err.contains("changed on disk"), "{err}");
+        assert_eq!(fs::read(&flac).unwrap(), b"external edit");
+        fs::write(&flac, &original).unwrap();
+        // Restoring the bytes still moves the Stamp's mtime; the view would
+        // have reloaded a fresh baseline in this situation.
+        let restored = (Stamp::read(&flac), fingerprint(&original));
+
+        // A clean save publishes the edited, FLAC-encoded samples atomically.
+        let saved = ffmpeg_inplace_save(&flac, "FLAC", &edited_wav, restored).unwrap();
+        let written = fs::read(&flac).unwrap();
+        assert_ne!(written, original, "the edited samples were saved");
+        assert!(
+            written.starts_with(b"fLaC"),
+            "output stays in the container"
+        );
+        assert_eq!(saved.1, fingerprint(&written));
+        assert_eq!(saved.0.len, written.len() as u64);
+        drop(dir);
     }
 
     #[test]
@@ -3607,7 +3887,7 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(&readonly, permissions).unwrap();
         match load_edit_source(&readonly, None, &|| false).unwrap() {
-            EditLoad::Memory(mut buf) => {
+            EditLoad::Memory(mut buf, baseline) => {
                 assert_eq!(buf.revision(), 1);
                 assert_eq!(buf.frame_count(), 44100);
                 assert!(!buf.fixed_timeline(), "decoded copies get a free timeline");
@@ -3616,6 +3896,11 @@ mod tests {
                 assert!(buf.cut(0, 100));
                 assert!(buf.undo());
                 assert!(buf.redo());
+                // #370: memory copies carry a save baseline so FFmpeg
+                // in-place saves can reject external writes.
+                let (stamp, hash) = baseline.expect("read-only file carries a baseline");
+                assert_eq!(stamp.len, readonly.metadata().unwrap().len());
+                assert_eq!(fingerprint(&read_edit_bytes(&readonly).unwrap()), hash);
             }
             other => panic!("expected memory load"),
         }
@@ -3677,9 +3962,10 @@ mod tests {
             .expect("ffmpeg present");
         assert!(status.success());
         match load_edit_source(&aiff, None, &|| false).unwrap() {
-            EditLoad::Memory(mut buf) => {
+            EditLoad::Memory(mut buf, baseline) => {
                 assert_eq!(buf.frame_count(), 44100);
                 assert!(buf.normalize(0, buf.frame_count()));
+                assert!(baseline.is_some(), "AIFF copies carry a save baseline");
             }
             other => panic!("expected memory load"),
         }
