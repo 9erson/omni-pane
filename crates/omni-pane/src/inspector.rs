@@ -564,6 +564,7 @@ pub(crate) fn inspector_transforms(
                 false,
                 &[],
                 &spec.command,
+                false,
             )
         })
         .map(|spec| (spec.label, spec.command))

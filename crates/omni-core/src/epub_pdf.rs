@@ -86,7 +86,9 @@ fn wrap_line(line: &str) -> Vec<String> {
                 out.push(truncated);
                 continue;
             }
-            if current.chars().count() + 1 + word.chars().count() > MAX_LINE_CHARS {
+            if !current.is_empty()
+                && current.chars().count() + 1 + word.chars().count() > MAX_LINE_CHARS
+            {
                 out.push(std::mem::take(&mut current));
             }
             if !current.is_empty() {
@@ -311,8 +313,9 @@ pub fn write_pdf(pages: &[PageLines]) -> (Vec<u8>, usize) {
             if first {
                 stream.extend_from_slice(
                     format!(
-                        "BT /F1 {} Tf {} {} Td ",
+                        "BT /F1 {} Tf {} TL {} {} Td ",
                         fmt_f32(FONT_SIZE_PT),
+                        fmt_f32(LINE_HEIGHT_PT),
                         fmt_f32(MARGIN_PT),
                         fmt_f32(top)
                     )
@@ -441,6 +444,13 @@ mod tests {
     }
 
     #[test]
+    fn exactly_max_chars_word_wraps_without_leading_blank_line() {
+        let word = "y".repeat(MAX_LINE_CHARS);
+        let pages = one_line_page(&word);
+        assert_eq!(pages[0].lines, vec![word]);
+    }
+
+    #[test]
     fn truncates_overlong_words() {
         let pages = one_line_page("ok");
         assert_eq!(pages[0].lines, vec!["ok"]);
@@ -522,6 +532,25 @@ mod tests {
         assert!(bytes.starts_with(b"%PDF-1.4\n"));
         assert!(bytes.windows(5).rev().any(|w| w == b"%%EOF"));
         assert!(bytes.ends_with(b"%%EOF\n"));
+    }
+
+    #[test]
+    fn content_stream_sets_text_leading_after_font_selection() {
+        // `T*` advances by the current leading; without an explicit `TL`
+        // after `Tf` every line on a page overprints at the first baseline.
+        let (bytes, _) = write_pdf(&[PageLines {
+            lines: vec!["one".into(), "two".into()],
+        }]);
+        let tf = bytes
+            .windows(3)
+            .position(|w| w == b"Tf ")
+            .expect("content stream selects /F1 with Tf");
+        // PDF postfix order: the leading operand precedes the TL operator.
+        assert!(
+            bytes[tf..].windows(5).any(|w| w == b"14 TL"),
+            "leading must be set ({LINE_HEIGHT_PT} TL) right after Tf; found: {}",
+            String::from_utf8_lossy(&bytes[tf..tf + 40])
+        );
     }
 
     #[test]

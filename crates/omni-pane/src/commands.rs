@@ -831,6 +831,7 @@ impl Workspace {
                     false,
                     &[],
                     &cmd,
+                    false,
                 ) {
                     return;
                 }
@@ -883,6 +884,7 @@ impl Workspace {
                     false,
                     &[],
                     &cmd,
+                    false,
                 ) {
                     return;
                 }
@@ -1569,6 +1571,7 @@ impl Workspace {
                     false,
                     &[],
                     &cmd,
+                    false,
                 ) {
                     return;
                 }
@@ -1617,6 +1620,7 @@ impl Workspace {
                     false,
                     &[],
                     &Command::BrowserNav(nav),
+                    false,
                 ) {
                     return;
                 }
@@ -1630,7 +1634,16 @@ impl Workspace {
                 // registry row is a no-op everywhere else.
                 let current = self.state.current();
                 let active = self.state.tab(current);
-                if !command_applies(active, None, None, None, false, &[], &cmd) {
+                if !command_applies(
+                    active,
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &cmd,
+                    self.epub_reader_active(cx),
+                ) {
                     return;
                 }
                 if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
@@ -1644,7 +1657,16 @@ impl Workspace {
                 // in the workspace like every other no-clobber export.
                 let current = self.state.current();
                 let active = self.state.tab(current);
-                if !command_applies(active, None, None, None, false, &[], &cmd) {
+                if !command_applies(
+                    active,
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &cmd,
+                    self.epub_reader_active(cx),
+                ) {
                     return;
                 }
                 let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) else {
@@ -1684,6 +1706,7 @@ impl Workspace {
                     false,
                     &[],
                     &Command::Viewer(viewer_command),
+                    false,
                 ) {
                     return;
                 }
@@ -1875,6 +1898,18 @@ impl Workspace {
             )
             .into_any_element()
     }
+    /// Whether the active tab currently hosts an EPUB reading surface.
+    ///
+    /// Mirrors the reading surface's own classification (the pager's
+    /// mimetype detection), so the registry's `EpubReader` scope gate can
+    /// never disagree with the live reader (#380).
+    fn epub_reader_active(&self, cx: &App) -> bool {
+        self.views
+            .get(&self.state.current())
+            .and_then(|v| v.as_large())
+            .is_some_and(|large| large.read(cx).reader().is_some())
+    }
+
     pub(super) fn palette_matches(&self, w: &Window, cx: &App) -> Vec<(String, Command)> {
         use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
         // The active tab's ownership gate, shared by every Commands-mode
@@ -1899,6 +1934,7 @@ impl Workspace {
             .views
             .get(&self.state.current())
             .is_some_and(|v| v.is_large());
+        let epub_reader_active = self.epub_reader_active(cx);
         let md_toolbar = self.markdown_toolbar_state(self.state.current());
         let gate = |command: &Command| {
             (*command != Command::CloseReading || self.readings.contains_key(&self.state.current()))
@@ -1914,6 +1950,7 @@ impl Workspace {
                     explorer_selection,
                     &file_targets,
                     command,
+                    epub_reader_active,
                 )
         };
         if let Some(Overlay::Palette { palette, files, .. }) = &self.overlay {

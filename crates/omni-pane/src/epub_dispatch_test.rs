@@ -176,6 +176,8 @@ fn chapter_commands_apply_only_to_epub_paged_tabs() {
         pinned: false,
         preview: false,
     });
+    // The reading surface classifies by mimetype (pager), so the registry
+    // gate is driven by reader presence, not by the `.epub` extension.
     assert!(crate::command_registry::command_applies(
         epub_tab,
         None,
@@ -183,7 +185,8 @@ fn chapter_commands_apply_only_to_epub_paged_tabs() {
         None,
         false,
         &[],
-        &Command::NextChapter
+        &Command::NextChapter,
+        true
     ));
     assert!(!crate::command_registry::command_applies(
         text_tab,
@@ -192,7 +195,8 @@ fn chapter_commands_apply_only_to_epub_paged_tabs() {
         None,
         false,
         &[],
-        &Command::NextChapter
+        &Command::NextChapter,
+        false
     ));
     assert!(!crate::command_registry::command_applies(
         text_tab,
@@ -201,8 +205,42 @@ fn chapter_commands_apply_only_to_epub_paged_tabs() {
         None,
         false,
         &[],
-        &Command::PreviousChapter
+        &Command::PreviousChapter,
+        false
     ));
+}
+
+#[test]
+fn epub_commands_do_not_apply_without_a_live_reader() {
+    // Even for a `.epub` path, the scope gate must follow reader presence:
+    // with no reading surface attached (epub_reader_active = false) the
+    // commands must not apply — guarding against the old extension-only
+    // classification returning.
+    let epub =
+        std::env::temp_dir().join(format!("omni-epub-no-reader-{}.epub", std::process::id()));
+    write_epub(&epub);
+    let epub = epub.canonicalize().unwrap();
+    let epub_tab = Some(&omni_core::Tab {
+        resource: Resource::File(epub),
+        pinned: false,
+        preview: false,
+    });
+    for command in [
+        Command::NextChapter,
+        Command::PreviousChapter,
+        Command::ExportEpubPdf,
+    ] {
+        assert!(!crate::command_registry::command_applies(
+            epub_tab,
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &command,
+            false
+        ));
+    }
 }
 
 #[gpui::test]
