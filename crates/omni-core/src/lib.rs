@@ -13,6 +13,7 @@ pub mod csv;
 pub mod dir_history;
 pub mod dir_history_menu;
 pub mod directory_columns;
+pub mod document_text;
 pub mod epub_pdf;
 pub mod epub_selection;
 pub mod explorer_keyboard;

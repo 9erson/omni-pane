@@ -11,6 +11,7 @@ use gpui_component::{
     button::Button,
     menu::{ContextMenuExt, PopupMenu},
 };
+use omni_core::document_text::{self, Document as SharedDocument};
 use omni_core::{MediaState, Resource, viewer::doc_format_from_extension};
 use quick_xml::{
     Decoder, Reader,
@@ -121,6 +122,10 @@ pub(crate) enum Block {
 pub(crate) struct DocxDocument {
     pub blocks: Vec<Block>,
     pub text: String,
+    /// The same content mapped into the shared omni-core document-text
+    /// model; Edit mode runs over this model while the reading view keeps
+    /// the docx-local types (numbering counters, colspan, images).
+    pub model: SharedDocument,
     pub(crate) words: usize,
     pub(crate) mode: EditMode,
     review: Review,
@@ -473,6 +478,80 @@ impl Cell {
     }
 }
 
+/// Maps parsed blocks into the shared omni-core document-text model used
+/// for Edit mode. Pure and GPUI-free; the mapping mirrors `collect_text` so
+/// `document_text::plain_text` reproduces `DocxDocument::text` exactly.
+fn shared_document(blocks: &[Block]) -> SharedDocument {
+    let mut out = Vec::new();
+    for block in blocks {
+        match block {
+            Block::Paragraph(p) => out.push(shared_paragraph_block(p)),
+            Block::Table { rows } => out.push(shared_table(rows)),
+            Block::Image { .. } => {}
+        }
+    }
+    SharedDocument { blocks: out }
+}
+
+fn shared_table(rows: &[Vec<Cell>]) -> document_text::Block {
+    document_text::Block::Table {
+        rows: rows
+            .iter()
+            .map(|row| row.iter().map(shared_cell).collect())
+            .collect(),
+    }
+}
+
+fn shared_cell(cell: &Cell) -> document_text::Cell {
+    document_text::Cell {
+        paragraphs: cell
+            .paragraphs
+            .iter()
+            .map(|p| document_text::Paragraph {
+                runs: shared_runs(&p.runs),
+                list: None,
+            })
+            .collect(),
+    }
+}
+
+fn shared_runs(runs: &[Run]) -> Vec<document_text::Run> {
+    runs.iter()
+        .map(|run| document_text::Run::Span {
+            text: run.text.clone(),
+            style: document_text::RunStyle {
+                bold: run.bold,
+                italic: run.italic,
+                underline: run.underline,
+                link: run.link.clone(),
+            },
+        })
+        .collect()
+}
+
+fn shared_paragraph_block(p: &Paragraph) -> document_text::Block {
+    let runs = shared_runs(&p.runs);
+    match p.heading {
+        Some(heading) => document_text::Block::Heading {
+            level: match heading {
+                Heading::Title => 0,
+                Heading::H(level) => level,
+            },
+            runs,
+        },
+        None => document_text::Block::Paragraph(document_text::Paragraph {
+            runs,
+            list: p.list.map(|(kind, depth, _)| document_text::ListMark {
+                kind: match kind {
+                    ListKind::Ordered => document_text::ListKind::Ordered,
+                    ListKind::Bullet => document_text::ListKind::Bullet,
+                },
+                depth,
+            }),
+        }),
+    }
+}
+
 impl DocxDocument {
     fn collect_text(&mut self) {
         let mut paragraphs = Vec::new();
@@ -502,6 +581,7 @@ impl DocxDocument {
             }
         }
         self.text = paragraphs.join("\n\n");
+        self.model = shared_document(&self.blocks);
         self.words = self.text.split_whitespace().count();
     }
 
@@ -668,6 +748,7 @@ impl Parser {
                 blocks: Vec::new(),
                 words: 0,
                 text: String::new(),
+                model: SharedDocument::default(),
                 mode: EditMode::CopyOnly,
                 review: Review::default(),
                 images: Vec::new(),
@@ -1673,7 +1754,10 @@ impl DocxView {
                 self.status("Cannot edit a truncated preview.", cx);
                 return;
             }
-            let value = doc.text.clone();
+            // Edit mode runs over the shared document-text model; the
+            // flattened text is identical to `doc.text` (asserted by tests),
+            // which stays the save baseline.
+            let value = document_text::plain_text(&doc.model);
             self.editor
                 .update(cx, |input, cx| input.set_value(value, window, cx));
             if self.editor.read(cx).value().as_ref() != doc.text.as_str() {
@@ -2515,6 +2599,83 @@ mod tests {
     <w:outlineLvl w:val="1"/>
   </w:style>
 </w:styles>"#
+    }
+
+    #[test]
+    fn the_shared_document_text_model_mirrors_the_parsed_document() {
+        use omni_core::document_text as dtext;
+        let cell_text = |cell: &dtext::Cell| -> String {
+            cell.paragraphs
+                .iter()
+                .map(|p| p.runs.iter().map(dtext::Run::as_text).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let dir = std::env::temp_dir().join(format!("omni-docx-model-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.docx");
+        let document: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+  <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Report</w:t></w:r></w:p>
+  <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="4"/></w:numPr></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>bold item</w:t></w:r></w:p>
+  <w:tbl><w:tr><w:tc><w:p><w:r><w:t>one</w:t></w:r></w:p><w:p><w:r><w:t>two</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>three</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+  <w:p><w:r><w:t>underlined </w:t></w:r><w:r><w:rPr><w:u/></w:rPr><w:t>link</w:t></w:r></w:p>
+</w:body></w:document>"#;
+        build_docx(
+            &path,
+            &[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", root_rels()),
+                ("word/document.xml", document),
+                ("word/numbering.xml", numbering_xml()),
+            ],
+        );
+        let doc = load_ok(&path);
+        let model = &doc.model;
+        // The model flattens to exactly the Edit-mode text the viewer had
+        // before the shared model existed.
+        assert_eq!(dtext::plain_text(model), doc.text);
+        assert_eq!(model.blocks.len(), 4);
+        assert_eq!(
+            model.blocks[0],
+            dtext::Block::Heading {
+                level: 0,
+                runs: vec![dtext::Run::plain("Report")]
+            }
+        );
+        let dtext::Block::Paragraph(item) = &model.blocks[1] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(
+            item.list,
+            Some(dtext::ListMark {
+                kind: dtext::ListKind::Bullet,
+                depth: 1
+            })
+        );
+        assert!(matches!(
+            &item.runs[0],
+            dtext::Run::Span { text, style }
+                if text == "bold item" && style.bold && style.link.is_none()
+        ));
+        let dtext::Block::Table { rows } = &model.blocks[2] else {
+            panic!("expected a table");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(cell_text(&rows[0][0]), "one\ntwo");
+        assert_eq!(cell_text(&rows[0][1]), "three");
+        let dtext::Block::Paragraph(last) = &model.blocks[3] else {
+            panic!("expected a paragraph");
+        };
+        assert!(last.list.is_none());
+        assert!(matches!(
+            &last.runs[1],
+            dtext::Run::Span { text, style }
+                if text == "link" && style.underline && style.link.is_none()
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn core_xml() -> &'static [u8] {
