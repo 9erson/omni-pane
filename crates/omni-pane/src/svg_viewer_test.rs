@@ -304,3 +304,223 @@ fn reload_discards_a_pending_svg_reraster(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// #379: source-split live preview on the safe rasterizer and split gates.
+// ---------------------------------------------------------------------------
+
+const BLUE_DRAFT_NO_XMLNS: &[u8] =
+    b"<svg width=\"20\" height=\"20\"><rect width=\"20\" height=\"20\" fill=\"blue\"/></svg>";
+
+fn assert_bgra_blue_somewhere(image: &gpui::RenderImage) {
+    let bytes = image.as_bytes(0).expect("live preview frame");
+    assert!(
+        bytes
+            .chunks_exact(4)
+            .any(|p| p[0] == 255 && p[2] == 0 && p[3] == 255),
+        "opaque blue must appear swapped to BGRA [b=255, g=0, r=0, a=255]"
+    );
+}
+
+#[gpui::test]
+fn source_split_live_preview_rasterizes_draft_with_safe_rasterizer(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    let (view, _) = open_image_view(&f, f.valid.clone(), cx);
+    use crate::viewer_commands::ImageViewCommand;
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.apply_image_command(ImageViewCommand::ToggleSvgSource, window, cx);
+                assert!(this.svg_split_open());
+            });
+        })
+        .unwrap();
+    // Draft edit (via the same live-preview path the editor subscription
+    // drives): namespace-less SVG with a 20×20 opaque blue rect.
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.schedule_svg_live_preview(
+                    String::from_utf8(BLUE_DRAFT_NO_XMLNS.to_vec()).unwrap(),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    // 150 ms preview debounce on the executor's fake-clock timer.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, _, cx| {
+            let this = view.read(cx);
+            assert!(!this.svg_preview_is_stale(), "preview must be fresh");
+            assert!(this.footer_error().is_none());
+            let omni_core::tab_footer::TabSummary::Image {
+                dimensions: Some((20, 20)),
+                ..
+            } = this.summary()
+            else {
+                panic!("live preview must adopt the draft's logical dimensions");
+            };
+            let image = this.svg_preview_image().expect("live preview image");
+            assert_bgra_blue_somewhere(image);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn malformed_draft_preserves_stale_preview_with_line_col_diagnostics(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    let (view, _) = open_image_view(&f, f.valid.clone(), cx);
+    use crate::viewer_commands::ImageViewCommand;
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.apply_image_command(ImageViewCommand::ToggleSvgSource, window, cx);
+                // First render a good preview so "stale" is observable.
+                this.schedule_svg_live_preview(
+                    String::from_utf8(BLUE_DRAFT_NO_XMLNS.to_vec()).unwrap(),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.schedule_svg_live_preview(
+                    String::from_utf8_lossy(INVALID_SVG).into_owned(),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, _, cx| {
+            let this = view.read(cx);
+            assert!(this.svg_preview_is_stale(), "malformed draft must be stale");
+            assert!(this.svg_preview_image().is_some(), "stale preview kept");
+            let status = this.svg_split_status().expect("diagnostics status");
+            assert!(status.contains("Line 3"), "line/col diagnostics: {status}");
+            assert_eq!(this.footer_notice(), Some("XML error line 3"));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn reset_and_save_copy_leave_the_original_file_untouched(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    let original = std::fs::read(&f.valid).unwrap();
+    let (view, _) = open_image_view(&f, f.valid.clone(), cx);
+    use crate::viewer_commands::ImageViewCommand;
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.apply_image_command(ImageViewCommand::ToggleSvgSource, window, cx);
+                this.schedule_svg_live_preview(
+                    String::from_utf8(BLUE_DRAFT_NO_XMLNS.to_vec()).unwrap(),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| this.reset_svg_source(window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, _, cx| {
+            let this = view.read(cx);
+            assert_eq!(this.svg_split_status(), Some("Reset to disk source"));
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&f.valid).unwrap(),
+        original,
+        "Reset must not rewrite the original file"
+    );
+}
+
+#[gpui::test]
+fn oversized_svg_source_split_is_blocked_with_a_notice(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    // Valid but > 2 MiB (still under the 4 MiB inspection cap so the tab loads).
+    let pad = " ".repeat(3 * 1024 * 1024);
+    let oversized = format!(
+        "<svg viewBox=\"0 0 12 12\" width=\"12\" height=\"12\"><!-- {} --><rect width=\"6\" height=\"6\"/></svg>",
+        pad
+    );
+    std::fs::write(&f.valid, oversized.as_bytes()).unwrap();
+    let (view, _) = open_image_view(&f, f.valid.clone(), cx);
+    use crate::viewer_commands::ImageViewCommand;
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.apply_image_command(ImageViewCommand::ToggleSvgSource, window, cx);
+                assert!(
+                    !this.svg_split_open(),
+                    "oversized source must not open the split editor"
+                );
+            });
+        })
+        .unwrap();
+    f.window
+        .update(cx, |_, _, cx| {
+            let this = view.read(cx);
+            let notice = this.footer_notice().expect("blocked-split notice");
+            assert!(notice.contains("source-split limit"), "notice: {notice}");
+            let status = this.svg_split_status().expect("blocked-split status");
+            assert!(status.contains("source-split limit"), "status: {status}");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn non_utf8_svg_source_split_is_blocked_with_a_notice(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    let dir = std::env::temp_dir().join(format!(
+        "omni-svg-badutf8-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad-bytes.svg");
+    std::fs::write(&bad, b"<svg>\xff\xfe</svg>").unwrap();
+    let bad = bad.canonicalize().unwrap();
+    let (view, _) = open_image_view(&f, bad, cx);
+    use crate::viewer_commands::ImageViewCommand;
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.apply_image_command(ImageViewCommand::ToggleSvgSource, window, cx);
+                assert!(!this.svg_split_open(), "non-UTF-8 must not open the split");
+            });
+        })
+        .unwrap();
+    f.window
+        .update(cx, |_, _, cx| {
+            let this = view.read(cx);
+            assert_eq!(
+                this.footer_notice(),
+                Some("Source view unavailable: file is not valid UTF-8 text")
+            );
+        })
+        .unwrap();
+}
