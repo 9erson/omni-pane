@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use super::Command;
 use super::Command::*;
-use super::{CLIP, FileEvent, Files, containing, git_status, home, listing::Row, name};
+use super::{CLIP, FileEvent, Files, containing, git_status, home, listing::Row, name, rename};
 use crate::icons;
 use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -255,6 +255,12 @@ impl Files {
                     Move => folder.display().to_string(),
                     _ => String::new(),
                 };
+                // #406: extension length counts per character, not per byte,
+                // so Unicode names shift exactly one step per character.
+                let stem_chars = rename::rename_preselect(&value)
+                    .map(|r| value[..r.end].chars().count())
+                    .unwrap_or_else(|| value.chars().count());
+                let shift_lefts = value.chars().count() - stem_chars;
                 if cmd == NewFolder
                     && self.history.current().is_none()
                     && self.expanded.insert(folder.clone())
@@ -275,9 +281,12 @@ impl Files {
                 });
                 // #372: Rename renders inline inside the target row instead
                 // of the top-bar input strip. Scroll the target row into
-                // view, then schedule a deferred ⌘A so the full filename is
-                // selected for immediate replacement — gated on the input
-                // still holding focus when the keystroke lands.
+                // view, then schedule a deferred selection batch so typing
+                // replaces the filename — #406: ⌘A followed by one synthetic
+                // shift-left per extension character shrinks the selection to
+                // just the stem, so typing keeps the extension; with no
+                // extension the burst degenerates to plain ⌘A. Gated on the
+                // input still holding focus when the keystrokes land.
                 if cmd == Rename {
                     if let Some(i) =
                         inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows)
@@ -285,10 +294,19 @@ impl Files {
                         self.scroll.scroll_to_item(i, ScrollStrategy::Center);
                     }
                     if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+                        let shift_left = gpui::Keystroke::parse("shift-left").ok();
+                        let mut batch = vec![select_all];
+                        if let Some(shift_left) = shift_left {
+                            for _ in 0..shift_lefts {
+                                batch.push(shift_left.clone());
+                            }
+                        }
                         let rename_input = self.input.read(cx).focus_handle(cx);
                         w.defer(cx, move |w, cx| {
                             if rename_input.is_focused(w) {
-                                w.dispatch_keystroke(select_all, cx);
+                                for k in batch {
+                                    w.dispatch_keystroke(k, cx);
+                                }
                             }
                         });
                     }

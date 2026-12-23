@@ -223,10 +223,18 @@ fn tree_rename_renders_inline_prefills_selects_and_enter_commits(cx: &mut TestAp
         "the list must not hold focus while editing"
     );
 
-    // Initial full selection: one keystroke replaces the whole filename
-    // instead of appending to it.
+    // #406 stem selection: only the stem `note` is selected, so one keystroke
+    // replaces the stem while the extension survives in the draft.
     type_keys(&window, cx, &["x"]);
-    assert_eq!(draft(&files, cx), "x", "typing replaces the full selection");
+    assert_eq!(
+        draft(&files, cx),
+        "x.txt",
+        "typing replaces the stem only; the extension survives in the draft"
+    );
+
+    // ⌘A still selects the whole name — the extension stays ordinary text.
+    type_keys(&window, cx, &["cmd-a", "z"]);
+    assert_eq!(draft(&files, cx), "z", "⌘A selects the whole name");
 
     // Enter commits and returns keyboard focus to the Explorer list.
     window
@@ -243,7 +251,7 @@ fn tree_rename_renders_inline_prefills_selects_and_enter_commits(cx: &mut TestAp
         1,
         "the filler-less root holds exactly one entry"
     );
-    assert!(root.join("x").exists(), "Enter commits the rename on disk");
+    assert!(root.join("z").exists(), "Enter commits the rename on disk");
     assert_eq!(edit(&files, cx), None);
     let (_, explorer_focused) = focused(&files, &window, cx);
     assert!(explorer_focused, "Enter refocuses the Explorer list");
@@ -274,8 +282,8 @@ fn directory_tab_rename_renders_inline_and_commits(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     assert!(
-        root.join("renamed").exists(),
-        "Enter commits the directory-tab rename on disk"
+        root.join("renamed.txt").exists(),
+        "Enter commits the directory-tab rename on disk, keeping the extension"
     );
     assert!(!file.exists());
     let (_, explorer_focused) = focused(&files, &window, cx);
@@ -320,8 +328,8 @@ fn blur_commits_rename_without_focus_theft(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert!(
-        root.join("moved").exists(),
-        "blur commits the rename on disk"
+        root.join("moved.txt").exists(),
+        "blur commits the rename on disk, keeping the extension"
     );
     assert!(!file.exists());
     assert_eq!(edit(&files, cx), None);
