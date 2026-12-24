@@ -1759,9 +1759,6 @@ pub struct DocxView {
     pub(crate) shell: crate::viewer_shell::ViewerShell,
     doc: Option<Arc<DocxDocument>>,
     images: Vec<Arc<gpui::RenderImage>>,
-    probed: bool,
-    error: Option<String>,
-    file_size: u64,
     editing: bool,
     editor: gpui::Entity<gpui_component::input::InputState>,
     edit_loaded: bool,
@@ -1811,9 +1808,6 @@ impl DocxView {
             shell,
             doc: None,
             images: Vec::new(),
-            probed: false,
-            error: None,
-            file_size: 0,
             editing: false,
             editor,
             edit_loaded: false,
@@ -1837,7 +1831,7 @@ impl DocxView {
             |this| &this.shell.watch,
             |this| &mut this.shell.watch,
             |this, w, cx| {
-                if this.is_dirty(cx) {
+                if this.shell.skip_reload(this.is_dirty(cx)) {
                     this.save_status = Some(
                         "Disk change detected. Your draft is kept. Export it before reloading."
                             .into(),
@@ -2054,7 +2048,7 @@ impl DocxView {
                 let result = result
                     .and_then(|(doc, stamp)| {
                         this.loaded_stamp = Some(stamp);
-                        this.file_size = stamp.len;
+                        this.shell.load.file_size = stamp.len;
                         this.doc = Some(Arc::new(doc));
                         if this.is_dirty(cx) {
                             Err(SaveFailure::Failed(
@@ -2079,7 +2073,7 @@ impl DocxView {
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.shell.load.error.as_deref()
     }
 
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
@@ -2099,9 +2093,11 @@ impl DocxView {
             format: doc_format_from_extension(&self.path)
                 .unwrap_or("Doc")
                 .to_owned(),
-            file_size: self.file_size,
-            has_size: (self.doc.is_some() || !self.probed || self.error.is_some())
-                && (self.file_size > 0 || self.error.is_none()),
+            file_size: self.shell.load.file_size,
+            has_size: (self.doc.is_some()
+                || !self.shell.load.probed
+                || self.shell.load.error.is_some())
+                && (self.shell.load.file_size > 0 || self.shell.load.error.is_none()),
         }
     }
 
@@ -2169,13 +2165,13 @@ impl DocxView {
             if self.format == DocFormat::Docx || doc.images_shown > 0 {
                 rows.push(("Images".into(), doc.images_shown.to_string()));
             }
-        } else if self.probed && self.error.is_none() {
+        } else if self.shell.load.probed && self.shell.load.error.is_none() {
             return rows;
         }
-        if self.file_size > 0 || self.error.is_none() {
+        if self.shell.load.file_size > 0 || self.shell.load.error.is_none() {
             rows.push((
                 "Size".into(),
-                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+                omni_core::tab_footer::format_bytes_verbose(self.shell.load.file_size),
             ));
         }
         rows
@@ -2199,10 +2195,10 @@ impl DocxView {
         self.panel = None;
         self.loaded_stamp = None;
         self.save_status = None;
-        self.file_size = 0;
+        self.shell.load.file_size = 0;
         let generation = self.shell.watch.generation();
-        self.probed = false;
-        self.error = None;
+        self.shell.load.probed = false;
+        self.shell.load.error = None;
         self.doc = None;
         // Drop decoded textures from all windows before replacing them.
         for image in std::mem::take(&mut self.images) {
@@ -2237,19 +2233,19 @@ impl DocxView {
                 if let Ok((_, _, stamp)) = &outcome {
                     this.shell.watch.observe(*stamp);
                     this.loaded_stamp = Some(*stamp);
-                    this.file_size = stamp.len;
+                    this.shell.load.file_size = stamp.len;
                 }
                 match outcome {
                     Ok((doc, images, _)) => {
                         this.doc = Some(Arc::new(doc));
                         this.images = images;
-                        this.error = None;
+                        this.shell.load.error = None;
                     }
                     Err(reason) => {
-                        this.error = Some(reason);
+                        this.shell.load.error = Some(reason);
                     }
                 }
-                this.probed = true;
+                this.shell.load.probed = true;
                 cx.notify();
             });
         })
@@ -2607,7 +2603,7 @@ impl Render for DocxView {
                     .appearance(false)
                     .bordered(false)
                     .into_any_element()
-            } else if let Some(reason) = self.error.clone() {
+            } else if let Some(reason) = self.shell.load.error.clone() {
                 crate::viewer_shell::render_error_card(
                     &name(&self.path),
                     &[format!(
@@ -2621,7 +2617,7 @@ impl Render for DocxView {
                     &self.shell,
                     cx,
                 )
-            } else if !self.probed {
+            } else if !self.shell.load.probed {
                 div().size_full().into_any_element()
             } else {
                 let doc = self.doc.clone().expect("probed without a parsed document");

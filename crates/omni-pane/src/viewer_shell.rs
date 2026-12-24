@@ -26,6 +26,24 @@ use gpui_component::{
 use crate::commands::Command;
 use crate::file_watch::FileWatch;
 
+/// The load-side state every editable viewer used to re-declare (spec
+/// #473): the probe-completed flag, the load error, the file size and the
+/// export-in-flight cancel flag — declared once on the shell and consumed
+/// by the viewers.
+#[derive(Default)]
+pub(crate) struct LoadState {
+    /// `true` once the first background probe for the current file finished
+    /// (successfully or not); viewers render a blank surface until then.
+    pub(crate) probed: bool,
+    /// The load failure reason, when the current file could not load.
+    pub(crate) error: Option<String>,
+    /// The loaded file's byte size, reported by the tab footer.
+    pub(crate) file_size: u64,
+    /// The in-flight export's cancel flag, so closing the tab stops the
+    /// background work.
+    pub(crate) exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
 /// The embedded per-viewer frame state. Viewers keep their own content
 /// and behavior; everything shared across viewer surfaces lives here.
 pub(crate) struct ViewerShell {
@@ -40,6 +58,8 @@ pub(crate) struct ViewerShell {
     /// viewer used to keep as a private bool, plus the dispatch entries in
     /// [`ViewerShell::run_save`] / [`ViewerShell::run_save_with`].
     pub(crate) flow: crate::save_flow::SaveFlow,
+    /// The load-side fields every viewer used to re-declare (spec #473).
+    pub(crate) load: LoadState,
 }
 
 impl ViewerShell {
@@ -53,7 +73,18 @@ impl ViewerShell {
             watch: FileWatch::for_path(path.to_path_buf()),
             workspace_run: Some(on_command),
             flow: Default::default(),
+            load: Default::default(),
         }
+    }
+
+    /// The shell-owned watch-reload predicate (spec #473): auto-reload is
+    /// skipped while the viewer is dirty or saving, so unsaved edits
+    /// survive external changes and a save is never raced by a reload.
+    /// The per-viewer change-detected step consults this instead of an
+    /// inline dirty/saving closure.
+    #[allow(dead_code)]
+    pub(crate) fn skip_reload(&self, dirty: bool) -> bool {
+        dirty || self.flow.is_saving()
     }
 
     /// The owning tab's dispatch callback, for windowed tests that
@@ -512,5 +543,31 @@ mod tests {
                 crate::viewer_commands::PdfCommand::NextPage
             )
         )));
+    }
+
+    /// Spec #473: the shell-owned watch-reload predicate skips auto-reload
+    /// while the viewer is dirty or saving, and the shell-hosted load
+    /// state starts clean.
+    #[gpui::test]
+    fn skip_reload_predicate_and_load_state_live_on_the_shell(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut shell = ViewerShell {
+                focus: cx.focus_handle(),
+                watch: FileWatch::for_path("watched".into()),
+                workspace_run: None,
+                flow: Default::default(),
+                load: Default::default(),
+            };
+            assert!(!shell.skip_reload(false));
+            assert!(shell.skip_reload(true), "a dirty viewer declines reload");
+            shell.flow.try_begin("busy").unwrap();
+            assert!(shell.skip_reload(false), "a saving viewer declines reload");
+            shell.flow.finish();
+            assert!(!shell.skip_reload(false));
+            assert!(!shell.load.probed);
+            assert!(shell.load.error.is_none());
+            assert_eq!(shell.load.file_size, 0);
+            assert!(shell.load.exporting.is_none());
+        });
     }
 }

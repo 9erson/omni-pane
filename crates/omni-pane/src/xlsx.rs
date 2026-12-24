@@ -200,8 +200,8 @@ impl LoadError {
 
 struct LoadOutcome {
     stamp: Stamp,
-    file_size: u64,
     result: Result<(u32, Arc<LoadedSheet>), LoadError>,
+    file_size: u64,
 }
 
 use crate::viewer::px_f64;
@@ -884,7 +884,7 @@ impl SheetView {
         let generation = self.shell.watch.generation();
         let stamp = self.loaded_stamp;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.exporting = Some(cancel.clone());
+        self.shell.load.exporting = Some(cancel.clone());
         self.save_status = Some("Exporting values…".into());
         let work = cx.background_executor().spawn(async move {
             let mut written = Vec::new();
@@ -966,7 +966,7 @@ impl SheetView {
         cx.spawn(async move |weak, cx| {
             let (revision, msg) = work.await;
             let _ = weak.update(cx, |this, cx| {
-                this.exporting = None;
+                this.shell.load.exporting = None;
                 if this.shell.watch.fresh(generation) {
                     this.exported_revision = revision;
                     this.save_status = Some(msg);
@@ -980,7 +980,6 @@ impl SheetView {
 
 pub struct SheetView {
     loaded_stamp: Option<crate::file_watch::Stamp>,
-    exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
     exported_revision: Option<u64>,
     path: PathBuf,
     sheet: u32,
@@ -990,9 +989,6 @@ pub struct SheetView {
     viewport_bounds: Bounds<Pixels>,
     scroll_offset: Point<Pixels>,
     loaded: Option<Arc<LoadedSheet>>,
-    probed: bool,
-    error: Option<String>,
-    file_size: u64,
     /// Selection in visual order, offset by the used-range origin. Always
     /// resolve through `order` before reading or writing the source grid.
     selection: Option<(CellRef, CellRef)>,
@@ -1040,9 +1036,6 @@ impl SheetView {
             viewport_bounds: Bounds::default(),
             scroll_offset: Point::default(),
             loaded: None,
-            probed: false,
-            error: None,
-            file_size: 0,
             selection: None,
             drag_last: None,
             editing: false,
@@ -1050,7 +1043,6 @@ impl SheetView {
             edit_input,
             save_status: None,
             loaded_stamp: None,
-            exporting: None,
             exported_revision: None,
             edit_target: None,
             edit_subscription: None,
@@ -1076,7 +1068,7 @@ impl SheetView {
             |this| &this.shell.watch,
             |this| &mut this.shell.watch,
             |this, w, cx| {
-                if this.edits.is_dirty() || this.shell.flow.is_saving() {
+                if this.shell.skip_reload(this.edits.is_dirty()) {
                     this.save_status =
                         Some("File changed on disk · export a copy to retain edits".into());
                     cx.notify();
@@ -1124,7 +1116,7 @@ impl SheetView {
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.shell.load.error.as_deref()
     }
 
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
@@ -1145,9 +1137,11 @@ impl SheetView {
             active_sheet,
             rows,
             cols,
-            file_size: self.file_size,
-            has_size: (self.loaded.is_some() || !self.probed || self.error.is_some())
-                && (self.file_size > 0 || self.error.is_none()),
+            file_size: self.shell.load.file_size,
+            has_size: (self.loaded.is_some()
+                || !self.shell.load.probed
+                || self.shell.load.error.is_some())
+                && (self.shell.load.file_size > 0 || self.shell.load.error.is_none()),
         }
     }
 
@@ -1313,13 +1307,13 @@ impl SheetView {
                     ));
                 }
             }
-        } else if self.probed && self.error.is_none() {
+        } else if self.shell.load.probed && self.shell.load.error.is_none() {
             return rows;
         }
-        if self.file_size > 0 || self.error.is_none() {
+        if self.shell.load.file_size > 0 || self.shell.load.error.is_none() {
             rows.push((
                 "Size".into(),
-                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+                omni_core::tab_footer::format_bytes_verbose(self.shell.load.file_size),
             ));
         }
         rows
@@ -1715,7 +1709,7 @@ impl SheetView {
             move |this, _cx, result| {
                 let status = match result {
                     Ok(outcome) => {
-                        this.file_size = outcome.bytes.len() as u64;
+                        this.shell.load.file_size = outcome.bytes.len() as u64;
                         if this.edits.mark_saved(revision) {
                             Ok(())
                         } else {
@@ -1921,8 +1915,8 @@ impl SheetView {
         self.save_status = None;
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
-        self.probed = false;
-        self.error = None;
+        self.shell.load.probed = false;
+        self.shell.load.error = None;
         self.selection = None;
         self.drag_last = None;
         self.loaded = None;
@@ -1948,18 +1942,18 @@ impl SheetView {
                 let observed = outcome.stamp;
                 this.loaded_stamp = Some(observed);
                 this.shell.watch.observe(observed);
-                this.file_size = outcome.file_size;
-                this.probed = true;
+                this.shell.load.file_size = outcome.file_size;
+                this.shell.load.probed = true;
                 match outcome.result {
                     Ok((active_sheet, sheet_data)) => {
                         this.sheet = active_sheet;
                         this.loaded = Some(sheet_data);
                         this.refresh_order();
-                        this.error = None;
+                        this.shell.load.error = None;
                     }
                     Err(err) => {
                         this.loaded = None;
-                        this.error = Some(err.reason());
+                        this.shell.load.error = Some(err.reason());
                     }
                 }
                 cx.notify();
@@ -1969,7 +1963,7 @@ impl SheetView {
     }
 
     fn select_sheet(&mut self, index: u32, window: &mut Window, cx: &mut Context<Self>) {
-        if index == self.sheet || self.error.is_some() {
+        if index == self.sheet || self.shell.load.error.is_some() {
             return;
         }
         if self.is_dirty() {
@@ -2073,7 +2067,7 @@ impl SheetView {
 
     fn cell_at(&self, position: Point<Pixels>) -> Option<CellRef> {
         let sheet = self.loaded.as_ref()?;
-        if sheet.is_empty() || self.error.is_some() {
+        if sheet.is_empty() || self.shell.load.error.is_some() {
             return None;
         }
         let x = px_f64(position.x - self.viewport_bounds.origin.x);
@@ -2587,7 +2581,7 @@ impl SheetView {
             A::Keys => self.export.letters = !self.export.letters,
             A::Types => self.export.all_text = !self.export.all_text,
             A::Export => {
-                if let Some(cancel) = &self.exporting {
+                if let Some(cancel) = &self.shell.load.exporting {
                     cancel.store(true, Ordering::Relaxed);
                 } else {
                     self.export_copy(cx);
@@ -2867,7 +2861,7 @@ impl SheetView {
                     ))
                     .child(button(
                         "sheet-export-run",
-                        if self.exporting.is_some() {
+                        if self.shell.load.exporting.is_some() {
                             "Cancel"
                         } else {
                             "Write copy"
@@ -3093,7 +3087,7 @@ impl Render for SheetView {
             crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
         };
 
-        let content: AnyElement = if let Some(reason) = self.error.clone() {
+        let content: AnyElement = if let Some(reason) = self.shell.load.error.clone() {
             crate::viewer_shell::render_error_card(
                 &name(&self.path),
                 &[format!(
@@ -3107,7 +3101,7 @@ impl Render for SheetView {
                 &self.shell,
                 cx,
             )
-        } else if !self.probed {
+        } else if !self.shell.load.probed {
             div().size_full().into_any_element()
         } else {
             let row_count = self.order.len();
