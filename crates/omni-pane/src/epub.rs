@@ -8,6 +8,7 @@ use crate::Workspace;
 use crate::commands::Command;
 use crate::epub_reader::{ReaderContent, ReaderState};
 use crate::large_file::LargeFile;
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell};
 use gpui::{
@@ -21,6 +22,7 @@ use gpui_component::{
 };
 use omni_core::epub_selection::{ChapterLineMap, ChapterSelectionModel};
 use omni_core::pager::{self, EpubTextFormat, Preview, Request};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{MediaState, Resource};
 use std::{
     path::{Path, PathBuf},
@@ -1150,6 +1152,99 @@ fn file_stem(path: &Path) -> String {
         .and_then(|stem| stem.to_str())
         .unwrap_or("book")
         .to_owned()
+}
+
+impl TabCapabilities for gpui::Entity<EpubView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary(cx)
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata(cx)
+    }
+
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        if let TabSummary::LargeFile {
+            file_type,
+            file_size,
+        } = summary
+        {
+            info.left = file_type.clone();
+            info.right = format!(
+                "Read-only · {}",
+                omni_core::tab_footer::format_bytes(*file_size)
+            );
+        }
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(self.read(cx).resource())
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, path: std::path::PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.update(cx, |view, cx| view.set_path(path, window, cx));
+    }
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<EpubView> {
+    fn zoom_command(&self, _: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        None
+    }
+
+    fn dispatch(
+        &self,
+        command: crate::viewer_commands::ViewerCommand,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        let crate::viewer_commands::ViewerCommand::Epub(command) = command else {
+            return false;
+        };
+        self.update(cx, |view, cx| view.apply_epub_command(command, window, cx));
+        true
+    }
 }
 
 impl Focusable for EpubView {

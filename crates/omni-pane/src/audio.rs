@@ -1,6 +1,7 @@
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, FocusHandle, Focusable, MouseButton,
@@ -22,6 +23,7 @@ use omni_core::audio_edit::{
     },
     selection::CLICK_SLOP_PX,
 };
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{
     MediaState, Resource,
     viewer::{
@@ -3393,6 +3395,119 @@ fn paint_seek_bar(
 }
 
 use crate::viewer::px_f64;
+
+impl TabCapabilities for gpui::Entity<AudioView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        Some(self)
+    }
+
+    fn activity(&self, cx: &gpui::App) -> Activity {
+        if self.read(cx).is_playing() {
+            Activity::Playing
+        } else {
+            Activity::Idle
+        }
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let audio = self.read(cx);
+        if let Some(range) = audio.footer_edit_range() {
+            info.left = range;
+        } else if let TabSummary::Audio {
+            duration,
+            speed_label,
+            ..
+        } = summary
+        {
+            let time = audio.footer_time();
+            info.left = match duration {
+                Some(total) => format!("{time} / {total} · {speed_label}"),
+                None => format!("{time} · {speed_label}"),
+            };
+        }
+        audio.footer_error().map(str::to_owned)
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(self.read(cx).resource())
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, path: std::path::PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.update(cx, |view, cx| view.set_path(path, window, cx));
+    }
+
+    fn toolbar_state(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        use omni_core::tab_toolbar::ToolbarViewKind;
+        let view = self.read(cx);
+        Some((ToolbarViewKind::Audio, view.is_editing(), view.is_dirty()))
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<AudioView> {
+    fn zoom_command(&self, _: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        None
+    }
+
+    fn dispatch(
+        &self,
+        command: crate::viewer_commands::ViewerCommand,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        let crate::viewer_commands::ViewerCommand::Audio(command) = command else {
+            return false;
+        };
+        self.update(cx, |view, cx| view.apply_audio_command(command, window, cx));
+        true
+    }
+}
+
+impl TabEdits for gpui::Entity<AudioView> {
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.read(cx).is_dirty()
+    }
+
+    fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {
+        self.update(cx, |view, cx| view.save_edits(cx))
+    }
+}
 
 impl Focusable for AudioView {
     fn focus_handle(&self, _: &App) -> FocusHandle {

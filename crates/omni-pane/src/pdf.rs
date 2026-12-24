@@ -2,6 +2,7 @@ mod export;
 mod ocr;
 use super::{Command, name};
 use crate::file_watch::Stamp;
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use export::{Export, Format};
 use futures::channel::oneshot;
 use gpui::{
@@ -19,6 +20,7 @@ use gpui_component::{
 };
 use image::{Frame, RgbaImage};
 use omni_core::pdf_export::{batch_range, page_indices, publish_copy};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{Id, MediaState, Resource, ZoomState};
 use pdfium_render::prelude::*;
 use std::cell::Cell;
@@ -5415,6 +5417,116 @@ impl PdfView {
     }
 }
 
+impl TabCapabilities for gpui::Entity<PdfView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        Some(self)
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let pdf = self.read(cx);
+        if let (
+            Some(page),
+            TabSummary::Pdf {
+                pages: Some(total),
+                zoom_label,
+                ..
+            },
+        ) = (pdf.footer_page(), summary)
+        {
+            // #437: the page slot carries the logical label (e.g. `iv`)
+            // when the document defines /PageLabels.
+            info.left = format!("Page {page}/{total} · {zoom_label}");
+        }
+        pdf.footer_error().map(str::to_owned)
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(self.read(cx).resource())
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, path: std::path::PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.update(cx, |view, cx| view.set_path(path, window, cx));
+    }
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<PdfView> {
+    fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        use crate::viewer_commands::{PdfCommand, ViewerCommand};
+        Some(ViewerCommand::Pdf(match gesture {
+            ZoomGesture::Magnify(factor) => PdfCommand::ZoomBy(factor),
+            ZoomGesture::SmartMagnify => PdfCommand::ZoomFit,
+        }))
+    }
+
+    fn dispatch(
+        &self,
+        command: crate::viewer_commands::ViewerCommand,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        let crate::viewer_commands::ViewerCommand::Pdf(command) = command else {
+            return false;
+        };
+        self.update(cx, |view, cx| view.apply_pdf_command(command, window, cx));
+        true
+    }
+}
+
+impl TabEdits for gpui::Entity<PdfView> {
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.read(cx).is_dirty()
+    }
+
+    fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {
+        self.update(cx, |view, cx| view.save_edits(cx))
+    }
+}
+
 impl Focusable for PdfView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.shell.focus.clone()
@@ -7647,6 +7759,11 @@ mod tests {
                 );
             })
             .unwrap();
+        let view = window.root(cx).unwrap();
+        assert!(
+            cx.update(|cx| TabEdits::is_dirty(&view, cx)),
+            "the edit reaches the tab's dirty capability"
+        );
 
         // A permission-restricted document refuses destructive edits with
         // the honest explanation and reveals the rail that carries it.

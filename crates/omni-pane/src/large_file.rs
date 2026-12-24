@@ -1,4 +1,5 @@
 use crate::file_watch::{FileWatch, Stamp};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Render, Window,
     div, prelude::*, px,
@@ -9,6 +10,7 @@ use gpui_component::{
     input::{Input, InputState},
 };
 use omni_core::pager::{self, Encoding, Mode, Preview, Request, Search};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -316,6 +318,80 @@ impl LargeFile {
             w,
             cx,
         );
+    }
+}
+
+impl TabCapabilities for gpui::Entity<LargeFile> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        true
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        if let TabSummary::LargeFile {
+            file_type,
+            file_size,
+        } = summary
+        {
+            info.left = file_type.clone();
+            info.right = format!(
+                "Read-only · {}",
+                omni_core::tab_footer::format_bytes(*file_size)
+            );
+        }
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        None
+    }
+
+    fn live_resource(&self, _: &gpui::App) -> Option<omni_core::Resource> {
+        None
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, path: std::path::PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.update(cx, |view, cx| view.set_path(path, window, cx));
+    }
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
     }
 }
 

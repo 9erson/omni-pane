@@ -2,6 +2,7 @@ use super::name;
 use crate::docx_edit::{self, EditMode};
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::DocCommand;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render,
@@ -13,6 +14,7 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::document_text::{self, Document as SharedDocument};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{MediaState, Resource, viewer::doc_format_from_extension};
 use quick_xml::{
     Decoder, Reader,
@@ -2586,6 +2588,106 @@ impl DocxView {
     }
 }
 
+impl TabCapabilities for gpui::Entity<DocxView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        Some(self)
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let doc = self.read(cx);
+        info.prepend(if doc.is_editing() { "Edit" } else { "View" });
+        doc.footer_error().map(str::to_owned)
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(self.read(cx).resource())
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, path: std::path::PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.update(cx, |view, cx| view.set_path(path, window, cx));
+    }
+
+    fn toolbar_state(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        use omni_core::tab_toolbar::ToolbarViewKind;
+        let view = self.read(cx);
+        Some((ToolbarViewKind::Word, view.is_editing(), view.is_dirty(cx)))
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<DocxView> {
+    fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        use crate::viewer_commands::{DocCommand, ViewerCommand};
+        Some(ViewerCommand::Doc(match gesture {
+            ZoomGesture::Magnify(factor) => DocCommand::ZoomBy(factor),
+            ZoomGesture::SmartMagnify => DocCommand::ZoomActual,
+        }))
+    }
+
+    fn dispatch(
+        &self,
+        command: crate::viewer_commands::ViewerCommand,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        let crate::viewer_commands::ViewerCommand::Doc(command) = command else {
+            return false;
+        };
+        self.update(cx, |view, cx| view.apply_doc_command(command, window, cx));
+        true
+    }
+}
+
+impl TabEdits for gpui::Entity<DocxView> {
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.read(cx).is_dirty(cx)
+    }
+
+    fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {
+        self.update(cx, |view, cx| view.save_edits(cx))
+    }
+}
+
 impl Focusable for DocxView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.shell.focus.clone()
@@ -3513,6 +3615,7 @@ mod tests {
         cx.update(|cx| {
             let v = view.read(cx);
             assert!(v.is_dirty(cx));
+            assert!(TabEdits::is_dirty(&view, cx), "the capability agrees");
             assert_eq!(v.editor.read(cx).value().as_ref(), "newer draft");
             assert!(v.save_status.as_deref().unwrap().contains("still unsaved"));
         });

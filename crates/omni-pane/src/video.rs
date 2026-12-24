@@ -1,3 +1,5 @@
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -301,6 +303,94 @@ impl VideoView {
             VideoCommand::SeekTo(ms) => self.host.seek_to_millis(ms),
         }
         cx.notify();
+    }
+}
+
+impl TabCapabilities for gpui::Entity<VideoView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+
+    fn activity(&self, cx: &gpui::App) -> Activity {
+        // #408: the native player is the transport, so liveness is queried
+        // from it directly (rate > 0), audio-viewer parity.
+        if self.read(cx).is_playing() {
+            Activity::Playing
+        } else {
+            Activity::Idle
+        }
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        _: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(self.read(cx).resource())
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, path: std::path::PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.update(cx, |view, cx| view.set_path(path, window, cx));
+    }
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<VideoView> {
+    fn zoom_command(&self, _: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        None
+    }
+
+    fn dispatch(
+        &self,
+        command: crate::viewer_commands::ViewerCommand,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        let crate::viewer_commands::ViewerCommand::Video(command) = command else {
+            return false;
+        };
+        self.update(cx, |view, cx| view.apply_video_command(command, window, cx));
+        true
     }
 }
 

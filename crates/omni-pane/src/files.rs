@@ -15,6 +15,8 @@ mod row_style_test;
 mod tree_selection_test;
 mod view;
 use crate::icons;
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 #[cfg(test)]
 pub(crate) use view::QUICK_LOOKED;
 
@@ -102,6 +104,89 @@ pub enum FileEvent {
     FavoritesChanged(Vec<PathBuf>),
 }
 impl EventEmitter<FileEvent> for Files {}
+impl TabCapabilities for gpui::Entity<Files> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, path: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        let files = self.read(cx);
+        let dir = files.directory();
+        let name = path
+            .or(dir.as_deref())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (items, hidden) = files.directory_counts();
+        let selected = files.selected_paths();
+        let (selected_count, selected_item) = files.selection_footer(&selected);
+        TabSummary::Directory {
+            path: dir.map(|p| p.display().to_string()),
+            name,
+            items,
+            hidden,
+            show_hidden: files.shows_hidden(),
+            selected_count,
+            selected_item,
+        }
+    }
+
+    fn inspector_metadata(&self, _: &gpui::App) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        _: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        None
+    }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        self.read(cx)
+            .directory()
+            .map(omni_core::Resource::Directory)
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, path: std::path::PathBuf, _: &mut gpui::Window, cx: &mut gpui::App) {
+        self.update(cx, |files, cx| files.navigate(path, cx));
+    }
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
+}
+
 impl Focusable for Files {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()

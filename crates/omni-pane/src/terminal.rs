@@ -2,6 +2,8 @@ mod input;
 mod paint;
 mod session;
 
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::{env, path::PathBuf, time::Duration};
 
 use alacritty_terminal::{
@@ -131,6 +133,11 @@ impl Terminal {
 
     pub(super) fn footer_status(&self) -> Option<&str> {
         self.exit.as_deref().or(self.busy.then_some("Running"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_for_test(&self, text: &str) {
+        self.session.as_ref().unwrap().write(text.into());
     }
 
     pub fn busy(&self) -> bool {
@@ -433,6 +440,76 @@ impl Terminal {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+}
+
+impl TabCapabilities for gpui::Entity<Terminal> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+
+    fn activity(&self, cx: &gpui::App) -> Activity {
+        if self.read(cx).busy() {
+            Activity::Busy
+        } else {
+            Activity::Idle
+        }
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        TabSummary::Terminal {
+            cwd: self.read(cx).cwd().display().to_string(),
+        }
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        if let Some(status) = self.read(cx).footer_status() {
+            info.prepend(status);
+        }
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        None
+    }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(omni_core::Resource::Terminal(self.read(cx).cwd()))
+    }
+
+    fn live_title(&self, cx: &gpui::App) -> Option<String> {
+        Some(self.read(cx).title())
+    }
+
+    fn set_path(&self, _: std::path::PathBuf, _: &mut gpui::Window, _: &mut gpui::App) {}
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
     }
 }
 

@@ -1,9 +1,12 @@
 mod watch;
 // Targeted imports (replacing the crate-root glob).
 use super::{TabView, Workspace, home};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use crate::tab_view::ErrorTab;
 use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window};
 use gpui_component::input::{InputEvent, InputState, TabSize};
 use omni_core::buffers::Buffer;
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{Id, Resource, Tab};
 use std::path::{Path, PathBuf};
 
@@ -11,6 +14,73 @@ use std::path::{Path, PathBuf};
 /// `omni_core::languages::current_language`.
 pub(super) fn language_for_path(path: Option<&Path>) -> std::borrow::Cow<'static, str> {
     omni_core::languages::current_language(path)
+}
+
+impl TabCapabilities for gpui::Entity<InputState> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, path: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        TabSummary::Editor {
+            language: language_for_path(path).into_owned(),
+            metrics: omni_core::tab_footer::TextMetrics::from_text(self.read(cx).value().as_ref()),
+        }
+    }
+
+    fn inspector_metadata(&self, _: &gpui::App) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        _: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        None
+    }
+
+    fn live_resource(&self, _: &gpui::App) -> Option<omni_core::Resource> {
+        None
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, _: std::path::PathBuf, _: &mut gpui::Window, _: &mut gpui::App) {}
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        gpui::Styled::h_full(gpui_component::input::Input::new(self))
+            .appearance(false)
+            .bordered(false)
+            .into_any_element()
+    }
 }
 
 impl Workspace {
@@ -70,10 +140,10 @@ impl Workspace {
                     Some(path) => match omni_core::read_text(path) {
                         Ok(text) => text,
                         Err(error) => {
-                            return TabView::Error(format!(
+                            return TabView::Error(ErrorTab(format!(
                                 "Cannot open {}: {error}",
                                 path.display()
-                            ));
+                            )));
                         }
                     },
                     None => String::new(),

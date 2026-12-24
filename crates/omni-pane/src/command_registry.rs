@@ -8,7 +8,9 @@ use crate::viewer_commands::{
     AudioCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand, PdfCommand,
     SheetCommand, VideoCommand, ViewerCommand,
 };
-use omni_core::{MediaState, Resource, Tab, ViewerKind};
+#[cfg(test)]
+use omni_core::MediaState;
+use omni_core::{Resource, Tab, ViewerKind};
 use std::path::Path;
 
 /// #218: browser tab surface. Attached only by the Browser view, so its
@@ -1819,24 +1821,10 @@ pub(crate) fn palette_iter() -> impl Iterator<Item = (&'static str, Command)> {
         .map(|spec| (spec.label, spec.command))
 }
 
-/// Key context string for a viewer kind.
-pub(crate) const fn viewer_context(kind: ViewerKind) -> Option<&'static str> {
-    match kind {
-        ViewerKind::Image => Some(KEY_CTX_IMAGE),
-        ViewerKind::Pdf => Some(KEY_CTX_PDF),
-        ViewerKind::Sheet => Some(KEY_CTX_SHEET),
-        ViewerKind::Audio => Some(KEY_CTX_AUDIO),
-        ViewerKind::Doc => Some(KEY_CTX_DOC),
-        ViewerKind::Video => Some(KEY_CTX_VIDEO),
-        ViewerKind::Epub => Some(KEY_CTX_EPUB),
-        ViewerKind::Markdown | ViewerKind::Json => None,
-    }
-}
-
 /// Key context used when resolving a command's shortcut label.
 pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
     match command {
-        Command::Viewer(viewer) => viewer_context(viewer.kind()),
+        Command::Viewer(viewer) => Some(viewer.key_context()),
         Command::DeleteFile => Some(KEY_CTX_FILES),
         Command::Duplicate => Some(KEY_CTX_FILES),
         Command::GetInfo => Some(KEY_CTX_FILES),
@@ -1864,6 +1852,7 @@ pub(crate) fn scope_applies(
             ..
         })
     );
+    let viewer = tab.and_then(Tab::viewer);
     match scope {
         CommandScope::Always => true,
         CommandScope::Directory => matches!(tab.map(|t| &t.resource), Some(Resource::Directory(_))),
@@ -1878,16 +1867,7 @@ pub(crate) fn scope_applies(
                 && active_path.is_some_and(|p| {
                     omni_core::viewer::markdown_format_from_extension(p).is_some()
                 }))
-                || matches!(
-                    tab,
-                    Some(Tab {
-                        resource: Resource::Media {
-                            state: MediaState::Markdown {},
-                            ..
-                        },
-                        ..
-                    })
-                )
+                || viewer.is_some_and(|(kind, _)| kind == ViewerKind::Markdown)
         }
         CommandScope::MarkdownSource => {
             is_editor
@@ -1917,25 +1897,15 @@ pub(crate) fn scope_applies(
                 ..
             })
         ),
-        CommandScope::Viewer(kind) => matches!(
-            tab,
-            Some(Tab {
-                resource: Resource::Media { state, .. },
-                ..
-            }) if state.kind() == kind
-        ),
+        CommandScope::Viewer(kind) => viewer.is_some_and(|(owner, _)| owner == kind),
         // #402: a doc tab whose file is a `.docx`. Gate on the tab's own
         // extension — the format the viewer loaded — not on the active path.
-        CommandScope::DocxDocument => matches!(
-            tab,
-            Some(Tab {
-                resource: Resource::Media { path, state },
-                ..
-            }) if state.kind() == ViewerKind::Doc
+        CommandScope::DocxDocument => viewer.is_some_and(|(kind, path)| {
+            kind == ViewerKind::Doc
                 && path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
-        ),
+        }),
     }
 }
 
@@ -1997,11 +1967,7 @@ pub(crate) fn command_applies(
         if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer
             && let Some(preset) = image_cmd.preset()
         {
-            let Some(Tab {
-                resource: Resource::Media { path, .. },
-                ..
-            }) = tab
-            else {
+            let Some((_, path)) = tab.and_then(Tab::viewer) else {
                 return false;
             };
             return omni_core::media_transforms::convert_preset_applies(path, preset);
@@ -2010,11 +1976,7 @@ pub(crate) fn command_applies(
             viewer,
             crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ToggleSvgSource)
         ) {
-            let Some(Tab {
-                resource: Resource::Media { path, .. },
-                ..
-            }) = tab
-            else {
+            let Some((_, path)) = tab.and_then(Tab::viewer) else {
                 return false;
             };
             return omni_core::viewer::detect_image_format(path) == Some("SVG");
