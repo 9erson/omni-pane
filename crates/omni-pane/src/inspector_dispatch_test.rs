@@ -172,3 +172,143 @@ fn sections_default_expanded_and_collapse_only_in_memory(cx: &mut TestAppContext
     let fresh = crate::inspector::InspectorSections::default();
     assert!(fresh.preview && fresh.transforms && fresh.metadata);
 }
+
+#[gpui::test]
+fn quick_actions_dispatch_on_inspected_override_not_active_tab(cx: &mut TestAppContext) {
+    let (window, active_path, workspace) = text_workspace(cx);
+    cx.run_until_parked();
+
+    let override_path = active_path.parent().unwrap().join("other-inspected.txt");
+    std::fs::write(&override_path, b"override content\n").unwrap();
+    let override_path = override_path.canonicalize().unwrap();
+
+    // Bind the Inspector override to `override_path` while `active_path` stays active.
+    cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.bind_inspected(override_path.clone(), cx);
+        });
+    });
+
+    // 1. Show in Finder receives exactly the override path, never the active tab's.
+    crate::finder_reveal::begin_reveal_capture();
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.run_with_targets(
+                    Command::ShowInFinder,
+                    Some(vec![override_path.clone()]),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    let revealed = crate::finder_reveal::take_reveal_capture();
+    assert_eq!(revealed, vec![override_path.clone()]);
+    assert!(!revealed.contains(&active_path));
+
+    // 2. Quick Look receives exactly the override path, never the active tab's.
+    crate::files::QUICK_LOOKED.with_borrow_mut(|log| log.clear());
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.run_with_targets(
+                    Command::QuickLook,
+                    Some(vec![override_path.clone()]),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    let quick_looked = crate::files::QUICK_LOOKED.with_borrow(|log| log.clone());
+    assert_eq!(quick_looked, vec![override_path.clone()]);
+
+    // 3. Trash prompts before deleting; cancelling leaves the file intact.
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.run_with_targets(
+                    Command::DeleteFile,
+                    Some(vec![override_path.clone()]),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    assert!(
+        override_path.exists(),
+        "nothing is deleted before confirmation"
+    );
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(
+        override_path.exists(),
+        "cancelling Trash keeps the inspected file"
+    );
+    assert!(active_path.exists(), "active tab file untouched");
+
+    // 4. Confirming Trash moves the inspected override file, leaving active_path untouched.
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.run_with_targets(
+                    Command::DeleteFile,
+                    Some(vec![override_path.clone()]),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    cx.simulate_prompt_answer("Move to Trash");
+    cx.run_until_parked();
+    assert!(
+        !override_path.exists(),
+        "confirmed Trash removes the inspected override"
+    );
+    assert!(active_path.exists(), "active tab file remains untouched");
+}
+
+#[gpui::test]
+fn pinned_inspected_target_survives_tab_activation_and_keeps_history(cx: &mut TestAppContext) {
+    let (window, active_path, workspace) = text_workspace(cx);
+    cx.run_until_parked();
+
+    let other = active_path.parent().unwrap().join("pinned-target.txt");
+    std::fs::write(&other, b"pinned\n").unwrap();
+    let other = other.canonicalize().unwrap();
+
+    // Bind and pin `other`.
+    cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.bind_inspected(other.clone(), cx);
+            assert!(workspace.toggle_inspected_pin(cx));
+        });
+    });
+
+    // Opening a new tab activates it, but the pinned target stays bound.
+    run_as_button_does(&window, &workspace, cx, Command::NewTab);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.inspected(), Some(other.as_path()));
+        assert!(ws.inspected_state().is_pinned());
+        assert_eq!(ws.inspected_state().history(), &[other.clone()]);
+    });
+
+    // Unpinning and activating another tab clears the override while keeping history.
+    cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| {
+            assert!(!workspace.toggle_inspected_pin(cx));
+        });
+    });
+    run_as_button_does(&window, &workspace, cx, Command::NewTab);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        assert_eq!(ws.inspected(), None);
+        assert_eq!(ws.inspected_state().history(), &[other.clone()]);
+    });
+}

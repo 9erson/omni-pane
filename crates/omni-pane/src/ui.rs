@@ -984,7 +984,7 @@ impl Render for Workspace {
         // #309: the ephemeral Get Info override binds the Inspector's
         // metadata to the selected item instead of the active tab, without
         // opening it as a tab. Runtime-only; never persisted.
-        let inspected = self.inspected.clone();
+        let inspected = self.inspected.current().map(std::path::Path::to_path_buf);
         // #331: multi-selection summary. The Get Info override wins while
         // it holds two or more paths; otherwise the live selection
         // of the active directory tab (or the Explorer sidebar) drives the
@@ -1430,6 +1430,190 @@ impl Render for Workspace {
                                 })
                                 .into_any_element()
                         };
+                        let quick_actions = crate::inspector::quick_actions_state(
+                            inspected.as_deref(),
+                            active_path,
+                            summary.is_some(),
+                        );
+                        let target_strip =
+                            (self.inspected.has_chrome() && summary.is_none()).then(|| {
+                                let pinned = self.inspected.is_pinned();
+                                let current_target = inspected.clone();
+                                let history = self.inspected.history().to_vec();
+                                div()
+                                    .mt_2()
+                                    .p_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().muted)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .when_some(current_target.clone(), |d, target| {
+                                        let label = target
+                                            .file_name()
+                                            .unwrap_or(target.as_os_str())
+                                            .to_string_lossy()
+                                            .into_owned();
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .child(label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("inspector-target-pin")
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(cx.theme().border)
+                                                        .bg(if pinned {
+                                                            cx.theme().primary
+                                                        } else {
+                                                            cx.theme().popover
+                                                        })
+                                                        .text_color(if pinned {
+                                                            cx.theme().primary_foreground
+                                                        } else {
+                                                            cx.theme().foreground
+                                                        })
+                                                        .text_size(px(11.))
+                                                        .cursor_pointer()
+                                                        .child(if pinned {
+                                                            "Pinned"
+                                                        } else {
+                                                            "Pin"
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.toggle_inspected_pin(cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("inspector-target-clear")
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(cx.theme().border)
+                                                        .bg(cx.theme().popover)
+                                                        .text_size(px(11.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(cx.theme().muted))
+                                                        .child("Clear")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.clear_inspected(cx);
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                                    .when(!history.is_empty(), |d| {
+                                        d.child(div().flex().flex_wrap().gap_1().children(
+                                            history.into_iter().enumerate().map(|(i, path)| {
+                                                let active = current_target.as_ref() == Some(&path);
+                                                let label = path
+                                                    .file_name()
+                                                    .unwrap_or(path.as_os_str())
+                                                    .to_string_lossy()
+                                                    .into_owned();
+                                                div()
+                                                    .id(("inspector-history", i))
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(cx.theme().border)
+                                                    .bg(if active {
+                                                        cx.theme().accent
+                                                    } else {
+                                                        cx.theme().popover
+                                                    })
+                                                    .text_size(px(11.))
+                                                    .max_w(px(120.))
+                                                    .truncate()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(cx.theme().accent))
+                                                    .child(label)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.bind_inspected(path.clone(), cx);
+                                                    }))
+                                            }),
+                                        ))
+                                    })
+                            });
+                        let quick_actions_el = quick_actions.map(|qa| {
+                            let target = qa.target;
+                            let enabled = qa.enabled;
+                            let button =
+                                |id: &'static str,
+                                 label: &'static str,
+                                 cmd: Command,
+                                 target: PathBuf| {
+                                    let mut el = div()
+                                        .id(id)
+                                        .flex_1()
+                                        .px_1p5()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .bg(cx.theme().popover)
+                                        .text_size(px(11.))
+                                        .text_center()
+                                        .truncate()
+                                        .child(label);
+                                    if enabled {
+                                        el = el
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().muted))
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                this.run_with_targets(
+                                                    cmd,
+                                                    Some(vec![target.clone()]),
+                                                    w,
+                                                    cx,
+                                                );
+                                            }));
+                                    } else {
+                                        el = el.opacity(0.45);
+                                    }
+                                    el
+                                };
+                            div()
+                                .mt_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(button(
+                                    "inspector-action-finder",
+                                    "Finder",
+                                    Command::ShowInFinder,
+                                    target.clone(),
+                                ))
+                                .child(button(
+                                    "inspector-action-quick-look",
+                                    "Quick Look",
+                                    Command::QuickLook,
+                                    target.clone(),
+                                ))
+                                .child(button(
+                                    "inspector-action-trash",
+                                    "Trash",
+                                    Command::DeleteFile,
+                                    target,
+                                ))
+                        });
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
                                 .id("inspector-scroll")
@@ -1438,6 +1622,8 @@ impl Render for Workspace {
                                 .w(px(self.state.right()))
                                 .p_3()
                                 .child("Inspector")
+                                .children(target_strip)
+                                .children(quick_actions_el)
                                 // Preview section: typed preview card plus the
                                 // inline-renamable tab title.
                                 .child(self.inspector_section_header(

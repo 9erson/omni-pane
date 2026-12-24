@@ -64,6 +64,31 @@ pub(crate) fn inspector_target<'a>(
     inspected_override.or(active_tab_path)
 }
 
+/// #513: GPUI-free descriptor for the Inspector quick-actions row
+/// (Show in Finder, Quick Look, Trash). Hidden for pathless scratchpads and
+/// while a multi-selection summary replaces single-target content; disabled
+/// when the resolved target no longer exists on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuickActionsState {
+    pub(crate) target: std::path::PathBuf,
+    pub(crate) enabled: bool,
+}
+
+pub(crate) fn quick_actions_state(
+    inspected_override: Option<&Path>,
+    active_tab_path: Option<&Path>,
+    summary_active: bool,
+) -> Option<QuickActionsState> {
+    if summary_active {
+        return None;
+    }
+    let target = inspected_override.or(active_tab_path)?;
+    Some(QuickActionsState {
+        target: target.to_path_buf(),
+        enabled: fs::symlink_metadata(target).is_ok(),
+    })
+}
+
 /// #331: one inspected item feeding the multi-selection summary card.
 /// `bytes` is `None` when the item is unsized — a folder (size still
 /// calculating, never aggregated) or an item whose metadata is unreadable.
@@ -1278,6 +1303,40 @@ mod tests {
             rows.iter()
                 .any(|(k, v)| k == "Container" && v.contains("MP4"))
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quick_actions_hide_for_scratchpads_and_disable_for_vanished_targets() {
+        assert_eq!(quick_actions_state(None, None, false), None);
+        let dir = std::env::temp_dir().join(format!("omni-inspector-qa-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let active = dir.join("active.txt");
+        let override_path = dir.join("override.txt");
+        fs::write(&active, b"a").unwrap();
+        fs::write(&override_path, b"b").unwrap();
+
+        // Active tab target resolves enabled.
+        let state = quick_actions_state(None, Some(&active), false).unwrap();
+        assert_eq!(state.target, active);
+        assert!(state.enabled);
+
+        // Inspected override wins over active tab.
+        let state = quick_actions_state(Some(&override_path), Some(&active), false).unwrap();
+        assert_eq!(state.target, override_path);
+        assert!(state.enabled);
+
+        // Multi-selection summary hides single-target quick actions.
+        assert_eq!(
+            quick_actions_state(Some(&override_path), Some(&active), true),
+            None
+        );
+
+        // Vanished target stays resolved but disables buttons.
+        fs::remove_file(&override_path).unwrap();
+        let state = quick_actions_state(Some(&override_path), Some(&active), false).unwrap();
+        assert_eq!(state.target, override_path);
+        assert!(!state.enabled);
         fs::remove_dir_all(&dir).ok();
     }
 }

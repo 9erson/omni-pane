@@ -21,6 +21,7 @@ use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 #[cfg(test)]
 pub(crate) use view::QUICK_LOOKED;
+pub(crate) use view::quick_look_path;
 
 /// #355: the path-bar dotfiles eye's tooltip — the next action's label plus
 /// the shortcut resolved live from the window keymap (Settings overrides

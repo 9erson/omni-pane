@@ -1436,6 +1436,37 @@ impl Workspace {
                 }
             }
             Command::DeleteFile => {
+                // #513: Inspector quick-actions row dispatches with the
+                // inspected target explicitly so it never falls back to the
+                // Explorer selection or active tab. Keeps the confirmation
+                // prompt and undo affordance; nothing is deleted without it.
+                if let Some(paths) = explicit {
+                    let Some(path) = paths
+                        .into_iter()
+                        .next()
+                        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                    else {
+                        return;
+                    };
+                    let Some((title, body)) =
+                        crate::files::delete_confirmation(std::slice::from_ref(&path))
+                    else {
+                        return;
+                    };
+                    let explorer = self.explorer.clone();
+                    self.confirm(
+                        title,
+                        body,
+                        "Move to Trash",
+                        "Cancel",
+                        move |_, _, cx| {
+                            explorer.update(cx, |files, cx| files.trash(path.clone(), cx));
+                        },
+                        w,
+                        cx,
+                    );
+                    return;
+                }
                 // If a directory tab's Files view holds focus, delete its selection;
                 // otherwise fall back to the sidebar explorer (palette path).
                 // The same resolution feeds the palette gate (#306).
@@ -1482,6 +1513,16 @@ impl Workspace {
                     let folder = files.current_folder();
                     files.run_verb(cmd, folder, w, cx)
                 });
+            }
+            Command::QuickLook if explicit.is_some() => {
+                if let Some(path) = explicit
+                    .unwrap_or_default()
+                    .into_iter()
+                    .next()
+                    .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                {
+                    crate::files::quick_look_path(path, cx);
+                }
             }
             Command::QuickLook
             | Command::RenameFile
@@ -1558,11 +1599,15 @@ impl Workspace {
                 // multi-item summary override; a single item keeps the
                 // #309 path override.
                 if paths.len() >= 2 {
-                    self.inspected = None;
+                    self.inspected.clear();
                     self.inspected_multi = Some(paths);
                 } else {
                     self.inspected_multi = None;
-                    self.inspected = paths.first().map(|p| p.to_path_buf());
+                    if let Some(path) = paths.first() {
+                        self.inspected.bind(path.to_path_buf());
+                    } else {
+                        self.inspected.clear();
+                    }
                 }
                 self.changed(cx);
             }

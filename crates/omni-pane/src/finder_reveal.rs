@@ -30,7 +30,36 @@ pub(crate) fn reveal_in_finder(targets: &[FileTarget]) -> bool {
     if paths.is_empty() {
         return false;
     }
+    #[cfg(test)]
+    if RECORDED_REVEALS.with(|slot| {
+        if let Some(log) = slot.borrow_mut().as_mut() {
+            log.extend(paths.iter().cloned());
+            true
+        } else {
+            false
+        }
+    }) {
+        return true;
+    }
     reveal_paths(&paths.iter().map(|p| p.as_path()).collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Opt-in recorder so windowed dispatch tests verify Finder handoffs
+    /// without opening real Finder windows.
+    static RECORDED_REVEALS: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn begin_reveal_capture() {
+    RECORDED_REVEALS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+}
+
+#[cfg(test)]
+pub(crate) fn take_reveal_capture() -> Vec<PathBuf> {
+    RECORDED_REVEALS.with(|slot| slot.borrow_mut().take().unwrap_or_default())
 }
 
 #[cfg(target_os = "macos")]

@@ -91,12 +91,35 @@ impl Workspace {
         self.inspector_sections
     }
 
-    /// The ephemeral Get Info inspected-path override (#309), if set.
+    /// The current Get Info inspected-path override (#309, #519), if set.
     /// Runtime-only: populated by ⌘I / the Explorer menu's Get Info and
-    /// cleared on tab activation or a selection change elsewhere.
+    /// cleared on tab activation or a selection change unless pinned.
     #[allow(dead_code)]
     pub(super) fn inspected(&self) -> Option<&Path> {
-        self.inspected.as_deref()
+        self.inspected.current()
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspected_state(&self) -> &omni_core::inspector_target::InspectorTargetState {
+        &self.inspected
+    }
+
+    pub(super) fn bind_inspected(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.inspected_multi = None;
+        self.inspected.bind(path);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_inspected_pin(&mut self, cx: &mut Context<Self>) -> bool {
+        let pinned = self.inspected.toggle_pin();
+        cx.notify();
+        pinned
+    }
+
+    pub(super) fn clear_inspected(&mut self, cx: &mut Context<Self>) {
+        self.inspected.clear();
+        self.inspected_multi = None;
+        cx.notify();
     }
 
     /// Toggle one Inspector section, returning the new expanded flag.
@@ -143,7 +166,7 @@ impl Workspace {
             inspector_kind: Default::default(),
             source_info: Default::default(),
             inspector_sections: Default::default(),
-            inspected: None,
+            inspected: Default::default(),
             inspected_multi: None,
             open_popovers: Default::default(),
             pane_menu_popover: None,
@@ -231,11 +254,13 @@ impl Workspace {
                     }
                 }
                 FileEvent::Error(msg) => this.report_toast(msg.clone(), cx),
-                // #309: a selection change anywhere drops the ephemeral
+                // #309/#519: a selection change anywhere drops the unpinned
                 // Get Info override so the Inspector follows the context.
                 FileEvent::Selected => {
-                    this.inspected = None;
-                    this.inspected_multi = None;
+                    this.inspected.on_explorer_selection_changed();
+                    if !this.inspected.is_pinned() {
+                        this.inspected_multi = None;
+                    }
                 }
                 FileEvent::Changed => {}
                 // #272: favorites changed on one surface — synchronize every
@@ -678,10 +703,12 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // #309: activating another tab drops the ephemeral Get Info
+        // #309/#519: activating another tab drops the unpinned Get Info
         // override so the Inspector falls back to the now-active tab.
-        self.inspected = None;
-        self.inspected_multi = None;
+        self.inspected.on_tab_activated();
+        if !self.inspected.is_pinned() {
+            self.inspected_multi = None;
+        }
         if let Some(p) = self
             .state
             .layout()
@@ -690,6 +717,10 @@ impl Workspace {
             .find(|p| p.tabs.contains(&id))
         {
             self.state.activate(p.id, id);
+            self.inspected.on_tab_activated();
+            if !self.inspected.is_pinned() {
+                self.inspected_multi = None;
+            }
             self.focus_current_inner(focus, reveal, w, cx);
         }
     }
@@ -717,8 +748,10 @@ impl Workspace {
             return;
         };
         if self.state.duplicate_tab(source, resource).is_some() {
-            self.inspected = None;
-            self.inspected_multi = None;
+            self.inspected.on_tab_activated();
+            if !self.inspected.is_pinned() {
+                self.inspected_multi = None;
+            }
             self.focus_current(w, cx);
         }
     }
@@ -982,6 +1015,10 @@ impl Workspace {
                 );
                 return;
             }
+        }
+        self.inspected.on_tab_activated();
+        if !self.inspected.is_pinned() {
+            self.inspected_multi = None;
         }
         self.focus_current_inner(focus, reveal, w, cx);
         if keep_explorer_focus {
@@ -1301,6 +1338,10 @@ impl Workspace {
             let tab = self.state.insert_tab(resource, false);
             let verdict = self.state.replace_tab(current, tab);
             self.apply_removed_verdict(Some(current), verdict);
+            self.inspected.on_tab_activated();
+            if !self.inspected.is_pinned() {
+                self.inspected_multi = None;
+            }
             self.focus_current_inner(focus, reveal, w, cx);
         } else {
             self.add_with_policies(resource, preview, focus, reveal, w, cx)

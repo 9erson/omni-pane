@@ -267,12 +267,11 @@ struct Workspace {
     inspector_kind: inspector::DetectedKind,
     source_info: omni_core::source_info::SourceInfo,
     inspector_sections: inspector::InspectorSections,
-    /// Ephemeral Get Info inspected-path override (#309): populated by
-    /// ⌘I / the Explorer menu's Get Info so the Inspector's metadata binds
-    /// to that item without opening a tab. Cleared when another tab
-    /// activates or the Explorer selection changes; runtime-only, never
-    /// persisted.
-    inspected: Option<std::path::PathBuf>,
+    /// Window-runtime Get Info inspected-target state (#309, #519): current
+    /// override path, pin toggle, and deduplicated history (capped at 8).
+    /// Pinning suspends tab-activation and Explorer-selection clears;
+    /// runtime-only, never persisted.
+    inspected: omni_core::inspector_target::InspectorTargetState,
     /// #331: ephemeral Get Info multi-selection override, set when ⌘I runs
     /// on two or more selected items. Cleared alongside `inspected`;
     /// runtime-only, never persisted.

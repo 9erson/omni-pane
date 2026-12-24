@@ -31,6 +31,7 @@ pub mod image_decoder;
 pub mod image_metadata;
 pub mod image_reps;
 pub mod image_view;
+pub mod inspector_target;
 pub mod json;
 pub mod languages;
 mod layout;
