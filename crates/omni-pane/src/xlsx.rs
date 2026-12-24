@@ -2263,7 +2263,9 @@ impl SheetView {
         _cx: &mut Context<Self>,
     ) {
         let x_moved = (px_f64(self.scroll_offset.x) - px_f64(scroll_offset.x)).abs() > 0.5;
-        self.viewport_bounds = bounds;
+        // The list reports its bounds shifted by the scroll offset; keep the
+        // on-screen viewport so hit-testing counts the scroll only once.
+        self.viewport_bounds = Bounds::new(bounds.origin - scroll_offset, bounds.size);
         self.scroll_offset = scroll_offset;
         // Rows re-render from the fresh offset on every list layout; the sticky
         // header lives outside the list and needs one follow-up frame.
@@ -2294,6 +2296,45 @@ impl SheetView {
     /// The scaled content x where column `j` starts (after the gutter).
     fn col_x(&self, j: usize) -> f64 {
         (GUTTER_WIDTH + self.col_widths.x_before(j)) * self.zoom_scale()
+    }
+
+    /// The scaled width of the pinned leading column (#533), zero when
+    /// nothing is pinned: a single-column sheet has nothing to pan past,
+    /// and a column wider than 60% of the viewport would starve the rest.
+    fn pinned_w(&self) -> f64 {
+        let Some(sheet) = &self.loaded else {
+            return 0.0;
+        };
+        let vw = px_f64(self.viewport_bounds.size.width);
+        let lead = GUTTER_WIDTH * self.zoom_scale() + self.col_w(0);
+        if sheet.cols > 1 && (vw <= 1.0 || lead <= vw * 0.6) {
+            self.col_w(0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Where column `j` starts on screen, relative to the viewport's left.
+    fn screen_x(&self, j: usize) -> f64 {
+        if j == 0 && self.pinned_w() > 0.0 {
+            self.col_x(0)
+        } else {
+            self.col_x(j) - self.scroll_left()
+        }
+    }
+
+    /// The columns to draw, in paint order: the scrolled window first, then
+    /// the pinned leading column on top of it (#533).
+    fn painted_columns(&self) -> Vec<usize> {
+        let pinned = self.pinned_w() > 0.0;
+        let mut columns: Vec<usize> = self
+            .column_window()
+            .filter(|&j| !(pinned && j == 0))
+            .collect();
+        if pinned {
+            columns.push(0);
+        }
+        columns
     }
 
     /// Autofit column `j` to its longest visible value (#528), bounded by
@@ -2361,14 +2402,17 @@ impl SheetView {
         let left = self.col_x(j);
         let right = left + self.col_w(j);
         let scroll = self.scroll_left();
-        if left < scroll || right > scroll + vw {
-            let target = if left < scroll {
-                left
+        // The gutter and the pinned column cover the viewport's left edge.
+        let pinned = self.pinned_w();
+        let lead = GUTTER_WIDTH * self.zoom_scale() + pinned;
+        if j == 0 && pinned > 0.0 {
+            return;
+        }
+        if left < scroll + lead || right > scroll + vw {
+            let target = if left < scroll + lead {
+                (left - lead).max(0.0)
             } else {
-                ((GUTTER_WIDTH * self.zoom_scale())
-                    + (self.col_widths.x_before(j + 1)) * self.zoom_scale()
-                    - vw)
-                    .max(0.0)
+                (right - vw).max(0.0)
             };
             let content_w = (GUTTER_WIDTH * self.zoom_scale())
                 + self.col_widths.total(sheet.cols as usize) * self.zoom_scale();
@@ -2402,8 +2446,14 @@ impl SheetView {
             return None;
         }
         // Content x minus the leading gutter offset; clicks on the sticky
-        // gutter itself select nothing.
-        let gx = x + self.scroll_left() - (GUTTER_WIDTH * self.zoom_scale());
+        // gutter itself select nothing. The pinned column does not scroll.
+        let gutter = GUTTER_WIDTH * self.zoom_scale();
+        let scroll = if x < gutter + self.pinned_w() {
+            0.0
+        } else {
+            self.scroll_left()
+        };
+        let gx = x + scroll - gutter;
         let Some(col) = self.col_widths.col_at(gx, sheet.cols as usize) else {
             return None;
         };
@@ -2502,13 +2552,14 @@ impl SheetView {
             .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
             .flex_shrink_0();
 
-        for j in col_window.clone() {
+        let pinned = self.pinned_w() > 0.0;
+        for j in self.painted_columns() {
             let source_row = self.order[rel_row];
             let cell = &sheet.grid[source_row][j];
             let value = self.display_value(sheet, source_row, j);
             let mut cell_el = div()
                 .absolute()
-                .left(px(self.col_x(j) as f32))
+                .left(px((scroll_left + self.screen_x(j)) as f32))
                 .top_0()
                 .w(px(self.col_w(j) as f32))
                 .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
@@ -2523,41 +2574,33 @@ impl SheetView {
                 cell_el = cell_el.justify_end();
             }
             // Every hit highlights while the find field is showing (#530).
-            if self.panel == Panel::Tools
+            let hit = self.panel == Panel::Tools
                 && self.find_cache.borrow().as_ref().is_some_and(|(_, cache)| {
                     cache.set.contains(&(rel_row * sheet.cols as usize + j))
-                })
-            {
-                cell_el = cell_el.bg(cx.theme().accent.opacity(0.22));
+                });
+            let tint = cx.theme().accent.opacity(0.22);
+            if pinned && j == 0 {
+                // Opaque, so scrolled cells pass underneath.
+                let base = cx.theme().background;
+                cell_el = cell_el.bg(if hit { base.blend(tint) } else { base });
+            } else if hit {
+                cell_el = cell_el.bg(tint);
             }
             if !value.is_empty() {
                 cell_el = cell_el.child(value.to_owned());
             }
-            row = row.child(cell_el);
+            // The selection outline paints with its own layer: scrolled
+            // cells sit under the pinned column, so does their outline.
+            if pinned && j == 0 {
+                row = row.children(self.selection_outline(rel_row, 1, usize::MAX, cx));
+                row = row.child(cell_el);
+                row = row.children(self.selection_outline(rel_row, 0, 0, cx));
+            } else {
+                row = row.child(cell_el);
+            }
         }
-
-        // Selection segment: 1px accent border around the selected rectangle,
-        // drawn per visible row between the cells and the sticky gutter.
-        if let Some((r0, r1, c0, c1)) = self.selection_bounds()
-            && rel_row >= r0
-            && rel_row <= r1
-            && c1 >= col_window.start
-            && c0 <= col_window.end.saturating_sub(1)
-        {
-            let x = self.col_x(c0);
-            let w = self.col_widths.span(c0..=c1) * self.zoom_scale();
-            row = row.child(
-                div()
-                    .absolute()
-                    .left(px(x as f32))
-                    .top_0()
-                    .w(px(w as f32))
-                    .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
-                    .border_1()
-                    .border_color(cx.theme().accent)
-                    .when(rel_row == r0, |el| el.border_t_1())
-                    .when(rel_row == r1, |el| el.border_b_1()),
-            );
+        if !pinned {
+            row = row.children(self.selection_outline(rel_row, 0, usize::MAX, cx));
         }
 
         // Sticky row-number gutter pinned to the viewport's left edge.
@@ -2585,9 +2628,35 @@ impl SheetView {
         row.into_any_element()
     }
 
+    /// Selection segment: 1px accent border around the selected rectangle,
+    /// drawn per visible row, limited to columns `from..=to`.
+    fn selection_outline(
+        &self,
+        rel_row: usize,
+        from: usize,
+        to: usize,
+        cx: &App,
+    ) -> Option<gpui::Div> {
+        let (r0, r1, c0, c1) = self.selection_bounds()?;
+        let (c0, c1) = (c0.max(from), c1.min(to));
+        if rel_row < r0 || rel_row > r1 || c0 > c1 {
+            return None;
+        }
+        let w = self.col_widths.span(c0..=c1) * self.zoom_scale();
+        Some(
+            div()
+                .absolute()
+                .left(px((self.scroll_left() + self.screen_x(c0)) as f32))
+                .top_0()
+                .w(px(w as f32))
+                .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
+                .border_1()
+                .border_color(cx.theme().accent),
+        )
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
-        let scroll_left = self.scroll_left();
         let mut header = div()
             .flex_shrink_0()
             .relative()
@@ -2595,7 +2664,7 @@ impl SheetView {
             .w_full()
             .overflow_hidden()
             .bg(cx.theme().muted);
-        for j in self.column_window() {
+        for j in self.painted_columns() {
             let Some(sheet) = self.loaded.as_ref() else {
                 break;
             };
@@ -2612,7 +2681,8 @@ impl SheetView {
                 div()
                     .id(("sheet-header-cell", j))
                     .absolute()
-                    .left(px((self.col_x(j) - scroll_left) as f32))
+                    .left(px(self.screen_x(j) as f32))
+                    .bg(cx.theme().muted)
                     .top_0()
                     .w(px(self.col_w(j) as f32))
                     .h_full()
@@ -3542,8 +3612,7 @@ impl SheetView {
         }
         let z = self.zoom_scale();
         let scroll_top = (-px_f64(self.scroll_offset.y)).max(0.0);
-        let x = px_f64(self.viewport_bounds.origin.x) + self.col_x(col) + self.col_w(col) / 2.0
-            - self.scroll_left();
+        let x = px_f64(self.viewport_bounds.origin.x) + self.screen_x(col) + self.col_w(col) / 2.0;
         let y = px_f64(self.viewport_bounds.origin.y)
             + (visual_row as f64 + 0.5) * (ROW_HEIGHT * z)
             - scroll_top;
@@ -3569,6 +3638,10 @@ impl SheetView {
 
     pub(crate) fn active_cell_detail_for_test(&self) -> Option<(String, String)> {
         self.active_cell_detail()
+    }
+
+    pub(crate) fn screen_x_for_test(&self, col: usize) -> f64 {
+        self.screen_x(col)
     }
 
     pub(crate) fn find_count_for_test(&self, cx: &App) -> Option<String> {
@@ -3645,8 +3718,7 @@ impl SheetView {
             return None;
         }
         let z = self.zoom_scale();
-        let x = px_f64(self.viewport_bounds.origin.x) + self.col_x(col) + self.col_w(col) / 2.0
-            - self.scroll_left();
+        let x = px_f64(self.viewport_bounds.origin.x) + self.screen_x(col) + self.col_w(col) / 2.0;
         let y = px_f64(self.viewport_bounds.origin.y) - (HEADER_HEIGHT * z) / 2.0;
         Some(point(px(x as f32), px(y as f32)))
     }
@@ -3667,9 +3739,7 @@ impl SheetView {
             return None;
         }
         let z = self.zoom_scale();
-        let x = px_f64(self.viewport_bounds.origin.x) + self.col_x(col) + self.col_w(col)
-            - self.scroll_left()
-            - 3.0;
+        let x = px_f64(self.viewport_bounds.origin.x) + self.screen_x(col) + self.col_w(col) - 3.0;
         let y = px_f64(self.viewport_bounds.origin.y) - (HEADER_HEIGHT * z) / 2.0;
         Some(point(px(x as f32), px(y as f32)))
     }

@@ -176,3 +176,63 @@ fn detail_strip_follows_the_selection_with_full_content(cx: &mut TestAppContext)
     type_key(cx, &window, "right");
     assert_eq!(detail(cx), Some(("B2".into(), "x".into())));
 }
+
+#[gpui::test]
+fn leading_column_stays_pinned_while_panning_a_wide_sheet(cx: &mut TestAppContext) {
+    let wide = (0..60)
+        .map(|c| format!("c{c}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let (window, _path, workspace) =
+        workspace_window(cx, "wide.csv", format!("{wide}\n{wide}\n").as_bytes());
+    let sheet = sheet_view(cx, &workspace);
+    window
+        .update(cx, |_, window, cx| {
+            window.focus(&sheet.read(cx).grid_focus_for_test());
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let x = |cx: &mut TestAppContext, col| cx.update(|cx| sheet.read(cx).screen_x_for_test(col));
+    let (first, second) = (x(cx, 0), x(cx, 1));
+    type_key(cx, &window, "end");
+    // Let the scrolled offset reach the view.
+    window.update(cx, |_, window, _| window.refresh()).unwrap();
+    cx.run_until_parked();
+    assert!(x(cx, 1) < second, "the other columns panned");
+    assert_eq!(x(cx, 0), first, "the leading column stayed put");
+
+    // A click on the pinned column still selects it.
+    let point = cx
+        .update(|cx| sheet.read(cx).cell_point_for_test(1, 0))
+        .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_event(gpui::MouseDownEvent {
+        position: point,
+        button: gpui::MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+        modifiers: gpui::Modifiers::none(),
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).selection_source_for_test()),
+        Some((1, 0))
+    );
+
+    // A click on a scrolled column lands on the cell under the pointer.
+    let point = cx
+        .update(|cx| sheet.read(cx).cell_point_for_test(1, 58))
+        .unwrap();
+    visual.simulate_event(gpui::MouseDownEvent {
+        position: point,
+        button: gpui::MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+        modifiers: gpui::Modifiers::none(),
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).selection_source_for_test()),
+        Some((1, 58))
+    );
+}
