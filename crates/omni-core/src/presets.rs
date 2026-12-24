@@ -12,8 +12,8 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::convert::{
-    FormatId, OperationKind, OptionKind, OptionSchema, OptionValue, OptionValues, RouteProvider,
-    SourceInfo, registry_routes,
+    FormatId, OperationKind, OptionKind, OptionSchema, OptionValue, OptionValues, SourceInfo,
+    registry_routes,
 };
 use crate::pipeline::{PipelineRecipe, builtin_recipes};
 
@@ -256,7 +256,7 @@ impl ConvertPreset {
         registry_routes().iter().any(|route| {
             route.operation == self.operation.kind()
                 && route.target == target
-                && route.provider != RouteProvider::PlannedOnly
+                && route.provider.is_batchable()
                 && route.supports_source(source)
         })
     }

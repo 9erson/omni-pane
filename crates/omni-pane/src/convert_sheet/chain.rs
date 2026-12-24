@@ -420,6 +420,7 @@ impl Workspace {
             base_path: first.path.clone(),
             editor_snapshot: None,
             prefill: OptionValues::new(),
+            page: None,
             info,
         };
         let targets = convert::available_targets_for_source(

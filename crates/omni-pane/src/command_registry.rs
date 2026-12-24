@@ -101,6 +101,8 @@ pub(crate) enum CommandScope {
     Directory,
     Terminal,
     Editor,
+    /// Editor documents that are neither HTML nor Markdown.
+    PlainEditor,
     /// JSON rewrite/validate verbs: accept JSON-sniffing scratchpads.
     JsonEditor,
     /// Run Python Script: file-backed `.py` documents only (`.pyi` stubs
@@ -2575,6 +2577,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     // surfaces (Image, PDF, Browser); palette, File menu, ⌘P and the
     // generated context menus share it. Deliberately away from the
     // viewer-specific sections above.
+    export(
+        "Export Page as PDF…",
+        Command::ExportWebPdf(crate::web_pdf::Surface::Page),
+        CommandScope::Browser,
+    ),
+    export(
+        "Export HTML as PDF…",
+        Command::ExportWebPdf(crate::web_pdf::Surface::Html),
+        CommandScope::HtmlEditor,
+    ),
+    export(
+        "Export Markdown as PDF…",
+        Command::ExportWebPdf(crate::web_pdf::Surface::Markdown),
+        CommandScope::Markdown,
+    ),
+    export(
+        "Export as PDF…",
+        Command::ExportWebPdf(crate::web_pdf::Surface::Text),
+        CommandScope::PlainEditor,
+    ),
     spec("Print…", Command::Print, CommandScope::Printable),
     // Utilities — New from Clipboard (#460). One row for the pasteboard
     // import, shared by palette and File menu; `ClipboardMedia` hides it
@@ -3588,6 +3610,13 @@ pub(crate) fn scope_applies(
         CommandScope::Directory => matches!(tab.map(|t| &t.resource), Some(Resource::Directory(_))),
         CommandScope::Terminal => matches!(tab.map(|t| &t.resource), Some(Resource::Terminal(_))),
         CommandScope::Editor => is_editor,
+        CommandScope::PlainEditor => {
+            is_editor
+                && !active_path.is_some_and(|p| {
+                    omni_core::viewer::is_html_path(p)
+                        || omni_core::viewer::markdown_format_from_extension(p).is_some()
+                })
+        }
         CommandScope::JsonEditor => {
             let json = omni_core::languages::language_by_id("json").map(|l| l.id);
             is_editor && sniffed_json_language.is_some_and(|lang| json == Some(lang))

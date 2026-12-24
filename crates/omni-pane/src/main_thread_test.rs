@@ -17,6 +17,11 @@ const BODIES: &[(&str, Body)] = &[
     ("print_accessory", crate::print::tests::print_accessory),
     ("print_unreadable", crate::print::tests::print_unreadable),
     ("share_picker_init", crate::share::tests::picker_init),
+    ("web_pdf_paginated", crate::web_pdf::tests::paginated),
+    ("web_pdf_offline", crate::web_pdf::tests::offline),
+    ("web_pdf_long_page", crate::web_pdf::tests::long_page),
+    ("web_pdf_live_page", crate::web_pdf::tests::live_page),
+    ("web_pdf_job", crate::web_pdf::tests::job_publishes),
 ];
 
 /// Run the body listed as `name` in a child process and pass its verdict on.

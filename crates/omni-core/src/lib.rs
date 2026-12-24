@@ -121,6 +121,7 @@ pub mod vector_convert;
 pub mod video_convert;
 pub mod video_host_policy;
 pub mod viewer;
+pub mod web_pdf;
 pub mod window_chrome;
 pub mod xml_tree;
 use anyhow::{Result, ensure};

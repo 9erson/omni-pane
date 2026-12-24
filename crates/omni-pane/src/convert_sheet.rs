@@ -44,6 +44,8 @@ pub(crate) struct ConvertSource {
     /// Values from the source tab (video trim markers and playhead) that
     /// override a route's defaults.
     pub(crate) prefill: OptionValues,
+    /// A browser tab's live view, rendered as it stands (#595).
+    pub(crate) page: Option<objc2::rc::Retained<objc2_web_kit::WKWebView>>,
 }
 
 /// Live `InputState` handles backing text/numeric option fields for the
@@ -559,6 +561,7 @@ impl Workspace {
                     base_path,
                     editor_snapshot: Some((ext, snapshot)),
                     prefill: OptionValues::new(),
+                    page: None,
                 })
             }
             omni_core::Resource::Media { path, .. } => {
@@ -580,6 +583,7 @@ impl Workspace {
                 };
                 Some(ConvertSource {
                     prefill,
+                    page: None,
                     info,
                     display_name,
                     base_path: path.clone(),
@@ -624,6 +628,53 @@ impl Workspace {
             return;
         }
         self.present_convert_sheet(operation, source, targets, None, window, cx);
+    }
+
+    /// The sheet narrowed to Export as PDF through WebKit (#595).
+    pub(crate) fn open_web_pdf_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.state.current();
+        let source = match self.views.get(&current) {
+            Some(crate::tab_view::TabView::Browser(browser)) => {
+                let browser = browser.read(cx);
+                browser
+                    .native_page(cx)
+                    .map(|page| crate::web_pdf::page_source(&browser.title(), page))
+            }
+            _ => self.capture_convert_source(cx).map(|mut source| {
+                if !matches!(source.info.format, FormatId::Html | FormatId::Markdown) {
+                    source.info.format = FormatId::PlainText;
+                }
+                // An unsaved import's own folder is internal staging (#460).
+                if self.is_import(current) {
+                    source.base_path = crate::home().join(&source.display_name);
+                }
+                source
+            }),
+        };
+        let Some(source) = source else {
+            self.report_toast("Nothing to export as PDF in the active tab", cx);
+            return;
+        };
+        let caps = crate::engines::capabilities(cx);
+        let mut targets =
+            convert::available_targets_for_source(&source.info, OperationKind::Convert, &caps);
+        targets.retain(|option| option.provider == RouteProvider::WebPdf);
+        if source.page.is_some() {
+            // The page is already laid out at the tab's width.
+            for option in &mut targets {
+                option.schema.fields.retain(|field| field.key != "viewport");
+            }
+        }
+        if let Some(reason) = targets.first().and_then(|t| t.availability.reason()) {
+            let reason = reason.to_owned();
+            self.report_toast(reason, cx);
+            return;
+        }
+        if targets.is_empty() {
+            self.report_toast("Nothing to export as PDF in the active tab", cx);
+            return;
+        }
+        self.present_convert_sheet(OperationKind::Convert, source, targets, None, window, cx);
     }
 
     /// `ConvertSheet` for one of the named vector commands (#630), with its
@@ -683,6 +734,7 @@ impl Workspace {
             base_path: paths[0].clone(),
             editor_snapshot: None,
             prefill: OptionValues::new(),
+            page: None,
         };
         let batch = BatchState {
             sources,
@@ -1164,6 +1216,21 @@ impl Workspace {
             wanted = convert::suffixed_path(&wanted, suffix);
         }
         // Vector sources convert what is on screen, saved or not.
+        if opt.provider == RouteProvider::WebPdf {
+            let page = sheet.source.page.clone();
+            let (job, served) = crate::web_pdf::job(
+                title,
+                base_path.clone(),
+                wanted,
+                omni_core::web_pdf::PageSetup::from_values(&values),
+                crate::web_pdf::input(sheet_format, base_path, editor_snapshot, page.is_some()),
+                page,
+                cx.background_executor().clone(),
+            );
+            cx.spawn(async move |_, _| served.await).detach();
+            self.submit_convert_job(job, window, cx);
+            return;
+        }
         let draft = editor_snapshot
             .clone()
             .filter(|_| sheet_format.category() == FormatCategory::Vector);
@@ -1305,7 +1372,7 @@ impl Workspace {
                     },
                 )
             }
-            RouteProvider::PlannedOnly => return,
+            RouteProvider::WebPdf | RouteProvider::PlannedOnly => return,
         };
         self.submit_convert_job(job, window, cx);
     }

@@ -73,6 +73,18 @@ const TEXT_ALL_SOURCES: &[FormatId] = &[
     FormatId::Vtt,
     FormatId::Python,
 ];
+/// Everything a code editor holds that has no richer export.
+const WEB_TEXT_SOURCES: &[FormatId] = &[
+    FormatId::PlainText,
+    FormatId::Json,
+    FormatId::JsonLines,
+    FormatId::Yaml,
+    FormatId::Toml,
+    FormatId::Plist,
+    FormatId::Srt,
+    FormatId::Vtt,
+    FormatId::Python,
+];
 const SVG_SOURCES: &[FormatId] = &[FormatId::Svg];
 
 const POSTSCRIPT_SOURCES: &[FormatId] = &[FormatId::Eps, FormatId::Ps, FormatId::Ai];
@@ -1375,6 +1387,40 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             schema: OptionSchema::empty(),
             summary,
             provider: RouteProvider::PlannedOnly,
+        });
+    }
+
+    // --- Export as PDF through WebKit (#595) ---
+    for (id, sources, viewport, summary) in [
+        (
+            "web.html.pdf",
+            TEXT_HTML_SOURCES,
+            true,
+            "Render the page to a PDF with selectable text, offline",
+        ),
+        (
+            "web.md.pdf",
+            TEXT_MARKDOWN_SOURCES,
+            false,
+            "Typeset the Markdown to a PDF with selectable text",
+        ),
+        (
+            "web.text.pdf",
+            WEB_TEXT_SOURCES,
+            false,
+            "Wrapped monospace PDF with selectable text",
+        ),
+    ] {
+        routes.push(ConversionRoute {
+            id,
+            sources,
+            operation: OperationKind::Convert,
+            target: FormatId::Pdf,
+            engine: EngineTier::NativeMacOS,
+            required_encoders: &[],
+            schema: crate::web_pdf::option_schema(viewport),
+            summary,
+            provider: RouteProvider::WebPdf,
         });
     }
 

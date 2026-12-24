@@ -763,8 +763,18 @@ pub enum RouteProvider {
         op: VectorOp,
         target: FormatId,
     },
+    /// Print through the app's WebKit seam (#595). Runs only on the desktop
+    /// app, which owns the web view.
+    WebPdf,
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
     PlannedOnly,
+}
+
+impl RouteProvider {
+    /// Whether a plain background job can run it, as batches and presets do.
+    pub fn is_batchable(self) -> bool {
+        !matches!(self, Self::PlannedOnly | Self::WebPdf)
+    }
 }
 
 /// One declarative conversion route in the registry.
@@ -801,6 +811,7 @@ impl ConversionRoute {
                     EngineAvailability::PlatformUnavailable {
                         reason: match self.provider {
                             RouteProvider::Video { .. } => crate::video_convert::UNAVAILABLE,
+                            RouteProvider::WebPdf => crate::web_pdf::UNAVAILABLE,
                             _ => "Requires macOS ImageIO (unavailable on this platform)",
                         }
                         .into(),

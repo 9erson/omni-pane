@@ -169,7 +169,7 @@ fn first_step_takes(step: &PipelineStep, info: &SourceInfo) -> bool {
         registry_routes().iter().any(|route| {
             route.operation == operation
                 && route.target == target
-                && route.provider != RouteProvider::PlannedOnly
+                && route.provider.is_batchable()
                 && route.supports_source(info)
         })
     };
@@ -660,7 +660,7 @@ fn routed(
         })
     };
     let resolved = resolve_route(routed_as, operation, target, None, caps)
-        .filter(|r| r.route.provider != RouteProvider::PlannedOnly)
+        .filter(|r| r.route.provider.is_batchable())
         .ok_or_else(refused)?;
     if let Some(reason) = resolved.availability.reason() {
         return Err(Refusal::Chain(reason.to_owned()));

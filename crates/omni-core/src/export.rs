@@ -199,6 +199,15 @@ fn table(value: &Value, delimiter: char) -> Result<String> {
     Ok(crate::csv::serialize_delimited(&rows, delimiter))
 }
 
+/// The HTML body Markdown renders to, raw HTML in the source kept as text.
+pub(crate) fn markdown_body(text: &str) -> String {
+    let document = markdown(text, true);
+    match document.split_once("<title>Markdown</title>\n") {
+        Some((_, body)) => body.to_owned(),
+        None => document,
+    }
+}
+
 fn markdown(text: &str, html: bool) -> String {
     use pulldown_cmark::{Event, Options, Parser, TagEnd};
     let events = Parser::new_ext(

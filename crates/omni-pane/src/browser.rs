@@ -9,6 +9,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     webview::WebView,
 };
+use objc2::rc::Retained;
 use omni_core::active_search::{BrowserTabNav, NavigationFailureOutcome, PageLoadOutcome};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
@@ -342,6 +343,15 @@ impl Browser {
             .into(),
         ));
         rows
+    }
+    /// The native view showing this tab's page, for Export as PDF (#595).
+    pub(crate) fn native_page(&self, cx: &App) -> Option<Retained<objc2_web_kit::WKWebView>> {
+        use wry::WebViewExtMacOS as _;
+        if self.nav.persisted_url().is_empty() {
+            return None;
+        }
+        let page = self.web.as_ref()?.read(cx).raw().webview();
+        Some(Retained::into_super(page))
     }
     pub fn url(&self) -> String {
         self.nav.persisted_url()

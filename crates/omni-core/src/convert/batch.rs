@@ -57,7 +57,7 @@ pub fn batch_applicable(paths: &[PathBuf], operation: OperationKind) -> bool {
             && SourceInfo::from_path_hint(path).is_some_and(|info| {
                 routes.iter().any(|route| {
                     route.operation == operation
-                        && route.provider != RouteProvider::PlannedOnly
+                        && route.provider.is_batchable()
                         && route.supports_source(&info)
                         && (operation != OperationKind::Convert || converts(&info, route.target))
                 })
@@ -85,7 +85,7 @@ pub fn batch_targets(
     let mut targets: Vec<(TargetOption, usize)> = Vec::new();
     for info in sources.iter().filter_map(|s| s.info.as_ref()) {
         for option in available_targets_for_source(info, operation, caps) {
-            if option.provider == RouteProvider::PlannedOnly {
+            if !option.provider.is_batchable() {
                 continue;
             }
             match targets.iter_mut().find(|(t, _)| t.target == option.target) {
@@ -244,7 +244,7 @@ fn plan_item(
         }
     };
     let resolved = resolve_route(info, request.operation, target, None, caps)
-        .filter(|r| r.route.provider != RouteProvider::PlannedOnly)
+        .filter(|r| r.route.provider.is_batchable())
         .ok_or_else(|| match request.operation {
             OperationKind::Optimize => format!("{format} cannot be optimized"),
             _ => format!("{format} cannot be converted to {}", target.label()),
@@ -480,6 +480,7 @@ pub(crate) fn produce(
                 _ => Err("A multi-page result cannot feed a pipeline step".into()),
             }
         }
+        RouteProvider::WebPdf => return Err("Export to PDF one file at a time".into()),
         RouteProvider::PlannedOnly => {
             Err(format!("{} output is not available yet", target.label()))
         }

@@ -385,16 +385,18 @@ fn editor_rows_follow_the_language_and_leave_the_inspector(cx: &mut TestAppConte
     .unwrap();
 
     const CODE: &str = "Export Source as Markdown Code Block…";
+    const PDF: &str = "Export as PDF…";
     const TEXT: [&str; 3] = [
         "Export Text with LF…",
         "Export Text with CRLF…",
         "Export Text as UTF-16 LE…",
     ];
-    for (name, specific) in [
-        ("notes.txt", &[CODE][..]),
+    for (name, specific, pdf) in [
+        ("notes.txt", &[CODE][..], PDF),
         (
             "readme.md",
             &["Export Markdown as HTML…", "Export Markdown as Plain Text…"],
+            "Export Markdown as PDF…",
         ),
         (
             "page.html",
@@ -403,6 +405,7 @@ fn editor_rows_follow_the_language_and_leave_the_inspector(cx: &mut TestAppConte
                 "Export HTML as Markdown…",
                 CODE,
             ],
+            "Export HTML as PDF…",
         ),
         (
             "data.json",
@@ -414,12 +417,13 @@ fn editor_rows_follow_the_language_and_leave_the_inspector(cx: &mut TestAppConte
                 "Export JSON as YAML…",
                 "Export JSON as TOML…",
             ],
+            PDF,
         ),
     ] {
         open(&window, &workspace, dir.join(name), cx);
         assert_eq!(
             export_labels(&window, &workspace, cx),
-            [specific, &TEXT[..]].concat(),
+            [specific, &TEXT[..], &[pdf]].concat(),
             "{name}"
         );
         let inspector = cx.update(|cx| {
@@ -527,4 +531,67 @@ fn the_spreadsheet_row_opens_the_export_panel_and_never_closes_it(cx: &mut TestA
             "{attempt}"
         );
     }
+}
+
+/// #595: the verb each tab offers, and an export of the unsaved draft that
+/// leaves the file, the dirty state and an existing PDF alone.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn web_pdf_exports_the_live_draft_beside_the_source(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, dir) = setup(cx);
+    for (name, label) in [
+        ("notes.txt", "Export as PDF…"),
+        ("page.html", "Export HTML as PDF…"),
+        ("readme.md", "Export Markdown as PDF…"),
+    ] {
+        std::fs::write(dir.join(name), "saved text").unwrap();
+        open(&window, &workspace, dir.join(name), cx);
+        let exports = export_labels(&window, &workspace, cx);
+        let offered: Vec<_> = exports.iter().filter(|l| l.ends_with("as PDF…")).collect();
+        assert_eq!(offered, [&label], "{name}");
+    }
+
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let TabView::Editor(input) = &ws.views[&ws.state.current()] else {
+                    panic!("not an editor");
+                };
+                input.clone().update(cx, |input, cx| {
+                    input.replace("unsaved draft ", window, cx);
+                });
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    std::fs::write(dir.join("readme.pdf"), "keep me").unwrap();
+    choose_from_submenu(
+        &window,
+        Command::ExportWebPdf(crate::web_pdf::Surface::Markdown),
+        cx,
+    );
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let Some(crate::commands::Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("no options sheet");
+                };
+                let keys: Vec<_> = sheet.schema.fields.iter().map(|f| f.key).collect();
+                assert_eq!(keys, ["paper", "orientation", "margins", "pages"]);
+                ws.convert_sheet_run(window, cx);
+            })
+        })
+        .unwrap();
+    wait_for(cx, "the PDF", |_| dir.join("readme-1.pdf").exists());
+
+    let seen = crate::web_pdf::seen::DOCUMENTS.lock().unwrap();
+    let (_, html) = seen
+        .iter()
+        .find(|(root, _)| *root == dir)
+        .expect("a render");
+    assert!(html.contains("unsaved draft"), "{html}");
+    let read = |name| std::fs::read_to_string(dir.join(name)).unwrap();
+    assert_eq!(read("readme.md"), "saved text");
+    assert_eq!(read("readme.pdf"), "keep me");
 }

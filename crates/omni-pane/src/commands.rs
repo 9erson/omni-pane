@@ -151,6 +151,8 @@ pub(super) enum Command {
     RetryLastFailedJob,
     /// Clear finished jobs from the in-memory session history (#620).
     ClearCompletedJobs,
+    /// Export as PDF through WebKit (#595): a browser page or editor text.
+    ExportWebPdf(crate::web_pdf::Surface),
     /// Open the schema-driven Convert sheet for the active tab (#622).
     Convert,
     /// Open the schema-driven Optimize / Compress sheet for the active tab (#622).
@@ -1605,6 +1607,7 @@ impl Workspace {
             Command::ClearCompletedJobs => {
                 self.jobs.update(cx, |jobs, cx| jobs.clear_completed(cx));
             }
+            Command::ExportWebPdf(_) => self.open_web_pdf_sheet(w, cx),
             Command::Convert => {
                 self.open_convert_sheet(omni_core::convert::OperationKind::Convert, w, cx);
             }
@@ -3117,6 +3120,11 @@ impl Workspace {
         match (self.views.get(&self.state.current()), command) {
             (Some(TabView::Pdf(view)), _) if crate::command_registry::is_export(command) => {
                 view.read(cx).is_loaded()
+            }
+            // A paged file has no buffer; an empty browser tab has no page.
+            (Some(TabView::Large(_)), Command::ExportWebPdf(_)) => false,
+            (Some(TabView::Browser(view)), Command::ExportWebPdf(_)) => {
+                view.read(cx).native_page(cx).is_some()
             }
             (Some(TabView::Audio(view)), Command::Viewer(ViewerCommand::Audio(command))) => {
                 view.read(cx).offers(*command)
