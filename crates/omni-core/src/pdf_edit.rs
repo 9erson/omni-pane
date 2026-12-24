@@ -11,6 +11,7 @@
 //! through [`PdfEditSession::rollback`]. Page content never changes here —
 //! crop requests travel with the entry through reorders and history.
 
+use crate::pdf_markup::{MarkupColor, MarkupKind};
 use std::path::PathBuf;
 
 /// Finite, non-empty rectangle in unrotated PDF points (left, bottom, right, top).
@@ -104,6 +105,10 @@ impl CropSelection {
 /// Undo/redo entries are full page-list snapshots; evict the oldest past
 /// this bound, mirroring [`crate::audio_edit::MAX_HISTORY`].
 pub const MAX_HISTORY: usize = 64;
+
+/// The longest note text a markup op accepts (#442), so a runaway paste
+/// cannot bloat the saved PDF with a single annotation.
+pub const MAX_MARKUP_TEXT_CHARS: usize = 2_000;
 
 /// The honest explanation carried by every destructive page command on a
 /// permission-restricted document (#438 acceptance 5).
@@ -207,6 +212,45 @@ pub enum PdfEditOp {
         count: usize,
         path: PathBuf,
     },
+    /// Create one text-markup annotation (#442) on `page`. Highlight,
+    /// underline and strikeout kinds anchor to text (the worker request
+    /// carries the selection's quads and the color); a note anchors to a
+    /// page point and carries its text in `contents`. `author` is the
+    /// local default author preference, applied when set.
+    AddMarkup {
+        page: usize,
+        kind: MarkupKind,
+        color: MarkupColor,
+        contents: String,
+        author: Option<String>,
+    },
+    /// Replace the text of the annotation at `index` within `page`'s
+    /// annotation list (#442).
+    EditMarkupText {
+        page: usize,
+        index: u32,
+        contents: String,
+    },
+    /// Move the annotation at `index` within `page` to the next palette
+    /// color (`color`) (#442).
+    RecolorMarkup {
+        page: usize,
+        index: u32,
+        color: MarkupColor,
+    },
+    /// Delete the annotation at `index` within `page` (#442).
+    DeleteMarkup { page: usize, index: u32 },
+}
+
+/// One undo/redo snapshot of the whole logical document: the page list
+/// plus the markup epoch. Markup annotations (#442) live only in the
+/// worker's byte snapshots; the epoch is the session's honest memory that
+/// they exist and changed, so page edits and markup edits share one
+/// dirty flag and one undo/redo history.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SessionState {
+    pages: Vec<PdfPageEntry>,
+    markup_epoch: u64,
 }
 
 /// The in-memory edit session: the logical page list, the saved baseline and
@@ -214,18 +258,24 @@ pub enum PdfEditOp {
 /// byte snapshots carry the heavy state.
 #[derive(Clone, Debug, Default)]
 pub struct PdfEditSession {
-    pages: Vec<PdfPageEntry>,
-    baseline: Vec<PdfPageEntry>,
-    undo_stack: Vec<Vec<PdfPageEntry>>,
-    redo_stack: Vec<Vec<PdfPageEntry>>,
+    state: SessionState,
+    baseline: SessionState,
+    undo_stack: Vec<SessionState>,
+    redo_stack: Vec<SessionState>,
 }
 
 impl PdfEditSession {
     /// A fresh session over `entries` (as loaded or as restored from disk).
     pub fn new(entries: Vec<PdfPageEntry>) -> Self {
         Self {
-            baseline: entries.clone(),
-            pages: entries,
+            baseline: SessionState {
+                pages: entries.clone(),
+                markup_epoch: 0,
+            },
+            state: SessionState {
+                pages: entries,
+                markup_epoch: 0,
+            },
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -246,16 +296,17 @@ impl PdfEditSession {
 
     /// The logical page list, in document order.
     pub fn pages(&self) -> &[PdfPageEntry] {
-        &self.pages
+        &self.state.pages
     }
 
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        self.state.pages.len()
     }
 
-    /// Whether the page list differs from the saved baseline.
+    /// Whether the document differs from the saved baseline — page list
+    /// *or* markup annotations (#442).
     pub fn is_dirty(&self) -> bool {
-        self.pages != self.baseline
+        self.state != self.baseline
     }
 
     pub fn can_undo(&self) -> bool {
@@ -269,26 +320,27 @@ impl PdfEditSession {
     /// Validate and apply `op`, recording an undo entry. Returns the
     /// outcome; a no-op leaves history and the dirty flag untouched.
     pub fn apply(&mut self, op: &PdfEditOp) -> Result<PdfEditOutcome, String> {
-        let snapshot = self.pages.clone();
+        let snapshot = self.state.clone();
         let outcome = match op {
             PdfEditOp::CropPages { indices, bounds } => {
-                let indices = normalized(indices, self.pages.len())?;
+                let indices = normalized(indices, self.state.pages.len())?;
                 for &i in &indices {
-                    self.pages[i].crop = Some(*bounds);
+                    self.state.pages[i].crop = Some(*bounds);
                 }
-                let changed = self.pages != snapshot;
+                let changed = self.state.pages != snapshot.pages;
                 PdfEditOutcome {
                     changed,
                     affected_at: changed.then_some(indices),
                 }
             }
             PdfEditOp::DeletePages { indices } => {
-                let indices = normalized(indices, self.pages.len())?;
-                if indices.len() == self.pages.len() {
+                let indices = normalized(indices, self.state.pages.len())?;
+                if indices.len() == self.state.pages.len() {
                     return Err("A PDF must keep at least one page".to_owned());
                 }
                 let removed: std::collections::HashSet<usize> = indices.iter().copied().collect();
-                self.pages = self
+                self.state.pages = self
+                    .state
                     .pages
                     .drain(..)
                     .enumerate()
@@ -301,8 +353,8 @@ impl PdfEditSession {
                 }
             }
             PdfEditOp::MovePages { indices, to } => {
-                let indices = normalized(indices, self.pages.len())?;
-                if *to > self.pages.len() {
+                let indices = normalized(indices, self.state.pages.len())?;
+                if *to > self.state.pages.len() {
                     return Err(format!("Insertion position {} is out of range", to));
                 }
                 let selected: std::collections::HashSet<usize> = indices.iter().copied().collect();
@@ -312,8 +364,8 @@ impl PdfEditSession {
                 let ahead = indices.iter().filter(|&&i| i < *to).count();
                 let insert_at = to - ahead;
                 let mut moved = Vec::with_capacity(indices.len());
-                let mut rest = Vec::with_capacity(self.pages.len() - indices.len());
-                for (i, entry) in self.pages.drain(..).enumerate() {
+                let mut rest = Vec::with_capacity(self.state.pages.len() - indices.len());
+                for (i, entry) in self.state.pages.drain(..).enumerate() {
                     if selected.contains(&i) {
                         moved.push(entry);
                     } else {
@@ -321,9 +373,9 @@ impl PdfEditSession {
                     }
                 }
                 rest.splice(insert_at..insert_at, moved.iter().cloned());
-                self.pages = rest;
+                self.state.pages = rest;
                 let affected_at = (insert_at..insert_at + moved.len()).collect::<Vec<_>>();
-                let changed = self.pages != snapshot;
+                let changed = self.state.pages != snapshot.pages;
                 PdfEditOutcome {
                     changed,
                     affected_at: changed.then_some(affected_at),
@@ -333,7 +385,7 @@ impl PdfEditSession {
                 indices,
                 quarter_turns,
             } => {
-                let indices = normalized(indices, self.pages.len())?;
+                let indices = normalized(indices, self.state.pages.len())?;
                 if quarter_turns.rem_euclid(4) == 0 {
                     return Ok(PdfEditOutcome {
                         changed: false,
@@ -341,7 +393,7 @@ impl PdfEditSession {
                     });
                 }
                 for &i in &indices {
-                    let entry = &mut self.pages[i];
+                    let entry = &mut self.state.pages[i];
                     entry.rotation = entry.rotation.apply_delta(*quarter_turns);
                 }
                 PdfEditOutcome {
@@ -350,10 +402,10 @@ impl PdfEditSession {
                 }
             }
             PdfEditOp::InsertBlankPage { at } => {
-                if *at > self.pages.len() {
+                if *at > self.state.pages.len() {
                     return Err(format!("Insertion position {} is out of range", at));
                 }
-                self.pages.insert(
+                self.state.pages.insert(
                     *at,
                     PdfPageEntry {
                         source: PdfPageSource::Blank,
@@ -367,7 +419,7 @@ impl PdfEditSession {
                 }
             }
             PdfEditOp::InsertPagesFromFile { at, count, .. } => {
-                if *at > self.pages.len() {
+                if *at > self.state.pages.len() {
                     return Err(format!("Insertion position {} is out of range", at));
                 }
                 if *count == 0 {
@@ -385,7 +437,56 @@ impl PdfEditSession {
                         crop: None,
                     })
                     .collect::<Vec<_>>();
-                self.pages.splice(*at..*at, entries);
+                self.state.pages.splice(*at..*at, entries);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            // Markup edits (#442) never move the page list; they bump the
+            // epoch so the dirty flag and the shared undo history notice.
+            // The annotation content itself lives in the worker document.
+            PdfEditOp::AddMarkup { page, contents, .. } => {
+                self.markup_page_bounds(*page)?;
+                // Text markup arrives with the selection's quads in the
+                // worker request; a note may start empty — the icon is the
+                // edit — but text is capped so a runaway paste can't bloat
+                // the saved PDF.
+                if contents.chars().count() > MAX_MARKUP_TEXT_CHARS {
+                    return Err(format!(
+                        "Note text is limited to {MAX_MARKUP_TEXT_CHARS} characters"
+                    ));
+                }
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::EditMarkupText { page, contents, .. } => {
+                self.markup_page_bounds(*page)?;
+                if contents.chars().count() > MAX_MARKUP_TEXT_CHARS {
+                    return Err(format!(
+                        "Note text is limited to {MAX_MARKUP_TEXT_CHARS} characters"
+                    ));
+                }
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::RecolorMarkup { page, .. } => {
+                self.markup_page_bounds(*page)?;
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::DeleteMarkup { page, .. } => {
+                self.markup_page_bounds(*page)?;
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
                 PdfEditOutcome {
                     changed: true,
                     affected_at: None,
@@ -404,13 +505,13 @@ impl PdfEditSession {
     }
 
     /// Undo the most recent operation, restoring the exact page order,
-    /// count and rotation it replaced. Returns false with nothing applied
-    /// when the stack is empty.
+    /// count, rotation and markup epoch it replaced. Returns false with
+    /// nothing applied when the stack is empty.
     pub fn undo(&mut self) -> bool {
         let Some(previous) = self.undo_stack.pop() else {
             return false;
         };
-        let current = std::mem::replace(&mut self.pages, previous);
+        let current = std::mem::replace(&mut self.state, previous);
         self.redo_stack.push(current);
         true
     }
@@ -421,7 +522,7 @@ impl PdfEditSession {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        let current = std::mem::replace(&mut self.pages, next);
+        let current = std::mem::replace(&mut self.state, next);
         self.undo_stack.push(current);
         true
     }
@@ -435,17 +536,29 @@ impl PdfEditSession {
         *self = snapshot.clone();
     }
 
-    /// Re-baseline after a successful save: the current page list becomes
-    /// the saved state. Undo history survives, so undoing past a save
-    /// re-dirties the document.
+    /// Re-baseline after a successful save: the current page list and the
+    /// markup epoch become the saved state. Undo history survives, so
+    /// undoing past a save re-dirties the document.
     pub fn commit_saved(&mut self) {
-        self.baseline = self.pages.clone();
+        self.baseline = self.state.clone();
     }
 
     /// Replace the whole session (reload, revert to saved): the given page
     /// list becomes both current and baseline and all history clears.
     pub fn reset(&mut self, entries: Vec<PdfPageEntry>) {
         *self = Self::new(entries);
+    }
+
+    /// Bounds-check a markup op's page. Markup ops address annotations by
+    /// `(page, index)`; the worker is the authority on the index (its
+    /// annotation list never changes between lockstep mutations), so only
+    /// the page is validated here.
+    fn markup_page_bounds(&self, page: usize) -> Result<(), String> {
+        if page < self.state.pages.len() {
+            Ok(())
+        } else {
+            Err(format!("Page {} is out of range", page + 1))
+        }
     }
 }
 
@@ -1116,4 +1229,133 @@ fn crop_drag_clamps_and_resizes_on_rotated_offset_page() {
         selection.bounds(visible, 0).points(),
         (10., 420., 410., 820.)
     );
+}
+
+// --- Markup ops (#442): page edits and annotations share one history ---
+
+#[cfg(test)]
+fn add_note(page: usize) -> PdfEditOp {
+    PdfEditOp::AddMarkup {
+        page,
+        kind: MarkupKind::Note,
+        color: crate::pdf_markup::DEFAULT_COLOR,
+        contents: "Check this clause".into(),
+        author: Some("Gerson".into()),
+    }
+}
+
+#[test]
+fn add_note_dirties_and_undoes_without_touching_the_page_list() {
+    let mut s = PdfEditSession::original(2);
+    let outcome = s.apply(&add_note(0)).unwrap();
+    assert!(outcome.changed);
+    assert_eq!(outcome.affected_at, None, "the page list never moved");
+    assert_eq!(s.page_count(), 2);
+    assert!(s.is_dirty());
+    assert!(s.can_undo());
+
+    assert!(s.undo());
+    assert!(!s.is_dirty(), "undo clears the markup edit");
+    assert!(!s.can_undo() && s.can_redo());
+    assert!(s.redo());
+    assert!(s.is_dirty());
+}
+
+#[test]
+fn markup_and_page_edits_interleave_in_one_history() {
+    let mut s = PdfEditSession::original(2);
+    s.apply(&PdfEditOp::RotatePages {
+        indices: vec![0],
+        quarter_turns: 1,
+    })
+    .unwrap();
+    s.apply(&add_note(1)).unwrap();
+    s.commit_saved();
+    assert!(!s.is_dirty());
+    // Undoing the markup edit past the save re-dirties.
+    assert!(s.undo());
+    assert!(s.is_dirty());
+    // Undo the rotation too: every pre-save state differs from the saved
+    // baseline (rotate + note), so the tab stays dirty — exactly the
+    // "undo past a save re-dirties" contract.
+    assert!(s.undo());
+    assert!(s.is_dirty());
+    assert!(!s.can_undo());
+    assert!(s.redo() && s.redo());
+    assert!(
+        !s.is_dirty(),
+        "redoing everything returns to the saved baseline"
+    );
+}
+
+#[test]
+fn editing_and_recoloring_and_deleting_markups_all_count_as_edits() {
+    let mut s = PdfEditSession::original(3);
+    s.apply(&add_note(0)).unwrap();
+    let base_epoch_dirty = s.is_dirty();
+    assert!(base_epoch_dirty);
+
+    let edit = PdfEditOp::EditMarkupText {
+        page: 0,
+        index: 0,
+        contents: "Revised text".into(),
+    };
+    assert!(s.apply(&edit).unwrap().changed);
+    assert!(s.can_undo());
+
+    let recolor = PdfEditOp::RecolorMarkup {
+        page: 0,
+        index: 0,
+        color: crate::pdf_markup::PALETTE[2],
+    };
+    assert!(s.apply(&recolor).unwrap().changed);
+
+    let delete = PdfEditOp::DeleteMarkup { page: 0, index: 0 };
+    assert!(s.apply(&delete).unwrap().changed);
+    // Four stacked edits (note, edit, recolor, delete): four undos return
+    // to the clean baseline.
+    for _ in 0..4 {
+        assert!(s.undo());
+    }
+    assert!(!s.can_undo());
+    assert!(!s.is_dirty());
+}
+
+#[test]
+fn markup_ops_refuse_out_of_range_pages_and_oversized_text() {
+    let mut s = PdfEditSession::original(2);
+    assert_eq!(
+        s.apply(&add_note(2)),
+        Err("Page 3 is out of range".to_owned())
+    );
+    assert_eq!(
+        s.apply(&PdfEditOp::EditMarkupText {
+            page: 9,
+            index: 0,
+            contents: "x".into(),
+        }),
+        Err("Page 10 is out of range".to_owned())
+    );
+    let long: String = "a".repeat(MAX_MARKUP_TEXT_CHARS + 1);
+    let oversized = PdfEditOp::AddMarkup {
+        page: 0,
+        kind: MarkupKind::Note,
+        color: crate::pdf_markup::DEFAULT_COLOR,
+        contents: long,
+        author: None,
+    };
+    assert!(s.apply(&oversized).is_err());
+    assert!(!s.is_dirty(), "refused ops leave no trace");
+    assert!(!s.can_undo());
+}
+
+#[test]
+fn restoring_a_snapshot_rolls_back_markup_edits_wholesale() {
+    let mut s = PdfEditSession::original(2);
+    let before = s.clone();
+    s.apply(&add_note(0)).unwrap();
+    assert!(s.is_dirty());
+    s.restore_snapshot(&before);
+    assert!(!s.is_dirty());
+    assert!(!s.can_undo());
 }

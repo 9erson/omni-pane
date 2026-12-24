@@ -52,6 +52,7 @@ pub mod path_bar;
 pub mod pdf_edit;
 pub mod pdf_export;
 pub mod pdf_links;
+pub mod pdf_markup;
 pub mod pdf_permissions;
 pub mod pdf_reading;
 pub mod pdf_selection;
@@ -1819,6 +1820,7 @@ font_size = 16
                 log_to_stderr: false,
                 show_hidden_files: false,
                 model3d: Default::default(),
+                pdf_author: String::new(),
                 shortcuts: BTreeMap::new(),
             }
         );
@@ -1857,6 +1859,7 @@ font_size = 16
             log_to_stderr: false,
             show_hidden_files: true,
             model3d: Default::default(),
+            pdf_author: String::new(),
             shortcuts: BTreeMap::from([("save".into(), "cmd-s".into())]),
         };
         let encoded = toml::to_string(&settings)?;

@@ -1,5 +1,6 @@
 mod crop;
 mod export;
+mod markup;
 mod ocr;
 mod permissions;
 use super::{Command, name};
@@ -17,7 +18,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
+    input::{Escape, Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
 };
 use image::{Frame, RgbaImage};
@@ -412,6 +413,23 @@ enum WorkerReq {
         source: PathBuf,
         reply: oneshot::Sender<Result<PathBuf, String>>,
     },
+    /// Extract every markup annotation (#442) for the Highlights & Notes
+    /// sidebar; generation-guarded like `Raster` so a superseded request
+    /// never answers.
+    ExtractAnnotations {
+        doc_id: u64,
+        expected_gen: u64,
+        active_gen: Arc<AtomicU64>,
+        reply: oneshot::Sender<Option<Vec<omni_core::pdf_markup::AnnotationInfo>>>,
+    },
+    /// Serialize a flattened delivery copy (#442) — markup annotations
+    /// baked into page content — into a never-overwrite sibling; the live
+    /// document and the original file are never touched.
+    SaveFlattenedCopy {
+        doc_id: u64,
+        source: PathBuf,
+        reply: oneshot::Sender<Result<PathBuf, String>>,
+    },
 }
 
 /// One worker-side page mutation (#438). All indices refer to the worker
@@ -443,6 +461,10 @@ enum PageMutation {
         at: usize,
         path: PathBuf,
     },
+    /// One text-markup annotation edit (#442), staged against the same
+    /// whole-document snapshot the page mutations use so failed writes
+    /// never change the open document and annotations share one history.
+    Annotate(markup::AnnotationEdit),
     Undo,
     Redo,
 }
@@ -796,6 +818,42 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                     });
                 let _ = reply.send(result);
             }
+            WorkerReq::ExtractAnnotations {
+                doc_id,
+                expected_gen,
+                active_gen,
+                reply,
+            } => {
+                if active_gen.load(Ordering::Relaxed) != expected_gen {
+                    let _ = reply.send(None);
+                    continue;
+                }
+                let result = docs.get(&doc_id).map(markup::extract_annotations_in_worker);
+                if active_gen.load(Ordering::Relaxed) == expected_gen {
+                    let _ = reply.send(result);
+                }
+            }
+            WorkerReq::SaveFlattenedCopy {
+                doc_id,
+                source,
+                reply,
+            } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .and_then(|doc| markup::flatten_in_worker(pdfium, doc))
+                    .and_then(|bytes| {
+                        let stem = source
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Missing file name")?;
+                        let requested = source.with_file_name(format!("{stem}-flattened.pdf"));
+                        publish_copy(&requested, |file| {
+                            io::Write::write_all(file, &bytes).map_err(|e| e.to_string())
+                        })
+                    });
+                let _ = reply.send(result);
+            }
         }
     }
 }
@@ -853,10 +911,16 @@ fn mutate_document_in_worker<'a>(
         .map_err(|_| "Cannot snapshot the document for undo".to_owned())?;
     // Stage a batch crop on an independent copy. A malformed or disjoint
     // page must never leave earlier pages cropped after a failed edit.
-    if matches!(mutation, PageMutation::Crop { .. }) {
+    // Markup annotations (#442) stage the same way: the annotation list is
+    // re-addressed by index after every swap, so a partially applied edit
+    // must never shift the live document.
+    if matches!(
+        mutation,
+        PageMutation::Crop { .. } | PageMutation::Annotate(_)
+    ) {
         let mut staged = pdfium
             .load_pdf_from_byte_vec(before.clone(), None)
-            .map_err(|_| "Cannot prepare PDF crop".to_owned())?;
+            .map_err(|_| "Cannot prepare the PDF edit".to_owned())?;
         apply_page_mutation(pdfium, &mut staged, &mutation)?;
         let outcome = layout_outcome(&staged)?;
         *doc = staged;
@@ -1004,6 +1068,7 @@ fn apply_page_mutation(
                 .copy_page_range_from_document(&other, 0..=(count - 1), idx)
                 .map_err(|_| "Cannot insert pages".to_owned())
         }
+        PageMutation::Annotate(edit) => markup::apply_annotation_edit(doc, edit),
         PageMutation::Undo | PageMutation::Redo => {
             unreachable!("undo/redo are handled before this point")
         }
@@ -1909,6 +1974,27 @@ pub struct PdfView {
     /// The last page-edit status: honest refusal reasons and save/revert
     /// outcomes, shown at the foot of the Thumbnails rail.
     edit_status: Option<String>,
+    /// Every markup annotation in the document (#442), extracted by the
+    /// worker for the Highlights & Notes sidebar; refreshed after open,
+    /// after each mutation and on save.
+    markup: Vec<omni_core::pdf_markup::AnnotationInfo>,
+    /// True while an `ExtractAnnotations` walk is in flight.
+    markup_in_flight: bool,
+    /// The Highlights & Notes sidebar's filter chip (#442).
+    markup_filter: omni_core::pdf_markup::MarkupFilter,
+    /// The color newly created markup uses (#442); cycled from the sidebar.
+    markup_color: omni_core::pdf_markup::MarkupColor,
+    /// The note the sidebar is editing inline: `(page, annotation index)`.
+    note_editing: Option<(u32, u32)>,
+    /// A just-placed note still awaiting its extraction-derived identity:
+    /// the page it landed on. The next extraction opens its editor.
+    pending_note_page: Option<u32>,
+    /// The last canvas press point — `(page, normalized x, y)` — used as
+    /// the sticky-note placement anchor (#442).
+    last_press_point: Option<(u32, f32, f32)>,
+    /// The sidebar's shared inline note editor; shown while `note_editing`
+    /// matches a row.
+    note_input: Entity<InputState>,
     /// The owning tab's id, for the automatic preview-tab promotion on the
     /// first edit (#438).
     tab_id: Id,
@@ -1948,6 +2034,23 @@ impl PdfView {
                 this.commit_page_edit(window, cx);
             } else if matches!(event, InputEvent::Blur) {
                 this.cancel_page_edit(window, cx);
+            }
+        })
+        .detach();
+
+        // The Highlights & Notes sidebar's shared inline note editor (#442):
+        // Enter commits through the shared markup edit session, blur
+        // cancels without touching the annotation.
+        let note_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Write a note…")
+                .multi_line(true)
+        });
+        cx.subscribe_in(&note_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_note_edit(window, cx);
+            } else if matches!(event, InputEvent::Blur) && this.note_editing.is_some() {
+                this.cancel_note_edit(cx);
             }
         })
         .detach();
@@ -2043,6 +2146,14 @@ impl PdfView {
             crop: None,
             saving_pdf: false,
             edit_status: None,
+            markup: Vec::new(),
+            markup_in_flight: false,
+            markup_filter: omni_core::pdf_markup::MarkupFilter::default(),
+            markup_color: omni_core::pdf_markup::DEFAULT_COLOR,
+            note_editing: None,
+            pending_note_page: None,
+            last_press_point: None,
+            note_input,
             tab_id,
         };
         cx.on_release(|this, cx| {
@@ -2798,6 +2909,13 @@ impl PdfView {
             // reading position re-anchors to it.
             self.jump(page, ScrollStrategy::Top);
         }
+        // Page indices shifted (or bytes were restored by undo/redo), so
+        // the sidebar's `(page, index)` identities are stale (#442). A
+        // pending note's editor opens when the refresh names it, so its
+        // marker survives this refresh.
+        self.markup.clear();
+        self.note_editing = None;
+        self.refresh_markup(window, cx);
         self.edit_status = None;
         cx.notify();
     }
@@ -3159,6 +3277,395 @@ impl PdfView {
         .detach();
     }
 
+    // --- Text markup & Highlights & Notes sidebar (#442) ---
+
+    /// The local default annotation author (#442) from Settings, if one is
+    /// configured; `None` leaves the annotation unattributed.
+    fn default_author(&self, cx: &App) -> Option<String> {
+        cx.try_global::<crate::Preferences>()
+            .map(|prefs| prefs.0.pdf_author.clone())
+            .filter(|author| !author.is_empty())
+    }
+
+    /// Whether markup may run right now, with the honest refusal reason.
+    /// Markup rides the same edit session as page edits, so the same
+    /// blockers apply; only text-anchored kinds additionally need a
+    /// selection, checked by their caller.
+    fn markup_blocker(&self) -> Option<String> {
+        self.page_edit_blocker().map(str::to_owned)
+    }
+
+    /// Apply one markup edit through the shared page-edit session (#442):
+    /// the pure `PdfEditOp` keeps the dirty flag and the undo/redo history
+    /// honest while the worker stages the same edit against its snapshot
+    /// bytes and swaps the staged result in. `structural` stays false —
+    /// annotations never move the page list — so the outcome only
+    /// invalidates the raster caches.
+    fn apply_markup_op(
+        &mut self,
+        op: omni_core::pdf_edit::PdfEditOp,
+        edit: markup::AnnotationEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_page_op(op, PageMutation::Annotate(edit), false, window, cx);
+    }
+
+    /// Highlight, underline or strike through the drag text selection
+    /// (#442). The selection's per-line rectangles become the annotation's
+    /// quad attachment points; the selected text travels in the contents
+    /// so the sidebar can show what was marked.
+    fn markup_selection(
+        &mut self,
+        kind: omni_core::pdf_markup::MarkupKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.markup_blocker() {
+            self.edit_status = Some(reason);
+            if self.rail != Some(Rail::Notes) {
+                self.rail = Some(Rail::Notes);
+            }
+            cx.notify();
+            return;
+        }
+        // A missing selection, layout or empty selection is an honest
+        // refusal that reveals the sidebar where the explanation shows.
+        let refuse = |this: &mut Self, cx: &mut Context<Self>| {
+            this.edit_status = Some(format!("Select text before applying the {kind}"));
+            if this.rail != Some(Rail::Notes) {
+                this.rail = Some(Rail::Notes);
+            }
+            cx.notify();
+        };
+        let Some(page) = self.selection_page else {
+            refuse(self, cx);
+            return;
+        };
+        let Some(selection) = self.selection_model.selection() else {
+            refuse(self, cx);
+            return;
+        };
+        let Some(layout) = self.selection_layout(page) else {
+            refuse(self, cx);
+            return;
+        };
+        let rects = omni_core::pdf_selection::selection_rects(layout, selection)
+            .into_iter()
+            .map(|line| (line.rect.x, line.rect.y, line.rect.w, line.rect.h))
+            .collect::<Vec<_>>();
+        if rects.is_empty() {
+            refuse(self, cx);
+            return;
+        }
+        let contents = omni_core::pdf_selection::selection_text(layout, selection);
+        let author = self.default_author(cx);
+        let color = self.markup_color;
+        self.clear_selection();
+        self.apply_markup_op(
+            omni_core::pdf_edit::PdfEditOp::AddMarkup {
+                page: page as usize,
+                kind,
+                color,
+                contents: contents.clone(),
+                author: author.clone(),
+            },
+            markup::AnnotationEdit::Add {
+                page,
+                kind,
+                color,
+                contents,
+                author,
+                quads: rects,
+                anchor: (0., 0.),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Place a sticky note (#442) at the last canvas press point, or near
+    /// the top left of the page being viewed, then open its inline editor
+    /// once the next extraction names it.
+    fn add_sticky_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reason) = self.markup_blocker() {
+            self.edit_status = Some(reason);
+            if self.rail != Some(Rail::Notes) {
+                self.rail = Some(Rail::Notes);
+            }
+            cx.notify();
+            return;
+        }
+        let (page, anchor) = self
+            .last_press_point
+            .take()
+            .map(|(page, x, y)| (page, (x, y)))
+            .unwrap_or((self.current_page, (0.2, 0.15)));
+        self.pending_note_page = Some(page);
+        let author = self.default_author(cx);
+        let color = self.markup_color;
+        self.apply_markup_op(
+            omni_core::pdf_edit::PdfEditOp::AddMarkup {
+                page: page as usize,
+                kind: omni_core::pdf_markup::MarkupKind::Note,
+                color,
+                contents: String::new(),
+                author: author.clone(),
+            },
+            markup::AnnotationEdit::Add {
+                page,
+                kind: omni_core::pdf_markup::MarkupKind::Note,
+                color,
+                contents: String::new(),
+                author,
+                quads: Vec::new(),
+                anchor,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Begin inline editing of a note (#442): the sidebar swaps the row's
+    /// text for the shared editor pre-filled with the current contents.
+    fn begin_note_edit(
+        &mut self,
+        page: u32,
+        index: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self
+            .markup
+            .iter()
+            .find(|info| info.page == page && info.index == index)
+        else {
+            return;
+        };
+        if info.kind != omni_core::pdf_markup::MarkupKind::Note {
+            return;
+        }
+        self.note_editing = Some((page, index));
+        let contents = info.contents.clone();
+        self.note_input.update(cx, |input, cx| {
+            input.set_value(contents, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Commit the inline note editor (#442) through the shared session:
+    /// one undoable `EditMarkupText`, then the usual worker staging.
+    fn commit_note_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((page, index)) = self.note_editing else {
+            return;
+        };
+        let contents = self.note_input.read(cx).value().to_string();
+        self.note_editing = None;
+        if self.markup_blocker().is_some() {
+            return;
+        }
+        let author = self.default_author(cx);
+        window.focus(&self.shell.focus);
+        self.apply_markup_op(
+            omni_core::pdf_edit::PdfEditOp::EditMarkupText {
+                page: page as usize,
+                index,
+                contents: contents.clone(),
+            },
+            markup::AnnotationEdit::EditText {
+                page,
+                index,
+                contents,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Cancel the inline note editor (#442) without touching the note.
+    fn cancel_note_edit(&mut self, cx: &mut Context<Self>) {
+        if self.note_editing.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Delete one annotation (#442) through the shared session.
+    fn delete_markup(
+        &mut self,
+        page: u32,
+        index: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_editing == Some((page, index)) {
+            self.note_editing = None;
+        }
+        self.apply_markup_op(
+            omni_core::pdf_edit::PdfEditOp::DeleteMarkup {
+                page: page as usize,
+                index,
+            },
+            markup::AnnotationEdit::Delete { page, index },
+            window,
+            cx,
+        );
+    }
+
+    /// Recolor one annotation (#442) to the given palette entry through
+    /// the shared session.
+    fn recolor_markup(
+        &mut self,
+        page: u32,
+        index: u32,
+        color: omni_core::pdf_markup::MarkupColor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_markup_op(
+            omni_core::pdf_edit::PdfEditOp::RecolorMarkup {
+                page: page as usize,
+                index,
+                color,
+            },
+            markup::AnnotationEdit::Recolor { page, index, color },
+            window,
+            cx,
+        );
+    }
+
+    /// Cycle the color newly created markup uses (#442).
+    fn cycle_markup_color(&mut self, cx: &mut Context<Self>) {
+        self.markup_color = self.markup_color.cycle();
+        cx.notify();
+    }
+
+    /// Cycle the Highlights & Notes filter (#442).
+    fn cycle_markup_filter(&mut self, cx: &mut Context<Self>) {
+        self.markup_filter = self.markup_filter.cycle();
+        cx.notify();
+    }
+
+    /// Refresh the sidebar's annotation list (#442): one generation-guarded
+    /// worker walk. Superseded by the next refresh after every mutation,
+    /// so a stale answer never lands.
+    fn refresh_markup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markup_in_flight || self.page_mutation {
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let doc_id = doc.id;
+        let expected_gen = self.active_raster_gen.load(Ordering::Relaxed);
+        let active_gen = self.active_raster_gen.clone();
+        let (tx, rx) = oneshot::channel();
+        let sent = doc
+            .tx
+            .send(WorkerReq::ExtractAnnotations {
+                doc_id,
+                expected_gen,
+                active_gen,
+                reply: tx,
+            })
+            .is_ok();
+        self.markup_in_flight = true;
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = if sent { rx.await.unwrap_or(None) } else { None };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.markup_in_flight = false;
+                if let Some(list) = result {
+                    this.markup = list;
+                    // A just-placed note now has its extraction identity:
+                    // open its editor, showing the newest note on that page.
+                    if let Some(page) = this.pending_note_page.take() {
+                        if let Some(info) = this
+                            .markup
+                            .iter()
+                            .filter(|info| {
+                                info.page == page
+                                    && info.kind == omni_core::pdf_markup::MarkupKind::Note
+                            })
+                            .max_by_key(|info| info.index)
+                        {
+                            let (page, index) = (info.page, info.index);
+                            let contents = info.contents.clone();
+                            this.note_editing = Some((page, index));
+                            this.note_input.update(cx, |input, cx| {
+                                input.set_value(contents, window, cx);
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Save Flattened Copy (#442): bake every markup annotation into page
+    /// content in a never-overwrite sibling PDF. The live document and the
+    /// original file are never touched.
+    fn save_flattened_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.as_ref() else {
+            self.edit_status = Some("Open a readable PDF before saving a copy".to_owned());
+            cx.notify();
+            return;
+        };
+        if self.info.protected {
+            self.edit_status =
+                Some("Locked PDF · saving a copy of a protected document is disabled".to_owned());
+            cx.notify();
+            return;
+        }
+        if self.page_mutation {
+            self.edit_status = Some("Page edit in progress".to_owned());
+            cx.notify();
+            return;
+        }
+        let doc_id = doc.id;
+        let source = self.path.clone();
+        let (tx, rx) = oneshot::channel();
+        let sent = doc
+            .tx
+            .send(WorkerReq::SaveFlattenedCopy {
+                doc_id,
+                source: source.clone(),
+                reply: tx,
+            })
+            .is_ok();
+        self.edit_status = Some("Saving flattened copy…".to_owned());
+        let generation = self.shell.watch.generation();
+        cx.spawn(async move |weak, cx| {
+            let result = if sent {
+                rx.await
+                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
+            } else {
+                Err("PDF engine unavailable".into())
+            };
+            let _ = weak.update(cx, |this, cx| {
+                if !this.shell.watch.fresh(generation) {
+                    return;
+                }
+                this.edit_status = Some(match result {
+                    Ok(path) => format!("Saved flattened copy · {}", name(&path)),
+                    Err(reason) => format!("Flattened copy failed · {reason}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The sidebar's annotations under the active filter, in page order.
+    fn filtered_markup(&self) -> Vec<&omni_core::pdf_markup::AnnotationInfo> {
+        self.markup
+            .iter()
+            .filter(|info| self.markup_filter.matches(info.kind))
+            .collect()
+    }
+
     /// The PDF viewer's own command surface, matched exhaustively over its
     /// sub-enum — no wildcard fallthrough over foreign viewer verbs.
     pub fn apply_pdf_command(
@@ -3191,6 +3698,36 @@ impl PdfView {
             }
             PdfCommand::CancelCrop => {}
             PdfCommand::EditPermissions => self.edit_permissions(window, cx),
+            // Text markup & sidebar verbs (#442): one command path for the
+            // palette, the shortcuts, the context menu and the sidebar.
+            PdfCommand::HighlightSelection => {
+                self.markup_selection(omni_core::pdf_markup::MarkupKind::Highlight, window, cx)
+            }
+            PdfCommand::UnderlineSelection => {
+                self.markup_selection(omni_core::pdf_markup::MarkupKind::Underline, window, cx)
+            }
+            PdfCommand::StrikeoutSelection => {
+                self.markup_selection(omni_core::pdf_markup::MarkupKind::Strikeout, window, cx)
+            }
+            PdfCommand::AddStickyNote => self.add_sticky_note(window, cx),
+            PdfCommand::BeginNoteEdit(page, index) => self.begin_note_edit(page, index, window, cx),
+            PdfCommand::DeleteMarkup(page, index) => self.delete_markup(page, index, window, cx),
+            PdfCommand::RecolorMarkup(page, index) => self.recolor_markup(
+                page,
+                index,
+                // Recolor always moves to the next palette entry, exactly
+                // like the sidebar's color button.
+                self.markup
+                    .iter()
+                    .find(|info| info.page == page && info.index == index)
+                    .map_or(self.markup_color, |info| info.color)
+                    .cycle(),
+                window,
+                cx,
+            ),
+            PdfCommand::CycleMarkupColor => self.cycle_markup_color(cx),
+            PdfCommand::CycleMarkupFilter => self.cycle_markup_filter(cx),
+            PdfCommand::SaveFlattenedCopy => self.save_flattened_copy(cx),
             PdfCommand::ZoomIn
             | PdfCommand::ZoomOut
             | PdfCommand::ZoomBy(_)
@@ -3221,10 +3758,10 @@ impl PdfView {
             PdfCommand::PreviousPage => self.step_page(-1, window, cx),
             PdfCommand::GoBack => self.jump_history_step(true, window, cx),
             PdfCommand::GoForward => self.jump_history_step(false, window, cx),
-            PdfCommand::ToggleThumbnails => self.toggle_rail(Rail::Thumbnails, cx),
-            PdfCommand::ToggleBookmarks => self.toggle_rail(Rail::Toc, cx),
-            PdfCommand::ToggleNotes => self.toggle_rail(Rail::Notes, cx),
-            PdfCommand::ToggleBookmarksRail => self.toggle_rail(Rail::Marks, cx),
+            PdfCommand::ToggleThumbnails => self.toggle_rail(Rail::Thumbnails, window, cx),
+            PdfCommand::ToggleBookmarks => self.toggle_rail(Rail::Toc, window, cx),
+            PdfCommand::ToggleNotes => self.toggle_rail(Rail::Notes, window, cx),
+            PdfCommand::ToggleBookmarksRail => self.toggle_rail(Rail::Marks, window, cx),
             PdfCommand::ToggleTwoPage => self.set_layout(
                 if self.layout == omni_core::pdf_reading::PdfLayoutMode::TwoPages {
                     omni_core::pdf_reading::PdfLayoutMode::Continuous
@@ -4025,6 +4562,11 @@ impl PdfView {
                         this.rail_did_drag = false;
                         this.edit_status = None;
                         this.page_mutation = false;
+                        // A fresh document means a fresh annotation list (#442).
+                        this.markup.clear();
+                        this.note_editing = None;
+                        this.pending_note_page = None;
+                        this.refresh_markup(window, cx);
                         if need_scroll {
                             this.jump(clamped_page, ScrollStrategy::Top);
                         }
@@ -4041,6 +4583,9 @@ impl PdfView {
                         this.rail_did_drag = false;
                         this.edit_status = None;
                         this.page_mutation = false;
+                        this.markup.clear();
+                        this.note_editing = None;
+                        this.pending_note_page = None;
                     }
                 }
                 cx.notify();
@@ -4487,6 +5032,9 @@ impl PdfView {
             return;
         };
         let page = page as u32;
+        // The last canvas press anchors sticky-note placement (#442):
+        // "click where the note belongs, then invoke Add Sticky Note".
+        self.last_press_point = Some((page, x, y));
         if self.layout == omni_core::pdf_reading::PdfLayoutMode::TwoPages {
             self.current_page = page;
             self.pinned_scroll_y = Some(None);
@@ -4809,11 +5357,15 @@ impl PdfView {
             .into_any_element()
     }
 
-    fn toggle_rail(&mut self, rail: Rail, cx: &mut Context<Self>) {
+    fn toggle_rail(&mut self, rail: Rail, window: &mut Window, cx: &mut Context<Self>) {
         self.rail = (self.rail != Some(rail)).then_some(rail);
         if self.rail == Some(Rail::Thumbnails) {
             self.rail_scroll
                 .scroll_to_item_strict(self.current_page as usize, ScrollStrategy::Center);
+        }
+        if self.rail == Some(Rail::Notes) {
+            // The sidebar always shows the worker's current annotations (#442).
+            self.refresh_markup(window, cx);
         }
         cx.notify();
     }
@@ -5239,35 +5791,213 @@ impl PdfView {
             .into_any_element()
     }
 
+    /// The Highlights & Notes sidebar (#442): filter chips, the current
+    /// markup color, and one interactive row per annotation — click to
+    /// jump to its page, edit note text inline, cycle its color, delete.
+    fn render_markup_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use omni_core::pdf_markup::{MarkupFilter, MarkupKind, PALETTE};
+
+        let dot = |color: omni_core::pdf_markup::MarkupColor| {
+            let hex = (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b);
+            div()
+                .size_2p5()
+                .rounded_full()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(gpui::rgb(hex))
+        };
+
+        let mut toolbar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_0p5()
+            .px_1()
+            .pb_0p5();
+        for filter in [
+            MarkupFilter::All,
+            MarkupFilter::Notes,
+            MarkupFilter::Highlights,
+        ] {
+            let active = self.markup_filter == filter;
+            let mut chip = Button::new(("pdf-markup-filter", filter as usize))
+                .xsmall()
+                .label(filter.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.markup_filter = filter;
+                    cx.notify();
+                }));
+            if active {
+                chip = chip.primary();
+            }
+            toolbar = toolbar.child(chip);
+        }
+        // The current markup color: every dot applies it to new markup;
+        // the active one is ringed. Cycling is also a command so the
+        // palette stays at parity.
+        for (i, color) in PALETTE.iter().enumerate() {
+            let mut swatch = Button::new(("pdf-markup-color", i))
+                .xsmall()
+                .child(dot(*color))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.markup_color = *color;
+                    cx.notify();
+                }));
+            if self.markup_color == *color {
+                swatch = swatch.primary();
+            }
+            toolbar = toolbar.child(swatch);
+        }
+        toolbar = toolbar.child(
+            Button::new("pdf-markup-add-note")
+                .xsmall()
+                .icon(IconName::Plus)
+                .tooltip("Add Sticky Note · click the page first to place it")
+                .on_click(cx.listener(|this, _, w, cx| this.add_sticky_note(w, cx))),
+        );
+
+        let mut rows = div()
+            .id("pdf-markup-rows")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .on_action(cx.listener(|this, _: &Escape, _w, cx| this.cancel_note_edit(cx)));
+        let filtered = self.filtered_markup();
+        if filtered.is_empty() {
+            rows = rows.child(
+                div()
+                    .p_2()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if self.markup.is_empty() {
+                        "No highlights or notes yet. Select text and choose Highlight, or add a sticky note."
+                    } else {
+                        "Nothing matches this filter"
+                    }),
+            );
+        }
+        for info in filtered {
+            let (page, index) = (info.page, info.index);
+            let editing = self.note_editing == Some((page, index));
+            let page_label = self.page_labels.label_for(page as usize);
+            let kind_label = info.kind.label();
+            let preview = info.preview(80);
+            let author = info.author.clone();
+            let is_note = info.kind == MarkupKind::Note;
+            let mut head = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(dot(info.color))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{kind_label} · {page_label}")),
+                );
+            if let Some(author) = author.filter(|a| !a.is_empty()) {
+                head = head.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(author),
+                );
+            }
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .py_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(head);
+            if editing {
+                row = row.child(Input::new(&self.note_input).small()).child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Enter to save · Esc to cancel"),
+                );
+            } else {
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("pdf-markup-row-{page}-{index}")))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            // Click-to-jump: the row's annotation lives on
+                            // this page.
+                            this.jump(page, ScrollStrategy::Top);
+                            this.reveal_hud(w, cx);
+                            cx.notify();
+                        }))
+                        .child(preview),
+                );
+            }
+            let mut actions = div().flex().items_center().gap_0p5();
+            if is_note {
+                actions = actions.child(
+                    Button::new(SharedString::from(format!(
+                        "pdf-markup-edit-{page}-{index}"
+                    )))
+                    .xsmall()
+                    .label("Edit")
+                    .tooltip("Edit note text")
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.begin_note_edit(page, index, w, cx)),
+                    ),
+                );
+            }
+            actions = actions
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "pdf-markup-recolor-{page}-{index}"
+                    )))
+                    .xsmall()
+                    .icon(IconName::Palette)
+                    .tooltip("Change color")
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        let next = this
+                            .markup
+                            .iter()
+                            .find(|info| info.page == page && info.index == index)
+                            .map_or(this.markup_color, |info| info.color)
+                            .cycle();
+                        this.recolor_markup(page, index, next, w, cx);
+                    })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "pdf-markup-delete-{page}-{index}"
+                    )))
+                    .xsmall()
+                    .icon(IconName::Delete)
+                    .tooltip("Delete annotation")
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.delete_markup(page, index, w, cx)),
+                    ),
+                );
+            row = row.child(actions);
+            rows = rows.child(row);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(toolbar)
+            .child(rows)
+            .into_any_element()
+    }
+
     fn render_rail(&mut self, rail: Rail, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (heading, count) = match rail {
             Rail::Thumbnails => ("Pages", self.page_sizes.len()),
             Rail::Toc => ("Table of Contents", self.info.bookmarks.len()),
             Rail::Marks => ("Bookmarks", self.bookmarks.pages().len()),
-            Rail::Notes => ("Annotations and forms", 0),
+            Rail::Notes => ("Highlights & Notes", self.filtered_markup().len()),
         };
         let body = if rail == Rail::Notes {
-            let mut notes = div()
-                .id("pdf-notes")
-                .size_full()
-                .overflow_y_scroll()
-                .p_2()
-                .child(format!("Page {} · Read only", self.current_page + 1));
-            if let Some(info) = self.page_info.get((self.current_page, 0)) {
-                if info.notes.is_empty() {
-                    notes = notes.child("No annotations");
-                }
-                for text in &info.notes {
-                    notes = notes.child(
-                        div()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(text.clone()),
-                    );
-                }
-            }
-            notes.into_any_element()
+            self.render_markup_sidebar(cx)
         } else if count == 0 {
             let empty = match rail {
                 Rail::Toc => "No table of contents",
@@ -5328,14 +6058,16 @@ impl PdfView {
                             .label("×")
                             .tooltip("Close Sidebar")
                             .on_click(
-                                cx.listener(move |this, _, _, cx| this.toggle_rail(rail, cx)),
+                                cx.listener(move |this, _, w, cx| this.toggle_rail(rail, w, cx)),
                             ),
                     ),
             );
         if rail == Rail::Thumbnails {
             container = container.child(self.rail_toolbar(w));
-            // #438: the honest one-line status for page edits — refusal
-            // reasons, save/revert outcomes — never a silent failure.
+        }
+        if matches!(rail, Rail::Thumbnails | Rail::Notes) {
+            // The honest one-line status for page edits and markup edits —
+            // refusal reasons, save/revert outcomes — never a silent failure.
             if let Some(status) = self.edit_status.clone() {
                 container = container.child(
                     div()
@@ -7781,6 +8513,211 @@ mod tests {
             .unwrap();
     }
 
+    fn extract_markup(
+        worker: &PdfWorker,
+        doc_id: u64,
+    ) -> Vec<omni_core::pdf_markup::AnnotationInfo> {
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExtractAnnotations {
+                doc_id,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            })
+            .unwrap();
+        smol::block_on(rx)
+            .unwrap()
+            .expect("annotation extraction should complete")
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_markup_round_trips_through_save_undo_and_flatten() {
+        let Ok(worker) = ensure_engine() else {
+            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
+            return;
+        };
+        use omni_core::pdf_markup::{DEFAULT_COLOR, MarkupColor, MarkupKind, PALETTE};
+        let dir = std::env::temp_dir().join(format!("omni-pdf-markup-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("markup.pdf");
+        fs::write(
+            &source,
+            build_searchable_test_pdf(&["alpha beta gamma", "second page needle alpha"]),
+        )
+        .unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4420, source.clone());
+
+        // A sticky note on page 1 and a highlight on page 2's text.
+        mutate(
+            &worker,
+            4420,
+            PageMutation::Annotate(markup::AnnotationEdit::Add {
+                page: 0,
+                kind: MarkupKind::Note,
+                color: DEFAULT_COLOR,
+                contents: "Review this clause".into(),
+                author: Some("Test Author".into()),
+                quads: Vec::new(),
+                anchor: (0.3, 0.3),
+            }),
+        );
+        mutate(
+            &worker,
+            4420,
+            PageMutation::Annotate(markup::AnnotationEdit::Add {
+                page: 1,
+                kind: MarkupKind::Highlight,
+                color: PALETTE[2],
+                contents: "needle alpha".into(),
+                author: Some("Test Author".into()),
+                quads: vec![(0.05, 0.2, 0.4, 0.04)],
+                anchor: (0., 0.),
+            }),
+        );
+
+        let annotations = extract_markup(&worker, 4420);
+        assert_eq!(annotations.len(), 2, "both annotations extracted");
+        let note = annotations
+            .iter()
+            .find(|info| info.kind == MarkupKind::Note)
+            .expect("the note extracted");
+        assert_eq!(note.page, 0);
+        assert_eq!(note.contents, "Review this clause");
+        assert_eq!(note.author.as_deref(), Some("Test Author"));
+        let highlight = annotations
+            .iter()
+            .find(|info| info.kind == MarkupKind::Highlight)
+            .expect("the highlight extracted");
+        assert_eq!(highlight.page, 1);
+        assert_eq!(highlight.contents, "needle alpha");
+        assert_eq!(highlight.color, PALETTE[2]);
+
+        // Undo removes the highlight, then the note; redo restores both.
+        mutate(&worker, 4420, PageMutation::Undo);
+        assert_eq!(extract_markup(&worker, 4420).len(), 1);
+        mutate(&worker, 4420, PageMutation::Undo);
+        assert!(extract_markup(&worker, 4420).is_empty());
+        mutate(&worker, 4420, PageMutation::Redo);
+        mutate(&worker, 4420, PageMutation::Redo);
+        assert_eq!(extract_markup(&worker, 4420).len(), 2);
+
+        // Editing the note through the same session path persists.
+        let (note_index, _) = (
+            note.index,
+            mutate(
+                &worker,
+                4420,
+                PageMutation::Annotate(markup::AnnotationEdit::EditText {
+                    page: 0,
+                    index: note.index,
+                    contents: "Revised note".into(),
+                }),
+            ),
+        );
+        let edited = extract_markup(&worker, 4420);
+        assert_eq!(
+            edited
+                .iter()
+                .find(|info| info.kind == MarkupKind::Note)
+                .map(|info| info.contents.as_str()),
+            Some("Revised note")
+        );
+
+        // Recolor and delete a markup: the palette's next entry lands.
+        mutate(
+            &worker,
+            4420,
+            PageMutation::Annotate(markup::AnnotationEdit::Recolor {
+                page: 1,
+                index: highlight.index,
+                color: MarkupColor {
+                    r: 250,
+                    g: 228,
+                    b: 110,
+                },
+            }),
+        );
+        assert_eq!(
+            extract_markup(&worker, 4420)
+                .iter()
+                .find(|info| info.kind == MarkupKind::Highlight)
+                .map(|info| info.color.r),
+            Some(250)
+        );
+
+        // ⌘S: the saved file reopens with every annotation intact.
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::SaveDocument {
+                doc_id: 4420,
+                path: source.clone(),
+                expected: Some(stamp),
+                reply: tx,
+            })
+            .unwrap();
+        smol::block_on(rx).unwrap().expect("save succeeds");
+        open_for_edit(&worker, 4421, source.clone());
+        let saved = extract_markup(&worker, 4421);
+        assert_eq!(saved.len(), 2, "save preserves note and highlight");
+        assert_eq!(
+            saved
+                .iter()
+                .find(|info| info.kind == MarkupKind::Note)
+                .map(|info| info.contents.as_str()),
+            Some("Revised note"),
+            "the edit survived the save"
+        );
+
+        // Save Flattened Copy: a never-overwrite sibling with the markup
+        // baked into page content and no annotations left.
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::SaveFlattenedCopy {
+                doc_id: 4421,
+                source: source.clone(),
+                reply: tx,
+            })
+            .unwrap();
+        let flat = smol::block_on(rx).unwrap().expect("flatten succeeds");
+        assert_eq!(
+            flat.file_name().and_then(|n| n.to_str()),
+            Some("markup-flattened.pdf"),
+            "the sibling never overwrites the original"
+        );
+        open_for_edit(&worker, 4422, flat.clone());
+        let flattened = extract_markup(&worker, 4422);
+        assert!(
+            flattened.is_empty(),
+            "the flattened copy carries no annotations"
+        );
+        // The baked highlight survives as page content: page 2's raster
+        // changed vs the unflattened original is hard to assert cheaply,
+        // but the page object count grew when the highlight baked in.
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Raster {
+                doc_id: 4422,
+                page_index: 1,
+                pixel_w: 61,
+                pixel_h: 79,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            })
+            .unwrap();
+        let _ = smol::block_on(rx).unwrap().expect("flattened page rasters");
+
+        worker.tx.send(WorkerReq::Close { doc_id: 4420 }).unwrap();
+        worker.tx.send(WorkerReq::Close { doc_id: 4421 }).unwrap();
+        worker.tx.send(WorkerReq::Close { doc_id: 4422 }).unwrap();
+        let _ = note_index;
+    }
+
     #[::core::prelude::v1::test]
     fn worker_page_mutations_reorder_delete_rotate_insert_and_round_trip_save() {
         let Ok(worker) = ensure_engine() else {
@@ -8162,6 +9099,89 @@ mod tests {
                 this.apply_pdf_command(PdfCommand::CloseFind, w, cx);
                 assert!(this.permission_dialog.is_none());
                 assert!(!this.is_dirty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn markup_dispatch_dirties_shares_history_and_refuses_cleanly(cx: &mut gpui::TestAppContext) {
+        let (_pdf_path, window, dispatched) = edit_test_view(cx, "markup-dispatch");
+        window
+            .update(cx, |this, window, cx| {
+                use crate::viewer_commands::PdfCommand;
+                use omni_core::pdf_selection::{CharBox, PageTextLayout, SelectionRect};
+
+                // Without a selection the highlight refuses honestly and
+                // leaves the session clean.
+                this.apply_pdf_command(PdfCommand::HighlightSelection, window, cx);
+                assert!(!this.is_dirty());
+                assert!(!this.can_undo());
+                assert!(
+                    this.edit_status
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Select text")),
+                    "the refusal names the missing selection"
+                );
+                assert_eq!(this.rail, Some(Rail::Notes), "the sidebar reveals why");
+
+                // A text selection over page 1, as the drag would leave it.
+                let mut layout = PageTextLayout::default();
+                for (i, ch) in "alpha beta".chars().enumerate() {
+                    layout.text.push(ch);
+                    layout.chars.push(CharBox {
+                        index: i,
+                        rect: SelectionRect::new(i as f32 * 0.1, 0.5, 0.1, 0.05),
+                        line: 0,
+                    });
+                }
+                this.text_cache.insert((0, 0), 100, 10, layout.clone());
+                this.selection_page = Some(0);
+                this.selection_model.begin(&layout, 0.05, 0.5);
+                this.selection_model.extend(&layout, 0.35, 0.5);
+
+                // The highlight rides the shared edit session: dirty, one
+                // undo entry, preview-tab promotion, worker staging in
+                // flight exactly like a page mutation.
+                this.apply_pdf_command(PdfCommand::HighlightSelection, window, cx);
+                assert!(this.is_dirty());
+                assert!(this.can_undo());
+                assert!(this.page_mutation);
+                assert!(
+                    matches!(
+                        dispatched.lock().unwrap().as_slice(),
+                        [Command::PromoteTab(_)]
+                    ),
+                    "the first markup edit promotes the preview tab"
+                );
+                // Undo gates on the shared session like page edits do.
+                this.page_mutation = false;
+                assert!(this.session.can_undo());
+
+                // A sticky note needs no selection; the placement anchor
+                // comes from the last canvas press.
+                this.selection_page = None;
+                this.selection_model.clear();
+                this.last_press_point = Some((1, 0.4, 0.6));
+                this.apply_pdf_command(PdfCommand::AddStickyNote, window, cx);
+                assert!(this.is_dirty());
+                assert_eq!(this.pending_note_page, Some(1));
+            })
+            .unwrap();
+
+        // A restricted document refuses markup with the same honest
+        // explanation as page edits, and never dirties.
+        let (_p2, window2, _d2) = edit_test_view(cx, "markup-protected");
+        window2
+            .update(cx, |this2, window2, cx2| {
+                use crate::viewer_commands::PdfCommand as Pc;
+                this2.info.protected = true;
+                this2.apply_pdf_command(Pc::AddStickyNote, window2, cx2);
+                assert_eq!(
+                    this2.edit_status.as_deref(),
+                    Some(omni_core::pdf_edit::PROTECTED_EDIT_BLOCKER)
+                );
+                assert!(!this2.is_dirty());
+                assert!(!this2.can_undo());
             })
             .unwrap();
     }

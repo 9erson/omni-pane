@@ -1031,6 +1031,42 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         pdf(PdfCommand::SaveCopy),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
+    // Text markup & the Highlights & Notes sidebar (#442).
+    spec(
+        "Highlight Selection",
+        pdf(PdfCommand::HighlightSelection),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Underline Selection",
+        pdf(PdfCommand::UnderlineSelection),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Strikethrough Selection",
+        pdf(PdfCommand::StrikeoutSelection),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Add Sticky Note",
+        pdf(PdfCommand::AddStickyNote),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Cycle Markup Color",
+        pdf(PdfCommand::CycleMarkupColor),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Cycle Highlights & Notes Filter",
+        pdf(PdfCommand::CycleMarkupFilter),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Save Flattened PDF Copy",
+        pdf(PdfCommand::SaveFlattenedCopy),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
     spec(
         "Copy Selection",
         sheet(SheetCommand::CopySelection),

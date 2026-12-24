@@ -382,6 +382,8 @@ pub(super) enum Overlay {
     Settings {
         search: Entity<InputState>,
         bindings: Vec<Entity<InputState>>,
+        /// The PDF default annotation author (#442), saved live on change.
+        pdf_author: Entity<InputState>,
     },
     /// Keyboard Shortcuts cheatsheet with its focused filter field. The sheet
     /// itself is rebuilt each render from the registry + Settings overrides.
@@ -1959,7 +1961,27 @@ impl Workspace {
                         })
                         .collect();
                     search.update(cx, |field, cx| field.focus(w, cx));
-                    Overlay::Settings { search, bindings }
+                    // The PDF default annotation author (#442): edits land
+                    // in Preferences live, so a markup created right after
+                    // carries the new name.
+                    let pdf_author = cx.new(|cx| {
+                        let mut input = InputState::new(w, cx);
+                        input.set_value(cx.global::<Preferences>().0.pdf_author.clone(), w, cx);
+                        input
+                    });
+                    cx.subscribe_in(&pdf_author, w, |this, field, event, _w, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let mut settings = cx.global::<Preferences>().0.clone();
+                            settings.pdf_author = field.read(cx).value().to_string();
+                            this.update_preferences(settings, cx);
+                        }
+                    })
+                    .detach();
+                    Overlay::Settings {
+                        search,
+                        bindings,
+                        pdf_author,
+                    }
                 } else {
                     let filter =
                         cx.new(|cx| InputState::new(w, cx).placeholder("Filter shortcuts"));

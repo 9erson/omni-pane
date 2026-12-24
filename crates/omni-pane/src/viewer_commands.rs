@@ -316,6 +316,32 @@ pub(crate) enum PdfCommand {
     /// sibling copy; the original file and the session's dirty state stay
     /// untouched.
     SaveCopy,
+    /// Highlight the drag text selection (#442) in the chosen color,
+    /// recording an undoable edit in the shared PDF edit session.
+    HighlightSelection,
+    /// Underline the drag text selection (#442).
+    UnderlineSelection,
+    /// Strikethrough the drag text selection (#442).
+    StrikeoutSelection,
+    /// Place a sticky note (#442) at the last canvas press point (or near
+    /// the top left of the current page), then open its inline editor.
+    AddStickyNote,
+    /// Begin inline editing of the note at `(page, annotation index)`
+    /// (#442) in the Highlights & Notes sidebar.
+    BeginNoteEdit(u32, u32),
+    /// Delete the annotation at `(page, annotation index)` (#442).
+    DeleteMarkup(u32, u32),
+    /// Move the annotation at `(page, annotation index)` (#442) to the
+    /// next color in the local palette.
+    RecolorMarkup(u32, u32),
+    /// Cycle the color newly created markup uses (#442).
+    CycleMarkupColor,
+    /// Cycle the Highlights & Notes sidebar filter (#442):
+    /// All → Notes → Highlights → All.
+    CycleMarkupFilter,
+    /// Serialize a flattened delivery copy (#442) — markup baked into page
+    /// content — into a never-overwrite sibling PDF.
+    SaveFlattenedCopy,
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.

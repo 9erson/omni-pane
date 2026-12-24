@@ -47,6 +47,9 @@ pub struct Settings {
     /// all windows. Defaults off; legacy files omitting the key parse as off.
     pub show_hidden_files: bool,
     pub model3d: ModelDefaults,
+    /// The default annotation author (#442), applied to newly created PDF
+    /// highlights and sticky notes. Empty means unattributed.
+    pub pdf_author: String,
     pub shortcuts: BTreeMap<String, String>,
 }
 
@@ -88,6 +91,7 @@ impl Default for Settings {
             log_to_stderr: false,
             show_hidden_files: false,
             model3d: ModelDefaults::default(),
+            pdf_author: String::new(),
             shortcuts: BTreeMap::new(),
         }
     }
@@ -138,6 +142,17 @@ mod tests {
     #[test]
     fn empty_settings_default_to_hidden_files_off() {
         assert!(!Settings::parse("").expect("empty parses").show_hidden_files);
+    }
+
+    #[test]
+    fn legacy_settings_default_to_an_empty_pdf_author() {
+        let settings = Settings::parse("font_size = 13\n").expect("legacy file parses");
+        assert_eq!(settings.pdf_author, "");
+        let mut settings = Settings::default();
+        settings.pdf_author = "Gerson Nazareth".into();
+        let written = toml::to_string_pretty(&settings).expect("serialize");
+        let parsed = Settings::parse(&written).expect("re-parse");
+        assert_eq!(parsed.pdf_author, "Gerson Nazareth");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use gpui::{App, Context, FontWeight, KeyDownEvent, Window, div, prelude::*, px, relative, rgb};
 use gpui_component::input::Input;
-use gpui_component::{ActiveTheme, Theme, ThemeConfig, ThemeMode, tooltip::Tooltip};
+use gpui_component::{ActiveTheme, Sizable, Theme, ThemeConfig, ThemeMode, tooltip::Tooltip};
 use omni_core::observability::LogLevel;
 use omni_core::{Appearance, DarkTheme, LightTheme, Settings};
 use std::rc::Rc;
@@ -643,6 +643,10 @@ use crate::Workspace;
 /// with the tests so the rendered wiring stays pinned without a UI pass.
 pub(crate) const SETTINGS_HIDDEN_FILES_ROW_ID: &str = "settings-hidden-files";
 
+/// The Settings PDF-annotation-author row's element id (#442), shared with
+/// the tests the same way.
+pub(crate) const SETTINGS_PDF_AUTHOR_ROW_ID: &str = "settings-pdf-author";
+
 pub(crate) fn hidden_files_row_label(show_hidden_files: bool) -> String {
     format!(
         "Show hidden files: {}",
@@ -656,7 +660,12 @@ pub(crate) fn render_overlay_settings(
     _w: &gpui::Window,
     cx: &mut gpui::Context<Workspace>,
 ) -> gpui::AnyElement {
-    let crate::commands::Overlay::Settings { search, bindings } = overlay else {
+    let crate::commands::Overlay::Settings {
+        search,
+        bindings,
+        pdf_author,
+    } = overlay
+    else {
         return div().into_any_element();
     };
     let settings = this.settings();
@@ -772,6 +781,24 @@ pub(crate) fn render_overlay_settings(
                         settings.model3d.double_sided = !settings.model3d.double_sided;
                         this.update_preferences(settings, cx);
                     })),
+            )
+        })
+        // The default annotation author (#442): applied to newly created
+        // PDF highlights and sticky notes; empty means unattributed.
+        .when("author".contains(&query), |el| {
+            el.child(
+                div()
+                    .id(SETTINGS_PDF_AUTHOR_ROW_ID)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child("PDF annotation author")
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(pdf_author).small()),
+                    ),
             )
         })
         .when("font size".contains(&query), |el| {
