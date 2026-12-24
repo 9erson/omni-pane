@@ -97,7 +97,21 @@ mod reading;
 mod save_flow;
 mod settings_panel;
 #[cfg(test)]
+mod sheet_batch_paste_test;
+#[cfg(test)]
 mod sheet_cell_edit_test;
+#[cfg(test)]
+mod sheet_column_resize_test;
+#[cfg(test)]
+mod sheet_filter_chips_test;
+#[cfg(test)]
+mod sheet_find_test;
+#[cfg(test)]
+mod sheet_go_to_test;
+#[cfg(test)]
+mod sheet_sort_click_test;
+#[cfg(test)]
+mod sheet_structure_test;
 mod shortcuts_sheet;
 #[cfg(test)]
 mod sidebar_keyboard_test;
