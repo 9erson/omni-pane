@@ -57,6 +57,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+pub(crate) mod adjust;
 mod crop;
 mod orientation;
 mod resize;
@@ -1036,6 +1037,9 @@ pub struct ImageView {
     native_info: Option<NativeImageInfo>,
     raster_alpha: bool,
     resize_dialog: Option<resize::ResizeDialog>,
+    /// The Adjust Color panel (#450): draft sliders, live histogram and the
+    /// non-destructive preview. `None` while closed.
+    adjust: Option<adjust::AdjustPanel>,
     crop: Option<crop::Crop>,
     /// The canvas selection session (#449): armed tool, committed
     /// selection, drag. Transient state, never part of the edit history.
@@ -1119,6 +1123,7 @@ impl ImageView {
             native_info: None,
             raster_alpha: false,
             resize_dialog: None,
+            adjust: None,
             crop: None,
             selection: selection::SelectionSession::default(),
             selection_clipboard: None,
@@ -1193,6 +1198,13 @@ impl ImageView {
             ImageViewCommand::PlayAnimation => self.is_animated() && !self.transport.playing,
             ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
             ImageViewCommand::OpenResize => self.can_resize(),
+            ImageViewCommand::OpenAdjustColor => self.can_adjust(),
+            // The panel verbs exist only while the panel is open (#450).
+            // The commit itself is ungated: it dispatches after Apply closed
+            // the panel, and its neutral draft is a session no-op anyway.
+            ImageViewCommand::AutoLevels | ImageViewCommand::ResetAdjustColor => {
+                self.adjust.is_some()
+            }
             ImageViewCommand::Crop => self.can_crop(),
             ImageViewCommand::CycleCropAspect => self.crop.is_some(),
             // Selection tools (#449): arming needs a full-resolution,
@@ -1846,6 +1858,21 @@ impl ImageView {
             ImageViewCommand::OpenResize => {
                 self.stop_slideshow(cx);
                 self.open_resize_dialog(window, cx)
+            }
+            // Adjust Color (#450): the panel previews live over the current
+            // pixels; Apply records one undoable step through the same seam
+            // as the crop and size commits above.
+            ImageViewCommand::OpenAdjustColor => {
+                self.stop_slideshow(cx);
+                self.open_adjust_panel(window, cx)
+            }
+            ImageViewCommand::AutoLevels => self.adjust_auto_levels(window, cx),
+            ImageViewCommand::ResetAdjustColor => self.adjust_reset(window, cx),
+            ImageViewCommand::CommitAdjustColor(adjustments) => {
+                // Any commit closes the panel: the preview becomes the
+                // recorded edit, so keeping it open would double-apply.
+                self.close_adjust_panel(window, cx);
+                self.apply_edit(ImageEditOp::AdjustColor(adjustments), window, cx)
             }
             ImageViewCommand::Crop => {
                 self.stop_slideshow(cx);
@@ -2738,6 +2765,10 @@ impl ImageView {
             window.focus(&self.shell.focus);
         }
         self.resize_dialog = None;
+        // A reload replaces the pixels the panel previews over, so the
+        // draft no longer means what it showed (#450); closing is the safe
+        // outcome (the draft was never committed).
+        self.adjust = None;
         self.crop = None;
         self.drop_turned(window, cx);
         self.probed = false;
@@ -3082,6 +3113,11 @@ impl ImageView {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key == "escape" && self.adjust.is_some() {
+            self.close_adjust_panel(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.crop.is_none() {
             // A selection session owns Esc while anything is active (#449).
             if event.keystroke.key == "escape" && self.deselect(cx) {
@@ -3374,7 +3410,11 @@ impl Render for ImageView {
                 .and_then(Result::ok);
         }
         self.sync_cache_result(cx);
-        let turned = if self.edits.is_untouched() {
+        // The Adjust Color panel (#450) always derives through the `turned`
+        // path: even a neutral draft flows through it so the histogram has a
+        // display raster to bin, and a non-neutral draft folds in as the
+        // non-destructive preview.
+        let turned = if self.edits.is_untouched() && self.adjust.is_none() {
             None
         } else {
             let base = if self.svg_split {
@@ -3572,6 +3612,7 @@ impl Render for ImageView {
             .children(self.crop_overlay(cx))
             .children(self.selection_overlay(cx))
             .children(self.resize_card(cx))
+            .children(self.adjust_card(cx))
             .children(self.edit_toolbar(cx))
             .context_menu(context_menu);
 

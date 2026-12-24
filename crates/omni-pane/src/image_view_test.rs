@@ -1429,3 +1429,179 @@ fn copy_selection_puts_the_selected_pixels_on_the_clipboard(cx: &mut TestAppCont
     h.run(cx, ImageViewCommand::Undo);
     assert!(!cx.update(|cx| view.read(cx).is_dirty()));
 }
+
+// --- #450: Adjust Color panel ---
+
+#[gpui::test]
+fn adjust_color_panel_opens_previews_and_commits_one_undoable_edit(cx: &mut TestAppContext) {
+    let h = harness(cx, "adjust", "a.png", folder);
+    assert!(h.palette(cx).iter().any(|l| l == "Adjust Color…"));
+    // The panel verbs stay hidden until the panel is open.
+    assert!(!h.palette(cx).iter().any(|l| l == "Auto Levels"));
+    assert!(!h.palette(cx).iter().any(|l| l == "Reset Color Adjustments"));
+
+    h.run(cx, ImageViewCommand::OpenAdjustColor);
+    let view = h.view(cx);
+    assert!(cx.update(|cx| view.read(cx).adjust_panel_open()));
+    assert!(h.palette(cx).iter().any(|l| l == "Auto Levels"));
+    assert!(h.palette(cx).iter().any(|l| l == "Reset Color Adjustments"));
+
+    // Moving a slider updates the draft the preview folds in.
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.adjust_set_param(
+                    crate::viewer::adjust::AdjustParam::Exposure,
+                    1.0,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let draft = cx.update(|cx| view.read(cx).adjust_draft()).unwrap();
+    let exposure = draft.iter().find(|(label, _)| label == "Exposure").unwrap();
+    assert_eq!(exposure.1, "+1.00 EV");
+
+    // The histogram arrives from the displayed raster, off the main thread.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).adjust_histogram_pixels()),
+        Some(40 * 30),
+        "one histogram bin per pixel of the displayed raster"
+    );
+
+    // Apply records one undoable edit; the file stays untouched until save.
+    let source = std::fs::read(h.dir.join("a.png")).unwrap();
+    h.run(
+        cx,
+        ImageViewCommand::CommitAdjustColor(
+            omni_core::image_adjust::ColorAdjustments::default().with_exposure(1.0),
+        ),
+    );
+    assert!(!cx.update(|cx| view.read(cx).adjust_panel_open()));
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
+
+    // Undo restores the file's own pixels in one step; redo re-applies.
+    h.run(cx, ImageViewCommand::Undo);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    h.run(cx, ImageViewCommand::Redo);
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    h.run(cx, ImageViewCommand::SaveEdits);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    let brightened = image::open(h.dir.join("a.png")).unwrap();
+    let mean_of = |img: &image::DynamicImage| {
+        img.to_rgb8().pixels().map(|p| u32::from(p[0])).sum::<u32>() as f32
+            / (img.width() * img.height()) as f32
+    };
+    assert!(
+        mean_of(&brightened) > 200.0,
+        "a red 200 image brightened by +1 EV saturates"
+    );
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a.png")).unwrap(),
+        (40, 30),
+        "color never resizes"
+    );
+}
+
+#[gpui::test]
+fn auto_levels_and_reset_drive_the_panel_draft(cx: &mut TestAppContext) {
+    let h = harness(cx, "adjust-auto", "a.png", |dir| {
+        folder(dir);
+        // Replace the fixture with a grayscale gradient clipped to 60..177:
+        // the dark and bright tails of the histogram are empty, so Auto
+        // Levels has real endpoints to balance.
+        let gradient = image::GrayImage::from_fn(40, 30, |x, _| {
+            image::Luma([(60 + (x as u8).min(39) * 3) as u8])
+        });
+        gradient.save(dir.join("a.png")).unwrap();
+    });
+    h.run(cx, ImageViewCommand::OpenAdjustColor);
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.adjust_set_param(
+                    crate::viewer::adjust::AdjustParam::Exposure,
+                    1.0,
+                    window,
+                    cx,
+                );
+                view.adjust_set_param(
+                    crate::viewer::adjust::AdjustParam::Saturation,
+                    0.0,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Reset All returns every slider to neutral.
+    h.run(cx, ImageViewCommand::ResetAdjustColor);
+    let draft = cx.update(|cx| view.read(cx).adjust_draft()).unwrap();
+    let exposure = draft.iter().find(|(label, _)| label == "Exposure").unwrap();
+    assert_eq!(exposure.1, "+0.00 EV");
+    let saturation = draft
+        .iter()
+        .find(|(label, _)| label == "Saturation")
+        .unwrap();
+    assert_eq!(saturation.1, "1.00×");
+
+    // Auto Levels balances the endpoints from the live histogram once it
+    // has landed: the black point rises to the gradient's floor (60/255 ≈
+    // 24 on the 0–100 scale) and the white point pulls in to its ceiling
+    // (177/255 ≈ 0.69×).
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).adjust_histogram_pixels()),
+        Some(40 * 30)
+    );
+    h.run(cx, ImageViewCommand::AutoLevels);
+    let draft = cx.update(|cx| view.read(cx).adjust_draft()).unwrap();
+    let value = |label: &str| -> f32 {
+        let text = &draft.iter().find(|(l, _)| l == label).unwrap().1;
+        text.trim_end_matches(['×', ' ', 'E', 'V'])
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let black = value("Black Point");
+    assert!(
+        (22.0..=26.0).contains(&black),
+        "black point {black} off the gradient floor"
+    );
+    let white = value("White Point");
+    assert!(
+        (0.67..=0.72).contains(&white),
+        "white point {white} off the gradient ceiling"
+    );
+    assert!(
+        !cx.update(|cx| view.read(cx).is_dirty()),
+        "panel verbs never touch the session until Apply"
+    );
+}
+
+#[gpui::test]
+fn adjust_color_refuses_on_unwritable_sources(cx: &mut TestAppContext) {
+    // An animated GIF can be decoded but not honestly rewritten in place,
+    // so the panel never opens — its commit would have no save path.
+    let h = harness(cx, "adjust-gif", "loop.gif", |dir| {
+        animated_gif(&dir.join("loop.gif"));
+    });
+    assert!(!h.palette(cx).iter().any(|l| l == "Adjust Color…"));
+    h.run(cx, ImageViewCommand::OpenAdjustColor);
+    let view = h.view(cx);
+    assert!(
+        !cx.update(|cx| view.read(cx).adjust_panel_open()),
+        "an animated source has no honest in-place save"
+    );
+}

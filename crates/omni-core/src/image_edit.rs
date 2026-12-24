@@ -36,6 +36,10 @@ pub enum ImageEditOp {
     /// the op (a snapshot of the transient selection at delete time) so
     /// undo/redo replays exactly; the selection itself is never an op.
     ClearSelection(ImageSelection),
+    /// Bake one Adjust Color commit (#450): the committed panel parameters
+    /// applied as a destructive pixel pass, so undo replays exactly and a
+    /// save bakes the adjusted pixels like every other session op.
+    AdjustColor(crate::image_adjust::ColorAdjustments),
 }
 
 impl ImageEditOp {
@@ -48,7 +52,10 @@ impl ImageEditOp {
             Self::Rotate180 => view.rotated_cw().rotated_cw(),
             Self::FlipHorizontal => view.flipped_horizontal(),
             Self::FlipVertical => view.flipped_vertical(),
-            Self::Crop { .. } | Self::Resize { .. } | Self::ClearSelection(_) => view,
+            Self::Crop { .. }
+            | Self::Resize { .. }
+            | Self::ClearSelection(_)
+            | Self::AdjustColor(_) => view,
         }
     }
 
@@ -71,7 +78,7 @@ impl ImageEditOp {
                     size
                 }
             }
-            Self::ClearSelection(_) => size,
+            Self::ClearSelection(_) | Self::AdjustColor(_) => size,
             _ => self.apply_to(ViewOrientation::default()).display_size(size),
         }
     }
@@ -107,8 +114,10 @@ impl ImageEditOp {
             }
             // A selection snapshot never covers less than one pixel, so
             // clearing always changes something (the emptiness guard runs
-            // at delete time, where the pixels are available).
+            // at delete time, where the pixels are available). A neutral
+            // adjustment changes nothing by definition.
             Self::ClearSelection(_) => false,
+            Self::AdjustColor(adjustments) => adjustments.is_neutral(),
             _ => false,
         }
     }
@@ -122,6 +131,7 @@ impl ImageEditOp {
             Self::FlipHorizontal => "Flip Horizontal",
             Self::FlipVertical => "Flip Vertical",
             Self::Crop { .. } => "Crop",
+            Self::AdjustColor(_) => "Adjust Color",
             Self::ClearSelection(_) => "Delete Selection",
             Self::Resize { resample, .. } if *resample => "Adjust Size",
             Self::Resize { .. } => "Set Resolution",
@@ -279,6 +289,7 @@ impl ImageEdits {
                 ImageEditOp::ClearSelection(selection) => {
                     selection.scaled(scale).clear_pixels(&pixels)
                 }
+                ImageEditOp::AdjustColor(adjustments) => adjustments.apply(pixels),
             };
         }
         pixels

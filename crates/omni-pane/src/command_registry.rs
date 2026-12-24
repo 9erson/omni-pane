@@ -755,6 +755,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Adjust Color…",
+        img(ImageViewCommand::OpenAdjustColor),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Auto Levels",
+        img(ImageViewCommand::AutoLevels),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Reset Color Adjustments",
+        img(ImageViewCommand::ResetAdjustColor),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Crop Aspect Lock",
         img(ImageViewCommand::CycleCropAspect),
         CommandScope::Viewer(ViewerKind::Image),

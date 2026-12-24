@@ -88,6 +88,18 @@ pub(crate) enum ImageViewCommand {
     },
     /// Open the Adjust Size sheet on a resizable source (#448).
     OpenResize,
+    /// Open the Adjust Color panel (#450): live sliders over a non-destructive
+    /// preview with a live histogram, committing as one undoable edit op.
+    OpenAdjustColor,
+    /// Balance the open panel's Levels endpoints from the live histogram's
+    /// tails (#450). Offered only while the panel is open.
+    AutoLevels,
+    /// Restore the open panel's sliders to their neutral defaults (#450).
+    /// Offered only while the panel is open.
+    ResetAdjustColor,
+    /// Commit the panel's draft as one undoable Adjust Color edit (#450).
+    /// Dispatched by the panel's Apply button; no palette row.
+    CommitAdjustColor(omni_core::image_adjust::ColorAdjustments),
     /// Commit one undoable size edit: resampled pixel dimensions, or (with
     /// `resample` off) a resolution-only change to `dpi`. Dispatched by the
     /// sheet; no palette row.
@@ -169,6 +181,10 @@ impl ImageViewCommand {
                     | Self::ZoomToSelection
                     | Self::DeselectSelection
                     | Self::OpenResize
+                    | Self::OpenAdjustColor
+                    | Self::AutoLevels
+                    | Self::ResetAdjustColor
+                    | Self::CommitAdjustColor(_)
                     | Self::ApplyCrop { .. }
                     | Self::ResizeTo { .. }
                     // Save Copy decodes upright pixels and writes one frame;
@@ -252,6 +268,10 @@ impl ImageViewCommand {
             | Self::ZoomToSelection
             | Self::DeselectSelection
             | Self::OpenResize
+            | Self::OpenAdjustColor
+            | Self::AutoLevels
+            | Self::ResetAdjustColor
+            | Self::CommitAdjustColor(_)
             | Self::ResizeTo { .. }
             | Self::ToggleSvgSource
             | Self::ToggleEdit
@@ -843,6 +863,9 @@ mod tests {
             ImageViewCommand::CycleSlideshowInterval,
             ImageViewCommand::Crop,
             ImageViewCommand::OpenResize,
+            ImageViewCommand::OpenAdjustColor,
+            ImageViewCommand::AutoLevels,
+            ImageViewCommand::ResetAdjustColor,
             ImageViewCommand::ToggleSvgSource,
             ImageViewCommand::SelectRepresentation(1),
         ];

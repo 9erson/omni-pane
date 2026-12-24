@@ -5,6 +5,7 @@
 use super::ImageView;
 use gpui::{Context, RenderImage, Window};
 use image::{Frame, RgbaImage};
+use omni_core::image_adjust::ColorAdjustments;
 use omni_core::image_edit::ImageEdits;
 use omni_core::image_view::ViewOrientation;
 use std::sync::Arc;
@@ -13,14 +14,23 @@ use std::sync::Arc;
 pub(crate) struct Turned {
     source: gpui::ImageId,
     edits: ImageEdits,
+    /// The Adjust Color panel's draft folded in as the live preview (#450);
+    /// neutral while the panel is closed, so the key stays cheap to compare.
+    preview: ColorAdjustments,
     /// `None` while the background derivation runs.
     pub(crate) image: Option<Arc<RenderImage>>,
 }
 
-/// Every frame of `source` derived through `edits`. `scale` maps the
-/// session's full-resolution geometry onto a downscaled display raster, so
-/// crops and resizes land where the full pixels would.
-fn derive_frames(source: &RenderImage, edits: &ImageEdits, scale: f64) -> Option<Arc<RenderImage>> {
+/// Every frame of `source` derived through `edits`, with the Adjust Color
+/// draft (#450) folded on top. `scale` maps the session's full-resolution
+/// geometry onto a downscaled display raster, so crops and resizes land
+/// where the full pixels would.
+fn derive_frames(
+    source: &RenderImage,
+    edits: &ImageEdits,
+    scale: f64,
+    preview: &ColorAdjustments,
+) -> Option<Arc<RenderImage>> {
     let mut frames = Vec::with_capacity(source.frame_count());
     for index in 0..source.frame_count() {
         let size = source.size(index);
@@ -29,12 +39,13 @@ fn derive_frames(source: &RenderImage, edits: &ImageEdits, scale: f64) -> Option
             size.height.0 as u32,
             source.as_bytes(index)?.to_vec(),
         )?;
-        frames.push(Frame::from_parts(
-            edits.apply_to_pixels(pixels, scale),
-            0,
-            0,
-            source.delay(index),
-        ));
+        let pixels = edits.apply_to_pixels(pixels, scale);
+        let pixels = if preview.is_neutral() {
+            pixels
+        } else {
+            preview.apply(pixels)
+        };
+        frames.push(Frame::from_parts(pixels, 0, 0, source.delay(index)));
     }
     Some(Arc::new(RenderImage::new(frames)))
 }
@@ -83,7 +94,7 @@ impl ImageView {
     }
 
     /// The derived copy of `source`, starting the background derivation when
-    /// the source or the edit session changed.
+    /// the source, the edit session or the Adjust Color draft (#450) changed.
     pub(super) fn turned_image(
         &mut self,
         source: Arc<RenderImage>,
@@ -91,6 +102,7 @@ impl ImageView {
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
         let edits = self.edits.clone();
+        let preview = self.adjust_preview().unwrap_or_default();
         // The display raster is the file's pixels thumbnailed: one uniform
         // scale maps full-resolution crop/resize geometry onto it.
         let scale = self
@@ -103,6 +115,7 @@ impl ImageView {
         if let Some(turned) = &self.turned
             && turned.source == source.id
             && turned.edits == edits
+            && turned.preview == preview
         {
             return turned.image.clone();
         }
@@ -111,20 +124,29 @@ impl ImageView {
         self.turned = Some(Turned {
             source: id,
             edits: edits.clone(),
+            preview,
             image: None,
         });
         let work_edits = edits.clone();
+        let work_preview = preview;
         let work = cx
             .background_executor()
-            .spawn(async move { derive_frames(&source, &work_edits, scale) });
+            .spawn(async move { derive_frames(&source, &work_edits, scale, &work_preview) });
         cx.spawn(async move |this, cx| {
             let image = work.await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(turned) = &mut this.turned
                     && turned.source == id
                     && turned.edits == edits
+                    && turned.preview == preview
                 {
                     turned.image = image;
+                    // A fresh previewed raster is the histogram's source
+                    // (#450); the debounced rebin may have found nothing on
+                    // its last tick, so it retries now that one exists.
+                    if this.adjust.is_some() {
+                        this.schedule_histogram(cx);
+                    }
                     cx.notify();
                 }
             });
