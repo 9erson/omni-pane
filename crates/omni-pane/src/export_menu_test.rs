@@ -201,6 +201,88 @@ fn submenu_items_and_inspector_transforms_run_through_the_shared_dispatch(cx: &m
     assert_eq!(siblings.len(), 1, "the transform wrote its copy");
 }
 
+#[gpui::test]
+fn export_rows_stat_no_selected_path(cx: &mut TestAppContext) {
+    use crate::file_target::STATTED;
+    let (window, workspace, dir) = setup(cx);
+    open(&window, &workspace, dir.clone(), cx);
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let files = ws.views[&ws.state.current()]
+                    .as_directory()
+                    .expect("directory tab")
+                    .clone();
+                window.focus(&gpui::Focusable::focus_handle(files.read(cx), cx));
+                let paths = ["a.png", "notes.txt"].map(|n| dir.join(n));
+                files.update(cx, |files, _| files.select_paths_for_test(&paths));
+                assert!(files.read(cx).selected_paths().len() > 1);
+            })
+        })
+        .unwrap();
+    let before = STATTED.get();
+    assert!(!export_labels(&window, &workspace, cx).is_empty());
+    assert_eq!(STATTED.get(), before);
+
+    // The palette still resolves the selection, once per gate.
+    window
+        .update(cx, |_, window, cx| {
+            workspace.read(cx).palette_matches(window, cx)
+        })
+        .unwrap();
+    assert!(STATTED.get() > before);
+}
+
+#[gpui::test]
+fn content_rows_are_absent_until_the_content_loads(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, dir) = setup(cx);
+    // A signature with nothing behind it: the viewer opens and then fails.
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n\x00broken";
+    let zip: &[u8] = b"PK\x03\x04\x00broken";
+    let workbook: &[u8] =
+        b"PK\x03\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0[Content_Types].xml";
+    for (name, bytes) in [
+        ("bad.png", png),
+        ("bad.epub", zip),
+        ("bad.docx", zip),
+        ("bad.xlsx", workbook),
+    ] {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        open(&window, &workspace, dir.join(name), cx);
+        workspace.read_with(cx, |ws, _| {
+            let view = &ws.views[&ws.state.current()];
+            assert!(
+                matches!(
+                    view,
+                    TabView::Image(_) | TabView::Epub(_) | TabView::Doc(_) | TabView::Sheet(_)
+                ),
+                "{name} opened in another viewer"
+            );
+        });
+        let exports = export_labels(&window, &workspace, cx);
+        assert!(
+            exports.iter().all(|label| label.starts_with("Convert to")),
+            "{name}: {exports:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn svg_vector_pdf_is_an_export(cx: &mut TestAppContext) {
+    let (window, workspace, dir) = setup(cx);
+    std::fs::write(
+        dir.join("logo.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>",
+    )
+    .unwrap();
+    open(&window, &workspace, dir.join("logo.svg"), cx);
+    let label = "Export SVG as Vector PDF…";
+    assert!(export_labels(&window, &workspace, cx).contains(&label));
+    let inspector = inspector_labels(&workspace, cx);
+    assert!(!inspector.contains(&label), "{inspector:?}");
+}
+
 /// Parks until `ready`, giving real worker threads time to answer.
 fn wait_for(
     cx: &mut TestAppContext,

@@ -1175,7 +1175,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         img(ImageViewCommand::Compress),
         CommandScope::Viewer(ViewerKind::Image),
     ),
-    spec(
+    export(
         "Export SVG as Vector PDF…",
         Command::ExportSvgPdf,
         CommandScope::Always,

@@ -221,6 +221,11 @@ impl EpubView {
         }
     }
 
+    /// Whether the chapter list is in, which the exports read.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.reader.is_some()
+    }
+
     /// Owning-tab dispatch of the EPUB viewer's registry verbs.
     pub(crate) fn apply_epub_command(
         &mut self,

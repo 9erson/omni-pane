@@ -786,8 +786,7 @@ pub(crate) fn inspector_transforms(
                     | Command::ValidateJson
             ) || matches!(
                 spec.command,
-                Command::ExportSvgPdf
-                    | Command::OptimizeSvg
+                Command::OptimizeSvg
                     | Command::TraceImage
                     | Command::WatermarkImage
                     | Command::GenerateThumbnail
@@ -1054,7 +1053,6 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Export SVG as Vector PDF…",
                 "Optimize SVG Copy…",
                 "Generate Thumbnail…",
                 "Create Contact Sheet…"

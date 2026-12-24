@@ -3252,6 +3252,11 @@ impl DocxView {
         self.save_status.clone().unwrap_or_default()
     }
 
+    /// Whether there is a document for the exports to read.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.doc.is_some() && self.loaded.is_some()
+    }
+
     /// Whether an editing row has something to act on: only in Edit mode, and
     /// structural, cell and formatting rows (#405) only where the classifier
     /// admits the save.

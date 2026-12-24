@@ -1540,6 +1540,10 @@ impl ImageView {
                     )
             }
             ImageViewCommand::RevertToSaved => self.is_dirty(),
+            // What `open_export_dialog` itself requires.
+            ImageViewCommand::Export | ImageViewCommand::ExportAsPdf => {
+                self.probed && self.error.is_none() && self.dimensions.is_some()
+            }
             _ => true,
         }
     }

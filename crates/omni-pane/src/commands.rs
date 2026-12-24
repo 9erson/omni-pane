@@ -1,4 +1,5 @@
 // Targeted imports (replacing the crate-root glob).
+use std::cell::OnceCell;
 use std::path::PathBuf;
 
 use super::{Preferences, Workspace, open_window, settings_file};
@@ -3210,6 +3211,15 @@ impl Workspace {
             (Some(TabView::Pdf(view)), _) if crate::command_registry::is_export(command) => {
                 view.read(cx).is_loaded()
             }
+            (Some(TabView::Epub(view)), _) if crate::command_registry::is_export(command) => {
+                view.read(cx).is_loaded()
+            }
+            (Some(TabView::Doc(view)), _) if crate::command_registry::is_export(command) => {
+                view.read(cx).is_loaded()
+            }
+            (Some(TabView::Sheet(view)), _) if crate::command_registry::is_export(command) => {
+                view.read(cx).is_loaded()
+            }
             // A paged file has no buffer; an empty browser tab has no page.
             (Some(TabView::Large(_)), Command::ExportWebPdf(_) | Command::CapturePage) => false,
             (Some(TabView::Browser(view)), Command::ExportWebPdf(_) | Command::CapturePage) => {
@@ -3528,7 +3538,7 @@ impl Workspace {
     /// Build the shared applicability gate for the active tab (#655).
     /// Does not inspect `self.overlay`, so the menu bar can evaluate it
     /// while the palette is closed.
-    pub(crate) fn command_gate<'a>(&'a self, w: &Window, cx: &'a App) -> CommandGate<'a> {
+    pub(crate) fn command_gate<'a>(&'a self, w: &'a Window, cx: &'a App) -> CommandGate<'a> {
         let current = self.state.current();
         let active = self.state.tab(current);
         let (sniffed_json_language, pathed_json_language) = active
@@ -3545,19 +3555,11 @@ impl Workspace {
         let explorer_selection = selection_files
             .as_ref()
             .is_some_and(|files| !files.read(cx).selected_paths().is_empty());
-        let selection_gate = explorer_selection
-            .then(|| {
-                selection_files
-                    .as_ref()
-                    .map(|files| files.read(cx).selection_gate())
-            })
-            .flatten();
         let files_gate = crate::command_registry::FilesGate {
             archive_listing: self.archive_listing_active(cx).is_some(),
             selection: explorer_selection,
             surface: self.files_surface(w, cx).is_some(),
         };
-        let file_targets = self.resolve_file_targets(w, cx);
         let paged = self.views.get(&current).is_some_and(|v| v.is_large());
         let md_toolbar = self.markdown_toolbar_state(current);
         // #622: zero-I/O extension/language hint check, reusing the memoized
@@ -3585,8 +3587,10 @@ impl Workspace {
             pathed_json_language,
             active_path: self.copyable_active_path(current).map(|p| p.as_path()),
             files_gate,
-            file_targets,
-            selection_gate,
+            window: w,
+            file_targets: Default::default(),
+            selection_files: selection_files.filter(|_| explorer_selection),
+            selection_gate: Default::default(),
             paged,
             md_toolbar,
             convert_source,
@@ -3685,8 +3689,12 @@ pub(crate) struct CommandGate<'a> {
     pathed_json_language: String,
     active_path: Option<&'a std::path::Path>,
     files_gate: crate::command_registry::FilesGate,
-    file_targets: Vec<crate::file_target::FileTarget>,
-    selection_gate: Option<crate::files::SelectionGate>,
+    window: &'a Window,
+    /// Both stat every selected path, and the menu bar builds a gate on
+    /// every render, so they are resolved only for rows that read them.
+    file_targets: OnceCell<Vec<crate::file_target::FileTarget>>,
+    selection_files: Option<gpui::Entity<crate::files::Files>>,
+    selection_gate: OnceCell<crate::files::SelectionGate>,
     paged: bool,
     md_toolbar: omni_core::tab_toolbar::MarkdownToolbarState,
     convert_source: Option<omni_core::convert::SourceInfo>,
@@ -3775,10 +3783,12 @@ impl CommandGate<'_> {
                 .get(&self.current)
                 .and_then(|v| v.as_directory())
                 .is_some_and(|dir| dir.read(self.cx).history_step(command).is_some()))
-            && self
-                .selection_gate
-                .as_ref()
-                .is_none_or(|gate| gate.allows(command))
+            && (!crate::files::SelectionGate::covers(command)
+                || self.selection_files.as_ref().is_none_or(|files| {
+                    self.selection_gate
+                        .get_or_init(|| files.read(self.cx).selection_gate())
+                        .allows(command)
+                }))
             && !(self.paged
                 && (crate::command_registry::requires_loaded_view(command)
                     || matches!(command, Command::Undo | Command::Redo)))
@@ -3792,7 +3802,14 @@ impl CommandGate<'_> {
                 Some(self.pathed_json_language.as_str()),
                 self.active_path,
                 self.files_gate,
-                &self.file_targets,
+                // No export row is scoped to file targets.
+                if crate::command_registry::is_export(command) {
+                    &[]
+                } else {
+                    self.file_targets.get_or_init(|| {
+                        self.workspace.resolve_file_targets(self.window, self.cx)
+                    })
+                },
                 Some(&self.path_facts),
                 command,
             ))

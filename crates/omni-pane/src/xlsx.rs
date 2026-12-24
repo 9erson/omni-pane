@@ -918,6 +918,11 @@ impl SheetView {
         self.export_copy(cx);
     }
 
+    /// Whether there is a grid to export.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.loaded.is_some()
+    }
+
     fn export_copy(&mut self, cx: &mut Context<Self>) {
         let Some(loaded) = self.loaded.clone() else {
             return;

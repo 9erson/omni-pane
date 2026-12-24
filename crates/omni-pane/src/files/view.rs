@@ -62,6 +62,22 @@ pub(crate) struct SelectionGate {
 }
 
 impl SelectionGate {
+    /// Whether `cmd` is one [`Self::allows`] can refuse.
+    pub(crate) fn covers(cmd: &crate::commands::Command) -> bool {
+        use crate::commands::Command as Verb;
+        matches!(
+            cmd,
+            Verb::RenameFile
+                | Verb::MoveToFolder
+                | Verb::QuickLook
+                | Verb::CopyFiles
+                | Verb::CutFiles
+                | Verb::TerminalHere
+                | Verb::DeleteFile
+                | Verb::Duplicate
+        )
+    }
+
     pub(crate) fn allows(&self, cmd: &crate::commands::Command) -> bool {
         use crate::commands::Command as Verb;
         match cmd {
@@ -2035,6 +2051,8 @@ impl Files {
 
     /// Per-item menu metadata for `paths`.
     fn explorer_targets(&self, paths: &[PathBuf]) -> Vec<ExplorerTarget> {
+        #[cfg(test)]
+        crate::file_target::STATTED.set(crate::file_target::STATTED.get() + paths.len());
         paths
             .iter()
             .map(|path| {

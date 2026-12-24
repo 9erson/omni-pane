@@ -44,8 +44,16 @@ pub(crate) struct FileTarget {
     pub(crate) exists: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Selection paths statted for gating, so tests can see the cost.
+    pub(crate) static STATTED: std::cell::Cell<usize> = Default::default();
+}
+
 impl FileTarget {
     fn probe(path: &Path) -> FileTarget {
+        #[cfg(test)]
+        STATTED.set(STATTED.get() + 1);
         let meta = path.metadata().ok();
         FileTarget {
             path: path.to_owned(),
