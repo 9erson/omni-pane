@@ -28,6 +28,49 @@ pub struct OutlineData {
     pub truncated: bool,
 }
 
+/// #524: Bounded head excerpt of an editor buffer for the Inspector preview
+/// card: up to `max_lines` lines and `max_chars` characters, normalizing
+/// CRLF/CR line breaks to LF.
+pub fn text_excerpt(text: &str, max_lines: usize, max_chars: usize) -> String {
+    if text.is_empty() || max_lines == 0 || max_chars == 0 {
+        return String::new();
+    }
+    let sample = &text[..text.floor_char_boundary(text.len().min(max_chars.saturating_mul(4)))];
+    let normalized = sample.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::new();
+    let mut chars_used = 0usize;
+    let mut truncated = false;
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx >= max_lines {
+            truncated = true;
+            break;
+        }
+        if idx > 0 {
+            if chars_used >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push('\n');
+            chars_used += 1;
+        }
+        for ch in line.chars() {
+            if chars_used >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            chars_used += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated || sample.len() < text.len() {
+        out.push('…');
+    }
+    out
+}
+
 /// Keep only the active sample. Cursor moves and repaints reuse the parse.
 #[derive(Default)]
 pub struct SourceInfo {
@@ -602,5 +645,14 @@ mod tests {
         assert_eq!(html_out.entries[1].label, "Sec");
         assert_eq!(html_out.entries[1].level, 2);
         assert_eq!(html_out.entries[1].byte_offset, html.find("<h2").unwrap());
+    }
+
+    #[test]
+    fn text_excerpt_bounds_lines_chars_and_preserves_utf8() {
+        assert_eq!(text_excerpt("", 8, 200), "");
+        assert_eq!(text_excerpt("hello\r\nworld", 8, 200), "hello\nworld");
+        assert_eq!(text_excerpt("a\nb\nc\nd", 2, 200), "a\nb…");
+        assert_eq!(text_excerpt("abcdef", 8, 4), "abcd…");
+        assert_eq!(text_excerpt("猫犬鳥魚", 8, 2), "猫犬…");
     }
 }

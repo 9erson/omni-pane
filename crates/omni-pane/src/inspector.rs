@@ -299,6 +299,19 @@ pub(crate) struct InspectorGitCache {
     )>,
     pub(crate) in_flight: Option<(std::path::PathBuf, crate::file_watch::Stamp)>,
 }
+
+/// #523: Window-runtime cache for the Inspector's PDF first-page thumbnail,
+/// keyed on `(path, stamp)` so external file changes refresh it while the
+/// PDF tab's own page cache remains untouched. Never persisted.
+#[derive(Default)]
+pub(crate) struct InspectorPdfThumbCache {
+    pub(crate) cached: Option<(
+        (std::path::PathBuf, crate::file_watch::Stamp),
+        std::sync::Arc<gpui::RenderImage>,
+        String,
+    )>,
+    pub(crate) in_flight: Option<(std::path::PathBuf, crate::file_watch::Stamp)>,
+}
 impl DetectedKind {
     pub(crate) fn detect(&mut self, path: &Path) -> Vec<(String, String)> {
         let Ok(meta) = fs::metadata(path) else {

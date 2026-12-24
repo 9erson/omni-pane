@@ -1215,30 +1215,77 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(layout))
                     .when(self.state.inspector(), |d| {
                         let current_id = self.state.current();
-                        let active_path = self.path(current_id).map(|p| p.as_path());
-                        let preview = self
-                            .views
-                            .get(&current_id)
-                            .filter(|_| {
-                                self.inspector_sections.preview
-                                    && inspected.is_none()
-                                    && summary.is_none()
-                            })
-                            .map(|view| {
-                                if let Resource::Editor(doc) =
-                                    &self.state.tabs()[&current_id].resource
-                                    && view.as_editor().is_some()
-                                    && let Some(text) = self.buffers.text(*doc)
-                                    && text.len() > 64 * 1024
-                                {
-                                    return crate::tab_view::InspectorPreview::Card {
-                                        icon: IconName::File,
-                                        badge: self.editor_language(*doc),
-                                        subtitle: format!("{} bytes", text.len()),
-                                    };
-                                }
-                                view.inspector_preview(active_path, cx)
-                            });
+                        let active_path_owned = self.path(current_id).cloned();
+                        let active_path = active_path_owned.as_deref();
+                        // #523: PDF first-page thumbnail (computed via worker
+                        // at thumbnail scale and cached in Inspector runtime
+                        // state, never touching the tab's page cache).
+                        let pdf_entity = match self.views.get(&current_id) {
+                            Some(crate::tab_view::TabView::Pdf(pdf)) => Some(pdf.clone()),
+                            _ => None,
+                        };
+                        let pdf_thumb = if self.inspector_sections.preview
+                            && inspected.is_none()
+                            && summary.is_none()
+                            && let Some(path) = active_path_owned.as_deref()
+                            && let Some(pdf) = pdf_entity
+                        {
+                            self.inspector_pdf_thumbnail(path, &pdf, cx)
+                        } else {
+                            None
+                        };
+                        let preview = if pdf_thumb.is_some() {
+                            pdf_thumb
+                        } else {
+                            self.views
+                                .get(&current_id)
+                                .filter(|_| {
+                                    self.inspector_sections.preview
+                                        && inspected.is_none()
+                                        && summary.is_none()
+                                })
+                                .map(|view| {
+                                    // #524: Editor text excerpt card (including
+                                    // over-64-KiB buffers, which keep their
+                                    // size note inside the excerpt card).
+                                    if let Resource::Editor(doc) =
+                                        &self.state.tabs()[&current_id].resource
+                                        && view.as_editor().is_some()
+                                        && let Some(text) = self.buffers.text(*doc)
+                                    {
+                                        let badge = self.editor_language(*doc);
+                                        let excerpt = omni_core::source_info::text_excerpt(
+                                            text, 8, 400,
+                                        );
+                                        let subtitle = if text.len() > 64 * 1024 {
+                                            format!(
+                                                "{} · > 64 KiB",
+                                                omni_core::tab_footer::format_bytes(
+                                                    text.len() as u64
+                                                )
+                                            )
+                                        } else {
+                                            let lines = text
+                                                .lines()
+                                                .count()
+                                                .max(usize::from(!text.is_empty()));
+                                            format!(
+                                                "{lines} line{} · {}",
+                                                if lines == 1 { "" } else { "s" },
+                                                omni_core::tab_footer::format_bytes(
+                                                    text.len() as u64
+                                                )
+                                            )
+                                        };
+                                        return crate::tab_view::InspectorPreview::TextExcerpt {
+                                            badge,
+                                            excerpt,
+                                            subtitle,
+                                        };
+                                    }
+                                    view.inspector_preview(active_path, cx)
+                                })
+                        };
                         let preview_el = preview.map(|p| match p {
                             crate::tab_view::InspectorPreview::Image { path, subtitle } => div()
                                 .mt_2()
@@ -1308,6 +1355,62 @@ impl Render for Workspace {
                                     })
                                     .into_any_element()
                             }
+                            crate::tab_view::InspectorPreview::TextExcerpt {
+                                badge,
+                                excerpt,
+                                subtitle,
+                            } => div()
+                                .mt_2()
+                                .w_full()
+                                .p_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().muted)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(cx.theme().popover)
+                                                .text_size(px(10.))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .child(badge),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(subtitle),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .max_h(px(110.))
+                                        .overflow_hidden()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(if excerpt.is_empty() {
+                                            cx.theme().muted_foreground
+                                        } else {
+                                            cx.theme().foreground
+                                        })
+                                        .child(if excerpt.is_empty() {
+                                            "(empty)".to_owned()
+                                        } else {
+                                            excerpt
+                                        }),
+                                )
+                                .into_any_element(),
                             crate::tab_view::InspectorPreview::Card {
                                 icon,
                                 badge,

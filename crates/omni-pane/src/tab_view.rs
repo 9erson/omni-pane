@@ -38,6 +38,13 @@ pub(super) enum InspectorPreview {
         image: Arc<gpui::RenderImage>,
         subtitle: String,
     },
+    /// #524: bounded head excerpt of an active editor buffer with language
+    /// badge and size/line subtitle.
+    TextExcerpt {
+        badge: String,
+        excerpt: String,
+        subtitle: String,
+    },
     Card {
         icon: IconName,
         badge: String,

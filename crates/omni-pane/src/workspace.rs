@@ -319,6 +319,51 @@ impl Workspace {
         Vec::new()
     }
 
+    /// #523: Return a cached first-page PDF thumbnail for `(path, stamp)`, or
+    /// request one through the pdfium worker at thumbnail scale without
+    /// touching the PDF tab's own page cache.
+    pub(super) fn inspector_pdf_thumbnail(
+        &mut self,
+        path: &Path,
+        pdf: &Entity<crate::pdf::PdfView>,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::tab_view::InspectorPreview> {
+        let meta = std::fs::metadata(path).ok()?;
+        let stamp = crate::file_watch::Stamp::from_metadata(&meta);
+        let key = (path.to_path_buf(), stamp);
+        if let Some((cached_key, image, subtitle)) = &self.inspector_pdf_thumb.cached
+            && cached_key == &key
+        {
+            return Some(crate::tab_view::InspectorPreview::RenderImage {
+                image: image.clone(),
+                subtitle: subtitle.clone(),
+            });
+        }
+        if self.inspector_pdf_thumb.in_flight.as_ref() != Some(&key)
+            && let Some((rx, subtitle)) = pdf.read(cx).spawn_inspector_thumbnail()
+        {
+            self.inspector_pdf_thumb.in_flight = Some(key.clone());
+            let bg = cx.background_executor().spawn(async move {
+                let bitmap = rx.await.ok()?.ok()?;
+                crate::pdf::PdfView::bitmap_to_render_image(bitmap)
+            });
+            cx.spawn(async move |weak, cx| {
+                let image = bg.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.inspector_pdf_thumb.in_flight.as_ref() == Some(&key) {
+                        this.inspector_pdf_thumb.in_flight = None;
+                    }
+                    if let Some(image) = image {
+                        this.inspector_pdf_thumb.cached = Some((key, image, subtitle));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        None
+    }
+
     /// Toggle one Inspector section, returning the new expanded flag.
     #[cfg(test)]
     pub(super) fn toggle_inspector_section(
@@ -364,6 +409,7 @@ impl Workspace {
             inspector_checksum: Default::default(),
             inspector_folder_stats: Default::default(),
             inspector_git: Default::default(),
+            inspector_pdf_thumb: Default::default(),
             source_info: Default::default(),
             inspector_sections: Default::default(),
             inspected: Default::default(),
