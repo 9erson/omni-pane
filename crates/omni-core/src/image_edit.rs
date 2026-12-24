@@ -3,13 +3,15 @@
 //! save-honesty classifier that decides whether an explicit save may rewrite
 //! the file in place or must direct the user to a copy.
 
+use crate::image_selection::ImageSelection;
 use crate::image_view::ViewOrientation;
 use crate::media_transforms::CropRect;
 
 /// One recorded edit step. Orientation ops are whole-image view changes
 /// composing through [`ViewOrientation`]'s tested algebra; crop and resize
-/// (#448) cut or resample the pixels themselves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// (#448) cut or resample the pixels themselves; clearing a selection
+/// (#449) turns its pixels transparent.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageEditOp {
     RotateCw,
     RotateCcw,
@@ -29,6 +31,11 @@ pub enum ImageEditOp {
         resample: bool,
         dpi: u32,
     },
+    /// Clear the selection's pixels to full transparency (#449): the
+    /// Delete- and Cut-Selection outcome. The selection geometry rides in
+    /// the op (a snapshot of the transient selection at delete time) so
+    /// undo/redo replays exactly; the selection itself is never an op.
+    ClearSelection(ImageSelection),
 }
 
 impl ImageEditOp {
@@ -41,7 +48,7 @@ impl ImageEditOp {
             Self::Rotate180 => view.rotated_cw().rotated_cw(),
             Self::FlipHorizontal => view.flipped_horizontal(),
             Self::FlipVertical => view.flipped_vertical(),
-            Self::Crop { .. } | Self::Resize { .. } => view,
+            Self::Crop { .. } | Self::Resize { .. } | Self::ClearSelection(_) => view,
         }
     }
 
@@ -64,6 +71,7 @@ impl ImageEditOp {
                     size
                 }
             }
+            Self::ClearSelection(_) => size,
             _ => self.apply_to(ViewOrientation::default()).display_size(size),
         }
     }
@@ -97,12 +105,16 @@ impl ImageEditOp {
                     new_dpi.max(1) == dpi.max(1)
                 }
             }
+            // A selection snapshot never covers less than one pixel, so
+            // clearing always changes something (the emptiness guard runs
+            // at delete time, where the pixels are available).
+            Self::ClearSelection(_) => false,
             _ => false,
         }
     }
 
     /// Human-readable name for notices and observability.
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Self::RotateCw => "Rotate 90° CW",
             Self::RotateCcw => "Rotate 90° CCW",
@@ -110,7 +122,8 @@ impl ImageEditOp {
             Self::FlipHorizontal => "Flip Horizontal",
             Self::FlipVertical => "Flip Vertical",
             Self::Crop { .. } => "Crop",
-            Self::Resize { resample, .. } if resample => "Adjust Size",
+            Self::ClearSelection(_) => "Delete Selection",
+            Self::Resize { resample, .. } if *resample => "Adjust Size",
             Self::Resize { .. } => "Set Resolution",
         }
     }
@@ -152,7 +165,7 @@ impl ImageEdits {
     pub fn view(&self) -> ViewOrientation {
         self.done
             .iter()
-            .fold(self.base, |view, op| op.apply_to(view))
+            .fold(self.base, |view, op| op.clone().apply_to(view))
     }
 
     /// Record `op` and return the view it produces. Branches: a new edit
@@ -209,7 +222,9 @@ impl ImageEdits {
     pub fn display_size(&self, base: (u32, u32)) -> (u32, u32) {
         self.done
             .iter()
-            .fold(self.base.display_size(base), |size, op| op.apply_size(size))
+            .fold(self.base.display_size(base), |size, op| {
+                op.clone().apply_size(size)
+            })
     }
 
     /// Fold the baseline turn and every recorded op over the file's decoded
@@ -219,14 +234,15 @@ impl ImageEdits {
     pub fn apply_to_pixels(&self, base: image::RgbaImage, scale: f64) -> image::RgbaImage {
         let mut pixels = self.base.apply(base);
         for op in &self.done {
-            pixels = match *op {
+            pixels = match op {
                 ImageEditOp::RotateCw
                 | ImageEditOp::RotateCcw
                 | ImageEditOp::Rotate180
                 | ImageEditOp::FlipHorizontal
-                | ImageEditOp::FlipVertical => {
-                    op.apply_to(ViewOrientation::default()).apply(pixels)
-                }
+                | ImageEditOp::FlipVertical => op
+                    .clone()
+                    .apply_to(ViewOrientation::default())
+                    .apply(pixels),
                 ImageEditOp::Crop { rect } => {
                     let scaled = CropRect {
                         x: (f64::from(rect.x) * scale).round() as u32,
@@ -250,15 +266,18 @@ impl ImageEdits {
                     resample,
                     ..
                 } => {
-                    if resample {
+                    if *resample {
                         let (w, h) = (
-                            ((f64::from(width) * scale).round() as u32).max(1),
-                            ((f64::from(height) * scale).round() as u32).max(1),
+                            ((f64::from(*width) * scale).round() as u32).max(1),
+                            ((f64::from(*height) * scale).round() as u32).max(1),
                         );
                         crate::media_transforms::resize_rgba(pixels, w, h)
                     } else {
                         pixels
                     }
+                }
+                ImageEditOp::ClearSelection(selection) => {
+                    selection.scaled(scale).clear_pixels(&pixels)
                 }
             };
         }
@@ -307,7 +326,7 @@ impl ImageBackdrop {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Self::Checkerboard => "Checkerboard",
             Self::Light => "Light",
@@ -413,7 +432,7 @@ impl CropAspect {
     }
 
     /// The label the crop toolbar's aspect button shows.
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Self::Free => "Free",
             Self::Ratio(_) => "Original",
@@ -685,7 +704,7 @@ pub enum ImageSizeUnit {
 
 impl ImageSizeUnit {
     /// The compact label the unit button shows.
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Self::Pixels => "px",
             Self::Percent => "%",
@@ -1047,8 +1066,8 @@ mod tests {
             ImageEditOp::FlipVertical,
         ];
         let mut views = Vec::new();
-        for op in ops {
-            let view = op.apply_to(identity);
+        for op in &ops {
+            let view = op.clone().apply_to(identity);
             assert!(!view.is_identity(), "{op:?} must move the identity");
             assert!(!views.contains(&view), "{op:?} duplicates an earlier view");
             views.push(view);
@@ -1540,6 +1559,83 @@ mod tests {
         pixels_only.set_resample(true);
         pixels_only.set_width(0.0);
         assert!(pixels_only.outcome().is_err());
+    }
+
+    // --- #449: selection ops ---
+
+    #[test]
+    fn deleting_a_selection_clears_pixels_and_is_undoable() {
+        let mut edits = ImageEdits::default();
+        let selection = ImageSelection::rectangle(rect(0, 0, 2, 1)).unwrap();
+        edits.apply(ImageEditOp::ClearSelection(selection));
+        assert!(
+            edits.is_dirty(),
+            "a destructive selection op is a recorded edit"
+        );
+        // Clearing keeps the canvas dimensions.
+        assert_eq!(edits.display_size((4, 2)), (4, 2));
+        let pixels = sample(4, 2);
+        let cleared = edits.apply_to_pixels(pixels.clone(), 1.0);
+        assert_eq!(cleared.get_pixel(0, 0).0[3], 0, "selected pixel cleared");
+        assert_eq!(cleared.get_pixel(2, 0).0[3], 255, "outside pixel kept");
+        assert_eq!(
+            cleared.get_pixel(0, 0).0[0],
+            pixels.get_pixel(0, 0).0[0],
+            "color kept"
+        );
+
+        // Undo restores the exact pixels; redo clears again.
+        edits.undo();
+        assert_eq!(edits.apply_to_pixels(pixels.clone(), 1.0), pixels);
+        edits.redo();
+        assert_eq!(edits.apply_to_pixels(pixels, 1.0).get_pixel(0, 0).0[3], 0);
+    }
+
+    #[test]
+    fn selection_ops_scale_for_downscaled_replay() {
+        let mut edits = ImageEdits::default();
+        edits.apply(ImageEditOp::ClearSelection(
+            ImageSelection::rectangle(rect(0, 0, 4, 2)).unwrap(),
+        ));
+        // A half-scale display raster: the whole 4x2 selection shrinks to
+        // its top-left pixel.
+        let pixels = sample(2, 1);
+        let cleared = edits.apply_to_pixels(pixels, 0.5);
+        assert_eq!(cleared.get_pixel(0, 0).0[3], 0);
+    }
+
+    #[test]
+    fn a_cropped_canvas_selection_composes_with_the_crop() {
+        let mut edits = ImageEdits::default();
+        edits.apply(ImageEditOp::Crop {
+            rect: rect(4, 0, 4, 2),
+        });
+        // The selection was drawn on the cropped 4x2 canvas.
+        edits.apply(ImageEditOp::ClearSelection(
+            ImageSelection::rectangle(rect(2, 0, 2, 2)).unwrap(),
+        ));
+        let pixels = sample(8, 2);
+        let cleared = edits.apply_to_pixels(pixels, 1.0);
+        assert_eq!(cleared.dimensions(), (4, 2));
+        // The right half of the cropped canvas (source x 6..8) cleared.
+        assert_eq!(cleared.get_pixel(3, 0).0[3], 0);
+        assert_eq!(cleared.get_pixel(0, 0).0[3], 255);
+    }
+
+    #[test]
+    fn selection_ops_carry_labels_and_keep_the_view() {
+        let op = ImageEditOp::ClearSelection(ImageSelection::rectangle(rect(0, 0, 1, 1)).unwrap());
+        assert_eq!(op.label(), "Delete Selection");
+        assert!(!op.clone().is_noop((4, 4), 72));
+        assert_eq!(
+            op.clone().apply_to(ViewOrientation::default()),
+            ViewOrientation::default()
+        );
+        assert_eq!(
+            op.clone().apply_size((10, 8)),
+            (10, 8),
+            "clearing never resizes"
+        );
     }
 
     // --- #448: resolution metadata in the bytes ---

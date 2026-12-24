@@ -276,6 +276,31 @@ impl ZoomState {
         self.clamp_pan(image_w, image_h, view_w, view_h);
     }
 
+    /// Zoom so the `rect` (image pixels, `(x, y, width, height)`) fills the
+    /// viewport, its own center landing on the viewport's center, panned
+    /// and clamped like any zoom (#449 Zoom to Selection). Degenerate
+    /// rects leave the state untouched.
+    pub fn zoom_to_rect(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        image_w: f64,
+        image_h: f64,
+        view_w: f64,
+        view_h: f64,
+    ) {
+        if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
+            return;
+        }
+        let scale = Self::clamp_scale((view_w / width).min(view_h / height));
+        self.scale = Some(scale);
+        self.pan_x = (image_w * 0.5 - (x + width * 0.5)) * scale;
+        self.pan_y = (image_h * 0.5 - (y + height * 0.5)) * scale;
+        self.clamp_pan(image_w, image_h, view_w, view_h);
+    }
+
     pub fn pan_by(
         &mut self,
         dx: f64,
@@ -2657,6 +2682,28 @@ mod tests {
         let roundtrip: MediaState =
             serde_json::from_str(&serde_json::to_string(&with_stale_sheet).unwrap()).unwrap();
         assert_eq!(roundtrip, with_stale_sheet);
+    }
+
+    #[test]
+    fn zoom_to_rect_fills_the_viewport_and_centers_the_rect() {
+        let mut z = ZoomState::default();
+        // A 400x400 image in a 100x100 viewport: zooming to a 100x50 rect
+        // scales to fill its taller axis (100/50 = 1) and pans so the
+        // rect's center sits at the viewport's center.
+        z.zoom_to_rect(100.0, 100.0, 100.0, 50.0, 400.0, 400.0, 100.0, 100.0);
+        let (x, y, w, _h) = z.displayed_rect(400.0, 400.0, 100.0, 100.0);
+        assert!(
+            (w - 400.0).abs() < 1e-9,
+            "scale is 1: the whole 400px image"
+        );
+        // The selection's center (150, 125) lands on the viewport center.
+        assert!((x + 150.0 - 50.0).abs() < 1e-9);
+        assert!((y + 125.0 - 50.0).abs() < 1e-9);
+
+        // Degenerate rects leave the zoom state alone.
+        let mut untouched = ZoomState::default();
+        untouched.zoom_to_rect(5.0, 5.0, 0.0, 50.0, 400.0, 400.0, 100.0, 100.0);
+        assert_eq!(untouched, ZoomState::default());
     }
 
     #[test]

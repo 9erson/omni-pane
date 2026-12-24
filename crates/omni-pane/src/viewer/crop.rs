@@ -94,8 +94,9 @@ impl ImageView {
         cancelled
     }
 
-    /// The window point as displayed image pixels, unclamped.
-    fn image_point(&self, point: Point<Pixels>) -> Option<(f64, f64)> {
+    /// The window point as displayed image pixels, unclamped. Shared by the
+    /// crop and selection overlays, whose geometry lives in the same space.
+    pub(super) fn image_point(&self, point: Point<Pixels>) -> Option<(f64, f64)> {
         let shown = self.display_dimensions()?;
         let (iw, ih, vw, vh) = self.image_and_view_size();
         let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);

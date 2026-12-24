@@ -774,6 +774,61 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Rectangular Selection",
+        img(ImageViewCommand::SelectRectangle),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Elliptical Selection",
+        img(ImageViewCommand::SelectEllipse),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Lasso Selection",
+        img(ImageViewCommand::SelectLasso),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Instant Alpha",
+        img(ImageViewCommand::SelectInstantAlpha),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Invert Selection",
+        img(ImageViewCommand::InvertSelection),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Copy Selection",
+        img(ImageViewCommand::CopySelection),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Cut Selection",
+        img(ImageViewCommand::CutSelection),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Delete Selection",
+        img(ImageViewCommand::DeleteSelection),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Crop to Selection",
+        img(ImageViewCommand::CropToSelection),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Zoom to Selection",
+        img(ImageViewCommand::ZoomToSelection),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Deselect",
+        img(ImageViewCommand::DeselectSelection),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Crop Center Square",
         img(ImageViewCommand::CropSquare),
         CommandScope::Viewer(ViewerKind::Image),

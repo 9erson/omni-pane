@@ -1143,3 +1143,289 @@ fn save_copy_writes_a_sibling_and_keeps_the_session_dirty(cx: &mut TestAppContex
     h.run(cx, ImageViewCommand::SaveCopy);
     assert!(h.dir.join("a-edited-1.png").exists());
 }
+
+// --- #449: selection tools ---
+
+impl Harness {
+    /// Drag across the canvas between two displayed image pixels, adding
+    /// intermediate waypoints so a lasso accumulates a real path.
+    fn multi_drag(&self, cx: &mut TestAppContext, points: &[(f64, f64)]) {
+        let view = self.view(cx);
+        let mapped: Vec<_> = cx.update(|cx| {
+            let view = view.read(cx);
+            points.iter().map(|p| view.window_point(*p)).collect()
+        });
+        let window = gpui::VisualTestContext::from_window(self.window.into(), cx);
+        let mut window = window;
+        window.simulate_mouse_down(mapped[0], gpui::MouseButton::Left, Default::default());
+        for point in &mapped[1..] {
+            window.simulate_mouse_move(*point, gpui::MouseButton::Left, Default::default());
+        }
+        window.simulate_mouse_up(
+            *mapped.last().unwrap(),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn selection_tools_arm_deselect_and_offer_in_the_palette(cx: &mut TestAppContext) {
+    let h = harness(cx, "sel-palette", "a.png", folder);
+    let labels = h.palette(cx);
+    for row in [
+        "Rectangular Selection",
+        "Elliptical Selection",
+        "Lasso Selection",
+        "Instant Alpha",
+    ] {
+        assert!(labels.iter().any(|l| l == row), "{row}");
+    }
+    for row in ["Invert Selection", "Delete Selection", "Deselect"] {
+        assert!(
+            !labels.iter().any(|l| l == row),
+            "{row} needs an active selection"
+        );
+    }
+
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::SelectRectangle);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).armed_selection_tool()),
+        Some("Rect Select")
+    );
+    h.run(cx, ImageViewCommand::SelectEllipse);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).armed_selection_tool()),
+        Some("Oval Select")
+    );
+
+    // Draw a rectangle: the tool stays armed for the next selection.
+    h.drag(cx, (2.0, 2.0), (10.0, 8.0));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).selection_bounds()),
+        Some(omni_core::media_transforms::CropRect {
+            x: 2,
+            y: 2,
+            width: 8,
+            height: 6
+        })
+    );
+    let labels = h.palette(cx);
+    for row in [
+        "Invert Selection",
+        "Copy Selection",
+        "Delete Selection",
+        "Deselect",
+    ] {
+        assert!(
+            labels.iter().any(|l| l == row),
+            "{row} appears with a selection"
+        );
+    }
+
+    // First Esc clears the selection, the second disarms the tool.
+    h.keys(cx, "escape");
+    assert_eq!(cx.update(|cx| view.read(cx).selection_bounds()), None);
+    h.keys(cx, "escape");
+    assert_eq!(cx.update(|cx| view.read(cx).armed_selection_tool()), None);
+}
+
+#[gpui::test]
+fn ellipse_and_lasso_selections_commit_their_geometry(cx: &mut TestAppContext) {
+    let h = harness(cx, "sel-shapes", "a.png", |dir| {
+        png(&dir.join("a.png"), 40, 30);
+    });
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::SelectEllipse);
+    h.drag(cx, (0.0, 0.0), (10.0, 6.0));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).selection_bounds()),
+        Some(omni_core::media_transforms::CropRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 6
+        }),
+        "the ellipse's bounding box"
+    );
+
+    h.run(cx, ImageViewCommand::SelectLasso);
+    h.multi_drag(
+        cx,
+        &[
+            (2.0, 2.0),
+            (20.0, 2.0),
+            (20.0, 20.0),
+            (2.0, 20.0),
+            (2.0, 2.5),
+        ],
+    );
+    let bounds = cx.update(|cx| view.read(cx).selection_bounds()).unwrap();
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (2, 2, 18, 18),
+        "the lasso's bounding box"
+    );
+    assert!(
+        !cx.update(|cx| view.read(cx).is_dirty()),
+        "drawing a selection never dirties the tab"
+    );
+}
+
+#[gpui::test]
+fn delete_selection_is_one_undoable_step(cx: &mut TestAppContext) {
+    let h = harness(cx, "sel-delete", "a.png", folder);
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::SelectRectangle);
+    h.drag(cx, (0.0, 0.0), (10.0, 10.0));
+    let source = std::fs::read(h.dir.join("a.png")).unwrap();
+
+    h.run(cx, ImageViewCommand::DeleteSelection);
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).shown_size()),
+        Some((40, 30)),
+        "clearing keeps the canvas dimensions"
+    );
+    assert_eq!(cx.update(|cx| view.read(cx).selection_bounds()), None);
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a.png")).unwrap(),
+        (40, 30)
+    );
+    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
+
+    // Undo drops the whole clear in one step.
+    h.run(cx, ImageViewCommand::Undo);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+}
+
+#[gpui::test]
+fn invert_selection_flips_transient_state_without_editing(cx: &mut TestAppContext) {
+    let h = harness(cx, "sel-invert", "a.png", folder);
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::SelectRectangle);
+    h.drag(cx, (5.0, 5.0), (15.0, 15.0));
+    h.run(cx, ImageViewCommand::InvertSelection);
+    assert!(cx.update(|cx| view.read(cx).selection_is_inverted()));
+    assert!(
+        !cx.update(|cx| view.read(cx).is_dirty()),
+        "inverting is transient state, not an edit"
+    );
+    // Inverted bounds are the whole image; delete now clears the outside.
+    h.run(cx, ImageViewCommand::DeleteSelection);
+    let edits_dirty = cx.update(|cx| view.read(cx).is_dirty());
+    assert!(edits_dirty);
+}
+
+#[gpui::test]
+fn crop_to_selection_records_a_crop_step(cx: &mut TestAppContext) {
+    let h = harness(cx, "sel-crop", "a.png", folder);
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::SelectRectangle);
+    h.drag(cx, (5.0, 5.0), (15.0, 15.0));
+    h.run(cx, ImageViewCommand::CropToSelection);
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((10, 10)));
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).selection_bounds()), None);
+    h.run(cx, ImageViewCommand::Undo);
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((40, 30)));
+}
+
+#[gpui::test]
+fn zoom_to_selection_zooms_in_on_the_bounds(cx: &mut TestAppContext) {
+    let h = harness(cx, "sel-zoom", "a.png", folder);
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::SelectRectangle);
+    h.drag(cx, (0.0, 0.0), (10.0, 10.0));
+    h.run(cx, ImageViewCommand::ZoomToSelection);
+    // The live zoom (the session record persists on a debounce).
+    let fit = cx.update(|cx| match view.read(cx).resource() {
+        Resource::Media {
+            state: MediaState::Image { zoom, .. },
+            ..
+        } => zoom.is_fit(),
+        other => panic!("unexpected resource {other:?}"),
+    });
+    assert!(!fit, "zoom to selection leaves fit mode");
+    assert!(
+        !cx.update(|cx| view.read(cx).is_dirty()),
+        "zooming never edits"
+    );
+}
+
+#[gpui::test]
+fn instant_alpha_floods_contiguous_similar_pixels(cx: &mut TestAppContext) {
+    let h = harness(cx, "sel-alpha", "a.png", |dir| {
+        let mut image = image::RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]));
+        for y in 10..18 {
+            for x in 10..18 {
+                image.put_pixel(x, y, image::Rgba([200, 30, 30, 255]));
+            }
+        }
+        image.save(dir.join("a.png")).unwrap();
+    });
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::SelectInstantAlpha);
+
+    // A click on the red block selects just the block.
+    h.multi_drag(cx, &[(12.0, 12.0)]);
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).selection_bounds()),
+        Some(omni_core::media_transforms::CropRect {
+            x: 10,
+            y: 10,
+            width: 8,
+            height: 8
+        })
+    );
+
+    // A fresh click on the blue background selects the whole background,
+    // never jumping the color gap into the block.
+    h.multi_drag(cx, &[(1.0, 1.0)]);
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    let bounds = cx.update(|cx| view.read(cx).selection_bounds()).unwrap();
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (0, 0, 20, 20)
+    );
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+}
+
+#[gpui::test]
+fn copy_selection_puts_the_selected_pixels_on_the_clipboard(cx: &mut TestAppContext) {
+    let h = harness(cx, "sel-copy", "a.png", folder);
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::SelectRectangle);
+    h.drag(cx, (5.0, 5.0), (15.0, 15.0));
+    h.run(cx, ImageViewCommand::CopySelection);
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    assert_eq!(clipboard_png(cx), Some((10, 10)));
+    assert!(
+        !cx.update(|cx| view.read(cx).is_dirty()),
+        "copy never edits"
+    );
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a.png")).unwrap(),
+        (40, 30)
+    );
+
+    // Cut copies too, and then clears as one undoable edit.
+    h.run(cx, ImageViewCommand::CutSelection);
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    assert_eq!(clipboard_png(cx), Some((10, 10)));
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).selection_bounds()), None);
+    h.run(cx, ImageViewCommand::Undo);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+}

@@ -71,6 +71,8 @@ impl ImageView {
         if self.crop.is_some() {
             self.crop = Some(Default::default());
         }
+        // The selection is transient: its pixels changed under it (#449).
+        self.selection.committed = None;
         self.clamp_current_pan();
     }
 

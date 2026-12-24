@@ -60,6 +60,7 @@ use std::{
 mod crop;
 mod orientation;
 mod resize;
+mod selection;
 mod slideshow;
 mod tiff;
 
@@ -1036,6 +1037,12 @@ pub struct ImageView {
     raster_alpha: bool,
     resize_dialog: Option<resize::ResizeDialog>,
     crop: Option<crop::Crop>,
+    /// The canvas selection session (#449): armed tool, committed
+    /// selection, drag. Transient state, never part of the edit history.
+    selection: selection::SelectionSession,
+    /// The pixels the last Copy/Cut Selection extracted (#449), held in
+    /// session memory only — never written to any file.
+    selection_clipboard: Option<RgbaImage>,
     slideshow: slideshow::Slideshow,
     /// The running load. Replacing it cancels a superseded one, so holding an
     /// arrow key never queues a decode for every file passed.
@@ -1113,6 +1120,8 @@ impl ImageView {
             raster_alpha: false,
             resize_dialog: None,
             crop: None,
+            selection: selection::SelectionSession::default(),
+            selection_clipboard: None,
             slideshow: Default::default(),
             load_task: None,
             neighbor: RefCell::default(),
@@ -1186,6 +1195,21 @@ impl ImageView {
             ImageViewCommand::OpenResize => self.can_resize(),
             ImageViewCommand::Crop => self.can_crop(),
             ImageViewCommand::CycleCropAspect => self.crop.is_some(),
+            // Selection tools (#449): arming needs a full-resolution,
+            // honestly-saveable raster; the verbs need a live selection.
+            ImageViewCommand::SelectRectangle
+            | ImageViewCommand::SelectEllipse
+            | ImageViewCommand::SelectLasso
+            | ImageViewCommand::SelectInstantAlpha => self.can_select(),
+            ImageViewCommand::InvertSelection
+            | ImageViewCommand::CopySelection
+            | ImageViewCommand::CutSelection
+            | ImageViewCommand::DeleteSelection
+            | ImageViewCommand::CropToSelection
+            | ImageViewCommand::ZoomToSelection => self.selection_active(),
+            ImageViewCommand::DeselectSelection => {
+                self.selection_active() || self.selection.tool.is_some()
+            }
             ImageViewCommand::StartSlideshow => {
                 !self.slideshow_running() && self.has_folder_neighbor(cx)
             }
@@ -1848,6 +1872,49 @@ impl ImageView {
                 dpi,
             } => self.commit_resize(width, height, resample, dpi, window, cx),
             ImageViewCommand::CycleCropAspect => self.cycle_crop_aspect(cx),
+            // Selection tools (#449). Arming and the pure verbs touch no
+            // pixels; Cut/Delete record one undoable ClearSelection step
+            // each, and Crop to Selection rides the #448 crop seam.
+            ImageViewCommand::SelectRectangle => {
+                self.start_selection(selection::SelectionTool::Rectangle, window, cx)
+            }
+            ImageViewCommand::SelectEllipse => {
+                self.start_selection(selection::SelectionTool::Ellipse, window, cx)
+            }
+            ImageViewCommand::SelectLasso => {
+                self.start_selection(selection::SelectionTool::Lasso, window, cx)
+            }
+            ImageViewCommand::SelectInstantAlpha => {
+                self.start_selection(selection::SelectionTool::InstantAlpha, window, cx)
+            }
+            ImageViewCommand::InvertSelection => self.invert_selection(cx),
+            ImageViewCommand::DeselectSelection => {
+                self.deselect(cx);
+            }
+            ImageViewCommand::DeleteSelection => self.delete_selection(window, cx),
+            ImageViewCommand::CopySelection => self.copy_selection(false, window, cx),
+            ImageViewCommand::CutSelection => self.copy_selection(true, window, cx),
+            ImageViewCommand::CropToSelection => self.crop_to_selection(window, cx),
+            ImageViewCommand::ZoomToSelection => {
+                let Some(selection) = &self.selection.committed else {
+                    return;
+                };
+                let Some(dims) = self.display_dimensions() else {
+                    return;
+                };
+                let bounds = selection.bounds(dims);
+                self.zoom.zoom_to_rect(
+                    f64::from(bounds.x),
+                    f64::from(bounds.y),
+                    f64::from(bounds.width),
+                    f64::from(bounds.height),
+                    iw,
+                    ih,
+                    vw,
+                    vh,
+                );
+                zoomed = true;
+            }
             ImageViewCommand::StartSlideshow => self.start_slideshow(window, cx),
             ImageViewCommand::StopSlideshow => {
                 self.stop_slideshow(cx);
@@ -1942,7 +2009,10 @@ impl ImageView {
         // The op lands on the image as currently shown, so the no-op check
         // runs against the displayed size and carried resolution.
         let size = self.edits.display_size(base);
-        if op.is_noop(size, self.edits.dpi_override().unwrap_or(DEFAULT_IMAGE_DPI)) {
+        if op
+            .clone()
+            .is_noop(size, self.edits.dpi_override().unwrap_or(DEFAULT_IMAGE_DPI))
+        {
             return;
         }
         let was_dirty = self.edits.is_dirty();
@@ -2286,6 +2356,34 @@ impl ImageView {
                 "image-edit-flip-v",
                 "Flip V",
                 ImageViewCommand::FlipViewVertical,
+                cx,
+            ))
+            .child(div().w(px(6.)))
+            // Selection tools (#449): the verbs over a committed selection
+            // (invert, copy/cut/delete, crop/zoom to it) live in the
+            // palette and context menu; the toolbar arms the tools.
+            .child(button(
+                "image-sel-rect",
+                "Rect Select",
+                ImageViewCommand::SelectRectangle,
+                cx,
+            ))
+            .child(button(
+                "image-sel-ellipse",
+                "Oval Select",
+                ImageViewCommand::SelectEllipse,
+                cx,
+            ))
+            .child(button(
+                "image-sel-lasso",
+                "Lasso",
+                ImageViewCommand::SelectLasso,
+                cx,
+            ))
+            .child(button(
+                "image-sel-alpha",
+                "Instant Alpha",
+                ImageViewCommand::SelectInstantAlpha,
                 cx,
             ))
             .child(div().w(px(6.)))
@@ -2985,6 +3083,10 @@ impl ImageView {
             return;
         }
         if self.crop.is_none() {
+            // A selection session owns Esc while anything is active (#449).
+            if event.keystroke.key == "escape" && self.deselect(cx) {
+                cx.stop_propagation();
+            }
             return;
         }
         match event.keystroke.key.as_str() {
@@ -3000,6 +3102,10 @@ impl ImageView {
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.crop.is_some() {
             self.crop_drag_start(event.position, cx);
+        } else if self.error.is_none() && self.selection.tool.is_some() {
+            // An armed selection tool routes drags into selection drawing
+            // instead of panning (#449).
+            self.selection_drag_start(event.position, cx);
         } else if self.error.is_none() {
             self.drag_last = Some(event.position);
         }
@@ -3009,10 +3115,15 @@ impl ImageView {
         if !event.dragging() {
             self.drag_last = None;
             self.crop_drag_end();
+            self.selection_drag_end(cx);
             return;
         }
         if self.crop.is_some() {
             self.crop_drag_move(event.position, cx);
+            return;
+        }
+        if self.selection.drag.is_some() {
+            self.selection_drag_move(event.position, cx);
             return;
         }
         let Some(last) = self.drag_last else {
@@ -3029,9 +3140,10 @@ impl ImageView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.drag_last = None;
         self.crop_drag_end();
+        self.selection_drag_end(cx);
     }
 }
 
@@ -3458,6 +3570,7 @@ impl Render for ImageView {
             )
             .on_key_down(cx.listener(Self::on_key_down))
             .children(self.crop_overlay(cx))
+            .children(self.selection_overlay(cx))
             .children(self.resize_card(cx))
             .children(self.edit_toolbar(cx))
             .context_menu(context_menu);

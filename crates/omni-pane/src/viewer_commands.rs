@@ -49,6 +49,35 @@ pub(crate) enum ImageViewCommand {
     /// Cycle the crop rectangle's aspect constraint between freeform and the
     /// original ratio (#448). Only offered while crop mode is open.
     CycleCropAspect,
+    /// Arm a canvas selection tool (#449). While armed, canvas drags draw a
+    /// selection instead of panning; the committed selection is transient
+    /// viewer state — only the destructive verbs that consume it (Cut,
+    /// Delete) record edit-session steps.
+    SelectRectangle,
+    SelectEllipse,
+    SelectLasso,
+    /// Click-based contiguous color-similarity selection (#449): the click
+    /// seeds a bounded-tolerance flood over the shown pixels.
+    SelectInstantAlpha,
+    /// Invert the active selection. Transient selection state; never an
+    /// edit op.
+    InvertSelection,
+    /// Put the selected pixels on the clipboard as PNG and in the tab's
+    /// session clipboard. No pixels change.
+    CopySelection,
+    /// Copy the selected pixels, then clear them to transparency as one
+    /// undoable edit.
+    CutSelection,
+    /// Clear the selected pixels to transparency as one undoable edit.
+    DeleteSelection,
+    /// Commit the selection's bounding box as one undoable crop through
+    /// the #448 `commit_crop` seam.
+    CropToSelection,
+    /// Zoom so the selection fills the viewport.
+    ZoomToSelection,
+    /// Clear the active selection, or disarm the armed tool when none.
+    /// Bound to Escape while the canvas owns focus.
+    DeselectSelection,
     /// Commit the drawn rectangle (displayed image pixels) as one undoable
     /// crop edit (#448). Dispatched by the crop overlay; no palette row.
     ApplyCrop {
@@ -128,6 +157,17 @@ impl ImageViewCommand {
                 self,
                 Self::Crop
                     | Self::CycleCropAspect
+                    | Self::SelectRectangle
+                    | Self::SelectEllipse
+                    | Self::SelectLasso
+                    | Self::SelectInstantAlpha
+                    | Self::InvertSelection
+                    | Self::CopySelection
+                    | Self::CutSelection
+                    | Self::DeleteSelection
+                    | Self::CropToSelection
+                    | Self::ZoomToSelection
+                    | Self::DeselectSelection
                     | Self::OpenResize
                     | Self::ApplyCrop { .. }
                     | Self::ResizeTo { .. }
@@ -200,6 +240,17 @@ impl ImageViewCommand {
             | Self::Crop
             | Self::CycleCropAspect
             | Self::ApplyCrop { .. }
+            | Self::SelectRectangle
+            | Self::SelectEllipse
+            | Self::SelectLasso
+            | Self::SelectInstantAlpha
+            | Self::InvertSelection
+            | Self::CopySelection
+            | Self::CutSelection
+            | Self::DeleteSelection
+            | Self::CropToSelection
+            | Self::ZoomToSelection
+            | Self::DeselectSelection
             | Self::OpenResize
             | Self::ResizeTo { .. }
             | Self::ToggleSvgSource
