@@ -15,14 +15,15 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 use omni_core::convert::{
-    self, EngineAvailability, FidelitySeverity, FormatId, OperationKind, OptionField, OptionKind,
-    OptionSchema, OptionValue, OptionValues, RouteProvider, SourceInfo, TargetOption,
-    ValidationError,
+    self, BatchPlan, BatchRequest, BatchSource, EngineAvailability, FidelitySeverity, FormatId,
+    OperationKind, OptionField, OptionKind, OptionSchema, OptionValue, OptionValues, OutputPolicy,
+    RouteProvider, SourceInfo, TargetOption, ValidationError,
 };
 use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
+use omni_core::tools::ToolCapabilities;
 
 use crate::Workspace;
-use crate::commands::Overlay;
+use crate::commands::{Command, Overlay};
 use crate::jobs::JobManager;
 
 /// Source snapshot captured when `ConvertSheet` opens. Runtime-only; dropped
@@ -46,6 +47,62 @@ pub(crate) struct FieldInputs {
     pub(crate) secondary: Option<Entity<InputState>>,
 }
 
+/// How many output names and skipped members the batch summary lists.
+const BATCH_LINES: usize = 5;
+
+/// The multi-file half of an open sheet (#624).
+pub(crate) struct BatchState {
+    pub(crate) sources: Vec<BatchSource>,
+    pub(crate) output: OutputPolicy,
+    pub(crate) plan: BatchPlan,
+    /// `source → output` lines for the first runnable members.
+    pub(crate) previews: Vec<String>,
+    caps: ToolCapabilities,
+    /// Holds keyboard focus when there is no target filter (`Optimize`).
+    focus: gpui::FocusHandle,
+}
+
+impl BatchState {
+    fn replan(
+        &mut self,
+        operation: OperationKind,
+        target: Option<FormatId>,
+        values: &OptionValues,
+    ) {
+        let request = BatchRequest {
+            operation,
+            target,
+            values: values.clone(),
+            output: self.output.clone(),
+        };
+        self.plan = convert::plan_batch(&self.sources, &request, &self.caps);
+        self.previews = self
+            .plan
+            .preview_outputs(BATCH_LINES)
+            .into_iter()
+            .map(|(source, output)| format!("{} → {}", crate::name(source), crate::name(&output)))
+            .collect();
+    }
+
+    fn targets(&self, operation: OperationKind, info: &SourceInfo) -> Vec<TargetOption> {
+        if operation != OperationKind::Optimize {
+            return convert::batch_targets(&self.sources, operation, &self.caps);
+        }
+        // Every file keeps its own format: one stand-in carries the form.
+        vec![TargetOption {
+            route_id: "batch.optimize",
+            target: info.format,
+            operation,
+            engine: convert::EngineTier::BuiltIn,
+            availability: EngineAvailability::Available,
+            schema: OptionSchema::empty(),
+            notes: Vec::new(),
+            summary: "Each file is re-encoded in its own format",
+            provider: RouteProvider::PlannedOnly,
+        }]
+    }
+}
+
 /// Runtime-only state of an open `ConvertSheet` overlay.
 pub(crate) struct ConvertSheet {
     pub(crate) operation: OperationKind,
@@ -60,6 +117,7 @@ pub(crate) struct ConvertSheet {
     pub(crate) parse_errors: BTreeMap<(&'static str, u8), String>,
     pub(crate) errors: Vec<ValidationError>,
     pub(crate) preview_name: Option<String>,
+    pub(crate) batch: Option<BatchState>,
 }
 
 impl ConvertSheet {
@@ -89,6 +147,9 @@ impl ConvertSheet {
     }
 
     pub(crate) fn can_run(&self) -> bool {
+        if let Some(batch) = &self.batch {
+            return batch.plan.runnable() > 0 && self.errors.is_empty();
+        }
         let Some(opt) = self.selected_option() else {
             return false;
         };
@@ -101,13 +162,23 @@ impl ConvertSheet {
         self.preview_name.as_deref()
     }
 
+    fn replan(&mut self) {
+        if let Some(batch) = &mut self.batch {
+            batch.replan(self.operation, self.selected_target, &self.values);
+        }
+    }
+
     fn refresh_preview_name(&mut self) {
+        if self.batch.is_some() {
+            return;
+        }
         self.preview_name = self.selected_option().map(|opt| {
             convert::preview_output_name(&self.source.base_path, self.operation, opt.target)
         });
     }
 
     fn revalidate(&mut self) {
+        self.replan();
         self.errors =
             match convert::validate_options_for(&self.schema, &self.source.info, &self.values) {
                 Ok(()) => Vec::new(),
@@ -136,6 +207,10 @@ impl ConvertSheet {
         };
         self.selected_target = Some(target);
         self.schema = opt.schema;
+        if let Some(batch) = &mut self.batch {
+            batch.replan(self.operation, Some(target), &OptionValues::new());
+            self.schema = batch.plan.schema.clone();
+        }
         self.values = self.schema.defaults(&self.source.info);
         self.field_inputs = build_field_inputs(&self.schema, &self.values, window, cx);
         self.parse_errors.clear();
@@ -425,45 +500,9 @@ impl Workspace {
             self.report_toast("No convertible file in the active tab", cx);
             return;
         };
-        let needs_scan = !crate::engines::has_scanned(cx);
         let caps = crate::engines::capabilities(cx);
         let targets = convert::available_targets_for_source(&source.info, operation, &caps);
-        if needs_scan {
-            let registry = crate::engines::current_registry(cx);
-            let scan = cx
-                .background_executor()
-                .spawn(async move { registry.rescan() });
-            cx.spawn_in(window, async move |weak, cx| {
-                let found = scan.await;
-                let _ = cx.update(|_w, cx| {
-                    crate::engines::store_scan(found.clone(), cx);
-                });
-                let _ = weak.update_in(cx, |this, w, cx| {
-                    let Some(sheet) = this.convert_sheet_mut() else {
-                        return;
-                    };
-                    let targets = convert::available_targets_for_source(
-                        &sheet.source.info,
-                        sheet.operation,
-                        &found,
-                    );
-                    let keep = sheet.selected_target;
-                    sheet.targets = targets;
-                    sheet.target_focus =
-                        build_target_focus(&sheet.targets, &sheet.target_focus, cx);
-                    if let Some(target) = keep
-                        .filter(|t| sheet.targets.iter().any(|opt| opt.target == *t))
-                        .or_else(|| sheet.targets.first().map(|opt| opt.target))
-                    {
-                        sheet.select_target(target, w, cx);
-                    } else {
-                        sheet.preview_name = None;
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+        self.rescan_engines_for_sheet(window, cx);
         if targets.is_empty() {
             self.report_toast(
                 format!(
@@ -475,6 +514,115 @@ impl Workspace {
             );
             return;
         }
+        self.present_convert_sheet(operation, source, targets, None, window, cx);
+    }
+
+    /// Open `ConvertSheet` over a file selection (#624).
+    pub(crate) fn open_batch_sheet(
+        &mut self,
+        operation: OperationKind,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sources: Vec<BatchSource> = paths.iter().map(|p| BatchSource::probe(p)).collect();
+        let infos = || sources.iter().filter_map(|s| s.info.as_ref());
+        if !convert::batch_applicable(&paths, operation) {
+            self.report_toast("No convertible file in the selection", cx);
+            return;
+        }
+        let Some(mut info) = infos().next().cloned() else {
+            self.report_toast("No convertible file in the selection", cx);
+            return;
+        };
+        info.has_alpha = infos().any(|i| i.has_alpha);
+        info.is_animated = infos().any(|i| i.is_animated);
+        let source = ConvertSource {
+            info,
+            display_name: match paths.as_slice() {
+                [only] => crate::name(only),
+                _ => format!("{} items selected", paths.len()),
+            },
+            base_path: paths[0].clone(),
+            editor_snapshot: None,
+        };
+        let batch = BatchState {
+            sources,
+            output: OutputPolicy::Sibling,
+            plan: convert::plan_batch(
+                &[],
+                &BatchRequest {
+                    operation,
+                    target: None,
+                    values: OptionValues::new(),
+                    output: OutputPolicy::Sibling,
+                },
+                &crate::engines::capabilities(cx),
+            ),
+            previews: Vec::new(),
+            caps: crate::engines::capabilities(cx),
+            focus: cx.focus_handle(),
+        };
+        let targets = batch.targets(operation, &source.info);
+        self.rescan_engines_for_sheet(window, cx);
+        self.present_convert_sheet(operation, source, targets, Some(batch), window, cx);
+    }
+
+    /// First open of a session: probe local engines, then refresh the sheet.
+    fn rescan_engines_for_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::engines::has_scanned(cx) {
+            return;
+        }
+        let registry = crate::engines::current_registry(cx);
+        let scan = cx
+            .background_executor()
+            .spawn(async move { registry.rescan() });
+        cx.spawn_in(window, async move |weak, cx| {
+            let found = scan.await;
+            let _ = cx.update(|_w, cx| {
+                crate::engines::store_scan(found.clone(), cx);
+            });
+            let _ = weak.update_in(cx, |this, w, cx| {
+                let Some(sheet) = this.convert_sheet_mut() else {
+                    return;
+                };
+                let targets = match &mut sheet.batch {
+                    Some(batch) => {
+                        batch.caps = found;
+                        batch.targets(sheet.operation, &sheet.source.info)
+                    }
+                    None => convert::available_targets_for_source(
+                        &sheet.source.info,
+                        sheet.operation,
+                        &found,
+                    ),
+                };
+                let keep = sheet.selected_target;
+                sheet.targets = targets;
+                sheet.target_focus = build_target_focus(&sheet.targets, &sheet.target_focus, cx);
+                if let Some(target) = keep
+                    .filter(|t| sheet.targets.iter().any(|opt| opt.target == *t))
+                    .or_else(|| sheet.targets.first().map(|opt| opt.target))
+                {
+                    sheet.select_target(target, w, cx);
+                } else {
+                    sheet.preview_name = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn present_convert_sheet(
+        &mut self,
+        operation: OperationKind,
+        source: ConvertSource,
+        targets: Vec<TargetOption>,
+        batch: Option<BatchState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter target format…"));
         cx.subscribe_in(
             &filter,
@@ -490,7 +638,12 @@ impl Workspace {
             },
         )
         .detach();
-        filter.update(cx, |input, cx| input.focus(window, cx));
+        match &batch {
+            Some(batch) if operation == OperationKind::Optimize => {
+                batch.focus.focus(window);
+            }
+            _ => filter.update(cx, |input, cx| input.focus(window, cx)),
+        }
 
         let initial_target = targets
             .iter()
@@ -511,6 +664,7 @@ impl Workspace {
             parse_errors: BTreeMap::new(),
             errors: Vec::new(),
             preview_name: None,
+            batch,
         };
         if let Some(target) = initial_target {
             sheet.select_target(target, window, cx);
@@ -738,6 +892,91 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Where a batch writes: a chosen folder, or beside each original.
+    pub(crate) fn convert_set_destination(
+        &mut self,
+        folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        let Some(batch) = &mut sheet.batch else {
+            return;
+        };
+        batch.output = folder.map_or(OutputPolicy::Sibling, OutputPolicy::Folder);
+        sheet.replan();
+        cx.notify();
+    }
+
+    fn convert_choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(Ok(Some(mut paths))) = chosen.await
+                && let Some(folder) = paths.pop()
+            {
+                let _ = weak.update(cx, |this, cx| {
+                    this.convert_set_destination(Some(folder), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The selection of two or more files that batch commands act on, in the
+    /// order the Inspector summarises it. Empty otherwise.
+    pub(crate) fn multi_selection(&self, cx: &App) -> Vec<PathBuf> {
+        if let Some(paths) = &self.inspected_multi {
+            return if paths.len() >= 2 {
+                paths.clone()
+            } else {
+                Vec::new()
+            };
+        }
+        let live = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_directory())
+            .map(|files| files.read(cx).selected_paths())
+            .unwrap_or_default();
+        if live.len() >= 2 {
+            return live;
+        }
+        if self.state.explorer() {
+            let sidebar = self.explorer.read(cx).selected_paths();
+            if sidebar.len() >= 2 {
+                return sidebar;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Inspector `Transforms` rows for a multi-selection.
+    pub(crate) fn batch_transforms(&self, cx: &App) -> Vec<(&'static str, Command)> {
+        let paths = self.multi_selection(cx);
+        [
+            (
+                "Batch Convert…",
+                Command::BatchConvert,
+                OperationKind::Convert,
+            ),
+            (
+                "Batch Optimize…",
+                Command::BatchOptimize,
+                OperationKind::Optimize,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, _, operation)| convert::batch_applicable(&paths, *operation))
+        .map(|(label, command, _)| (label, command))
+        .collect()
+    }
+
     pub(crate) fn convert_sheet_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.convert_sheet_mut().is_none() {
             return;
@@ -754,6 +993,11 @@ impl Workspace {
         };
         if !sheet.can_run() {
             cx.notify();
+            return;
+        }
+        if let Some(batch) = &sheet.batch {
+            let job = batch.plan.clone().into_job();
+            self.submit_convert_job(job, window, cx);
             return;
         }
         let Some(opt) = sheet.selected_option().cloned() else {
@@ -825,7 +1069,10 @@ impl Workspace {
             ),
             RouteProvider::PlannedOnly => return,
         };
+        self.submit_convert_job(job, window, cx);
+    }
 
+    fn submit_convert_job(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlay();
         self.ensure_visible(window, cx);
         JobManager::global(cx).update(cx, |jobs, cx| {
@@ -851,6 +1098,9 @@ pub(crate) fn render_overlay_convert(
     let selected = sheet.selected_option();
     let can_run = sheet.can_run();
     let preview = sheet.preview_name().map(str::to_owned);
+    let batch = sheet.batch.as_ref();
+    let choosing_target = batch.is_none() || sheet.operation != OperationKind::Optimize;
+    let batch_summary = batch.map(|batch| render_batch_summary(batch, cx));
 
     let target_chips: Vec<_> = filtered
         .into_iter()
@@ -898,7 +1148,7 @@ pub(crate) fn render_overlay_convert(
         })
         .collect();
 
-    let engine_badge = selected.map(|opt| {
+    let engine_badge = selected.filter(|_| choosing_target).map(|opt| {
         let (text, is_ok) = match &opt.availability {
             EngineAvailability::Available if matches!(opt.provider, RouteProvider::PlannedOnly) => {
                 (format!("{} · Planned", opt.engine.badge_label()), false)
@@ -933,6 +1183,9 @@ pub(crate) fn render_overlay_convert(
         .collect();
 
     let fidelity_notes = selected.map(|opt| {
+        if let Some(batch) = batch {
+            return batch.plan.notes.clone();
+        }
         let route = convert::ConversionRoute {
             id: opt.route_id,
             sources: &[],
@@ -953,6 +1206,7 @@ pub(crate) fn render_overlay_convert(
         .flex_col()
         .gap_3()
         .text_size(px(13.))
+        .when_some(batch, |el, batch| el.track_focus(&batch.focus))
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
             match event.keystroke.key.as_str() {
                 "escape" => {
@@ -984,15 +1238,25 @@ pub(crate) fn render_overlay_convert(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                    "{} · {}",
-                    sheet.source.display_name,
-                    sheet.source.info.format.label()
-                )))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if batch.is_some() {
+                            sheet.source.display_name.clone()
+                        } else {
+                            format!(
+                                "{} · {}",
+                                sheet.source.display_name,
+                                sheet.source.info.format.label()
+                            )
+                        }),
+                )
                 .children(engine_badge),
         )
-        .child(Input::new(&sheet.filter).tab_index(1))
-        .child(div().flex().flex_wrap().gap_1().children(target_chips))
+        .when(choosing_target, |el| {
+            el.child(Input::new(&sheet.filter).tab_index(1))
+                .child(div().flex().flex_wrap().gap_1().children(target_chips))
+        })
         .when_some(selected, |el, opt| {
             el.child(
                 div()
@@ -1028,6 +1292,7 @@ pub(crate) fn render_overlay_convert(
                     })),
             )
         })
+        .children(batch_summary)
         .when_some(preview, |el, name| {
             el.child(
                 div()
@@ -1071,6 +1336,78 @@ pub(crate) fn render_overlay_convert(
                         })),
                 ),
         )
+        .into_any_element()
+}
+
+fn render_batch_summary(batch: &BatchState, cx: &mut Context<Workspace>) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let runnable = batch.plan.runnable();
+    let skipped: Vec<String> = batch
+        .plan
+        .skipped()
+        .map(|(path, why)| format!("{} — {why}", crate::name(path)))
+        .collect();
+    let destination = match &batch.output {
+        OutputPolicy::Sibling => "Beside each original".to_owned(),
+        OutputPolicy::Folder(folder) => folder.display().to_string(),
+    };
+    let line = |text: String| div().text_size(px(11.)).text_color(muted).child(text);
+    div()
+        .debug_selector(|| "convert-batch-summary".into())
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_size(px(12.))
+        .child(format!("{runnable} compatible · {} skipped", skipped.len()))
+        .when(!skipped.is_empty(), |el| {
+            el.child(
+                div()
+                    .id("convert-batch-skipped")
+                    .debug_selector(|| "convert-batch-skipped".into())
+                    .max_h(px(96.))
+                    .overflow_y_scroll()
+                    .children(skipped.into_iter().map(line)),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().min_w_0().truncate().child(destination))
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .when(batch.output != OutputPolicy::Sibling, |el| {
+                            el.child(
+                                Button::new("convert-beside")
+                                    .xsmall()
+                                    .label("Beside Originals")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.convert_set_destination(None, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("convert-choose-folder")
+                                .xsmall()
+                                .label("Choose Folder…")
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.convert_choose_folder(w, cx);
+                                })),
+                        ),
+                ),
+        )
+        .children(batch.previews.iter().cloned().map(line))
+        .when(runnable > batch.previews.len(), |el| {
+            el.child(line(format!(
+                "…and {} more",
+                runnable - batch.previews.len()
+            )))
+        })
         .into_any_element()
 }
 

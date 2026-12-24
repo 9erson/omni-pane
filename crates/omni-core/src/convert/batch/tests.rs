@@ -1,0 +1,194 @@
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::convert::OptionValue;
+use crate::jobs::{JobItemOutcome, JobQueue, JobState, SchedulerPolicy};
+
+fn png(path: &Path) {
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]))
+        .save_with_format(path, image::ImageFormat::Png)
+        .unwrap();
+}
+
+fn request(operation: OperationKind, target: Option<FormatId>) -> BatchRequest {
+    BatchRequest {
+        operation,
+        target,
+        values: OptionValues::new(),
+        output: OutputPolicy::Sibling,
+    }
+}
+
+/// a.png, b.json, c.jpg (corrupt), a folder and a missing file.
+fn fixtures(dir: &Path) -> Vec<BatchSource> {
+    png(&dir.join("a.png"));
+    std::fs::write(dir.join("b.json"), "{}").unwrap();
+    std::fs::write(dir.join("c.jpg"), "not a jpeg").unwrap();
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    ["a.png", "b.json", "c.jpg", "folder", "gone.png"]
+        .iter()
+        .map(|name| BatchSource::probe(&dir.join(name)))
+        .collect()
+}
+
+fn run(queue: &mut JobQueue, job: Job) -> crate::jobs::JobId {
+    let id = queue.enqueue(job, 0);
+    let run = queue.start_ready(0).remove(0);
+    let report = run.run();
+    queue.finish(id, report, 1);
+    id
+}
+
+#[test]
+fn mixed_selection_plans_each_member_with_a_reason_for_every_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = fixtures(dir.path());
+    let caps = ToolCapabilities::default();
+    let targets: Vec<FormatId> = batch_targets(&sources, OperationKind::Convert, &caps)
+        .iter()
+        .map(|t| t.target)
+        .collect();
+    assert!(targets.contains(&FormatId::WebP) && targets.contains(&FormatId::Yaml));
+
+    let plan = plan_batch(
+        &sources,
+        &request(OperationKind::Convert, Some(FormatId::Jpeg)),
+        &caps,
+    );
+    assert_eq!(plan.runnable(), 1);
+    let skipped: Vec<(String, &str)> = plan
+        .skipped()
+        .map(|(p, why)| (p.file_name().unwrap().to_string_lossy().into_owned(), why))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            ("b.json".into(), "JSON cannot be converted to JPEG"),
+            ("c.jpg".into(), "Already JPEG"),
+            ("folder".into(), "Folders are not converted"),
+            ("gone.png".into(), "File not found"),
+        ]
+    );
+}
+
+#[test]
+fn optimize_keeps_each_format_and_merges_the_option_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = fixtures(dir.path());
+    let plan = plan_batch(
+        &sources,
+        &request(OperationKind::Optimize, None),
+        &ToolCapabilities::default(),
+    );
+    assert_eq!(plan.runnable(), 3);
+    let keys: Vec<_> = plan.schema.fields.iter().map(|f| f.key).collect();
+    assert!(keys.contains(&"resize_percent") && keys.contains(&"line_endings"));
+    assert!(plan.validate().is_ok());
+    let mut bad = request(OperationKind::Optimize, None);
+    bad.values.insert("quality".into(), OptionValue::Int(0));
+    assert!(
+        plan_batch(&sources, &bad, &ToolCapabilities::default())
+            .validate()
+            .is_err()
+    );
+}
+
+#[test]
+fn audio_without_ffmpeg_is_skipped_naming_the_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("song.wav");
+    std::fs::write(&song, "RIFF").unwrap();
+    let plan = plan_batch(
+        &[BatchSource::probe(&song)],
+        &request(OperationKind::Convert, Some(FormatId::Mp3)),
+        &ToolCapabilities::default(),
+    );
+    let why: Vec<_> = plan.skipped().map(|(_, why)| why).collect();
+    assert_eq!(why, ["Requires FFmpeg (not installed)"]);
+}
+
+#[test]
+fn applicability_needs_one_runnable_member() {
+    let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let convert = |names: &[&str]| batch_applicable(&paths(names), OperationKind::Convert);
+    assert!(convert(&["/x/a.png", "/x/b.bin"]));
+    assert!(!convert(&["/x/a.bin", "/x/b.pdf", "/x/c.svg"]));
+    assert!(!batch_applicable(
+        &paths(&["/x/a.pdf"]),
+        OperationKind::Optimize
+    ));
+}
+
+#[test]
+fn job_converts_valid_members_isolates_failures_and_retries_only_them() {
+    let dir = tempfile::tempdir().unwrap();
+    png(&dir.path().join("good.png"));
+    std::fs::write(dir.path().join("broken.png"), "not a png").unwrap();
+    png(&dir.path().join("locked.png"));
+    let locked = dir.path().join("locked.png");
+    let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&locked, perms).unwrap();
+    std::fs::write(dir.path().join("good.jpg"), "keep me").unwrap();
+    std::fs::write(dir.path().join("note.pdf"), "%PDF").unwrap();
+    let sources: Vec<_> = ["good.png", "broken.png", "locked.png", "note.pdf"]
+        .iter()
+        .map(|n| BatchSource::probe(&dir.path().join(n)))
+        .collect();
+    let plan = plan_batch(
+        &sources,
+        &request(OperationKind::Convert, Some(FormatId::Jpeg)),
+        &ToolCapabilities::default(),
+    );
+    let previews: Vec<_> = plan
+        .preview_outputs(5)
+        .into_iter()
+        .map(|(_, out)| out.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(previews, ["good-1.jpg", "broken.jpg", "locked.jpg"]);
+
+    let mut queue = JobQueue::new(SchedulerPolicy::for_cores(1));
+    let id = run(&mut queue, plan.into_job());
+    let record = queue.get(id).unwrap();
+    assert_eq!(record.state(), JobState::CompletedWithErrors);
+    let summary = record.summary();
+    assert_eq!(
+        (summary.written, summary.skipped, summary.failed),
+        (2, 1, 1)
+    );
+    assert!(dir.path().join("good-1.jpg").exists());
+    assert!(dir.path().join("locked.jpg").exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("good.jpg")).unwrap(),
+        b"keep me"
+    );
+
+    png(&dir.path().join("broken.png"));
+    let retry = queue.retry_failed(id).unwrap();
+    let id = run(&mut queue, retry);
+    let outcomes = queue.get(id).unwrap().outcomes();
+    assert!(
+        matches!(outcomes, [JobItemOutcome::Written { output, .. }] if output.ends_with("broken.jpg"))
+    );
+}
+
+#[test]
+fn a_chosen_folder_receives_every_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    png(&dir.path().join("a.png"));
+    std::fs::write(dir.path().join("b.json"), "{\"a\":1}").unwrap();
+    let sources = [
+        BatchSource::probe(&dir.path().join("a.png")),
+        BatchSource::probe(&dir.path().join("b.json")),
+    ];
+    let mut optimize = request(OperationKind::Optimize, None);
+    optimize.output = OutputPolicy::Folder(out.clone());
+    let job = plan_batch(&sources, &optimize, &ToolCapabilities::default()).into_job();
+    let mut queue = JobQueue::new(SchedulerPolicy::for_cores(1));
+    let id = run(&mut queue, job);
+    assert_eq!(queue.get(id).unwrap().state(), JobState::Succeeded);
+    assert!(out.join("a-compressed.png").exists());
+    assert!(out.join("b-compressed.json").exists());
+}

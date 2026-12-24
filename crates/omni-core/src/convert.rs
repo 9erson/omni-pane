@@ -3,10 +3,15 @@
 //! routing, dynamic fidelity disclosures, and collision-free sibling preview
 //! naming.
 
+mod batch;
 pub mod exec;
 mod routes;
 pub mod schema;
 
+pub use batch::{
+    BatchItem, BatchPlan, BatchRequest, BatchSource, ItemPlan, OutputPolicy, batch_applicable,
+    batch_targets, plan_batch,
+};
 pub use schema::{
     OptionField, OptionKind, OptionSchema, OptionValue, OptionValues, ValidationError,
     VisibilityCondition, parse_color_hex, parse_page_range, validate_options, validate_options_for,

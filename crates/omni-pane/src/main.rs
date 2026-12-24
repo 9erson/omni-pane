@@ -5,6 +5,8 @@ mod archive_selection_test;
 mod audio;
 #[cfg(test)]
 mod audio_dispatch_test;
+#[cfg(test)]
+mod batch_convert_test;
 mod browser;
 #[cfg(test)]
 mod clipboard_dispatch_test;

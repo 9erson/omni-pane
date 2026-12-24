@@ -64,6 +64,9 @@ pub enum ExplorerMenuAction {
     Paste,
     TerminalHere,
     Undo,
+    /// #624: convert the selected files; only present when one applies.
+    BatchConvert,
+    BatchOptimize,
 }
 
 /// Everything the builder needs to know about the right-clicked target.
@@ -98,6 +101,8 @@ pub struct ExplorerMenuFlags {
     pub open_with_available: bool,
     pub copy_name_available: bool,
     pub get_info_available: bool,
+    pub batch_convert_available: bool,
+    pub batch_optimize_available: bool,
 }
 
 impl Default for ExplorerMenuFlags {
@@ -108,6 +113,8 @@ impl Default for ExplorerMenuFlags {
             open_with_available: false,
             copy_name_available: false,
             get_info_available: false,
+            batch_convert_available: false,
+            batch_optimize_available: false,
         }
     }
 }
@@ -161,6 +168,8 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::Paste => "Paste",
         ExplorerMenuAction::TerminalHere => "Terminal Here",
         ExplorerMenuAction::Undo => "Undo",
+        ExplorerMenuAction::BatchConvert => "Batch Convert…",
+        ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
     }
 }
 
@@ -412,6 +421,13 @@ pub fn build_explorer_menu(
             None,
         );
     }
+    // #624: conversions of the selection, hidden when nothing applies.
+    if flags.batch_convert_available {
+        item(&mut entries, ExplorerMenuAction::BatchConvert, true, None);
+    }
+    if flags.batch_optimize_available {
+        item(&mut entries, ExplorerMenuAction::BatchOptimize, true, None);
+    }
     // #332: batch move/copy actions also disable on a protected member or
     // an unwritable parent anywhere in the slice.
     item(
@@ -443,6 +459,18 @@ pub fn build_explorer_menu(
     );
     if flags.undo_available {
         item(&mut entries, ExplorerMenuAction::Undo, true, None);
+    }
+    // A single file is not a "batch" to the reader.
+    if single {
+        for entry in &mut entries {
+            if let MenuEntry::Item(item) = entry {
+                match item.command {
+                    ExplorerMenuAction::BatchConvert => item.label = "Convert…".into(),
+                    ExplorerMenuAction::BatchOptimize => item.label = "Optimize / Compress…".into(),
+                    _ => {}
+                }
+            }
+        }
     }
     MenuDescriptor::new(entries)
 }
@@ -531,6 +559,35 @@ mod tests {
 
     fn actions(descriptor: &MenuDescriptor<ExplorerMenuAction>) -> Vec<ExplorerMenuAction> {
         descriptor.items().map(|i| i.command).collect()
+    }
+
+    #[test]
+    fn batch_entries_appear_only_when_applicable_on_both_surfaces() {
+        let flags = ExplorerMenuFlags {
+            batch_convert_available: true,
+            batch_optimize_available: true,
+            ..Default::default()
+        };
+        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
+            for (count, convert, optimize) in [
+                (1, "Convert…", "Optimize / Compress…"),
+                (3, "Batch Convert…", "Batch Optimize…"),
+            ] {
+                let mut selection = target();
+                selection.selection_count = count;
+                let labels: Vec<String> =
+                    build_explorer_menu_default(surface, &selection, flags, false, &[])
+                        .items()
+                        .map(|i| i.label.clone())
+                        .collect();
+                assert!(labels.iter().any(|l| l == convert), "{surface:?} {count}");
+                assert!(labels.iter().any(|l| l == optimize), "{surface:?} {count}");
+            }
+            let none =
+                build_explorer_menu_default(surface, &target(), Default::default(), false, &[]);
+            assert!(!actions(&none).contains(&ExplorerMenuAction::BatchConvert));
+            assert!(!actions(&none).contains(&ExplorerMenuAction::BatchOptimize));
+        }
     }
 
     #[test]
@@ -1158,6 +1215,7 @@ mod tests {
             open_with_available: true,
             copy_name_available: true,
             get_info_available: true,
+            ..Default::default()
         };
         let mut t = target();
         t.folder = true;

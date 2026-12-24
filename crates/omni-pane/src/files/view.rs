@@ -2010,10 +2010,16 @@ impl Files {
                 _ => None,
             })
             .collect();
+        let applies = |operation| omni_core::convert::batch_applicable(&ordered, operation);
+        let flags = ExplorerMenuFlags {
+            batch_convert_available: applies(omni_core::convert::OperationKind::Convert),
+            batch_optimize_available: applies(omni_core::convert::OperationKind::Optimize),
+            ..self.explorer_menu_flags()
+        };
         let descriptor = build_explorer_menu_multi(
             surface,
             &targets,
-            self.explorer_menu_flags(),
+            flags,
             &open_with_apps,
             &mut |action, hint| explorer_menu_hint(action, hint, w),
         );
@@ -2265,6 +2271,18 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         match action {
+            ExplorerMenuAction::BatchConvert => self.dispatch_explicit(
+                crate::commands::Command::BatchConvert,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::BatchOptimize => self.dispatch_explicit(
+                crate::commands::Command::BatchOptimize,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
             ExplorerMenuAction::Open => {
                 // #335: a multi-selection opens as one batch through the
                 // same seam the keyboard and command paths use; single-item

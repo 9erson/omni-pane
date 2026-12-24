@@ -1,0 +1,390 @@
+//! Batch planning and execution (#624): one plan for a homogeneous or mixed
+//! multi-file selection, with per-item skip reasons, and the [`Job`] that runs
+//! it. Callers probe the selection once with [`BatchSource::probe`], call
+//! [`plan_batch`] as options change, then submit [`BatchPlan::into_job`].
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use super::{
+    FidelityNote, FormatId, OperationKind, OptionSchema, OptionValues, RouteProvider, SourceInfo,
+    TargetOption, ValidationError, available_targets_for_source, base_output_name, exec,
+    fidelity_notes, registry_routes, resolve_route, schema,
+};
+use crate::jobs::{Collision, ConcurrencyClass, Job, JobContext, JobKind, JobStage};
+use crate::tools::ToolCapabilities;
+
+/// One selected path, inspected once. `problem` is set when it can never be
+/// converted, whatever the operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchSource {
+    pub path: PathBuf,
+    pub info: Option<SourceInfo>,
+    pub problem: Option<String>,
+}
+
+impl BatchSource {
+    pub fn probe(path: &Path) -> Self {
+        let checked = match std::fs::metadata(path) {
+            Err(_) => Err("File not found".to_owned()),
+            Ok(meta) if meta.is_dir() => Err("Folders are not converted".to_owned()),
+            Ok(meta) if !meta.is_file() => Err("Not a regular file".to_owned()),
+            Ok(_) => std::fs::File::open(path)
+                .map_err(|e| format!("Cannot be read: {e}"))
+                .and_then(|_| {
+                    SourceInfo::from_path(path).ok_or_else(|| "Unsupported format".to_owned())
+                }),
+        };
+        let (info, problem) = match checked {
+            Ok(info) => (Some(info), None),
+            Err(problem) => (None, Some(problem)),
+        };
+        Self {
+            path: path.to_path_buf(),
+            info,
+            problem,
+        }
+    }
+}
+
+/// Whether any of `paths` has a runnable route for `operation`. Extension-only,
+/// so menus and palette gating can call it freely.
+pub fn batch_applicable(paths: &[PathBuf], operation: OperationKind) -> bool {
+    let routes = registry_routes();
+    paths.iter().any(|path| {
+        !path.is_dir()
+            && SourceInfo::from_path_hint(path).is_some_and(|info| {
+                routes.iter().any(|route| {
+                    route.operation == operation
+                        && route.provider != RouteProvider::PlannedOnly
+                        && route.supports_source(&info)
+                        && (operation != OperationKind::Convert || converts(&info, route.target))
+                })
+            })
+    })
+}
+
+/// Converting to the source's own format only makes sense for plist rewrites.
+fn converts(info: &SourceInfo, target: FormatId) -> bool {
+    target != info.format || info.format == FormatId::Plist
+}
+
+/// Targets at least one source can be converted to, most widely applicable
+/// first. Empty for `Optimize`, where every file keeps its own format.
+pub fn batch_targets(
+    sources: &[BatchSource],
+    operation: OperationKind,
+    caps: &ToolCapabilities,
+) -> Vec<TargetOption> {
+    if operation == OperationKind::Optimize {
+        return Vec::new();
+    }
+    let mut targets: Vec<(TargetOption, usize)> = Vec::new();
+    for info in sources.iter().filter_map(|s| s.info.as_ref()) {
+        for option in available_targets_for_source(info, operation, caps) {
+            if option.provider == RouteProvider::PlannedOnly {
+                continue;
+            }
+            match targets.iter_mut().find(|(t, _)| t.target == option.target) {
+                Some((existing, count)) => {
+                    *count += 1;
+                    if !existing.is_available() && option.is_available() {
+                        *existing = option;
+                    }
+                }
+                None => targets.push((option, 1)),
+            }
+        }
+    }
+    targets.sort_by_key(|(t, count)| (!t.is_available(), std::cmp::Reverse(*count)));
+    targets.into_iter().map(|(t, _)| t).collect()
+}
+
+/// Where a batch writes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum OutputPolicy {
+    /// Beside each original.
+    #[default]
+    Sibling,
+    Folder(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchRequest {
+    pub operation: OperationKind,
+    /// Required for `Convert`; ignored for `Optimize`.
+    pub target: Option<FormatId>,
+    pub values: OptionValues,
+    pub output: OutputPolicy,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemPlan {
+    Run {
+        target: FormatId,
+        provider: RouteProvider,
+        /// Wanted path before collision numbering.
+        wanted: PathBuf,
+        /// The route's defaults overlaid with the requested values.
+        values: OptionValues,
+    },
+    Skip(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchItem {
+    pub source: PathBuf,
+    pub plan: ItemPlan,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchPlan {
+    pub operation: OperationKind,
+    pub items: Vec<BatchItem>,
+    /// The union of the planned routes' option fields.
+    pub schema: OptionSchema,
+    /// Distinct disclosures across the planned items.
+    pub notes: Vec<FidelityNote>,
+    values: OptionValues,
+}
+
+/// Plan `request` over `sources`. Every source appears in the plan, in order,
+/// either to run or with the reason it is skipped.
+pub fn plan_batch(
+    sources: &[BatchSource],
+    request: &BatchRequest,
+    caps: &ToolCapabilities,
+) -> BatchPlan {
+    let operation = request.operation;
+    let mut fields = Vec::new();
+    let mut keys = BTreeSet::new();
+    let mut notes: Vec<FidelityNote> = Vec::new();
+    let items = sources
+        .iter()
+        .map(|source| {
+            let plan = match plan_item(source, request, caps) {
+                Ok((route, info)) => {
+                    for field in &route.schema.fields {
+                        if keys.insert(field.key) {
+                            fields.push(*field);
+                        }
+                    }
+                    let mut values = route.schema.defaults(&info);
+                    values.extend(request.values.clone());
+                    for note in fidelity_notes(&route, &info, &values) {
+                        if !notes.contains(&note) {
+                            notes.push(note);
+                        }
+                    }
+                    let wanted = match &request.output {
+                        OutputPolicy::Sibling => {
+                            super::wanted_output_path(&source.path, operation, route.target)
+                        }
+                        OutputPolicy::Folder(folder) => {
+                            folder.join(base_output_name(&source.path, operation, route.target))
+                        }
+                    };
+                    ItemPlan::Run {
+                        target: route.target,
+                        provider: route.provider,
+                        wanted,
+                        values,
+                    }
+                }
+                Err(reason) => ItemPlan::Skip(reason),
+            };
+            BatchItem {
+                source: source.path.clone(),
+                plan,
+            }
+        })
+        .collect();
+    BatchPlan {
+        operation,
+        items,
+        schema: OptionSchema::new(fields),
+        notes,
+        values: request.values.clone(),
+    }
+}
+
+fn plan_item(
+    source: &BatchSource,
+    request: &BatchRequest,
+    caps: &ToolCapabilities,
+) -> Result<(super::ConversionRoute, SourceInfo), String> {
+    if let Some(problem) = &source.problem {
+        return Err(problem.clone());
+    }
+    let info = source.info.as_ref().ok_or("Unsupported format")?;
+    let format = info.format.label();
+    let target = match request.operation {
+        OperationKind::Optimize => info.format,
+        _ => {
+            let target = request.target.ok_or("No target format selected")?;
+            if !converts(info, target) {
+                return Err(format!("Already {format}"));
+            }
+            target
+        }
+    };
+    let resolved = resolve_route(info, request.operation, target, None, caps)
+        .filter(|r| r.route.provider != RouteProvider::PlannedOnly)
+        .ok_or_else(|| match request.operation {
+            OperationKind::Optimize => format!("{format} cannot be optimized"),
+            _ => format!("{format} cannot be converted to {}", target.label()),
+        })?;
+    if let Some(reason) = resolved.availability.reason() {
+        return Err(reason.to_owned());
+    }
+    Ok((resolved.route, info.clone()))
+}
+
+impl BatchPlan {
+    pub fn runnable(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| matches!(i.plan, ItemPlan::Run { .. }))
+            .count()
+    }
+
+    /// `(source, reason)` for every member that will not run.
+    pub fn skipped(&self) -> impl Iterator<Item = (&Path, &str)> {
+        self.items.iter().filter_map(|item| match &item.plan {
+            ItemPlan::Skip(reason) => Some((item.source.as_path(), reason.as_str())),
+            ItemPlan::Run { .. } => None,
+        })
+    }
+
+    /// Field errors for the values the plan was built with.
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        schema::validate_options(&self.schema, &self.defaulted_values())
+    }
+
+    fn defaulted_values(&self) -> OptionValues {
+        let info = SourceInfo::new(FormatId::PlainText);
+        let mut values = self.schema.defaults(&info);
+        values.extend(self.values.clone());
+        values
+    }
+
+    /// The output paths the first `limit` runnable items would get right now:
+    /// existing files and earlier items of this batch are numbered around.
+    pub fn preview_outputs(&self, limit: usize) -> Vec<(&Path, PathBuf)> {
+        let mut taken = BTreeSet::new();
+        self.items
+            .iter()
+            .filter_map(|item| match &item.plan {
+                ItemPlan::Run { wanted, .. } => Some((item.source.as_path(), wanted)),
+                ItemPlan::Skip(_) => None,
+            })
+            .take(limit)
+            .map(|(source, wanted)| {
+                let free = |p: &PathBuf| !taken.contains(p) && p.symlink_metadata().is_err();
+                let mut output = wanted.clone();
+                if !free(&output) {
+                    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
+                    let ext = wanted.extension().unwrap_or_default().to_string_lossy();
+                    if let Some(numbered) = (1..10_000u32)
+                        .map(|n| wanted.with_file_name(format!("{stem}-{n}.{ext}")))
+                        .find(|p| free(p))
+                    {
+                        output = numbered;
+                    }
+                }
+                taken.insert(output.clone());
+                (source, output)
+            })
+            .collect()
+    }
+
+    /// One managed job over every member: runnable items convert, the rest are
+    /// recorded as skipped, and failures stay isolated and retryable.
+    pub fn into_job(self) -> Job {
+        let operation = self.operation;
+        let mut targets = BTreeSet::new();
+        let mut class = ConcurrencyClass::CpuBounded;
+        for item in &self.items {
+            if let ItemPlan::Run {
+                target, provider, ..
+            } = &item.plan
+            {
+                targets.insert(*target);
+                if matches!(provider, RouteProvider::Audio { .. }) {
+                    class = ConcurrencyClass::HeavyExclusive;
+                }
+            }
+        }
+        let title = match (operation, targets.first()) {
+            (OperationKind::Convert, Some(target)) => {
+                format!("Batch Convert to {}", target.label())
+            }
+            _ => "Batch Optimize".to_owned(),
+        };
+        let sources: Vec<PathBuf> = self.items.iter().map(|i| i.source.clone()).collect();
+        let plans: HashMap<PathBuf, ItemPlan> =
+            self.items.into_iter().map(|i| (i.source, i.plan)).collect();
+        Job::new(
+            JobKind::BatchConvert,
+            class,
+            title,
+            sources,
+            move |ctx, source| match plans.get(source) {
+                Some(ItemPlan::Run {
+                    target,
+                    provider,
+                    wanted,
+                    values,
+                }) => run_item(ctx, source, *target, *provider, wanted, values),
+                Some(ItemPlan::Skip(reason)) => {
+                    ctx.skip(reason.clone());
+                    Ok(())
+                }
+                None => Err("Not part of this batch".into()),
+            },
+        )
+    }
+}
+
+fn run_item(
+    ctx: &JobContext,
+    source: &Path,
+    target: FormatId,
+    provider: RouteProvider,
+    wanted: &Path,
+    values: &OptionValues,
+) -> Result<(), String> {
+    let parent = wanted.parent().unwrap_or_else(|| Path::new("."));
+    let name = wanted.file_name().ok_or("Missing file name")?;
+    let name = name.to_string_lossy();
+    let publish = |staged: &Path| ctx.publish(staged, wanted, Collision::NumberFrom(1));
+    match provider {
+        RouteProvider::Image { target } => {
+            let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
+            let staged = stage.file(&name);
+            exec::execute_image(source, &staged, target, values)?;
+            publish(&staged)?;
+        }
+        RouteProvider::TextExport { export } => {
+            let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
+            let ext = source.extension().unwrap_or_default().to_string_lossy();
+            let bytes = exec::execute_text(export, &ext, &text, values)?;
+            let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
+            let staged = stage.file(&name);
+            std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
+            publish(&staged)?;
+        }
+        RouteProvider::Audio { target } => {
+            let (_stage, staged) =
+                exec::execute_audio(source, parent, target, values, &|| ctx.is_cancelled())?;
+            publish(&staged)?;
+        }
+        RouteProvider::PlannedOnly => {
+            return Err(format!("{} output is not available yet", target.label()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

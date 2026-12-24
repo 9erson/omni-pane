@@ -155,6 +155,9 @@ pub(super) enum Command {
     Convert,
     /// Open the schema-driven Optimize / Compress sheet for the active tab (#622).
     Optimize,
+    /// Convert or optimize a multi-file selection (#624).
+    BatchConvert,
+    BatchOptimize,
     /// Unified global Toggle Hidden Files (#354): flips the single saved
     /// `show_hidden_files` preference and live-syncs the Explorer sidebar
     /// and every directory tab across all open windows via the shared
@@ -1585,6 +1588,15 @@ impl Workspace {
             }
             Command::Optimize => {
                 self.open_convert_sheet(omni_core::convert::OperationKind::Optimize, w, cx);
+            }
+            Command::BatchConvert | Command::BatchOptimize => {
+                let operation = if cmd == Command::BatchConvert {
+                    omni_core::convert::OperationKind::Convert
+                } else {
+                    omni_core::convert::OperationKind::Optimize
+                };
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.open_batch_sheet(operation, paths, w, cx);
             }
             Command::Zen => {
                 self.state.toggle_zen(&mut self.zen);
@@ -3534,6 +3546,11 @@ impl CommandGate<'_> {
                     .convert_source
                     .as_ref()
                     .is_some_and(omni_core::convert::supports_optimize),
+                Command::BatchConvert | Command::BatchOptimize => self
+                    .workspace
+                    .batch_transforms(self.cx)
+                    .iter()
+                    .any(|(_, offered)| offered == command),
                 _ => true,
             }
             && (*command != Command::ToggleMarkdownOutline || self.md_toolbar.has_outline)

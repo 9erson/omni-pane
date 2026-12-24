@@ -462,6 +462,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Always,
     ),
     spec(
+        "Batch Convert…",
+        Command::BatchConvert,
+        CommandScope::Always,
+    ),
+    spec(
+        "Batch Optimize…",
+        Command::BatchOptimize,
+        CommandScope::Always,
+    ),
+    spec(
         "Zoom All In",
         Command::ZoomAll(crate::slideshow::ZoomAll::In),
         CommandScope::Always,
@@ -2663,6 +2673,8 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ClearCompletedJobs,
     Command::Convert,
     Command::Optimize,
+    Command::BatchConvert,
+    Command::BatchOptimize,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like

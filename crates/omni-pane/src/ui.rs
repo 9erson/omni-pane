@@ -1029,23 +1029,7 @@ impl Render for Workspace {
         // card directly.
         let mut selection_rows = Vec::new();
         let summary = if self.state.inspector() && inspected.is_none() {
-            let paths: Option<Vec<PathBuf>> = if let Some(paths) = self.inspected_multi.clone() {
-                (paths.len() >= 2).then_some(paths)
-            } else {
-                let mut live = self
-                    .views
-                    .get(&current)
-                    .and_then(|v| v.as_directory())
-                    .map(|files| files.read(cx).selected_paths())
-                    .unwrap_or_default();
-                if live.len() < 2 && self.state.explorer() {
-                    let explorer_paths = self.explorer.read(cx).selected_paths();
-                    if explorer_paths.len() >= 2 {
-                        live = explorer_paths;
-                    }
-                }
-                (live.len() >= 2).then_some(live)
-            };
+            let paths = Some(self.multi_selection(cx)).filter(|p| p.len() >= 2);
             paths
                 .map(|p| {
                     let (entries, rows) = crate::inspector::summary_entries(&p);
@@ -1531,6 +1515,12 @@ impl Render for Workspace {
                                 rows.extend(view.read(cx).rail_commands());
                             }
                             rows
+                        };
+                        // #624: a multi-selection replaces single-target
+                        // transforms with the batch verbs that apply to it.
+                        let transforms = match &summary {
+                            Some(_) => self.batch_transforms(cx),
+                            None => transforms,
                         };
                         let sections = self.inspector_sections;
                         let title_el = if let Some(current_summary) = &summary {
