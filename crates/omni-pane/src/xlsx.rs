@@ -3759,16 +3759,15 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("raced.csv");
         fs::write(&path, "v1").unwrap();
-        // Pre-create exactly the temp name the next save would mint: the
-        // save must advance past it, never truncate it, and still succeed.
+        // Pre-create exactly the temp name the next export would mint: the
+        // publish must advance past it, never truncate it, and still succeed.
         let preempted = save_temp_sibling(&path);
         fs::write(&preempted, b"sentinel-content").unwrap();
 
-        let (_, loaded) = load_workbook_sheet(&path, 0).result.expect("load");
-        perform_save(&path, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0)
-            .expect("save succeeds past a preempted temp name");
+        let target = publish_export(&path, 0, Format::Csv, b"v1")
+            .expect("export succeeds past a preempted temp name");
 
-        assert_eq!(fs::read_to_string(&path).unwrap(), "v1");
+        assert_eq!(fs::read(&target).unwrap(), b"v1");
         assert_eq!(
             fs::read(&preempted).unwrap(),
             b"sentinel-content",
