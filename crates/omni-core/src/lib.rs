@@ -2561,6 +2561,7 @@ mod pin_promote_tests {
             ViewerKind::Doc,
             ViewerKind::Markdown,
             ViewerKind::Json,
+            ViewerKind::Epub,
         ] {
             let res = Resource::Media {
                 path: PathBuf::from("/tmp/item"),

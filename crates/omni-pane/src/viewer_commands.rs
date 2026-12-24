@@ -323,6 +323,40 @@ pub(crate) enum VideoCommand {
     SeekTo(u64),
 }
 
+/// EPUB viewer verbs (#475).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum EpubCommand {
+    /// Previous chapter in the picker's order, clamped at the start.
+    PreviousChapter,
+    /// Next chapter, clamped at the end.
+    NextChapter,
+    /// Copy the chapter text selection (#394) to the clipboard in reading
+    /// order. Silent no-op with no selection; read-only.
+    CopySelection,
+    /// Export the whole book as a bounded PDF (#384) to a new path.
+    ExportPdf,
+    /// Export as plain text (#398) to a new path.
+    ExportText(EpubExportScope),
+    /// Export as Markdown (#398) to a new path.
+    ExportMarkdown(EpubExportScope),
+    /// Flip between the chapter-picker surface and focused reading (#395);
+    /// runtime-only per tab.
+    ToggleFocusedReading,
+    /// Per-book reader preferences (#396), persisted in the book's sidecar.
+    IncreaseFontSize,
+    DecreaseFontSize,
+    CycleFontFamily,
+    CycleAppearance,
+}
+
+/// Scope of an EPUB text/Markdown export (#398): the whole book in reading
+/// order, or the chapter the reading surface is currently showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum EpubExportScope {
+    Book,
+    Chapter,
+}
+
 /// The wrapped viewer command: the payload names its owning viewer by type.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum ViewerCommand {
@@ -332,6 +366,7 @@ pub(crate) enum ViewerCommand {
     Audio(AudioCommand),
     Doc(DocCommand),
     Video(VideoCommand),
+    Epub(EpubCommand),
 }
 
 impl ViewerCommand {
@@ -344,6 +379,7 @@ impl ViewerCommand {
             Self::Audio(_) => omni_core::ViewerKind::Audio,
             Self::Doc(_) => omni_core::ViewerKind::Doc,
             Self::Video(_) => omni_core::ViewerKind::Video,
+            Self::Epub(_) => omni_core::ViewerKind::Epub,
         }
     }
 }

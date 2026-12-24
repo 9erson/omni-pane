@@ -1,6 +1,6 @@
 //! Registry-routed export tests for the EPUB reading surface (#384):
 //! Export Book as PDF lives in the shared command registry, applies only to
-//! paged EPUB tabs, and dispatches through the same runner as chapter
+//! EPUB viewer tabs, and dispatches through the same runner as chapter
 //! navigation; the reading surface's export plan mirrors the resolved
 //! chapter list, and the completion summary is a pure omni-core seam.
 
@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_EPUB, palette_label};
 use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
+use crate::viewer_commands::{EpubCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
@@ -54,7 +55,7 @@ fn export_plan(
     cx.update(|cx| {
         let tab = workspace.read(cx).state.current();
         workspace.read(cx).views.get(&tab).and_then(|view| {
-            view.as_large()
+            view.as_epub()
                 .and_then(|large| large.read(cx).epub_export_plan())
         })
     })
@@ -63,7 +64,9 @@ fn export_plan(
 #[test]
 fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
     assert_eq!(
-        palette_label(&Command::ExportEpubPdf),
+        palette_label(&Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::ExportPdf
+        ))),
         Some("Export Book as PDF…")
     );
     // Keyboard route: one binding under the reader's own key context, so it
@@ -72,11 +75,11 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
         CONTEXT_BINDINGS
             .iter()
             .any(|(key, command, context)| *key == "cmd-shift-e"
-                && *command == Command::ExportEpubPdf
+                && *command == Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf))
                 && *context == KEY_CTX_EPUB)
     );
 
-    // Palette route: scope applies to paged EPUB tabs only.
+    // Palette route: scope applies to EPUB viewer tabs only.
     let epub = std::env::temp_dir().join(format!(
         "omni-epub-export-scope-{}.epub",
         std::process::id()
@@ -88,7 +91,10 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
     let epub = epub.canonicalize().unwrap();
     let text = text.canonicalize().unwrap();
     let epub_tab = Some(&omni_core::Tab {
-        resource: Resource::File(epub),
+        resource: Resource::Media {
+            path: epub,
+            state: omni_core::MediaState::Epub {},
+        },
         pinned: false,
         preview: false,
     });
@@ -97,8 +103,7 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
         pinned: false,
         preview: false,
     });
-    // The scope gate mirrors the reading surface's live reader presence
-    // (pager mimetype classification), not the `.epub` extension.
+    // The scope gate follows the tab's viewer kind.
     assert!(crate::command_registry::command_applies(
         epub_tab,
         None,
@@ -106,8 +111,7 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
         None,
         false,
         &[],
-        &Command::ExportEpubPdf,
-        true
+        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf))
     ));
     assert!(!crate::command_registry::command_applies(
         text_tab,
@@ -116,8 +120,7 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
         None,
         false,
         &[],
-        &Command::ExportEpubPdf,
-        false
+        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf))
     ));
 }
 
@@ -131,7 +134,11 @@ fn export_plan_mirrors_the_resolved_chapter_list(cx: &mut TestAppContext) {
     window
         .update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
-                workspace.run(Command::ExportEpubPdf, window, cx);
+                workspace.run(
+                    Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf)),
+                    window,
+                    cx,
+                );
             });
         })
         .unwrap();
@@ -179,7 +186,11 @@ fn export_command_is_a_noop_without_a_reader(cx: &mut TestAppContext) {
     _window
         .update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
-                workspace.run(Command::ExportEpubPdf, window, cx);
+                workspace.run(
+                    Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf)),
+                    window,
+                    cx,
+                );
             });
         })
         .unwrap();
@@ -235,7 +246,11 @@ fn blank_chapter_book_dispatches_export_but_the_seam_refuses(cx: &mut TestAppCon
     window
         .update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
-                workspace.run(Command::ExportEpubPdf, window, cx);
+                workspace.run(
+                    Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf)),
+                    window,
+                    cx,
+                );
             });
         })
         .unwrap();

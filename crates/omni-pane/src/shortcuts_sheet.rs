@@ -11,7 +11,8 @@ use crate::command_registry::{
 use crate::commands::Command;
 use crate::files::Command as FilesCommand;
 use crate::viewer_commands::{
-    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+    AudioCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand, PdfCommand,
+    SheetCommand, ViewerCommand,
 };
 use gpui::Keystroke;
 use gpui_component::kbd::Kbd;
@@ -401,11 +402,15 @@ pub(crate) const fn categorize(command: &Command) -> ShortcutCategory {
 /// (#398): the four EPUB text/Markdown exports list under Viewers with a
 /// `—` shortcut column, so discovery never invents a keybinding.
 const UNBOUND_EPUB_EXPORTS: [Command; 4] = [
-    Command::ExportEpubText(crate::commands::EpubExportScope::Book),
-    Command::ExportEpubMarkdown(crate::commands::EpubExportScope::Book),
-    Command::ExportEpubText(crate::commands::EpubExportScope::Chapter),
-    Command::ExportEpubMarkdown(crate::commands::EpubExportScope::Chapter),
+    epub_export(EpubCommand::ExportText(EpubExportScope::Book)),
+    epub_export(EpubCommand::ExportMarkdown(EpubExportScope::Book)),
+    epub_export(EpubCommand::ExportText(EpubExportScope::Chapter)),
+    epub_export(EpubCommand::ExportMarkdown(EpubExportScope::Chapter)),
 ];
+
+const fn epub_export(command: EpubCommand) -> Command {
+    Command::Viewer(ViewerCommand::Epub(command))
+}
 
 /// Action label for a viewer context-binding command: the palette label when
 /// one exists, otherwise a per-variant name for registry-only verbs.

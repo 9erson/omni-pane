@@ -906,6 +906,42 @@ fn extracts_body_without_code() {
     assert_eq!(body, "Hello\n");
 }
 
+/// Whether `path` is a zip container admitted as an EPUB book (#475): a
+/// `.epub` extension, or a readable `mimetype` member declaring
+/// `application/epub+zip`. Content-first — the extension is only a shortcut,
+/// so mimetype-classified EPUBs route to the dedicated reading surface even
+/// without one. Bounded: a 4-byte head read plus at most the first 64 bytes
+/// of the member.
+pub(super) fn is_epub_file(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 4];
+    if file.read_exact(&mut head).is_err() || !is_zip(&head) {
+        return false;
+    }
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if extension == "epub" {
+        return true;
+    }
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    let Ok(mut member) = zip.by_name("mimetype") else {
+        return false;
+    };
+    let mut buf = vec![0u8; member.size().min(64) as usize];
+    let Ok(read) = member.read(&mut buf) else {
+        return false;
+    };
+    buf.truncate(read);
+    std::str::from_utf8(&buf).is_ok_and(|text| text.trim() == "application/epub+zip")
+}
+
 /// Open the EPUB package at `path` for the dedicated reading surface (#383):
 /// package metadata, spine and navigation resolved through the same bounded
 /// parser the pager uses. `Ok(None)` when the archive is recognized but is
