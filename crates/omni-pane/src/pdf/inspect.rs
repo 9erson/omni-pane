@@ -125,6 +125,12 @@ impl PdfView {
     fn save_keywords(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let path = self.path.clone();
         let words = self.inspect.keywords.draft.list().to_vec();
+        if super::read_only_source(&path) {
+            return self.refuse_keywords(
+                "Illustrator files and localized bundles are read only · export a PDF copy instead",
+                cx,
+            );
+        }
         if fs::metadata(&path).is_ok_and(|m| m.permissions().readonly()) {
             return self.refuse_keywords("Read-only PDF · save a copy instead", cx);
         }

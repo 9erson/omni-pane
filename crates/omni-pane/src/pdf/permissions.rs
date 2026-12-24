@@ -15,16 +15,7 @@ impl SavePermissions {
     pub(super) fn run(self, pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Result<PathBuf, String> {
         let check = || crate::file_watch::check_save_conflict(&self.path, Some(self.expected));
         check()?;
-        if !self.copy
-            && (self
-                .path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("ai"))
-                || self.path.ancestors().any(|p| {
-                    p.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lpdf"))
-                }))
-        {
+        if !self.copy && super::read_only_source(&self.path) {
             return Err(
                 "Illustrator files and localized bundles are read only · export a PDF copy instead"
                     .into(),

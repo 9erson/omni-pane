@@ -1242,6 +1242,21 @@ fn rotation_from_quarters(quarters: i32) -> PdfPageRenderRotation {
     }
 }
 
+/// Whether this document's file is a read-only source (#435, D10): a
+/// PDF-compatible Illustrator file or a localized-bundle PDF. Rewriting
+/// either through pdfium in place would strip the non-PDF data around it
+/// (Illustrator private data, the bundle structure), so only sibling
+/// copies (`Save Copy`, `Save Redacted Copy`, flattened export) are ever
+/// written; the source stays byte-identical.
+pub(super) fn read_only_source(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ai"))
+        || path.ancestors().any(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lpdf"))
+        })
+}
+
 /// Atomic in-place PDF save (#438): serialize into a unique temp file,
 /// re-verify the on-disk stamp immediately before the rename so an external
 /// change is never overwritten, then rename. The temp is removed on any
@@ -3336,6 +3351,17 @@ impl PdfView {
     ) -> gpui::Task<Result<(), String>> {
         if !self.session.is_dirty() {
             return Task::ready(Ok(()));
+        }
+        // Illustrator files and localized bundles (#435) are read-only
+        // documents: an in-place save would rewrite them through pdfium and
+        // strip their non-PDF data. Copies stay available.
+        if read_only_source(&self.path) {
+            let reason =
+                "Illustrator files and localized bundles are read only · export a PDF copy instead"
+                    .to_owned();
+            self.edit_status = Some(reason.clone());
+            cx.notify();
+            return Task::ready(Err(reason));
         }
         if let Some(reason) = self.page_edit_blocker() {
             self.edit_status = Some(reason.to_owned());
@@ -11198,5 +11224,140 @@ mod tests {
                 assert!(matches!(&seen[..], [Command::PromoteTab(_)]), "{seen:?}");
             })
             .unwrap();
+    }
+
+    // --- read-only sources: in-place saves of AI and LPDF documents ---
+
+    const READ_ONLY_SOURCE_MESSAGE: &str =
+        "Illustrator files and localized bundles are read only · export a PDF copy instead";
+
+    #[gpui::test]
+    fn in_place_save_refuses_ai_files_and_leaves_the_source_untouched(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (placeholder_path, window, _) = edit_test_view(cx, "ai-save");
+        let ai_path = placeholder_path.with_file_name("logo.ai");
+        let source = build_searchable_test_pdf(&["alpha beta"]);
+        fs::write(&ai_path, &source).unwrap();
+        window
+            .update(cx, |this, _w, cx| {
+                this.path = ai_path.clone();
+                this.session
+                    .apply(&omni_core::pdf_edit::PdfEditOp::RotatePages {
+                        indices: vec![0],
+                        quarter_turns: 1,
+                    })
+                    .unwrap();
+                assert!(this.session.is_dirty());
+                this.save_edits(cx).detach();
+                assert_eq!(this.edit_status.as_deref(), Some(READ_ONLY_SOURCE_MESSAGE));
+                assert!(this.session.is_dirty(), "the edit session stays unsaved");
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(&ai_path).unwrap(),
+            source,
+            "the .ai source must stay byte-identical"
+        );
+        fs::remove_dir_all(placeholder_path.parent().unwrap()).unwrap();
+    }
+
+    #[gpui::test]
+    fn in_place_save_refuses_lpdf_bundle_documents(cx: &mut gpui::TestAppContext) {
+        let (placeholder_path, window, _) = edit_test_view(cx, "lpdf-save");
+        let dir = placeholder_path.parent().unwrap().to_owned();
+        let bundle_pdf = dir.join("Guide.lpdf").join("en.lproj").join("Guide.pdf");
+        let source = build_searchable_test_pdf(&["alpha beta"]);
+        fs::create_dir_all(bundle_pdf.parent().unwrap()).unwrap();
+        fs::write(&bundle_pdf, &source).unwrap();
+        window
+            .update(cx, |this, _w, cx| {
+                this.path = bundle_pdf.clone();
+                this.session
+                    .apply(&omni_core::pdf_edit::PdfEditOp::RotatePages {
+                        indices: vec![0],
+                        quarter_turns: 1,
+                    })
+                    .unwrap();
+                assert!(this.session.is_dirty());
+                this.save_edits(cx).detach();
+                assert_eq!(this.edit_status.as_deref(), Some(READ_ONLY_SOURCE_MESSAGE));
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(&bundle_pdf).unwrap(),
+            source,
+            "the bundle's localized PDF must stay byte-identical"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn keyword_save_refuses_read_only_sources_and_leaves_the_source_untouched(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (placeholder_path, window, _) = edit_test_view(cx, "ai-keywords");
+        let ai_path = placeholder_path.with_file_name("logo.ai");
+        let source = build_searchable_test_pdf(&["alpha beta"]);
+        fs::write(&ai_path, &source).unwrap();
+        window
+            .update(cx, |this, _w, cx| {
+                this.path = ai_path.clone();
+                this.inspect.keywords.draft.add("confidential").unwrap();
+                this.save_edits(cx).detach();
+                assert_eq!(this.edit_status.as_deref(), Some(READ_ONLY_SOURCE_MESSAGE));
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(&ai_path).unwrap(),
+            source,
+            "the .ai source must stay byte-identical"
+        );
+        fs::remove_dir_all(placeholder_path.parent().unwrap()).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn save_copy_of_an_ai_document_writes_a_sibling_and_keeps_the_source() {
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-ai-copy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // A PDF-compatible .ai file: the PDF viewer opens it, but the
+        // Illustrator private data must never be rewritten in place.
+        let ai_path = dir.join("logo.ai");
+        let source = build_searchable_test_pdf(&["alpha beta gamma", "second page"]);
+        fs::write(&ai_path, &source).unwrap();
+        let (_stamp, _) = open_for_edit(&worker, 4490, ai_path.clone());
+        mutate(
+            &worker,
+            4490,
+            PageMutation::Rotate {
+                deltas: vec![(0, 1)],
+            },
+        );
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::SaveCopy {
+                doc_id: 4490,
+                source: ai_path.clone(),
+                suffix: "copy",
+                redactions: Vec::new(),
+                reply: tx,
+            })
+            .unwrap();
+        let copy = smol::block_on(rx).unwrap().expect("copy should succeed");
+        assert_eq!(copy.file_name().unwrap(), "logo-copy.pdf");
+        assert_eq!(
+            fs::read(&ai_path).unwrap(),
+            source,
+            "the .ai source must stay byte-identical"
+        );
+        assert_ne!(
+            fs::read(&copy).unwrap(),
+            source,
+            "the copy carries the rotated edit"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }
