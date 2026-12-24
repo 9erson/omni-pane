@@ -245,6 +245,19 @@ impl Files {
     ) {
         self.command(cmd, p, w, cx)
     }
+    /// The private history command behind a unified directory-navigation
+    /// verb, when this tab can take that step (#497): the same guards that
+    /// disable the toolbar arrows.
+    pub(crate) fn history_step(&self, cmd: &crate::commands::Command) -> Option<Command> {
+        use crate::commands::Command as Verb;
+        let current = self.history.current()?;
+        match cmd {
+            Verb::DirectoryBack => self.history.can_go_back().then_some(Back),
+            Verb::DirectoryForward => self.history.can_go_forward().then_some(Forward),
+            Verb::DirectoryUp => current.parent().map(|_| Up),
+            _ => None,
+        }
+    }
     pub(crate) fn command(
         &mut self,
         cmd: Command,

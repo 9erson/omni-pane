@@ -404,3 +404,41 @@ fn palette_copy_cut_and_terminal_here_use_the_selection(cx: &mut TestAppContext)
         );
     });
 }
+
+#[gpui::test]
+fn palette_directory_navigation_steps_the_tab_history(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    // Step down first: the fixture's parent is the crowded system temp dir.
+    let sub = f.root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace
+                .update(cx, |ws, cx| ws.open_path(sub.clone(), false, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let dir = focus_directory(&f, cx);
+    let current = |cx: &mut TestAppContext| cx.update(|cx| dir.read(cx).directory().unwrap());
+    let labels = palette_labels(&f, cx);
+    assert!(has_row(&labels, "Open Enclosing Folder"));
+    assert!(
+        !has_row(&labels, "Go Back") && !has_row(&labels, "Go Forward"),
+        "no history yet: {labels:?}"
+    );
+
+    run_from_palette(&f, Command::DirectoryUp, cx);
+    assert_eq!(current(cx), f.root);
+    run_from_palette(&f, Command::DirectoryBack, cx);
+    assert_eq!(current(cx), sub);
+    run_from_palette(&f, Command::DirectoryForward, cx);
+    assert_eq!(current(cx), f.root);
+
+    let glyph = f
+        .window
+        .update(cx, |_, w, _| {
+            crate::commands::resolved_shortcut(Command::DirectoryBack, w)
+        })
+        .unwrap();
+    assert_eq!(glyph.as_deref(), Some("⌘["));
+}

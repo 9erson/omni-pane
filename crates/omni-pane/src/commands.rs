@@ -105,6 +105,10 @@ pub(super) enum Command {
     CopyFiles,
     CutFiles,
     TerminalHere,
+    /// Directory-tab history steps (#497): toolbar arrows and ⌘[ / ⌘] / ⌘↑.
+    DirectoryBack,
+    DirectoryForward,
+    DirectoryUp,
     /// Unified Duplicate (⌘D): duplicate the Explorer/directory-tab selection
     /// with copy-style naming through the shared Files operation runner.
     /// Dispatched from shortcuts, palette and the Explorer row menu.
@@ -710,6 +714,9 @@ fn explorer_table_action(command: &Command) -> Option<&'static str> {
         Command::RenameFile => Some("Rename"),
         Command::CopyFiles => Some("Copy"),
         Command::CutFiles => Some("Cut"),
+        Command::DirectoryBack => Some("Go Back"),
+        Command::DirectoryForward => Some("Go Forward"),
+        Command::DirectoryUp => Some("Open Enclosing Folder"),
         _ => None,
     }
 }
@@ -1375,6 +1382,21 @@ impl Workspace {
                     };
                     if files.selection_allows(&cmd) {
                         files.run_verb(cmd, path, w, cx)
+                    }
+                });
+            }
+            Command::DirectoryBack | Command::DirectoryForward | Command::DirectoryUp => {
+                let Some(files) = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_directory())
+                    .cloned()
+                else {
+                    return;
+                };
+                files.update(cx, |files, cx| {
+                    if let Some((step, folder)) = files.history_step(&cmd).zip(files.directory()) {
+                        files.command(step, folder, w, cx)
                     }
                 });
             }
@@ -2297,6 +2319,14 @@ impl Workspace {
                 && (*command != Command::CopyEpubSelection || self.epub_selection_live(cx))
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
+                && (!matches!(
+                    command,
+                    Command::DirectoryBack | Command::DirectoryForward | Command::DirectoryUp
+                ) || self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_directory())
+                    .is_some_and(|dir| dir.read(cx).history_step(command).is_some()))
                 && selection_files
                     .as_ref()
                     .is_none_or(|files| files.read(cx).selection_allows(command))

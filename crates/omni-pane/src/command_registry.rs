@@ -166,6 +166,17 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Editor,
     ),
     spec("Save As", Command::SaveAs, CommandScope::Editor),
+    spec("Go Back", Command::DirectoryBack, CommandScope::Directory),
+    spec(
+        "Go Forward",
+        Command::DirectoryForward,
+        CommandScope::Directory,
+    ),
+    spec(
+        "Open Enclosing Folder",
+        Command::DirectoryUp,
+        CommandScope::Directory,
+    ),
     spec(
         "Export Folder Listing as CSV…",
         Command::FolderManifest(false),
@@ -3043,6 +3054,19 @@ mod palette_parity_tests {
             assert!(!applies(&command, FilesGate::default()));
         }
         assert!(!applies(&Command::DeleteFile, surface));
+    }
+
+    /// #497: history rows exist only on a directory tab.
+    #[test]
+    fn directory_navigation_rows_are_directory_scoped() {
+        for (label, command) in [
+            ("Go Back", Command::DirectoryBack),
+            ("Go Forward", Command::DirectoryForward),
+            ("Open Enclosing Folder", Command::DirectoryUp),
+        ] {
+            assert_eq!(palette_label(&command), Some(label));
+            assert!(!applies(&command, true.into()));
+        }
     }
 
     /// #495: the selection verbs gate on an Explorer selection.
