@@ -1396,3 +1396,39 @@ fn illustrator_without_pdf_data_opens_with_a_read_only_notice() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ofd_pages_outside_a_pages_folder_stay_readable() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("flat.ofd");
+    let mut zip = zip::ZipWriter::new(File::create(&path)?);
+    for (name, body) in [
+        (
+            "OFD.xml",
+            "<OFD><DocRoot>Doc_0/Document.xml</DocRoot></OFD>",
+        ),
+        (
+            "Doc_0/Document.xml",
+            r#"<Document><Page BaseLoc="one.xml"/></Document>"#,
+        ),
+        (
+            "Doc_0/one.xml",
+            "<Page><TextCode>Flat page text</TextCode></Page>",
+        ),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+        std::io::Write::write_all(&mut zip, body.as_bytes())?;
+    }
+    zip.finish()?;
+    let view = preview(&path, Request::default())?;
+    assert!(view.choices[0].0.contains("page 1"), "{:?}", view.choices);
+    let page = preview(
+        &path,
+        Request {
+            mode: Mode::Archive(Some("Doc_0/one.xml".to_owned())),
+            ..Request::default()
+        },
+    )?;
+    assert!(page.text.contains("Flat page text"), "{}", page.text);
+    Ok(())
+}

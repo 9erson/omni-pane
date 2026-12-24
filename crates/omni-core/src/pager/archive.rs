@@ -491,7 +491,10 @@ pub(super) fn browse(
             .and_then(|s| s.strip_suffix(".xml"))
             .is_some_and(|n| n.parse::<usize>().is_ok()),
         "epub" => name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".htm"),
-        "ofd" => name.contains("/Pages/") && name.ends_with(".xml"),
+        "ofd" => match &ofd {
+            Some(plan) => plan.pages.iter().any(|page| page == name),
+            None => name.contains("/Pages/") && name.ends_with(".xml"),
+        },
         _ => false,
     };
     let mut metadata = epub_book
@@ -837,6 +840,8 @@ fn ofd_plan_inner(zip: &mut ZipArchive<File>, cancelled: &AtomicBool) -> Result<
         if node.tag_name().name() == "Page"
             && let Some(base) = node.attribute("BaseLoc")
         {
+            // No archive can hold more members than this.
+            ensure!(pages.len() < ENTRIES, "Too many OFD pages");
             pages.push(join_member(&doc_root, base)?);
         }
     }

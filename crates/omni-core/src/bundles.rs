@@ -81,7 +81,9 @@ pub fn resolve_lpdf_pdf(bundle: &Path, locale: &str) -> Option<PathBuf> {
     let locale = if locale.is_empty() { &empty } else { &locale };
     // Apple's layout keeps resources under Contents/Resources; scan the
     // whole bundle when that folder is absent (third-party writers vary).
-    let root = if bundle.join("Contents/Resources").is_dir() {
+    // A symlinked folder would lead outside the bundle, so it does not count.
+    let is_real_dir = |p: &str| std::fs::symlink_metadata(bundle.join(p)).is_ok_and(|m| m.is_dir());
+    let root = if is_real_dir("Contents") && is_real_dir("Contents/Resources") {
         bundle.join("Contents/Resources")
     } else {
         bundle.to_owned()
@@ -167,7 +169,7 @@ fn pdf_in_folder(folder: &Path, stem: &str) -> Option<PathBuf> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return None;
     };
-    let mut names: Vec<_> = entries.flatten().collect();
+    let mut names: Vec<_> = entries.flatten().take(MAX_WALKED).collect();
     names.sort_by_key(|e| e.file_name());
     let mut first = None;
     for entry in names {
@@ -202,7 +204,7 @@ fn walk(root: &Path, visit: &mut impl FnMut(&Path, bool)) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut names: Vec<_> = entries.flatten().collect();
+        let mut names: Vec<_> = entries.flatten().take(MAX_WALKED).collect();
         names.sort_by_key(|e| e.file_name());
         for entry in names {
             seen += 1;
@@ -212,6 +214,9 @@ fn walk(root: &Path, visit: &mut impl FnMut(&Path, bool)) {
             let Ok(ty) = entry.file_type() else {
                 continue;
             };
+            if ty.is_symlink() {
+                continue;
+            }
             let is_dir = ty.is_dir();
             visit(&entry.path(), is_dir);
             if is_dir && depth < MAX_DEPTH {
@@ -363,6 +368,22 @@ mod tests {
                 resolve_lpdf_pdf(&bundle, "en"),
                 Some(bundle.join("Contents/Resources/de.lproj/Guide.pdf"))
             );
+        }
+        // Neither a symlinked PDF nor a symlinked resources folder leads out.
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::create_dir_all(elsewhere.join("en.lproj")).unwrap();
+            std::fs::write(elsewhere.join("en.lproj/private.pdf"), b"%PDF").unwrap();
+            let linked = make_bundle(dir.path(), "Linked.lpdf", &[]);
+            std::fs::create_dir_all(linked.join("Contents")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, linked.join("Contents/Resources")).unwrap();
+            std::os::unix::fs::symlink(
+                elsewhere.join("en.lproj/private.pdf"),
+                linked.join("cover.pdf"),
+            )
+            .unwrap();
+            assert_eq!(resolve_lpdf_pdf(&linked, "en"), None);
         }
         // The `.lproj` detection helper agrees on the bundle and refuses
         // lookalikes.
