@@ -5438,9 +5438,14 @@ impl PdfView {
         window.focus(&self.shell.focus);
     }
 
+    /// Whether the document has opened and reported its pages.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.probed && !self.page_sizes.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_loaded_for_test(&self) -> bool {
-        self.probed && !self.page_sizes.is_empty()
+        self.is_loaded()
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {

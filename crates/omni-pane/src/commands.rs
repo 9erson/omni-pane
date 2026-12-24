@@ -3073,6 +3073,18 @@ impl Workspace {
         }
     }
 
+    /// PDF exports need a loaded document to have pages to write.
+    fn pdf_offers(&self, command: &Command, cx: &App) -> bool {
+        match self.views.get(&self.state.current()) {
+            Some(crate::tab_view::TabView::Pdf(view))
+                if crate::command_registry::is_export(command) =>
+            {
+                view.read(cx).is_loaded()
+            }
+            _ => true,
+        }
+    }
+
     /// Run an image transform preset end to end: gate on the source format,
     /// refuse over-cap sources with a clear pill, then submit a managed job
     /// (#618) that outlives the tab and reports in the Activity Pill. The
@@ -3544,6 +3556,7 @@ impl CommandGate<'_> {
                 Some(crate::tab_view::TabView::Doc(view)) if !view.read(self.cx).row_is_live(command)
             )
             && self.workspace.image_offers(command, self.cx)
+            && self.workspace.pdf_offers(command, self.cx)
             // #462: slideshow and Zoom All rows only exist when they
             // can act — the show for its own verbs, media tabs for
             // Zoom All.

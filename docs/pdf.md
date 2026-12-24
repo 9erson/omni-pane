@@ -89,7 +89,7 @@ New settings replace the entire security configuration. Enter any passwords you 
 
 ## Export a copy
 
-Choose an export in the palette or the Inspector. Enter a one-based page list such as `4, 1-3` to put page 4 first. A batch accepts up to 100 distinct pages. Reversed ranges, repeats, and invalid page numbers produce an error. The current-page and all-pages PNG shortcuts start immediately. After a full consecutive batch, the completion panel offers the next range, for example pages 101–150.
+Choose an export in File > Export, the palette or the context menu. Enter a one-based page list such as `4, 1-3` to put page 4 first. A batch accepts up to 100 distinct pages. Reversed ranges, repeats, and invalid page numbers produce an error. The current-page and all-pages PNG shortcuts start immediately. After a full consecutive batch, the completion panel offers the next range, for example pages 101–150.
 
 - PDF copies preserve the requested page order. Rotated copies turn the chosen pages 90° clockwise. Merge appends a second unprotected PDF to the selection, subject to the same total page limit. Forms, links, signatures, metadata, and bookmarks may be lost. Page copying does not redact sensitive content.
 - On macOS, a PDF copy export offers the locally installed Quartz filters (Reduce File Size, Gray Tone, Black & White, Sepia Tone, and any user-installed filters). Pick one before exporting; the chosen filter restyles the copy as it renders, and the file name carries the filter (`report-gray-tone.pdf`). The original document is never modified, and machines without local filters hide the selector.

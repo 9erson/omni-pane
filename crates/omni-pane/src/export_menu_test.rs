@@ -199,3 +199,57 @@ fn submenu_items_and_inspector_transforms_run_through_the_shared_dispatch(cx: &m
         .collect();
     assert_eq!(siblings.len(), 1, "the transform wrote its copy");
 }
+
+/// Parks until `ready`, giving real worker threads time to answer.
+fn wait_for(
+    cx: &mut TestAppContext,
+    what: &str,
+    mut ready: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if ready(cx) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[gpui::test]
+fn pdf_rows_appear_once_the_document_loads_and_leave_the_inspector(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, dir) = setup(cx);
+    std::fs::write(dir.join("bad.pdf"), "not a pdf").unwrap();
+    std::fs::write(
+        dir.join("doc.pdf"),
+        crate::pdf::form_window_tests::build_form_test_pdf(),
+    )
+    .unwrap();
+
+    open(&window, &workspace, dir.join("bad.pdf"), cx);
+    assert!(export_labels(&window, &workspace, cx).is_empty());
+
+    open(&window, &workspace, dir.join("doc.pdf"), cx);
+    wait_for(cx, "the PDF", |cx| {
+        !export_labels(&window, &workspace, cx).is_empty()
+    });
+    assert_eq!(
+        export_labels(&window, &workspace, cx),
+        [
+            "Export Current Page as PNG",
+            "Export All Pages as PNG",
+            "Export Page Range as PDF…",
+            "Export Rotated PDF Copy…",
+            "Export Page Range as PNG…",
+            "Export Page Range as JPEG…",
+            "Export PDF Text as TXT…",
+            "Export PDF Annotations as Markdown…",
+        ]
+    );
+    let inspector = inspector_labels(&workspace, cx);
+    assert!(inspector.contains(&"Merge PDF Copies…"), "{inspector:?}");
+    assert!(inspector.contains(&"Edit Permissions…"), "{inspector:?}");
+    assert!(inspector.contains(&"Review PDF OCR…"), "{inspector:?}");
+    assert!(inspector.iter().all(|label| !label.starts_with("Export")));
+}

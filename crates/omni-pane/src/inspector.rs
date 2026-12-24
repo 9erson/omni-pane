@@ -733,9 +733,9 @@ pub(crate) fn inspector_rows(
 /// order: the 8 text transforms on any editor tab, the 3 JSON verbs added
 /// on JSON editors (`.json` by path or JSON-sniffed content), the image
 /// transform presets on Image tabs (`convert_preset_applies` per source
-/// format, so no convert-to-self and no Compress on PNG) and the two PDF
-/// export presets on PDF tabs, and audio copies and reports on Audio tabs.
-/// Static raster and PDF buttons correspond to the presets from
+/// format, so no convert-to-self and no Compress on PNG), the PDF merge,
+/// permissions and recognition actions, and audio copies and reports on Audio tabs.
+/// Static raster buttons correspond to the presets from
 /// `omni_core::media_transforms::presets_for`. An empty list for every
 /// other tab kind hides the Transforms section entirely.
 pub(crate) fn inspector_transforms(
@@ -786,16 +786,8 @@ pub(crate) fn inspector_transforms(
             ) || matches!(
                 spec.command,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
-                    crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng
-                        | crate::viewer_commands::PdfCommand::ExportAllPagesAsPng
-                        | crate::viewer_commands::PdfCommand::EditPermissions
-                        | crate::viewer_commands::PdfCommand::ExportPdf
-                        | crate::viewer_commands::PdfCommand::ExportRotated
+                    crate::viewer_commands::PdfCommand::EditPermissions
                         | crate::viewer_commands::PdfCommand::MergePdf
-                        | crate::viewer_commands::PdfCommand::ExportPng
-                        | crate::viewer_commands::PdfCommand::ExportJpeg
-                        | crate::viewer_commands::PdfCommand::ExportText
-                        | crate::viewer_commands::PdfCommand::ExportNotes
                         | crate::viewer_commands::PdfCommand::RecognizeText
                 )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
                     crate::viewer_commands::AudioCommand::EditWavCopy
@@ -1045,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn pdf_tab_lists_presets_and_configurable_exports() {
+    fn pdf_tab_keeps_only_its_non_export_actions() {
         let rows = inspector_transforms(
             Some(&media("/tmp/a.pdf", ViewerKind::Pdf)),
             None,
@@ -1055,19 +1047,7 @@ mod tests {
         let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
         assert_eq!(
             labels,
-            [
-                "Export Current Page as PNG",
-                "Export All Pages as PNG",
-                "Export Page Range as PDF…",
-                "Export Rotated PDF Copy…",
-                "Merge PDF Copies…",
-                "Export Page Range as PNG…",
-                "Export Page Range as JPEG…",
-                "Export PDF Text as TXT…",
-                "Export PDF Annotations as Markdown…",
-                "Review PDF OCR…",
-                "Edit Permissions…",
-            ]
+            ["Merge PDF Copies…", "Review PDF OCR…", "Edit Permissions…"]
         );
     }
 

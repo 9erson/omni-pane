@@ -1188,12 +1188,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         pdf(PdfCommand::FindPrevious),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
-    spec(
+    export(
         "Export Current Page as PNG",
         pdf(PdfCommand::ExportCurrentPageAsPng),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
-    spec(
+    export(
         "Export All Pages as PNG",
         pdf(PdfCommand::ExportAllPagesAsPng),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -1276,12 +1276,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         pdf(PdfCommand::ToggleTwoPage),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
-    spec(
+    export(
         "Export Page Range as PDF…",
         pdf(PdfCommand::ExportPdf),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
-    spec(
+    export(
         "Export Rotated PDF Copy…",
         pdf(PdfCommand::ExportRotated),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -1291,22 +1291,22 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         pdf(PdfCommand::MergePdf),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
-    spec(
+    export(
         "Export Page Range as PNG…",
         pdf(PdfCommand::ExportPng),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
-    spec(
+    export(
         "Export Page Range as JPEG…",
         pdf(PdfCommand::ExportJpeg),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
-    spec(
+    export(
         "Export PDF Text as TXT…",
         pdf(PdfCommand::ExportText),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
-    spec(
+    export(
         "Export PDF Annotations as Markdown…",
         pdf(PdfCommand::ExportNotes),
         CommandScope::Viewer(ViewerKind::Pdf),
