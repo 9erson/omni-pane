@@ -43,7 +43,8 @@ pub fn target_key(format: FormatId) -> String {
     }
 }
 
-fn target_named(key: &str) -> Option<FormatId> {
+/// The format [`target_key`] saved as `key`, or any of its extensions.
+pub fn target_named(key: &str) -> Option<FormatId> {
     FormatId::ALL
         .iter()
         .copied()

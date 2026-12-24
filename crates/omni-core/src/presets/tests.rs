@@ -243,3 +243,38 @@ fn applicability_follows_the_source_format() {
     assert!(!any.accepts(&SourceInfo::new(FormatId::Jpeg)), "to itself");
     assert!(!any.accepts(&SourceInfo::new(FormatId::Markdown)));
 }
+
+#[test]
+fn a_saved_alac_preset_reloads_as_alac() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("presets.toml");
+    let source = SourceInfo::new(FormatId::Wav);
+    for format in FormatId::ALL {
+        let preset = ConvertPreset::capture(
+            "Lossless M4A",
+            PresetOperation::Convert,
+            Some(*format),
+            &OptionSchema::new(Vec::new()),
+            &source,
+            &OptionValues::new(),
+        )
+        .unwrap();
+        assert_eq!(preset.target_format(), Some(*format), "{format:?}");
+    }
+    std::fs::write(
+        &path,
+        "[[preset]]\nid = \"old\"\nname = \"Old\"\ntarget = \"m4a\"\n\
+         [[preset]]\nid = \"new\"\nname = \"New\"\ntarget = \"alac\"\n",
+    )
+    .unwrap();
+    let library = PresetLibrary::load(&path);
+    assert_eq!(library.error, None);
+    assert_eq!(
+        library.get("old").unwrap().target_format(),
+        Some(FormatId::M4a)
+    );
+    assert_eq!(
+        library.get("new").unwrap().target_format(),
+        Some(FormatId::Alac)
+    );
+}

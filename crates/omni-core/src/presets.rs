@@ -15,7 +15,7 @@ use crate::convert::{
     FormatId, OperationKind, OptionKind, OptionSchema, OptionValue, OptionValues, SourceInfo,
     registry_routes,
 };
-use crate::pipeline::{PipelineRecipe, builtin_recipes};
+use crate::pipeline::{PipelineRecipe, builtin_recipes, target_key, target_named};
 
 /// The schema version this build writes. Newer files are left untouched.
 pub const VERSION: u32 = 1;
@@ -49,7 +49,8 @@ pub struct ConvertPreset {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
     pub operation: PresetOperation,
-    /// Target extension (`"jpg"`). Absent for Optimize: every file keeps its
+    /// Target extension (`"jpg"`), or its name where the extension belongs to
+    /// another format (`"alac"`). Absent for Optimize: every file keeps its
     /// own format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
@@ -197,14 +198,14 @@ impl ConvertPreset {
         Ok(Self {
             name: checked_name(name)?,
             operation,
-            target: target.map(|t| t.extension().to_owned()),
+            target: target.map(target_key),
             options,
             ..Self::default()
         })
     }
 
     pub fn target_format(&self) -> Option<FormatId> {
-        FormatId::from_extension(self.target.as_deref()?)
+        target_named(self.target.as_deref()?)
     }
 
     /// The saved options typed by `schema`, plus a problem for each one the
@@ -314,7 +315,7 @@ impl PresetFile {
             }
             match &preset.target {
                 Some(target) => ensure!(
-                    FormatId::from_extension(target).is_some(),
+                    target_named(target).is_some(),
                     "Preset “{}” has an unknown target “{target}”",
                     preset.name
                 ),
