@@ -220,6 +220,11 @@ impl EpubView {
                 self.chapter_command(cmd, cx)
             }
             EpubCommand::CopySelection => self.copy_epub_selection(cx),
+            EpubCommand::ToggleFocusedReading => self.toggle_focused(cx),
+            EpubCommand::IncreaseFontSize
+            | EpubCommand::DecreaseFontSize
+            | EpubCommand::CycleFontFamily
+            | EpubCommand::CycleAppearance => self.preference_command(cmd, cx),
             EpubCommand::ExportPdf => self.export_pdf(window, cx),
             EpubCommand::ExportText(scope) => {
                 self.export_text(scope, EpubTextFormat::Text, window, cx)
@@ -363,7 +368,12 @@ impl EpubView {
             EpubCommand::CopySelection
             | EpubCommand::ExportPdf
             | EpubCommand::ExportText(_)
-            | EpubCommand::ExportMarkdown(_) => return,
+            | EpubCommand::ExportMarkdown(_)
+            | EpubCommand::ToggleFocusedReading
+            | EpubCommand::IncreaseFontSize
+            | EpubCommand::DecreaseFontSize
+            | EpubCommand::CycleFontFamily
+            | EpubCommand::CycleAppearance => return,
         }
         // A chapter switch clears the text selection (#394).
         self.epub_sel.clear();
@@ -392,7 +402,7 @@ impl EpubView {
     /// any live selection are untouched, and the flag never persists — a
     /// reopened book always lands in the chapter-picker surface. A no-op
     /// without a reader.
-    pub(crate) fn toggle_epub_focused(&mut self, cx: &mut Context<Self>) {
+    fn toggle_focused(&mut self, cx: &mut Context<Self>) {
         let Some(reader) = &mut self.reader else {
             return;
         };
@@ -409,15 +419,15 @@ impl EpubView {
     /// Registry-routed preference changes (#396): the omni-core model owns
     /// the bounded stepping and validation; a real change schedules the
     /// debounced atomic sidecar save. A no-op without a reader.
-    pub(crate) fn reader_pref_command(&mut self, cmd: Command, cx: &mut Context<Self>) {
+    fn preference_command(&mut self, cmd: EpubCommand, cx: &mut Context<Self>) {
         let Some(reader) = &mut self.reader else {
             return;
         };
         let changed = match cmd {
-            Command::IncreaseReaderFontSize => reader.prefs.step_font_size(true),
-            Command::DecreaseReaderFontSize => reader.prefs.step_font_size(false),
-            Command::CycleReaderFontFamily => reader.prefs.cycle_font_family(),
-            Command::CycleReaderAppearance => reader.prefs.cycle_appearance(),
+            EpubCommand::IncreaseFontSize => reader.prefs.step_font_size(true),
+            EpubCommand::DecreaseFontSize => reader.prefs.step_font_size(false),
+            EpubCommand::CycleFontFamily => reader.prefs.cycle_font_family(),
+            EpubCommand::CycleAppearance => reader.prefs.cycle_appearance(),
             _ => return,
         };
         if changed {
@@ -847,7 +857,11 @@ impl EpubView {
                     .disabled(!has_selection),
                 )
                 .child(button("Exit Focus", cx, |this, w, cx| {
-                    this.run(Command::ToggleFocusedReading, w, cx)
+                    this.run(
+                        Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)),
+                        w,
+                        cx,
+                    )
                 }))
         } else {
             let mut nav = bar("epub-controls")
@@ -893,26 +907,42 @@ impl EpubView {
             // Light/Dark/Sepia reader appearance.
             let prefs = &reader.prefs;
             nav = nav
-                .child(button("A−", cx, |this, _, cx| {
-                    this.reader_pref_command(Command::DecreaseReaderFontSize, cx)
+                .child(button("A−", cx, |this, w, cx| {
+                    this.run(
+                        Command::Viewer(ViewerCommand::Epub(EpubCommand::DecreaseFontSize)),
+                        w,
+                        cx,
+                    )
                 }))
-                .child(button("A+", cx, |this, _, cx| {
-                    this.reader_pref_command(Command::IncreaseReaderFontSize, cx)
+                .child(button("A+", cx, |this, w, cx| {
+                    this.run(
+                        Command::Viewer(ViewerCommand::Epub(EpubCommand::IncreaseFontSize)),
+                        w,
+                        cx,
+                    )
                 }))
                 .child(
                     Button::new("reader-font")
                         .label(format!("Font: {}", prefs.font_family))
                         .small()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.reader_pref_command(Command::CycleReaderFontFamily, cx)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.run(
+                                Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleFontFamily)),
+                                w,
+                                cx,
+                            )
                         })),
                 )
                 .child(
                     Button::new("reader-appearance")
                         .label(format!("Appearance: {}", prefs.appearance.label()))
                         .small()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.reader_pref_command(Command::CycleReaderAppearance, cx)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.run(
+                                Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleAppearance)),
+                                w,
+                                cx,
+                            )
                         })),
                 );
             for (label, cmd) in [
@@ -1092,7 +1122,7 @@ impl EpubView {
 pub(crate) fn menu_entries(has_selection: bool) -> Vec<ViewerMenuEntry> {
     ViewerMenuBuilder::registry(|command| match command {
         Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)) => has_selection,
-        Command::Viewer(ViewerCommand::Epub(_)) | Command::ToggleFocusedReading => true,
+        Command::Viewer(ViewerCommand::Epub(_)) => true,
         _ => false,
     })
     .build()

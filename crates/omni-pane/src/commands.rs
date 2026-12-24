@@ -170,23 +170,6 @@ pub(super) enum Command {
     /// Run the active file-backed `.py` document in a fresh terminal tab.
     RunPythonScript,
     CloseFindRoots,
-    /// EPUB focused reading view (#395): flip the active tab's per-tab
-    /// reader between the default chapter-picker surface and the opt-in
-    /// distraction-free reading column. Registered under `EpubReader` with
-    /// no default keybinding; runtime-only, so the mode is never persisted
-    /// and toggling never changes the chapter or clears a live selection.
-    ToggleFocusedReading,
-    /// EPUB per-book reader preferences (#396): bounded font-size stepping,
-    /// family cycling within the installed bounded list, and the
-    /// Light/Dark/Sepia reader appearance. Registered under `EpubReader`
-    /// with no default keybinding; changes apply to the chapter body in
-    /// both modes and persist debounced in the book's atomic sidecar. The
-    /// app-wide appearance setting never moves.
-    IncreaseReaderFontSize,
-    DecreaseReaderFontSize,
-    CycleReaderFontFamily,
-    CycleReaderAppearance,
-
     Viewer(crate::viewer_commands::ViewerCommand),
 }
 
@@ -1619,55 +1602,6 @@ impl Workspace {
                 }
                 if let Some(crate::tab_view::TabView::Browser(browser)) = self.views.get(&current) {
                     browser.update(cx, |browser, cx| browser.run_command(nav, w, cx));
-                }
-            }
-            Command::ToggleFocusedReading => {
-                // #395: same EPUB-tab gate as chapter navigation (live
-                // reader presence, never the extension). The flip is
-                // runtime-only reader state — chapter and selection are
-                // untouched — so the dispatch is a plain view update.
-                let current = self.state.current();
-                let active = self.state.tab(current);
-                if !command_applies(
-                    active,
-                    None,
-                    None,
-                    None,
-                    false,
-                    &[],
-                    &cmd,
-                    self.epub_reader_active(cx),
-                ) {
-                    return;
-                }
-                if let Some(crate::tab_view::TabView::Epub(view)) = self.views.get(&current) {
-                    view.update(cx, |epub, cx| epub.toggle_epub_focused(cx));
-                }
-            }
-            Command::IncreaseReaderFontSize
-            | Command::DecreaseReaderFontSize
-            | Command::CycleReaderFontFamily
-            | Command::CycleReaderAppearance => {
-                // #396: same EPUB-tab gate as chapter navigation (live
-                // reader presence, never the extension). The omni-core
-                // model owns the bounded stepping and validation; a real
-                // change schedules the debounced atomic sidecar save.
-                let current = self.state.current();
-                let active = self.state.tab(current);
-                if !command_applies(
-                    active,
-                    None,
-                    None,
-                    None,
-                    false,
-                    &[],
-                    &cmd,
-                    self.epub_reader_active(cx),
-                ) {
-                    return;
-                }
-                if let Some(crate::tab_view::TabView::Epub(view)) = self.views.get(&current) {
-                    view.update(cx, |epub, cx| epub.reader_pref_command(cmd, cx));
                 }
             }
             Command::Viewer(viewer_command) => {

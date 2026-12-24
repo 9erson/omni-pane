@@ -315,6 +315,14 @@ pub(crate) enum EpubCommand {
     ExportText(EpubExportScope),
     /// Export as Markdown (#398) to a new path.
     ExportMarkdown(EpubExportScope),
+    /// Flip between the chapter-picker surface and focused reading (#395);
+    /// runtime-only per tab.
+    ToggleFocusedReading,
+    /// Per-book reader preferences (#396), persisted in the book's sidecar.
+    IncreaseFontSize,
+    DecreaseFontSize,
+    CycleFontFamily,
+    CycleAppearance,
 }
 
 /// Scope of an EPUB text/Markdown export (#398): the whole book in reading

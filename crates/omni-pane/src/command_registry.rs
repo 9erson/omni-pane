@@ -1122,8 +1122,8 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     // keybinding anywhere — global or reader-context.
     spec(
         "Toggle Focused Reading",
-        Command::ToggleFocusedReading,
-        CommandScope::EpubReader,
+        epub(EpubCommand::ToggleFocusedReading),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     spec(
         "Export Book as Text…",
@@ -1150,23 +1150,23 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     // rows.
     spec(
         "Increase Reader Font Size",
-        Command::IncreaseReaderFontSize,
-        CommandScope::EpubReader,
+        epub(EpubCommand::IncreaseFontSize),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     spec(
         "Decrease Reader Font Size",
-        Command::DecreaseReaderFontSize,
-        CommandScope::EpubReader,
+        epub(EpubCommand::DecreaseFontSize),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     spec(
         "Next Reader Font",
-        Command::CycleReaderFontFamily,
-        CommandScope::EpubReader,
+        epub(EpubCommand::CycleFontFamily),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     spec(
         "Cycle Reader Appearance",
-        Command::CycleReaderAppearance,
-        CommandScope::EpubReader,
+        epub(EpubCommand::CycleAppearance),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
 ];
 
@@ -1174,12 +1174,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
 /// no default keybinding. They render under Viewers with an empty shortcut
 /// column; Settings overrides do not apply (there is nothing to override).
 pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
-    Command::ToggleFocusedReading,
+    epub(EpubCommand::ToggleFocusedReading),
     // #396: per-book reader preferences ride the cheatsheet unbound too.
-    Command::IncreaseReaderFontSize,
-    Command::DecreaseReaderFontSize,
-    Command::CycleReaderFontFamily,
-    Command::CycleReaderAppearance,
+    epub(EpubCommand::IncreaseFontSize),
+    epub(EpubCommand::DecreaseFontSize),
+    epub(EpubCommand::CycleFontFamily),
+    epub(EpubCommand::CycleAppearance),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
@@ -1609,16 +1609,6 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::Duplicate => Some(KEY_CTX_FILES),
         Command::GetInfo => Some(KEY_CTX_FILES),
         Command::BrowserNav(_) => Some(KEY_CTX_BROWSER),
-        // #395: the toggle carries no default binding, so the context
-        // lookup simply resolves to an empty shortcut label.
-        Command::ToggleFocusedReading => Some(KEY_CTX_EPUB),
-
-        // #396: per-book reader preferences, same reader context.
-        Command::IncreaseReaderFontSize
-        | Command::DecreaseReaderFontSize
-        | Command::CycleReaderFontFamily
-        | Command::CycleReaderAppearance => Some(KEY_CTX_EPUB),
-
         _ => None,
     }
 }

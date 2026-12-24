@@ -17,6 +17,7 @@ use std::time::Duration;
 use crate::command_registry::{CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, palette_label};
 use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
+use crate::viewer_commands::{EpubCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
@@ -153,28 +154,36 @@ fn flush_debounce(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext) {
 #[test]
 fn preference_commands_are_registry_rows_with_epub_scope() {
     assert_eq!(
-        palette_label(&Command::IncreaseReaderFontSize),
+        palette_label(&Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::IncreaseFontSize
+        ))),
         Some("Increase Reader Font Size")
     );
     assert_eq!(
-        palette_label(&Command::DecreaseReaderFontSize),
+        palette_label(&Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::DecreaseFontSize
+        ))),
         Some("Decrease Reader Font Size")
     );
     assert_eq!(
-        palette_label(&Command::CycleReaderFontFamily),
+        palette_label(&Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::CycleFontFamily
+        ))),
         Some("Next Reader Font")
     );
     assert_eq!(
-        palette_label(&Command::CycleReaderAppearance),
+        palette_label(&Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::CycleAppearance
+        ))),
         Some("Cycle Reader Appearance")
     );
     // No default keybinding anywhere: not in the global table, not in any
     // reader-context table.
     for command in [
-        Command::IncreaseReaderFontSize,
-        Command::DecreaseReaderFontSize,
-        Command::CycleReaderFontFamily,
-        Command::CycleReaderAppearance,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::IncreaseFontSize)),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::DecreaseFontSize)),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleFontFamily)),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleAppearance)),
     ] {
         assert!(!GLOBAL_SHORTCUTS.iter().any(|(_, c, _)| *c == command));
         assert!(!CONTEXT_BINDINGS.iter().any(|(_, c, _)| *c == command));
@@ -182,7 +191,7 @@ fn preference_commands_are_registry_rows_with_epub_scope() {
 }
 
 #[test]
-fn preference_commands_apply_only_with_a_live_epub_reader() {
+fn preference_commands_apply_only_to_epub_viewer_tabs() {
     let epub =
         std::env::temp_dir().join(format!("omni-epub-prefs-scope-{}.epub", std::process::id()));
     write_epub(&epub);
@@ -192,7 +201,10 @@ fn preference_commands_apply_only_with_a_live_epub_reader() {
     let epub = epub.canonicalize().unwrap();
     let text = text.canonicalize().unwrap();
     let epub_tab = Some(&omni_core::Tab {
-        resource: Resource::File(epub),
+        resource: Resource::Media {
+            path: epub,
+            state: omni_core::MediaState::Epub {},
+        },
         pinned: false,
         preview: false,
     });
@@ -202,10 +214,10 @@ fn preference_commands_apply_only_with_a_live_epub_reader() {
         preview: false,
     });
     for command in [
-        Command::IncreaseReaderFontSize,
-        Command::DecreaseReaderFontSize,
-        Command::CycleReaderFontFamily,
-        Command::CycleReaderAppearance,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::IncreaseFontSize)),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::DecreaseFontSize)),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleFontFamily)),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleAppearance)),
     ] {
         assert!(crate::command_registry::command_applies(
             epub_tab,
@@ -216,16 +228,6 @@ fn preference_commands_apply_only_with_a_live_epub_reader() {
             &[],
             &command,
             true
-        ));
-        assert!(!crate::command_registry::command_applies(
-            epub_tab,
-            None,
-            None,
-            None,
-            false,
-            &[],
-            &command,
-            false
         ));
         assert!(!crate::command_registry::command_applies(
             text_tab,
@@ -278,14 +280,24 @@ fn preference_changes_dispatch_and_persist_debounced(cx: &mut TestAppContext) {
     assert!(!guard.sidecar(&book).exists());
 
     // Bounded size stepping through the shared runner.
-    run_in_window(&window, &workspace, cx, Command::IncreaseReaderFontSize);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::IncreaseFontSize)),
+    );
     assert_eq!(
         active_prefs(&workspace, cx).unwrap().font_size,
         omni_core::epub_prefs::DEFAULT_FONT_SIZE + omni_core::epub_prefs::FONT_SIZE_STEP
     );
     // Clamp at the floor: decreasing far past the bound stops there.
     for _ in 0..8 {
-        run_in_window(&window, &workspace, cx, Command::DecreaseReaderFontSize);
+        run_in_window(
+            &window,
+            &workspace,
+            cx,
+            Command::Viewer(ViewerCommand::Epub(EpubCommand::DecreaseFontSize)),
+        );
     }
     assert_eq!(
         active_prefs(&workspace, cx).unwrap().font_size,
@@ -293,8 +305,18 @@ fn preference_changes_dispatch_and_persist_debounced(cx: &mut TestAppContext) {
         "clamped at the floor"
     );
     // Family cycles within the bounded list; appearance cycles the trio.
-    run_in_window(&window, &workspace, cx, Command::CycleReaderFontFamily);
-    run_in_window(&window, &workspace, cx, Command::CycleReaderAppearance);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleFontFamily)),
+    );
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleAppearance)),
+    );
     let changed = active_prefs(&workspace, cx).unwrap();
     assert!(omni_core::epub_prefs::READER_FONT_FAMILIES.contains(&changed.font_family.as_str()));
     assert_eq!(changed.font_family, "Palatino");
@@ -344,7 +366,12 @@ fn stored_preferences_restore_on_open_per_book(cx: &mut TestAppContext) {
 
     // Tuning the second book must not reshape the first — live state and
     // sidecar alike.
-    run_in_window(&window, &workspace, cx, Command::IncreaseReaderFontSize);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::IncreaseFontSize)),
+    );
     assert_ne!(
         active_prefs(&workspace, cx),
         Some(book_prefs(&second)),

@@ -316,6 +316,11 @@ fn epub_palette_menu_and_cheatsheet_stay_in_parity() {
         EpubCommand::ExportMarkdown(EpubExportScope::Book),
         EpubCommand::ExportText(EpubExportScope::Chapter),
         EpubCommand::ExportMarkdown(EpubExportScope::Chapter),
+        EpubCommand::ToggleFocusedReading,
+        EpubCommand::IncreaseFontSize,
+        EpubCommand::DecreaseFontSize,
+        EpubCommand::CycleFontFamily,
+        EpubCommand::CycleAppearance,
     ];
     // Exhaustive: a new verb must join the list above.
     for verb in all {
@@ -325,7 +330,12 @@ fn epub_palette_menu_and_cheatsheet_stay_in_parity() {
             | EpubCommand::CopySelection
             | EpubCommand::ExportPdf
             | EpubCommand::ExportText(_)
-            | EpubCommand::ExportMarkdown(_) => {}
+            | EpubCommand::ExportMarkdown(_)
+            | EpubCommand::ToggleFocusedReading
+            | EpubCommand::IncreaseFontSize
+            | EpubCommand::DecreaseFontSize
+            | EpubCommand::CycleFontFamily
+            | EpubCommand::CycleAppearance => {}
         }
     }
     let palette: Vec<(&str, Command)> = PALETTE_COMMANDS

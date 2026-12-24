@@ -108,21 +108,21 @@ fn palette_rows(
 #[test]
 fn focused_reading_toggle_registers_without_a_default_keybinding() {
     assert_eq!(
-        palette_label(&Command::ToggleFocusedReading),
+        palette_label(&Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::ToggleFocusedReading
+        ))),
         Some("Toggle Focused Reading"),
         "exactly one palette row under the EpubReader scope"
     );
     // No default keybinding anywhere: not in the global table, not in any
     // viewer context table.
     assert!(
-        !GLOBAL_SHORTCUTS
-            .iter()
-            .any(|(_, c, _)| *c == Command::ToggleFocusedReading)
+        !GLOBAL_SHORTCUTS.iter().any(|(_, c, _)| *c
+            == Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)))
     );
     assert!(
-        !CONTEXT_BINDINGS
-            .iter()
-            .any(|(_, c, _)| *c == Command::ToggleFocusedReading)
+        !CONTEXT_BINDINGS.iter().any(|(_, c, _)| *c
+            == Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)))
     );
 
     // Cheatsheet parity: the row lists under Viewers with an empty
@@ -141,7 +141,7 @@ fn focused_reading_toggle_registers_without_a_default_keybinding() {
 }
 
 #[test]
-fn focused_reading_toggle_applies_only_with_a_live_epub_reader() {
+fn focused_reading_toggle_applies_only_to_epub_viewer_tabs() {
     let epub =
         std::env::temp_dir().join(format!("omni-epub-focus-scope-{}.epub", std::process::id()));
     write_epub(&epub);
@@ -151,7 +151,10 @@ fn focused_reading_toggle_applies_only_with_a_live_epub_reader() {
     let epub = epub.canonicalize().unwrap();
     let text = text.canonicalize().unwrap();
     let epub_tab = Some(&omni_core::Tab {
-        resource: Resource::File(epub),
+        resource: Resource::Media {
+            path: epub,
+            state: omni_core::MediaState::Epub {},
+        },
         pinned: false,
         preview: false,
     });
@@ -160,11 +163,7 @@ fn focused_reading_toggle_applies_only_with_a_live_epub_reader() {
         pinned: false,
         preview: false,
     });
-    // Reader presence gates the row — a mimetype-classified EPUB with a
-    // live reading surface applies; without one (whatever the extension,
-    // including `.epub`) it does not. Mirrors the chapter-navigation
-    // scope: the registry consults only the live-reader flag, which the
-    // workspace derives from the active tab's reading surface.
+    // The row follows the tab's viewer kind.
     assert!(crate::command_registry::command_applies(
         epub_tab,
         None,
@@ -172,18 +171,8 @@ fn focused_reading_toggle_applies_only_with_a_live_epub_reader() {
         None,
         false,
         &[],
-        &Command::ToggleFocusedReading,
+        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)),
         true
-    ));
-    assert!(!crate::command_registry::command_applies(
-        epub_tab,
-        None,
-        None,
-        None,
-        false,
-        &[],
-        &Command::ToggleFocusedReading,
-        false
     ));
     assert!(!crate::command_registry::command_applies(
         text_tab,
@@ -192,7 +181,7 @@ fn focused_reading_toggle_applies_only_with_a_live_epub_reader() {
         None,
         false,
         &[],
-        &Command::ToggleFocusedReading,
+        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)),
         false
     ));
 }
@@ -206,7 +195,12 @@ fn toggle_flips_reader_state_and_keeps_place_and_selection(cx: &mut TestAppConte
     assert_eq!(reader_snapshot(&workspace, cx), Some((0, false)));
 
     // Toggle in: mode on, chapter untouched.
-    run_in_window(&window, &workspace, cx, Command::ToggleFocusedReading);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)),
+    );
     cx.run_until_parked();
     assert_eq!(reader_snapshot(&workspace, cx), Some((0, true)));
 
@@ -226,7 +220,12 @@ fn toggle_flips_reader_state_and_keeps_place_and_selection(cx: &mut TestAppConte
         large.update(cx, |large, _| large.epub_selection_set_for_test());
         assert!(large.read(cx).epub_selection_live(), "selection seeded");
     });
-    run_in_window(&window, &workspace, cx, Command::ToggleFocusedReading);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)),
+    );
     cx.run_until_parked();
     cx.update(|cx| {
         assert!(
@@ -244,7 +243,8 @@ fn toggle_flips_reader_state_and_keeps_place_and_selection(cx: &mut TestAppConte
     assert!(
         palette_rows(&window, &workspace, cx)
             .iter()
-            .any(|(_, c)| *c == Command::ToggleFocusedReading),
+            .any(|(_, c)| *c
+                == Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading))),
         "Toggle Focused Reading row must appear for a live EPUB reader"
     );
 }
@@ -277,7 +277,12 @@ fn toggle_is_a_noop_without_a_reader_and_never_persists_across_reopen(cx: &mut T
     cx.run_until_parked();
     let workspace = slot.borrow().clone().expect("workspace captured");
 
-    run_in_window(&window, &workspace, cx, Command::ToggleFocusedReading);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)),
+    );
     cx.run_until_parked();
     assert_eq!(reader_snapshot(&workspace, cx), None, "no reader, no mode");
 }
