@@ -509,6 +509,7 @@ fn main() {
         })
         .detach();
         commands::install(cx);
+        commands::watch_settings(cx);
         let paths = std::env::args_os()
             .skip(1)
             .filter(|s| !s.to_string_lossy().starts_with("-psn_"))

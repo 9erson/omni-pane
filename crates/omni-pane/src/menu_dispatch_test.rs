@@ -179,3 +179,58 @@ fn open_recent_rows_open_and_rerank(cx: &mut TestAppContext) {
         assert_eq!(ws.path(ws.state.current()), Some(&a))
     });
 }
+
+/// #509: overrides apply at once, and removing one restores the default.
+#[gpui::test]
+fn shortcut_overrides_apply_and_revert_live(cx: &mut TestAppContext) {
+    let (window, workspace, missing) = setup(cx);
+    crate::set_test_settings_file(missing.with_file_name("settings.toml"));
+    let tabs = |cx: &mut TestAppContext| workspace.read_with(cx, |ws, _| ws.state.tabs().len());
+    let press = |key: &str, cx: &mut TestAppContext| {
+        cx.simulate_keystrokes(window.into(), key);
+        cx.run_until_parked();
+    };
+    let apply = |overrides: &[(&str, &str)], cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, _, cx| {
+                workspace.update(cx, |ws, cx| {
+                    let mut settings = ws.settings.clone();
+                    settings.shortcuts = overrides
+                        .iter()
+                        .map(|(name, key)| (name.to_string(), key.to_string()))
+                        .collect();
+                    ws.update_preferences(settings, cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let mut count = tabs(cx);
+    apply(&[("NewTab", "cmd-shift-y")], cx);
+    press("cmd-shift-y", cx);
+    count += 1;
+    assert_eq!(tabs(cx), count, "the new override applies");
+    press("cmd-t", cx);
+    assert_eq!(tabs(cx), count, "the replaced default is masked");
+    apply(&[], cx);
+    press("cmd-shift-y", cx);
+    assert_eq!(tabs(cx), count, "the removed override is masked");
+    press("cmd-t", cx);
+    assert_eq!(tabs(cx), count + 1, "the default is back");
+    crate::clear_test_settings_file();
+}
+
+#[test]
+fn external_settings_edits_debounce_and_skip_invalid_or_unchanged_files() {
+    let current = omni_core::Settings::default();
+    let mut watch = crate::commands::SettingsWatch::new(String::new());
+    let mut poll = |text: &str| watch.poll(text.to_owned(), &current);
+    assert_eq!(poll("font_size = 20"), None, "first sighting waits");
+    assert_eq!(poll("font_size = 20").map(|s| s.font_size), Some(20));
+    assert_eq!(poll("font_size = 20"), None);
+    assert_eq!(poll("font_size = ???"), None);
+    assert_eq!(poll("font_size = ???"), None, "invalid files are skipped");
+    let own = toml::to_string_pretty(&current).unwrap();
+    assert_eq!(poll(&own), None);
+    assert_eq!(poll(&own), None, "the app's own write changes nothing");
+}

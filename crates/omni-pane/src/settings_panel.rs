@@ -763,7 +763,7 @@ pub(crate) fn render_overlay_settings(
                     ),
             )
         })
-        .child("Shortcuts (restart required)")
+        .child("Shortcuts")
         .children(
             crate::command_registry::rebindable_shortcuts()
                 .iter()
@@ -783,11 +783,21 @@ pub(crate) fn render_overlay_settings(
                             .gap_2()
                             .child(name.clone())
                             .child(Input::new(input))
-                            .child(if valid { "Apply" } else { "Invalid shortcut" })
-                            .when(valid, |el| {
+                            .child(if valid {
+                                "Apply"
+                            } else if value.is_empty() {
+                                "Use default"
+                            } else {
+                                "Invalid shortcut"
+                            })
+                            .when(valid || value.is_empty(), |el| {
                                 el.on_click(cx.listener(move |this, _, _, cx| {
                                     let mut settings = this.settings().clone();
-                                    settings.shortcuts.insert(name.clone(), value.clone());
+                                    if value.is_empty() {
+                                        settings.shortcuts.remove(&name);
+                                    } else {
+                                        settings.shortcuts.insert(name.clone(), value.clone());
+                                    }
                                     this.update_preferences(settings, cx);
                                 }))
                             }),

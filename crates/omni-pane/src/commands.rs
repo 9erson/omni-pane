@@ -358,14 +358,31 @@ pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
 }
 
-pub(super) fn install(cx: &mut App) {
-    let shortcuts = &cx.global::<Preferences>().0.shortcuts;
+/// The override-sensitive bindings of the last install: `(key, context,
+/// command)`, with the overrides they were derived from.
+struct InstalledShortcuts {
+    bindings: Vec<InstalledBinding>,
+    overrides: std::collections::BTreeMap<String, String>,
+}
+impl gpui::Global for InstalledShortcuts {}
+
+type InstalledBinding = (String, Option<&'static str>, Command);
+
+/// Install every binding, defaults first and user overrides last so they
+/// win. The keymap only grows, so this is repeatable: a binding the previous
+/// install had and this one lacks is masked with a null action, which is
+/// what makes removing an override revert at once. The keymap is never
+/// cleared, since that would drop the component defaults.
+fn bind_shortcuts(cx: &mut App) {
+    let shortcuts = cx.global::<Preferences>().0.shortcuts.clone();
+    let mut installed: Vec<InstalledBinding> = Vec::new();
     let mut new_defaults = Vec::new();
     let mut bindings = Vec::new();
     for &(default, command, low_precedence) in GLOBAL_SHORTCUTS {
         let name = format!("{command:?}");
         let custom = shortcuts.get(&name).filter(|key| valid_shortcut(key));
         let key = custom.map_or(default, String::as_str);
+        installed.push((key.to_owned(), None, command));
         let binding = KeyBinding::new(key, Run { command }, None);
         // GPUI prefers later bindings. Low-precedence defaults must not shadow existing overrides.
         if custom.is_none() && low_precedence {
@@ -386,7 +403,7 @@ pub(super) fn install(cx: &mut App) {
         gpui::NoAction,
         Some(KEY_CTX_EDITOR_INPUT),
     )];
-    for (key, command) in editor_keys(shortcuts) {
+    for (key, command) in editor_keys(&shortcuts) {
         if key.is_empty() {
             continue;
         }
@@ -395,22 +412,115 @@ pub(super) fn install(cx: &mut App) {
             KEY_CTX_EDITOR_FIND_INPUT,
             KEY_CTX_EDITOR_REPLACE_INPUT,
         ] {
+            installed.push((key.clone(), Some(ctx), command));
             editor_bindings.push(KeyBinding::new(&key, Run { command }, Some(ctx)));
         }
     }
+    // A key another command now holds needs no mask: the newer binding wins.
+    let masks: Vec<KeyBinding> = cx
+        .try_global::<InstalledShortcuts>()
+        .into_iter()
+        .flat_map(|previous| &previous.bindings)
+        .filter(|(key, ctx, _)| !installed.iter().any(|(k, c, _)| k == key && c == ctx))
+        .map(|(key, ctx, _)| KeyBinding::new(key, gpui::NoAction, *ctx))
+        .collect();
     cx.bind_keys(
-        new_defaults
+        masks
             .into_iter()
+            .chain(new_defaults)
             .chain(bindings)
             .chain(context_bindings)
             .chain(find_roots_bindings)
             .chain(editor_bindings),
     );
+    cx.set_global(InstalledShortcuts {
+        bindings: installed,
+        overrides: shortcuts,
+    });
     // Install the native macOS menu bar immediately after the key bindings
     // register: GPUI resolves each item's right-aligned key equivalent from
-    // the keymap at this moment, so a re-install (Settings refresh) re-syncs
-    // the displayed shortcuts with the live overrides.
+    // the keymap at this moment, so a re-install re-syncs the displayed
+    // shortcuts with the live overrides.
     refresh_native_menus(cx);
+}
+
+/// The single publication path for settings, saved here or edited on disk.
+fn publish_preferences(settings: Settings, cx: &mut App) {
+    // The log level applies live through the global logger; the file and
+    // stderr sinks only re-open at next launch.
+    omni_core::observability::set_level(settings.log_level);
+    cx.set_global(Preferences(settings));
+}
+
+/// Debounced view of the settings file (#509).
+#[derive(Default)]
+pub(crate) struct SettingsWatch {
+    seen: String,
+    pending: Option<String>,
+}
+
+impl SettingsWatch {
+    pub(crate) fn new(content: String) -> Self {
+        Self {
+            seen: content,
+            pending: None,
+        }
+    }
+
+    /// Settings to publish once changed content has held for two polls.
+    /// Invalid files are skipped, and the app's own writes parse to what is
+    /// already published, so neither can loop.
+    pub(crate) fn poll(&mut self, content: String, current: &Settings) -> Option<Settings> {
+        if content == self.seen {
+            self.pending = None;
+            return None;
+        }
+        if self.pending.as_ref() != Some(&content) {
+            self.pending = Some(content);
+            return None;
+        }
+        self.seen = self.pending.take()?;
+        parse_settings(&self.seen)
+            .ok()
+            .filter(|settings| settings != current)
+    }
+}
+
+/// Apply a polled settings file when it changed. Returns false on no change.
+pub(crate) fn reload_settings(watch: &mut SettingsWatch, cx: &mut App) -> bool {
+    let Ok(content) = std::fs::read_to_string(settings_file()) else {
+        return false;
+    };
+    let Some(settings) = watch.poll(content, &cx.global::<Preferences>().0) else {
+        return false;
+    };
+    publish_preferences(settings, cx);
+    true
+}
+
+/// Poll the settings file for external edits.
+pub(super) fn watch_settings(cx: &mut App) {
+    let mut watch =
+        SettingsWatch::new(std::fs::read_to_string(settings_file()).unwrap_or_default());
+    cx.spawn(async move |cx| {
+        loop {
+            gpui::Timer::after(std::time::Duration::from_millis(500)).await;
+            if cx.update(|cx| reload_settings(&mut watch, cx)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+pub(super) fn install(cx: &mut App) {
+    bind_shortcuts(cx);
+    cx.observe_global::<Preferences>(|cx| {
+        if cx.global::<InstalledShortcuts>().overrides != cx.global::<Preferences>().0.shortcuts {
+            bind_shortcuts(cx);
+        }
+    })
+    .detach();
     // A hidden Explorer can leave focus on a node absent from the current frame.
     // GPUI then dispatches from the root and reaches only the global Run listener.
     cx.on_action(|action: &Run, cx| {
@@ -1804,10 +1914,7 @@ impl Workspace {
             );
             return;
         }
-        // The log level applies live through the global logger; the file and
-        // stderr sinks only re-open at next launch.
-        omni_core::observability::set_level(settings.log_level);
-        cx.set_global(Preferences(settings));
+        publish_preferences(settings, cx);
         cx.notify();
     }
     pub(super) fn run_palette_command(
