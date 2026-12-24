@@ -325,6 +325,7 @@ pub fn validate_options_for(
     for error in crate::video_convert::bounds_errors(schema, source, values)
         .into_iter()
         .chain(audio)
+        .chain(crate::watermark::bounds_errors(values))
     {
         if !errors.iter().any(|e| e.key == error.key) {
             errors.push(error);

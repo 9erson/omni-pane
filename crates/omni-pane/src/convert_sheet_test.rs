@@ -770,3 +770,100 @@ fn svg_exports_use_the_unsaved_split_draft(cx: &mut TestAppContext) {
         VECTOR_SVG
     );
 }
+
+#[gpui::test]
+fn image_tabs_watermark_a_new_copy_from_the_sheet(cx: &mut TestAppContext) {
+    let logo = tempfile::tempdir().unwrap();
+    let logo = logo.path().join("logo.png");
+    std::fs::create_dir_all(logo.parent().unwrap()).unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]))
+        .save(&logo)
+        .unwrap();
+    let original = jpeg_bytes();
+    let h = harness(
+        cx,
+        &[("photo.jpg", original.clone())],
+        ToolCapabilities::default(),
+    );
+    assert!(h.offers(cx, "Watermark Image…"));
+    assert!(!h.offers(cx, "Export All Frames as PNG…"));
+
+    h.run(cx, Command::WatermarkImage);
+    assert_eq!(
+        h.selected(cx),
+        (OperationKind::Watermark, Some(FormatId::Jpeg))
+    );
+    let can_run = |cx: &mut TestAppContext| {
+        cx.update(|cx| match h.workspace.read(cx).overlay() {
+            Some(Overlay::Convert(sheet)) => sheet.can_run(),
+            _ => panic!("ConvertSheet did not open"),
+        })
+    };
+    assert!(!can_run(cx), "empty text");
+    cx.update(|cx| {
+        h.workspace.update(cx, |ws, cx| {
+            ws.convert_set_value("wm_type", OptionValue::Choice("image".into()), cx);
+            ws.convert_set_value("wm_logo", OptionValue::Text(logo.display().to_string()), cx);
+            ws.convert_set_value("wm_opacity", OptionValue::Int(100), cx);
+            ws.convert_set_value("wm_position", OptionValue::Choice("tile".into()), cx);
+            ws.convert_set_value("wm_spacing", OptionValue::Int(0), cx);
+        })
+    });
+    assert!(can_run(cx));
+    h.confirm(cx);
+    assert_eq!(
+        h.dir_entries(),
+        ["photo-watermark.jpg", "photo.jpg"],
+        "one new copy"
+    );
+    assert_eq!(
+        std::fs::read(h.dir.path().join("photo.jpg")).unwrap(),
+        original
+    );
+}
+
+#[gpui::test]
+fn animated_gif_tabs_export_every_frame_and_convert_to_animated_webp(cx: &mut TestAppContext) {
+    use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+    let mut gif = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            encoder
+                .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                    4,
+                    4,
+                    image::Rgba(color),
+                )))
+                .unwrap();
+        }
+    }
+    let h = harness(
+        cx,
+        &[("clip.gif", gif.clone())],
+        ToolCapabilities::default(),
+    );
+    let verb = |cmd| Command::Viewer(ViewerCommand::Image(cmd));
+    for label in [
+        "Export Current Frame as PNG",
+        "Export All Frames as PNG…",
+        "Convert Animated GIF ↔ Animated WebP…",
+    ] {
+        assert!(h.offers(cx, label), "{label}");
+    }
+
+    h.run(cx, verb(ImageViewCommand::ExportAllFrames));
+    assert!(h.dir.path().join("clip-frame-1.png").is_file());
+    assert!(h.dir.path().join("clip-frame-2.png").is_file());
+
+    h.run(cx, verb(ImageViewCommand::ConvertAnimation));
+    assert_eq!(
+        h.selected(cx),
+        (OperationKind::Convert, Some(FormatId::WebP))
+    );
+    h.confirm(cx);
+    let webp = h.dir.path().join("clip.webp");
+    let animation = omni_core::animation::decode_animation(&webp).unwrap();
+    assert_eq!(animation.frames.len(), 2);
+    assert_eq!(std::fs::read(h.dir.path().join("clip.gif")).unwrap(), gif);
+}

@@ -451,7 +451,45 @@ fn image_convert_schema(target: FormatId, default_quality: i64) -> OptionSchema 
     if super::native_macos_available() {
         fields.extend(native_fields(target));
     }
+    if matches!(target, FormatId::Gif | FormatId::WebP) {
+        fields.extend(animation_fields(target));
+    }
     OptionSchema::new(fields)
+}
+
+/// Offered only for animated sources, whose frames are all kept.
+fn animation_fields(target: FormatId) -> Vec<OptionField> {
+    const LOOPS: &[(&str, &str)] = &[
+        ("source", "Same as source"),
+        ("forever", "Forever"),
+        ("custom", "A number of times"),
+    ];
+    let mut loops = choice("loop", "Loop", "How often the animation plays.", LOOPS);
+    loops.visible_when = VisibilityCondition::SourceIsAnimated;
+    loops.required = false;
+    let count = int_field(
+        "loop_count",
+        "Plays",
+        "Total times the animation plays.",
+        (1, 65_535, 1),
+        VisibilityCondition::Equals {
+            key: "loop",
+            value: "custom",
+        },
+    );
+    let mut fields = vec![loops, count];
+    if target == FormatId::Gif {
+        let mut colors = int_field(
+            "colors",
+            "Colors",
+            "Palette size per frame.",
+            (2, 256, 256),
+            VisibilityCondition::SourceIsAnimated,
+        );
+        colors.required = false;
+        fields.push(colors);
+    }
+    fields
 }
 
 fn optimize_schema(target: FormatId) -> OptionSchema {
@@ -465,6 +503,127 @@ fn optimize_schema(target: FormatId) -> OptionSchema {
         schema.fields.extend(png_optimize_fields());
     }
     schema
+}
+
+fn watermark_schema() -> OptionSchema {
+    const TYPES: &[(&str, &str)] = &[("text", "Text"), ("image", "Logo image")];
+    const POSITIONS: &[(&str, &str)] = &[
+        ("bottom-right", "Bottom right"),
+        ("bottom", "Bottom"),
+        ("bottom-left", "Bottom left"),
+        ("right", "Right"),
+        ("center", "Center"),
+        ("left", "Left"),
+        ("top-right", "Top right"),
+        ("top", "Top"),
+        ("top-left", "Top left"),
+        ("tile", "Diagonal tile"),
+    ];
+    let text = VisibilityCondition::Equals {
+        key: "wm_type",
+        value: "text",
+    };
+    let image = VisibilityCondition::Equals {
+        key: "wm_type",
+        value: "image",
+    };
+    let tiled = VisibilityCondition::Equals {
+        key: "wm_position",
+        value: "tile",
+    };
+    let anchored = VisibilityCondition::NotEquals {
+        key: "wm_position",
+        value: "tile",
+    };
+    let string = |key, label, description, placeholder, max_len, visible_when| OptionField {
+        key,
+        label,
+        description,
+        kind: OptionKind::Text {
+            placeholder,
+            default: "",
+            max_len,
+        },
+        visible_when,
+        required: false,
+    };
+    OptionSchema::new(vec![
+        choice("wm_type", "Watermark", "Text or a logo image.", TYPES),
+        string(
+            "wm_text",
+            "Text",
+            "Up to 120 characters.",
+            "© Your name",
+            480,
+            text,
+        ),
+        string(
+            "wm_logo",
+            "Logo File",
+            "Path of an image; transparency is kept.",
+            "/path/to/logo.png",
+            4096,
+            image,
+        ),
+        int_field(
+            "wm_logo_width",
+            "Logo Width %",
+            "Share of the image width.",
+            (1, 100, 20),
+            image,
+        ),
+        int_field(
+            "wm_font_size",
+            "Font Size",
+            "Line height in pixels; 0 follows the image.",
+            (0, 2000, 0),
+            text,
+        ),
+        OptionField {
+            key: "wm_color",
+            label: "Color",
+            description: "Text color.",
+            kind: OptionKind::ColorHex { default: "#FFFFFF" },
+            visible_when: text,
+            required: false,
+        },
+        choice("wm_position", "Position", "Where it goes.", POSITIONS),
+        int_field(
+            "wm_margin",
+            "Margin px",
+            "Distance from the edges.",
+            (0, 4000, 16),
+            anchored,
+        ),
+        int_field(
+            "wm_spacing",
+            "Tile Spacing px",
+            "Gap between repeats.",
+            (0, 4000, 80),
+            tiled,
+        ),
+        int_field(
+            "wm_rotation",
+            "Rotation",
+            "Degrees clockwise.",
+            (-180, 180, 0),
+            anchored,
+        ),
+        int_field(
+            "wm_tile_angle",
+            "Rotation",
+            "Degrees clockwise.",
+            (-180, 180, -30),
+            tiled,
+        ),
+        int_field(
+            "wm_opacity",
+            "Opacity %",
+            "100 is solid.",
+            (1, 100, 50),
+            VisibilityCondition::Always,
+        ),
+    ])
 }
 
 fn text_export_schema(allow_encoding: bool) -> OptionSchema {
@@ -1143,6 +1302,47 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             required_encoders: &[],
             schema: optimize_schema(target),
             summary,
+            provider: RouteProvider::Image { target },
+        });
+    }
+
+    // --- Image: animated GIF -> WebP (#639); the reverse is the GIF route ---
+    routes.push(ConversionRoute {
+        id: "image.animation.webp",
+        sources: &[FormatId::Gif],
+        operation: OperationKind::Convert,
+        target: FormatId::WebP,
+        engine: EngineTier::BuiltIn,
+        required_encoders: &[],
+        schema: image_convert_schema(FormatId::WebP, 85),
+        summary: "WebP keeping every frame, delay and loop count",
+        provider: RouteProvider::Image {
+            target: FormatId::WebP,
+        },
+    });
+
+    // --- Image: Watermark (#639), each file in its own format ---
+    let watermarkable: [(&str, FormatId, &[FormatId]); 5] = [
+        ("image.watermark.png", FormatId::Png, &[FormatId::Png]),
+        ("image.watermark.jpeg", FormatId::Jpeg, &[FormatId::Jpeg]),
+        ("image.watermark.webp", FormatId::WebP, &[FormatId::WebP]),
+        ("image.watermark.tiff", FormatId::Tiff, &[FormatId::Tiff]),
+        ("image.watermark.heic", FormatId::Heic, &[FormatId::Heic]),
+    ];
+    for (id, target, sources) in watermarkable {
+        routes.push(ConversionRoute {
+            id,
+            sources,
+            operation: OperationKind::Watermark,
+            target,
+            engine: if target == FormatId::Heic {
+                EngineTier::NativeMacOS
+            } else {
+                EngineTier::BuiltIn
+            },
+            required_encoders: &[],
+            schema: watermark_schema(),
+            summary: "Text or logo burned into a new copy (strips metadata)",
             provider: RouteProvider::Image { target },
         });
     }

@@ -97,7 +97,10 @@ impl BatchState {
     }
 
     fn targets(&self, operation: OperationKind, info: &SourceInfo) -> Vec<TargetOption> {
-        if operation != OperationKind::Optimize {
+        if !matches!(
+            operation,
+            OperationKind::Optimize | OperationKind::Watermark
+        ) {
             return convert::batch_targets(&self.sources, operation, &self.caps);
         }
         // Every file keeps its own format: one stand-in carries the form.
@@ -107,7 +110,11 @@ impl BatchState {
             operation,
             engine: convert::EngineTier::BuiltIn,
             availability: EngineAvailability::Available,
-            schema: OptionSchema::empty(),
+            // Every file's watermark route asks the same questions.
+            schema: convert::registry_routes()
+                .iter()
+                .find(|route| operation == OperationKind::Watermark && route.operation == operation)
+                .map_or_else(OptionSchema::empty, |route| route.schema.clone()),
             notes: Vec::new(),
             summary: "Each file is re-encoded in its own format",
             provider: RouteProvider::PlannedOnly,
@@ -613,6 +620,12 @@ impl Workspace {
         {
             self.report_toast("Unsaved audio edits are not included; save them first", cx);
         }
+        if matches!(
+            self.views.get(&self.state.current()),
+            Some(crate::tab_view::TabView::Image(view)) if view.read(cx).is_dirty()
+        ) {
+            self.report_toast("Unsaved image edits are not included; save them first", cx);
+        }
         let caps = crate::engines::capabilities(cx);
         let targets = convert::available_targets_for_source(&source.info, operation, &caps);
         self.rescan_engines_for_sheet(window, cx);
@@ -706,6 +719,51 @@ impl Workspace {
         if let Some(sheet) = self.convert_sheet_mut() {
             sheet.select_target(target, window, cx);
         }
+    }
+
+    /// `Convert Animated GIF ↔ Animated WebP…`, with the other one selected.
+    pub(crate) fn open_animation_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match self.convert_source_info(cx).map(|info| info.format) {
+            Some(FormatId::Gif) => FormatId::WebP,
+            Some(FormatId::WebP) => FormatId::Gif,
+            _ => {
+                self.report_toast("Not available for the active tab", cx);
+                return;
+            }
+        };
+        self.open_convert_sheet(OperationKind::Convert, window, cx);
+        if let Some(sheet) = self.convert_sheet_mut() {
+            sheet.select_target(target, window, cx);
+        }
+    }
+
+    /// Fill the logo path of a watermark form from the open panel.
+    fn convert_choose_logo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose Logo".into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(Ok(Some(mut paths))) = chosen.await
+                && let Some(logo) = paths.pop()
+            {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    let path = logo.display().to_string();
+                    let Some(sheet) = this.convert_sheet_mut() else {
+                        return;
+                    };
+                    if let Some(inputs) = sheet.field_inputs.get("wm_logo") {
+                        inputs.primary.update(cx, |input, cx| {
+                            input.set_value(path.clone(), window, cx);
+                        });
+                    }
+                    this.convert_set_value("wm_logo", OptionValue::Text(path), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     /// Open `ConvertSheet` over a file selection (#624).
@@ -835,7 +893,12 @@ impl Workspace {
         )
         .detach();
         match &batch {
-            Some(batch) if operation == OperationKind::Optimize => {
+            Some(batch)
+                if matches!(
+                    operation,
+                    OperationKind::Optimize | OperationKind::Watermark
+                ) =>
+            {
                 batch.focus.focus(window);
             }
             _ => filter.update(cx, |input, cx| input.focus(window, cx)),
@@ -1169,6 +1232,11 @@ impl Workspace {
                 Command::BatchOptimize,
                 OperationKind::Optimize,
             ),
+            (
+                "Watermark Image…",
+                Command::WatermarkImage,
+                OperationKind::Watermark,
+            ),
         ]
         .into_iter()
         .filter(|(_, _, operation)| convert::batch_applicable(&paths, *operation))
@@ -1434,7 +1502,11 @@ pub(crate) fn render_overlay_convert(
         .filter(|_| chain.is_none())
         .map(str::to_owned);
     let batch = sheet.batch.as_ref();
-    let choosing_target = batch.is_none() || sheet.operation != OperationKind::Optimize;
+    let choosing_target = batch.is_none()
+        || !matches!(
+            sheet.operation,
+            OperationKind::Optimize | OperationKind::Watermark
+        );
     let batch_summary = batch
         .filter(|_| chain.is_none())
         .map(|batch| render_batch_summary(batch, cx));
@@ -1683,6 +1755,8 @@ pub(crate) fn render_overlay_convert(
                             "Run Pipeline"
                         } else if sheet.operation == OperationKind::Optimize {
                             "Optimize"
+                        } else if sheet.operation == OperationKind::Watermark {
+                            "Watermark"
                         } else {
                             "Convert"
                         })
@@ -1919,11 +1993,29 @@ fn render_option_field(
                 .gap_2()
                 .child(div().text_size(px(12.)).child(field.label))
                 .child(
-                    div().w(px(200.)).child(
-                        Input::new(&inputs.primary)
-                            .tab_index(base_tab_index)
-                            .xsmall(),
-                    ),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .w(px(200.))
+                        .child(
+                            div().flex_1().child(
+                                Input::new(&inputs.primary)
+                                    .tab_index(base_tab_index)
+                                    .xsmall(),
+                            ),
+                        )
+                        .when(key == "wm_logo", |el| {
+                            el.child(
+                                Button::new("convert-choose-logo")
+                                    .label("Choose…")
+                                    .xsmall()
+                                    .tab_index(base_tab_index + 1)
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.convert_choose_logo(w, cx);
+                                    })),
+                            )
+                        }),
                 )
                 .into_any_element()
         }

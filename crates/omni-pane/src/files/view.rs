@@ -2014,6 +2014,7 @@ impl Files {
         let flags = ExplorerMenuFlags {
             batch_convert_available: applies(omni_core::convert::OperationKind::Convert),
             batch_optimize_available: applies(omni_core::convert::OperationKind::Optimize),
+            watermark_available: applies(omni_core::convert::OperationKind::Watermark),
             audio_tags_available: ordered
                 .iter()
                 .all(|path| omni_core::audio_tags::is_taggable(path)),
@@ -2278,6 +2279,12 @@ impl Files {
         match action {
             ExplorerMenuAction::BatchConvert => self.dispatch_explicit(
                 crate::commands::Command::BatchConvert,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::Watermark => self.dispatch_explicit(
+                crate::commands::Command::WatermarkImage,
                 self.menu_targets(p),
                 w,
                 cx,

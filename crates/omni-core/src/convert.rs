@@ -944,6 +944,13 @@ pub fn supports_optimize(source: &SourceInfo) -> bool {
         .any(|route| route.operation == OperationKind::Optimize && route.supports_source(source))
 }
 
+/// Whether `Watermark Image…` can write `source`'s format.
+pub fn supports_watermark(source: &SourceInfo) -> bool {
+    registry_routes()
+        .iter()
+        .any(|route| route.operation == OperationKind::Watermark && route.supports_source(source))
+}
+
 /// Return all target formats compatible with `source` for `operation`, deduplicated
 /// by target format with the highest-priority engine selected (Tier 1 -> Tier 2 -> Tier 3).
 pub fn available_targets_for_source(
@@ -1133,7 +1140,10 @@ pub fn fidelity_notes(
                 ),
             });
         }
-        if source.is_animated {
+        let animation_kept = [source.format, target]
+            .iter()
+            .all(|f| matches!(f, FormatId::Gif | FormatId::WebP));
+        if source.is_animated && !animation_kept {
             notes.push(FidelityNote {
                 severity: FidelitySeverity::Warning,
                 title: "Animation will be flattened".into(),

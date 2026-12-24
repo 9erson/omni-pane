@@ -297,6 +297,62 @@ pub(crate) fn for_each_full_frame(
     Ok(())
 }
 
+pub struct FrameExport {
+    pub outputs: Vec<PathBuf>,
+    /// The animation has more frames than the cap.
+    pub truncated: bool,
+}
+
+/// Write up to `cap` frames as numbered `-frame-N.png` siblings, through the
+/// view's `edits`, stopping when `check` fails. Nothing is overwritten.
+pub fn export_animation_frames(
+    path: &Path,
+    edits: &ImageEdits,
+    cap: usize,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<FrameExport, String> {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut export = FrameExport {
+        outputs: Vec::new(),
+        truncated: false,
+    };
+    let write = |export: &mut FrameExport, pixels: RgbaImage| -> Result<(), String> {
+        check()?;
+        let output = crate::media_transforms::avoid_collision(
+            parent,
+            format!("{stem}-frame-{}.png", export.outputs.len() + 1),
+            path,
+        );
+        let pixels = edits.apply_to_pixels(pixels, 1.0);
+        crate::media_transforms::write_png_exclusive(pixels, &output)?;
+        export.outputs.push(output);
+        Ok(())
+    };
+    match open(path)? {
+        Source::Stream(frames, _) => {
+            let finish = Finish::new(path);
+            for frame in frames {
+                if export.outputs.len() == cap {
+                    export.truncated = true;
+                    break;
+                }
+                let frame = frame.map_err(|e| e.to_string())?;
+                write(&mut export, finish.apply(frame.into_buffer()))?;
+            }
+        }
+        Source::Sequence(delays, _) => {
+            let decoder = image_decoder().ok_or("Animation decoding is unavailable")?;
+            export.truncated = delays.len() > cap;
+            for index in 0..delays.len().min(cap) {
+                let pixels = decoder.decode_frame(path, index, None)?.into_rgba8();
+                write(&mut export, pixels)?;
+            }
+        }
+    }
+    Ok(export)
+}
+
 /// Write frame `index`, as shown through the view's `edits`, to a new
 /// `-frame-N.png` sibling; the source and any existing file are left
 /// untouched.

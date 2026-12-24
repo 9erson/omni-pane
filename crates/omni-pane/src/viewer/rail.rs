@@ -51,7 +51,10 @@ impl ImageView {
                     return None;
                 };
                 ((self.is_multipage_tiff() && cmd.is_tiff_command())
-                    || (self.is_animated() && cmd.is_animation_command()))
+                    || (self.is_animated()
+                        && cmd.is_animation_command()
+                        && (cmd != ImageViewCommand::ConvertAnimation
+                            || matches!(self.format.as_str(), "GIF" | "WebP"))))
                 .then_some((row.label, row.command))
             })
             .collect()

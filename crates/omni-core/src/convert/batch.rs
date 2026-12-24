@@ -79,7 +79,10 @@ pub fn batch_targets(
     operation: OperationKind,
     caps: &ToolCapabilities,
 ) -> Vec<TargetOption> {
-    if operation == OperationKind::Optimize {
+    if matches!(
+        operation,
+        OperationKind::Optimize | OperationKind::Watermark
+    ) {
         return Vec::new();
     }
     let mut targets: Vec<(TargetOption, usize)> = Vec::new();
@@ -237,7 +240,7 @@ fn plan_item(
     let info = source.info.as_ref().ok_or("Unsupported format")?;
     let format = info.format.label();
     let target = match request.operation {
-        OperationKind::Optimize => info.format,
+        OperationKind::Optimize | OperationKind::Watermark => info.format,
         _ => {
             let target = request.target.ok_or("No target format selected")?;
             if !converts(info, target) {
@@ -250,6 +253,7 @@ fn plan_item(
         .filter(|r| r.route.provider.is_batchable())
         .ok_or_else(|| match request.operation {
             OperationKind::Optimize => format!("{format} cannot be optimized"),
+            OperationKind::Watermark => format!("{format} cannot be watermarked"),
             _ => format!("{format} cannot be converted to {}", target.label()),
         })?;
     if let Some(reason) = resolved.availability.reason() {
@@ -361,6 +365,7 @@ impl BatchPlan {
             (OperationKind::Convert, Some(target)) => {
                 format!("Batch Convert to {}", target.label())
             }
+            (OperationKind::Watermark, _) => "Batch Watermark".to_owned(),
             _ => "Batch Optimize".to_owned(),
         };
         let count = self.items.len();

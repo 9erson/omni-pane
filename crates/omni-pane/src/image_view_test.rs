@@ -328,12 +328,13 @@ fn animated_gif(path: &Path) {
     encoder.encode_frames(frames).unwrap();
 }
 
-const TRANSPORT_ROWS: [&str; 5] = [
+const TRANSPORT_ROWS: [&str; 6] = [
     "Play/Pause Animation",
     "Next Frame",
     "Previous Frame",
     "Toggle Frame Strip",
     "Export Current Frame as PNG",
+    "Export All Frames as PNG…",
 ];
 
 #[gpui::test]

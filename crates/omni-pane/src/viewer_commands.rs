@@ -29,6 +29,9 @@ pub(crate) enum ImageViewCommand {
     ToggleTiffThumbnails,
     ToggleFrameStrip,
     ExportCurrentFrame,
+    ExportAllFrames,
+    /// Re-encode an animated GIF as WebP or the reverse (#639).
+    ConvertAnimation,
     /// Pause on this zero-based animation frame. No palette row; the frame
     /// strip dispatches it.
     SelectFrame(usize),
@@ -311,6 +314,8 @@ impl ImageViewCommand {
                 | Self::PreviousFrame
                 | Self::ToggleFrameStrip
                 | Self::ExportCurrentFrame
+                | Self::ExportAllFrames
+                | Self::ConvertAnimation
                 | Self::SelectFrame(_)
         )
     }
@@ -360,6 +365,8 @@ impl ImageViewCommand {
             | Self::TogglePlayback
             | Self::ToggleFrameStrip
             | Self::ExportCurrentFrame
+            | Self::ExportAllFrames
+            | Self::ConvertAnimation
             | Self::SelectFrame(_)
             | Self::NextFrame
             | Self::PreviousFrame
@@ -1134,6 +1141,8 @@ mod tests {
             ImageViewCommand::TogglePlayback,
             ImageViewCommand::ToggleFrameStrip,
             ImageViewCommand::ExportCurrentFrame,
+            ImageViewCommand::ExportAllFrames,
+            ImageViewCommand::ConvertAnimation,
             ImageViewCommand::SelectFrame(1),
             ImageViewCommand::NextFrame,
             ImageViewCommand::PreviousFrame,

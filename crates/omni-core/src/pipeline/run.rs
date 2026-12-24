@@ -10,14 +10,10 @@ use zip::{AesMode, CompressionMethod, ZipWriter};
 
 use super::{Action, Corner, FanIn, PipelinePlan, PlannedItem, PlannedStep, pdf};
 use crate::convert::{FormatId, OptionValues, RouteProvider, Secret, batch, exec};
-use crate::image_markup::draw_text;
 use crate::jobs::{ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage};
-use crate::media_transforms::{
-    SourceImageFormat, decode_native_image, decode_upright, exceeds_pixel_cap, source_format_for,
-    strip_metadata_image,
-};
-use crate::pdf_markup::MarkupColor;
+use crate::media_transforms::strip_metadata_image;
 use crate::tools::ToolRegistry;
+use crate::watermark::{self, Anchor, Mark, Placement, WatermarkSpec};
 
 impl PipelinePlan {
     /// One managed job. `password` is required exactly when
@@ -298,69 +294,26 @@ fn write_zip(
 
 /// Write `source`'s pixels with `text` in `corner` to the PNG `pixels`.
 fn watermark(source: &Path, pixels: &Path, text: &str, corner: Corner) -> Result<(), String> {
-    let mut canvas =
-        if source_format_for(source).is_some_and(SourceImageFormat::is_native_decode_only) {
-            decode_native_image(source, None)?.into_rgba8()
-        } else {
-            let (w, h) = image::image_dimensions(source).unwrap_or_default();
-            if exceeds_pixel_cap(u64::from(w), u64::from(h)) {
-                return Err(crate::image_encode::TOO_LARGE.into());
-            }
-            decode_upright(source)?
-        };
-    let mark = stamp(text, canvas.width(), canvas.height())?;
-    let margin = (canvas.width().min(canvas.height()) / 50).max(2);
-    let right = i64::from(canvas.width()) - i64::from(mark.width()) - i64::from(margin);
-    let bottom = i64::from(canvas.height()) - i64::from(mark.height()) - i64::from(margin);
-    let (x, y) = match corner {
-        Corner::TopLeft => (i64::from(margin), i64::from(margin)),
-        Corner::TopRight => (right, i64::from(margin)),
-        Corner::BottomLeft => (i64::from(margin), bottom),
-        Corner::BottomRight => (right, bottom),
+    let mut canvas = watermark::load(source)?;
+    let anchor = match corner {
+        Corner::TopLeft => Anchor::TopLeft,
+        Corner::TopRight => Anchor::TopRight,
+        Corner::BottomLeft => Anchor::BottomLeft,
+        Corner::BottomRight => Anchor::BottomRight,
     };
-    image::imageops::overlay(&mut canvas, &mark, x.max(0), y.max(0));
+    let spec = WatermarkSpec {
+        mark: Mark::Text {
+            content: text.to_owned(),
+            font_size: None,
+            color: [255, 255, 255],
+        },
+        placement: Placement::Anchor(anchor),
+        opacity: 0.8,
+        rotation_deg: 0.0,
+        margin_px: None,
+    };
+    watermark::apply(&mut canvas, &spec)?;
     canvas.save(pixels).map_err(|e| e.to_string())
-}
-
-/// `text` as a tight, translucent white-on-shadow stamp fitted to the image.
-fn stamp(text: &str, width: u32, height: u32) -> Result<image::RgbaImage, String> {
-    let line = (height / 20).clamp(8, 400);
-    let room = (text.chars().count() as u32 + 2)
-        .saturating_mul(line)
-        .min(16_000);
-    let shadow = (line / 16).max(1);
-    let mut layer = image::RgbaImage::new(room, line + shadow);
-    let black = MarkupColor { r: 0, g: 0, b: 0 };
-    let white = MarkupColor {
-        r: 255,
-        g: 255,
-        b: 255,
-    };
-    for (offset, color) in [(shadow, black), (0, white)] {
-        let rect = (
-            f64::from(offset),
-            f64::from(offset),
-            f64::from(room - offset),
-            f64::from(line),
-        );
-        if !draw_text(&mut layer, text, rect, color, false) {
-            return Err("No system font can draw this watermark".into());
-        }
-    }
-    let used = (0..room)
-        .rev()
-        .find(|&x| (0..layer.height()).any(|y| layer.get_pixel(x, y)[3] > 0))
-        .map_or(1, |x| x + 1);
-    let mut mark = image::imageops::crop_imm(&layer, 0, 0, used, layer.height()).to_image();
-    for pixel in mark.pixels_mut() {
-        pixel[3] = (u16::from(pixel[3]) * 4 / 5) as u8;
-    }
-    let widest = width.saturating_sub(width / 20).max(1);
-    if mark.width() > widest {
-        let scaled = (mark.height() * widest / mark.width()).max(1);
-        mark = image::imageops::resize(&mark, widest, scaled, image::imageops::Triangle);
-    }
-    Ok(mark)
 }
 
 /// Re-encode the watermarked PNG in the chain's current format.

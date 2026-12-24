@@ -4,6 +4,7 @@
 
 use super::FormatId;
 use super::schema::{OptionValue, OptionValues, parse_color_hex};
+use crate::animation_convert::{AnimationOptions, convert_animation, keeps_animation};
 use crate::audio_edit::convert::{Stage as AudioStage, Target as AudioTarget, export_with_options};
 use crate::audio_edit::options::AudioExportOptions;
 use crate::export::Export;
@@ -172,6 +173,16 @@ pub fn execute_image_with(
     let matte = opt_matte(values);
     let resize_percent = opt_int(values, "resize_percent", 100).clamp(10, 100) as f64 / 100.0;
     let icon_sizes = icon_sizes(target, values);
+    let watermark = crate::watermark::spec_from_values(values);
+
+    if watermark.is_some()
+        && crate::viewer::inspect_image_animation(source).is_some_and(|a| a.is_animated())
+    {
+        return Err("Animated images are not watermarked".into());
+    }
+    if watermark.is_none() && keeps_animation(source, target) {
+        return write_staged(staged, &animated(source, target, values)?);
+    }
 
     if let Some(level) = direct_png_level(source, target, values) {
         let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
@@ -218,6 +229,10 @@ pub fn execute_image_with(
             encode_icns(&rgba, &sizes)?
         };
         return write_staged(staged, &bytes);
+    }
+
+    if let Some(spec) = &watermark {
+        crate::watermark::apply(&mut rgba, spec)?;
     }
 
     let must_flatten = !target.supports_alpha() || !keep_alpha;
@@ -301,6 +316,40 @@ pub fn execute_image_with(
         }
         _ => write_staged(staged, &bytes),
     }
+}
+
+/// Re-encode an animated GIF or WebP, resizing and flattening every frame as
+/// the form asks.
+fn animated(source: &Path, target: FormatId, values: &OptionValues) -> Result<Vec<u8>, String> {
+    if opt_choice(values, "color_space", "srgb") != "srgb" {
+        return Err("Color space conversion is not available for animations".into());
+    }
+    let options = AnimationOptions {
+        plays: match opt_choice(values, "loop", "source") {
+            "forever" => Some(0),
+            "custom" => Some(opt_int(values, "loop_count", 1).clamp(1, 65_535) as u32),
+            _ => None,
+        },
+        colors: opt_int(values, "colors", 256).clamp(2, 256) as u16,
+        lossless: opt_bool(values, "lossless", true),
+        quality: opt_int(values, "quality", 85).clamp(1, 100) as u8,
+    };
+    let percent = opt_int(values, "resize_percent", 100).clamp(10, 100) as f64 / 100.0;
+    let flattened = !opt_bool(values, "keep_alpha", true);
+    convert_animation(source, target, options, |mut pixels| {
+        if percent < 0.999 {
+            let side = |v: u32| (f64::from(v) * percent).round().max(1.0) as u32;
+            let size = (side(pixels.width()), side(pixels.height()));
+            pixels = resize_rgba(pixels, size.0, size.1);
+        }
+        if let Some((size, mode)) = fit_request(values) {
+            pixels = apply_fit(pixels, size, mode)?;
+        }
+        if flattened {
+            pixels = flatten(pixels, opt_matte(values));
+        }
+        Ok(pixels)
+    })
 }
 
 /// oxipng preset, present only on routes that optimize.

@@ -169,6 +169,8 @@ pub(super) enum Command {
     /// #632: tags and cover art of the selection or the active audio file.
     EditAudioMetadata,
     BatchOptimize,
+    /// Text or logo watermark on the Image tab or the file selection (#639).
+    WatermarkImage,
     /// Run a saved or built-in conversion preset (#626), keyed by its id.
     RunPreset(u64),
     /// Run a saved or built-in pipeline recipe (#637), keyed by its id.
@@ -1629,6 +1631,15 @@ impl Workspace {
                 let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
                 self.open_batch_sheet(operation, paths, w, cx);
             }
+            Command::WatermarkImage => {
+                let operation = omni_core::convert::OperationKind::Watermark;
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                if paths.is_empty() {
+                    self.open_convert_sheet(operation, w, cx);
+                } else {
+                    self.open_batch_sheet(operation, paths, w, cx);
+                }
+            }
             Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
             Command::EditAudioMetadata => self.open_audio_tag_sheet(explicit, w, cx),
             Command::RunPreset(key) => self.run_preset(key, w, cx),
@@ -2550,6 +2561,58 @@ impl Workspace {
                                         format!("Wrote {}", paths[0].display())
                                     } else {
                                         format!("Exported {} TIFF pages as PNG", paths.len())
+                                    })
+                                },
+                            );
+                        }
+                        ImageViewCommand::ConvertAnimation => {
+                            return self.open_animation_sheet(w, cx);
+                        }
+                        ImageViewCommand::ExportAllFrames => {
+                            let Some(crate::tab_view::TabView::Image(view)) =
+                                self.views.get(&self.state.current())
+                            else {
+                                return;
+                            };
+                            let Some((path, _)) = view.read(cx).frame_selection() else {
+                                return;
+                            };
+                            let edits = view.read(cx).session_edits();
+                            let directory = path
+                                .parent()
+                                .unwrap_or(std::path::Path::new(""))
+                                .to_path_buf();
+                            return self.spawn_transform(
+                                "Export all frames".into(),
+                                path,
+                                directory,
+                                w,
+                                cx,
+                                move |ctx, source| {
+                                    let cap = omni_core::animation::MAX_ANIMATION_FRAMES;
+                                    let export = omni_core::animation::export_animation_frames(
+                                        source,
+                                        &edits,
+                                        cap,
+                                        &|| ctx.check(),
+                                    )?;
+                                    for out in &export.outputs {
+                                        let bytes =
+                                            std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+                                        ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                                            source: source.to_path_buf(),
+                                            output: out.clone(),
+                                            bytes,
+                                        });
+                                    }
+                                    let count = export.outputs.len();
+                                    Ok(if export.truncated {
+                                        format!(
+                                            "Exported the first {count} frames as PNG; \
+                                             the {cap}-frame limit left the rest out"
+                                        )
+                                    } else {
+                                        format!("Exported {count} frames as PNG")
                                     })
                                 },
                             );
@@ -3650,6 +3713,16 @@ impl CommandGate<'_> {
                     self.convert_source.as_ref().is_some_and(|info| {
                         crate::convert_sheet::vector_command_offers(info.format, *command)
                     })
+                }
+                Command::WatermarkImage => {
+                    self.convert_source
+                        .as_ref()
+                        .is_some_and(omni_core::convert::supports_watermark)
+                        || self
+                            .workspace
+                            .batch_transforms(self.cx)
+                            .iter()
+                            .any(|(_, offered)| offered == command)
                 }
                 Command::BatchConvert | Command::BatchOptimize => self
                     .workspace

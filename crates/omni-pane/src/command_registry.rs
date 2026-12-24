@@ -815,6 +815,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     export(
+        "Export All Frames as PNG…",
+        img(ImageViewCommand::ExportAllFrames),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Convert Animated GIF ↔ Animated WebP…",
+        img(ImageViewCommand::ConvertAnimation),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    export(
         "Export…",
         img(ImageViewCommand::Export),
         CommandScope::Viewer(ViewerKind::Image),
@@ -1167,6 +1177,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Trace Image to SVG…",
         Command::TraceImage,
+        CommandScope::Always,
+    ),
+    spec(
+        "Watermark Image…",
+        Command::WatermarkImage,
         CommandScope::Always,
     ),
     spec(
@@ -2810,6 +2825,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::TraceImage,
     Command::BatchConvert,
     Command::BatchOptimize,
+    Command::WatermarkImage,
     Command::MergeAudio,
     Command::EditAudioMetadata,
 ];
@@ -2962,6 +2978,16 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     (
         "cmd-alt-f",
         img(ImageViewCommand::ExportCurrentFrame),
+        KEY_CTX_IMAGE,
+    ),
+    (
+        "cmd-alt-shift-f",
+        img(ImageViewCommand::ExportAllFrames),
+        KEY_CTX_IMAGE,
+    ),
+    (
+        "cmd-alt-shift-g",
+        img(ImageViewCommand::ConvertAnimation),
         KEY_CTX_IMAGE,
     ),
     (
@@ -3876,6 +3902,13 @@ pub(crate) fn command_applies_with_facts(
         return matches!(tab.map(|t| &t.resource), Some(Resource::Editor(_)))
             && target.applies(&ext, json);
     }
+    // #639: watermarking follows the tab's own file.
+    if matches!(command, Command::WatermarkImage) {
+        return tab
+            .and_then(Tab::viewer)
+            .and_then(|(_, path)| omni_core::convert::SourceInfo::from_path_hint(path))
+            .is_some_and(|info| omni_core::convert::supports_watermark(&info));
+    }
     // #630: the named vector verbs follow the tab's own file.
     if matches!(
         command,
@@ -4043,10 +4076,11 @@ mod toggle_hidden_files_tests {
         };
         // Page and frame rows need a loaded view's answer on top of this
         // scope-only gate, which is what the windowed tests cover.
-        const FRAMES: [&str; 3] = [
+        const FRAMES: [&str; 4] = [
             "Export Current Page",
             "Export All Pages",
             "Export Current Frame as PNG",
+            "Export All Frames as PNG…",
         ];
         assert_eq!(
             labels("/tmp/a.png", ViewerKind::Image),

@@ -121,7 +121,10 @@ fn palette_and_inspector_offer_batch_verbs_only_for_convertible_multi_selections
     h.select(cx, &["good.png", "notes.pdf"]);
     assert!(h.offers(cx, "Batch Convert…"));
     assert!(h.offers(cx, "Batch Optimize…"));
-    assert_eq!(h.inspector_rows(cx), ["Batch Convert…", "Batch Optimize…"]);
+    assert_eq!(
+        h.inspector_rows(cx),
+        ["Batch Convert…", "Batch Optimize…", "Watermark Image…"]
+    );
 }
 
 #[gpui::test]
@@ -231,6 +234,43 @@ fn sidebar_multi_selection_offers_the_same_batch_verbs(cx: &mut TestAppContext) 
         let explorer = h.workspace.read(cx).explorer.clone();
         explorer.update(cx, |files, _| files.select_paths_for_test(&paths));
     });
-    assert_eq!(h.inspector_rows(cx), ["Batch Convert…", "Batch Optimize…"]);
+    assert_eq!(
+        h.inspector_rows(cx),
+        ["Batch Convert…", "Batch Optimize…", "Watermark Image…"]
+    );
     assert!(h.offers(cx, "Batch Convert…"));
+}
+
+#[gpui::test]
+fn a_multi_selection_watermarks_every_image_as_one_job(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let original = std::fs::read(h.path("good.png")).unwrap();
+    h.select(cx, &["good.png", "broken.png"]);
+    h.run(cx, Command::WatermarkImage);
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                let Some(crate::commands::Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("ConvertSheet did not open");
+                };
+                assert_eq!(
+                    sheet.operation,
+                    omni_core::convert::OperationKind::Watermark
+                );
+                ws.convert_set_value(
+                    "wm_text",
+                    omni_core::convert::OptionValue::Text("DRAFT".into()),
+                    cx,
+                );
+                ws.convert_sheet_run(window, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // Text needs a system font, which only macOS guarantees.
+    if cfg!(target_os = "macos") {
+        assert!(h.path("good-watermark.png").is_file());
+        assert!(!h.path("broken-watermark.png").exists(), "failed alone");
+    }
+    assert_eq!(std::fs::read(h.path("good.png")).unwrap(), original);
 }

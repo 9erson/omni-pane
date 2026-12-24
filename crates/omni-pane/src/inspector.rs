@@ -786,7 +786,10 @@ pub(crate) fn inspector_transforms(
                     | Command::ValidateJson
             ) || matches!(
                 spec.command,
-                Command::ExportSvgPdf | Command::OptimizeSvg | Command::TraceImage
+                Command::ExportSvgPdf
+                    | Command::OptimizeSvg
+                    | Command::TraceImage
+                    | Command::WatermarkImage
             ) || matches!(spec.command,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Video(verb))
                     if verb.edits_file()
@@ -984,6 +987,7 @@ mod tests {
                 "Strip Metadata Copy",
                 "Compress",
                 "Trace Image to SVG…",
+                "Watermark Image…",
             ]
         );
     }
@@ -1009,6 +1013,7 @@ mod tests {
                 "Strip Metadata Copy",
                 "Compress",
                 "Trace Image to SVG…",
+                "Watermark Image…",
             ]
         );
     }
@@ -1016,11 +1021,16 @@ mod tests {
     #[test]
     fn heic_and_avif_tabs_offer_only_exports_so_transforms_hide() {
         for path in ["/tmp/photo.heic", "/tmp/photo.heif", "/tmp/photo.avif"] {
-            assert!(
-                inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None)
-                    .is_empty(),
-                "{path}"
-            );
+            let rows =
+                inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None);
+            let labels: Vec<_> = rows.iter().map(|(label, _)| *label).collect();
+            // HEIC can be watermarked (#639); the others stay export-only.
+            let expected: &[&str] = if path.ends_with(".heic") {
+                &["Watermark Image…"]
+            } else {
+                &[]
+            };
+            assert_eq!(labels, expected, "{path}");
         }
     }
 
@@ -1137,7 +1147,9 @@ mod tests {
                 .filter(|p| !is_export(&preset_command(p)))
                 .collect();
             // Tracing is a registry conversion (#630), not a one-click preset.
-            rows.retain(|(_, command)| *command != Command::TraceImage);
+            rows.retain(|(_, command)| {
+                !matches!(command, Command::TraceImage | Command::WatermarkImage)
+            });
             assert_eq!(rows.len(), presets.len(), "{source:?}");
             for (_, cmd) in &rows {
                 assert!(matches!(

@@ -56,6 +56,8 @@ ab_glyph = "0.2"
 oxipng = { version = "10.2.1", default-features = false, features = ["parallel"] }
 webp = { version = "0.3.1", default-features = false }
 color_quant = "1.1"
+# Animated GIF writing and loop counts (#639); already linked by `image`.
+gif = "0.14"
 # Raster -> SVG tracing (#630): pure Rust, MIT/Apache-2.0.
 vtracer = "1"
 lofty = "0.26.0"

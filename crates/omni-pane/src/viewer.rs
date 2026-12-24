@@ -1455,6 +1455,9 @@ impl ImageView {
             ImageViewCommand::NextImage | ImageViewCommand::PreviousImage => {
                 self.has_folder_neighbor(cx)
             }
+            ImageViewCommand::ConvertAnimation => {
+                self.is_animated() && matches!(self.format.as_str(), "GIF" | "WebP")
+            }
             cmd if cmd.is_animation_command() => self.is_animated(),
             ImageViewCommand::OpenResize => self.can_resize(),
             // Vision (#452). A cutout may target a format without alpha:
@@ -2443,6 +2446,8 @@ impl ImageView {
             | ImageViewCommand::ExportCurrentPage
             | ImageViewCommand::ExportAllPages
             | ImageViewCommand::ExportCurrentFrame
+            | ImageViewCommand::ExportAllFrames
+            | ImageViewCommand::ConvertAnimation
             | ImageViewCommand::ExportWith(_)
             // Save Image rides `Workspace::save`'s TabEdits path; the shell
             // intercepts it before this view surface ever sees it.
@@ -4222,6 +4227,10 @@ impl Render for ImageView {
                 // #630: custom-size export and the named vector verbs.
                 if matches!(c, Command::Convert) {
                     return is_svg_menu;
+                }
+                if matches!(c, Command::WatermarkImage) {
+                    return omni_core::convert::SourceInfo::from_path_hint(&menu_path)
+                        .is_some_and(|info| omni_core::convert::supports_watermark(&info));
                 }
                 if matches!(
                     c,

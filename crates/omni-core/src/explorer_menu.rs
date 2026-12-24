@@ -67,6 +67,7 @@ pub enum ExplorerMenuAction {
     /// #624: convert the selected files; only present when one applies.
     BatchConvert,
     BatchOptimize,
+    Watermark,
     /// #640: join the selected audio files into one.
     MergeAudio,
     /// #632: tags and cover art of one or more audio files.
@@ -107,6 +108,7 @@ pub struct ExplorerMenuFlags {
     pub get_info_available: bool,
     pub batch_convert_available: bool,
     pub batch_optimize_available: bool,
+    pub watermark_available: bool,
     pub merge_audio_available: bool,
     pub audio_tags_available: bool,
 }
@@ -121,6 +123,7 @@ impl Default for ExplorerMenuFlags {
             get_info_available: false,
             batch_convert_available: false,
             batch_optimize_available: false,
+            watermark_available: false,
             merge_audio_available: false,
             audio_tags_available: false,
         }
@@ -178,6 +181,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::Undo => "Undo",
         ExplorerMenuAction::BatchConvert => "Batch Convert…",
         ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
+        ExplorerMenuAction::Watermark => "Watermark Image…",
         ExplorerMenuAction::MergeAudio => "Merge Audio Files…",
         ExplorerMenuAction::EditAudioMetadata => "Edit Audio Metadata…",
     }
@@ -438,6 +442,9 @@ pub fn build_explorer_menu(
     if flags.batch_optimize_available {
         item(&mut entries, ExplorerMenuAction::BatchOptimize, true, None);
     }
+    if flags.watermark_available {
+        item(&mut entries, ExplorerMenuAction::Watermark, true, None);
+    }
     if flags.audio_tags_available {
         item(
             &mut entries,
@@ -587,6 +594,7 @@ mod tests {
         let flags = ExplorerMenuFlags {
             batch_convert_available: true,
             batch_optimize_available: true,
+            watermark_available: true,
             ..Default::default()
         };
         for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
