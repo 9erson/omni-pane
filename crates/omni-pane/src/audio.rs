@@ -2112,11 +2112,15 @@ impl AudioView {
         // rewrite with a stable mtime is still refused.
         let snapshot = buf.snapshot();
         let path = self.path.clone();
-        let verify = baseline_reverify(
+        let baseline = baseline_reverify(
             &path,
             expected,
             "WAV changed on disk. Export a copy to keep both versions.",
         );
+        let verify = Arc::new(move || {
+            editable_info(&path).map_err(|e| SaveFailure::failed(e.to_string()))?;
+            baseline()
+        });
         let plan = SavePlan::new(
             "WAV save already in progress".into(),
             "Audio changed during save".into(),
@@ -3668,10 +3672,11 @@ fn ffmpeg_target(format: &str) -> Target {
 }
 
 /// The load-baseline re-verification both in-place save paths ride the
-/// flow's pre-rename hook (spec #473): the target must still be editable,
-/// the load-time `Stamp` must hold, and the full-content fingerprint must
-/// match — so an interior rewrite with a stable mtime and size is still
-/// refused. Returns the hook the `SavePlan` carries.
+/// flow's pre-rename hook (spec #473): the load-time `Stamp` must hold and
+/// the full-content fingerprint must match — so an interior rewrite with a
+/// stable mtime and size is still refused. Format-neutral: the WAV-only
+/// `editable_info` gate belongs to the native save. Returns the hook the
+/// `SavePlan` carries.
 fn baseline_reverify(
     path: &Path,
     expected: (Stamp, u64),
@@ -3679,7 +3684,6 @@ fn baseline_reverify(
 ) -> std::sync::Arc<dyn Fn() -> Result<(), SaveFailure> + Send + Sync> {
     let path = path.to_path_buf();
     std::sync::Arc::new(move || {
-        editable_info(&path).map_err(|e| SaveFailure::failed(e.to_string()))?;
         crate::file_watch::check_save_conflict(&path, Some(expected.0))
             .map_err(SaveFailure::Conflict)?;
         if fingerprint(&read_edit_bytes(&path).map_err(|e| SaveFailure::failed(e.to_string()))?)
@@ -3756,6 +3760,19 @@ mod tests {
         ] {
             assert_eq!(ffmpeg_target(format), target);
         }
+    }
+
+    /// The shared re-verification runs for FLAC, MP3 and the other
+    /// transcoded formats too, so it must not demand a WAV container.
+    #[test]
+    fn baseline_reverify_accepts_unchanged_non_wav_files() {
+        let dir = Stage::new(&std::env::temp_dir()).unwrap();
+        let path = dir.write("tone.flac", b"fLaC not a RIFF file").unwrap();
+        let baseline = (Stamp::read(&path), fingerprint(b"fLaC not a RIFF file"));
+        let verify = baseline_reverify(&path, baseline, "changed on disk");
+        assert!(verify().is_ok());
+        fs::write(&path, b"fLaC external change").unwrap();
+        assert!(matches!(verify(), Err(SaveFailure::Conflict(_))));
     }
 
     #[test]
