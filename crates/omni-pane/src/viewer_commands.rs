@@ -686,6 +686,8 @@ pub(crate) enum PdfCommand {
 /// not `Eq`.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum SheetCommand {
+    /// Open the in-viewer Export copy panel (#664); never closes it.
+    ExportCopy,
     CopySelection,
     MoveSelection(i32, i32),
     ExtendSelection(i32, i32),

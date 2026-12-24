@@ -1613,6 +1613,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         sheet(SheetCommand::SaveEdits),
         CommandScope::Viewer(ViewerKind::Sheet),
     ),
+    export(
+        "Export Spreadsheet Copy…",
+        sheet(SheetCommand::ExportCopy),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
     spec(
         "Undo Sheet Edit",
         sheet(SheetCommand::Undo),

@@ -1478,6 +1478,11 @@ impl SheetView {
     /// The spreadsheet viewer's own command surface, matched exhaustively
     /// over its sub-enum — no wildcard fallthrough over foreign viewer
     /// verbs.
+    #[cfg(test)]
+    pub(crate) fn export_panel_open(&self) -> bool {
+        self.panel == Panel::Export
+    }
+
     pub fn apply_sheet_command(
         &mut self,
         cmd: crate::viewer_commands::SheetCommand,
@@ -1486,6 +1491,10 @@ impl SheetView {
     ) {
         use crate::viewer_commands::SheetCommand;
         match cmd {
+            SheetCommand::ExportCopy => {
+                self.panel = Panel::Export;
+                cx.notify();
+            }
             SheetCommand::CopySelection => self.copy_selection(cx),
             SheetCommand::MoveSelection(dr, dc) => {
                 let head = self

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::commands::{Command, Run};
 use crate::tab_view::TabView;
-use crate::viewer_commands::{EpubCommand, ImageViewCommand, ViewerCommand};
+use crate::viewer_commands::{EpubCommand, ImageViewCommand, SheetCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type Window = gpui::WindowHandle<gpui_component::Root>;
@@ -497,4 +497,32 @@ fn directory_terminal_and_model_rows_follow_their_state(cx: &mut TestAppContext)
             "Export Terminal Selection as Markdown…",
         ]
     );
+}
+
+#[gpui::test]
+fn the_spreadsheet_row_opens_the_export_panel_and_never_closes_it(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, dir) = setup(cx);
+    std::fs::write(dir.join("data.csv"), "a,b\n1,2\n").unwrap();
+    open(&window, &workspace, dir.join("data.csv"), cx);
+    assert_eq!(
+        export_labels(&window, &workspace, cx),
+        ["Export Spreadsheet Copy…"]
+    );
+    let sheet = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        match &ws.views[&ws.state.current()] {
+            TabView::Sheet(view) => view.clone(),
+            _ => panic!("not a spreadsheet"),
+        }
+    });
+    let command = Command::Viewer(ViewerCommand::Sheet(SheetCommand::ExportCopy));
+    assert!(!sheet.read_with(cx, |sheet, _| sheet.export_panel_open()));
+    for attempt in ["first run", "already open"] {
+        choose_from_submenu(&window, command, cx);
+        assert!(
+            sheet.read_with(cx, |sheet, _| sheet.export_panel_open()),
+            "{attempt}"
+        );
+    }
 }
