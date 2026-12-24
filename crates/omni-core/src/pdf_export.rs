@@ -1,9 +1,9 @@
 //! Ordered PDF page selections and no-clobber publication of finished copies.
+use crate::jobs::{Collision, JobStage, publish_no_clobber};
 use crate::media_transforms::PDF_EXPORT_PAGE_CAP;
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// One-based UI ranges, zero-based output. Never silently clamp a typo or
@@ -58,17 +58,13 @@ pub fn publish_copy(
     requested: &Path,
     write: impl FnOnce(&mut fs::File) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let stem = requested.file_stem().ok_or("Missing file name")?;
-    let ext = requested
+    requested.file_stem().ok_or("Missing file name")?;
+    requested
         .extension()
         .and_then(|s| s.to_str())
         .ok_or("Missing extension")?;
-    let temp = requested.with_file_name(format!(
-        ".omni-pdf-{}-{}.tmp",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ));
+    let stage = JobStage::beside(requested).map_err(|e| e.to_string())?;
+    let staged = stage.file("copy");
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -76,27 +72,10 @@ pub fn publish_copy(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temp).map_err(|e| e.to_string())?;
-    let result = (|| {
-        write(&mut file)?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        for n in 0..10_000 {
-            let mut dest = requested.to_path_buf();
-            if n > 0 {
-                let mut name = stem.to_os_string();
-                name.push(format!("-{n}.{ext}"));
-                dest.set_file_name(name);
-            }
-            match fs::hard_link(&temp, &dest) {
-                Ok(()) => return Ok(dest),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Err("No free export file name".into())
-    })();
-    let _ = fs::remove_file(temp);
-    result
+    let mut file = options.open(&staged).map_err(|e| e.to_string())?;
+    write(&mut file)?;
+    drop(file);
+    publish_no_clobber(&staged, requested, Collision::NumberFrom(1)).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

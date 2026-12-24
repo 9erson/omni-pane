@@ -8,7 +8,6 @@ pub mod pdf;
 pub mod source;
 
 use image::{Rgba, RgbaImage, imageops};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Export targets, in the order the dialog lists them.
@@ -459,31 +458,18 @@ pub fn publish(bytes: &[u8], destination: &Path) -> Result<(), String> {
     if destination.symlink_metadata().is_ok() {
         return Err(occupied());
     }
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".omni-export-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // The umask applies, so the export gets ordinary file permissions.
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let mut staged = builder.tempfile_in(parent).map_err(|e| e.to_string())?;
-    staged
-        .write_all(bytes)
-        .and_then(|()| staged.as_file().sync_all())
-        .map_err(|e| e.to_string())?;
-    staged.persist_noclobber(destination).map_err(|e| {
-        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-            occupied()
-        } else {
-            e.error.to_string()
-        }
-    })?;
-    Ok(())
+    let stage = crate::jobs::JobStage::beside(destination).map_err(|e| e.to_string())?;
+    let staged = stage.file("export");
+    std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
+    crate::jobs::publish_no_clobber(&staged, destination, crate::jobs::Collision::Refuse)
+        .map(|_| ())
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                occupied()
+            } else {
+                e.to_string()
+            }
+        })
 }
 
 #[cfg(test)]

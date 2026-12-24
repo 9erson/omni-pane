@@ -1262,9 +1262,6 @@ impl AudioView {
         };
         cx.on_release(|this, _| {
             this.bump_peaks_generation();
-            if let Some(cancel) = this.shell.load.exporting.take() {
-                cancel.store(true, Ordering::Relaxed);
-            }
             // Dropping the Player stops its source on the audio thread.
             this.player = None;
             this.playing = false;
@@ -1508,65 +1505,109 @@ impl AudioView {
         } else {
             self.selection.range_ms().filter(|(a, b)| b > a)
         };
-        let job = Conversion {
-            target,
-            stream: if clip.is_some() { 0 } else { self.stream },
-            solo: None,
-            range_ms,
-            tags: if target == Target::TaggedFlac {
-                self.tag_fields
-                    .as_ref()
-                    .map(|fields| std::array::from_fn(|i| fields[i].read(cx).value().to_string()))
-            } else {
-                None
-            },
+        let clip = clip.map(Arc::new);
+        let tags = if target == Target::TaggedFlac {
+            self.tag_fields
+                .as_ref()
+                .map(|fields| std::array::from_fn(|i| fields[i].read(cx).value().to_string()))
+        } else {
+            None
         };
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.shell.load.exporting = Some(cancel.clone());
+        let stream = if clip.is_some() { 0 } else { self.stream };
+        let class = if target == Target::Json {
+            omni_core::jobs::ConcurrencyClass::CpuBounded
+        } else {
+            omni_core::jobs::ConcurrencyClass::HeavyExclusive
+        };
+        let managed = omni_core::jobs::Job::new(
+            omni_core::jobs::JobKind::AudioExport,
+            class,
+            "Export audio copy",
+            vec![source.clone()],
+            move |ctx, src| {
+                ctx.check()?;
+                let cancelled = || ctx.is_cancelled();
+                let job = Conversion {
+                    target,
+                    stream,
+                    solo: None,
+                    range_ms,
+                    tags: tags.clone(),
+                };
+                let stage = Stage::new(src.parent().ok_or_else(|| "Missing folder".to_owned())?)
+                    .map_err(|e| e.to_string())?;
+                let check = || crate::file_watch::check_save_conflict(src, expected);
+                if clip.is_none() {
+                    check()?;
+                }
+                let staged = if let Some(report) = &report {
+                    let bytes = serde_json::to_vec_pretty(report).map_err(|e| e.to_string())?;
+                    stage
+                        .write("tags.json", &bytes)
+                        .map_err(|e| e.to_string())?
+                } else if let Some(clip) = &clip {
+                    let encoded = clip.encode_wav_pcm16().map_err(|e| e.to_string())?;
+                    let wav = stage
+                        .write("selection.wav", &encoded)
+                        .map_err(|e| e.to_string())?;
+                    if matches!(target, Target::EditWav | Target::Wav(_)) {
+                        wav
+                    } else {
+                        job.execute(&wav, &stage, &cancelled)
+                            .map_err(|e| e.to_string())?
+                    }
+                } else if matches!(target, Target::EditWav | Target::Wav(16))
+                    && job.stream == 0
+                    && !convert::available()
+                {
+                    let bytes =
+                        native_wav_copy(src, range_ms, &cancelled).map_err(|e| e.to_string())?;
+                    stage
+                        .write("decoded.wav", &bytes)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    job.execute(src, &stage, &cancelled)
+                        .map_err(|e| e.to_string())?
+                };
+                if clip.is_none() {
+                    check()?;
+                }
+                if cancelled() {
+                    return Err("Export cancelled".into());
+                }
+                let out = convert::publish(&staged, src, target).map_err(|e| e.to_string())?;
+                let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                    source: src.to_path_buf(),
+                    output: out.clone(),
+                    bytes,
+                });
+                ctx.completion_message(format!("Created {}", name(&out)));
+                Ok(())
+            },
+        );
+        let (job_id, rx) = crate::jobs::JobManager::global(cx)
+            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx));
+        self.shell.load.exporting = Some(job_id);
         self.edit_status = Some("Exporting a sibling copy…".into());
         cx.notify();
-        let work = cx.background_executor().spawn(async move {
-            let cancelled = || cancel.load(Ordering::Relaxed);
-            let stage = Stage::new(
-                source
-                    .parent()
-                    .ok_or_else(|| anyhow::anyhow!("Missing folder"))?,
-            )?;
-            let check = || {
-                crate::file_watch::check_save_conflict(&source, expected)
-                    .map_err(anyhow::Error::msg)
-            };
-            if clip.is_none() {
-                check()?;
-            }
-            let staged = if let Some(report) = report {
-                stage.write("tags.json", &serde_json::to_vec_pretty(&report)?)?
-            } else if let Some(clip) = &clip {
-                let wav = stage.write("selection.wav", &clip.encode_wav_pcm16()?)?;
-                if matches!(target, Target::EditWav | Target::Wav(_)) {
-                    wav
-                } else {
-                    job.execute(&wav, &stage, &cancelled)?
-                }
-            } else if matches!(target, Target::EditWav | Target::Wav(16))
-                && job.stream == 0
-                && !convert::available()
-            {
-                let bytes = native_wav_copy(&source, range_ms, &cancelled)?;
-                stage.write("decoded.wav", &bytes)?
-            } else {
-                job.execute(&source, &stage, &cancelled)?
-            };
-            if clip.is_none() {
-                check()?;
-            }
-            anyhow::ensure!(!cancelled(), "Export cancelled");
-            convert::publish(&staged, &source, target)
-        });
         let workspace = self.workspace.clone();
         let source_for_open = self.path.clone();
         cx.spawn_in(window, async move |weak, cx| {
-            let result = work.await;
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let result: Result<PathBuf, String> = match outcome.state {
+                omni_core::jobs::JobState::Succeeded => outcome
+                    .outputs
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "Export produced no output".into()),
+                omni_core::jobs::JobState::Cancelled => Err("Export cancelled".into()),
+                _ => Err(outcome
+                    .first_error
+                    .unwrap_or_else(|| "Export failed".into())),
+            };
             let opened = weak.update(cx, |this, cx| {
                 this.shell.load.exporting = None;
                 this.edit_status = Some(match &result {
@@ -1640,8 +1681,9 @@ impl AudioView {
             ExtractAac => self.export(Target::ExtractAac, window, cx),
             RemuxM4a => self.export(Target::RemuxM4a, window, cx),
             CancelExport => {
-                if let Some(cancel) = &self.shell.load.exporting {
-                    cancel.store(true, Ordering::Relaxed);
+                if let Some(job_id) = self.shell.load.exporting {
+                    crate::jobs::JobManager::global(cx)
+                        .update(cx, |jobs, cx| jobs.cancel(job_id, cx));
                 }
             }
             CopyDetails => {

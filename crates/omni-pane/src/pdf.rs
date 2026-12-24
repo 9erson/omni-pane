@@ -3,7 +3,7 @@ mod crop;
 mod draw;
 mod export;
 #[cfg(test)]
-mod form_window_tests;
+pub(crate) mod form_window_tests;
 mod forms;
 #[cfg(test)]
 mod import_tests;
@@ -2185,7 +2185,7 @@ pub struct PdfView {
     quartz_filters: Vec<omni_core::quartz_filters::QuartzFilter>,
     selected_quartz: Option<String>,
     scans: Option<Arc<Vec<ocr::Scan>>>,
-    exporting: Option<Arc<AtomicBool>>,
+    exporting: Option<omni_core::jobs::JobId>,
     next_batch: Option<(Format, usize)>,
     rail: Option<Rail>,
     rail_scroll: UniformListScrollHandle,
@@ -2680,7 +2680,6 @@ impl PdfView {
             tab_id,
         };
         cx.on_release(|this, cx| {
-            this.cancel_export();
             this.doc = None;
             for img in this
                 .page_cache
@@ -4965,12 +4964,10 @@ impl PdfView {
         if !self.can_export(cx) {
             return;
         }
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.doc.clone() else {
             return;
         };
         let doc_id = doc.id;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = oneshot::channel();
         let next = pages.last().map(|&p| p as usize + 2).filter(|&n| {
             n <= self.page_sizes.len()
                 && pages.len() == omni_core::media_transforms::PDF_EXPORT_PAGE_CAP
@@ -4989,40 +4986,98 @@ impl PdfView {
         } else {
             None
         };
-        let export = Export {
-            scans: self.scans.take(),
-            source: self.path.clone(),
-            folder,
-            stamp: self.info.stamp,
-            pages,
-            format,
-            append,
-            filter,
-            cancel: cancel.clone(),
+        let scans = self.scans.take();
+        let source = self.path.clone();
+        let stamp = self.info.stamp;
+        let job_kind = if format == Format::Recognize {
+            omni_core::jobs::JobKind::PdfOcr
+        } else {
+            omni_core::jobs::JobKind::PdfExport
         };
-        if format == Format::Recognize {
-            // Cold-starting Vision may take seconds. Keep the PDFium thread
-            // available to render, search, or close documents during OCR.
-            let sender = doc.tx.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = tx.send(export.recognize(doc_id, sender).await);
-                })
-                .detach();
-        } else if doc
-            .tx
-            .send(WorkerReq::ExportPages {
-                doc_id,
-                export,
-                reply: tx,
-            })
-            .is_err()
-        {
-            self.export_message = Some("PDF engine unavailable".into());
-            cx.notify();
-            return;
-        }
-        self.exporting = Some(cancel);
+        let job_title = if format == Format::Recognize {
+            format!("Recognize {range}")
+        } else {
+            format!("Export PDF ({range})")
+        };
+        let sender = Arc::new(Mutex::new(doc.tx.clone()));
+        let keep_doc = Arc::new(Mutex::new(doc));
+        let review_slot: Arc<Mutex<Option<Arc<Vec<ocr::Scan>>>>> = Default::default();
+        let review_writer = review_slot.clone();
+        let range_label = range.clone();
+        let managed = omni_core::jobs::Job::new(
+            job_kind,
+            omni_core::jobs::ConcurrencyClass::HeavyExclusive,
+            job_title,
+            vec![source],
+            move |ctx, src| {
+                ctx.check()?;
+                let _hold_doc = keep_doc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let written = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+                let export = Export {
+                    scans: scans.clone(),
+                    source: src.to_path_buf(),
+                    folder: folder.clone(),
+                    stamp,
+                    pages: pages.clone(),
+                    format,
+                    append: append.clone(),
+                    filter: filter.clone(),
+                    cancel: ctx.cancel_token().flag(),
+                    written: written.clone(),
+                };
+                let result = if format == Format::Recognize {
+                    // Cold-starting Vision may take seconds. Keep the PDFium thread
+                    // available to render, search, or close documents during OCR.
+                    let worker_tx = sender.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    smol::block_on(export.recognize(doc_id, worker_tx))
+                } else {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let sent = sender.lock().unwrap_or_else(|e| e.into_inner()).send(
+                        WorkerReq::ExportPages {
+                            doc_id,
+                            export,
+                            reply: reply_tx,
+                        },
+                    );
+                    if sent.is_err() {
+                        Err("PDF engine unavailable".into())
+                    } else {
+                        smol::block_on(reply_rx)
+                            .unwrap_or_else(|_| Err("PDF engine unavailable".into()))
+                    }
+                };
+                drop(_hold_doc);
+                match result {
+                    Ok(export::Output::Review(recognized)) => {
+                        *review_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(recognized);
+                        ctx.skip("Ready for review");
+                        ctx.completion_message(format!("Recognized {range_label}"));
+                        Ok(())
+                    }
+                    Ok(export::Output::Saved(message)) => {
+                        let paths = written.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if paths.is_empty() {
+                            ctx.skip(message.clone());
+                        } else {
+                            for out in paths {
+                                let bytes = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                                ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                                    source: src.to_path_buf(),
+                                    output: out,
+                                    bytes,
+                                });
+                            }
+                        }
+                        ctx.completion_message(format!("{message} · {range_label}"));
+                        Ok(())
+                    }
+                    Err(reason) => Err(reason),
+                }
+            },
+        );
+        let (job_id, rx) = crate::jobs::JobManager::global(cx)
+            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx));
+        self.exporting = Some(job_id);
         self.export_format = None;
         self.selected_quartz = None;
         self.next_batch = None;
@@ -5035,24 +5090,32 @@ impl PdfView {
         cx.notify();
         let generation = self.shell.watch.generation();
         cx.spawn(async move |weak, cx| {
-            let result = rx
-                .await
-                .unwrap_or_else(|_| Err("PDF engine unavailable".into()));
+            let Ok(outcome) = rx.await else {
+                return;
+            };
             let _ = weak.update(cx, |this, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
                 }
                 this.exporting = None;
-                this.export_message = Some(match result {
-                    Ok(export::Output::Review(scans)) => {
-                        this.scans = Some(scans);
-                        "Check OCR accuracy before saving. Searchable copies may lose forms, links and signatures.".into()
+                this.export_message = Some(match outcome.state {
+                    omni_core::jobs::JobState::Succeeded => {
+                        if let Some(recognized) =
+                            review_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            this.scans = Some(recognized);
+                            "Check OCR accuracy before saving. Searchable copies may lose forms, links and signatures.".into()
+                        } else {
+                            this.next_batch = next.map(|first| (format, first));
+                            outcome
+                                .message
+                                .unwrap_or_else(|| format!("Saved · {range}"))
+                        }
                     }
-                    Ok(export::Output::Saved(message)) => {
-                        this.next_batch = next.map(|first| (format, first));
-                        format!("{message} · {range}")
-                    }
-                    Err(reason) => reason,
+                    omni_core::jobs::JobState::Cancelled => "Export cancelled".into(),
+                    _ => outcome
+                        .first_error
+                        .unwrap_or_else(|| "Export failed".into()),
                 });
                 cx.notify();
             });
@@ -5060,15 +5123,9 @@ impl PdfView {
         .detach();
     }
 
-    fn cancel_export(&mut self) {
-        if let Some(cancel) = self.exporting.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-    }
-
     fn dismiss_export(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cancel) = &self.exporting {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(job_id) = self.exporting {
+            crate::jobs::JobManager::global(cx).update(cx, |jobs, cx| jobs.cancel(job_id, cx));
             self.export_message = Some("Cancelling…".into());
         } else {
             self.export_message = None;
@@ -5381,6 +5438,11 @@ impl PdfView {
         window.focus(&self.shell.focus);
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_loaded_for_test(&self) -> bool {
+        self.probed && !self.page_sizes.is_empty()
+    }
+
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_with_password(None, window, cx);
     }
@@ -5397,7 +5459,7 @@ impl PdfView {
         if password.is_some() || self.error.as_deref() == Some(ENCRYPTED_REASON) {
             self.password_input = Self::new_password_input(window, cx);
         }
-        self.cancel_export();
+        self.exporting = None;
         self.scans = None;
         self.export_format = None;
         self.next_batch = None;
@@ -9398,6 +9460,7 @@ mod tests {
                 append: (format == Format::Merge).then(|| pdf_path.clone()),
                 filter: None,
                 cancel: Arc::new(AtomicBool::new(cancelled)),
+                written: Default::default(),
             };
             worker
                 .tx
@@ -9542,6 +9605,7 @@ mod tests {
             append: None,
             filter: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            written: Default::default(),
         };
         worker
             .tx
@@ -9611,6 +9675,7 @@ mod tests {
                 append: None,
                 filter,
                 cancel: Arc::new(AtomicBool::new(cancelled)),
+                written: Default::default(),
             };
             worker
                 .tx

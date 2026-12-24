@@ -42,6 +42,10 @@ impl JobRecord {
         self.kind
     }
 
+    pub fn class(&self) -> crate::jobs::ConcurrencyClass {
+        self.class
+    }
+
     pub fn title(&self) -> &str {
         &self.title
     }

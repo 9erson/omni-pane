@@ -39,9 +39,8 @@ pub(crate) struct LoadState {
     pub(crate) error: Option<String>,
     /// The loaded file's byte size, reported by the tab footer.
     pub(crate) file_size: u64,
-    /// The in-flight export's cancel flag, so closing the tab stops the
-    /// background work.
-    pub(crate) exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The in-flight export job id, while the originating tab is open.
+    pub(crate) exporting: Option<omni_core::jobs::JobId>,
 }
 
 /// The embedded per-viewer frame state. Viewers keep their own content

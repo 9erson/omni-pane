@@ -63,6 +63,7 @@ pub(super) struct Export {
     /// exports the pages as-is. Never touches the source document.
     pub filter: Option<omni_core::quartz_filters::QuartzFilter>,
     pub cancel: Arc<AtomicBool>,
+    pub written: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 pub(super) fn unprotected(doc: &PdfDocument<'_>) -> bool {
@@ -98,10 +99,15 @@ impl Export {
             Some(folder) => folder.join(file_name),
             None => self.source.with_file_name(file_name),
         };
-        publish_copy(&requested, |file| {
+        let path = publish_copy(&requested, |file| {
             encode(file)?;
             self.check()
-        })
+        })?;
+        self.written
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.clone());
+        Ok(path)
     }
 
     pub(super) async fn recognize(

@@ -13,7 +13,7 @@ use std::{fs, path::PathBuf};
 /// A minimal AcroForm fixture: one text field, one checkbox, one
 /// combo box, a two-kid radio group — all merged field/widget dicts —
 /// plus a page with a thin rule (a detectable blank) at y=498.
-pub(super) fn build_form_test_pdf() -> Vec<u8> {
+pub(crate) fn build_form_test_pdf() -> Vec<u8> {
     fn stream_obj(dict: &str, body: &str) -> String {
         format!("<< {dict} >>\nstream\n{body}\nendstream")
     }

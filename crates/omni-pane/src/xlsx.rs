@@ -889,30 +889,16 @@ fn publish_export(
     format: Format,
     bytes: &[u8],
 ) -> anyhow::Result<PathBuf> {
-    let tmp = write_sibling(path, bytes)?;
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let result = (|| {
-        for i in 1..=10000 {
-            let suffix = if i == 1 {
-                String::new()
-            } else {
-                format!("-{i}")
-            };
-            let target = path.with_file_name(format!(
-                "{stem}-sheet-{}{suffix}.{}",
-                index + 1,
-                format.ext()
-            ));
-            match fs::hard_link(&tmp, &target) {
-                Ok(()) => return Ok(target),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        anyhow::bail!("No available export filename")
-    })();
-    let _ = fs::remove_file(tmp);
-    result
+    let requested = path.with_file_name(format!("{stem}-sheet-{}.{}", index + 1, format.ext()));
+    let stage = omni_core::jobs::JobStage::beside(&requested)?;
+    let staged = stage.file("sheet");
+    fs::write(&staged, bytes)?;
+    Ok(omni_core::jobs::publish_no_clobber(
+        &staged,
+        &requested,
+        omni_core::jobs::Collision::NumberFrom(2),
+    )?)
 }
 
 impl SheetView {
@@ -925,6 +911,11 @@ impl SheetView {
             Scope::Visible => Some((0..self.order.len(), 0..sheet.cols as usize)),
             _ => Some((0..sheet.rows as usize, 0..sheet.cols as usize)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn export_copy_for_test(&mut self, cx: &mut Context<Self>) {
+        self.export_copy(cx);
     }
 
     fn export_copy(&mut self, cx: &mut Context<Self>) {
@@ -944,93 +935,147 @@ impl SheetView {
         let header = self.header;
         let generation = self.shell.watch.generation();
         let stamp = self.loaded_stamp;
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.shell.load.exporting = Some(cancel.clone());
-        self.save_status = Some("Exporting values…".into());
-        let work = cx.background_executor().spawn(async move {
-            let mut written = Vec::new();
-            let workbook = options.scope == Scope::Workbook;
-            let indices = if workbook {
-                0..loaded.sheet_names.len() as u32
-            } else {
-                active..active + 1
-            };
-            for index in indices {
-                let write = || -> anyhow::Result<PathBuf> {
-                    let sheet = if index == active {
-                        loaded.clone()
-                    } else {
-                        crate::file_watch::check_save_conflict(&path, stamp)
-                            .map_err(anyhow::Error::msg)?;
-                        let (actual, s) = load_workbook_sheet(&path, index)
-                            .result
-                            .map_err(|err| anyhow::Error::msg(err.reason()))?;
-                        anyhow::ensure!(
-                            actual == index && s.sheet_names == loaded.sheet_names,
-                            "Workbook changed"
-                        );
-                        crate::file_watch::check_save_conflict(&path, stamp)
-                            .map_err(anyhow::Error::msg)?;
-                        s
-                    };
-                    let source;
-                    let (indices, cols) = match options.scope {
-                        Scope::Visible | Scope::Selection => (&order[rows.clone()], cols.clone()),
-                        _ => {
-                            source = (0..sheet.rows as usize).collect::<Vec<_>>();
-                            (&source[..], 0..sheet.cols as usize)
-                        }
-                    };
-                    anyhow::ensure!(
-                        !indices.is_empty() && !cols.is_empty(),
-                        "Empty sheet or range"
-                    );
-                    let data = ExportData {
-                        sheet: &sheet,
-                        edits: &edits,
-                        index,
-                        rows: indices,
-                        cols,
-                        header,
-                    };
-                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-                    let bytes = data.encode(options, false)?;
-                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-                    publish_export(&path, index, options.format, &bytes)
+        let revision_slot: Arc<std::sync::Mutex<Option<u64>>> = Default::default();
+        let revision_writer = revision_slot.clone();
+        let status_slot: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+        let status_writer = status_slot.clone();
+        let managed = omni_core::jobs::Job::new(
+            omni_core::jobs::JobKind::Convert,
+            omni_core::jobs::ConcurrencyClass::CpuBounded,
+            "Export spreadsheet copy",
+            vec![path],
+            move |ctx, src| {
+                let mut written = Vec::new();
+                let workbook = options.scope == Scope::Workbook;
+                let count = if workbook {
+                    loaded.sheet_names.len() as u32
+                } else {
+                    1
                 };
-                match write() {
-                    Ok(p) => written.push(p),
-                    Err(e) => {
-                        return (
-                            None,
-                            format!(
+                let indices = if workbook {
+                    0..count
+                } else {
+                    active..active + 1
+                };
+                for (step, index) in indices.enumerate() {
+                    if ctx.is_cancelled() {
+                        return Err("Cancelled".into());
+                    }
+                    ctx.step(format!("Sheet {}", index + 1));
+                    ctx.fraction(step as f32 / count.max(1) as f32);
+                    let write = || -> anyhow::Result<PathBuf> {
+                        let sheet = if index == active {
+                            loaded.clone()
+                        } else {
+                            crate::file_watch::check_save_conflict(src, stamp)
+                                .map_err(anyhow::Error::msg)?;
+                            let (actual, s) = load_workbook_sheet(src, index)
+                                .result
+                                .map_err(|err| anyhow::Error::msg(err.reason()))?;
+                            anyhow::ensure!(
+                                actual == index && s.sheet_names == loaded.sheet_names,
+                                "Workbook changed"
+                            );
+                            crate::file_watch::check_save_conflict(src, stamp)
+                                .map_err(anyhow::Error::msg)?;
+                            s
+                        };
+                        let source_rows;
+                        let (indices, cols) = match options.scope {
+                            Scope::Visible | Scope::Selection => {
+                                (&order[rows.clone()], cols.clone())
+                            }
+                            _ => {
+                                source_rows = (0..sheet.rows as usize).collect::<Vec<_>>();
+                                (&source_rows[..], 0..sheet.cols as usize)
+                            }
+                        };
+                        anyhow::ensure!(
+                            !indices.is_empty() && !cols.is_empty(),
+                            "Empty sheet or range"
+                        );
+                        let data = ExportData {
+                            sheet: &sheet,
+                            edits: &edits,
+                            index,
+                            rows: indices,
+                            cols,
+                            header,
+                        };
+                        anyhow::ensure!(!ctx.is_cancelled(), "Cancelled");
+                        let bytes = data.encode(options, false)?;
+                        anyhow::ensure!(!ctx.is_cancelled(), "Cancelled");
+                        let out = publish_export(src, index, options.format, &bytes)?;
+                        ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                            source: src.to_path_buf(),
+                            output: out.clone(),
+                            bytes: bytes.len() as u64,
+                        });
+                        Ok(out)
+                    };
+                    match write() {
+                        Ok(p) => written.push(p),
+                        Err(e) => {
+                            let msg = format!(
                                 "Export stopped at sheet {} · {} written · {e}",
                                 index + 1,
                                 written.len()
-                            ),
-                        );
+                            );
+                            *status_writer.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(msg.clone());
+                            return Err(msg);
+                        }
                     }
                 }
-            }
-            let complete =
-                matches!(options.scope, Scope::Sheet | Scope::Workbook).then_some(edits.revision());
-            (
-                complete,
-                format!(
+                let complete = matches!(options.scope, Scope::Sheet | Scope::Workbook)
+                    .then_some(edits.revision());
+                let msg = format!(
                     "Exported {} file(s) · revision {} · {}",
                     written.len(),
                     edits.revision(),
                     written[0].display()
-                ),
-            )
-        });
+                );
+                *revision_writer.lock().unwrap_or_else(|e| e.into_inner()) = complete;
+                *status_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                ctx.completion_message(msg);
+                Ok(())
+            },
+        );
+        let (job_id, rx) = crate::jobs::JobManager::global(cx)
+            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx));
+        self.shell.load.exporting = Some(job_id);
+        self.save_status = Some("Exporting values…".into());
         cx.spawn(async move |weak, cx| {
-            let (revision, msg) = work.await;
+            let Ok(outcome) = rx.await else {
+                return;
+            };
             let _ = weak.update(cx, |this, cx| {
                 this.shell.load.exporting = None;
                 if this.shell.watch.fresh(generation) {
-                    this.exported_revision = revision;
-                    this.save_status = Some(msg);
+                    match outcome.state {
+                        omni_core::jobs::JobState::Succeeded => {
+                            this.exported_revision = revision_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            this.save_status = status_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .or(outcome.message);
+                        }
+                        omni_core::jobs::JobState::Cancelled => {
+                            this.save_status = Some("Export cancelled".into());
+                        }
+                        _ => {
+                            this.exported_revision = None;
+                            this.save_status = status_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .or(outcome.first_error);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -2248,32 +2293,6 @@ fn save_temp_sibling(path: &Path) -> PathBuf {
         std::process::id(),
         SAVE_TEMP_SERIAL.fetch_add(1, Ordering::Relaxed)
     ))
-}
-
-fn write_sibling(path: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    use std::io::Write;
-    for _ in 0..100 {
-        let tmp = save_temp_sibling(path);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&tmp) {
-            Ok(mut out) => {
-                if let Err(err) = out.write_all(bytes).and_then(|_| out.sync_all()) {
-                    let _ = fs::remove_file(tmp);
-                    return Err(err.into());
-                }
-                return Ok(tmp);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    anyhow::bail!("No available temporary file")
 }
 
 impl SheetView {
@@ -3556,8 +3575,9 @@ impl SheetView {
             A::Keys => self.export.letters = !self.export.letters,
             A::Types => self.export.all_text = !self.export.all_text,
             A::Export => {
-                if let Some(cancel) = &self.shell.load.exporting {
-                    cancel.store(true, Ordering::Relaxed);
+                if let Some(job_id) = self.shell.load.exporting {
+                    crate::jobs::JobManager::global(cx)
+                        .update(cx, |jobs, cx| jobs.cancel(job_id, cx));
                 } else {
                     self.export_copy(cx);
                 }

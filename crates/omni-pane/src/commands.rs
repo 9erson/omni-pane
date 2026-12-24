@@ -2481,13 +2481,24 @@ impl Workspace {
                                 .to_path_buf();
                             return self.spawn_transform(
                                 "Export TIFF pages".into(),
+                                path,
                                 directory,
                                 w,
                                 cx,
-                                move || {
+                                move |ctx, source| {
+                                    ctx.check()?;
                                     let paths = omni_core::media_transforms::export_tiff_pages(
-                                        &path, current, &edits,
+                                        source, current, &edits,
                                     )?;
+                                    for out in &paths {
+                                        let bytes =
+                                            std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+                                        ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                                            source: source.to_path_buf(),
+                                            output: out.clone(),
+                                            bytes,
+                                        });
+                                    }
                                     Ok(if paths.len() == 1 {
                                         format!("Wrote {}", paths[0].display())
                                     } else {
@@ -2512,14 +2523,23 @@ impl Workspace {
                                 .to_path_buf();
                             return self.spawn_transform(
                                 "Export frame".into(),
+                                path,
                                 directory,
                                 w,
                                 cx,
-                                move || {
-                                    omni_core::animation::export_animation_frame(
-                                        &path, frame, &edits,
-                                    )
-                                    .map(|out| format!("Wrote {}", out.display()))
+                                move |ctx, source| {
+                                    ctx.check()?;
+                                    let out = omni_core::animation::export_animation_frame(
+                                        source, frame, &edits,
+                                    )?;
+                                    let bytes =
+                                        std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                                    ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                                        source: source.to_path_buf(),
+                                        output: out.clone(),
+                                        bytes,
+                                    });
+                                    Ok(format!("Wrote {}", out.display()))
                                 },
                             );
                         }
@@ -2578,15 +2598,30 @@ impl Workspace {
                         .to_path_buf();
                     return self.spawn_transform(
                         "Export 3D snapshot".into(),
+                        path,
                         directory,
                         w,
                         cx,
-                        move || {
+                        move |ctx, source| {
+                            ctx.check()?;
+                            let stage = omni_core::jobs::JobStage::beside(&out)
+                                .map_err(|e| e.to_string())?;
+                            let staged = stage.file(
+                                out.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("snapshot.png"),
+                            );
                             omni_core::media_transforms::write_png_exclusive(
                                 (*rgba).clone(),
-                                &out,
+                                &staged,
                             )?;
-                            Ok(format!("Wrote {}", out.display()))
+                            let written = ctx.publish(
+                                &staged,
+                                &out,
+                                omni_core::jobs::Collision::NumberFrom(1),
+                            )?;
+                            let _ = source;
+                            Ok(format!("Wrote {}", written.display()))
                         },
                     );
                 }
@@ -2917,7 +2952,7 @@ impl Workspace {
                 format: chosen,
                 ..settings
             };
-            let Ok(work) = this.update(cx, |this, cx| {
+            let Ok(rx) = this.update(cx, |this, cx| {
                 let job = match this.active_image_job(cx, settings, &destination) {
                     Ok(job) => job,
                     Err(reason) => {
@@ -2925,20 +2960,78 @@ impl Workspace {
                         return None;
                     }
                 };
-                Some(cx.background_executor().spawn(async move {
-                    image_export::publish(&job()?, &destination)?;
-                    Ok::<_, String>(format!("Wrote {}", destination.display()))
-                }))
+                let encode = std::sync::Arc::new(std::sync::Mutex::new(Some(job)));
+                let dest = destination.clone();
+                let title = format!("Export as {}", settings.format.label());
+                let managed = omni_core::jobs::Job::new(
+                    omni_core::jobs::JobKind::Convert,
+                    omni_core::jobs::ConcurrencyClass::CpuBounded,
+                    title,
+                    vec![source.clone()],
+                    move |ctx, _| {
+                        ctx.check()?;
+                        let encoded = {
+                            let mut slot = encode.lock().unwrap_or_else(|e| e.into_inner());
+                            let Some(encode) = slot.take() else {
+                                return Err("Export job already ran".into());
+                            };
+                            encode()?
+                        };
+                        ctx.check()?;
+                        let occupied = || {
+                            format!(
+                                "Refusing to overwrite an existing output: {}",
+                                dest.display()
+                            )
+                        };
+                        if dest.symlink_metadata().is_ok() {
+                            return Err(occupied());
+                        }
+                        let stage =
+                            omni_core::jobs::JobStage::beside(&dest).map_err(|e| e.to_string())?;
+                        let staged = stage.file("export");
+                        std::fs::write(&staged, &encoded).map_err(|e| e.to_string())?;
+                        ctx.publish(&staged, &dest, omni_core::jobs::Collision::Refuse)
+                            .map_err(|e| {
+                                if e.contains("already exists") {
+                                    occupied()
+                                } else {
+                                    e
+                                }
+                            })?;
+                        ctx.completion_message(format!("Wrote {}", dest.display()));
+                        Ok(())
+                    },
+                );
+                Some(
+                    this.jobs
+                        .update(cx, |jobs, cx| jobs.submit_observed(managed, cx).1),
+                )
             }) else {
                 return;
             };
-            let Some(work) = work else {
+            let Some(rx) = rx else {
                 return;
             };
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(message) => this.report_toast(message, cx),
-                Err(error) => this.report_toast(format!("Export failed: {error}"), cx),
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match outcome.state {
+                omni_core::jobs::JobState::Succeeded => {
+                    let message = outcome
+                        .message
+                        .unwrap_or_else(|| format!("Wrote {}", destination.display()));
+                    this.report_toast(message, cx);
+                }
+                omni_core::jobs::JobState::Cancelled => {
+                    this.report_toast("Export cancelled", cx);
+                }
+                _ => {
+                    let error = outcome
+                        .first_error
+                        .unwrap_or_else(|| "Export failed".into());
+                    this.report_toast(format!("Export failed: {error}"), cx);
+                }
             });
         })
         .detach();
@@ -2985,14 +3078,18 @@ impl Workspace {
         self.jobs.update(cx, |jobs, cx| jobs.submit(job, cx));
     }
 
-    /// Run a sibling-writing job off the main thread and report it in a pill.
+    /// Run a sibling-writing job through [`crate::jobs::JobManager`] and report it in a pill.
     fn spawn_transform(
         &mut self,
         op_label: String,
+        source: PathBuf,
         output_path: PathBuf,
         w: &mut Window,
         cx: &mut Context<Self>,
-        job: impl FnOnce() -> Result<String, String> + Send + 'static,
+        job: impl Fn(&omni_core::jobs::JobContext, &std::path::Path) -> Result<String, String>
+        + Send
+        + Sync
+        + 'static,
     ) {
         // These jobs write beside the source, which for an unsaved import is
         // a hidden folder the user would never find.
@@ -3000,18 +3097,42 @@ impl Workspace {
             self.report_toast("Save this tab first, then export beside it", cx);
             return;
         }
-        let work = cx.background_executor().spawn(async move { job() });
+        let log_op = op_label.clone();
+        let managed = omni_core::jobs::Job::new(
+            omni_core::jobs::JobKind::Convert,
+            omni_core::jobs::ConcurrencyClass::CpuBounded,
+            op_label,
+            vec![source],
+            move |ctx, src| {
+                let message = job(ctx, src)?;
+                ctx.completion_message(message);
+                Ok(())
+            },
+        );
+        let (_, rx) = self
+            .jobs
+            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx));
         cx.spawn_in(w, async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(message) => this.report_toast(message, cx),
-                Err(error) => {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match outcome.state {
+                omni_core::jobs::JobState::Succeeded => {
+                    if let Some(message) = outcome.message {
+                        this.report_toast(message, cx);
+                    }
+                }
+                omni_core::jobs::JobState::Cancelled => {}
+                _ => {
+                    let error = outcome
+                        .first_error
+                        .unwrap_or_else(|| "Transform failed".into());
                     omni_core::observability::error(
                         "omni_pane::commands",
                         "media_transform_failed",
                         format!("Media transform failed: {error}"),
                         Some(serde_json::json!({
-                            "op": op_label,
+                            "op": log_op,
                             "output": output_path.display().to_string(),
                             "error": &error,
                         })),

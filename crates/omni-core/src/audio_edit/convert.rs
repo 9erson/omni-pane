@@ -1,13 +1,13 @@
 //! Optional local FFmpeg adapter over the shared [`crate::tools`] discovery and
 //! runner. No input playlists or user-supplied filter expressions. Write into a private staging directory
 //! and publish by hard link so existing files can never be replaced.
+use crate::jobs::{Collision, JobStage, publish_no_clobber};
 use crate::tools::{self, ToolCommand, ToolError, ToolId, ToolLimits, ToolOutput};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -49,29 +49,12 @@ impl Target {
     }
 }
 
-pub struct Stage(PathBuf);
+pub struct Stage(JobStage);
 impl Stage {
     pub fn new(parent: &Path) -> Result<Self> {
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        for _ in 0..100 {
-            let path = parent.join(format!(
-                ".omni-audio-{}-{}",
-                std::process::id(),
-                SERIAL.fetch_add(1, Ordering::Relaxed)
-            ));
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        bail!("Cannot create audio staging directory")
+        Ok(Self(
+            JobStage::new_in(parent).context("Cannot create audio staging directory")?,
+        ))
     }
 
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf> {
@@ -79,34 +62,22 @@ impl Stage {
             Path::new(name).file_name() == Some(name.as_ref()),
             "Invalid staging name"
         );
-        let path = self.0.join(name);
+        let path = self.0.path().join(name);
         fs::write(&path, bytes)?;
         Ok(path)
-    }
-}
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
 pub fn publish(staged: &Path, source: &Path, target: Target) -> Result<PathBuf> {
     let stem = source.file_stem().context("Missing source name")?;
-    for serial in 1..=1000 {
-        let mut name = OsString::from(stem);
-        name.push("-copy");
-        if serial > 1 {
-            name.push(format!("-{serial}"));
-        }
-        name.push(format!(".{}", target.extension()));
-        let dest = source.with_file_name(name);
-        match fs::hard_link(staged, &dest) {
-            Ok(()) => return Ok(dest),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    bail!("No available sibling filename")
+    let mut name = OsString::from(stem);
+    name.push(format!("-copy.{}", target.extension()));
+    let requested = source.with_file_name(name);
+    Ok(publish_no_clobber(
+        staged,
+        &requested,
+        Collision::NumberFrom(2),
+    )?)
 }
 
 /// Demuxers audio jobs may open, which rules out playlists.
@@ -311,7 +282,10 @@ impl Conversion {
     ) -> Result<PathBuf> {
         let ffmpeg = tool(ToolId::Ffmpeg)?;
         let mut cmd = Args::default();
-        let output = stage.0.join(format!("audio.{}", self.target.extension()));
+        let output = stage
+            .0
+            .path()
+            .join(format!("audio.{}", self.target.extension()));
         let limit = if self.target == Target::EditWav {
             super::MAX_EDIT_BYTES
         } else {
@@ -416,7 +390,7 @@ mod tests {
             (Target::Mp3, "mp3"),
             (Target::Opus, "opus"),
         ] {
-            let stage = Stage::new(&root.0).unwrap();
+            let stage = Stage::new(root.0.path()).unwrap();
             let mut job = Conversion {
                 target,
                 stream: 0,

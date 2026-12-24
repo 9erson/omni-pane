@@ -682,3 +682,487 @@ fn quit_guard_prompts_with_active_count_and_cancels_on_confirm(cx: &mut TestAppC
         assert_eq!(JobManager::global(cx).read(cx).active_count(), 0);
     });
 }
+
+fn has_stage_dirs(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".omni-job-")
+    })
+}
+
+#[gpui::test]
+fn submit_observed_delivers_success_and_cancel_without_tying_lifetime(cx: &mut TestAppContext) {
+    let _h = harness(cx);
+
+    // Success delivers message and output state.
+    let rx = cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| {
+            jobs.submit_observed(
+                Job::new(
+                    JobKind::Convert,
+                    ConcurrencyClass::CpuBounded,
+                    "Observed ok",
+                    vec!["a".into()],
+                    |ctx, _| {
+                        ctx.skip("ok");
+                        ctx.completion_message("done");
+                        Ok(())
+                    },
+                ),
+                cx,
+            )
+            .1
+        })
+    });
+    cx.run_until_parked();
+    let result = smol::block_on(rx).unwrap();
+    assert_eq!(result.state, JobState::Succeeded);
+    assert_eq!(result.message.as_deref(), Some("done"));
+
+    // Cancelling a queued job resolves the waiter with Cancelled.
+    let held = cx.update(|cx| {
+        let job = Job::new(
+            JobKind::PdfExport,
+            ConcurrencyClass::HeavyExclusive,
+            "Hold slot",
+            vec!["h".into()],
+            |_, _| Err("cancelled".into()),
+        );
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.start_held(job, cx))
+    });
+    let (queued_id, queued_rx) = cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| {
+            jobs.submit_observed(
+                Job::new(
+                    JobKind::PdfExport,
+                    ConcurrencyClass::HeavyExclusive,
+                    "Queued pdf",
+                    vec!["q".into()],
+                    |ctx, _| {
+                        ctx.skip("ran");
+                        Ok(())
+                    },
+                ),
+                cx,
+            )
+        })
+    });
+    cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.cancel(queued_id, cx));
+    });
+    let cancelled = smol::block_on(queued_rx).unwrap();
+    assert_eq!(cancelled.state, JobState::Cancelled);
+
+    let (held_id, report) = (held.id(), held.run());
+    cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.finish_held(held_id, report, cx));
+    });
+
+    // Dropping the receiver must not cancel the job.
+    let out = std::env::temp_dir()
+        .join(format!("omni-621-drop-rx-{}", std::process::id()))
+        .with_extension("txt");
+    let _ = std::fs::remove_file(&out);
+    let target = out.clone();
+    let (_, dropped_rx) = cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| {
+            jobs.submit_observed(
+                Job::new(
+                    JobKind::Convert,
+                    ConcurrencyClass::CpuBounded,
+                    "Drop rx",
+                    vec!["x".into()],
+                    move |ctx, _| {
+                        let stage = omni_core::jobs::JobStage::beside(&target)
+                            .map_err(|e| e.to_string())?;
+                        let staged = stage.file("out.txt");
+                        std::fs::write(&staged, b"survived").map_err(|e| e.to_string())?;
+                        ctx.publish(&staged, &target, omni_core::jobs::Collision::Refuse)?;
+                        Ok(())
+                    },
+                ),
+                cx,
+            )
+        })
+    });
+    drop(dropped_rx);
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&out).unwrap(), b"survived");
+    let _ = std::fs::remove_file(&out);
+}
+
+#[gpui::test]
+fn image_save_copy_submits_to_job_manager_and_survives_tab_close(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("pic.png");
+    image::RgbaImage::from_pixel(4, 2, image::Rgba([10, 120, 200, 255]))
+        .save(&path)
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let (window, workspace) = window(cx, vec![path.clone()]);
+    cx.run_until_parked();
+
+    window
+        .update(cx, |_, _, cx| {
+            let tab = workspace.read(cx).state.current();
+            let view = match workspace.read(cx).views.get(&tab) {
+                Some(crate::tab_view::TabView::Image(view)) => Some(view.clone()),
+                _ => None,
+            };
+            if let Some(view) = view {
+                view.update(cx, |view, cx| view.save_copy(cx).detach());
+            }
+        })
+        .unwrap();
+    cx.update(|cx| {
+        let jobs = JobManager::global(cx).read(cx);
+        assert!(jobs.queue().active().iter().any(|r| {
+            r.kind() == JobKind::Convert && r.class() == ConcurrencyClass::CpuBounded
+        }));
+    });
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.run(Command::Close, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let copy = dir.path().canonicalize().unwrap().join("pic-edited.png");
+    assert!(copy.exists(), "expected {copy:?} to be written");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(!has_stage_dirs(dir.path()));
+}
+
+#[gpui::test]
+fn audio_export_submits_to_job_manager_and_survives_tab_close(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("tone.wav");
+    let wav = omni_core::audio_edit::AudioBuffer::new(8000, 1, vec![0.1; 800])
+        .encode_wav_pcm16()
+        .unwrap();
+    std::fs::write(&path, &wav).unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let (window, workspace) = window(cx, vec![path.clone()]);
+    cx.run_until_parked();
+
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(
+                    Command::Viewer(ViewerCommand::Audio(
+                        crate::viewer_commands::AudioCommand::ExportTags,
+                    )),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    cx.update(|cx| {
+        let jobs = JobManager::global(cx).read(cx);
+        assert!(jobs.queue().active().iter().any(|r| {
+            r.kind() == JobKind::AudioExport && r.class() == ConcurrencyClass::CpuBounded
+        }));
+    });
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.run(Command::Close, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let copy = dir.path().canonicalize().unwrap().join("tone-copy.json");
+    assert!(copy.exists(), "expected {copy:?} to be written");
+    assert_eq!(std::fs::read(&path).unwrap(), wav);
+    assert!(!has_stage_dirs(dir.path()));
+}
+
+#[gpui::test]
+fn sheet_export_submits_to_job_manager_and_survives_tab_close(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("data.csv");
+    std::fs::write(&path, b"a,b\n1,2\n").unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let (window, workspace) = window(cx, vec![path.clone()]);
+    cx.run_until_parked();
+
+    window
+        .update(cx, |_, _, cx| {
+            let tab = workspace.read(cx).state.current();
+            let view = match workspace.read(cx).views.get(&tab) {
+                Some(crate::tab_view::TabView::Sheet(view)) => Some(view.clone()),
+                _ => None,
+            };
+            if let Some(view) = view {
+                view.update(cx, |view, cx| view.export_copy_for_test(cx));
+            }
+        })
+        .unwrap();
+    cx.update(|cx| {
+        let jobs = JobManager::global(cx).read(cx);
+        assert!(jobs.queue().active().iter().any(|r| {
+            r.kind() == JobKind::Convert && r.class() == ConcurrencyClass::CpuBounded
+        }));
+    });
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.run(Command::Close, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let copy = dir.path().canonicalize().unwrap().join("data-sheet-1.csv");
+    assert!(copy.exists(), "expected {copy:?} to be written");
+    assert!(!has_stage_dirs(dir.path()));
+}
+
+#[gpui::test]
+fn pdf_export_submits_to_job_manager_survives_close_and_cancels_cleanly(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("sample.pdf");
+    std::fs::write(&path, crate::pdf::form_window_tests::build_form_test_pdf()).unwrap();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let (window, workspace) = window(cx, vec![path.clone()]);
+    // Wait briefly for the real PDFium worker to open the document.
+    for _ in 0..50 {
+        cx.run_until_parked();
+        let ready = cx.update(|cx| {
+            let ws = workspace.read(cx);
+            let tab = ws.state.current();
+            ws.views
+                .get(&tab)
+                .and_then(|v| match v {
+                    crate::tab_view::TabView::Pdf(pdf) => Some(pdf.read(cx).is_loaded_for_test()),
+                    _ => None,
+                })
+                .unwrap_or(false)
+        });
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Export current page as PNG through the real command, then close the tab.
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(
+                    Command::Viewer(ViewerCommand::Pdf(
+                        crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng,
+                    )),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    let submitted = cx.update(|cx| {
+        JobManager::global(cx)
+            .read(cx)
+            .queue()
+            .active()
+            .iter()
+            .any(|r| {
+                r.kind() == JobKind::PdfExport && r.class() == ConcurrencyClass::HeavyExclusive
+            })
+    });
+    if !submitted {
+        // PDFium unavailable in environment: skip cleanly.
+        return;
+    }
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.run(Command::Close, window, cx))
+        })
+        .unwrap();
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if cx.update(|cx| !JobManager::global(cx).read(cx).has_active()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = dir.path().canonicalize().unwrap().join("sample-page-1.png");
+    assert!(out.exists(), "expected {out:?} to be written");
+    assert!(!has_stage_dirs(dir.path()));
+
+    // Verify cancelling a second PDF export from the Activity Pill writes nothing
+    // and leaves no staging directory behind.
+    let cancel_dir = tempfile::tempdir().unwrap();
+    let cancel_path = cancel_dir.path().canonicalize().unwrap().join("cancel.pdf");
+    std::fs::write(
+        &cancel_path,
+        crate::pdf::form_window_tests::build_form_test_pdf(),
+    )
+    .unwrap();
+    let (cancel_win, cancel_ws) = self::window(cx, vec![cancel_path]);
+    for _ in 0..50 {
+        cx.run_until_parked();
+        let ready = cx.update(|cx| {
+            let ws = cancel_ws.read(cx);
+            let tab = ws.state.current();
+            ws.views
+                .get(&tab)
+                .and_then(|v| match v {
+                    crate::tab_view::TabView::Pdf(pdf) => Some(pdf.read(cx).is_loaded_for_test()),
+                    _ => None,
+                })
+                .unwrap_or(false)
+        });
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    cancel_win
+        .update(cx, |_, window, cx| {
+            cancel_ws.update(cx, |ws, cx| {
+                ws.run(
+                    Command::Viewer(ViewerCommand::Pdf(
+                        crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng,
+                    )),
+                    window,
+                    cx,
+                );
+                ws.run(Command::CancelCurrentJob, window, cx);
+            })
+        })
+        .unwrap();
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if cx.update(|cx| !JobManager::global(cx).read(cx).has_active()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        !cancel_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("cancel-page-1.png")
+            .exists()
+    );
+    assert!(!has_stage_dirs(cancel_dir.path()));
+}
+
+#[gpui::test]
+fn docx_and_epub_exports_submit_to_job_manager_and_survive_tab_close(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let docx_path = dir.path().canonicalize().unwrap().join("note.docx");
+    let mut file = std::fs::File::create(&docx_path).unwrap();
+    crate::docx_edit::simplified_copy(&mut file, "Hello Omni").unwrap();
+    drop(file);
+    let docx_out = dir.path().canonicalize().unwrap().join("note-copy.txt");
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let (window, workspace) = window(cx, vec![docx_path]);
+    cx.run_until_parked();
+
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(
+                    Command::Viewer(ViewerCommand::Doc(
+                        crate::viewer_commands::DocCommand::Export(crate::docx::DocExport::Text),
+                    )),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    cx.simulate_prompt_answer("Choose Location…");
+    cx.run_until_parked();
+    let chosen_docx = docx_out.clone();
+    cx.simulate_new_path_selection(move |_| Some(chosen_docx));
+    // Pump until the save panel resolves and submits to JobManager, then close tab.
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let jobs = JobManager::global(cx).read(cx);
+        let saw_job = jobs
+            .queue()
+            .active()
+            .iter()
+            .chain(jobs.queue().recent())
+            .any(|r| r.kind() == JobKind::Convert && r.title() == "Export as .txt");
+        assert!(saw_job, "expected DOCX export job in JobManager");
+    });
+    assert_eq!(
+        std::fs::read_to_string(&docx_out).unwrap().trim(),
+        "Hello Omni"
+    );
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.run(Command::Close, window, cx))
+        })
+        .unwrap();
+    assert!(!has_stage_dirs(dir.path()));
+
+    // EPUB PDF export
+    let epub_path = dir.path().canonicalize().unwrap().join("book.epub");
+    crate::epub_dispatch_test::write_epub(&epub_path);
+    let epub_out = dir.path().canonicalize().unwrap().join("book.pdf");
+    let (epub_win, epub_ws) = self::window(cx, vec![epub_path]);
+    cx.run_until_parked();
+    epub_win
+        .update(cx, |_, window, cx| {
+            epub_ws.update(cx, |ws, cx| {
+                ws.run(
+                    Command::Viewer(ViewerCommand::Epub(
+                        crate::viewer_commands::EpubCommand::ExportPdf,
+                    )),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let chosen_epub = epub_out.clone();
+    cx.simulate_new_path_selection(move |_| Some(chosen_epub));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let jobs = JobManager::global(cx).read(cx);
+        let saw_epub = jobs
+            .queue()
+            .active()
+            .iter()
+            .chain(jobs.queue().recent())
+            .any(|r| r.kind() == JobKind::PdfExport && r.title() == "Export book as PDF");
+        assert!(saw_epub, "expected EPUB export job in JobManager");
+    });
+    assert!(epub_out.exists(), "expected {epub_out:?} to be written");
+    assert!(!has_stage_dirs(dir.path()));
+}

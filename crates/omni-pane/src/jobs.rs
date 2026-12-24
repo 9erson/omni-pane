@@ -4,15 +4,18 @@
 //! background executor and repaints from polled progress, so a job neither
 //! belongs to the tab that started it nor floods the UI. Runtime-only.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::channel::oneshot;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, Global, Window, div, prelude::*, px,
 };
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable, spinner::Spinner};
 use omni_core::jobs::{
-    Collision, ConcurrencyClass, Job, JobContext, JobId, JobKind, JobPill, JobQueue, JobStage,
+    Collision, ConcurrencyClass, Job, JobContext, JobId, JobItemOutcome, JobKind, JobPill,
+    JobQueue, JobStage, JobState,
 };
 use omni_core::media_transforms::{MediaPreset, apply_preset, output_name};
 
@@ -22,11 +25,21 @@ use crate::commands::Command;
 /// How often running jobs may repaint: at most 10 Hz.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Outcome delivered to a caller awaiting a submitted job.
+#[derive(Clone, Debug)]
+pub(crate) struct JobResult {
+    pub(crate) state: JobState,
+    pub(crate) message: Option<String>,
+    pub(crate) outputs: Vec<PathBuf>,
+    pub(crate) first_error: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct JobManager {
     queue: JobQueue,
     /// A progress poll is scheduled. It stops once nothing is active.
     polling: bool,
+    waiters: HashMap<JobId, oneshot::Sender<JobResult>>,
 }
 
 struct GlobalJobs(Entity<JobManager>);
@@ -99,8 +112,23 @@ impl JobManager {
         id
     }
 
+    /// Queue `job` and return both its id and a completion receiver.
+    /// Dropping the receiver never cancels or disrupts the job.
+    pub(crate) fn submit_observed(
+        &mut self,
+        job: Job,
+        cx: &mut Context<Self>,
+    ) -> (JobId, oneshot::Receiver<JobResult>) {
+        let id = self.submit(job, cx);
+        let (tx, rx) = oneshot::channel();
+        self.waiters.insert(id, tx);
+        self.notify_waiters();
+        (id, rx)
+    }
+
     pub(crate) fn cancel(&mut self, id: JobId, cx: &mut Context<Self>) {
         if self.queue.cancel(id, crate::epoch_ms()) {
+            self.notify_waiters();
             self.settle(cx);
         }
     }
@@ -113,6 +141,7 @@ impl JobManager {
 
     pub(crate) fn cancel_all(&mut self, cx: &mut Context<Self>) {
         self.queue.cancel_all(crate::epoch_ms());
+        self.notify_waiters();
         self.settle(cx);
     }
 
@@ -153,6 +182,7 @@ impl JobManager {
                 let report = work.await;
                 let _ = this.update(cx, |this, cx| {
                     this.queue.finish(id, report, crate::epoch_ms());
+                    this.notify_waiters();
                     this.start_ready(cx);
                     this.settle(cx);
                 });
@@ -160,6 +190,31 @@ impl JobManager {
             .detach();
         }
         cx.notify();
+    }
+
+    fn notify_waiters(&mut self) {
+        let done: Vec<JobId> = self
+            .waiters
+            .keys()
+            .copied()
+            .filter(|id| self.queue.get(*id).is_some_and(|r| !r.state().is_active()))
+            .collect();
+        for id in done {
+            if let Some(tx) = self.waiters.remove(&id)
+                && let Some(record) = self.queue.get(id)
+            {
+                let first_error = record.outcomes().iter().find_map(|outcome| match outcome {
+                    JobItemOutcome::Failed { message, .. } => Some(message.clone()),
+                    _ => None,
+                });
+                let _ = tx.send(JobResult {
+                    state: record.state(),
+                    message: record.message().map(str::to_owned),
+                    outputs: record.outputs().map(PathBuf::from).collect(),
+                    first_error,
+                });
+            }
+        }
     }
 
     /// Repaint after jobs ended and retire their pills in due course.

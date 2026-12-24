@@ -3715,19 +3715,59 @@ impl DocxView {
             };
             let result = match choice.await {
                 Ok(Ok(Some(path))) => {
-                    cx.background_executor()
-                        .spawn(async move {
-                            docx_edit::export_new(&path, extension, |file| {
-                                format.write(file, &doc, draft.as_deref(), &source, revision)
-                            })
-                            .map(|_| {
+                    let Ok(rx) = cx.update(|cx| {
+                        let dest = path.clone();
+                        let title = format!("Export as .{extension}");
+                        let managed = omni_core::jobs::Job::new(
+                            omni_core::jobs::JobKind::Convert,
+                            omni_core::jobs::ConcurrencyClass::CpuBounded,
+                            title,
+                            vec![source],
+                            move |ctx, src| {
+                                ctx.check()?;
+                                docx_edit::export_new(&dest, extension, |file| {
+                                    format.write(file, &doc, draft.as_deref(), src, revision)
+                                })
+                                .map_err(|e| format!("{e:#}"))?;
+                                let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                                ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                                    source: src.to_path_buf(),
+                                    output: dest.clone(),
+                                    bytes,
+                                });
+                                ctx.completion_message(format!(
+                                    "Exported {}. The original and draft are unchanged.",
+                                    name(&dest)
+                                ));
+                                Ok(())
+                            },
+                        );
+                        crate::jobs::JobManager::global(cx)
+                            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx).1)
+                    }) else {
+                        return;
+                    };
+                    let Ok(outcome) = rx.await else {
+                        return;
+                    };
+                    match outcome.state {
+                        omni_core::jobs::JobState::Succeeded => {
+                            Ok(outcome.message.unwrap_or_else(|| {
                                 format!(
                                     "Exported {}. The original and draft are unchanged.",
                                     name(&path)
                                 )
-                            })
-                        })
-                        .await
+                            }))
+                        }
+                        omni_core::jobs::JobState::Cancelled => {
+                            Err(anyhow::Error::msg("Cancelled"))
+                        }
+                        _ => Err(anyhow::Error::msg(
+                            outcome
+                                .first_error
+                                .unwrap_or_else(|| "Export failed".into()),
+                        )),
+                    }
                 }
                 Ok(Err(error)) => Err(error),
                 _ => return,

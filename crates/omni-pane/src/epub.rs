@@ -531,12 +531,16 @@ impl EpubView {
         let path = self.shell.watch.path().to_owned();
         let suggested = format!("{}.pdf", file_stem(&path));
         self.export_file(
+            omni_core::jobs::JobKind::PdfExport,
+            "Export book as PDF",
             suggested,
             None,
-            move |dest, plan| {
-                let export = pager::export_book_pdf(&path, plan, &AtomicBool::new(false))?;
-                omni_core::export::write_copy(&dest, &export.bytes)?;
-                Ok(omni_core::epub_pdf::export_summary(&export))
+            move |plan, cancelled| {
+                let export = pager::export_book_pdf(&path, plan, &cancelled)?;
+                Ok((
+                    export.bytes.clone(),
+                    omni_core::epub_pdf::export_summary(&export),
+                ))
             },
             window,
             cx,
@@ -558,30 +562,39 @@ impl EpubView {
         let path = self.shell.watch.path().to_owned();
         let stem = file_stem(&path);
         let ext = format.extension();
-        let (suggested, chapter) = match scope {
-            EpubExportScope::Book => (format!("{stem}.{ext}"), None),
+        let (suggested, chapter, title) = match scope {
+            EpubExportScope::Book => (
+                format!("{stem}.{ext}"),
+                None,
+                format!("Export book as {}", ext.to_uppercase()),
+            ),
             EpubExportScope::Chapter => {
-                let title = reader
+                let chapter_title = reader
                     .chapters
                     .get(reader.current)
                     .map_or("chapter", |ch| ch.title.as_str())
                     .replace(['/', ':'], " ");
-                (format!("{stem} - {title}.{ext}"), Some(reader.current))
+                (
+                    format!("{stem} - {chapter_title}.{ext}"),
+                    Some(reader.current),
+                    format!("Export chapter as {}", ext.to_uppercase()),
+                )
             }
         };
         self.export_file(
+            omni_core::jobs::JobKind::Convert,
+            title,
             suggested,
             chapter,
-            move |dest, plan| {
-                let cancelled = AtomicBool::new(false);
+            move |plan, cancelled| {
                 let export = match chapter {
                     Some(index) => {
                         pager::export_chapter_text(&path, index, plan, format, &cancelled)?
                     }
                     None => pager::export_book_text(&path, plan, format, &cancelled)?,
                 };
-                omni_core::export::write_copy(&dest, &export.bytes)?;
-                Ok(pager::text_export_summary(&export))
+                let summary = pager::text_export_summary(&export);
+                Ok((export.bytes, summary))
             },
             window,
             cx,
@@ -589,12 +602,18 @@ impl EpubView {
     }
 
     /// Validate off the UI thread before opening the save panel. Conversion
-    /// still runs after confirmation and uses the same reading order.
+    /// runs through [`crate::jobs::JobManager`] after confirmation and uses
+    /// the same reading order.
     fn export_file(
         &mut self,
+        kind: omni_core::jobs::JobKind,
+        title: impl Into<String>,
         suggested: String,
         chapter: Option<usize>,
-        convert: impl FnOnce(PathBuf, &[(String, String)]) -> anyhow::Result<String> + Send + 'static,
+        convert: impl Fn(&[(String, String)], Arc<AtomicBool>) -> anyhow::Result<(Vec<u8>, String)>
+        + Send
+        + Sync
+        + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -603,11 +622,13 @@ impl EpubView {
         };
         let source = self.shell.watch.path().to_owned();
         let workspace = self.workspace.clone();
+        let title = title.into();
         cx.spawn_in(window, async move |weak, cx| {
+            let source_for_val = source.clone();
             let validation = cx
                 .background_executor()
                 .spawn(async move {
-                    pager::validate_epub_export_plan(&source, &plan, chapter).map(|_| plan)
+                    pager::validate_epub_export_plan(&source_for_val, &plan, chapter).map(|_| plan)
                 })
                 .await;
             let result = match validation {
@@ -627,9 +648,54 @@ impl EpubView {
                     let Ok(Ok(Some(dest))) = answer.await else {
                         return;
                     };
-                    cx.background_executor()
-                        .spawn(async move { convert(dest, &plan) })
-                        .await
+                    let convert = Arc::new(convert);
+                    let Ok(rx) = cx.update(|_, cx| {
+                        let managed = omni_core::jobs::Job::new(
+                            kind,
+                            omni_core::jobs::ConcurrencyClass::CpuBounded,
+                            title,
+                            vec![source],
+                            move |ctx, _| {
+                                ctx.check()?;
+                                let (bytes, summary) = convert(&plan, ctx.cancel_token().flag())
+                                    .map_err(|e| format!("{e:#}"))?;
+                                ctx.check()?;
+                                let stage = omni_core::jobs::JobStage::beside(&dest)
+                                    .map_err(|e| e.to_string())?;
+                                let staged = stage.file("export");
+                                std::fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
+                                ctx.publish(&staged, &dest, omni_core::jobs::Collision::Refuse)
+                                    .map_err(|e| {
+                                        if e.contains("already exists") {
+                                            "Choose a new file name. Existing files are protected"
+                                                .to_owned()
+                                        } else {
+                                            e
+                                        }
+                                    })?;
+                                ctx.completion_message(summary);
+                                Ok(())
+                            },
+                        );
+                        crate::jobs::JobManager::global(cx)
+                            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx).1)
+                    }) else {
+                        return;
+                    };
+                    let Ok(outcome) = rx.await else {
+                        return;
+                    };
+                    match outcome.state {
+                        omni_core::jobs::JobState::Succeeded => {
+                            Ok(outcome.message.unwrap_or_else(|| "Exported".into()))
+                        }
+                        omni_core::jobs::JobState::Cancelled => Err(anyhow::anyhow!("Cancelled")),
+                        _ => Err(anyhow::anyhow!(
+                            outcome
+                                .first_error
+                                .unwrap_or_else(|| "Export failed".into())
+                        )),
+                    }
                 }
             };
             let _ = workspace.update(cx, |workspace, cx| {

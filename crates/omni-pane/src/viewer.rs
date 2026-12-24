@@ -479,31 +479,6 @@ fn encode_edited_bytes(
     metadata::with_keywords(bytes, words, words_changed)
 }
 
-/// Write `bytes` to `destination` without overwriting an existing file;
-/// removes the partially created file if writing fails.
-fn write_bytes_exclusive(destination: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "Refusing to overwrite an existing output: {}",
-                    destination.display()
-                )
-            } else {
-                e.to_string()
-            }
-        })?;
-    use std::io::Write as _;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
-        let _ = fs::remove_file(destination);
-        return Err(err.to_string());
-    }
-    Ok(())
-}
-
 fn load_oriented_render_image(
     path: &Path,
     orientation: u8,
@@ -2811,30 +2786,68 @@ impl ImageView {
         let page_slot = self
             .is_multipage_tiff()
             .then(|| self.representations[self.selected_rep].slot);
-        let work = cx.background_executor().spawn(async move {
-            let source = match page_slot {
-                Some(slot) => {
-                    decode_representation(&path, slot, None).map(DynamicImage::into_rgba8)?
-                }
-                None => omni_core::media_transforms::decode_upright(&path)?,
-            };
-            let edited = edits.apply_to_pixels(source, 1.0);
-            omni_core::media_transforms::plan_export(&destination, edited.dimensions())?;
-            let bytes = encode_edited_bytes(
-                edited,
-                &out_format,
-                &edits,
-                embedded.as_ref(),
-                &words,
-                words_changed,
-            )
-            .map_err(|failure| failure.message())?;
-            write_bytes_exclusive(&destination, &bytes)?;
-            Ok(destination)
-        });
+        let dest = destination.clone();
+        let managed = omni_core::jobs::Job::new(
+            omni_core::jobs::JobKind::Convert,
+            omni_core::jobs::ConcurrencyClass::CpuBounded,
+            "Save Copy",
+            vec![path],
+            move |ctx, source_path| {
+                ctx.check()?;
+                let source = match page_slot {
+                    Some(slot) => decode_representation(source_path, slot, None)
+                        .map(DynamicImage::into_rgba8)?,
+                    None => omni_core::media_transforms::decode_upright(source_path)?,
+                };
+                ctx.check()?;
+                let edited = edits.apply_to_pixels(source, 1.0);
+                omni_core::media_transforms::plan_export(&dest, edited.dimensions())?;
+                let bytes = encode_edited_bytes(
+                    edited,
+                    &out_format,
+                    &edits,
+                    embedded.as_ref(),
+                    &words,
+                    words_changed,
+                )
+                .map_err(|failure| failure.message())?;
+                ctx.check()?;
+                let stage = omni_core::jobs::JobStage::beside(&dest).map_err(|e| e.to_string())?;
+                let staged = stage.file("copy");
+                fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
+                ctx.publish(&staged, &dest, omni_core::jobs::Collision::Refuse)
+                    .map_err(|e| {
+                        if e.contains("already exists") {
+                            format!(
+                                "Refusing to overwrite an existing output: {}",
+                                dest.display()
+                            )
+                        } else {
+                            e
+                        }
+                    })?;
+                ctx.completion_message(format!("Saved copy · {}", name(&dest)));
+                Ok(())
+            },
+        );
+        let (_, rx) = crate::jobs::JobManager::global(cx)
+            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx));
         cx.spawn(async move |weak, cx| {
-            let result = crate::import_copy::place_copy(work.await, cx).await;
-            let outcome = result.as_ref().map(|_| ()).map_err(|e: &String| e.clone());
+            let outcome = match rx.await {
+                Ok(outcome) => outcome,
+                Err(_) => return Err("Export cancelled".to_owned()),
+            };
+            let copy_result = match outcome.state {
+                omni_core::jobs::JobState::Succeeded => {
+                    Ok(outcome.outputs.into_iter().next().unwrap_or(destination))
+                }
+                omni_core::jobs::JobState::Cancelled => Err("Export cancelled".to_owned()),
+                _ => Err(outcome
+                    .first_error
+                    .unwrap_or_else(|| "Copy failed".to_owned())),
+            };
+            let result = crate::import_copy::place_copy(copy_result, cx).await;
+            let ret = result.as_ref().map(|_| ()).map_err(|e: &String| e.clone());
             let _ = weak.update(cx, |this, cx| {
                 this.edit_notice = Some(match &result {
                     Ok(destination) => format!("Saved copy · {}", name(destination)),
@@ -2842,7 +2855,7 @@ impl ImageView {
                 });
                 cx.notify();
             });
-            outcome
+            ret
         })
     }
 
