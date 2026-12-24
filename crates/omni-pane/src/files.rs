@@ -319,6 +319,32 @@ fn explorer_state_file() -> PathBuf {
 }
 /// Root directory of the per-book EPUB reader-preference sidecars (#396),
 /// inside the app's Application Support directory.
+/// The encrypted signature store directory (#444), inside the app's
+/// Application Support. The container file inside it is always encrypted
+/// (see `omni_core::signature_store`); the directory is created 0700 on
+/// first write.
+pub(crate) fn signatures_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_SIGNATURES_DIR.with(|slot| slot.borrow().clone()) {
+        return p;
+    }
+    home().join("Library/Application Support/Omni Pane/signatures")
+}
+// Windowed tests redirect the signature store to a temp directory so they
+// never read or write the real user state (thread-local, like the
+// reader-prefs override above).
+#[cfg(test)]
+thread_local! {
+    static TEST_SIGNATURES_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_test_signatures_dir(path: PathBuf) {
+    TEST_SIGNATURES_DIR.with(|slot| *slot.borrow_mut() = Some(path));
+}
+#[cfg(test)]
+pub(crate) fn clear_test_signatures_dir() {
+    TEST_SIGNATURES_DIR.with(|slot| *slot.borrow_mut() = None);
+}
 pub(crate) fn reader_prefs_dir() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_READER_PREFS_DIR.with(|slot| slot.borrow().clone()) {

@@ -1199,6 +1199,15 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         pdf(PdfCommand::CancelDrawTool),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
+    // Signatures (#444): capture, manage and place through the encrypted
+    // local library. The capture panel doubles as the manager (it lists,
+    // places and deletes saved signatures), so one registry row covers
+    // all of it.
+    spec(
+        "Capture Signature",
+        pdf(PdfCommand::CaptureSignature),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
     spec(
         "Copy Selection",
         sheet(SheetCommand::CopySelection),

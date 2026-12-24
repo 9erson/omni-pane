@@ -97,13 +97,13 @@ impl PdfView {
 
     /// The selection tolerance in normalized units for the page being
     /// viewed.
-    fn hit_tolerance(&self, page: usize) -> f64 {
+    pub(super) fn hit_tolerance(&self, page: usize) -> f64 {
         let (pw, _) = self.page_sizes.get(page).copied().unwrap_or((612., 792.));
         let scale = self.current_effective_scale();
         HIT_TOLERANCE_PX / (pw * scale).max(1.)
     }
 
-    fn handle_radius(&self, page: usize) -> f64 {
+    pub(super) fn handle_radius(&self, page: usize) -> f64 {
         let (pw, _) = self.page_sizes.get(page).copied().unwrap_or((612., 792.));
         let scale = self.current_effective_scale();
         HANDLE_RADIUS_PX / (pw * scale).max(1.)
@@ -335,49 +335,10 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (page, tail, shapes) = match &op {
-            PdfEditOp::AddShape { page, shape } => {
-                let shapes = self.shape_list(*page);
-                let tail = shapes.len();
-                let mut next = shapes.clone();
-                next.push(shape.clone());
-                (*page as u32, tail, next)
-            }
-            PdfEditOp::EditShape { page, index, shape } => {
-                let shapes = self.shape_list(*page);
-                let tail = shapes.len();
-                let mut next = shapes.clone();
-                if *index < next.len() {
-                    next[*index] = shape.clone();
-                }
-                (*page as u32, tail, next)
-            }
-            PdfEditOp::DeleteShape { page, index } => {
-                let shapes = self.shape_list(*page);
-                let tail = shapes.len();
-                let mut next = shapes.clone();
-                if *index < next.len() {
-                    next.remove(*index);
-                }
-                (*page as u32, tail, next)
-            }
-            _ => return,
-        };
-        self.draw_draft = None;
-        if self
-            .selected_shape
-            .is_some_and(|(p, i)| p != page || i >= shapes.len())
-        {
-            self.selected_shape = None;
-            self.shape_drag = None;
-        }
-        self.apply_page_op(
-            op,
-            PageMutation::Shapes { page, tail, shapes },
-            false,
-            window,
-            cx,
-        );
+        // #444: shapes and signatures share one baked tail region, so
+        // every shape op routes through the shared markup-op builder —
+        // the worker redraws both lists in one staged write.
+        self.apply_baked_markup_op(op, window, cx);
     }
 
     /// The live shape layer (#443) for one page card: session shapes,

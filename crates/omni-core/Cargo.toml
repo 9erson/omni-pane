@@ -28,6 +28,14 @@ tree-sitter-python = "0.23"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 base64 = "0.22"
+# Signature store envelope (#444): AES-256-CBC encrypt-then-HMAC-SHA256,
+# subkeys HKDF-derived from the Keychain master key. Versions pinned to the
+# entries already in Cargo.lock so no resolution drift occurs.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
 encoding_rs = "0.8"
 flate2 = "1"
 memchr = "2"

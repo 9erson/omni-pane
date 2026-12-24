@@ -444,6 +444,18 @@ pub(crate) enum PdfCommand {
     /// Cycle the canvas shape at `(page, index)` to the next palette
     /// color (#443).
     RecolorShape(u32, usize),
+    /// Open the signature capture panel (#444): draw in the box or type a
+    /// name, save into the encrypted local library, and list, place or
+    /// delete saved signatures.
+    CaptureSignature,
+    /// Place saved signature `index` from the library at the center of the
+    /// page being viewed (#444), as an undoable markup object.
+    PlaceSavedSignature(usize),
+    /// Permanently delete saved signature `index` from the encrypted
+    /// library (#444). Already-placed copies on pages are unaffected.
+    DeleteSavedSignature(usize),
+    /// Delete the placed signature at `(page, index)` (#444).
+    DeleteSignature(u32, usize),
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.

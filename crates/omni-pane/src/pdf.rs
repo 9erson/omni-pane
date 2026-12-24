@@ -5,6 +5,7 @@ mod markup;
 mod ocr;
 mod permissions;
 mod shapes;
+mod signatures;
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
@@ -467,13 +468,16 @@ enum PageMutation {
     /// whole-document snapshot the page mutations use so failed writes
     /// never change the open document and annotations share one history.
     Annotate(markup::AnnotationEdit),
-    /// Replace the baked canvas-shape tail on one page (#443): remove the
-    /// previous `tail` objects and draw `shapes` in their place, staged
-    /// like `Annotate`.
+    /// Replace the baked markup tail on one page (#443/#444): remove the
+    /// previous `tail` objects and draw the page's shapes and signatures
+    /// in their place — one path object per shape, one page object per
+    /// signature — staged like `Annotate`.
     Shapes {
         page: u32,
         tail: usize,
         shapes: Vec<omni_core::pdf_markup::CanvasShape>,
+        signatures: Vec<omni_core::pdf_signature::SignaturePlacement>,
+        contents: Vec<omni_core::pdf_signature::SignatureContent>,
     },
     Undo,
     Redo,
@@ -1079,9 +1083,13 @@ fn apply_page_mutation(
                 .map_err(|_| "Cannot insert pages".to_owned())
         }
         PageMutation::Annotate(edit) => markup::apply_annotation_edit(doc, edit),
-        PageMutation::Shapes { page, tail, shapes } => {
-            shapes::apply_shape_mutation(doc, *page, *tail, shapes)
-        }
+        PageMutation::Shapes {
+            page,
+            tail,
+            shapes,
+            signatures,
+            contents,
+        } => shapes::apply_shape_mutation(doc, *page, *tail, shapes, signatures, contents),
         PageMutation::Undo | PageMutation::Redo => {
             unreachable!("undo/redo are handled before this point")
         }
@@ -2018,6 +2026,27 @@ pub struct PdfView {
     selected_shape: Option<(u32, usize)>,
     /// A live move or resize drag over the selected shape (#443).
     shape_drag: Option<draw::ShapeDrag>,
+    /// The encrypted signature library (#444): the store over Application
+    /// Support (lazily created, Keychain-keyed on macOS) plus the cached
+    /// decrypted list, the id → content map that keeps placed signatures
+    /// savable after their library entry is deleted, and the last
+    /// library-level error.
+    signature_store: Option<Arc<omni_core::signature_store::SignatureStore>>,
+    saved_signatures: Vec<omni_core::pdf_signature::SavedSignature>,
+    signature_contents: HashMap<String, omni_core::pdf_signature::SignatureContent>,
+    signature_error: Option<String>,
+    /// The open capture panel (#444) and its input entities. The box's
+    /// on-screen bounds are captured each paint for the pointer mapping.
+    signature_capture: Option<signatures::SignaturePanel>,
+    signature_name_input: Option<Entity<InputState>>,
+    signature_typed_input: Option<Entity<InputState>>,
+    signature_box_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// True while the pointer is mid-stroke inside the capture box.
+    signature_capture_drawing: bool,
+    /// The selected placed signature: `(page, index in that page's list)`.
+    selected_signature: Option<(u32, usize)>,
+    /// A live move or resize drag over the selected signature (#444).
+    signature_drag: Option<signatures::SignatureDrag>,
     /// The owning tab's id, for the automatic preview-tab promotion on the
     /// first edit (#438).
     tab_id: Id,
@@ -2181,6 +2210,17 @@ impl PdfView {
             draw_draft: None,
             selected_shape: None,
             shape_drag: None,
+            signature_store: None,
+            saved_signatures: Vec::new(),
+            signature_contents: HashMap::new(),
+            signature_error: None,
+            signature_capture: None,
+            signature_name_input: None,
+            signature_typed_input: None,
+            signature_box_bounds: Rc::new(Cell::new(Bounds::default())),
+            signature_capture_drawing: false,
+            selected_signature: None,
+            signature_drag: None,
             tab_id,
         };
         cx.on_release(|this, cx| {
@@ -3790,6 +3830,14 @@ impl PdfView {
             PdfCommand::CancelDrawTool => self.cancel_draw_tool(cx),
             PdfCommand::DeleteShape(page, index) => self.delete_shape(page, index, window, cx),
             PdfCommand::RecolorShape(page, index) => self.recolor_shape(page, index, window, cx),
+            // Signatures (#444): capture, place and delete through the
+            // encrypted local library and the shared page-edit session.
+            PdfCommand::CaptureSignature => self.open_signature_capture(window, cx),
+            PdfCommand::PlaceSavedSignature(index) => self.place_saved_signature(index, window, cx),
+            PdfCommand::DeleteSavedSignature(index) => self.delete_saved_signature(index, cx),
+            PdfCommand::DeleteSignature(page, index) => {
+                self.delete_placed_signature(page, index, window, cx)
+            }
             PdfCommand::ZoomIn
             | PdfCommand::ZoomOut
             | PdfCommand::ZoomBy(_)
@@ -5177,10 +5225,21 @@ impl PdfView {
         if event.button != MouseButton::Left {
             return;
         }
+        // #444: the capture box owns presses while the panel is open and
+        // the press lands in it; presses elsewhere leave it alone (its
+        // buttons handle their own clicks).
+        if self.signature_capture.is_some() {
+            self.capture_press(event.position);
+            cx.notify();
+            return;
+        }
         if self.crop.is_some() {
             self.crop_press(event.position);
         } else if self.draw_tool.is_some() {
             self.draw_press(event.position);
+        } else if self.signature_press(event.position) {
+            // A signature hit owns the press: selection, not text
+            // selection (#444).
         } else if self.shape_press(event.position) {
             // A shape hit owns the press: selection, not text selection.
         } else {
@@ -5195,6 +5254,13 @@ impl PdfView {
         }
         if self.shape_drag.is_some() {
             self.shape_drag_release(window, cx);
+        }
+        // #444: the capture box and placed-signature drags release here.
+        if self.signature_capture_drawing {
+            self.capture_release(cx);
+        }
+        if self.signature_drag.is_some() {
+            self.signature_drag_release(window, cx);
         }
         if let Some(crop) = &mut self.crop {
             crop.release();
@@ -5264,6 +5330,20 @@ impl PdfView {
                 cx.notify();
                 return;
             }
+        }
+        // #444: the capture box's stroke and a placed-signature drag own
+        // the pointer while armed.
+        if self.signature_capture_drawing {
+            self.capture_drag(event.position);
+            cx.notify();
+            return;
+        }
+        if self.signature_drag.is_some() {
+            if event.dragging() {
+                self.signature_drag_move(event.position);
+                cx.notify();
+            }
+            return;
         }
         if self.crop.is_some() {
             if event.dragging() {
@@ -5444,12 +5524,17 @@ impl PdfView {
             }
         }
 
-        // Canvas shapes (#443): the live overlay draws the session model
-        // (plus any draft or selection) over the raster, so a committed
-        // shape is visible the instant its drag ends, before the
-        // shape-baked raster lands.
+        // Canvas shapes (#443) and placed signatures (#444): the live
+        // overlay draws the session model (plus any draft or selection)
+        // over the raster, so a committed edit is visible the instant its
+        // drag ends, before the baked raster lands.
         if self.crop.is_none()
             && let Some(layer) = self.draw_overlay(page_u32 as usize, dw, dh, pw)
+        {
+            card = card.child(layer);
+        }
+        if self.crop.is_none()
+            && let Some(layer) = self.signature_overlay(page_u32 as usize, dw, dh, pw)
         {
             card = card.child(layer);
         }
@@ -6024,6 +6109,11 @@ impl PdfView {
         enum SidebarRow<'a> {
             Annotation(&'a omni_core::pdf_markup::AnnotationInfo),
             Shape(usize, usize, &'a omni_core::pdf_markup::CanvasShape),
+            Signature(
+                usize,
+                usize,
+                &'a omni_core::pdf_signature::SignaturePlacement,
+            ),
         }
         let mut filtered: Vec<SidebarRow> = self
             .markup
@@ -6036,11 +6126,18 @@ impl PdfView {
                 for (index, shape) in entry.shapes.iter().enumerate() {
                     filtered.push(SidebarRow::Shape(page, index, shape));
                 }
+                for (index, signature) in entry.signatures.iter().enumerate() {
+                    filtered.push(SidebarRow::Signature(page, index, signature));
+                }
             }
         }
         if filtered.is_empty() {
             let empty = if self.markup.is_empty()
-                && self.session.pages().iter().all(|p| p.shapes.is_empty())
+                && self
+                    .session
+                    .pages()
+                    .iter()
+                    .all(|p| p.shapes.is_empty() && p.signatures.is_empty())
             {
                 "No highlights, notes or shapes yet. Select text and choose Highlight, add a sticky note, or pick a drawing tool."
             } else {
@@ -6055,6 +6152,59 @@ impl PdfView {
         }
         for row in filtered {
             let SidebarRow::Annotation(info) = row else {
+                if let SidebarRow::Signature(page, index, signature) = row {
+                    let page_u32 = page as u32;
+                    let page_label = self.page_labels.label_for(page);
+                    let mut signature_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div().flex().items_center().gap_1().child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Signature · {page_label}")),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pdf-signature-row-{page}-{index}"
+                                )))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.jump(page_u32, ScrollStrategy::Top);
+                                    this.reveal_hud(w, cx);
+                                    cx.notify();
+                                }))
+                                .child(format!(
+                                    "· at ({:.2}, {:.2})",
+                                    signature.rect.0, signature.rect.1
+                                )),
+                        );
+                    let delete_run = self.shell.workspace_run.clone();
+                    let delete = Command::Viewer(ViewerCommand::Pdf(PdfCommand::DeleteSignature(
+                        page_u32, index,
+                    )));
+                    signature_row = signature_row.child(
+                        Button::new(SharedString::from(format!(
+                            "pdf-signature-delete-{page}-{index}"
+                        )))
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .tooltip("Delete signature")
+                        .on_click(move |_, w, cx| {
+                            if let Some(run) = &delete_run {
+                                run(delete, w, cx);
+                            }
+                        }),
+                    );
+                    rows = rows.child(signature_row);
+                    continue;
+                }
                 let SidebarRow::Shape(page, index, shape) = row else {
                     unreachable!("sidebar row");
                 };
@@ -6715,6 +6865,8 @@ impl Focusable for PdfView {
 impl Render for PdfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let run_cb = self.shell.workspace_run.clone();
+        // #444: the signature capture panel renders above the page area.
+        let signature_panel = self.render_signature_panel(cx);
         // #350: the context-menu Copy entry appears only while a drag text
         // selection exists (dynamic-entry precedent from the Files menu).
         let has_selection = !self.info.protected
@@ -6873,7 +7025,8 @@ impl Render for PdfView {
             .when(
                 self.permission_dialog.is_none() && self.crop.is_none(),
                 |el| el.child(self.render_hud_overlay(window, cx)),
-            );
+            )
+            .when_some(signature_panel, |el, panel| el.child(panel));
 
         div()
             .id("pdf-viewer-menu")
@@ -9118,6 +9271,18 @@ mod tests {
             .map(Pdfium::new)
     }
 
+    /// The number of text objects on page 0 of the saved file.
+    fn page0_text_objects(pdfium: &Pdfium, path: &Path) -> usize {
+        let Ok(doc) = pdfium.load_pdf_from_file(path, None) else {
+            panic!("saved PDF must reopen for inspection");
+        };
+        let page = doc.pages().get(0).expect("page 0");
+        page.objects()
+            .iter()
+            .filter(|o| o.as_text_object().is_some())
+            .count()
+    }
+
     /// The stroke colors of every path object on page 0, in order.
     fn page0_path_strokes(pdfium: &Pdfium, path: &Path) -> Vec<(u8, u8, u8)> {
         let Ok(doc) = pdfium.load_pdf_from_file(path, None) else {
@@ -9195,7 +9360,13 @@ mod tests {
                 docs,
                 history,
                 4430,
-                PageMutation::Shapes { page, tail, shapes },
+                PageMutation::Shapes {
+                    page,
+                    tail,
+                    shapes,
+                    signatures: Vec::new(),
+                    contents: Vec::new(),
+                },
             )
             .expect("the shape mutation succeeds");
         }
@@ -9286,6 +9457,292 @@ mod tests {
             "shapes survive flattening as content"
         );
         fs::remove_dir_all(dir).ok();
+    }
+
+    /// Ink and typed signatures bake as one page object each (#444):
+    /// replace the tail cleanly, survive undo snapshots, and ride the
+    /// flattened copy exactly like the shapes.
+    #[::core::prelude::v1::test]
+    fn worker_signatures_bake_as_one_object_each_and_round_trip_undo_flatten() {
+        use omni_core::pdf_signature::{SignatureContent, SignatureFont, SignaturePlacement};
+        let Some(engine) = shapes_test_engine() else {
+            return;
+        };
+        let pdfium = std::mem::ManuallyDrop::new(engine);
+        let dir = std::env::temp_dir().join(format!("omni-pdf-sigw-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("sig.pdf");
+        fs::write(
+            &source,
+            build_searchable_test_pdf(&["alpha beta", "second page"]),
+        )
+        .unwrap();
+        let mut docs = HashMap::new();
+        let mut history = HashMap::new();
+        open_document_in_worker(&pdfium, &mut docs, 4440, &source, None);
+        let saved = dir.join("sig-live.pdf");
+        let save_to = |docs: &HashMap<u64, PdfDocument<'_>>| {
+            let doc = docs.get(&4440).expect("document open");
+            let bytes = doc
+                .save_to_bytes()
+                .map_err(|_| "Cannot write the PDF".to_owned())
+                .expect("serialize");
+            fs::write(&saved, bytes).unwrap();
+        };
+        save_to(&docs);
+        let baseline_paths = page0_path_strokes(&pdfium, &saved).len();
+        let baseline_text = page0_text_objects(&pdfium, &saved);
+
+        let ink = SignaturePlacement {
+            signature_id: "ink-1".into(),
+            rect: (0.1, 0.5, 0.3, 0.2),
+        };
+        let typed = SignaturePlacement {
+            signature_id: "typed-1".into(),
+            rect: (0.1, 0.1, 0.4, 0.1),
+        };
+        let contents = vec![
+            SignatureContent::Ink {
+                strokes: vec![vec![(0.0, 0.5), (0.5, 0.0), (1.0, 1.0)]],
+                aspect: 1.5,
+            },
+            SignatureContent::Typed {
+                text: "Gerson".into(),
+                font: SignatureFont::TimesItalic,
+            },
+        ];
+        mutate_document_in_worker(
+            &pdfium,
+            &mut docs,
+            &mut history,
+            4440,
+            PageMutation::Shapes {
+                page: 0,
+                tail: 0,
+                shapes: Vec::new(),
+                signatures: vec![ink.clone(), typed.clone()],
+                contents: contents.clone(),
+            },
+        )
+        .expect("the signature mutation succeeds");
+        save_to(&docs);
+        assert_eq!(
+            page0_path_strokes(&pdfium, &saved).len(),
+            baseline_paths + 1,
+            "one path object for the ink signature"
+        );
+        assert_eq!(
+            page0_text_objects(&pdfium, &saved),
+            baseline_text + 1,
+            "one text object for the typed signature"
+        );
+
+        // Replacing the tail drops both and redraws only the ink one: the
+        // object counts return to baseline plus one, exactly.
+        mutate_document_in_worker(
+            &pdfium,
+            &mut docs,
+            &mut history,
+            4440,
+            PageMutation::Shapes {
+                page: 0,
+                tail: 2,
+                shapes: Vec::new(),
+                signatures: vec![ink.clone()],
+                contents: contents[..1].to_vec(),
+            },
+        )
+        .expect("the tail replacement succeeds");
+        save_to(&docs);
+        assert_eq!(
+            page0_path_strokes(&pdfium, &saved).len(),
+            baseline_paths + 1,
+            "the ink one redraws"
+        );
+        assert_eq!(page0_text_objects(&pdfium, &saved), baseline_text);
+
+        // Undo restores the whole-document snapshot with both signatures.
+        mutate_document_in_worker(&pdfium, &mut docs, &mut history, 4440, PageMutation::Undo)
+            .expect("undo succeeds");
+        save_to(&docs);
+        assert_eq!(
+            page0_text_objects(&pdfium, &saved),
+            baseline_text + 1,
+            "undo restores the typed signature"
+        );
+
+        // A flattened copy keeps the signatures: they are page content.
+        let doc = docs.get(&4440).expect("document open");
+        let flat_bytes = markup::flatten_in_worker(&pdfium, doc).expect("flatten succeeds");
+        let flat = dir.join("sig-flattened.pdf");
+        fs::write(&flat, flat_bytes).unwrap();
+        assert_eq!(
+            page0_path_strokes(&pdfium, &flat).len(),
+            baseline_paths + 1,
+            "the ink signature is baked content"
+        );
+        assert_eq!(
+            page0_text_objects(&pdfium, &flat),
+            baseline_text + 1,
+            "the typed signature is baked content"
+        );
+
+        docs.remove(&4440);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// The capture flow (#444): draw in the box, save into the encrypted
+    /// store (nothing plaintext on disk), place on the page as an undoable
+    /// session object, and delete from both the library and the page.
+    #[gpui::test]
+    fn signature_capture_save_places_undoably_and_stays_encrypted(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        use omni_core::pdf_signature::SignatureFont;
+        use omni_core::signature_store::{SignatureKeyProvider, SignatureStore};
+        struct TestKey([u8; 32]);
+        impl SignatureKeyProvider for TestKey {
+            fn master_key(&self) -> Result<[u8; 32], String> {
+                Ok(self.0)
+            }
+        }
+        let store_dir =
+            std::env::temp_dir().join(format!("omni-pdf-sig-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&store_dir);
+        fs::create_dir_all(&store_dir).unwrap();
+        crate::files::set_test_signatures_dir(store_dir.clone());
+        crate::pdf::signatures::TEST_KEY_PROVIDER.with(|slot| {
+            *slot.borrow_mut() = Some(std::sync::Arc::new(TestKey([0x5a; 32])));
+        });
+
+        let (_path, window, _dispatched) = edit_test_view(cx, "sig");
+        window.update(cx, |this, w, cx| {
+            let left = (this.column_width(1.) - 612.) / 2.;
+            let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
+            let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
+            let press = |x: f64, y: f64| MouseDownEvent {
+                position: pos(x, y),
+                button: MouseButton::Left,
+                ..Default::default()
+            };
+            let move_to = |x: f64, y: f64| MouseMoveEvent {
+                position: pos(x, y),
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            };
+
+            // The command opens the panel and the (synthetic-key) library.
+            this.apply_pdf_command(PdfCommand::CaptureSignature, w, cx);
+            assert!(this.signature_capture.is_some());
+            assert!(!this.is_dirty(), "opening the panel is not an edit");
+
+            // The capture box is not laid out in the windowed test, so the
+            // test pins its bounds where the panel would paint.
+            this.signature_box_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds {
+                origin: pos(120., 120.),
+                size: gpui::size(px(340.), px(170.)),
+            }));
+
+            // A squiggle: two strokes inside the box.
+            this.on_mouse_down(&press(150., 150.), w, cx);
+            this.on_mouse_move(&move_to(200., 170.), w, cx);
+            this.on_mouse_move(&move_to(250., 150.), w, cx);
+            this.on_mouse_up(
+                &MouseUpEvent {
+                    position: pos(250., 150.),
+                    button: MouseButton::Left,
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+            this.on_mouse_down(&press(160., 180.), w, cx);
+            this.on_mouse_move(&move_to(240., 190.), w, cx);
+            this.on_mouse_up(
+                &MouseUpEvent {
+                    position: pos(240., 190.),
+                    button: MouseButton::Left,
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+            assert!(
+                this.signature_capture.as_ref().unwrap().capture.has_ink(),
+                "the drawn strokes are live in the panel"
+            );
+
+            // Save & Place: the library gains one encrypted entry and the
+            // page one undoable placement. The fake worker never replies,
+            // so the in-flight flag is cleared by hand.
+            this.apply_pdf_command(PdfCommand::DeleteShape(0, 0), w, cx);
+            this.page_mutation = false;
+            this.commit_signature_capture(w, cx);
+            assert!(this.signature_capture.is_none(), "success closes the panel");
+            assert_eq!(this.saved_signatures.len(), 1);
+            assert_eq!(this.session.pages()[0].signatures.len(), 1);
+            assert!(this.is_dirty() && this.can_undo());
+            this.page_mutation = false;
+
+            // The container is encrypted: the signature's name never
+            // appears in the bytes.
+            let container = std::fs::read(store_dir.join("signatures.omnisig")).unwrap();
+            let raw = String::from_utf8_lossy(&container).into_owned();
+            assert!(!raw.contains("Signature"), "the container leaks plaintext");
+            assert_eq!(&container[..7], b"OMNISIG");
+
+            // The library reads back through a fresh store with the same
+            // key: an encrypted round trip, not just a memory list.
+            let store = SignatureStore::new(&store_dir, std::sync::Arc::new(TestKey([0x5a; 32])));
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert!(matches!(
+                &loaded[0].content,
+                omni_core::pdf_signature::SignatureContent::Ink { strokes, .. }
+                    if strokes.len() == 2
+            ));
+
+            // A second placement from the library lands on the page.
+            this.apply_pdf_command(PdfCommand::PlaceSavedSignature(0), w, cx);
+            this.page_mutation = false;
+            assert_eq!(this.session.pages()[0].signatures.len(), 2);
+
+            // Undo peels both placements back off; redo restores them
+            // (the fake worker's reply path is bypassed by hand).
+            this.apply_pdf_command(PdfCommand::Undo, w, cx);
+            this.page_mutation = false;
+            assert_eq!(this.session.pages()[0].signatures.len(), 1);
+            this.apply_pdf_command(PdfCommand::Undo, w, cx);
+            this.page_mutation = false;
+            assert!(this.session.pages()[0].signatures.is_empty());
+            this.apply_pdf_command(PdfCommand::Redo, w, cx);
+            this.page_mutation = false;
+            assert_eq!(this.session.pages()[0].signatures.len(), 1);
+
+            // Deleting the library entry keeps the placed copy savable:
+            // the content is cached by id.
+            this.apply_pdf_command(PdfCommand::DeleteSavedSignature(0), w, cx);
+            assert!(this.saved_signatures.is_empty());
+            assert_eq!(
+                store.load().unwrap().len(),
+                0,
+                "the deletion persists in the encrypted store"
+            );
+            assert_eq!(this.session.pages()[0].signatures.len(), 1);
+            assert!(
+                this.signature_contents
+                    .contains_key(&this.session.pages()[0].signatures[0].signature_id)
+            );
+
+            // Deleting the placed signature through the shared command.
+            this.apply_pdf_command(PdfCommand::DeleteSignature(0, 0), w, cx);
+            this.page_mutation = false;
+            assert!(this.session.pages()[0].signatures.is_empty());
+
+            crate::files::clear_test_signatures_dir();
+            crate::pdf::signatures::TEST_KEY_PROVIDER.with(|slot| *slot.borrow_mut() = None);
+        });
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = SignatureFont::default();
     }
 
     #[::core::prelude::v1::test]

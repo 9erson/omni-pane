@@ -34,6 +34,14 @@ Click a shape to select it and drag to move it; drag its handles to resize (line
 
 Shapes are baked into the page as vector content when you save (⌘S), export a copy, or save a flattened copy, so they print and open everywhere. Reopening a saved file shows them as page content; further reshaping happens only on shapes drawn in the current session.
 
+## Signatures
+
+Choose **Capture Signature** from the palette to open the signature panel. Draw your signature with the pointer in the box (single dots are kept — press Clear to start over), or switch to the **Type** tab, type your name, and cycle through the built-in slanted fonts (Times Italic, Helvetica Oblique, Courier Oblique). Give the signature a name (or leave the default) and choose **Save & Place**.
+
+Saved signatures persist locally in one encrypted container under `Library/Application Support/Omni Pane/signatures/` — AES-256 with every write authenticated (encrypt-then-MAC), the master key held in the macOS Keychain (this device only, never synced). No plain-text signature data is ever written to disk, nothing leaves the machine, and a flipped byte or a foreign key fails honestly instead of decrypting garbage. The panel doubles as the manager: it lists saved signatures with **Place** (centered on the page being viewed) and **Delete** (permanent removal from the encrypted store; the key can stay for future captures).
+
+A placed signature behaves like any other markup object: click to select, drag to move, drag a corner handle to resize, delete from the Highlights & Notes sidebar under the `Shapes` filter. Every place, move, resize and delete is one undo step in the shared history. Ink signatures bake into the page as a black vector stroke; typed signatures bake as a text object sized to the placement — both survive ⌘S and **Save Flattened Copy** as page content, and already-placed signatures keep saving even after their library entry is deleted.
+
 ## Edit Permissions
 
 Choose **Edit Permissions…** from the PDF context menu, palette, or Inspector. Set an open password to require it on every reopen. Set a separate owner password to restrict printing, copying text and graphics, adding annotations, inserting or deleting pages, or filling forms. Allowing annotations also permits form filling. Readers enforce these restrictions, so use an open password for confidentiality. An owner password alone lets anyone read the document.

@@ -23,9 +23,15 @@
 
 use super::*;
 use omni_core::pdf_markup::{CanvasShape, SHAPE_STROKE_POINTS, ShapePath, shape_paths_in_points};
+use omni_core::pdf_signature::{
+    SignatureContent, SignaturePlacement, signature_strokes_in_points, typed_rect_in_points,
+};
 
-/// Replace a page's baked shape region with `shapes`: drop the previous
-/// `tail` objects, then draw each shape as one path object. Runs on the
+/// Replace a page's baked markup region (#443/#444) with `shapes` and
+/// `signatures`: drop the previous `tail` objects, then draw each shape as
+/// one path object and each signature as one page object — a stroked path
+/// for ink, a text object for typed — so the tail always holds exactly
+/// `shapes.len() + signatures.len()` objects in that order. Runs on the
 /// staged copy `mutate_document_in_worker` prepares, so a failure never
 /// leaves a half-drawn tail behind.
 pub(super) fn apply_shape_mutation(
@@ -33,6 +39,8 @@ pub(super) fn apply_shape_mutation(
     page_index: u32,
     tail: usize,
     shapes: &[CanvasShape],
+    signatures: &[SignaturePlacement],
+    contents: &[SignatureContent],
 ) -> Result<(), String> {
     let idx = u16::try_from(page_index).map_err(|_| "Page index out of bounds".to_owned())?;
     // The page box and rotation come off the live page first; the values
@@ -45,10 +53,10 @@ pub(super) fn apply_shape_mutation(
         let quarters = rotation_quarters(page.rotation().map_err(|_| "Invalid page rotation")?);
         (quarters, markup::visible_box(&page)?)
     };
-    // The stroked path objects (line shafts, arrow heads, ink) build
-    // against the document's bindings, so they are pre-built before the
-    // page is borrowed mutably; pdfium-render exposes no polyline
-    // constructor on the page objects collection.
+    // The stroked path objects (line shafts, arrow heads, ink, signature
+    // ink) build against the document's bindings, so they are pre-built
+    // before the page is borrowed mutably; pdfium-render exposes no
+    // polyline constructor on the page objects collection.
     let mut strokes = Vec::new();
     for shape in shapes {
         let paths =
@@ -61,6 +69,81 @@ pub(super) fn apply_shape_mutation(
             }
         }
     }
+    // Signature ink pre-builds the same way; typed signatures become text
+    // objects sized to the placement rect (created, measured, then scaled
+    // into it with one matrix). All pre-build against the document before
+    // the page borrow below.
+    let mut signature_objects: Vec<PdfPageObject<'_>> = Vec::new();
+    for (placement, content) in signatures.iter().zip(contents.iter()) {
+        let rect = omni_core::pdf_markup::markup_bounds_in_points(
+            (
+                placement.rect.0 as f32,
+                placement.rect.1 as f32,
+                placement.rect.2 as f32,
+                placement.rect.3 as f32,
+            ),
+            visible,
+            quarters,
+        )
+        .ok_or("Cannot read the page boxes")?;
+        match content {
+            SignatureContent::Ink { .. } => {
+                let subpaths = signature_strokes_in_points(content, rect)
+                    .ok_or("Cannot draw the signature")?;
+                // Ink strokes are black, like a pen signature, at the
+                // shape stroke width.
+                let stroke = PdfColor::new(0, 0, 0, 255);
+                let width = PdfPoints::new(SHAPE_STROKE_POINTS as f32);
+                let object = stroke_path_object(doc, &subpaths, stroke, width)?;
+                signature_objects.push(PdfPageObject::Path(object));
+            }
+            SignatureContent::Typed { .. } => {
+                let (font_name, text, rect) =
+                    typed_rect_in_points(content, rect).ok_or("Cannot draw the signature")?;
+                let _ = font_name;
+                let (l, b, r, t) = rect;
+                let height = (t - b).max(1.);
+                // Load the slanted built-in font, then create the text
+                // object at the rect's size and scale it to fit exactly.
+                let token = {
+                    let fonts = doc.fonts_mut();
+                    fonts.new_built_in(signature_builtin_font(content))
+                };
+                let mut text_object =
+                    PdfPageTextObject::new(doc, text, token, PdfPoints::new(height as f32))
+                        .map_err(|_| "Cannot draw the signature".to_owned())?;
+                // Measure the fresh object's bounds and build one matrix
+                // mapping them exactly onto the placement rect.
+                let quad = text_object
+                    .bounds()
+                    .map_err(|_| "Cannot measure the signature".to_owned())?;
+                let (bl_x, bl_y, tr_x, tr_y) = (
+                    f64::from(quad.left().value),
+                    f64::from(quad.bottom().value),
+                    f64::from(quad.right().value),
+                    f64::from(quad.top().value),
+                );
+                let (tw, th) = ((tr_x - bl_x).max(1e-3), (tr_y - bl_y).max(1e-3));
+                let (rw, rh) = (r - l, height);
+                let matrix = PdfMatrix::new(
+                    (rw / tw) as f32,
+                    0.,
+                    0.,
+                    (rh / th) as f32,
+                    (l - (rw / tw) * bl_x) as f32,
+                    (b - (rh / th) * bl_y) as f32,
+                );
+                text_object
+                    .apply_matrix(matrix)
+                    .map_err(|_| "Cannot place the signature".to_owned())?;
+                text_object
+                    .set_fill_color(PdfColor::new(0, 0, 0, 255))
+                    .map_err(|_| "Cannot color the signature".to_owned())?;
+                signature_objects.push(PdfPageObject::Text(text_object));
+            }
+        }
+    }
+    let mut signature_objects = signature_objects.into_iter();
     let mut strokes = strokes.into_iter();
     // One page handle for the whole mutation: with `Manual` regeneration
     // every step lands in the same object list, and the explicit
@@ -124,11 +207,37 @@ pub(super) fn apply_shape_mutation(
             }
         }
     }
+    // 2b. Draw the signatures after the shapes, one object per placement,
+    //     keeping the tail invariant for the next write.
+    for _ in signatures {
+        let object = signature_objects
+            .next()
+            .ok_or("Cannot draw the signature")?;
+        page.objects_mut()
+            .add_object(object)
+            .map_err(|_| "Cannot draw the signature".to_owned())?;
+    }
     // 3. Commit: with `Manual` strategy nothing regenerated along the
     //    way, and the save path serializes only regenerated content.
     page.regenerate_content()
         .map_err(|_| "Cannot regenerate the page content".to_owned())?;
     Ok(())
+}
+
+/// The PDFium built-in font behind a typed signature's model font.
+fn signature_builtin_font(content: &SignatureContent) -> PdfFontBuiltin {
+    match content {
+        SignatureContent::Typed { font, .. } => match font {
+            omni_core::pdf_signature::SignatureFont::TimesItalic => PdfFontBuiltin::TimesItalic,
+            omni_core::pdf_signature::SignatureFont::HelveticaOblique => {
+                PdfFontBuiltin::HelveticaOblique
+            }
+            omni_core::pdf_signature::SignatureFont::CourierOblique => {
+                PdfFontBuiltin::CourierOblique
+            }
+        },
+        SignatureContent::Ink { .. } => PdfFontBuiltin::TimesItalic,
+    }
 }
 
 /// Build one stroked polyline path object from sub-paths, skipping

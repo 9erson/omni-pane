@@ -5527,13 +5527,17 @@ dependencies = [
 name = "omni-core"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
  "anyhow",
  "base64 0.22.1",
+ "cbc 0.1.2",
  "chrono",
  "crc32fast",
  "encoding_rs",
  "flate2",
  "getrandom 0.4.4",
+ "hkdf",
+ "hmac",
  "image",
  "infer",
  "jsonschema",
@@ -5553,6 +5557,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sevenz-rust2",
+ "sha2 0.10.9",
  "similar",
  "tar",
  "tempfile",

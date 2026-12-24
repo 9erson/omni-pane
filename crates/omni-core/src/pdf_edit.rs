@@ -12,6 +12,7 @@
 //! crop requests travel with the entry through reorders and history.
 
 use crate::pdf_markup::{CanvasShape, MarkupColor, MarkupKind};
+use crate::pdf_signature::SignaturePlacement;
 use std::path::PathBuf;
 
 /// Finite, non-empty rectangle in unrotated PDF points (left, bottom, right, top).
@@ -114,6 +115,15 @@ pub const MAX_MARKUP_TEXT_CHARS: usize = 2_000;
 /// drawing session cannot bloat either the session or the saved PDF.
 pub const MAX_SHAPES_PER_PAGE: usize = 256;
 
+/// The most placed signatures one page may carry (#444), mirroring the
+/// shape cap's honesty about session and saved-PDF bloat.
+pub const MAX_SIGNATURES_PER_PAGE: usize = crate::pdf_signature::MAX_SIGNATURES_PER_PAGE;
+
+/// The honest explanation carried by signature commands on a
+/// permission-restricted document (#444), shared with the page blockers.
+pub const SIGNATURE_BLOCKER: &str =
+    "Locked PDF · signature placement is disabled for permission-restricted documents";
+
 /// The honest explanation carried by every destructive page command on a
 /// permission-restricted document (#438 acceptance 5).
 pub const PROTECTED_EDIT_BLOCKER: &str =
@@ -179,6 +189,11 @@ pub struct PdfPageEntry {
     /// them into page content through the staged-write pipeline, so the
     /// shapes ride page moves and die with page deletion automatically.
     pub shapes: Vec<CanvasShape>,
+    /// Placed signatures on this page (#444), in placement order. Like
+    /// shapes, the pure session model is the edit-side source of truth and
+    /// the worker bakes them into page content, so they ride page moves
+    /// and die with page deletion automatically.
+    pub signatures: Vec<SignaturePlacement>,
 }
 
 /// What an applied operation did, so the rail can follow the pages it
@@ -260,6 +275,23 @@ pub enum PdfEditOp {
     },
     /// Delete the shape at `index` within `page` (#443).
     DeleteShape { page: usize, index: usize },
+    /// Place a saved signature (#444) at the end of `page`'s signature
+    /// list. The placement references the encrypted library by id; the
+    /// signature's content travels with the worker request, so already
+    /// placed signatures survive library deletions.
+    AddSignature {
+        page: usize,
+        placement: SignaturePlacement,
+    },
+    /// Replace the signature at `index` within `page` (#444) — a move or
+    /// a resize travels as the placement's new value.
+    EditSignature {
+        page: usize,
+        index: usize,
+        placement: SignaturePlacement,
+    },
+    /// Delete the signature at `index` within `page` (#444).
+    DeleteSignature { page: usize, index: usize },
 }
 
 /// One undo/redo snapshot of the whole logical document: the page list
@@ -310,6 +342,7 @@ impl PdfEditSession {
                     rotation: Rotation::default(),
                     crop: None,
                     shapes: Vec::new(),
+                    signatures: Vec::new(),
                 })
                 .collect(),
         )
@@ -433,6 +466,7 @@ impl PdfEditSession {
                         rotation: Rotation::default(),
                         crop: None,
                         shapes: Vec::new(),
+                        signatures: Vec::new(),
                     },
                 );
                 PdfEditOutcome {
@@ -458,6 +492,7 @@ impl PdfEditSession {
                         rotation: Rotation::default(),
                         crop: None,
                         shapes: Vec::new(),
+                        signatures: Vec::new(),
                     })
                     .collect::<Vec<_>>();
                 self.state.pages.splice(*at..*at, entries);
@@ -562,6 +597,57 @@ impl PdfEditSession {
                     affected_at: None,
                 }
             }
+            // Signature edits (#444) mutate the page entry's signature
+            // list and share the markup epoch, the dirty flag and the
+            // history with everything else — shapes' story, one more cast.
+            PdfEditOp::AddSignature { page, placement } => {
+                self.signature_list_mut(*page)?;
+                let list = &mut self.state.pages[*page].signatures;
+                validate_signature(list.len(), placement)?;
+                list.push(placement.clone());
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::EditSignature {
+                page,
+                index,
+                placement,
+            } => {
+                self.signature_list_mut(*page)?;
+                let list = &mut self.state.pages[*page].signatures;
+                if *index >= list.len() {
+                    return Err(format!("Signature {} is out of range", index + 1));
+                }
+                if list[*index] == *placement {
+                    return Ok(PdfEditOutcome {
+                        changed: false,
+                        affected_at: None,
+                    });
+                }
+                validate_signature(list.len() - 1, placement)?;
+                list[*index] = placement.clone();
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::DeleteSignature { page, index } => {
+                self.signature_list_mut(*page)?;
+                let list = &mut self.state.pages[*page].signatures;
+                if *index >= list.len() {
+                    return Err(format!("Signature {} is out of range", index + 1));
+                }
+                list.remove(*index);
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
         };
         if !outcome.changed {
             return Ok(outcome);
@@ -637,6 +723,11 @@ impl PdfEditSession {
     fn shape_list_mut(&mut self, page: usize) -> Result<(), String> {
         self.markup_page_bounds(page)
     }
+
+    /// Bounds-check a signature op's page (#444); same story as shapes.
+    fn signature_list_mut(&mut self, page: usize) -> Result<(), String> {
+        self.markup_page_bounds(page)
+    }
 }
 
 /// Shared shape validation (#443): the per-page cap and drawable
@@ -647,6 +738,20 @@ fn validate_shape(shapes_len: usize, shape: &CanvasShape) -> Result<(), String> 
     }
     if !shape.is_valid() {
         return Err("The shape is too small or off the page".to_owned());
+    }
+    Ok(())
+}
+
+/// Shared signature-placement validation (#444): the per-page cap and a
+/// real on-page box, refused honestly before the session changes.
+fn validate_signature(signatures_len: usize, placement: &SignaturePlacement) -> Result<(), String> {
+    if signatures_len >= MAX_SIGNATURES_PER_PAGE {
+        return Err("This page has too many signatures".to_owned());
+    }
+    if crate::pdf_signature::SignaturePlacement::new(placement.signature_id.clone(), placement.rect)
+        .is_none()
+    {
+        return Err("The signature box is too small or off the page".to_owned());
     }
     Ok(())
 }
@@ -1626,4 +1731,158 @@ fn shapes_per_page_are_capped() {
         Err("This page has too many shapes".to_owned())
     );
     assert_eq!(s.pages()[0].shapes.len(), MAX_SHAPES_PER_PAGE);
+}
+
+// --- Signature placement ops (#444): signatures share the same history ---
+
+#[cfg(test)]
+fn test_placement() -> crate::pdf_signature::SignaturePlacement {
+    crate::pdf_signature::SignaturePlacement {
+        signature_id: "abc123".to_owned(),
+        rect: (0.1, 0.2, 0.3, 0.3),
+    }
+}
+
+#[test]
+fn signature_add_move_and_delete_dirty_undo_and_redo() {
+    let mut s = PdfEditSession::original(2);
+    assert!(
+        s.apply(&PdfEditOp::AddSignature {
+            page: 0,
+            placement: test_placement(),
+        })
+        .unwrap()
+        .changed
+    );
+    assert_eq!(s.pages()[0].signatures, vec![test_placement()]);
+    assert!(s.is_dirty());
+    assert!(s.can_undo());
+
+    // Moving (or resizing) the signature through EditSignature replaces
+    // its rect.
+    let moved = s.pages()[0].signatures[0].moved(0.1, 0.0);
+    assert!(
+        s.apply(&PdfEditOp::EditSignature {
+            page: 0,
+            index: 0,
+            placement: moved.clone(),
+        })
+        .unwrap()
+        .changed
+    );
+    assert_eq!(s.pages()[0].signatures[0], moved);
+    // An EditSignature that reproduces the current placement is a no-op.
+    let outcome = s.apply(&PdfEditOp::EditSignature {
+        page: 0,
+        index: 0,
+        placement: moved.clone(),
+    });
+    assert!(!outcome.unwrap().changed);
+
+    // Deleting removes it; the page list never moved.
+    assert!(
+        s.apply(&PdfEditOp::DeleteSignature { page: 0, index: 0 })
+            .unwrap()
+            .changed
+    );
+    assert!(s.pages()[0].signatures.is_empty());
+    assert_eq!(s.page_count(), 2);
+
+    // Three stacked edits: three undos return to the clean baseline.
+    for _ in 0..3 {
+        assert!(s.undo());
+    }
+    assert!(!s.is_dirty() && !s.can_undo());
+    assert!(s.pages()[0].signatures.is_empty());
+    // And three redos restore the full sequence.
+    for _ in 0..3 {
+        assert!(s.redo());
+    }
+    assert!(s.pages()[0].signatures.is_empty(), "deleted last");
+}
+
+#[test]
+fn signatures_ride_page_edits_and_die_with_their_page() {
+    let mut s = PdfEditSession::original(3);
+    s.apply(&PdfEditOp::AddSignature {
+        page: 1,
+        placement: test_placement(),
+    })
+    .unwrap();
+    s.apply(&PdfEditOp::MovePages {
+        indices: vec![1],
+        to: 0,
+    })
+    .unwrap();
+    assert_eq!(s.pages()[0].signatures, vec![test_placement()]);
+    assert!(s.pages()[1].signatures.is_empty());
+
+    s.apply(&PdfEditOp::DeletePages { indices: vec![0] })
+        .unwrap();
+    assert!(s.pages().iter().all(|p| p.signatures.is_empty()));
+    assert!(s.undo());
+    assert_eq!(s.pages()[0].signatures, vec![test_placement()]);
+}
+
+#[test]
+fn signature_ops_refuse_out_of_range_and_degenerate_placements() {
+    let mut s = PdfEditSession::original(2);
+    assert_eq!(
+        s.apply(&PdfEditOp::AddSignature {
+            page: 2,
+            placement: test_placement()
+        }),
+        Err("Page 3 is out of range".to_owned())
+    );
+    assert_eq!(
+        s.apply(&PdfEditOp::EditSignature {
+            page: 0,
+            index: 0,
+            placement: test_placement()
+        }),
+        Err("Signature 1 is out of range".to_owned())
+    );
+    assert_eq!(
+        s.apply(&PdfEditOp::DeleteSignature { page: 0, index: 3 }),
+        Err("Signature 4 is out of range".to_owned())
+    );
+    // A non-finite or sub-minimum rect is refused before it enters the
+    // session.
+    let degenerate = crate::pdf_signature::SignaturePlacement {
+        rect: (0.5, 0.5, 0.001, 0.3),
+        ..test_placement()
+    };
+    assert!(
+        s.apply(&PdfEditOp::AddSignature {
+            page: 0,
+            placement: degenerate
+        })
+        .is_err()
+    );
+    assert!(!s.is_dirty(), "refused ops leave no trace");
+    assert!(!s.can_undo());
+}
+
+#[test]
+fn signatures_per_page_are_capped() {
+    let mut s = PdfEditSession::original(1);
+    for i in 0..crate::pdf_signature::MAX_SIGNATURES_PER_PAGE {
+        let placement = crate::pdf_signature::SignaturePlacement {
+            rect: (0.01 * i as f64, 0.0, 0.02, 0.02),
+            ..test_placement()
+        };
+        s.apply(&PdfEditOp::AddSignature { page: 0, placement })
+            .unwrap();
+    }
+    assert_eq!(
+        s.apply(&PdfEditOp::AddSignature {
+            page: 0,
+            placement: test_placement()
+        }),
+        Err("This page has too many signatures".to_owned())
+    );
+    assert_eq!(
+        s.pages()[0].signatures.len(),
+        crate::pdf_signature::MAX_SIGNATURES_PER_PAGE
+    );
 }
