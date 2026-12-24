@@ -647,6 +647,17 @@ pub(crate) const SETTINGS_HIDDEN_FILES_ROW_ID: &str = "settings-hidden-files";
 /// the tests the same way.
 pub(crate) const SETTINGS_PDF_AUTHOR_ROW_ID: &str = "settings-pdf-author";
 
+/// The Settings Contacts-AutoFill row's element id (#446), shared with the
+/// tests the same way.
+pub(crate) const SETTINGS_PDF_AUTOFILL_ROW_ID: &str = "settings-pdf-autofill";
+
+pub(crate) fn pdf_autofill_row_label(enabled: bool) -> String {
+    format!(
+        "PDF form AutoFill from local Contacts: {}",
+        if enabled { "On" } else { "Off" }
+    )
+}
+
 pub(crate) fn hidden_files_row_label(show_hidden_files: bool) -> String {
     format!(
         "Show hidden files: {}",
@@ -833,6 +844,20 @@ pub(crate) fn render_overlay_settings(
                             .min_w_0()
                             .child(Input::new(pdf_author).small()),
                     ),
+            )
+        })
+        // Opt-in local Contacts AutoFill (#446): off by default; turning it
+        // on still asks for per-session consent before Contacts is read.
+        .when("autofill contacts".contains(&query), |el| {
+            el.child(
+                div()
+                    .id(SETTINGS_PDF_AUTOFILL_ROW_ID)
+                    .child(pdf_autofill_row_label(settings.pdf_contacts_autofill))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.pdf_contacts_autofill = !settings.pdf_contacts_autofill;
+                        this.update_preferences(settings, cx);
+                    })),
             )
         })
         .when("font size".contains(&query), |el| {

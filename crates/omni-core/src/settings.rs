@@ -50,6 +50,12 @@ pub struct Settings {
     /// The default annotation author (#442), applied to newly created PDF
     /// highlights and sticky notes. Empty means unattributed.
     pub pdf_author: String,
+    /// Opt-in local Contacts AutoFill (#446): when on, filling a PDF form
+    /// text field may offer suggestions read from the local Contacts
+    /// store — still gated by a per-session consent dialog and macOS's
+    /// own Contacts permission. Strictly local; never networked, never
+    /// logged. Defaults off.
+    pub pdf_contacts_autofill: bool,
     /// The colour behind images and PDF pages (#462).
     pub canvas_background: crate::presentation::CanvasBackground,
     /// What 100% zoom means (#462).
@@ -96,6 +102,7 @@ impl Default for Settings {
             show_hidden_files: false,
             model3d: ModelDefaults::default(),
             pdf_author: String::new(),
+            pdf_contacts_autofill: false,
             canvas_background: Default::default(),
             actual_size: Default::default(),
             shortcuts: BTreeMap::new(),

@@ -1,6 +1,6 @@
 # Reading and exporting PDFs
 
-Open the PDF context menu or the command palette to toggle thumbnails, bookmarks, reading layouts, or the current page’s annotations and forms. Bookmarks navigate to pages in the same document. The annotations panel lists comments and form field names for inspection. Use Open in Preview for editing or filling a form.
+Open the PDF context menu or the command palette to toggle thumbnails, bookmarks, reading layouts, or the current page’s annotations and forms. Bookmarks navigate to pages in the same document. The annotations panel lists comments and form field names for inspection. Form fields are filled directly on the canvas (see **Fill PDF forms** below).
 
 Four reading layouts (#437) switch live from the palette, shortcuts (⌥⌘1–4), or the context menu: **Continuous Scroll** stacks every page in one track, **Single Page** turns one page at a time (wheel and trackpad scrolling page through the document instead of scrolling between pages), **Two Pages** pairs consecutive pages starting with pages 1 and 2, and **Contact Sheet** shows a four-across overview grid. Click either page of a spread to make it current. Page jumps, search results, selection, and the single-page PNG command still address individual pages.
 
@@ -17,6 +17,20 @@ PDF-compatible **Adobe Illustrator** files (`.ai` with an embedded PDF stream) o
 The Inspector also shows dimensions, rotation, text coverage, fonts, and annotation and form counts for the current page as it loads. It also shows the PDF version, access state, producer, creator, and document dates when available. The viewer examines the first 2,048 bookmarks and lists up to 256 annotations and 16 fonts per page.
 
 For a locked PDF, enter the password in the masked field. An explicit unlock reads up to 128 MiB and lasts only until the document reloads or closes. Protected documents remain view only for ordinary page edits, copying, exports, and OCR. Changing their security settings requires the current owner password, even when the PDF opens without a prompt.
+
+## Fill PDF forms
+
+AcroForm widgets — text fields, checkboxes, radio groups, dropdowns and list boxes — are editable directly on the page. Click a widget to use it: text fields open an inline editor anchored to the widget, checkboxes and radio buttons toggle on click, and dropdowns open their option menu. Every write goes through the shared PDF edit session, so form entries count toward the dirty tab, share the ⌘Z / ⌘⇧Z history with every other edit, and save with ⌘S into the file. Reopening a saved filled PDF reads every value back.
+
+**Tab** and **Shift-Tab** cycle through the fields in tab order (page order, then reading order; the PDF's explicit `/Tabs` metadata is not available) and skip read-only fields. A focused field keeps the editing keys: **Space** or Enter toggles a checkbox, chooses a radio button or opens a dropdown, the arrow keys step a dropdown's selection, and Backspace and the clipboard shortcuts do not reach the document. In an open text field those keys edit the text; Enter commits, Tab commits and moves on, and Esc cancels. Clicking elsewhere or saving also commits. Text the built-in form font cannot show (anything outside the Latin WinAnsi set) is refused and stays in the open field.
+
+Read-only fields are outlined but refuse writes honestly. Permission-restricted documents and read-only sources (Illustrator files, localized bundles) disable form filling entirely.
+
+**Detect Form Fields** (palette) serves flat PDFs with no AcroForm widgets: it scans every page for ruled blanks (wide, thin horizontal lines) and places editable text overlays on them, one undoable batch per page. Click an overlay, or Tab between them, to type. Overlay text becomes page content when saved, after which it is no longer editable as a field. **Delete Detected Form Field** removes the overlay being edited. A page with placed overlays must be saved before it can be cropped. Detection is a heuristic and will not find every kind of flat layout.
+
+**Contacts AutoFill** is local and opt-in. Turn on *PDF form AutoFill from local Contacts* in Settings (default off). The first time you then open a text field named like a name, email, phone, address, city, state, ZIP or organization, Omni Pane asks before reading anything; macOS shows its own permission dialog too. Only your own card (the one Contacts marks as yours) is read. Suggestions appear under the field and fill it only when clicked. Nothing leaves the Mac, is logged or is saved apart from the values you accept.
+
+**Save Flattened Copy** bakes every filled value into page content in a sibling copy with no editable widgets.
 
 ## Redact PDF
 

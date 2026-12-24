@@ -352,6 +352,16 @@ pub(super) fn command_callback(
     tab: Id,
 ) -> Arc<dyn Fn(Command, &mut Window, &mut App)> {
     Arc::new(move |cmd, w, cx| {
+        // A viewer promotes its own preview tab from inside its update, so
+        // the workspace (which reads the viewer back) must run after it.
+        // Promotion also never moves focus to that tab.
+        if matches!(cmd, Command::PromoteTab(_)) {
+            let weak = weak.clone();
+            w.defer(cx, move |w, cx| {
+                let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
+            });
+            return;
+        }
         let _ = weak.update(cx, |this, cx| {
             this.activate(tab, w, cx);
             this.run(cmd, w, cx);
@@ -705,6 +715,15 @@ impl TabView {
     pub(super) fn as_large(&self) -> Option<&Entity<LargeFile>> {
         match self {
             Self::Large(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    /// The PDF view, for #446 windowed tests.
+    #[cfg(test)]
+    pub(super) fn as_pdf(&self) -> Option<&Entity<PdfView>> {
+        match self {
+            Self::Pdf(view) => Some(view),
             _ => None,
         }
     }

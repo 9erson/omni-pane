@@ -636,6 +636,29 @@ pub(crate) enum PdfCommand {
     DeleteSavedSignature(usize),
     /// Delete the placed signature at `(page, index)` (#444).
     DeleteSignature(u32, usize),
+    // --- Interactive form filling (#446) ---
+    /// Move the form-layer focus to the next field in document tab order
+    /// (Tab). Wraps; the first Tab focuses the first field.
+    NextFormField,
+    /// Move the form-layer focus to the previous field (Shift-Tab).
+    PreviousFormField,
+    /// Space / Enter on the focused form field: toggle a checkbox or
+    /// radio, or open a choice menu. A no-op without a focused field.
+    ToggleFocusedFormField,
+    /// Commit the open form-field editor (Enter inside the input).
+    CommitFormField,
+    /// Cancel the open form-field or overlay editor without writing
+    /// (Escape inside the input).
+    CancelFormField,
+    /// Arrow keys on a focused dropdown or list step its selection.
+    StepFormChoice(i32),
+    /// An editing key a focused form field keeps from the document.
+    IgnoreFormKey,
+    /// Detect Form Fields: scan the flat PDF for ruled blanks and place
+    /// editable text overlays over them (#446).
+    DetectFormFields,
+    /// Delete the flat-form overlay currently being edited (#446).
+    DeleteFormOverlay,
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.

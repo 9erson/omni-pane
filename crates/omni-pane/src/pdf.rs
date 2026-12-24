@@ -1,6 +1,10 @@
+mod autofill;
 mod crop;
 mod draw;
 mod export;
+#[cfg(test)]
+mod form_window_tests;
+mod forms;
 mod inspect;
 mod loupe;
 mod markup;
@@ -462,6 +466,22 @@ enum WorkerReq {
         source: PathBuf,
         reply: oneshot::Sender<Result<PathBuf, String>>,
     },
+    /// Extract every AcroForm widget (#446) for the form layer; the
+    /// generation guard matches `ExtractAnnotations`.
+    ExtractFormFields {
+        doc_id: u64,
+        expected_gen: u64,
+        active_gen: Arc<AtomicU64>,
+        reply: oneshot::Sender<Option<Vec<omni_core::pdf_forms::FormField>>>,
+    },
+    /// Detect probable blank form slots (#446) on every page — the
+    /// flat-form overlay plan the viewer places into the session.
+    DetectFormBlanks {
+        doc_id: u64,
+        reply: oneshot::Sender<
+            Result<Vec<(u32, Vec<omni_core::pdf_forms::FormFieldOverlay>)>, String>,
+        >,
+    },
 }
 
 /// One page's pending redaction marks (#445), addressed by the page's
@@ -509,9 +529,10 @@ enum PageMutation {
     Annotate(markup::AnnotationEdit),
     /// Replace the baked markup tail on one page (#443/#444): remove the
     /// previous `tail` objects, scrub any redaction regions (#445), and
-    /// draw the page's shapes, signatures and redaction boxes in their
-    /// place — one path object per shape, one page object per signature,
-    /// one opaque box per mark — staged like `Annotate`.
+    /// draw the page's shapes, signatures, redaction boxes and flat-form
+    /// overlay texts (#446) in their place — one path object per shape,
+    /// one page object per signature, one opaque box per mark, one text
+    /// object per overlay — staged like `Annotate`.
     Shapes {
         page: u32,
         tail: usize,
@@ -519,6 +540,13 @@ enum PageMutation {
         signatures: Vec<omni_core::pdf_signature::SignaturePlacement>,
         contents: Vec<omni_core::pdf_signature::SignatureContent>,
         redactions: Vec<omni_core::pdf_redact::RedactionMark>,
+        overlays: Vec<omni_core::pdf_forms::FormFieldOverlay>,
+    },
+    /// Write one AcroForm field value (#446), staged like `Annotate` so a
+    /// failed write never changes the open document.
+    SetFormField {
+        key: String,
+        value: omni_core::pdf_forms::FormFieldValue,
     },
     Undo,
     Redo,
@@ -954,6 +982,39 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                     });
                 let _ = reply.send(result);
             }
+            WorkerReq::ExtractFormFields {
+                doc_id,
+                expected_gen,
+                active_gen,
+                reply,
+            } => {
+                if active_gen.load(Ordering::Relaxed) != expected_gen {
+                    let _ = reply.send(None);
+                    continue;
+                }
+                let result = docs.get(&doc_id).map(forms::extract_fields_in_worker);
+                if active_gen.load(Ordering::Relaxed) == expected_gen {
+                    let _ = reply.send(result);
+                }
+            }
+            WorkerReq::DetectFormBlanks { doc_id, reply } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .and_then(|doc| {
+                        let count = usize::from(doc.pages().len()).min(512);
+                        let mut out = Vec::new();
+                        for page in 0..count {
+                            let overlays =
+                                forms::detect_blank_overlays_in_worker(doc, page as u32)?;
+                            if !overlays.is_empty() {
+                                out.push((page as u32, overlays));
+                            }
+                        }
+                        Ok(out)
+                    });
+                let _ = reply.send(result);
+            }
         }
     }
 }
@@ -1009,6 +1070,18 @@ fn mutate_document_in_worker<'a>(
     let before = doc
         .save_to_bytes()
         .map_err(|_| "Cannot snapshot the document for undo".to_owned())?;
+    // Form values are written on the serialized bytes (#446); the reload is
+    // the staging, so a failed write never touches the open document.
+    if let PageMutation::SetFormField { key, value } = &mutation {
+        let updated = omni_core::pdf_form_write::write_field(&before, key, value)?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot apply the form value".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
     // Stage a batch crop on an independent copy. A malformed or disjoint
     // page must never leave earlier pages cropped after a failed edit.
     // Markup annotations (#442) stage the same way: the annotation list is
@@ -1176,9 +1249,13 @@ fn apply_page_mutation(
             signatures,
             contents,
             redactions,
+            overlays,
         } => shapes::apply_shape_mutation(
-            doc, *page, *tail, shapes, signatures, contents, redactions,
+            doc, *page, *tail, shapes, signatures, contents, redactions, overlays,
         ),
+        PageMutation::SetFormField { .. } => {
+            unreachable!("form writes are handled before this point")
+        }
         PageMutation::Undo | PageMutation::Redo => {
             unreachable!("undo/redo are handled before this point")
         }
@@ -2168,6 +2245,46 @@ pub struct PdfView {
     selected_signature: Option<(u32, usize)>,
     /// A live move or resize drag over the selected signature (#444).
     signature_drag: Option<signatures::SignatureDrag>,
+    /// Every AcroForm widget in the document (#446), extracted by the
+    /// worker for the form layer; refreshed after open, after each
+    /// mutation and on undo/redo.
+    form_fields: Vec<omni_core::pdf_forms::FormField>,
+    /// Counts extraction requests and local writes, so only an answer
+    /// newer than both lands.
+    form_extraction: u64,
+    /// Form writes waiting for the worker.
+    form_queue: std::collections::VecDeque<omni_core::pdf_edit::PdfEditOp>,
+    /// A queued form write is on the worker.
+    form_writing: bool,
+    /// The open editor holds text the document does not.
+    form_draft: bool,
+    /// The overlay last edited, which the palette's delete still reaches
+    /// after opening blurred its editor.
+    form_last_overlay: Option<(u32, usize)>,
+    /// Lets a save commit the open editor without a window in hand.
+    window_handle: gpui::AnyWindowHandle,
+    /// The form-layer focus state (#446): the tab order plus the focused
+    /// field, driven by Tab / Shift-Tab and canvas presses.
+    form_focus: omni_core::pdf_forms::FormFieldFocus,
+    /// The AcroForm field whose inline text editor is open (index into
+    /// `form_fields`).
+    form_editing: Option<usize>,
+    /// The flat-form overlay whose inline text editor is open:
+    /// `(page, index in that page's overlay list)`.
+    form_overlay_editing: Option<(u32, usize)>,
+    /// The choice field whose option menu is open (index into
+    /// `form_fields`).
+    form_choice: Option<usize>,
+    /// The form layer's shared inline text editor, hosted inside the
+    /// page card while `form_editing` or `form_overlay_editing` is set.
+    form_input: Entity<InputState>,
+    /// The per-session AutoFill consent (#446): granted, declined, or not
+    /// yet asked. The Settings toggle gates whether it is ever asked.
+    autofill_consent: bool,
+    autofill_consent_asked: bool,
+    /// The mapped contact suggestions; in-memory only, never persisted
+    /// and never logged.
+    autofill_suggestions: Vec<omni_core::pdf_forms::AutofillSuggestion>,
     /// The owning tab's id, for the automatic preview-tab promotion on the
     /// first edit (#438).
     tab_id: Id,
@@ -2226,6 +2343,26 @@ impl PdfView {
                 this.cancel_note_edit(cx);
             }
         })
+        .detach();
+
+        // The form layer's shared inline text editor (#446): Enter
+        // commits the value through the shared edit session, blur cancels.
+        let form_input = cx.new(|cx| InputState::new(window, cx).placeholder("Fill this field…"));
+        cx.subscribe_in(
+            &form_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => this.form_draft_changed(window, cx),
+                // Leaving the field keeps what was typed.
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    let entered = matches!(event, InputEvent::PressEnter { .. });
+                    if this.commit_form_editor(window, cx) && entered {
+                        window.focus(&this.shell.focus);
+                    }
+                }
+                _ => {}
+            },
+        )
         .detach();
 
         let password_input = Self::new_password_input(window, cx);
@@ -2347,6 +2484,21 @@ impl PdfView {
             signature_capture_drawing: false,
             selected_signature: None,
             signature_drag: None,
+            form_fields: Vec::new(),
+            form_extraction: 0,
+            form_queue: Default::default(),
+            form_writing: false,
+            form_draft: false,
+            form_last_overlay: None,
+            window_handle: window.window_handle(),
+            form_focus: omni_core::pdf_forms::FormFieldFocus::default(),
+            form_editing: None,
+            form_overlay_editing: None,
+            form_choice: None,
+            form_input,
+            autofill_consent: false,
+            autofill_consent_asked: false,
+            autofill_suggestions: Vec::new(),
             tab_id,
         };
         cx.on_release(|this, cx| {
@@ -2935,7 +3087,7 @@ impl PdfView {
     /// The unsaved-edit flag the tab strip, the close prompts and the
     /// window-close sweep all read through [`TabView::is_dirty`].
     pub fn is_dirty(&self) -> bool {
-        self.session.is_dirty() || self.keywords_dirty()
+        self.session.is_dirty() || self.keywords_dirty() || self.form_draft
     }
 
     /// Whether page history exists to undo (the global ⌘Z mapping gates on
@@ -3062,6 +3214,7 @@ impl PdfView {
                         if matches!(op, omni_core::pdf_edit::PdfEditOp::CropPages { .. }) {
                             this.rail = Some(Rail::Thumbnails);
                         }
+                        this.abandon_form_writes(window, cx);
                         this.edit_status = Some(reason);
                         cx.notify();
                     }
@@ -3153,7 +3306,18 @@ impl PdfView {
         self.markup.clear();
         self.note_editing = None;
         self.refresh_markup(window, cx);
+        // The form layer re-extracts too (#446); focus and an open editor
+        // follow their field, and queued writes go next.
+        if structural {
+            self.form_editing = None;
+            self.form_overlay_editing = None;
+            self.form_choice = None;
+            self.form_draft = false;
+            self.form_last_overlay = None;
+        }
+        self.refresh_form_fields(window, cx);
         self.edit_status = None;
+        self.drain_form_queue(window, cx);
         cx.notify();
     }
 
@@ -3368,6 +3532,11 @@ impl PdfView {
     /// nothing is destroyed silently — and the panel's buttons drive the
     /// redacted save paths.
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        // #446: an open or queued form field reaches the document first.
+        if self.form_busy() {
+            let save = self.after_form_writes(cx, |this, _, cx| this.save_edits(cx));
+            return cx.spawn(async move |_, _| save.await?.await);
+        }
         if self.keywords_dirty() {
             return self.save_with_keywords(cx);
         }
@@ -4008,6 +4177,15 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // #446: copies taken mid-edit include the open field.
+        use crate::viewer_commands::PdfCommand as Cmd;
+        if self.form_busy() && matches!(cmd, Cmd::SaveCopy | Cmd::SaveFlattenedCopy) {
+            self.after_form_writes(cx, move |this, window, cx| {
+                this.apply_pdf_command(cmd, window, cx)
+            })
+            .detach();
+            return;
+        }
         use crate::viewer_commands::PdfCommand;
         // The loupe owns Escape while it is up (#462); the find bar's own
         // CloseFind binding answers only once the lens is down.
@@ -4127,6 +4305,22 @@ impl PdfView {
             PdfCommand::DeleteSignature(page, index) => {
                 self.delete_placed_signature(page, index, window, cx)
             }
+            // Form filling (#446): tab order, focused activation, inline
+            // editor commits, flat-form detection.
+            PdfCommand::NextFormField => self.form_tab(1, window, cx),
+            PdfCommand::PreviousFormField => self.form_tab(-1, window, cx),
+            PdfCommand::ToggleFocusedFormField => self.activate_focused_form_field(window, cx),
+            PdfCommand::CommitFormField => {
+                if self.commit_form_editor(window, cx) {
+                    window.focus(&self.shell.focus);
+                }
+            }
+            PdfCommand::CancelFormField => self.cancel_form(window, cx),
+            PdfCommand::StepFormChoice(step) => self.step_form_choice(step as isize, window, cx),
+            // Keys a focused form field keeps from the document.
+            PdfCommand::IgnoreFormKey => {}
+            PdfCommand::DetectFormFields => self.detect_form_fields(window, cx),
+            PdfCommand::DeleteFormOverlay => self.delete_form_overlay(window, cx),
             PdfCommand::ZoomIn
             | PdfCommand::ZoomOut
             | PdfCommand::ZoomBy(_)
@@ -4986,7 +5180,21 @@ impl PdfView {
                         this.draw_draft = None;
                         this.selected_shape = None;
                         this.shape_drag = None;
+                        // Fresh form layer (#446): the old widgets are gone.
+                        this.form_fields.clear();
+                        this.form_editing = None;
+                        this.form_overlay_editing = None;
+                        this.form_choice = None;
+                        this.form_queue.clear();
+                        this.form_writing = false;
+                        this.form_draft = false;
+                        this.form_last_overlay = None;
+                        this.form_focus.clear();
+                        this.autofill_consent = false;
+                        this.autofill_consent_asked = false;
+                        this.autofill_suggestions.clear();
                         this.refresh_markup(window, cx);
+                        this.refresh_form_fields(window, cx);
                         if need_scroll {
                             this.jump(clamped_page, ScrollStrategy::Top);
                         }
@@ -5525,7 +5733,12 @@ impl PdfView {
         self.selection_drag = None;
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if event.button != MouseButton::Left {
             return;
         }
@@ -5548,6 +5761,9 @@ impl PdfView {
             // selection (#444).
         } else if self.shape_press(event.position) {
             // A shape hit owns the press: selection, not text selection.
+        } else if self.form_press(event.position, window, cx) {
+            // A form field or flat-form overlay owns the press (#446):
+            // editing, not text selection.
         } else {
             self.selection_press(event.position, event.modifiers.shift);
         }
@@ -5859,6 +6075,13 @@ impl PdfView {
         // the baked raster lands.
         if self.crop.is_none()
             && let Some(layer) = self.redact_overlay(page_u32 as usize, dw, dh)
+        {
+            card = card.child(layer);
+        }
+        // The form layer (#446): widget highlights, the focused ring, the
+        // inline editor, the choice menu and the flat-form overlays.
+        if self.crop.is_none()
+            && let Some(layer) = self.form_layer(page_u32, dw, dh, cx)
         {
             card = card.child(layer);
         }
@@ -7398,7 +7621,16 @@ impl Render for PdfView {
 
         let surface = self
             .shell
-            .surface("pdf-viewer-surface", crate::command_registry::KEY_CTX_PDF)
+            .surface(
+                "pdf-viewer-surface",
+                // #446: a focused (not being typed in) form field owns the
+                // editing keys.
+                if self.form_focus.cursor.is_some() && !self.form_editor_open() {
+                    crate::command_registry::KEY_CTX_PDF_FORM_SURFACE
+                } else {
+                    crate::command_registry::KEY_CTX_PDF
+                },
+            )
             .flex()
             .flex_col()
             .relative()
@@ -9955,6 +10187,7 @@ mod tests {
                     signatures: Vec::new(),
                     contents: Vec::new(),
                     redactions: Vec::new(),
+                    overlays: Vec::new(),
                 },
             )
             .expect("the shape mutation succeeds");
@@ -10112,6 +10345,7 @@ mod tests {
                 signatures: vec![ink.clone(), typed.clone()],
                 contents: contents.clone(),
                 redactions: Vec::new(),
+                overlays: Vec::new(),
             },
         )
         .expect("the signature mutation succeeds");
@@ -10141,6 +10375,7 @@ mod tests {
                 signatures: vec![ink.clone()],
                 contents: contents[..1].to_vec(),
                 redactions: Vec::new(),
+                overlays: Vec::new(),
             },
         )
         .expect("the tail replacement succeeds");
@@ -10365,6 +10600,7 @@ mod tests {
                 signatures: Vec::new(),
                 contents: Vec::new(),
                 redactions,
+                overlays: Vec::new(),
             }
         };
         let edits = || {
@@ -11435,5 +11671,418 @@ mod tests {
             "the copy carries the rotated edit"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    // --- Interactive form filling tests (#446) ---
+
+    #[gpui::test]
+    fn form_tab_focus_moves_through_tab_order_in_a_window(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("omni-pdf-formui-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("formui.pdf");
+        fs::write(&pdf_path, tests::form_tests::build_form_test_pdf()).unwrap();
+        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> = Arc::new(|_, _, _| {});
+        cx.update(|cx| gpui_component::init(cx));
+        let window = cx.add_window(|window, cx| {
+            PdfView::new(
+                pdf_path.clone(),
+                ZoomState::default(),
+                0,
+                omni_core::Id::default(),
+                Arc::new(|_, _, _| {}),
+                on_command,
+                window,
+                cx,
+            )
+        });
+
+        use crate::viewer_commands::PdfCommand;
+        window
+            .update(cx, |this, window, cx| {
+                // A deterministic field list: one text field, one
+                // checkbox on the same page (no worker round trips).
+                this.probed = true;
+                this.form_fields = vec![
+                    omni_core::pdf_forms::FormField {
+                        key: "Name#0".into(),
+                        name: "Name".into(),
+                        kind: omni_core::pdf_forms::FormFieldKind::Text,
+                        page: 0,
+                        rect: (0.1, 0.1, 0.3, 0.02),
+                        value: None,
+                        is_checked: false,
+                        options: Vec::new(),
+                        read_only: false,
+                    },
+                    omni_core::pdf_forms::FormField {
+                        key: "Agree#0".into(),
+                        name: "Agree".into(),
+                        kind: omni_core::pdf_forms::FormFieldKind::CheckBox,
+                        page: 0,
+                        rect: (0.6, 0.1, 0.02, 0.02),
+                        value: None,
+                        is_checked: false,
+                        options: Vec::new(),
+                        read_only: false,
+                    },
+                ];
+                this.form_focus =
+                    omni_core::pdf_forms::FormFieldFocus::beginning(&this.form_fields);
+
+                // First Tab: nothing focused, so the first field takes it
+                // and the text editor opens over it.
+                this.apply_pdf_command(PdfCommand::NextFormField, window, cx);
+                assert_eq!(this.form_focus.cursor, Some(0));
+                assert_eq!(this.form_editing, Some(0));
+
+                // Second Tab commits (a no-op write without a worker) and
+                // reaches the checkbox.
+                this.apply_pdf_command(PdfCommand::NextFormField, window, cx);
+                assert_eq!(this.form_focus.cursor, Some(1));
+                assert_eq!(this.form_editing, None, "the checkbox is not a text editor");
+
+                // Shift-Tab walks back; wrapping off the front end.
+                this.apply_pdf_command(PdfCommand::PreviousFormField, window, cx);
+                assert_eq!(this.form_focus.cursor, Some(0));
+                this.apply_pdf_command(PdfCommand::PreviousFormField, window, cx);
+                assert_eq!(this.form_focus.cursor, Some(1), "Shift-Tab wraps");
+
+                // Escape cancels any open editor and clears the choice
+                // menu without touching focus.
+                this.form_choice = Some(1);
+                this.apply_pdf_command(PdfCommand::CancelFormField, window, cx);
+                assert_eq!(this.form_choice, None);
+                assert_eq!(this.form_focus.cursor, Some(1));
+            })
+            .unwrap();
+    }
+
+    // --- Interactive form filling tests (#446) ---
+
+    mod form_tests {
+
+        pub(super) use super::super::form_window_tests::build_form_test_pdf;
+        use super::*;
+
+        fn extract_form_fields(
+            worker: &PdfWorker,
+            doc_id: u64,
+        ) -> Vec<omni_core::pdf_forms::FormField> {
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::ExtractFormFields {
+                    doc_id,
+                    expected_gen: 1,
+                    active_gen: Arc::new(AtomicU64::new(1)),
+                    reply: tx,
+                })
+                .unwrap();
+            smol::block_on(rx)
+                .unwrap()
+                .expect("form extraction completes")
+        }
+
+        fn set_field(
+            worker: &PdfWorker,
+            doc_id: u64,
+            key: &str,
+            value: omni_core::pdf_forms::FormFieldValue,
+        ) -> LayoutSnapshot {
+            mutate(
+                worker,
+                doc_id,
+                PageMutation::SetFormField {
+                    key: key.to_owned(),
+                    value,
+                },
+            )
+        }
+
+        /// Dark pixels inside a normalized page rect of the worker raster.
+        fn ink_in(worker: &PdfWorker, doc_id: u64, rect: (f32, f32, f32, f32)) -> usize {
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::Raster {
+                    doc_id,
+                    page_index: 0,
+                    pixel_w: 612,
+                    pixel_h: 792,
+                    expected_gen: 1,
+                    active_gen: Arc::new(AtomicU64::new(1)),
+                    reply: tx,
+                })
+                .unwrap();
+            let bitmap = smol::block_on(rx).unwrap().expect("raster");
+            let (x, y, w, h) = rect;
+            let width = bitmap.width as usize;
+            let mut ink = 0;
+            // Inset two points so widget borders do not count.
+            for py in (y * 792.0) as usize + 2..((y + h) * 792.0) as usize - 2 {
+                for px in (x * 612.0) as usize + 2..((x + w) * 612.0) as usize - 2 {
+                    if bitmap.bgra[(py * width + px) * 4 + 1] < 128 {
+                        ink += 1;
+                    }
+                }
+            }
+            ink
+        }
+
+        #[::core::prelude::v1::test]
+        fn a_written_text_value_is_visible_on_the_page_raster() {
+            let Ok(worker) = ensure_engine() else {
+                return;
+            };
+            let dir = std::env::temp_dir().join(format!("omni-form-ink-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("form.pdf");
+            fs::write(&source, build_form_test_pdf()).unwrap();
+            open_for_edit(&worker, 4464, source);
+            let rect = extract_form_fields(&worker, 4464)[0].rect;
+            assert_eq!(ink_in(&worker, 4464, rect), 0, "the empty field is blank");
+            set_field(
+                &worker,
+                4464,
+                "FullName#0",
+                omni_core::pdf_forms::FormFieldValue::Text("Ada Lovelace".into()),
+            );
+            assert!(ink_in(&worker, 4464, rect) > 20, "the typed name renders");
+            worker.tx.send(WorkerReq::Close { doc_id: 4464 }).unwrap();
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[::core::prelude::v1::test]
+        fn worker_extracts_writes_saves_and_reopens_form_values() {
+            let Ok(worker) = ensure_engine() else {
+                // Engine dylib is fetched during packaging; skip if absent.
+                return;
+            };
+            let dir = std::env::temp_dir().join("omni-form-debug");
+            fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("form.pdf");
+            fs::write(&source, build_form_test_pdf()).unwrap();
+            let (stamp, _) = open_for_edit(&worker, 4460, source.clone());
+
+            let fields = extract_form_fields(&worker, 4460);
+            let by_key = |key: &str| {
+                fields
+                    .iter()
+                    .position(|f| f.key == key)
+                    .unwrap_or_else(|| panic!("field {key} missing in {fields:?}"))
+            };
+            let text = &fields[by_key("FullName#0")];
+            assert_eq!(text.kind, omni_core::pdf_forms::FormFieldKind::Text);
+            assert_eq!(text.page, 0);
+            assert!(!text.read_only);
+            // The widget rect normalized against the 612×792 page, top-left
+            // origin: x 72/612, y (792-620)/792, w 228/612, h 20/792.
+            assert!((text.rect.0 - 72.0 / 612.0).abs() < 1e-4);
+            assert!((text.rect.1 - (792.0 - 620.0) / 792.0).abs() < 1e-4);
+            assert!((text.rect.2 - 228.0 / 612.0).abs() < 1e-4);
+            assert!((text.rect.3 - 20.0 / 792.0).abs() < 1e-4);
+
+            let checkbox = &fields[by_key("Agree#0")];
+            assert_eq!(checkbox.kind, omni_core::pdf_forms::FormFieldKind::CheckBox);
+            assert!(!checkbox.is_checked);
+
+            let combo = &fields[by_key("Size#0")];
+            assert_eq!(combo.kind, omni_core::pdf_forms::FormFieldKind::ComboBox);
+            assert_eq!(combo.options, vec!["Small".to_owned(), "Large".to_owned()]);
+            assert_eq!(combo.value.as_deref(), Some("Small"));
+
+            // The radio group extracts one entry per kid, both unchecked.
+            let kid1 = &fields[by_key("Pick#0")];
+            let kid2 = &fields[by_key("Pick#1")];
+            assert_eq!(kid1.kind, omni_core::pdf_forms::FormFieldKind::RadioButton);
+            assert_eq!(kid2.kind, omni_core::pdf_forms::FormFieldKind::RadioButton);
+            assert!(!kid1.is_checked && !kid2.is_checked);
+
+            // Text write through the staged pipeline.
+            set_field(
+                &worker,
+                4460,
+                "FullName#0",
+                omni_core::pdf_forms::FormFieldValue::Text("Ada Lovelace".into()),
+            );
+            let fields = extract_form_fields(&worker, 4460);
+            assert_eq!(
+                fields[by_key("FullName#0")].value.as_deref(),
+                Some("Ada Lovelace"),
+                "the staged text write landed"
+            );
+
+            // Checkbox toggle.
+            set_field(
+                &worker,
+                4460,
+                "Agree#0",
+                omni_core::pdf_forms::FormFieldValue::Checked(true),
+            );
+            let fields = extract_form_fields(&worker, 4460);
+            assert!(fields[by_key("Agree#0")].is_checked, "the checkbox checks");
+
+            set_field(
+                &worker,
+                4460,
+                "Pick#1",
+                omni_core::pdf_forms::FormFieldValue::Checked(true),
+            );
+            set_field(
+                &worker,
+                4460,
+                "Size#0",
+                omni_core::pdf_forms::FormFieldValue::Selection(Some("Large".into())),
+            );
+            let fields = extract_form_fields(&worker, 4460);
+            assert!(fields[by_key("Pick#1")].is_checked && !fields[by_key("Pick#0")].is_checked);
+            assert_eq!(fields[by_key("Size#0")].value.as_deref(), Some("Large"));
+
+            // An unknown key refuses honestly without disturbing the document.
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::MutatePages {
+                    doc_id: 4460,
+                    mutation: PageMutation::SetFormField {
+                        key: "Missing#9".into(),
+                        value: omni_core::pdf_forms::FormFieldValue::Text("x".into()),
+                    },
+                    reply: tx,
+                })
+                .unwrap();
+            assert!(smol::block_on(rx).unwrap().is_err(), "unknown key refuses");
+
+            // ⌘S: the saved file reopens with every value intact.
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::SaveDocument {
+                    doc_id: 4460,
+                    path: source.clone(),
+                    expected: Some(stamp),
+                    redactions: Vec::new(),
+                    reply: tx,
+                })
+                .unwrap();
+            smol::block_on(rx).unwrap().expect("save succeeds");
+            open_for_edit(&worker, 4461, source.clone());
+            let fields = extract_form_fields(&worker, 4461);
+            assert_eq!(
+                fields[by_key("FullName#0")].value.as_deref(),
+                Some("Ada Lovelace"),
+                "the filled text survives save and reopen"
+            );
+            assert!(
+                fields[by_key("Agree#0")].is_checked,
+                "the checked state survives"
+            );
+            assert!(fields[by_key("Pick#1")].is_checked);
+            assert_eq!(fields[by_key("Size#0")].value.as_deref(), Some("Large"));
+
+            // Save Flattened Copy bakes every value into page content.
+            let rects: Vec<_> = ["FullName#0", "Agree#0", "Pick#1", "Size#0"]
+                .map(|key| fields[by_key(key)].rect)
+                .into();
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::SaveFlattenedCopy {
+                    doc_id: 4461,
+                    source: source.clone(),
+                    reply: tx,
+                })
+                .unwrap();
+            let flat = smol::block_on(rx).unwrap().expect("flatten publishes");
+            open_for_edit(&worker, 4465, flat);
+            assert!(
+                extract_form_fields(&worker, 4465).is_empty(),
+                "nothing editable"
+            );
+            for rect in rects {
+                assert!(ink_in(&worker, 4465, rect) > 0, "value baked at {rect:?}");
+            }
+            worker.tx.send(WorkerReq::Close { doc_id: 4465 }).unwrap();
+            worker.tx.send(WorkerReq::Close { doc_id: 4461 }).unwrap();
+            worker.tx.send(WorkerReq::Close { doc_id: 4460 }).unwrap();
+        }
+
+        #[::core::prelude::v1::test]
+        fn worker_detects_blanks_as_they_read_on_a_quarter_turned_page() {
+            let Ok(worker) = ensure_engine() else {
+                return;
+            };
+            // Upright on screen once /Rotate 90 applies: the rule runs up
+            // the unrotated page.
+            let mut doc = lopdf::Document::load_mem(&build_form_test_pdf()).unwrap();
+            let (_, page) = doc.get_pages().into_iter().next().unwrap();
+            let content = doc.add_object(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"300 100 m 300 500 l S".to_vec(),
+            ));
+            let dict = doc.get_object_mut(page).unwrap().as_dict_mut().unwrap();
+            dict.set("Rotate", 90);
+            dict.set("Contents", content);
+            let dir = std::env::temp_dir().join(format!("omni-flat-turn-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("turned.pdf");
+            doc.save(&source).unwrap();
+            open_for_edit(&worker, 4466, source);
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::DetectFormBlanks {
+                    doc_id: 4466,
+                    reply: tx,
+                })
+                .unwrap();
+            let plan = smol::block_on(rx).unwrap().expect("detection completes");
+            assert_eq!(plan.len(), 1, "{plan:?}");
+            let (x, _, w, _) = plan[0].1[0].rect;
+            assert!((x - 100.0 / 792.0).abs() < 0.01, "{x}");
+            assert!((w - 400.0 / 792.0).abs() < 0.01, "{w}");
+            worker.tx.send(WorkerReq::Close { doc_id: 4466 }).unwrap();
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[::core::prelude::v1::test]
+        fn worker_detects_ruled_blanks() {
+            let Ok(worker) = ensure_engine() else {
+                return;
+            };
+            let dir = std::env::temp_dir().join("omni-flat-debug");
+            fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("flat.pdf");
+            fs::write(&source, build_form_test_pdf()).unwrap();
+            open_for_edit(&worker, 4462, source.clone());
+
+            // Detection: the fixture's thin rule at y=498 becomes one overlay.
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::DetectFormBlanks {
+                    doc_id: 4462,
+                    reply: tx,
+                })
+                .unwrap();
+            let plan = smol::block_on(rx).unwrap().expect("detection completes");
+            assert_eq!(plan.len(), 1, "one page carries the rule");
+            let (page, overlays) = &plan[0];
+            assert_eq!(*page, 0);
+            assert_eq!(overlays.len(), 1, "the rule yields one blank");
+            let (x, y, w, h) = overlays[0].rect;
+            assert!((x - 72.0 / 612.0).abs() < 0.01);
+            assert!(
+                (w - 428.0 / 612.0).abs() < 0.01,
+                "rule width = 500-72 points"
+            );
+            assert!(
+                (0.0..0.7).contains(&y),
+                "the blank sits just above the rule: {y}"
+            );
+            assert!(h > 0.0 && h < 0.05);
+
+            worker.tx.send(WorkerReq::Close { doc_id: 4462 }).unwrap();
+        }
     }
 }

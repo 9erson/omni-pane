@@ -61,6 +61,15 @@ pub(crate) const KEY_CTX_EDITOR_REPLACE_INPUT: &str = "EditorReplace > Input";
 pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
 /// Inline HUD-pill edit inputs (zoom % / page jump) inside the PDF viewer.
 pub(crate) const KEY_CTX_PDF_EDIT_INPUT: &str = "PdfHudEdit";
+/// #446: the inline form-field editor hosted inside a page card. Its
+/// Tab / Enter / Escape rows outrank the plain `PdfViewer && !Input`
+/// bindings because the deeper context wins, mirroring the sheet's
+/// cell-edit contexts.
+pub(crate) const KEY_CTX_PDF_FORM_FOCUS: &str = "PdfViewer && PdfFormFocus";
+/// The viewer surface's context while a form field holds keyboard focus.
+pub(crate) const KEY_CTX_PDF_FORM_SURFACE: &str = "PdfViewer PdfFormFocus";
+pub(crate) const KEY_CTX_PDF_FORM_EDIT: &str = "PdfFormEdit";
+pub(crate) const KEY_CTX_PDF_FORM_EDIT_INPUT: &str = "PdfFormEdit > Input";
 pub(crate) const KEY_CTX_PDF_SEARCH_INPUT: &str = "PdfSearch > Input";
 pub(crate) const KEY_CTX_SHEET_NON_INPUT: &str = "SheetViewer && !Input";
 /// Wrapper context of the sheet find field (#530); its binding rows use
@@ -1355,6 +1364,28 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Save Flattened PDF Copy",
         pdf(PdfCommand::SaveFlattenedCopy),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    // Interactive form filling (#446): detection for flat PDFs, tab-order
+    // navigation for keyboard-first form entry.
+    spec(
+        "Detect Form Fields",
+        pdf(PdfCommand::DetectFormFields),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Next Form Field",
+        pdf(PdfCommand::NextFormField),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Previous Form Field",
+        pdf(PdfCommand::PreviousFormField),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Delete Detected Form Field",
+        pdf(PdfCommand::DeleteFormOverlay),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     // Canvas drawing tools (#443): each verb toggles its tool; drawing
@@ -2830,6 +2861,105 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         "escape",
         pdf(PdfCommand::CancelHudEdit),
         KEY_CTX_PDF_EDIT_INPUT,
+    ),
+    // #446 interactive form filling: Tab / Shift-Tab walk the fields in
+    // document tab order; Space toggles the focused checkbox while the
+    // canvas context (PdfFormFocus) holds it — both stay outside inputs,
+    // whose own rows below outrank them.
+    ("tab", pdf(PdfCommand::NextFormField), KEY_CTX_PDF_NON_INPUT),
+    (
+        "shift-tab",
+        pdf(PdfCommand::PreviousFormField),
+        KEY_CTX_PDF_NON_INPUT,
+    ),
+    (
+        "space",
+        pdf(PdfCommand::ToggleFocusedFormField),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "enter",
+        pdf(PdfCommand::ToggleFocusedFormField),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "escape",
+        pdf(PdfCommand::CancelFormField),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "up",
+        pdf(PdfCommand::StepFormChoice(-1)),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "down",
+        pdf(PdfCommand::StepFormChoice(1)),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "left",
+        pdf(PdfCommand::StepFormChoice(-1)),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "right",
+        pdf(PdfCommand::StepFormChoice(1)),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "backspace",
+        pdf(PdfCommand::IgnoreFormKey),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "delete",
+        pdf(PdfCommand::IgnoreFormKey),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "cmd-a",
+        pdf(PdfCommand::IgnoreFormKey),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "cmd-c",
+        pdf(PdfCommand::IgnoreFormKey),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "cmd-x",
+        pdf(PdfCommand::IgnoreFormKey),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    (
+        "cmd-v",
+        pdf(PdfCommand::IgnoreFormKey),
+        KEY_CTX_PDF_FORM_FOCUS,
+    ),
+    // The inline form-field editor keeps text-editing keys to itself:
+    // Enter commits, Tab / Shift-Tab commit and advance, Escape cancels.
+    // The deeper PdfFormEdit > Input context outranks every plain viewer
+    // row (mirroring SheetCellEdit > Input).
+    (
+        "enter",
+        pdf(PdfCommand::CommitFormField),
+        KEY_CTX_PDF_FORM_EDIT_INPUT,
+    ),
+    (
+        "tab",
+        pdf(PdfCommand::NextFormField),
+        KEY_CTX_PDF_FORM_EDIT_INPUT,
+    ),
+    (
+        "shift-tab",
+        pdf(PdfCommand::PreviousFormField),
+        KEY_CTX_PDF_FORM_EDIT_INPUT,
+    ),
+    (
+        "escape",
+        pdf(PdfCommand::CancelFormField),
+        KEY_CTX_PDF_FORM_EDIT_INPUT,
     ),
     // Sheet viewer (10)
     (

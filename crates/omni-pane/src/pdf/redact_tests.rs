@@ -44,6 +44,7 @@ fn redact(
             signatures: Vec::new(),
             contents: Vec::new(),
             redactions: marks.to_vec(),
+            overlays: Vec::new(),
         },
         reply: tx,
     };

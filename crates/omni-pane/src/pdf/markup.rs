@@ -296,9 +296,14 @@ pub(super) fn apply_annotation_edit(
 /// bars along (or through) each text quad; sticky notes are non-printing
 /// icons and simply disappear.
 pub(super) fn flatten_in_worker(pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Result<Vec<u8>, String> {
-    let bytes = doc
+    let mut bytes = doc
         .save_to_bytes()
         .map_err(|_| "Cannot snapshot the document".to_owned())?;
+    // Filled forms (#446) bake through each widget's appearance.
+    let has_form = doc.form().is_some();
+    if has_form {
+        bytes = omni_core::pdf_form_write::ensure_appearances(&bytes)?;
+    }
     let mut staged = pdfium
         .load_pdf_from_byte_vec(bytes, None)
         .map_err(|_| "Cannot prepare the flattened copy".to_owned())?;
@@ -402,6 +407,15 @@ pub(super) fn flatten_in_worker(pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Resul
             page.annotations_mut()
                 .delete_annotation(annotation)
                 .map_err(|_| "Cannot remove the baked annotation".to_owned())?;
+        }
+        if has_form
+            && page
+                .annotations()
+                .iter()
+                .any(|a| a.annotation_type() == PdfPageAnnotationType::Widget)
+        {
+            page.flatten()
+                .map_err(|_| "Cannot bake the form values into the page".to_owned())?;
         }
     }
     staged

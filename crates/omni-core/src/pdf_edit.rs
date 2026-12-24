@@ -201,6 +201,11 @@ pub struct PdfPageEntry {
     /// only scrubbed — permanently — by the confirmed save, and removing
     /// the mark before that save removes the box with it.
     pub redactions: Vec<RedactionMark>,
+    /// Flat-form overlay fields (#446), in placement order: editable text
+    /// boxes the Detect Form Fields mode placed over the page's detected
+    /// blanks. Session-owned like redactions; the worker bakes the text
+    /// into page content through the staged-write pipeline.
+    pub form_overlays: Vec<crate::pdf_forms::FormFieldOverlay>,
 }
 
 /// What an applied operation did, so the rail can follow the pages it
@@ -313,6 +318,31 @@ pub enum PdfEditOp {
     /// Refused after nothing has been marked; before the confirmed save a
     /// removed mark leaves nothing behind in the file.
     DeleteRedaction { page: usize, index: usize },
+    /// Set one AcroForm field's value (#446), addressed by the widget's
+    /// stable `key`. The value's content travels with the op; the worker
+    /// writes it into the live document through the staged pipeline, and
+    /// the session's value map keeps the edit-side truth for undo/redo.
+    SetFormField {
+        page: usize,
+        key: String,
+        value: crate::pdf_forms::FormFieldValue,
+    },
+    /// Place the Detect Form Fields overlays (#446) at the end of `page`'s
+    /// overlay list, one batch per detection run. The set undoes as one
+    /// step.
+    AddFormOverlays {
+        page: usize,
+        overlays: Vec<crate::pdf_forms::FormFieldOverlay>,
+    },
+    /// Replace the text of the flat-form overlay at `index` within `page`
+    /// (#446).
+    SetFormOverlayText {
+        page: usize,
+        index: usize,
+        text: String,
+    },
+    /// Delete the flat-form overlay at `index` within `page` (#446).
+    DeleteFormOverlay { page: usize, index: usize },
 }
 
 /// One undo/redo snapshot of the whole logical document: the page list
@@ -324,6 +354,12 @@ pub enum PdfEditOp {
 struct SessionState {
     pages: Vec<PdfPageEntry>,
     markup_epoch: u64,
+    /// The AcroForm values the session has set (#446), keyed by the
+    /// widget's stable key. The worker document holds the real values;
+    /// this map is the session's honest memory that they changed, so
+    /// form edits share the one dirty flag and one undo history.
+    form_values: std::collections::BTreeMap<String, crate::pdf_forms::FormFieldValue>,
+    form_epoch: u64,
 }
 
 /// The in-memory edit session: the logical page list, the saved baseline and
@@ -344,10 +380,14 @@ impl PdfEditSession {
             baseline: SessionState {
                 pages: entries.clone(),
                 markup_epoch: 0,
+                form_values: Default::default(),
+                form_epoch: 0,
             },
             state: SessionState {
                 pages: entries,
                 markup_epoch: 0,
+                form_values: Default::default(),
+                form_epoch: 0,
             },
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -365,9 +405,23 @@ impl PdfEditSession {
                     shapes: Vec::new(),
                     signatures: Vec::new(),
                     redactions: Vec::new(),
+                    form_overlays: Vec::new(),
                 })
                 .collect(),
         )
+    }
+
+    /// The session's AcroForm value map (#446).
+    pub fn form_values(
+        &self,
+    ) -> &std::collections::BTreeMap<String, crate::pdf_forms::FormFieldValue> {
+        &self.state.form_values
+    }
+
+    /// The form-value epoch: bumped on every form edit so viewers can
+    /// invalidate caches without diffing the map.
+    pub fn form_epoch(&self) -> u64 {
+        self.state.form_epoch
     }
 
     /// The logical page list, in document order.
@@ -406,6 +460,12 @@ impl PdfEditSession {
                     .any(|&i| !self.state.pages[i].redactions.is_empty())
                 {
                     return Err("Apply or remove the redactions before cropping".to_owned());
+                }
+                if indices
+                    .iter()
+                    .any(|&i| !self.state.pages[i].form_overlays.is_empty())
+                {
+                    return Err("Save the placed form fields before cropping".to_owned());
                 }
                 for &i in &indices {
                     self.state.pages[i].crop = Some(*bounds);
@@ -483,6 +543,9 @@ impl PdfEditSession {
                     for mark in &mut entry.redactions {
                         *mark = mark.rotated(*quarter_turns);
                     }
+                    for overlay in &mut entry.form_overlays {
+                        overlay.turn(*quarter_turns);
+                    }
                 }
                 PdfEditOutcome {
                     changed: true,
@@ -502,6 +565,7 @@ impl PdfEditSession {
                         shapes: Vec::new(),
                         signatures: Vec::new(),
                         redactions: Vec::new(),
+                        form_overlays: Vec::new(),
                     },
                 );
                 PdfEditOutcome {
@@ -529,6 +593,7 @@ impl PdfEditSession {
                         shapes: Vec::new(),
                         signatures: Vec::new(),
                         redactions: Vec::new(),
+                        form_overlays: Vec::new(),
                     })
                     .collect::<Vec<_>>();
                 self.state.pages.splice(*at..*at, entries);
@@ -725,6 +790,125 @@ impl PdfEditSession {
                 }
                 list.remove(*index);
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            // Form filling (#446) shares the markup epoch and history like
+            // every other non-structural edit: the value map is the
+            // session-side truth, the worker document holds the field
+            // values, and undo/redo restore both in lockstep.
+            PdfEditOp::SetFormField { page, key, value } => {
+                self.markup_page_bounds(*page)?;
+                if key.is_empty() {
+                    return Err("The form field has no identity".to_owned());
+                }
+                // A runaway paste cannot bloat the saved PDF either.
+                if let crate::pdf_forms::FormFieldValue::Text(text) = value
+                    && text.chars().count() > MAX_MARKUP_TEXT_CHARS
+                {
+                    return Err(format!(
+                        "Form field text is limited to {MAX_MARKUP_TEXT_CHARS} characters"
+                    ));
+                }
+                if self.state.form_values.get(key) == Some(value) {
+                    return Ok(PdfEditOutcome {
+                        changed: false,
+                        affected_at: None,
+                    });
+                }
+                // Radio kids are exclusive: forget the siblings' choices
+                // so picking one again is a real change.
+                if matches!(value, crate::pdf_forms::FormFieldValue::Checked(true))
+                    && let Some((name, _)) = key.rsplit_once('#')
+                {
+                    self.state
+                        .form_values
+                        .retain(|other, _| other.rsplit_once('#').is_none_or(|(n, _)| n != name));
+                }
+                self.state.form_values.insert(key.clone(), value.clone());
+                self.state.form_epoch = self.state.form_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::AddFormOverlays { page, overlays } => {
+                self.markup_page_bounds(*page)?;
+                for overlay in overlays {
+                    // The validation round trip refuses hand-built,
+                    // degenerate or off-page boxes.
+                    if crate::pdf_forms::FormFieldOverlay::new(overlay.rect)
+                        .map(|valid| valid.rect == overlay.rect && valid.text == overlay.text)
+                        != Some(true)
+                    {
+                        return Err(
+                            "The form field overlay is too small or off the page".to_owned()
+                        );
+                    }
+                }
+                let list = &mut self.state.pages[*page].form_overlays;
+                // Refuse before mutating: a rejected batch must leave the
+                // page's list exactly as it was.
+                let fresh = overlays
+                    .iter()
+                    .filter(|overlay| !list.contains(overlay))
+                    .count();
+                if list.len() + fresh > crate::pdf_forms::MAX_FORM_OVERLAYS_PER_PAGE {
+                    return Err("This page has too many form field overlays".to_owned());
+                }
+                for overlay in overlays {
+                    if !list.contains(overlay) {
+                        list.push(overlay.clone());
+                    }
+                }
+                let changed =
+                    self.state.pages[*page].form_overlays != snapshot.pages[*page].form_overlays;
+                if !changed {
+                    return Ok(PdfEditOutcome {
+                        changed: false,
+                        affected_at: None,
+                    });
+                }
+                self.state.form_epoch = self.state.form_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::SetFormOverlayText { page, index, text } => {
+                self.markup_page_bounds(*page)?;
+                let list = &mut self.state.pages[*page].form_overlays;
+                if *index >= list.len() {
+                    return Err(format!("Form field overlay {} is out of range", index + 1));
+                }
+                if text.chars().count() > MAX_MARKUP_TEXT_CHARS {
+                    return Err(format!(
+                        "Form field text is limited to {MAX_MARKUP_TEXT_CHARS} characters"
+                    ));
+                }
+                if list[*index].text == *text {
+                    return Ok(PdfEditOutcome {
+                        changed: false,
+                        affected_at: None,
+                    });
+                }
+                list[*index].text = text.clone();
+                self.state.form_epoch = self.state.form_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::DeleteFormOverlay { page, index } => {
+                self.markup_page_bounds(*page)?;
+                let list = &mut self.state.pages[*page].form_overlays;
+                if *index >= list.len() {
+                    return Err(format!("Form field overlay {} is out of range", index + 1));
+                }
+                list.remove(*index);
+                self.state.form_epoch = self.state.form_epoch.wrapping_add(1);
                 PdfEditOutcome {
                     changed: true,
                     affected_at: None,
@@ -2130,5 +2314,240 @@ fn redaction_marks_turn_with_their_page_and_block_cropping() {
             bounds: crop,
         })
         .is_err()
+    );
+}
+
+// --- Form filling ops (#446): field values and overlays share the history ---
+
+#[cfg(test)]
+use crate::pdf_forms::{FormFieldOverlay, FormFieldValue};
+
+#[test]
+fn set_form_field_dirties_undoes_and_detects_noops() {
+    let mut s = PdfEditSession::original(2);
+    let outcome = s
+        .apply(&PdfEditOp::SetFormField {
+            page: 0,
+            key: "Name#0".into(),
+            value: FormFieldValue::Text("Ada".into()),
+        })
+        .unwrap();
+    assert!(outcome.changed);
+    assert_eq!(
+        s.form_values().get("Name#0"),
+        Some(&FormFieldValue::Text("Ada".into()))
+    );
+    assert!(s.is_dirty() && s.can_undo());
+    assert_eq!(s.form_epoch(), 1);
+
+    // The identical write is a no-op: no history entry, no dirty churn.
+    let outcome = s
+        .apply(&PdfEditOp::SetFormField {
+            page: 0,
+            key: "Name#0".into(),
+            value: FormFieldValue::Text("Ada".into()),
+        })
+        .unwrap();
+    assert!(!outcome.changed);
+    assert_eq!(s.form_epoch(), 1);
+
+    // Undo restores the pristine map and the clean baseline.
+    assert!(s.undo());
+    assert!(s.form_values().get("Name#0").is_none());
+    assert!(!s.is_dirty() && !s.can_undo());
+    assert!(s.redo());
+    assert_eq!(
+        s.form_values().get("Name#0"),
+        Some(&FormFieldValue::Text("Ada".into()))
+    );
+    assert!(s.is_dirty());
+}
+
+#[test]
+fn set_form_field_refuses_bad_pages_keys_and_runaway_text() {
+    let mut s = PdfEditSession::original(1);
+    assert_eq!(
+        s.apply(&PdfEditOp::SetFormField {
+            page: 3,
+            key: "a".into(),
+            value: FormFieldValue::Text("x".into()),
+        }),
+        Err("Page 4 is out of range".to_owned())
+    );
+    assert_eq!(
+        s.apply(&PdfEditOp::SetFormField {
+            page: 0,
+            key: String::new(),
+            value: FormFieldValue::Text("x".into()),
+        }),
+        Err("The form field has no identity".to_owned())
+    );
+    let long: String = "a".repeat(MAX_MARKUP_TEXT_CHARS + 1);
+    assert!(
+        s.apply(&PdfEditOp::SetFormField {
+            page: 0,
+            key: "a".into(),
+            value: FormFieldValue::Text(long),
+        })
+        .is_err()
+    );
+    assert!(!s.is_dirty() && !s.can_undo(), "refused ops leave no trace");
+}
+
+#[test]
+fn form_overlays_add_edit_delete_and_ride_page_edits() {
+    let mut s = PdfEditSession::original(2);
+    let overlay = FormFieldOverlay::new((0.1, 0.2, 0.3, 0.02)).unwrap();
+    assert!(
+        s.apply(&PdfEditOp::AddFormOverlays {
+            page: 0,
+            overlays: vec![overlay.clone()],
+        })
+        .unwrap()
+        .changed
+    );
+    assert_eq!(s.pages()[0].form_overlays.len(), 1);
+    assert!(s.is_dirty() && s.can_undo());
+
+    // Re-placing the identical overlay is a no-op.
+    assert!(
+        !s.apply(&PdfEditOp::AddFormOverlays {
+            page: 0,
+            overlays: vec![overlay.clone()],
+        })
+        .unwrap()
+        .changed
+    );
+
+    // Typing into the overlay edits its text.
+    s.apply(&PdfEditOp::SetFormOverlayText {
+        page: 0,
+        index: 0,
+        text: "Ada".into(),
+    })
+    .unwrap();
+    assert_eq!(s.pages()[0].form_overlays[0].text, "Ada");
+
+    // Out-of-range indices and text refuse without trace.
+    assert!(
+        s.apply(&PdfEditOp::SetFormOverlayText {
+            page: 0,
+            index: 5,
+            text: "x".into(),
+        })
+        .is_err()
+    );
+    assert!(
+        s.apply(&PdfEditOp::DeleteFormOverlay { page: 0, index: 5 })
+            .is_err()
+    );
+    // A hand-built degenerate overlay refuses through the validation
+    // round trip, exactly like the redaction marks.
+    let bogus = FormFieldOverlay {
+        rect: (0.5, 0.5, 0.001, 0.02),
+        text: String::new(),
+    };
+    assert!(
+        s.apply(&PdfEditOp::AddFormOverlays {
+            page: 0,
+            overlays: vec![bogus],
+        })
+        .is_err()
+    );
+
+    // The overlay rides a page move and dies with its page, exactly like
+    // the other session-owned markup.
+    s.apply(&PdfEditOp::MovePages {
+        indices: vec![0],
+        to: 2,
+    })
+    .unwrap();
+    assert_eq!(s.pages()[1].form_overlays.len(), 1);
+    s.apply(&PdfEditOp::DeletePages { indices: vec![1] })
+        .unwrap();
+    assert!(s.pages().iter().all(|p| p.form_overlays.is_empty()));
+    assert!(s.undo());
+    assert_eq!(
+        s.pages()[1].form_overlays.len(),
+        1,
+        "undo restores page+overlay"
+    );
+
+    // Two more undos unwind the move and the text edit; one final undo
+    // unwinds the add.
+    for _ in 0..2 {
+        assert!(s.undo());
+    }
+    assert_eq!(s.pages()[0].form_overlays.len(), 1);
+    assert_eq!(
+        s.pages()[0].form_overlays[0].text,
+        "",
+        "the text edit unwound with it"
+    );
+    assert!(s.undo());
+    assert!(s.pages().iter().all(|p| p.form_overlays.is_empty()));
+    assert!(!s.is_dirty() && !s.can_undo());
+}
+
+#[test]
+fn form_overlays_are_capped_per_page() {
+    let mut s = PdfEditSession::original(1);
+    let half = crate::pdf_forms::MAX_FORM_OVERLAYS_PER_PAGE / 2;
+    for i in 0..half {
+        let y = 0.007 * i as f64;
+        for x in [0.1, 0.6] {
+            s.apply(&PdfEditOp::AddFormOverlays {
+                page: 0,
+                overlays: vec![FormFieldOverlay::new((x, y, 0.25, 0.006)).unwrap()],
+            })
+            .unwrap_or_else(|e| panic!("overlay {i} refused: {e}"));
+        }
+    }
+    assert_eq!(
+        s.apply(&PdfEditOp::AddFormOverlays {
+            page: 0,
+            overlays: vec![FormFieldOverlay::new((0.1, 0.5, 0.3, 0.01)).unwrap()],
+        }),
+        Err("This page has too many form field overlays".to_owned())
+    );
+    assert!(!s.can_redo(), "a refused op records nothing");
+}
+
+#[test]
+fn a_radio_kid_can_be_chosen_again_after_its_sibling() {
+    let mut s = PdfEditSession::original(1);
+    let pick = |key: &str| PdfEditOp::SetFormField {
+        page: 0,
+        key: key.into(),
+        value: FormFieldValue::Checked(true),
+    };
+    for key in ["Pick#0", "Pick#1", "Pick#0"] {
+        assert!(s.apply(&pick(key)).unwrap().changed, "{key}");
+    }
+}
+
+#[test]
+fn form_overlays_turn_with_their_page_and_block_cropping() {
+    let mut s = PdfEditSession::original(1);
+    s.apply(&PdfEditOp::AddFormOverlays {
+        page: 0,
+        overlays: vec![FormFieldOverlay::new((0.1, 0.2, 0.3, 0.02)).unwrap()],
+    })
+    .unwrap();
+    s.apply(&PdfEditOp::RotatePages {
+        indices: vec![0],
+        quarter_turns: 1,
+    })
+    .unwrap();
+    let (x, y, w, h) = s.pages()[0].form_overlays[0].rect;
+    for (got, want) in [x, y, w, h].into_iter().zip([0.78, 0.1, 0.02, 0.3]) {
+        assert!((got - want).abs() < 1e-9, "{got} != {want}");
+    }
+    assert_eq!(
+        s.apply(&PdfEditOp::CropPages {
+            indices: vec![0],
+            bounds: CropBox::new((0.0, 0.0, 100.0, 100.0)).unwrap(),
+        }),
+        Err("Save the placed form fields before cropping".to_owned())
     );
 }

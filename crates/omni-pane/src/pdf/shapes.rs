@@ -45,6 +45,7 @@ pub(super) fn apply_shape_mutation(
     signatures: &[SignaturePlacement],
     contents: &[SignatureContent],
     marks: &[RedactionMark],
+    overlays: &[omni_core::pdf_forms::FormFieldOverlay],
 ) -> Result<(), String> {
     let idx = u16::try_from(page_index).map_err(|_| "Page index out of bounds".to_owned())?;
     // The page box and rotation come off the live page first; the values
@@ -243,6 +244,59 @@ pub(super) fn apply_shape_mutation(
                 Some(redact::redaction_fill()),
             )
             .map_err(|_| "Cannot bake the redaction box".to_owned())?;
+    }
+    // 2d. Draw each flat-form overlay as one text object (#446) — the
+    //     typed value on the detected blank, one object per overlay so
+    //     the tail invariant holds. An overlay with no text yet still
+    //     owns one (blank) object so removal arithmetic stays exact.
+    for overlay in overlays {
+        let (x, y, w, h) = overlay.rect;
+        let (l, b, _, t) = omni_core::pdf_forms::form_rect_in_points(
+            (x as f32, y as f32, w as f32, h as f32),
+            visible,
+            quarters,
+        )
+        .ok_or("Cannot read the page boxes")?;
+        let height = (t - b).max(1.);
+        let token = {
+            let fonts = doc.fonts_mut();
+            fonts.new_built_in(PdfFontBuiltin::Helvetica)
+        };
+        let mut text_object = PdfPageTextObject::new(
+            doc,
+            // A space keeps an empty overlay's object real: pdfium
+            // refuses to create zero-glyph text.
+            if overlay.text.is_empty() {
+                " "
+            } else {
+                &overlay.text
+            },
+            token,
+            PdfPoints::new((height * 0.85) as f32),
+        )
+        .map_err(|_| "Cannot draw the form field".to_owned())?;
+        // Fresh text objects sit at the origin: one translation matrix
+        // walks them onto the overlay rect's bottom-left corner.
+        let quad = text_object
+            .bounds()
+            .map_err(|_| "Cannot measure the form field".to_owned())?;
+        let (bl_x, bl_y) = (f64::from(quad.left().value), f64::from(quad.bottom().value));
+        text_object
+            .apply_matrix(PdfMatrix::new(
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                (l - bl_x) as f32,
+                (b - bl_y) as f32,
+            ))
+            .map_err(|_| "Cannot place the form field".to_owned())?;
+        text_object
+            .set_fill_color(PdfColor::new(20, 40, 90, 255))
+            .map_err(|_| "Cannot color the form field".to_owned())?;
+        page.objects_mut()
+            .add_text_object(text_object)
+            .map_err(|_| "Cannot bake the form field".to_owned())?;
     }
     // 3. Commit: with `Manual` strategy nothing regenerated along the
     //    way, and the save path serializes only regenerated content.

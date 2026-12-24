@@ -417,6 +417,16 @@ impl PdfView {
             .unwrap_or_default()
     }
 
+    /// A page's session flat-form overlay list (#446), or an empty one
+    /// for out-of-range pages.
+    pub(super) fn overlay_list(&self, page: usize) -> Vec<omni_core::pdf_forms::FormFieldOverlay> {
+        self.session
+            .pages()
+            .get(page)
+            .map(|p| p.form_overlays.clone())
+            .unwrap_or_default()
+    }
+
     /// Press with no tool active: a press near a selected signature's
     /// handles arms a resize; a press inside any signature selects and
     /// arms a move (topmost wins). Returns `true` when consumed.
@@ -561,50 +571,87 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (page, tail, shapes, signatures, contents, redactions) = match &op {
+        let (page, tail, shapes, signatures, contents, redactions, overlays) = match &op {
             PdfEditOp::AddShape { page, shape } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
+                let overlays = self.overlay_list(*page);
                 let contents = self.signature_contents_for(&signatures);
-                let tail = shapes.len() + signatures.len() + redactions.len();
+                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
                 let mut next = shapes.clone();
                 next.push(shape.clone());
-                (*page as u32, tail, next, signatures, contents, redactions)
+                (
+                    *page as u32,
+                    tail,
+                    next,
+                    signatures,
+                    contents,
+                    redactions,
+                    overlays,
+                )
             }
             PdfEditOp::EditShape { page, index, shape } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
+                let overlays = self.overlay_list(*page);
                 let contents = self.signature_contents_for(&signatures);
-                let tail = shapes.len() + signatures.len() + redactions.len();
+                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
                 let mut next = shapes.clone();
                 if *index < next.len() {
                     next[*index] = shape.clone();
                 }
-                (*page as u32, tail, next, signatures, contents, redactions)
+                (
+                    *page as u32,
+                    tail,
+                    next,
+                    signatures,
+                    contents,
+                    redactions,
+                    overlays,
+                )
             }
             PdfEditOp::DeleteShape { page, index } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
+                let overlays = self.overlay_list(*page);
                 let contents = self.signature_contents_for(&signatures);
-                let tail = shapes.len() + signatures.len() + redactions.len();
+                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
                 let mut next = shapes.clone();
                 if *index < next.len() {
                     next.remove(*index);
                 }
-                (*page as u32, tail, next, signatures, contents, redactions)
+                (
+                    *page as u32,
+                    tail,
+                    next,
+                    signatures,
+                    contents,
+                    redactions,
+                    overlays,
+                )
             }
             PdfEditOp::AddSignature { page, placement } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
-                let tail = shapes.len() + signatures.len() + redactions.len();
+                let overlays = self.overlay_list(*page);
+                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
                 let mut next = signatures.clone();
                 next.push(placement.clone());
                 let contents = self.signature_contents_for(&next);
-                (*page as u32, tail, shapes, next, contents, redactions)
+                let overlays = self.overlay_list(*page);
+                (
+                    *page as u32,
+                    tail,
+                    shapes,
+                    next,
+                    contents,
+                    redactions,
+                    overlays,
+                )
             }
             PdfEditOp::EditSignature {
                 page,
@@ -614,31 +661,55 @@ impl PdfView {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
-                let tail = shapes.len() + signatures.len() + redactions.len();
+                let overlays = self.overlay_list(*page);
+                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
                 let mut next = signatures.clone();
                 if *index < next.len() {
                     next[*index] = placement.clone();
                 }
                 let contents = self.signature_contents_for(&next);
-                (*page as u32, tail, shapes, next, contents, redactions)
+                let overlays = self.overlay_list(*page);
+                (
+                    *page as u32,
+                    tail,
+                    shapes,
+                    next,
+                    contents,
+                    redactions,
+                    overlays,
+                )
             }
             PdfEditOp::DeleteSignature { page, index } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
-                let tail = shapes.len() + signatures.len() + redactions.len();
+                let overlays = self.overlay_list(*page);
+                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
                 let mut next = signatures.clone();
                 if *index < next.len() {
                     next.remove(*index);
                 }
                 let contents = self.signature_contents_for(&next);
-                (*page as u32, tail, shapes, next, contents, redactions)
+                let overlays = self.overlay_list(*page);
+                (
+                    *page as u32,
+                    tail,
+                    shapes,
+                    next,
+                    contents,
+                    redactions,
+                    overlays,
+                )
             }
             PdfEditOp::AddRedaction { page, marks } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let contents = self.signature_contents_for(&signatures);
-                let tail = shapes.len() + signatures.len() + self.redaction_list(*page).len();
+                let overlays = self.overlay_list(*page);
+                let tail = shapes.len()
+                    + signatures.len()
+                    + self.redaction_list(*page).len()
+                    + overlays.len();
                 let mut next = self.redaction_list(*page);
                 // Mirrors the session: duplicates add no box.
                 for mark in marks {
@@ -646,18 +717,114 @@ impl PdfView {
                         next.push(*mark);
                     }
                 }
-                (*page as u32, tail, shapes, signatures, contents, next)
+                (
+                    *page as u32,
+                    tail,
+                    shapes,
+                    signatures,
+                    contents,
+                    next,
+                    overlays,
+                )
             }
             PdfEditOp::DeleteRedaction { page, index } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let contents = self.signature_contents_for(&signatures);
-                let tail = shapes.len() + signatures.len() + self.redaction_list(*page).len();
+                let overlays = self.overlay_list(*page);
+                let tail = shapes.len()
+                    + signatures.len()
+                    + self.redaction_list(*page).len()
+                    + overlays.len();
                 let mut next = self.redaction_list(*page);
                 if *index < next.len() {
                     next.remove(*index);
                 }
-                (*page as u32, tail, shapes, signatures, contents, next)
+                (
+                    *page as u32,
+                    tail,
+                    shapes,
+                    signatures,
+                    contents,
+                    next,
+                    overlays,
+                )
+            }
+            // Flat-form overlay ops (#446) join the same baked tail: the
+            // worker redraws the whole region in one staged write.
+            PdfEditOp::AddFormOverlays {
+                page,
+                overlays: placed,
+            } => {
+                let shapes = self.shape_list(*page);
+                let signatures = self.signature_list(*page);
+                let redactions = self.redaction_list(*page);
+                let contents = self.signature_contents_for(&signatures);
+                let tail = shapes.len()
+                    + signatures.len()
+                    + redactions.len()
+                    + self.overlay_list(*page).len();
+                let mut next = self.overlay_list(*page);
+                for overlay in placed {
+                    if !next.contains(overlay) {
+                        next.push(overlay.clone());
+                    }
+                }
+                (
+                    *page as u32,
+                    tail,
+                    shapes,
+                    signatures,
+                    contents,
+                    redactions,
+                    next,
+                )
+            }
+            PdfEditOp::SetFormOverlayText { page, index, text } => {
+                let shapes = self.shape_list(*page);
+                let signatures = self.signature_list(*page);
+                let redactions = self.redaction_list(*page);
+                let contents = self.signature_contents_for(&signatures);
+                let tail = shapes.len()
+                    + signatures.len()
+                    + redactions.len()
+                    + self.overlay_list(*page).len();
+                let mut next = self.overlay_list(*page);
+                if *index < next.len() {
+                    next[*index].text = text.clone();
+                }
+                (
+                    *page as u32,
+                    tail,
+                    shapes,
+                    signatures,
+                    contents,
+                    redactions,
+                    next,
+                )
+            }
+            PdfEditOp::DeleteFormOverlay { page, index } => {
+                let shapes = self.shape_list(*page);
+                let signatures = self.signature_list(*page);
+                let redactions = self.redaction_list(*page);
+                let contents = self.signature_contents_for(&signatures);
+                let tail = shapes.len()
+                    + signatures.len()
+                    + redactions.len()
+                    + self.overlay_list(*page).len();
+                let mut next = self.overlay_list(*page);
+                if *index < next.len() {
+                    next.remove(*index);
+                }
+                (
+                    *page as u32,
+                    tail,
+                    shapes,
+                    signatures,
+                    contents,
+                    redactions,
+                    next,
+                )
             }
             _ => return,
         };
@@ -685,6 +852,7 @@ impl PdfView {
                 signatures,
                 contents,
                 redactions,
+                overlays,
             },
             false,
             window,

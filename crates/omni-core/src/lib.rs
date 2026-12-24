@@ -69,6 +69,8 @@ pub mod pane_menu;
 pub mod path_bar;
 pub mod pdf_edit;
 pub mod pdf_export;
+pub mod pdf_form_write;
+pub mod pdf_forms;
 pub mod pdf_keywords;
 pub mod pdf_links;
 pub mod pdf_markup;
@@ -1847,6 +1849,7 @@ font_size = 16
                 show_hidden_files: false,
                 model3d: Default::default(),
                 pdf_author: String::new(),
+                pdf_contacts_autofill: false,
                 canvas_background: Default::default(),
                 actual_size: Default::default(),
                 shortcuts: BTreeMap::new(),
@@ -1888,6 +1891,7 @@ font_size = 16
             show_hidden_files: true,
             model3d: Default::default(),
             pdf_author: String::new(),
+            pdf_contacts_autofill: false,
             canvas_background: Default::default(),
             actual_size: Default::default(),
             shortcuts: BTreeMap::from([("save".into(), "cmd-s".into())]),
