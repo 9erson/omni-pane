@@ -325,7 +325,9 @@ impl TabView {
         // and Markdown viewers.
         let open_url = browser_opener(cx.weak_entity());
         let on_command = command_callback(cx.weak_entity(), tab);
-        let view = cx.new(|cx| PdfView::new(path, zoom, page, open_url, on_command, w, cx));
+        // The tab id flows into the viewer for the #438 automatic
+        // preview-tab promotion on the first edit.
+        let view = cx.new(|cx| PdfView::new(path, zoom, page, tab, open_url, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Pdf(view)
     }
@@ -550,10 +552,12 @@ impl TabView {
             Self::Doc(view) => view.read(cx).is_dirty(cx),
             Self::Sheet(view) => view.read(cx).is_dirty(),
             Self::Audio(view) => view.read(cx).is_dirty(),
+            // #438: an edited PDF participates in every dirty path —
+            // tab-strip dot, close prompts, preview replacement.
+            Self::Pdf(view) => view.read(cx).is_dirty(),
             Self::Editor(_)
             | Self::Large(_)
             | Self::Image(_)
-            | Self::Pdf(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
             | Self::Video(_)
@@ -569,10 +573,12 @@ impl TabView {
             Self::Doc(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
             Self::Sheet(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
             Self::Audio(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
+            // #438: ⌘S and the close prompt's Save route through the same
+            // atomic in-place save the palette command uses.
+            Self::Pdf(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
             Self::Editor(_)
             | Self::Large(_)
             | Self::Image(_)
-            | Self::Pdf(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
             | Self::Video(_)
@@ -1284,6 +1290,7 @@ mod tests {
             format: "GIF".into(),
             dimensions: Some((320, 240)),
             frame_count: Some(12),
+            representation: None,
             zoom_label: "100% (1:1)".into(),
             file_size: 4096,
             has_size: true,
@@ -1304,6 +1311,7 @@ mod tests {
             format: "HEIC".into(),
             dimensions: Some((4032, 3024)),
             frame_count: None,
+            representation: None,
             zoom_label: "50% (Fit)".into(),
             file_size: 1_500_000,
             has_size: true,

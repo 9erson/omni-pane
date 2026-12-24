@@ -24,8 +24,13 @@ use image::{
 };
 use omni_core::{
     MediaState, Resource, ZoomState,
+    image_reps::{
+        self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
+    },
     media_transforms::{
-        NativeImageInfo, decode_native_image, probe_native_image_info, write_svg_copy_exclusive,
+        NativeImageInfo, decode_native_image, decode_native_image_auxiliary,
+        decode_native_image_frame, frame_representations, probe_native_image_info,
+        write_svg_copy_exclusive,
     },
     viewer::{
         AnimationMetadata, MAX_SVG_INSPECT_BYTES, SvgInfo, detect_image_format,
@@ -174,6 +179,10 @@ struct ProbeOutcome {
     exif: ExifMetadata,
     animation: Option<AnimationMetadata>,
     native_info: Option<NativeImageInfo>,
+    /// Embedded sub-representations (#434): icon sizes in ICNS/ICO
+    /// containers and auxiliary members of HEIC/AVIF photos. Empty for
+    /// single-representation images so no switcher chrome renders.
+    representations: Vec<ImageRepresentation>,
     svg_info: Option<SvgInfo>,
     svg_text: Option<String>,
     result: Result<ProbedImage, String>,
@@ -451,6 +460,66 @@ fn downscale_target_for_bounds(bounds: Bounds<Pixels>) -> (u32, u32) {
     (tw.min(LARGE_IMAGE_LIMIT), th.min(LARGE_IMAGE_LIMIT))
 }
 
+/// Header parse cap for the pure ICNS/ICO representation fallback: icon
+/// containers beyond this size skip enumeration instead of reading the
+/// whole file (the platform seam handles them on macOS anyway).
+const MAX_REP_PARSE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Enumerate a seam-format container's embedded representations (#434).
+/// Multi-image ICNS/ICO containers list their icon sizes — the platform
+/// seam's frame enumeration when available (its indices align with
+/// `decode_frame`), the pure header parsers otherwise; HEIC/HEIF/AVIF photos
+/// list only the auxiliary members actually present beside the implied
+/// primary. Single-representation containers stay empty (quiet).
+fn enumerate_representations(path: &Path, format: &str) -> Vec<ImageRepresentation> {
+    let mut reps = frame_representations(path, format);
+    if reps.is_empty() && matches!(format, "ICNS" | "ICO") {
+        let parsed = fs::metadata(path)
+            .ok()
+            .filter(|m| m.len() <= MAX_REP_PARSE_BYTES)
+            .and_then(|_| fs::read(path).ok())
+            .map(|bytes| match format {
+                "ICNS" => image_reps_model::parse_icns_representations(&bytes),
+                _ => image_reps_model::parse_ico_representations(&bytes),
+            })
+            .unwrap_or_default();
+        reps.extend(parsed);
+    }
+    match format {
+        "ICNS" | "ICO" => image_reps_model::icon_representations(reps),
+        "HEIC" | "HEIF" | "AVIF" => {
+            // Multi-frame HEIC/AVIF (animation/burst): the frames themselves
+            // are the representation list (frame 0 is the primary), with any
+            // auxiliary members appended by the seam. A single-frame photo
+            // gets the primary + auxiliary photo list instead.
+            if reps
+                .iter()
+                .any(|r| matches!(r.slot, ImageRepSlot::Frame(_)))
+            {
+                image_reps_model::icon_representations(reps)
+            } else {
+                let primary = probe_native_image_info(path).map(|i| (i.width, i.height));
+                image_reps_model::photo_representations(primary, reps)
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Decode the pixels behind one representation: a container frame by index,
+/// or an auxiliary photo member rendered as grayscale (#434).
+fn decode_representation(
+    path: &Path,
+    slot: ImageRepSlot,
+    max_dim: Option<u32>,
+) -> Result<DynamicImage, String> {
+    match slot {
+        ImageRepSlot::Primary => decode_native_image_frame(path, 0, max_dim),
+        ImageRepSlot::Frame(index) => decode_native_image_frame(path, index, max_dim),
+        ImageRepSlot::Auxiliary(kind) => decode_native_image_auxiliary(path, kind, max_dim),
+    }
+}
+
 fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
     let format = detect_image_format(path).unwrap_or("Image").to_owned();
     let empty_outcome = |stamp: Stamp, file_size, format, exif, result| ProbeOutcome {
@@ -460,6 +529,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         exif,
         animation: None,
         native_info: None,
+        representations: Vec::new(),
         svg_info: None,
         svg_text: None,
         result,
@@ -558,6 +628,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             exif,
             animation: None,
             native_info: None,
+            representations: Vec::new(),
             svg_info,
             svg_text,
             result,
@@ -568,25 +639,53 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         // HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG 2000, OpenEXR,
         // Radiance HDR, MPO, and Apple Raw JPEG all decode in-process through
         // the injectable ImageIO seam (#430) — no sips subprocess and no
-        // temporary PNG staging files.
+        // temporary PNG staging files. Multi-representation containers
+        // (#434: ICNS/ICO icon sizes, HEIC/AVIF auxiliary members) decode
+        // the selected representation — initially the primary — while the
+        // rest of the list feeds the representation rail.
+        let representations = enumerate_representations(path, &format);
         let native_info = probe_native_image_info(path);
-        let is_large = native_info
-            .as_ref()
-            .is_some_and(|i| i.width > LARGE_IMAGE_LIMIT || i.height > LARGE_IMAGE_LIMIT);
-        let max_dim = is_large.then(|| target.0.max(target.1).max(2048));
-        let result = decode_native_image(path, max_dim).map(|decoded| {
-            let rgba = decoded.into_rgba8();
-            let dimensions = native_info
+        let result = if representations.is_empty() {
+            let is_large = native_info
                 .as_ref()
-                .map(|i| (i.width, i.height))
-                .unwrap_or_else(|| rgba.dimensions());
-            ProbedImage::NativeDecoded {
-                dimensions,
-                is_large,
-                target,
-                image: rgba_to_render_image(rgba),
-            }
-        });
+                .is_some_and(|i| i.width > LARGE_IMAGE_LIMIT || i.height > LARGE_IMAGE_LIMIT);
+            let max_dim = is_large.then(|| target.0.max(target.1).max(2048));
+            decode_native_image(path, max_dim).map(|decoded| {
+                let rgba = decoded.into_rgba8();
+                let dimensions = native_info
+                    .as_ref()
+                    .map(|i| (i.width, i.height))
+                    .unwrap_or_else(|| rgba.dimensions());
+                ProbedImage::NativeDecoded {
+                    dimensions,
+                    is_large,
+                    target,
+                    image: rgba_to_render_image(rgba),
+                }
+            })
+        } else {
+            let selected = image_reps_model::resolve_representation(&representations, 0);
+            let rep = &representations[selected];
+            let is_large = rep.width > LARGE_IMAGE_LIMIT || rep.height > LARGE_IMAGE_LIMIT;
+            let max_dim = is_large.then(|| target.0.max(target.1).max(2048));
+            decode_representation(path, rep.slot, max_dim).map(|decoded| {
+                let rgba = decoded.into_rgba8();
+                // Oversized representations report their full dimensions and
+                // keep the bounded raster; everything else reports the
+                // decoded pixels, which are the truth for that slot.
+                let dimensions = if is_large {
+                    (rep.width, rep.height)
+                } else {
+                    rgba.dimensions()
+                };
+                ProbedImage::NativeDecoded {
+                    dimensions,
+                    is_large,
+                    target,
+                    image: rgba_to_render_image(rgba),
+                }
+            })
+        };
         return ProbeOutcome {
             stamp,
             file_size,
@@ -594,6 +693,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             exif,
             animation: None,
             native_info,
+            representations,
             svg_info: None,
             svg_text: None,
             result,
@@ -616,6 +716,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 exif,
                 animation,
                 native_info: None,
+                representations: Vec::new(),
                 svg_info: None,
                 svg_text: None,
                 result: Err(crate::file_watch::short_error(
@@ -636,6 +737,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 exif,
                 animation,
                 native_info: None,
+                representations: Vec::new(),
                 svg_info: None,
                 svg_text: None,
                 result: Err(crate::file_watch::short_error(
@@ -653,6 +755,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             exif,
             animation,
             native_info: None,
+            representations: Vec::new(),
             svg_info: None,
             svg_text: None,
             result: Err("Image has zero width or height".into()),
@@ -681,6 +784,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             exif,
             animation,
             native_info: None,
+            representations: Vec::new(),
             svg_info: None,
             svg_text: None,
             result,
@@ -693,6 +797,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             exif,
             animation,
             native_info: None,
+            representations: Vec::new(),
             svg_info: None,
             svg_text: None,
             result: Ok(ProbedImage::Standard {
@@ -715,6 +820,12 @@ pub struct ImageView {
     exif: ExifMetadata,
     animation: Option<AnimationMetadata>,
     native_info: Option<NativeImageInfo>,
+    /// Embedded sub-representations (#434): non-empty only for multi-image
+    /// icon containers and photos carrying auxiliary ImageIO data.
+    representations: Vec<ImageRepresentation>,
+    /// Position in [`Self::representations`] currently rendered; 0 is the
+    /// primary frame.
+    selected_rep: usize,
     svg_info: Option<SvgInfo>,
     svg_text: Option<String>,
     probed: bool,
@@ -762,6 +873,8 @@ impl ImageView {
             },
             animation: None,
             native_info: None,
+            representations: Vec::new(),
+            selected_rep: 0,
             svg_info: None,
             svg_text: None,
             probed: false,
@@ -855,10 +968,22 @@ impl ImageView {
             format: self.format.clone(),
             dimensions: self.dimensions,
             frame_count: self.animation.as_ref().map(|a| a.frame_count),
+            representation: self.representation_label(),
             zoom_label: self.zoom_label(),
             file_size: self.file_size,
             has_size: self.file_size > 0 || self.error.is_none(),
         }
+    }
+
+    /// The selected representation's rail label (#434), or `None` for
+    /// single-representation images so the footer and Inspector stay quiet.
+    fn representation_label(&self) -> Option<String> {
+        if !image_reps_model::needs_representation_switcher(&self.representations) {
+            return None;
+        }
+        let selected =
+            image_reps_model::resolve_representation(&self.representations, self.selected_rep);
+        Some(self.representations[selected].label())
     }
 
     /// Current SVG raster target (the planned 2x/zoom-scaled dimensions the
@@ -873,6 +998,17 @@ impl ImageView {
     #[cfg(test)]
     pub(super) fn svg_split_open(&self) -> bool {
         self.svg_split
+    }
+
+    /// Test visibility for the #434 representation states.
+    #[cfg(test)]
+    pub(super) fn representations(&self) -> &[ImageRepresentation] {
+        &self.representations
+    }
+
+    #[cfg(test)]
+    pub(super) fn selected_representation(&self) -> usize {
+        self.selected_rep
     }
 
     #[cfg(test)]
@@ -923,6 +1059,9 @@ impl ImageView {
         ];
         if let Some((w, h)) = self.dimensions {
             rows.push(("Dimensions".into(), format!("{w} × {h} px")));
+        }
+        if let Some(label) = self.representation_label() {
+            rows.push(("Representation".into(), label));
         }
         if self.file_size > 0 || self.error.is_none() {
             rows.push((
@@ -1023,6 +1162,10 @@ impl ImageView {
                 self.toggle_svg_split(window, cx);
                 return;
             }
+            ImageViewCommand::SelectRepresentation(index) => {
+                self.select_representation(index, window, cx);
+                return;
+            }
             // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng
@@ -1044,6 +1187,72 @@ impl ImageView {
             self.schedule_svg_rescale(window, cx);
         }
         cx.notify();
+    }
+
+    /// Switch to the embedded representation at `index` (#434): re-decode
+    /// off the main thread through the seam (a container frame by index, or
+    /// an auxiliary member as grayscale), then adopt its dimensions live —
+    /// footer and Inspector follow on the next frame. The watch generation
+    /// guard drops stale decodes across reloads; the source file is never
+    /// modified.
+    fn select_representation(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.representations.is_empty() {
+            return;
+        }
+        let selected = image_reps_model::resolve_representation(&self.representations, index);
+        if selected == self.selected_rep {
+            return;
+        }
+        let rep_slot = self.representations[selected].slot;
+        let rep_dims = (
+            self.representations[selected].width,
+            self.representations[selected].height,
+        );
+        self.selected_rep = selected;
+        let generation = self.shell.watch.generation();
+        let path = self.path.clone();
+        let rep_is_large = rep_dims.0 > LARGE_IMAGE_LIMIT || rep_dims.1 > LARGE_IMAGE_LIMIT;
+        let max_dim = rep_is_large.then(|| {
+            self.downscale_target
+                .0
+                .max(self.downscale_target.1)
+                .max(2048)
+        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { decode_representation(&path, rep_slot, max_dim) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let decoded = work.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                // A reload bumped the generation or another switch already
+                // superseded this one: drop the result.
+                if !this.shell.watch.fresh(generation) || this.selected_rep != selected {
+                    return;
+                }
+                match decoded {
+                    Ok(image) => {
+                        let rgba = image.into_rgba8();
+                        this.dimensions = if rep_is_large {
+                            Some(rep_dims)
+                        } else {
+                            Some(rgba.dimensions())
+                        };
+                        this.is_large = rep_is_large;
+                        this.is_native_decoded = true;
+                        this.clamp_current_pan();
+                        if let Some(old) = this.large_image.replace(rgba_to_render_image(rgba)) {
+                            cx.drop_image(old, Some(window));
+                        }
+                        this.error = None;
+                    }
+                    Err(reason) => {
+                        this.error = Some(reason);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle_svg_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1298,6 +1507,8 @@ impl ImageView {
                 this.exif = outcome.exif;
                 this.animation = outcome.animation;
                 this.native_info = outcome.native_info;
+                this.representations = outcome.representations;
+                this.selected_rep = 0;
                 this.svg_info = outcome.svg_info;
                 this.svg_text = outcome.svg_text;
                 this.cache
@@ -1581,6 +1792,84 @@ impl ImageView {
     }
 }
 
+impl ImageView {
+    /// The representation switcher rail (#434), or `None` for single-
+    /// representation images so they render no chrome at all. The selected
+    /// entry carries the neutral emphasis the tab toolbar's Views group
+    /// uses — background + border, never the accent — and every entry
+    /// dispatches `SelectRepresentation` through the owning tab's
+    /// activation-before-dispatch command path.
+    fn representation_rail(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        if !image_reps_model::needs_representation_switcher(&self.representations) {
+            return None;
+        }
+        let run = self.shell.workspace_run.clone();
+        let selected =
+            image_reps_model::resolve_representation(&self.representations, self.selected_rep);
+        let entries: Vec<gpui::AnyElement> = self
+            .representations
+            .iter()
+            .enumerate()
+            .take(MAX_IMAGE_REPRESENTATIONS)
+            .map(|(index, rep)| {
+                let active = index == selected;
+                let command = Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                    crate::viewer_commands::ImageViewCommand::SelectRepresentation(index),
+                ));
+                let run = run.clone();
+                div()
+                    .id(("image-rep", index))
+                    .px_2()
+                    .py_0p5()
+                    .text_size(px(12.))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(rep.label())
+                    .when(active, |d| {
+                        d.bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded_sm()
+                    })
+                    .when(!active, |d| {
+                        d.cursor_pointer()
+                            .text_color(cx.theme().muted_foreground)
+                            .hover(|s| s.bg(cx.theme().background))
+                    })
+                    .on_click(move |_, window, cx| {
+                        if let Some(run) = &run {
+                            run(command, window, cx);
+                        }
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .flex_shrink_0()
+                .h(px(28.))
+                .px_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted)
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id("image-rep-rail")
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children(entries),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Focusable for ImageView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.shell.focus.clone()
@@ -1824,6 +2113,17 @@ impl Render for ImageView {
                         ),
                 )
                 .child(right_col)
+                .into_any_element()
+        } else if let Some(rail) = self.representation_rail(cx) {
+            // Multi-representation containers (#434): a slim rail above the
+            // canvas switches the rendered size/auxiliary member. Everything
+            // dispatches through the shared viewer command path.
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(rail)
+                .child(div().flex_1().min_h_0().child(preview_surface))
                 .into_any_element()
         } else {
             preview_surface.into_any_element()

@@ -72,6 +72,8 @@ mod gestures;
 #[cfg(test)]
 mod hidden_files_test;
 mod icons;
+#[cfg(test)]
+mod image_representations_test;
 mod inspector;
 #[cfg(test)]
 mod inspector_dispatch_test;

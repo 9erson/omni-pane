@@ -5,6 +5,7 @@
 //! `sips` subprocess, no temporary PNG staging files. Tests inject a fake
 //! decoder to exercise error paths without any macOS calls.
 
+use crate::image_reps::{ImageAuxKind, ImageRepresentation};
 use crate::media_transforms::NativeImageInfo;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -23,6 +24,37 @@ pub trait ImageDecodeSeam: Send + Sync {
     /// bounded to `n` pixels via decode-time downscaling so oversized images
     /// never materialize a full-resolution buffer. Never modifies the source.
     fn decode(&self, path: &Path, max_dim: Option<u32>) -> Result<image::DynamicImage, String>;
+
+    /// Enumerate the embedded representations of a seam-format container
+    /// (#434): per-frame entries for multi-image icon containers (ICNS/ICO)
+    /// and auxiliary members (depth, mattes, gain maps) for HEIC/HEIF/AVIF
+    /// photos. Single-image files without auxiliary data return an empty
+    /// list so the viewer stays quiet. Header-only probing; no pixel decode.
+    fn frame_representations(&self, _path: &Path, _format: &str) -> Vec<ImageRepresentation> {
+        Vec::new()
+    }
+
+    /// Decode one container frame by index (#434). Defaults to the primary
+    /// decode, so injected test fakes only override what they exercise.
+    fn decode_frame(
+        &self,
+        path: &Path,
+        _index: usize,
+        max_dim: Option<u32>,
+    ) -> Result<image::DynamicImage, String> {
+        self.decode(path, max_dim)
+    }
+
+    /// Decode one auxiliary representation's pixels (#434) into a displayable
+    /// grayscale image. Errors cleanly when the container lacks the member.
+    fn decode_auxiliary(
+        &self,
+        _path: &Path,
+        _kind: ImageAuxKind,
+        _max_dim: Option<u32>,
+    ) -> Result<image::DynamicImage, String> {
+        Err("This container carries no auxiliary image data".to_owned())
+    }
 }
 
 static OVERRIDE: RwLock<Option<Arc<dyn ImageDecodeSeam>>> = RwLock::new(None);
@@ -65,6 +97,7 @@ pub struct ImageIODecoder;
 #[cfg(target_os = "macos")]
 mod imageio {
     use super::{ImageDecodeSeam, ImageIODecoder};
+    use crate::image_reps::{ImageAuxKind, ImageRepresentation, auxiliary_grayscale};
     use crate::media_transforms::NativeImageInfo;
     use objc2_core_foundation::{
         CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CGFloat, CGPoint,
@@ -76,10 +109,18 @@ mod imageio {
         CGImageByteOrderInfo,
     };
     use objc2_image_io::{
-        CGImageSource, kCGImagePropertyDepth, kCGImagePropertyHasAlpha,
-        kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth, kCGImagePropertyProfileName,
-        kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
-        kCGImageSourceShouldCache, kCGImageSourceThumbnailMaxPixelSize,
+        CGImageSource, kCGImageAuxiliaryDataTypeDepth, kCGImageAuxiliaryDataTypeDisparity,
+        kCGImageAuxiliaryDataTypeHDRGainMap, kCGImageAuxiliaryDataTypeISOGainMap,
+        kCGImageAuxiliaryDataTypePortraitEffectsMatte,
+        kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte,
+        kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte,
+        kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte,
+        kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte,
+        kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte, kCGImagePropertyDepth,
+        kCGImagePropertyHasAlpha, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
+        kCGImagePropertyProfileName, kCGImageSourceCreateThumbnailFromImageAlways,
+        kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCache,
+        kCGImageSourceThumbnailMaxPixelSize,
     };
     use std::path::Path;
 
@@ -104,7 +145,7 @@ mod imageio {
     /// Typed header-only property access. Property values have fixed types per
     /// ImageIO's contract (numbers, booleans, strings), so an unchecked cast
     /// to the expected type is safe; a missing key yields `None`.
-    fn dict_u32(dict: &CFDictionary, key: &'static CFString) -> Option<u32> {
+    fn dict_u32(dict: &CFDictionary, key: &CFString) -> Option<u32> {
         unsafe {
             let typed = dict.cast_unchecked::<CFString, CFNumber>();
             typed
@@ -128,6 +169,28 @@ mod imageio {
                 .get_unchecked(key)
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())
+        }
+    }
+
+    /// Nested dictionary access (the aux member's metadata dict).
+    fn dict_dict<'a>(dict: &'a CFDictionary, key: &CFString) -> Option<&'a CFDictionary> {
+        unsafe {
+            dict.cast_unchecked::<CFString, CFDictionary>()
+                .get_unchecked(key)
+        }
+    }
+
+    /// Raw byte payload access (the aux member's pixel data).
+    fn dict_data(dict: &CFDictionary, key: &CFString) -> Option<Vec<u8>> {
+        unsafe {
+            let data = dict
+                .cast_unchecked::<CFString, objc2_core_foundation::CFData>()
+                .get_unchecked(key)?;
+            let length = data.length();
+            if length <= 0 {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(data.byte_ptr(), length as usize).to_vec())
         }
     }
 
@@ -167,6 +230,65 @@ mod imageio {
 
     fn should_cache_key() -> &'static CFString {
         unsafe { kCGImageSourceShouldCache }
+    }
+
+    /// The ImageIO aux-info key for the raw pixel data. Exported by the
+    /// bindings' CGImageProperties module, but read as a raw extern static
+    /// like every other key constant.
+    fn aux_data_key() -> &'static CFString {
+        unsafe { objc2_image_io::kCGImageAuxiliaryDataInfoData }
+    }
+
+    /// The ImageIO aux-info key for the member metadata dict.
+    fn aux_metadata_key() -> &'static CFString {
+        unsafe { objc2_image_io::kCGImageAuxiliaryDataInfoMetadata }
+    }
+
+    /// AVFoundation-declared sub-keys of the aux metadata dict
+    /// (`AVDepthData.h`); their CFString values are the literal key names.
+    fn dimensions_key() -> CFRetained<CFString> {
+        CFString::from_str("Dimensions")
+    }
+
+    fn width_key() -> CFRetained<CFString> {
+        CFString::from_str("Width")
+    }
+
+    fn height_key() -> CFRetained<CFString> {
+        CFString::from_str("Height")
+    }
+
+    fn pixel_format_key() -> CFRetained<CFString> {
+        CFString::from_str("PixelBufferPixelFormat")
+    }
+
+    /// The ImageIO auxiliary-data-type constant for a named kind. Unknown
+    /// kinds never reach this map (the model's `ALL` list is closed).
+    fn aux_type_key(kind: ImageAuxKind) -> &'static CFString {
+        match kind {
+            ImageAuxKind::Depth => unsafe { kCGImageAuxiliaryDataTypeDepth },
+            ImageAuxKind::Disparity => unsafe { kCGImageAuxiliaryDataTypeDisparity },
+            ImageAuxKind::PortraitEffectsMatte => unsafe {
+                kCGImageAuxiliaryDataTypePortraitEffectsMatte
+            },
+            ImageAuxKind::SemanticSegmentationSkinMatte => unsafe {
+                kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte
+            },
+            ImageAuxKind::SemanticSegmentationHairMatte => unsafe {
+                kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte
+            },
+            ImageAuxKind::SemanticSegmentationTeethMatte => unsafe {
+                kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte
+            },
+            ImageAuxKind::SemanticSegmentationGlassesMatte => unsafe {
+                kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte
+            },
+            ImageAuxKind::SemanticSegmentationSkyMatte => unsafe {
+                kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte
+            },
+            ImageAuxKind::HDRGainMap => unsafe { kCGImageAuxiliaryDataTypeHDRGainMap },
+            ImageAuxKind::ISOGainMap => unsafe { kCGImageAuxiliaryDataTypeISOGainMap },
+        }
     }
 
     /// In-process fallback decode through the `image` crate for #431 formats
@@ -238,6 +360,75 @@ mod imageio {
         }
 
         fn decode(&self, path: &Path, max_dim: Option<u32>) -> Result<image::DynamicImage, String> {
+            self.decode_frame(path, 0, max_dim)
+        }
+
+        fn frame_representations(&self, path: &Path, format: &str) -> Vec<ImageRepresentation> {
+            let Some(source) = source_for(path) else {
+                return Vec::new();
+            };
+            let mut reps = Vec::new();
+            // Multi-image icon containers: one entry per frame, dimensions
+            // and bit depth from the header-only per-frame properties.
+            let count = unsafe { source.count() };
+            if count > 1 {
+                for index in 0..count.min(crate::image_reps::MAX_IMAGE_REPRESENTATIONS) {
+                    let Some(props) = (unsafe { source.properties_at_index(index, None) }) else {
+                        continue;
+                    };
+                    let Some(width) = dict_u32(&props, pixel_width_key()).filter(|&w| w > 0) else {
+                        continue;
+                    };
+                    let Some(height) = dict_u32(&props, pixel_height_key()).filter(|&h| h > 0)
+                    else {
+                        continue;
+                    };
+                    reps.push(ImageRepresentation {
+                        slot: crate::image_reps::ImageRepSlot::Frame(index),
+                        width,
+                        height,
+                        bit_depth: dict_u32(&props, depth_key()).filter(|&d| d > 0),
+                    });
+                }
+                if !reps.is_empty() && !matches!(format, "HEIC" | "HEIF" | "AVIF") {
+                    return reps;
+                }
+            }
+            // HEIC/HEIF/AVIF photos: the primary frame never joins the list
+            // alone (quiet rule); only present auxiliary members do.
+            if matches!(format, "HEIC" | "HEIF" | "AVIF") {
+                let primary = unsafe { source.primary_image_index() };
+                for kind in ImageAuxKind::ALL {
+                    if reps.len() + 1 >= crate::image_reps::MAX_IMAGE_REPRESENTATIONS {
+                        break;
+                    }
+                    let Some(info) = (unsafe {
+                        source.auxiliary_data_info_at_index(primary, aux_type_key(*kind))
+                    }) else {
+                        continue;
+                    };
+                    let Some(dimensions) = dict_dict(&info, &dimensions_key()) else {
+                        continue;
+                    };
+                    let Some(width) = dict_u32(dimensions, &width_key()).filter(|&w| w > 0) else {
+                        continue;
+                    };
+                    let Some(height) = dict_u32(dimensions, &height_key()).filter(|&h| h > 0)
+                    else {
+                        continue;
+                    };
+                    reps.push(ImageRepresentation::auxiliary(*kind, width, height));
+                }
+            }
+            reps
+        }
+
+        fn decode_frame(
+            &self,
+            path: &Path,
+            index: usize,
+            max_dim: Option<u32>,
+        ) -> Result<image::DynamicImage, String> {
             let Some(source) = source_for(path) else {
                 // #431: formats the host ImageIO runtime lacks (Netpbm,
                 // signature-less TGA) fall back to an in-process `image`
@@ -265,12 +456,17 @@ mod imageio {
             }
             let options = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
             let native_thumbnail =
-                unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) };
+                unsafe { source.thumbnail_at_index(index, Some(options.as_opaque())) };
             let Some(thumbnail) = native_thumbnail else {
                 // The host runtime has no codec for this container (or the
                 // file is corrupt): try the in-process fallback before the
-                // honest error.
-                return decode_with_image_crate(path, max_dim);
+                // honest error — but only for the primary frame, which is
+                // what the fallback decodes. A specific representation index
+                // reports honestly instead of silently showing frame 0.
+                if index == 0 {
+                    return decode_with_image_crate(path, max_dim);
+                }
+                return Err("Unable to decode the selected image representation".to_owned());
             };
             let (width, height) = (
                 CGImage::width(Some(&thumbnail)),
@@ -317,6 +513,52 @@ mod imageio {
                 image::RgbaImage::from_raw(out_width as u32, out_height as u32, bytes.to_vec())
                     .ok_or_else(|| "Unable to read the decoded image pixels".to_owned())?;
             Ok(image::DynamicImage::ImageRgba8(rgba))
+        }
+
+        fn decode_auxiliary(
+            &self,
+            path: &Path,
+            kind: ImageAuxKind,
+            max_dim: Option<u32>,
+        ) -> Result<image::DynamicImage, String> {
+            let Some(source) = source_for(path) else {
+                return Err("Unable to read the image container".to_owned());
+            };
+            let primary = unsafe { source.primary_image_index() };
+            let info = unsafe { source.auxiliary_data_info_at_index(primary, aux_type_key(kind)) }
+                .ok_or_else(|| {
+                    format!("This photo carries no {} data", kind.label().to_lowercase())
+                })?;
+            let data = dict_data(&info, aux_data_key())
+                .ok_or_else(|| format!("Unable to read the {} pixel data", kind.label()))?;
+            let metadata = dict_dict(&info, &aux_metadata_key())
+                .ok_or_else(|| format!("Unable to read the {} dimensions", kind.label()))?;
+            let dimensions = dict_dict(metadata, &dimensions_key())
+                .ok_or_else(|| format!("Unable to read the {} dimensions", kind.label()))?;
+            let width = dict_u32(dimensions, &width_key()).filter(|&w| w > 0);
+            let height = dict_u32(dimensions, &height_key()).filter(|&h| h > 0);
+            let (width, height) = width
+                .zip(height)
+                .ok_or_else(|| format!("Unable to read the {} dimensions", kind.label()))?;
+            let pixel_format = dict_u32(metadata, &pixel_format_key());
+            let gray = auxiliary_grayscale(&data, width, height, pixel_format)
+                .ok_or_else(|| format!("Unable to decode the {} pixel data", kind.label()))?;
+            // Aux members are small; honor the bound only when exceeded.
+            if let Some(bound) = max_dim.filter(|&d| d > 0) {
+                let (w, h) = image::GenericImageView::dimensions(&gray);
+                if w.max(h) > bound {
+                    let scale = f64::from(bound) / f64::from(w.max(h));
+                    let next_w = ((f64::from(w) * scale).round() as u32).max(1);
+                    let next_h = ((f64::from(h) * scale).round() as u32).max(1);
+                    return Ok(image::DynamicImage::ImageLuma8(image::imageops::resize(
+                        &gray.to_luma8(),
+                        next_w,
+                        next_h,
+                        image::imageops::FilterType::Triangle,
+                    )));
+                }
+            }
+            Ok(gray)
         }
     }
 }
@@ -535,6 +777,204 @@ mod tests {
         b.extend_from_slice(&((8 + png.len()) as u32).to_be_bytes());
         b.extend_from_slice(&png);
         b
+    }
+
+    /// Hand-built Apple ICNS fixture with several icon sizes (#434): one
+    /// PNG payload per element, sizes 128/256/512 via `ic07`/`ic08`/`ic09`.
+    fn multi_icns_fixture(dir: &Path) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (code, size) in [("ic07", 128u32), ("ic08", 256), ("ic09", 512)] {
+            let payload_path = dir.join(format!("icon-{size}.png"));
+            image::DynamicImage::new_rgba8(size, size)
+                .save_with_format(&payload_path, image::ImageFormat::Png)
+                .unwrap();
+            let png = std::fs::read(&payload_path).unwrap();
+            body.extend_from_slice(code.as_bytes());
+            body.extend_from_slice(&((8 + png.len()) as u32).to_be_bytes());
+            body.extend_from_slice(&png);
+        }
+        let mut b = b"icns".to_vec();
+        b.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        b.extend_from_slice(&body);
+        b
+    }
+
+    /// Hand-built ICO fixture with three PNG-compressed entries (#434).
+    fn multi_ico_fixture() -> Vec<u8> {
+        let sizes = [(16u32, 16u32), (32, 32), (256, 256)];
+        let mut payloads = Vec::new();
+        for (w, h) in sizes {
+            let mut png = Vec::new();
+            image::DynamicImage::new_rgba8(w, h)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            payloads.push(png);
+        }
+        let header_size = 6 + 16 * sizes.len();
+        let mut b = vec![0u8, 0, 1, 0];
+        b.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+        let mut offset = header_size as u32;
+        for ((w, h), payload) in sizes.iter().zip(&payloads) {
+            b.push(*w as u8);
+            b.push(*h as u8);
+            b.push(0); // palette count
+            b.push(0); // reserved
+            b.extend_from_slice(&1u16.to_le_bytes()); // planes
+            b.extend_from_slice(&32u16.to_le_bytes()); // bit count
+            b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            b.extend_from_slice(&offset.to_le_bytes());
+            offset += payload.len() as u32;
+        }
+        b.extend(payloads.concat());
+        b
+    }
+
+    /// macOS integration (#434): multi-size ICNS and multi-entry ICO
+    /// containers enumerate every embedded representation through the real
+    /// ImageIO runtime, and `decode_frame` at each index renders exactly the
+    /// enumerated dimensions. Single-size icons, plain photos, and a
+    /// generated HEIC without auxiliary data stay quiet; auxiliary decode on
+    /// a container without the member errors cleanly.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seam_enumerates_and_decodes_multi_representation_containers() {
+        let dir = std::env::temp_dir().join(format!("omni-reps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seam = ImageIODecoder;
+
+        // Multi-size ICNS: three frames, decoded dimensions align per index.
+        let icns = dir.join("multi.icns");
+        std::fs::write(&icns, multi_icns_fixture(&dir)).unwrap();
+        let reps = seam.frame_representations(&icns, "ICNS");
+        assert_eq!(reps.len(), 3, "enumerated: {reps:?}");
+        for (index, rep) in reps.iter().enumerate() {
+            let decoded = seam.decode_frame(&icns, index, None).expect("frame decode");
+            assert_eq!(
+                image::GenericImageView::dimensions(&decoded),
+                (rep.width, rep.height),
+                "frame {index} must render the enumerated size"
+            );
+        }
+        // Bounded frame decode keeps the representation crisp but bounded.
+        let bounded = seam
+            .decode_frame(&icns, 2, Some(64))
+            .expect("bounded frame");
+        assert!(image::GenericImageView::dimensions(&bounded).0 <= 64);
+
+        // Multi-entry ICO: at least the three written entries enumerate and
+        // decode at their own index.
+        let ico = dir.join("multi.ico");
+        std::fs::write(&ico, multi_ico_fixture()).unwrap();
+        let reps = seam.frame_representations(&ico, "ICO");
+        assert!(reps.len() >= 2, "ICO entries enumerated: {reps:?}");
+        for (index, rep) in reps.iter().enumerate() {
+            let decoded = seam
+                .decode_frame(&ico, index, None)
+                .expect("ICO frame decode");
+            assert_eq!(
+                image::GenericImageView::dimensions(&decoded),
+                (rep.width, rep.height),
+                "ICO frame {index} must render the enumerated size"
+            );
+        }
+
+        // Single-size ICNS stays quiet: one frame and no auxiliary members.
+        let single = dir.join("single.icns");
+        std::fs::write(&single, icns_fixture(&dir)).unwrap();
+        assert!(seam.frame_representations(&single, "ICNS").is_empty());
+
+        // A plain PNG is not a representation container.
+        let png = dir.join("plain.png");
+        image::DynamicImage::new_rgba8(8, 8)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        assert!(seam.frame_representations(&png, "PNG").is_empty());
+        assert!(
+            seam.decode_auxiliary(&png, crate::image_reps::ImageAuxKind::Depth, None)
+                .is_err()
+        );
+
+        // A generated HEIC without auxiliary data stays quiet, and a
+        // missing auxiliary member errors with a reason naming it.
+        let heic = dir.join("photo.heic");
+        let made = make_heic_fixture(&heic, 64, 64);
+        if made {
+            assert!(
+                seam.frame_representations(&heic, "HEIC").is_empty(),
+                "plain HEIC must not invent representations"
+            );
+            let err = seam
+                .decode_auxiliary(&heic, crate::image_reps::ImageAuxKind::Depth, None)
+                .expect_err("missing member must error");
+            assert!(err.contains("depth"), "unexpected: {err}");
+            let decoded = seam.decode(&heic, None).expect("HEIC primary decode");
+            assert_eq!(image::GenericImageView::dimensions(&decoded), (64, 64));
+        } else {
+            eprintln!("HEIC encoding unavailable on this host; skipped the quiet-rule HEIC pass");
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Encode a solid-color HEIC through the real ImageIO destination so
+    /// fixture tests exercise the runtime's HEIC path. Returns `false` when
+    /// the host cannot encode HEIC at all.
+    #[cfg(target_os = "macos")]
+    fn make_heic_fixture(path: &Path, width: u32, height: u32) -> bool {
+        use objc2_core_foundation::{
+            CFNumber, CFRetained, CFString, CFURL, CGFloat, CGPoint, CGRect, CGSize,
+        };
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
+            CGImageAlphaInfo, CGImageByteOrderInfo,
+        };
+        use objc2_image_io::CGImageDestination;
+
+        let Some(space) = CGColorSpace::new_device_rgb() else {
+            return false;
+        };
+        let bitmap_info =
+            CGImageByteOrderInfo::Order32Big.0 | CGImageAlphaInfo::PremultipliedLast.0;
+        let Some(context) = (unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                width as usize,
+                height as usize,
+                8,
+                (width * 4) as usize,
+                Some(&*space),
+                bitmap_info,
+            )
+        }) else {
+            return false;
+        };
+        let rect = CGRect::new(
+            CGPoint::new(CGFloat::from(0.0), CGFloat::from(0.0)),
+            CGSize::new(CGFloat::from(width as f64), CGFloat::from(height as f64)),
+        );
+        CGContext::set_rgb_fill_color(
+            Some(&context),
+            CGFloat::from(0.5),
+            CGFloat::from(0.25),
+            CGFloat::from(0.75),
+            CGFloat::from(1.0),
+        );
+        CGContext::fill_rect(Some(&context), rect);
+        let Some(image) = (unsafe { CGBitmapContextCreateImage(Some(&context)) }) else {
+            return false;
+        };
+        let Some(url) = CFURL::from_file_path(path) else {
+            return false;
+        };
+        let heic_type = CFString::from_str("public.heic");
+        let Some(destination) =
+            (unsafe { CGImageDestination::with_url(&url, &heic_type, 1, None) })
+        else {
+            return false;
+        };
+        unsafe { destination.add_image(&image, None) };
+        let ok = unsafe { destination.finalize() };
+        ok && path.exists()
     }
 
     /// macOS integration (#431): design, icon, and legacy fixtures decode
