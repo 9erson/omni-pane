@@ -216,6 +216,7 @@ pub(crate) enum PdfCommand {
     /// Cycle the PDF Metrics Inspector unit (#437):
     /// points → inches → centimeters → points.
     CycleMetricsUnit,
+    EditPermissions,
     ExportPdf,
     ExportRotated,
     MergePdf,

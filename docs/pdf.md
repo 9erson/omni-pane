@@ -16,7 +16,15 @@ PDF-compatible **Adobe Illustrator** files (`.ai` with an embedded PDF stream) o
 
 The Inspector also shows dimensions, rotation, text coverage, fonts, and annotation and form counts for the current page as it loads. It also shows the PDF version, access state, producer, creator, and document dates when available. The viewer examines the first 2,048 bookmarks and lists up to 256 annotations and 16 fonts per page.
 
-For a locked PDF, enter the password in the masked field. An explicit unlock reads up to 128 MiB and lasts only until the document reloads or closes. Protected documents are view only. Copy, export, and OCR are unavailable even after unlocking.
+For a locked PDF, enter the password in the masked field. An explicit unlock reads up to 128 MiB and lasts only until the document reloads or closes. Protected documents remain view only for ordinary page edits, copying, exports, and OCR. Changing their security settings requires the current owner password, even when the PDF opens without a prompt.
+
+## Edit Permissions
+
+Choose **Edit Permissions…** from the PDF context menu, palette, or Inspector. Set an open password to require it on every reopen. Set a separate owner password to restrict printing, copying text and graphics, adding annotations, inserting or deleting pages, or filling forms. Allowing annotations also permits form filling. Readers enforce these restrictions, so use an open password for confidentiality. An owner password alone lets anyone read the document.
+
+New settings replace the entire security configuration. Enter any passwords you want to keep again. Use up to 127 printable ASCII characters per new password. If you set only an open password, it also authorizes later security changes. To remove protection, enter the current owner password, leave both new fields empty, and allow every action.
+
+**Save PDF** updates the original and reloads it, prompting for the new open password if set. **Export Copy** writes all pages to a new sibling and keeps unsaved page edits in the current tab. Both include pending page edits. Cancel discards the dialog. Rewriting a signed document can invalidate its signature.
 
 ## Export a copy
 
@@ -32,7 +40,9 @@ Each completed file appears beside the original, with a numbered suffix if neede
 
 ## Implementation notes
 
-The PDFium worker owns document handles. The viewer maps visible rows to physical page indices and requests only visible thumbnails, with a separate 8 MiB bitmap cache. Page metadata loads alongside the selection layout. Review data and navigation panels are transient.
+The PDFium worker owns document handles. For permission writes (#440), `omni_core::pdf_permissions` validates the plan and uses `lopdf` for standard PDF 2.0 AES-256 encryption with a fresh file key. Protected sources require owner authentication against the original file. The worker reopens the output in PDFium and checks its page count before atomic replacement or no-clobber publication. Passwords stay in memory for the operation and never enter session state.
+
+The viewer maps visible rows to physical page indices and requests only visible thumbnails, with a separate 8 MiB bitmap cache. Page metadata loads alongside the selection layout. Review data and navigation panels are transient.
 
 `omni_core::pdf_export` validates and expands ranges and publishes completed files through a no-replace hard link from a synced temporary sibling. Filesystems that disallow hard links refuse the export. The worker checks the source stamp captured on open before and during export. The fingerprint covers the file ends, so a change confined to the middle with preserved size and modification time can go undetected. PDF assembly and rotation operate on a fresh PDFium document. The original is never opened for writing.
 

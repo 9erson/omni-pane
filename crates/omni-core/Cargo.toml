@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+lopdf = { version = "0.48", default-features = false }
+getrandom = "0.4"
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 infer.workspace = true

@@ -1,0 +1,348 @@
+//! One-shot permission writes. The worker owns the only copy of the plan
+//! outside the masked fields and never stores credentials in document state.
+use super::*;
+use gpui_component::{checkbox::Checkbox, input::Escape};
+
+pub(super) struct SavePermissions {
+    pub path: PathBuf,
+    pub expected: Stamp,
+    pub copy: bool,
+    pub current_owner: String,
+    pub plan: PermissionPlan,
+}
+
+impl SavePermissions {
+    pub(super) fn run(self, pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Result<PathBuf, String> {
+        let check = || crate::file_watch::check_save_conflict(&self.path, Some(self.expected));
+        check()?;
+        if !self.copy
+            && (self
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ai"))
+                || self.path.ancestors().any(|p| {
+                    p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lpdf"))
+                }))
+        {
+            return Err(
+                "Illustrator files and localized bundles are read only · export a PDF copy instead"
+                    .into(),
+            );
+        }
+        let protected = !export::unprotected(doc);
+        // PDFium's save API cannot preserve security. Authenticate against
+        // the original encrypted bytes, never against a decrypted snapshot.
+        let bytes = if protected {
+            if self.expected.len > 128 * 1024 * 1024 {
+                return Err("Protected PDF exceeds the 128 MiB unlock limit".into());
+            }
+            fs::read(&self.path).map_err(|e| e.to_string())?
+        } else {
+            doc.save_to_bytes()
+                .map_err(|_| "Cannot serialize PDF edits")?
+        };
+        let output = self
+            .plan
+            .apply(&bytes, protected.then_some(self.current_owner.as_str()))?;
+        // Verify with the actual viewer before either publication path.
+        {
+            let reopened = pdfium
+                .load_pdf_from_byte_slice(&output, self.plan.open_password())
+                .map_err(|_| "Cannot reopen the updated PDF")?;
+            if reopened.pages().len() != doc.pages().len() {
+                return Err("PDF page count changed while writing permissions".into());
+            }
+        }
+        if self.copy {
+            let stem = self
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or("Missing file name")?;
+            publish_copy(
+                &self.path.with_file_name(format!("{stem}-copy.pdf")),
+                |file| {
+                    io::Write::write_all(file, &output).map_err(|e| e.to_string())?;
+                    check()
+                },
+            )
+        } else {
+            if fs::metadata(&self.path)
+                .map_err(|e| e.to_string())?
+                .permissions()
+                .readonly()
+            {
+                return Err("Read-only PDF · export a copy instead".into());
+            }
+            save_pdf_atomic(&self.path, &output, Some(self.expected))?;
+            Ok(self.path)
+        }
+    }
+}
+
+pub(super) struct PermissionDialog {
+    current: Option<Entity<InputState>>,
+    open: Entity<InputState>,
+    owner: Entity<InputState>,
+    allowed: [bool; 5],
+    error: Option<String>,
+}
+
+impl PdfView {
+    pub(super) fn edit_permissions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.permission_dialog.is_some() || self.saving_pdf || self.exporting.is_some() {
+            return;
+        }
+        if self.doc.is_none() || self.page_mutation {
+            self.export_message =
+                Some("Wait for an unlocked PDF to finish loading or editing".into());
+            cx.notify();
+            return;
+        }
+        self.close_search(w, cx);
+        self.export_format = None;
+        self.export_message = None;
+        self.next_batch = None;
+        self.scans = None;
+        let mut field = || cx.new(|cx| InputState::new(w, cx).masked(true));
+        let current = self.info.protected.then(&mut field);
+        let open = field();
+        let owner = field();
+        if let Some(input) = &current {
+            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
+                .detach();
+        }
+        current
+            .as_ref()
+            .unwrap_or(&open)
+            .update(cx, |input, cx| input.focus(w, cx));
+        self.permission_dialog = Some(PermissionDialog {
+            current,
+            open,
+            owner,
+            allowed: [true; 5],
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_permissions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.saving_pdf {
+            return;
+        }
+        self.permission_dialog = None;
+        // The watcher records a change while the dialog is open but defers
+        // reloading. On Cancel, rejoin the disk revision if no edits remain.
+        if !self.session.is_dirty()
+            && self
+                .shell
+                .watch
+                .observed()
+                .is_some_and(|s| s.changed_from(&self.info.stamp))
+        {
+            self.reload(w, cx);
+        }
+        w.focus(&self.shell.focus);
+        cx.notify();
+    }
+
+    pub(super) fn write_permissions(&mut self, copy: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let (Some(dialog), Some(doc)) = (&mut self.permission_dialog, &self.doc) else {
+            return;
+        };
+        if self.saving_pdf || self.page_mutation {
+            return;
+        }
+        let value = |field: &Entity<InputState>| field.read(cx).value().to_string();
+        let current_owner = dialog.current.as_ref().map(value).unwrap_or_default();
+        if self.info.protected && current_owner.is_empty() {
+            dialog.error = Some("Enter the current owner password to change permissions".into());
+            cx.notify();
+            return;
+        }
+        let plan =
+            match PermissionPlan::new(value(&dialog.open), value(&dialog.owner), dialog.allowed) {
+                Ok(plan) => plan,
+                Err(reason) => {
+                    dialog.error = Some(reason.into());
+                    cx.notify();
+                    return;
+                }
+            };
+        let request = SavePermissions {
+            path: self.path.clone(),
+            expected: self.info.stamp,
+            copy,
+            current_owner,
+            plan,
+        };
+        let (reply, rx) = oneshot::channel();
+        if doc
+            .tx
+            .send(WorkerReq::SetPermissions {
+                doc_id: doc.id,
+                request,
+                reply,
+            })
+            .is_err()
+        {
+            dialog.error = Some("PDF worker unavailable".into());
+            cx.notify();
+            return;
+        }
+        self.saving_pdf = true;
+        dialog.error = None;
+        let generation = self.shell.watch.generation();
+        cx.notify();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = rx
+                .await
+                .unwrap_or_else(|_| Err("PDF worker unavailable".into()));
+            let _ = weak.update_in(cx, |this, w, cx| {
+                this.saving_pdf = false;
+                if !this.shell.watch.fresh(generation) {
+                    return;
+                }
+                match result {
+                    Ok(path) => {
+                        if copy {
+                            this.close_permissions(w, cx);
+                            this.export_message = Some(format!("Saved copy · {}", name(&path)));
+                        } else {
+                            this.session.commit_saved();
+                            w.focus(&this.shell.focus);
+                            this.reload(w, cx);
+                        }
+                    }
+                    Err(reason) => {
+                        if let Some(dialog) = &mut this.permission_dialog {
+                            dialog.error = Some(reason);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn permissions_panel(
+        &self,
+        dialog: &PermissionDialog,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let row = |label: &'static str, field: &Entity<InputState>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(155.)).child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(field).small().disabled(self.saving_pdf)),
+                )
+        };
+        let explanation = "New settings replace existing protection. To remove protection, leave both new passwords blank and allow everything.";
+        let panel = div()
+            .id("pdf-permissions")
+            .max_h(gpui::relative(0.8))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(cx.theme().popover)
+            .text_size(px(13.))
+            .on_action(cx.listener(|this, _: &Escape, w, cx| this.close_permissions(w, cx)))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Edit Permissions"),
+            )
+            .child(explanation)
+            .when_some(dialog.current.as_ref(), |el, field| {
+                el.child(row("Current owner password", field))
+            })
+            .child(row("New open password", &dialog.open))
+            .child(row("New owner password", &dialog.owner))
+            .child("Allow readers to");
+        let mut switches = div().flex().flex_wrap().gap_2();
+        for (i, label) in [
+            "Print",
+            "Copy text and graphics",
+            "Add annotations",
+            "Insert or delete pages",
+            "Fill forms",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            switches = switches.child(
+                Checkbox::new(("pdf-allow", i))
+                    .label(label)
+                    .checked(dialog.allowed[i])
+                    .disabled(self.saving_pdf)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        if let Some(dialog) = &mut this.permission_dialog {
+                            dialog.allowed[i] = *checked;
+                            if i == 2 && *checked {
+                                dialog.allowed[4] = true;
+                            }
+                            if i == 4 && !*checked {
+                                dialog.allowed[2] = false;
+                            }
+                            dialog.error = None;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let busy = self.saving_pdf;
+        let disabled = busy
+            || dialog
+                .current
+                .as_ref()
+                .is_some_and(|f| f.read(cx).value().is_empty());
+        let hint = "Restrictions require an owner password and a compatible reader. Annotations include form filling.";
+        panel
+            .child(switches)
+            .child(div().text_color(cx.theme().muted_foreground).child(hint))
+            .when_some(dialog.error.clone(), |el, reason| el.child(reason))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("pdf-permissions-save")
+                            .small()
+                            .primary()
+                            .disabled(disabled)
+                            .label(if busy { "Saving…" } else { "Save PDF" })
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.write_permissions(false, w, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("pdf-permissions-copy")
+                            .small()
+                            .disabled(disabled)
+                            .label("Export Copy")
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.write_permissions(true, w, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("pdf-permissions-cancel")
+                            .small()
+                            .disabled(busy)
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, w, cx| this.close_permissions(w, cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+}

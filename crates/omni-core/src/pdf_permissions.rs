@@ -1,0 +1,213 @@
+//! Runtime-only PDF security settings. No Debug or serialization for credentials.
+use lopdf::{
+    Document, EncryptionState, EncryptionVersion, LoadOptions, Object, Permissions,
+    encryption::crypt_filters::{Aes256CryptFilter, CryptFilter},
+};
+use std::{collections::BTreeMap, sync::Arc};
+
+pub struct PermissionPlan {
+    open: String,
+    owner: String,
+    permissions: Permissions,
+}
+
+const INVALID: &str = "Cannot safely read this PDF for permission changes";
+const WRITE: &str = "Cannot write PDF security settings";
+const AUTH: &str = "Enter the current owner password to change permissions";
+
+impl PermissionPlan {
+    /// The five switches are printing, copying, annotations, assembly and forms.
+    pub fn new(open: String, owner: String, allowed: [bool; 5]) -> Result<Self, &'static str> {
+        let [print, copy, annotate, assemble, fill] = allowed;
+        if [&open, &owner]
+            .iter()
+            .any(|s| s.len() > 127 || s.bytes().any(|b| !(32..=126).contains(&b)))
+        {
+            return Err("Use up to 127 printable ASCII characters per new password");
+        }
+        if owner.is_empty() && allowed != [true; 5] {
+            return Err("Set an owner password to restrict permissions");
+        }
+        if !owner.is_empty() && owner == open {
+            return Err("Use different open and owner passwords");
+        }
+        if annotate && !fill {
+            return Err("PDF annotations also allow form filling");
+        }
+        let mut permissions = Permissions::COPYABLE_FOR_ACCESSIBILITY;
+        permissions.set(
+            Permissions::PRINTABLE | Permissions::PRINTABLE_IN_HIGH_QUALITY,
+            print,
+        );
+        permissions.set(Permissions::COPYABLE, copy);
+        permissions.set(Permissions::ANNOTABLE, annotate);
+        permissions.set(Permissions::ASSEMBLABLE, assemble);
+        permissions.set(Permissions::FILLABLE, fill);
+        permissions.set(Permissions::MODIFIABLE, allowed == [true; 5]);
+        Ok(Self {
+            open,
+            owner,
+            permissions,
+        })
+    }
+
+    pub fn open_password(&self) -> Option<&str> {
+        (!self.open.is_empty()).then_some(&self.open)
+    }
+
+    /// Supply Some only when the source reader reports a protected PDF.
+    /// Refuse disagreement between parsers instead of silently stripping protection.
+    pub fn apply(
+        &self,
+        input: &[u8],
+        current_owner: Option<&str>,
+    ) -> Result<Vec<u8>, &'static str> {
+        let mut doc = Document::load_mem(input).map_err(|_| INVALID)?;
+        if (doc.is_encrypted() || doc.was_encrypted()) != current_owner.is_some() {
+            return Err(AUTH);
+        }
+        let current_owner = current_owner.unwrap_or_default();
+        if doc.is_encrypted() {
+            if current_owner.is_empty() {
+                return Err(AUTH);
+            }
+            doc.authenticate_owner_password(current_owner)
+                .map_err(|_| AUTH)?;
+            doc = Document::load_mem_with_options(input, LoadOptions::with_password(current_owner))
+                .map_err(|_| INVALID)?;
+        } else if let Some(state) = doc.encryption_state.as_ref() {
+            // An empty user password makes lopdf open the document automatically.
+            // Authenticate the owner against its security dictionary even then.
+            let mut auth = Document::new();
+            auth.trailer = doc.trailer.clone();
+            let id = auth.add_object(state.encode().map_err(|_| INVALID)?);
+            auth.trailer.set("Encrypt", id);
+            if current_owner.is_empty() {
+                return Err(AUTH);
+            }
+            auth.authenticate_owner_password(current_owner)
+                .map_err(|_| AUTH)?;
+        }
+        doc.encryption_state = None;
+        if doc.is_encrypted() || doc.get_pages().is_empty() {
+            return Err(INVALID);
+        }
+        if !self.owner.is_empty() || !self.open.is_empty() {
+            let mut key = [0u8; 32];
+            getrandom::fill(&mut key).map_err(|_| WRITE)?;
+            if !doc.trailer.has(b"ID") {
+                let mut id = [0u8; 16];
+                getrandom::fill(&mut id).map_err(|_| WRITE)?;
+                let id = Object::string_literal(id.to_vec());
+                doc.trailer.set("ID", vec![id.clone(), id]);
+            }
+            doc.version = "2.0".into();
+            let filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+            let state = EncryptionState::try_from(EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), filter)]),
+                file_encryption_key: &key,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: if self.owner.is_empty() {
+                    &self.open
+                } else {
+                    &self.owner
+                },
+                user_password: &self.open,
+                permissions: self.permissions,
+            })
+            .map_err(|_| WRITE)?;
+            doc.encrypt(&state).map_err(|_| WRITE)?;
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).map_err(|_| WRITE)?;
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Vec<u8> {
+        let mut pdf = String::from("%PDF-1.7\n");
+        let mut offsets = String::new();
+        for (i, obj) in [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources <<>> /Contents 4 0 R >>",
+            "<< /Length 12 >>\nstream\n(secret) Tj\nendstream",
+        ]
+        .iter()
+        .enumerate()
+        {
+            offsets.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+            pdf.push_str(&format!("{} 0 obj\n{obj}\nendobj\n", i + 1));
+        }
+        let xref = pdf.len();
+        pdf.push_str(&format!("xref\n0 5\n0000000000 65535 f \n{offsets}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"));
+        pdf.into_bytes()
+    }
+
+    #[test]
+    fn pdf_permissions_round_trip() {
+        let plan = PermissionPlan::new(
+            "reader".into(),
+            "owner".into(),
+            [true, false, false, true, false],
+        )
+        .unwrap();
+        let bytes = plan.apply(&fixture(), None).unwrap();
+        assert!(!bytes.windows(6).any(|w| w == b"secret"));
+        let doc = lopdf::Document::load_mem(&bytes).unwrap();
+        assert!(doc.authenticate_password("wrong").is_err());
+        assert!(doc.authenticate_password("").is_err());
+        assert!(doc.authenticate_owner_password("reader").is_err());
+        doc.authenticate_owner_password("owner").unwrap();
+        let flags = doc
+            .get_encrypted()
+            .unwrap()
+            .get(b"P")
+            .unwrap()
+            .as_i64()
+            .unwrap();
+        assert_eq!(flags & 0xd34, 0xc04);
+        let doc =
+            Document::load_mem_with_options(&bytes, LoadOptions::with_password("reader")).unwrap();
+        assert!(doc.get_page_content((3, 0)).starts_with(b"(secret)"));
+    }
+
+    #[test]
+    fn pdf_permissions_reject_ambiguous_or_ineffective_settings() {
+        for (open, owner, allowed) in [
+            ("reader", "", [false; 5]),
+            ("same", "same", [false; 5]),
+            ("a\0b", "admin", [true; 5]),
+            ("", "owner", [true, true, true, true, false]),
+        ] {
+            assert!(PermissionPlan::new(open.into(), owner.into(), allowed).is_err());
+        }
+        assert!(PermissionPlan::new("x".repeat(128), String::new(), [true; 5]).is_err());
+    }
+
+    #[test]
+    fn pdf_permissions_owner_only_can_be_rekeyed_and_cleared() {
+        let restrict = PermissionPlan::new(String::new(), "owner".into(), [false; 5]).unwrap();
+        let bytes = restrict.apply(&fixture(), None).unwrap();
+        let doc = Document::load_mem(&bytes).unwrap();
+        assert_eq!(doc.get_pages().len(), 1);
+        assert!(doc.was_encrypted());
+        let change = PermissionPlan::new("new".into(), String::new(), [true; 5]).unwrap();
+        assert!(change.apply(&bytes, None).is_err());
+        assert!(change.apply(&bytes, Some("wrong")).is_err());
+        assert!(change.apply(&fixture(), Some("owner")).is_err());
+        let updated = change.apply(&bytes, Some("owner")).unwrap();
+        let clear = PermissionPlan::new(String::new(), String::new(), [true; 5]).unwrap();
+        assert!(clear.apply(&updated, Some("owner")).is_err());
+        let plain = clear.apply(&updated, Some("new")).unwrap();
+        let doc = Document::load_mem(&plain).unwrap();
+        assert!(!doc.is_encrypted() && !doc.was_encrypted());
+        assert_eq!(doc.get_pages().len(), 1);
+    }
+}

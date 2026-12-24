@@ -758,6 +758,7 @@ pub(crate) fn inspector_transforms(
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
                     crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng
                         | crate::viewer_commands::PdfCommand::ExportAllPagesAsPng
+                        | crate::viewer_commands::PdfCommand::EditPermissions
                         | crate::viewer_commands::PdfCommand::ExportPdf
                         | crate::viewer_commands::PdfCommand::ExportRotated
                         | crate::viewer_commands::PdfCommand::MergePdf
@@ -1041,6 +1042,7 @@ mod tests {
                 "Export PDF Text as TXT…",
                 "Export PDF Annotations as Markdown…",
                 "Review PDF OCR…",
+                "Edit Permissions…",
             ]
         );
     }

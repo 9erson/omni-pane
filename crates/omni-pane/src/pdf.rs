@@ -1,5 +1,6 @@
 mod export;
 mod ocr;
+mod permissions;
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
@@ -20,6 +21,7 @@ use gpui_component::{
 };
 use image::{Frame, RgbaImage};
 use omni_core::pdf_export::{batch_range, page_indices, publish_copy};
+use omni_core::pdf_permissions::PermissionPlan;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{Id, MediaState, Resource, ZoomState};
 use pdfium_render::prelude::*;
@@ -386,6 +388,11 @@ enum WorkerReq {
         mutation: PageMutation,
         reply: oneshot::Sender<Result<MutationOutcome, String>>,
     },
+    SetPermissions {
+        doc_id: u64,
+        request: permissions::SavePermissions,
+        reply: oneshot::Sender<Result<PathBuf, String>>,
+    },
     /// Atomic in-place save of the edited document (#438): serialize in the
     /// worker, re-verify the on-disk stamp just before the rename, and
     /// report the fresh stamp so the watch lifecycle re-arms.
@@ -710,6 +717,17 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             } => {
                 let result =
                     mutate_document_in_worker(pdfium, &mut docs, &mut history, doc_id, mutation);
+                let _ = reply.send(result);
+            }
+            WorkerReq::SetPermissions {
+                doc_id,
+                request,
+                reply,
+            } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .and_then(|doc| request.run(pdfium, doc));
                 let _ = reply.send(result);
             }
             WorkerReq::SaveDocument {
@@ -1708,6 +1726,7 @@ pub struct PdfView {
 
     info: DocumentInfo,
     page_info: PageBitmapLru<PageInfo>,
+    permission_dialog: Option<permissions::PermissionDialog>,
     password_input: Entity<InputState>,
     range_input: Entity<InputState>,
     export_format: Option<Format>,
@@ -1896,6 +1915,7 @@ impl PdfView {
             backing_scale: (window.scale_factor() as f64).clamp(1.0, 2.0),
             info: DocumentInfo::default(),
             page_info: PageBitmapLru::new(4 * 1024 * 1024),
+            permission_dialog: None,
             password_input,
             range_input,
             export_format: None,
@@ -1990,7 +2010,11 @@ impl PdfView {
                 // spreadsheet viewer — unsaved edits are never silently
                 // discarded. Saving is refused too (the disk stamp moved),
                 // so Revert to Saved is the way back to the external copy.
-                if this.session.is_dirty() || this.page_mutation {
+                if this.session.is_dirty()
+                    || this.page_mutation
+                    || this.saving_pdf
+                    || this.permission_dialog.is_some()
+                {
                     this.edit_status =
                         Some("The file changed on disk · save or revert to reload it".to_owned());
                     cx.notify();
@@ -2495,6 +2519,9 @@ impl PdfView {
     /// Whether page edits may run right now, with the honest refusal reason.
     /// Permission-restricted documents and failed opens never edit.
     fn page_edit_blocker(&self) -> Option<&'static str> {
+        if self.saving_pdf || self.permission_dialog.is_some() {
+            return Some("Finish saving or close Edit Permissions first");
+        }
         omni_core::pdf_edit::page_edit_blocker(self.info.protected, self.doc.is_some())
     }
 
@@ -3065,7 +3092,19 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) {
         use crate::viewer_commands::PdfCommand;
+        if self.permission_dialog.is_some() {
+            match cmd {
+                PdfCommand::CloseFind | PdfCommand::CancelHudEdit => {
+                    self.close_permissions(window, cx)
+                }
+                PdfCommand::SaveDocument => self.write_permissions(false, window, cx),
+                PdfCommand::SaveCopy => self.write_permissions(true, window, cx),
+                _ => {}
+            }
+            return;
+        }
         match cmd {
+            PdfCommand::EditPermissions => self.edit_permissions(window, cx),
             PdfCommand::ZoomIn
             | PdfCommand::ZoomOut
             | PdfCommand::ZoomBy(_)
@@ -3742,6 +3781,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.permission_dialog = None;
         // Replace the masked editor as well as its value to discard undo history.
         if password.is_some() || self.error.as_deref() == Some(ENCRYPTED_REASON) {
             self.password_input = Self::new_password_input(window, cx);
@@ -4896,7 +4936,7 @@ impl PdfView {
         let Some(drag) = self.rail_drag.take() else {
             return;
         };
-        if !drag.active {
+        if !drag.active || self.page_edit_blocker().is_some() {
             return;
         }
         let from = drag.from;
@@ -5727,7 +5767,12 @@ impl Render for PdfView {
                     })
                     .child(page_area),
             )
-            .child(self.render_hud_overlay(window, cx));
+            .when_some(self.permission_dialog.as_ref(), |el, dialog| {
+                el.child(self.permissions_panel(dialog, cx))
+            })
+            .when(self.permission_dialog.is_none(), |el| {
+                el.child(self.render_hud_overlay(window, cx))
+            });
 
         div()
             .id("pdf-viewer-menu")
@@ -7396,6 +7441,76 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn worker_pdf_permissions_exports_edited_pages_and_requires_owner_for_changes() {
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-permissions-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("original.pdf");
+        let source = build_searchable_test_pdf(&["discard", "retained"]);
+        fs::write(&path, &source).unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4480, path.clone());
+        mutate(&worker, 4480, PageMutation::Delete { indices: vec![0] });
+        let write = |doc_id, path: &Path, expected, copy, owner: &str, plan| {
+            let (reply, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::SetPermissions {
+                    doc_id,
+                    request: permissions::SavePermissions {
+                        path: path.to_owned(),
+                        expected,
+                        copy,
+                        current_owner: owner.into(),
+                        plan,
+                    },
+                    reply,
+                })
+                .unwrap();
+            smol::block_on(rx).unwrap()
+        };
+        let plan = PermissionPlan::new(
+            "reader".into(),
+            "admin".into(),
+            [false, false, false, true, true],
+        )
+        .unwrap();
+        let copy = write(4480, &path, stamp, true, "", plan).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), source);
+        let open = |password: Option<&str>| {
+            let (reply, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::Open {
+                    doc_id: 4481,
+                    path: copy.clone(),
+                    password: password.map(str::to_owned),
+                    reply,
+                })
+                .unwrap();
+            smol::block_on(rx).unwrap().result
+        };
+        assert!(open(None).is_err());
+        assert!(open(Some("incorrect")).is_err());
+        let loaded = open(Some("reader")).unwrap();
+        assert!(loaded.info.protected);
+        assert_eq!(loaded.page_sizes.len(), 1);
+        assert_eq!(page_of_needle(&worker, 4481, "retained"), Some(0));
+        let clear = || PermissionPlan::new(String::new(), String::new(), [true; 5]).unwrap();
+        let stamp = loaded.info.stamp;
+        assert!(write(4481, &copy, stamp, false, "reader", clear()).is_err());
+        write(4481, &copy, stamp, false, "admin", clear()).unwrap();
+        let cleared = open(None).unwrap();
+        assert!(!cleared.info.protected);
+        fs::write(&copy, &source).unwrap();
+        assert!(write(4481, &copy, cleared.info.stamp, false, "", clear()).is_err());
+        assert_eq!(fs::read(&copy).unwrap(), source);
+        for doc_id in [4480, 4481] {
+            worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[::core::prelude::v1::test]
     fn worker_page_mutations_reorder_delete_rotate_insert_and_round_trip_save() {
         let Ok(worker) = ensure_engine() else {
             // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
@@ -7759,6 +7874,25 @@ mod tests {
             click_count: 1,
             first_mouse: false,
         }
+    }
+
+    #[gpui::test]
+    fn pdf_permissions_command_gates_protected_saves_and_dismisses(cx: &mut gpui::TestAppContext) {
+        let (_, window, _) = edit_test_view(cx, "permissions");
+        window
+            .update(cx, |this, w, cx| {
+                use crate::viewer_commands::PdfCommand;
+                this.info.protected = true;
+                this.apply_pdf_command(PdfCommand::EditPermissions, w, cx);
+                assert!(this.permission_dialog.is_some());
+                this.write_permissions(false, w, cx);
+                assert!(!this.saving_pdf);
+                assert!(this.permission_dialog.is_some());
+                this.apply_pdf_command(PdfCommand::CloseFind, w, cx);
+                assert!(this.permission_dialog.is_none());
+                assert!(!this.is_dirty());
+            })
+            .unwrap();
     }
 
     #[gpui::test]
