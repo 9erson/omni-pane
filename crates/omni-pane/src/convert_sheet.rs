@@ -22,6 +22,7 @@ use omni_core::convert::{
 use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
 use omni_core::tools::ToolCapabilities;
 
+pub(crate) mod chain;
 mod presets;
 
 use crate::Workspace;
@@ -161,6 +162,8 @@ pub(crate) struct ConvertSheet {
     pub(crate) suffix: Option<String>,
     /// Name field while saving the form as a preset.
     pub(crate) save_name: Option<Entity<InputState>>,
+    /// The step chain, once "+ Add Step" was used (#637).
+    pub(crate) chain: Option<chain::ChainState>,
 }
 
 impl ConvertSheet {
@@ -803,6 +806,7 @@ impl Workspace {
             batch,
             suffix: None,
             save_name: None,
+            chain: None,
         };
         if let Some(target) = initial_target {
             sheet.select_target(target, window, cx);
@@ -1129,6 +1133,10 @@ impl Workspace {
         let Some(sheet) = self.convert_sheet_mut() else {
             return;
         };
+        if sheet.chain.is_some() {
+            self.chain_run(window, cx);
+            return;
+        }
         if !sheet.can_run() {
             cx.notify();
             return;
@@ -1322,11 +1330,18 @@ pub(crate) fn render_overlay_convert(
     let danger = cx.theme().danger;
     let filtered = sheet.filtered_targets(cx);
     let selected = sheet.selected_option();
-    let can_run = sheet.can_run();
-    let preview = sheet.preview_name().map(str::to_owned);
+    let chain = sheet.chain.as_ref();
+    let can_run = chain.map_or_else(|| sheet.can_run(), |chain| chain.can_run(cx));
+    // A chain lists its own outputs and skipped files.
+    let preview = sheet
+        .preview_name()
+        .filter(|_| chain.is_none())
+        .map(str::to_owned);
     let batch = sheet.batch.as_ref();
     let choosing_target = batch.is_none() || sheet.operation != OperationKind::Optimize;
-    let batch_summary = batch.map(|batch| render_batch_summary(batch, cx));
+    let batch_summary = batch
+        .filter(|_| chain.is_none())
+        .map(|batch| render_batch_summary(batch, cx));
 
     let target_chips: Vec<_> = filtered
         .into_iter()
@@ -1409,6 +1424,9 @@ pub(crate) fn render_overlay_convert(
         .collect();
 
     let fidelity_notes = selected.map(|opt| {
+        if chain.is_some() {
+            return Vec::new();
+        }
         if let Some(batch) = batch {
             return batch.plan.notes.clone();
         }
@@ -1425,6 +1443,7 @@ pub(crate) fn render_overlay_convert(
         };
         convert::fidelity_notes(&route, &sheet.source.info, &sheet.values)
     });
+    let fidelity_notes = chain.map(chain::notes).or(fidelity_notes);
 
     div()
         .w(px(520.))
@@ -1503,6 +1522,7 @@ pub(crate) fn render_overlay_convert(
                 .gap_2()
                 .children(form_rows),
         )
+        .child(chain::render(sheet, cx))
         .when_some(fidelity_notes.filter(|n| !n.is_empty()), |el, notes| {
             el.child(
                 div()
@@ -1563,7 +1583,9 @@ pub(crate) fn render_overlay_convert(
                         .primary()
                         .tab_index(901)
                         .disabled(!can_run)
-                        .label(if sheet.operation == OperationKind::Optimize {
+                        .label(if chain.is_some() {
+                            "Run Pipeline"
+                        } else if sheet.operation == OperationKind::Optimize {
                             "Optimize"
                         } else {
                             "Convert"

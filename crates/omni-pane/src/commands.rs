@@ -165,6 +165,8 @@ pub(super) enum Command {
     BatchOptimize,
     /// Run a saved or built-in conversion preset (#626), keyed by its id.
     RunPreset(u64),
+    /// Run a saved or built-in pipeline recipe (#637), keyed by its id.
+    RunPipeline(u64),
     /// Unified global Toggle Hidden Files (#354): flips the single saved
     /// `show_hidden_files` preference and live-syncs the Explorer sidebar
     /// and every directory tab across all open windows via the shared
@@ -1620,6 +1622,7 @@ impl Workspace {
             }
             Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
             Command::RunPreset(key) => self.run_preset(key, w, cx),
+            Command::RunPipeline(key) => self.run_pipeline(key, w, cx),
             Command::Zen => {
                 self.state.toggle_zen(&mut self.zen);
                 self.ensure_visible(w, cx);

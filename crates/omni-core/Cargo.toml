@@ -43,7 +43,7 @@ lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "x
 ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 memchr = "2"
 tar = { version = "0.4", default-features = false }
-zip = { version = "4.2", default-features = false, features = ["deflate"] }
+zip = { version = "4.2", default-features = false, features = ["aes-crypto", "deflate"] }
 sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "bzip2", "ppmd"] }
 unrar = "0.5"
 tempfile = "3"

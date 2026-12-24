@@ -84,6 +84,7 @@ pub mod pdf_reading;
 pub mod pdf_redact;
 pub mod pdf_selection;
 pub mod pdf_signature;
+pub mod pipeline;
 pub mod presentation;
 pub mod presets;
 pub mod print_options;

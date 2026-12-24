@@ -1,0 +1,744 @@
+//! Chained multi-step pipelines (#637): an ordered chain of local transforms,
+//! optionally closed by one fan-in step over every per-item output.
+//!
+//! [`validate_pipeline`] checks the whole chain before anything touches disk
+//! and yields a [`PipelinePlan`]; [`PipelinePlan::into_job`] runs it with every
+//! intermediate inside one private [`JobStage`].
+
+mod pdf;
+mod run;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::convert::{
+    BatchSource, FidelityNote, FidelitySeverity, FormatCategory, FormatId, OperationKind,
+    OptionValue, OptionValues, RouteProvider, SourceInfo, fidelity_notes, registry_routes,
+    resolve_route, validate_options_for,
+};
+use crate::media_transforms::{SourceImageFormat, source_format_for};
+use crate::presets::{from_toml, without_secrets};
+use crate::tools::ToolCapabilities;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
+/// The name a target is saved under: its extension, or its label when the
+/// extension belongs to another format (ALAC shares `.m4a`).
+pub fn target_key(format: FormatId) -> String {
+    let ext = format.extension();
+    if FormatId::from_extension(ext) == Some(format) {
+        ext.to_owned()
+    } else {
+        format.label().to_ascii_lowercase()
+    }
+}
+
+fn target_named(key: &str) -> Option<FormatId> {
+    FormatId::ALL
+        .iter()
+        .copied()
+        .find(|format| format.label().eq_ignore_ascii_case(key))
+        .filter(|format| target_key(*format) == key.to_ascii_lowercase())
+        .or_else(|| FormatId::from_extension(key))
+}
+
+/// One stage of a chain. [`Self::MergePdf`] and [`Self::Zip`] are fan-in
+/// stages and may only come last.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum PipelineStep {
+    Convert {
+        target: String,
+        #[serde(default, serialize_with = "without_secrets")]
+        options: BTreeMap<String, toml::Value>,
+    },
+    Optimize {
+        #[serde(default, serialize_with = "without_secrets")]
+        options: BTreeMap<String, toml::Value>,
+    },
+    /// Shrink to fit inside `width` × `height`, keeping the format.
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    Watermark {
+        text: String,
+        #[serde(default)]
+        corner: Corner,
+    },
+    StripMetadata,
+    MergePdf,
+    Zip {
+        /// Ask for a password when the pipeline runs. It is never stored.
+        #[serde(default)]
+        encrypt: bool,
+    },
+}
+
+impl PipelineStep {
+    pub fn is_fan_in(&self) -> bool {
+        matches!(self, Self::MergePdf | Self::Zip { .. })
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Convert { target, .. } => match target_named(target) {
+                Some(format) => format!("Convert to {}", format.label()),
+                None => format!("Convert to {target}"),
+            },
+            Self::Optimize { .. } => "Optimize".into(),
+            Self::Resize { width, height } => format!("Resize to {width}×{height}"),
+            Self::Watermark { .. } => "Watermark".into(),
+            Self::StripMetadata => "Strip Metadata".into(),
+            Self::MergePdf => "Merge into PDF".into(),
+            Self::Zip { encrypt: false } => "Create ZIP".into(),
+            Self::Zip { encrypt: true } => "Create Encrypted ZIP".into(),
+        }
+    }
+}
+
+/// How final outputs are named. Publication never overwrites either way.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutputNaming {
+    /// Appended to each per-item output stem.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    /// Stem of the single fan-in output; the recipe name otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PipelineRecipe {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Accepted source extensions. Empty means whatever the first step takes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    pub steps: Vec<PipelineStep>,
+    #[serde(skip_serializing_if = "is_default_naming")]
+    pub naming: OutputNaming,
+    /// Ships with the app; read-only.
+    #[serde(skip)]
+    pub builtin: bool,
+}
+
+fn is_default_naming(naming: &OutputNaming) -> bool {
+    *naming == OutputNaming::default()
+}
+
+impl PipelineRecipe {
+    /// Whether the first step can take `path`, from its name alone, so menus
+    /// can call it freely.
+    pub fn accepts_path(&self, path: &Path) -> bool {
+        let info = SourceInfo::from_path_hint(path);
+        self.accepts_source(info.as_ref())
+            && match self.steps.first() {
+                None => false,
+                Some(PipelineStep::Zip { .. }) => true,
+                Some(step) => info.is_some_and(|info| first_step_takes(step, &info)),
+            }
+    }
+
+    fn accepts_source(&self, info: Option<&SourceInfo>) -> bool {
+        self.sources.is_empty()
+            || info.is_some_and(|info| {
+                self.sources
+                    .iter()
+                    .any(|ext| FormatId::from_extension(ext) == Some(info.format))
+            })
+    }
+}
+
+fn first_step_takes(step: &PipelineStep, info: &SourceInfo) -> bool {
+    let routed = |operation, target| {
+        registry_routes().iter().any(|route| {
+            route.operation == operation
+                && route.target == target
+                && route.provider != RouteProvider::PlannedOnly
+                && route.supports_source(info)
+        })
+    };
+    match step {
+        PipelineStep::Convert { target, .. } => target_named(target)
+            .is_some_and(|target| target != info.format && routed(OperationKind::Convert, target)),
+        PipelineStep::Optimize { .. } => routed(OperationKind::Optimize, info.format),
+        PipelineStep::Resize { .. } | PipelineStep::Watermark { .. } => writable_image(info.format),
+        PipelineStep::StripMetadata => strippable(info.format),
+        PipelineStep::MergePdf => mergeable(info.format),
+        PipelineStep::Zip { .. } => true,
+    }
+}
+
+/// Formats a pixel step can read and write back.
+fn writable_image(format: FormatId) -> bool {
+    use FormatId as F;
+    matches!(
+        format,
+        F::Png | F::Jpeg | F::WebP | F::Bmp | F::Tiff | F::Gif | F::Heic | F::Avif | F::Jpeg2000
+    ) && (cfg!(target_os = "macos")
+        || matches!(format, F::Png | F::Jpeg | F::WebP | F::Bmp | F::Tiff))
+}
+
+fn strippable(format: FormatId) -> bool {
+    source_format_for(Path::new(&format!("x.{}", format.extension())))
+        .is_some_and(|f: SourceImageFormat| !f.is_native_decode_only())
+}
+
+fn mergeable(format: FormatId) -> bool {
+    format == FormatId::Pdf || format.category() == FormatCategory::Image
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FanIn {
+    MergePdf,
+    Zip { encrypt: bool },
+}
+
+impl FanIn {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::MergePdf => "pdf",
+            Self::Zip { .. } => "zip",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Action {
+    Route {
+        target: FormatId,
+        provider: RouteProvider,
+        values: OptionValues,
+    },
+    Watermark {
+        text: String,
+        corner: Corner,
+        format: FormatId,
+    },
+    Strip,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PlannedStep {
+    label: String,
+    action: Action,
+    /// The format this step writes.
+    output: FormatId,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PlannedItem {
+    source: PathBuf,
+    /// The linear steps to run, or why this file is left out.
+    steps: Result<Vec<PlannedStep>, String>,
+}
+
+/// A validated pipeline over concrete files.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PipelinePlan {
+    name: String,
+    items: Vec<PlannedItem>,
+    fan_in: Option<FanIn>,
+    naming: OutputNaming,
+    /// Distinct disclosures across every step.
+    pub notes: Vec<FidelityNote>,
+    /// Linear steps plus the fan-in stage.
+    step_count: usize,
+}
+
+impl PipelinePlan {
+    pub fn needs_password(&self) -> bool {
+        matches!(self.fan_in, Some(FanIn::Zip { encrypt: true }))
+    }
+
+    pub fn fan_in(&self) -> Option<FanIn> {
+        self.fan_in
+    }
+
+    pub fn runnable(&self) -> usize {
+        self.items.iter().filter(|i| i.steps.is_ok()).count()
+    }
+
+    pub fn skipped(&self) -> impl Iterator<Item = (&Path, &str)> {
+        self.items.iter().filter_map(|item| {
+            let reason = item.steps.as_ref().err()?;
+            Some((item.source.as_path(), reason.as_str()))
+        })
+    }
+
+    /// The output names the run would use now, before collision numbering.
+    pub fn wanted_outputs(&self) -> Vec<PathBuf> {
+        let runnable = self.items.iter().filter(|i| i.steps.is_ok());
+        match self.fan_in {
+            Some(fan_in) => runnable
+                .take(1)
+                .map(|item| self.fan_in_output(&item.source, fan_in))
+                .collect(),
+            None => runnable
+                .filter_map(|item| {
+                    let format = item.steps.as_ref().ok()?.last()?.output;
+                    Some(self.item_output(&item.source, format))
+                })
+                .collect(),
+        }
+    }
+
+    fn item_output(&self, source: &Path, format: FormatId) -> PathBuf {
+        let name = output_name(source, format, self.naming.suffix.as_deref());
+        source.with_file_name(name)
+    }
+
+    fn fan_in_output(&self, first: &Path, fan_in: FanIn) -> PathBuf {
+        let stem = self.naming.name.as_deref().unwrap_or(&self.name);
+        let stem = crate::jobs::sanitize_name(stem);
+        first.with_file_name(format!("{stem}.{}", fan_in.extension()))
+    }
+}
+
+/// `source`'s name carried to `format`, never equal to the source's own name.
+fn output_name(source: &Path, format: FormatId, suffix: Option<&str>) -> String {
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = format.extension();
+    let name = format!("{stem}{}.{ext}", suffix.unwrap_or_default());
+    let same = source
+        .file_name()
+        .is_some_and(|own| own.to_string_lossy().eq_ignore_ascii_case(&name));
+    if same {
+        format!("{stem}-processed.{ext}")
+    } else {
+        name
+    }
+}
+
+/// Why a step cannot take a file.
+enum Refusal {
+    /// The format does not fit: a skip at step one, an invalid chain later.
+    Format(String),
+    /// Wrong whatever the file: bad options or a missing engine.
+    Chain(String),
+}
+
+/// Check the whole chain against `sources` without writing anything.
+pub fn validate_pipeline(
+    recipe: &PipelineRecipe,
+    sources: &[BatchSource],
+    caps: &ToolCapabilities,
+) -> Result<PipelinePlan, String> {
+    if recipe.steps.is_empty() {
+        return Err("Add at least one step".into());
+    }
+    let fan_in_at = recipe.steps.iter().position(PipelineStep::is_fan_in);
+    if let Some(at) = fan_in_at
+        && at + 1 != recipe.steps.len()
+    {
+        return Err(format!(
+            "“{}” combines every file, so it must be the last step",
+            recipe.steps[at].label()
+        ));
+    }
+    let linear = &recipe.steps[..fan_in_at.unwrap_or(recipe.steps.len())];
+    let fan_in = match recipe.steps.last() {
+        Some(PipelineStep::MergePdf) => Some(FanIn::MergePdf),
+        Some(PipelineStep::Zip { encrypt }) => Some(FanIn::Zip { encrypt: *encrypt }),
+        _ => None,
+    };
+
+    let mut notes = Vec::new();
+    let mut items = Vec::with_capacity(sources.len());
+    for source in sources {
+        let steps = plan_item(recipe, linear, fan_in, source, caps, &mut notes)?;
+        items.push(PlannedItem {
+            source: source.path.clone(),
+            steps,
+        });
+    }
+    if !items.iter().any(|item| item.steps.is_ok()) {
+        let reason = items
+            .iter()
+            .find_map(|item| item.steps.as_ref().err())
+            .cloned()
+            .unwrap_or_else(|| "No file is selected".into());
+        return Err(format!("No file can run this pipeline: {reason}"));
+    }
+    match fan_in {
+        Some(FanIn::MergePdf) => note(
+            &mut notes,
+            FidelitySeverity::Info,
+            "Merged PDF",
+            "Images become one page each at one point per pixel, without metadata.",
+        ),
+        Some(FanIn::Zip { encrypt: true }) => note(
+            &mut notes,
+            FidelitySeverity::Info,
+            "AES-256 ZIP",
+            "Contents are encrypted; file names stay readable.",
+        ),
+        _ => {}
+    }
+    Ok(PipelinePlan {
+        name: recipe.name.clone(),
+        items,
+        fan_in,
+        naming: recipe.naming.clone(),
+        notes,
+        step_count: recipe.steps.len(),
+    })
+}
+
+fn note(
+    notes: &mut Vec<FidelityNote>,
+    severity: FidelitySeverity,
+    title: &str,
+    detail: impl Into<String>,
+) {
+    let note = FidelityNote {
+        severity,
+        title: title.into(),
+        detail: detail.into(),
+    };
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+}
+
+fn plan_item(
+    recipe: &PipelineRecipe,
+    linear: &[PipelineStep],
+    fan_in: Option<FanIn>,
+    source: &BatchSource,
+    caps: &ToolCapabilities,
+    notes: &mut Vec<FidelityNote>,
+) -> Result<Result<Vec<PlannedStep>, String>, String> {
+    // A ZIP with no transforms takes any readable file.
+    let zips_as_is = linear.is_empty() && matches!(fan_in, Some(FanIn::Zip { .. }));
+    let info = match &source.info {
+        Some(info) if source.problem.is_none() => Some(info),
+        _ if zips_as_is && source.path.is_file() => None,
+        _ => {
+            return Ok(Err(source
+                .problem
+                .clone()
+                .unwrap_or_else(|| "Unsupported format".into())));
+        }
+    };
+    if !recipe.accepts_source(info) {
+        return Ok(Err("Not accepted by this pipeline".into()));
+    }
+    let Some(info) = info else {
+        return Ok(Ok(Vec::new()));
+    };
+    let mut current = info.clone();
+    let mut planned = Vec::with_capacity(linear.len());
+    for (index, step) in linear.iter().enumerate() {
+        match plan_step(step, index, &current, caps, notes) {
+            Ok((action, output)) => {
+                planned.push(PlannedStep {
+                    label: step.label(),
+                    action,
+                    output,
+                });
+                let mut next = SourceInfo::new(output);
+                next.has_alpha = current.has_alpha && output.supports_alpha();
+                next.duration_ms = current.duration_ms;
+                current = next;
+            }
+            Err(Refusal::Format(reason)) if index == 0 => return Ok(Err(reason)),
+            Err(Refusal::Format(reason)) => {
+                return Err(format!(
+                    "Step {} cannot follow step {index}: {reason}",
+                    index + 1
+                ));
+            }
+            Err(Refusal::Chain(reason)) => {
+                return Err(format!("Step {}: {reason}", index + 1));
+            }
+        }
+    }
+    if fan_in == Some(FanIn::MergePdf) && !mergeable(current.format) {
+        let reason = format!("{} cannot be merged into a PDF", current.format.label());
+        return if linear.is_empty() {
+            Ok(Err(reason))
+        } else {
+            Err(format!("Step {}: {reason}", recipe.steps.len()))
+        };
+    }
+    Ok(Ok(planned))
+}
+
+fn plan_step(
+    step: &PipelineStep,
+    index: usize,
+    info: &SourceInfo,
+    caps: &ToolCapabilities,
+    notes: &mut Vec<FidelityNote>,
+) -> Result<(Action, FormatId), Refusal> {
+    let format = info.format;
+    match step {
+        PipelineStep::Convert { target, options } => {
+            let target = target_named(target)
+                .ok_or_else(|| Refusal::Chain(format!("Unknown target “{target}”")))?;
+            // Mid-chain, an image "converted" to its own format is re-encoded.
+            let reencode = index > 0 && target == format && writable_image(format);
+            let routed_as = if reencode {
+                let other = if format == FormatId::Png {
+                    FormatId::Jpeg
+                } else {
+                    FormatId::Png
+                };
+                SourceInfo::new(other)
+            } else if target == format
+                && format != FormatId::Plist
+                && format.category() != FormatCategory::Video
+            {
+                return Err(Refusal::Format(format!("Already {}", format.label())));
+            } else {
+                info.clone()
+            };
+            routed(
+                &routed_as,
+                OperationKind::Convert,
+                target,
+                options,
+                info,
+                caps,
+                notes,
+            )
+        }
+        PipelineStep::Optimize { options } => routed(
+            info,
+            OperationKind::Optimize,
+            format,
+            options,
+            info,
+            caps,
+            notes,
+        ),
+        PipelineStep::Resize { width, height } => {
+            if *width == 0 || *height == 0 {
+                return Err(Refusal::Chain("Enter a size of at least 1 pixel".into()));
+            }
+            pixel_step(info, "resized", notes)?;
+            let mut values = same_format_values(format);
+            values.insert("fit".into(), OptionValue::Choice("max".into()));
+            values.insert(
+                "fit_size".into(),
+                OptionValue::Dimensions {
+                    width: *width,
+                    height: *height,
+                    lock_aspect: false,
+                },
+            );
+            Ok((
+                Action::Route {
+                    target: format,
+                    provider: RouteProvider::Image { target: format },
+                    values,
+                },
+                format,
+            ))
+        }
+        PipelineStep::Watermark { text, corner } => {
+            let text = text.trim();
+            if text.is_empty() || text.chars().count() > 120 {
+                return Err(Refusal::Chain(
+                    "Watermark text is 1 to 120 characters".into(),
+                ));
+            }
+            pixel_step(info, "watermarked", notes)?;
+            note(
+                notes,
+                FidelitySeverity::Info,
+                "Watermark",
+                "The text is burned into the pixels of the new copy.",
+            );
+            Ok((
+                Action::Watermark {
+                    text: text.to_owned(),
+                    corner: *corner,
+                    format,
+                },
+                format,
+            ))
+        }
+        PipelineStep::StripMetadata => {
+            if !strippable(format) {
+                return Err(Refusal::Format(format!(
+                    "Metadata cannot be stripped from {}",
+                    format.label()
+                )));
+            }
+            note(
+                notes,
+                FidelitySeverity::Info,
+                "Metadata stripped",
+                "EXIF, XMP, and IPTC metadata are omitted from the new copy.",
+            );
+            Ok((Action::Strip, format))
+        }
+        PipelineStep::MergePdf | PipelineStep::Zip { .. } => {
+            Err(Refusal::Chain("A fan-in step must be last".into()))
+        }
+    }
+}
+
+fn pixel_step(info: &SourceInfo, verb: &str, notes: &mut Vec<FidelityNote>) -> Result<(), Refusal> {
+    let format = info.format;
+    if !writable_image(format) {
+        return Err(Refusal::Format(format!(
+            "{} cannot be {verb}",
+            format.label()
+        )));
+    }
+    if info.is_animated {
+        note(
+            notes,
+            FidelitySeverity::Warning,
+            "Animation will be flattened",
+            "Only the first frame is written.",
+        );
+    }
+    if format.is_lossy() {
+        note(
+            notes,
+            FidelitySeverity::Warning,
+            "Lossy re-encode",
+            format!("{} pixels are compressed again.", format.label()),
+        );
+    }
+    note(
+        notes,
+        FidelitySeverity::Info,
+        "Metadata stripped",
+        "EXIF, XMP, and IPTC metadata are omitted from the new copy.",
+    );
+    Ok(())
+}
+
+/// Encoder settings for a step that keeps its input's format.
+fn same_format_values(format: FormatId) -> OptionValues {
+    let mut values = OptionValues::new();
+    values.insert("quality".into(), OptionValue::Int(92));
+    values.insert(
+        "lossless".into(),
+        OptionValue::Bool(format == FormatId::WebP),
+    );
+    values
+}
+
+fn routed(
+    routed_as: &SourceInfo,
+    operation: OperationKind,
+    target: FormatId,
+    options: &BTreeMap<String, toml::Value>,
+    info: &SourceInfo,
+    caps: &ToolCapabilities,
+    notes: &mut Vec<FidelityNote>,
+) -> Result<(Action, FormatId), Refusal> {
+    let refused = || {
+        Refusal::Format(match operation {
+            OperationKind::Optimize => format!("{} cannot be optimized", info.format.label()),
+            _ => format!(
+                "{} cannot be converted to {}",
+                info.format.label(),
+                target.label()
+            ),
+        })
+    };
+    let resolved = resolve_route(routed_as, operation, target, None, caps)
+        .filter(|r| r.route.provider != RouteProvider::PlannedOnly)
+        .ok_or_else(refused)?;
+    if let Some(reason) = resolved.availability.reason() {
+        return Err(Refusal::Chain(reason.to_owned()));
+    }
+    let route = resolved.route;
+    let mut values = route.schema.defaults(info);
+    for (key, value) in options {
+        let field = route
+            .schema
+            .fields
+            .iter()
+            .find(|field| field.key == key)
+            .ok_or_else(|| Refusal::Chain(format!("Unknown option {key}")))?;
+        let value = from_toml(field.kind, value)
+            .ok_or_else(|| Refusal::Chain(format!("{} has the wrong type", field.label)))?;
+        values.insert(key.clone(), value);
+    }
+    if let Err(errors) = validate_options_for(&route.schema, info, &values)
+        && let Some(error) = errors.first()
+    {
+        return Err(Refusal::Chain(error.message.clone()));
+    }
+    if let RouteProvider::Video { target } = route.provider {
+        crate::video_convert::plan(target, &values, info.duration_ms).map_err(Refusal::Chain)?;
+    }
+    for found in fidelity_notes(&route, info, &values) {
+        if !notes.contains(&found) {
+            notes.push(found);
+        }
+    }
+    Ok((
+        Action::Route {
+            target,
+            provider: route.provider,
+            values,
+        },
+        target,
+    ))
+}
+
+/// The read-only starter recipes.
+pub fn builtin_recipes() -> Vec<PipelineRecipe> {
+    let images = |exts: &[&str]| exts.iter().map(|e| (*e).to_owned()).collect();
+    vec![
+        PipelineRecipe {
+            id: "builtin-recipe-web-zip".into(),
+            name: "Web Photos ZIP".into(),
+            description: "Resize to 1600 px, convert to WebP and bundle".into(),
+            sources: images(&["png", "jpg", "tiff", "bmp"]),
+            steps: vec![
+                PipelineStep::Resize {
+                    width: 1600,
+                    height: 1600,
+                },
+                PipelineStep::Convert {
+                    target: "webp".into(),
+                    options: [
+                        ("lossless".to_owned(), toml::Value::Boolean(false)),
+                        ("quality".to_owned(), toml::Value::Integer(80)),
+                    ]
+                    .into(),
+                },
+                PipelineStep::Zip { encrypt: false },
+            ],
+            naming: OutputNaming::default(),
+            builtin: true,
+        },
+        PipelineRecipe {
+            id: "builtin-recipe-images-pdf".into(),
+            name: "Images to PDF".into(),
+            description: "One page per image, in selection order".into(),
+            sources: images(&["png", "jpg", "tiff", "bmp", "webp", "heic", "heif"]),
+            steps: vec![PipelineStep::MergePdf],
+            naming: OutputNaming::default(),
+            builtin: true,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests;

@@ -16,9 +16,9 @@ use crate::engines::LocalEngines;
 use crate::presets_ui::{PresetWatch, preset_key};
 use crate::{Database, Preferences, Workspace};
 
-struct Harness {
+pub(crate) struct Harness {
     window: gpui::WindowHandle<Root>,
-    workspace: Entity<Workspace>,
+    pub(crate) workspace: Entity<Workspace>,
     dir: tempfile::TempDir,
 }
 
@@ -31,7 +31,7 @@ fn png() -> Vec<u8> {
 }
 
 /// Opens `files`, the last one active, with `presets.toml` holding `presets`.
-fn harness(cx: &mut TestAppContext, files: &[&str], presets: Option<&str>) -> Harness {
+pub(crate) fn harness(cx: &mut TestAppContext, files: &[&str], presets: Option<&str>) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     crate::set_test_settings_file(root.join("support/settings.toml"));
@@ -76,7 +76,7 @@ fn harness(cx: &mut TestAppContext, files: &[&str], presets: Option<&str>) -> Ha
 }
 
 impl Harness {
-    fn with<R>(
+    pub(crate) fn with<R>(
         &self,
         cx: &mut TestAppContext,
         f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R,
@@ -100,21 +100,21 @@ impl Harness {
         })
     }
 
-    fn file(&self, name: &str) -> PathBuf {
+    pub(crate) fn file(&self, name: &str) -> PathBuf {
         self.dir.path().canonicalize().unwrap().join(name)
     }
 
-    fn library(&self) -> PresetLibrary {
+    pub(crate) fn library(&self) -> PresetLibrary {
         PresetLibrary::load(&self.file("support/presets.toml"))
     }
 
-    fn toasts(&self, cx: &mut TestAppContext) -> String {
+    pub(crate) fn toasts(&self, cx: &mut TestAppContext) -> String {
         self.with(cx, |ws, _, _| {
             ws.toasts.toasts().iter().map(|t| t.text.clone()).collect()
         })
     }
 
-    fn drawn(&self, cx: &mut TestAppContext, selector: &'static str) -> bool {
+    pub(crate) fn drawn(&self, cx: &mut TestAppContext, selector: &'static str) -> bool {
         let mut visual = VisualTestContext::from_window(self.window.into(), cx);
         visual.update(|window, cx| window.draw(cx).clear());
         visual.debug_bounds(selector).is_some()

@@ -3,7 +3,7 @@
 //! routing, dynamic fidelity disclosures, and collision-free sibling preview
 //! naming.
 
-mod batch;
+pub(crate) mod batch;
 pub mod exec;
 #[cfg(test)]
 mod raster_tests;

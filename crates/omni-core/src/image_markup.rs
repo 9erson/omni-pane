@@ -657,7 +657,7 @@ pub(crate) fn system_font() -> Option<&'static ab_glyph::FontVec> {
 /// Draw `text` inside the pixel-space `rect`: sized to fit the box
 /// height, clipped to it. Typed signatures center; callouts align left.
 /// Returns whether any glyph painted.
-fn draw_text(
+pub(crate) fn draw_text(
     canvas: &mut RgbaImage,
     text: &str,
     rect: (f64, f64, f64, f64),

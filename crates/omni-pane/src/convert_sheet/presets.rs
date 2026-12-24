@@ -176,7 +176,7 @@ impl Workspace {
 
     /// Show the name field for Save as Preset.
     pub(crate) fn convert_start_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.convert_save_preset(cx);
@@ -201,6 +201,10 @@ impl Workspace {
         else {
             return;
         };
+        if sheet.chain.is_some() {
+            self.chain_save(name, cx);
+            return;
+        }
         let Some(operation) = operation_of(sheet.operation) else {
             return;
         };
@@ -277,7 +281,11 @@ pub(super) fn render_row(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> A
                         .xsmall()
                         .ghost()
                         .tab_index(880)
-                        .label("Save as Preset…")
+                        .label(if sheet.chain.is_some() {
+                            "Save as Recipe…"
+                        } else {
+                            "Save as Preset…"
+                        })
                         .on_click(cx.listener(|this, _, w, cx| this.convert_start_save(w, cx))),
                 )
                 .child(
@@ -312,5 +320,6 @@ pub(super) fn render_row(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> A
 
 /// Whether `overlay` is a sheet whose name field has focus.
 pub(super) fn naming(overlay: Option<&Overlay>, window: &Window, cx: &App) -> bool {
-    matches!(overlay, Some(Overlay::Convert(sheet)) if sheet.save_name_focused(window, cx))
+    matches!(overlay, Some(Overlay::Convert(sheet)) if sheet.save_name_focused(window, cx)
+        || sheet.chain.as_ref().is_some_and(|chain| chain.input_focused(window, cx)))
 }

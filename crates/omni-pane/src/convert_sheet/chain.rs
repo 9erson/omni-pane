@@ -1,0 +1,641 @@
+//! The compact step-chain builder inside `ConvertSheet` (#637). The form above
+//! configures a step; this list orders them. Every change re-runs the core
+//! pre-flight, and Run submits one managed pipeline job.
+
+use std::path::PathBuf;
+
+use gpui::{AnyElement, App, Context, Entity, Focusable as _, Window, div, prelude::*, px};
+use gpui_component::{
+    ActiveTheme, Disableable as _, Sizable,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
+};
+use omni_core::convert::{
+    self, BatchSource, FidelityNote, OperationKind, OptionValues, Secret, SourceInfo,
+};
+use omni_core::pipeline::{
+    Corner, OutputNaming, PipelinePlan, PipelineRecipe, PipelineStep, target_key, validate_pipeline,
+};
+use omni_core::presets::{self, ConvertPreset, PresetOperation};
+
+use super::{ConvertSheet, ConvertSource};
+use crate::Workspace;
+use crate::jobs::JobManager;
+use crate::presets_ui::{library, preset_key, presets_file, reload};
+
+/// How many skipped files and output names are listed.
+const LINES: usize = 4;
+
+pub(crate) struct ChainState {
+    pub(crate) sources: Vec<BatchSource>,
+    /// The recipe being edited or run: its naming and source filter are kept.
+    pub(crate) recipe: PipelineRecipe,
+    pub(crate) plan: Result<PipelinePlan, String>,
+    pub(crate) resize: Entity<InputState>,
+    pub(crate) watermark: Entity<InputState>,
+    /// Masked; its text never leaves the sheet except into the job.
+    pub(crate) password: Entity<InputState>,
+}
+
+impl ChainState {
+    fn new(
+        sources: Vec<BatchSource>,
+        recipe: PipelineRecipe,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let resize = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Max px");
+            input.set_value("1600", window, cx);
+            input
+        });
+        let watermark = cx.new(|cx| InputState::new(window, cx).placeholder("Watermark text"));
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("ZIP password (never saved)")
+        });
+        cx.subscribe(&password, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut chain = Self {
+            sources,
+            recipe,
+            plan: Err(String::new()),
+            resize,
+            watermark,
+            password,
+        };
+        chain.revalidate(cx);
+        chain
+    }
+
+    pub(crate) fn revalidate(&mut self, cx: &App) {
+        self.plan = validate_pipeline(
+            &self.recipe,
+            &self.sources,
+            &crate::engines::capabilities(cx),
+        );
+    }
+
+    pub(crate) fn can_run(&self, cx: &App) -> bool {
+        self.plan
+            .as_ref()
+            .is_ok_and(|plan| !plan.needs_password() || !self.password.read(cx).value().is_empty())
+    }
+
+    pub(crate) fn input_focused(&self, window: &Window, cx: &App) -> bool {
+        [&self.resize, &self.watermark]
+            .iter()
+            .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+}
+
+/// The buttons that append a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NewStep {
+    Form,
+    Resize,
+    Watermark,
+    StripMetadata,
+    MergePdf,
+    Zip { encrypt: bool },
+}
+
+impl ConvertSheet {
+    /// The form above as a step, keeping only what differs from the defaults.
+    fn form_step(&self) -> Option<PipelineStep> {
+        let operation = match self.operation {
+            OperationKind::Convert => PresetOperation::Convert,
+            OperationKind::Optimize => PresetOperation::Optimize,
+            _ => return None,
+        };
+        let defaults = self.schema.defaults(&self.source.info);
+        let changed: OptionValues = self
+            .values
+            .iter()
+            .filter(|(key, value)| defaults.get(*key) != Some(value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let options = ConvertPreset::capture(
+            "step",
+            operation,
+            None,
+            &self.schema,
+            &self.source.info,
+            &changed,
+        )
+        .ok()?
+        .options;
+        Some(match operation {
+            PresetOperation::Optimize => PipelineStep::Optimize { options },
+            PresetOperation::Convert => PipelineStep::Convert {
+                target: target_key(self.selected_target?),
+                options,
+            },
+        })
+    }
+}
+
+impl Workspace {
+    fn chain_mut(&mut self) -> Option<&mut ChainState> {
+        self.convert_sheet_mut()?.chain.as_mut()
+    }
+
+    fn chain_edit(&mut self, edit: impl FnOnce(&mut Vec<PipelineStep>), cx: &mut Context<Self>) {
+        if let Some(chain) = self.chain_mut() {
+            edit(&mut chain.recipe.steps);
+            chain.revalidate(cx);
+            cx.notify();
+        }
+    }
+
+    /// "+ Add Step": turn the sheet into a chain seeded with the form.
+    pub(crate) fn chain_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        let sources = match &sheet.batch {
+            Some(batch) => batch.sources.clone(),
+            None => vec![BatchSource::probe(&sheet.source.base_path)],
+        };
+        let editor = sheet.source.editor_snapshot.is_some();
+        let seed = sheet.form_step();
+        if editor && self.dirty(self.state.current(), cx)
+            || sources.iter().any(|source| !source.path.is_file())
+        {
+            self.report_toast("Save the file before building a pipeline", cx);
+            return;
+        }
+        let recipe = PipelineRecipe {
+            name: "Pipeline".into(),
+            steps: seed.into_iter().collect(),
+            ..PipelineRecipe::default()
+        };
+        let chain = ChainState::new(sources, recipe, window, cx);
+        if let Some(sheet) = self.convert_sheet_mut() {
+            sheet.chain = Some(chain);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn chain_add(&mut self, new: NewStep, cx: &mut Context<Self>) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        let form = sheet.form_step();
+        let Some(chain) = &sheet.chain else {
+            return;
+        };
+        let step = match new {
+            NewStep::Form => form,
+            NewStep::Resize => {
+                let text = chain.resize.read(cx).value();
+                let side = text.trim().parse().unwrap_or(0);
+                Some(PipelineStep::Resize {
+                    width: side,
+                    height: side,
+                })
+            }
+            NewStep::Watermark => Some(PipelineStep::Watermark {
+                text: chain.watermark.read(cx).value().to_string(),
+                corner: Corner::default(),
+            }),
+            NewStep::StripMetadata => Some(PipelineStep::StripMetadata),
+            NewStep::MergePdf => Some(PipelineStep::MergePdf),
+            NewStep::Zip { encrypt } => Some(PipelineStep::Zip { encrypt }),
+        };
+        let Some(step) = step else {
+            self.report_toast("Choose a target format first", cx);
+            return;
+        };
+        self.chain_edit(|steps| steps.push(step), cx);
+    }
+
+    pub(crate) fn chain_remove(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.chain_edit(
+            |steps| {
+                if index < steps.len() {
+                    steps.remove(index);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Swap step `index` with the one above it.
+    pub(crate) fn chain_raise(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.chain_edit(
+            |steps| {
+                if index > 0 && index < steps.len() {
+                    steps.swap(index - 1, index);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Validate once more against the disk and submit.
+    pub(crate) fn chain_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chain) = self.chain_mut() else {
+            return;
+        };
+        chain.sources = chain
+            .sources
+            .iter()
+            .map(|source| BatchSource::probe(&source.path))
+            .collect();
+        chain.revalidate(cx);
+        if !chain.can_run(cx) {
+            cx.notify();
+            return;
+        }
+        let Ok(plan) = chain.plan.clone() else {
+            return;
+        };
+        let password = plan
+            .needs_password()
+            .then(|| Secret::from(chain.password.read(cx).value().as_ref()));
+        self.submit_pipeline(plan, password, window, cx);
+    }
+
+    fn submit_pipeline(
+        &mut self,
+        plan: PipelinePlan,
+        password: Option<Secret>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A recipe can run without any sheet having opened.
+        crate::svg_raster::register_converters();
+        match plan.into_job(crate::engines::current_registry(cx), password) {
+            Ok(job) => {
+                if self.convert_sheet_mut().is_some() {
+                    self.submit_convert_job(job, window, cx);
+                } else {
+                    JobManager::global(cx).update(cx, |jobs, cx| {
+                        jobs.submit(job, cx);
+                    });
+                }
+            }
+            Err(error) => self.report_toast(error, cx),
+        }
+    }
+
+    pub(crate) fn chain_save(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(chain) = self.chain_mut() else {
+            return;
+        };
+        let result = match &chain.plan {
+            Err(error) => Err(anyhow::anyhow!("{error}")),
+            Ok(_) => {
+                let recipe = PipelineRecipe {
+                    name: name.clone(),
+                    description: String::new(),
+                    builtin: false,
+                    naming: OutputNaming {
+                        name: None,
+                        ..chain.recipe.naming.clone()
+                    },
+                    ..chain.recipe.clone()
+                };
+                presets::add_recipe(&presets_file(), recipe)
+            }
+        };
+        match result {
+            Ok(_) => {
+                if let Some(sheet) = self.convert_sheet_mut() {
+                    sheet.save_name = None;
+                }
+                reload(cx);
+                self.report_toast(format!("Saved pipeline “{}”", name.trim()), cx);
+            }
+            Err(error) => self.report_toast(format!("{error:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    /// What a recipe would act on: the multi-selection, else the file behind
+    /// the active tab, else one selected file.
+    fn pipeline_paths(&self, cx: &App) -> Result<Vec<PathBuf>, &'static str> {
+        let multi = self.multi_selection(cx);
+        if !multi.is_empty() {
+            return Ok(multi);
+        }
+        let current = self.state.current();
+        match self.state.tab(current).map(|tab| &tab.resource) {
+            Some(omni_core::Resource::Media { path, .. }) => return Ok(vec![path.clone()]),
+            Some(omni_core::Resource::Editor(doc)) => {
+                let path = self.state.docs().get(doc).and_then(|d| d.path.clone());
+                return match path {
+                    Some(path) if !self.dirty(current, cx) => Ok(vec![path]),
+                    _ => Err("Save the file before running a pipeline"),
+                };
+            }
+            _ => {}
+        }
+        match self.preset_subject(cx) {
+            Some(crate::presets_ui::PresetSubject::Files(paths)) => Ok(paths),
+            _ => Err("Select a file first"),
+        }
+    }
+
+    /// `Run Pipeline: <name>` subjects for ⌘K and the Inspector's Transforms.
+    pub(crate) fn pipeline_rows(&self, cx: &App) -> Vec<(u64, String)> {
+        let Some(library) = library(cx) else {
+            return Vec::new();
+        };
+        let current = self.state.current();
+        let editor_path = match self.state.tab(current).map(|tab| &tab.resource) {
+            Some(omni_core::Resource::Editor(doc)) => {
+                self.state.docs().get(doc).and_then(|d| d.path.clone())
+            }
+            _ => None,
+        };
+        // An unsaved editor still lists its recipes; running asks to save.
+        let paths = match self.pipeline_paths(cx) {
+            Ok(paths) => paths,
+            Err(_) => editor_path.into_iter().collect(),
+        };
+        library
+            .recipes
+            .iter()
+            .filter(|recipe| {
+                paths
+                    .iter()
+                    .any(|path| !path.is_dir() && recipe.accepts_path(path))
+            })
+            .map(|recipe| (preset_key(&recipe.id), recipe.name.clone()))
+            .collect()
+    }
+
+    pub(crate) fn run_pipeline(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let recipe = library(cx)
+            .and_then(|library| library.recipes.iter().find(|r| preset_key(&r.id) == key))
+            .cloned();
+        let Some(recipe) = recipe else {
+            self.report_toast("That pipeline no longer exists", cx);
+            return;
+        };
+        let paths = match self.pipeline_paths(cx) {
+            Ok(paths) => paths,
+            Err(problem) => {
+                self.report_toast(problem, cx);
+                return;
+            }
+        };
+        // Never submit a sheet that was already open.
+        self.convert_sheet_cancel(window, cx);
+        let sources: Vec<BatchSource> = paths.iter().map(|p| BatchSource::probe(p)).collect();
+        let plan = validate_pipeline(&recipe, &sources, &crate::engines::capabilities(cx));
+        match plan {
+            Ok(plan) if !plan.needs_password() => self.submit_pipeline(plan, None, window, cx),
+            // The sheet shows what still needs an answer.
+            _ => self.open_chain_sheet(sources, recipe, window, cx),
+        }
+    }
+
+    fn open_chain_sheet(
+        &mut self,
+        sources: Vec<BatchSource>,
+        recipe: PipelineRecipe,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(first) = sources.first() else {
+            return;
+        };
+        let info = first
+            .info
+            .clone()
+            .unwrap_or_else(|| SourceInfo::new(convert::FormatId::PlainText));
+        let source = ConvertSource {
+            display_name: match sources.as_slice() {
+                [only] => crate::name(&only.path),
+                _ => format!("{} items selected", sources.len()),
+            },
+            base_path: first.path.clone(),
+            editor_snapshot: None,
+            prefill: OptionValues::new(),
+            info,
+        };
+        let targets = convert::available_targets_for_source(
+            &source.info,
+            OperationKind::Convert,
+            &crate::engines::capabilities(cx),
+        );
+        self.present_convert_sheet(OperationKind::Convert, source, targets, None, window, cx);
+        let chain = ChainState::new(sources, recipe, window, cx);
+        if let Some(sheet) = self.convert_sheet_mut() {
+            sheet.chain = Some(chain);
+            cx.notify();
+        }
+    }
+}
+
+/// The disclosures of the whole chain.
+pub(super) fn notes(chain: &ChainState) -> Vec<FidelityNote> {
+    chain
+        .plan
+        .as_ref()
+        .map(|plan| plan.notes.clone())
+        .unwrap_or_default()
+}
+
+fn add_button(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    new: NewStep,
+    tab: isize,
+    cx: &mut Context<Workspace>,
+) -> Button {
+    Button::new(id)
+        .xsmall()
+        .tab_index(tab)
+        .label(label)
+        .on_click(cx.listener(move |this, _, _, cx| this.chain_add(new, cx)))
+}
+
+pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyElement {
+    let Some(chain) = &sheet.chain else {
+        return div()
+            .flex()
+            .child(
+                Button::new("convert-add-step")
+                    .xsmall()
+                    .ghost()
+                    .tab_index(890)
+                    .label("+ Add Step")
+                    .on_click(cx.listener(|this, _, w, cx| this.chain_start(w, cx))),
+            )
+            .into_any_element();
+    };
+    let muted = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+    let line = |text: String| div().text_size(px(11.)).text_color(muted).child(text);
+    let count = chain.recipe.steps.len();
+    let rows: Vec<AnyElement> = chain
+        .recipe
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(div().flex_1().min_w_0().truncate().child(format!(
+                    "{}. {}",
+                    index + 1,
+                    step.label()
+                )))
+                .child(
+                    Button::new(("chain-up", index))
+                        .xsmall()
+                        .ghost()
+                        .tab_index(300 + 2 * index as isize)
+                        .label("↑")
+                        .disabled(index == 0)
+                        .on_click(cx.listener(move |this, _, _, cx| this.chain_raise(index, cx))),
+                )
+                .child(
+                    Button::new(("chain-remove", index))
+                        .xsmall()
+                        .ghost()
+                        .tab_index(301 + 2 * index as isize)
+                        .label("Remove")
+                        .on_click(cx.listener(move |this, _, _, cx| this.chain_remove(index, cx))),
+                )
+                .into_any_element()
+        })
+        .collect();
+    let form_label = match (sheet.operation, sheet.selected_target) {
+        (OperationKind::Optimize, _) => "+ Optimize".to_owned(),
+        (_, Some(target)) => format!("+ Convert to {}", target.label()),
+        _ => "+ Convert".to_owned(),
+    };
+    let adds = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .child(add_button(
+            "chain-add-form",
+            form_label,
+            NewStep::Form,
+            610,
+            cx,
+        ))
+        .child(div().w(px(70.)).child(Input::new(&chain.resize).xsmall()))
+        .child(add_button(
+            "chain-add-resize",
+            "+ Resize",
+            NewStep::Resize,
+            611,
+            cx,
+        ))
+        .child(
+            div()
+                .w(px(130.))
+                .child(Input::new(&chain.watermark).xsmall()),
+        )
+        .child(add_button(
+            "chain-add-watermark",
+            "+ Watermark",
+            NewStep::Watermark,
+            612,
+            cx,
+        ))
+        .child(add_button(
+            "chain-add-strip",
+            "+ Strip Metadata",
+            NewStep::StripMetadata,
+            613,
+            cx,
+        ))
+        .child(add_button(
+            "chain-add-merge",
+            "+ Merge into PDF",
+            NewStep::MergePdf,
+            614,
+            cx,
+        ))
+        .child(add_button(
+            "chain-add-zip",
+            "+ ZIP",
+            NewStep::Zip { encrypt: false },
+            615,
+            cx,
+        ))
+        .child(add_button(
+            "chain-add-zip-encrypted",
+            "+ Encrypted ZIP",
+            NewStep::Zip { encrypt: true },
+            616,
+            cx,
+        ));
+    let status: Vec<AnyElement> = match &chain.plan {
+        Err(error) => vec![
+            div()
+                .debug_selector(|| "chain-error".into())
+                .text_size(px(11.))
+                .text_color(danger)
+                .child(error.clone())
+                .into_any_element(),
+        ],
+        Ok(plan) => {
+            let skipped = plan.skipped().count();
+            let outputs = plan.wanted_outputs();
+            std::iter::once(format!(
+                "{} compatible · {skipped} skipped",
+                plan.runnable()
+            ))
+            .chain(
+                plan.skipped()
+                    .take(LINES)
+                    .map(|(path, why)| format!("{} — {why}", crate::name(path))),
+            )
+            .chain(
+                outputs
+                    .iter()
+                    .take(LINES)
+                    .map(|path| format!("→ {}", crate::name(path))),
+            )
+            .map(|text| line(text).into_any_element())
+            .collect()
+        }
+    };
+    let password = chain.plan.as_ref().is_ok_and(|plan| plan.needs_password());
+    div()
+        .debug_selector(|| "convert-chain".into())
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_size(px(12.))
+        .child(line(
+            "Pipeline · set options above, then add them as a step".into(),
+        ))
+        .child(
+            div()
+                .id("chain-steps")
+                .flex()
+                .flex_col()
+                .max_h(px(130.))
+                .overflow_y_scroll()
+                .when(count == 0, |el| el.child(line("No steps yet".into())))
+                .children(rows),
+        )
+        .child(adds)
+        .children(status)
+        .when(password, |el| {
+            el.child(Input::new(&chain.password).xsmall().tab_index(620))
+        })
+        .into_any_element()
+}

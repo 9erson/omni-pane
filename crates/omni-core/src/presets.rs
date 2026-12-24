@@ -15,6 +15,7 @@ use crate::convert::{
     FormatId, OperationKind, OptionKind, OptionSchema, OptionValue, OptionValues, RouteProvider,
     SourceInfo, registry_routes,
 };
+use crate::pipeline::{PipelineRecipe, builtin_recipes};
 
 /// The schema version this build writes. Newer files are left untouched.
 pub const VERSION: u32 = 1;
@@ -74,14 +75,14 @@ fn is_secret_key(key: &str) -> bool {
         || key.ends_with("_pin")
 }
 
-fn without_secrets<S: Serializer>(
+pub(crate) fn without_secrets<S: Serializer>(
     options: &BTreeMap<String, toml::Value>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.collect_map(options.iter().filter(|(key, _)| !is_secret_key(key)))
 }
 
-fn to_toml(value: &OptionValue) -> Option<toml::Value> {
+pub(crate) fn to_toml(value: &OptionValue) -> Option<toml::Value> {
     use toml::Value as V;
     let table = |entries: Vec<(&str, V)>| {
         V::Table(
@@ -116,7 +117,7 @@ fn to_toml(value: &OptionValue) -> Option<toml::Value> {
     })
 }
 
-fn from_toml(kind: OptionKind, value: &toml::Value) -> Option<OptionValue> {
+pub(crate) fn from_toml(kind: OptionKind, value: &toml::Value) -> Option<OptionValue> {
     let text = || value.as_str().map(str::to_owned);
     let number = |key: &str| value.get(key).and_then(toml::Value::as_integer);
     Some(match kind {
@@ -276,6 +277,8 @@ struct PresetFile {
     hidden_builtins: Vec<String>,
     #[serde(rename = "preset", skip_serializing_if = "Vec::is_empty")]
     presets: Vec<ConvertPreset>,
+    #[serde(rename = "pipeline", skip_serializing_if = "Vec::is_empty")]
+    pipelines: Vec<PipelineRecipe>,
 }
 
 impl PresetFile {
@@ -322,6 +325,24 @@ impl PresetFile {
                 ),
             }
             preset.options.retain(|key, _| !is_secret_key(key));
+        }
+        let mut names = BTreeSet::new();
+        for recipe in &mut file.pipelines {
+            recipe.name = checked_name(&recipe.name)?;
+            ensure!(!recipe.id.is_empty(), "Recipe “{}” has no id", recipe.name);
+            ensure!(
+                ids.insert(recipe.id.clone()),
+                "Duplicate id “{}”",
+                recipe.id
+            );
+            ensure!(
+                names.insert(recipe.name.to_lowercase()),
+                "Duplicate recipe name “{}”",
+                recipe.name
+            );
+            if let Some(suffix) = &recipe.naming.suffix {
+                check_suffix(suffix)?;
+            }
         }
         Ok(file)
     }
@@ -370,6 +391,14 @@ impl PresetFile {
             .any(|preset| preset.id != except && same_name(&preset.name, name))
     }
 
+    fn recipe_name_taken(&self, name: &str, except: &str) -> bool {
+        self.pipelines
+            .iter()
+            .cloned()
+            .chain(builtin_recipes())
+            .any(|recipe| recipe.id != except && same_name(&recipe.name, name))
+    }
+
     fn fresh_id(&self, name: &str) -> String {
         let slug: String = name
             .to_lowercase()
@@ -382,7 +411,9 @@ impl PresetFile {
         } else {
             slug
         };
-        let taken = |id: &str| self.presets.iter().any(|p| p.id == id);
+        let taken = |id: &str| {
+            self.presets.iter().any(|p| p.id == id) || self.pipelines.iter().any(|r| r.id == id)
+        };
         if !taken(&slug) && !slug.starts_with("builtin-") {
             return slug;
         }
@@ -398,6 +429,8 @@ impl PresetFile {
 pub struct PresetLibrary {
     /// Visible presets, user ones first.
     pub presets: Vec<ConvertPreset>,
+    /// Visible pipeline recipes, user ones first.
+    pub recipes: Vec<PipelineRecipe>,
     pub hidden_builtins: Vec<String>,
     /// Why the user's file was ignored.
     pub error: Option<String>,
@@ -431,8 +464,17 @@ impl PresetLibrary {
                     .iter()
                     .any(|user| same_name(&user.name, &builtin.name))
         }));
+        let mut recipes = file.pipelines.clone();
+        recipes.extend(builtin_recipes().into_iter().filter(|builtin| {
+            !file.hidden_builtins.contains(&builtin.id)
+                && !file
+                    .pipelines
+                    .iter()
+                    .any(|user| same_name(&user.name, &builtin.name))
+        }));
         Self {
             presets,
+            recipes,
             hidden_builtins: file.hidden_builtins,
             error,
         }
@@ -469,6 +511,15 @@ pub fn add(path: &Path, mut preset: ConvertPreset) -> Result<String> {
 pub fn rename(path: &Path, id: &str, name: &str) -> Result<()> {
     edit(path, |file| {
         let name = checked_name(name)?;
+        if file.pipelines.iter().any(|recipe| recipe.id == id) {
+            if file.recipe_name_taken(&name, id) {
+                bail!("A recipe named “{name}” already exists");
+            }
+            if let Some(recipe) = file.pipelines.iter_mut().find(|recipe| recipe.id == id) {
+                recipe.name = name;
+            }
+            return Ok(());
+        }
         if file.name_taken(&name, id) {
             bail!("A preset named “{name}” already exists");
         }
@@ -482,9 +533,43 @@ pub fn rename(path: &Path, id: &str, name: &str) -> Result<()> {
     })
 }
 
+/// Save a new pipeline recipe, returning its id. An existing name is refused.
+pub fn add_recipe(path: &Path, mut recipe: PipelineRecipe) -> Result<String> {
+    edit(path, |file| {
+        recipe.name = checked_name(&recipe.name)?;
+        ensure!(!recipe.steps.is_empty(), "Add at least one step");
+        if file.recipe_name_taken(&recipe.name, "") {
+            bail!("A recipe named “{}” already exists", recipe.name);
+        }
+        recipe.id = file.fresh_id(&recipe.name);
+        recipe.builtin = false;
+        let id = recipe.id.clone();
+        file.pipelines.push(recipe);
+        Ok(id)
+    })
+}
+
 /// Copy a user or built-in preset into an editable one, returning its id.
 pub fn duplicate(path: &Path, id: &str) -> Result<String> {
     edit(path, |file| {
+        if let Some(mut copy) = file
+            .pipelines
+            .iter()
+            .cloned()
+            .chain(builtin_recipes())
+            .find(|recipe| recipe.id == id)
+        {
+            let base = format!("{} copy", copy.name);
+            copy.name = std::iter::once(base.clone())
+                .chain((2..).map(|n| format!("{base} {n}")))
+                .find(|name| !file.recipe_name_taken(name, ""))
+                .unwrap_or(base);
+            copy.builtin = false;
+            copy.id = file.fresh_id(&copy.name);
+            let id = copy.id.clone();
+            file.pipelines.push(copy);
+            return Ok(id);
+        }
         let mut copy = file.find(id)?;
         let base = format!("{} copy", copy.name);
         copy.name = std::iter::once(base.clone())
@@ -502,11 +587,13 @@ pub fn duplicate(path: &Path, id: &str) -> Result<String> {
 /// Delete a user preset, or hide a built-in.
 pub fn delete(path: &Path, id: &str) -> Result<()> {
     edit(path, |file| {
-        let before = file.presets.len();
+        let before = file.presets.len() + file.pipelines.len();
         file.presets.retain(|preset| preset.id != id);
-        if file.presets.len() == before {
+        file.pipelines.retain(|recipe| recipe.id != id);
+        if file.presets.len() + file.pipelines.len() == before {
             ensure!(
-                builtins().iter().any(|preset| preset.id == id),
+                builtins().iter().any(|preset| preset.id == id)
+                    || builtin_recipes().iter().any(|recipe| recipe.id == id),
                 "That preset no longer exists"
             );
             if !file.hidden_builtins.iter().any(|hidden| hidden == id) {

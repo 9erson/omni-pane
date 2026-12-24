@@ -401,79 +401,89 @@ fn run_item(
     wanted: &Path,
     values: &OptionValues,
 ) -> Result<PathBuf, String> {
-    let parent = wanted.parent().unwrap_or_else(|| Path::new("."));
     let name = wanted.file_name().ok_or("Missing file name")?;
-    let name = name.to_string_lossy();
-    let publish = |staged: &Path| ctx.publish(staged, wanted, Collision::NumberFrom(1));
-    let output = match provider {
-        RouteProvider::Image { target } => {
-            let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
-            let staged = stage.file(&name);
-            exec::execute_image(source, &staged, target, values)?;
-            publish(&staged)?
+    let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
+    if let RouteProvider::Vector { op, target } = provider {
+        let staged = crate::vector_convert::execute(
+            op,
+            target,
+            source,
+            &stage,
+            values,
+            crate::tools::registry(),
+            &|| ctx.is_cancelled(),
+        )?;
+        if let Some(note) = &staged.note {
+            ctx.completion_message(note.clone());
         }
+        return crate::vector_convert::publish(ctx, &staged, wanted);
+    }
+    let staged = stage.file(&name.to_string_lossy());
+    let tools = crate::tools::registry();
+    produce(ctx, tools, source, target, provider, values, &staged)?;
+    ctx.publish(&staged, wanted, Collision::NumberFrom(1))
+}
+
+/// Run one resolved route from `source` into the not yet existing `staged`
+/// file, which must sit in a private [`JobStage`].
+pub(crate) fn produce(
+    ctx: &JobContext,
+    tools: &crate::tools::ToolRegistry,
+    source: &Path,
+    target: FormatId,
+    provider: RouteProvider,
+    values: &OptionValues,
+    staged: &Path,
+) -> Result<(), String> {
+    match provider {
+        RouteProvider::Image { target } => exec::execute_image(source, staged, target, values),
         RouteProvider::TextExport { export } => {
             let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
             let ext = source.extension().unwrap_or_default().to_string_lossy();
             let bytes = exec::execute_text(export, &ext, &text, values)?;
-            let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
-            let staged = stage.file(&name);
-            std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
-            publish(&staged)?
+            std::fs::write(staged, bytes).map_err(|e| e.to_string())
         }
         RouteProvider::Audio { target } => {
-            let (_stage, staged) =
+            let parent = staged.parent().unwrap_or_else(|| Path::new("."));
+            let (_stage, made) =
                 exec::execute_audio(source, parent, target, values, &|| ctx.is_cancelled())?;
-            publish(&staged)?
+            // Move it out before the audio stage removes itself.
+            std::fs::rename(made, staged).map_err(|e| e.to_string())
         }
-        RouteProvider::Video { target } => {
-            let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
-            let staged = stage.file(&name);
-            crate::video_convert::execute(
-                source,
-                &staged,
-                target,
-                values,
-                &|| ctx.is_cancelled(),
-                &|fraction| ctx.fraction(fraction),
-            )?;
-            publish(&staged)?
-        }
-        RouteProvider::Ffmpeg { target } => {
-            let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
-            let staged = stage.file(&name);
-            crate::video_convert::ffmpeg::execute(
-                crate::tools::registry(),
-                source,
-                &staged,
-                target,
-                values,
-                &|| ctx.is_cancelled(),
-                &|fraction| ctx.fraction(fraction),
-            )?;
-            publish(&staged)?
-        }
+        RouteProvider::Video { target } => crate::video_convert::execute(
+            source,
+            staged,
+            target,
+            values,
+            &|| ctx.is_cancelled(),
+            &|fraction| ctx.fraction(fraction),
+        ),
+        RouteProvider::Ffmpeg { target } => crate::video_convert::ffmpeg::execute(
+            tools,
+            source,
+            staged,
+            target,
+            values,
+            &|| ctx.is_cancelled(),
+            &|fraction| ctx.fraction(fraction),
+        ),
         RouteProvider::Vector { op, target } => {
-            let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
-            let staged = crate::vector_convert::execute(
-                op,
-                target,
-                source,
-                &stage,
-                values,
-                crate::tools::registry(),
-                &|| ctx.is_cancelled(),
-            )?;
-            if let Some(note) = &staged.note {
-                ctx.completion_message(note.clone());
+            // Single-output callers only: [`run_item`] publishes every page.
+            let parent = staged.parent().unwrap_or_else(|| Path::new("."));
+            let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
+            let made =
+                crate::vector_convert::execute(op, target, source, &stage, values, tools, &|| {
+                    ctx.is_cancelled()
+                })?;
+            match made.files.as_slice() {
+                [only] => std::fs::rename(only, staged).map_err(|e| e.to_string()),
+                _ => Err("A multi-page result cannot feed a pipeline step".into()),
             }
-            crate::vector_convert::publish(ctx, &staged, wanted)?
         }
         RouteProvider::PlannedOnly => {
-            return Err(format!("{} output is not available yet", target.label()));
+            Err(format!("{} output is not available yet", target.label()))
         }
-    };
-    Ok(output)
+    }
 }
 
 #[cfg(test)]

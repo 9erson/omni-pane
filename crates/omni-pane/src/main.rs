@@ -152,6 +152,8 @@ mod password_sheet;
 mod password_sheet_test;
 mod pdf;
 #[cfg(test)]
+mod pipeline_test;
+#[cfg(test)]
 mod presentation_test;
 #[cfg(test)]
 mod presets_test;

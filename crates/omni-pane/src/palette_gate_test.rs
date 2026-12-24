@@ -642,10 +642,10 @@ fn palette_opened_from_the_sidebar_acts_on_the_sidebar(cx: &mut TestAppContext) 
     assert!(!f.root.join("b copy.txt").exists(), "directory untouched");
 }
 
-/// The palette's rows without the `Run Preset:` projections (#626), which
+/// The palette's rows without the preset and pipeline projections, which
 /// have no registry entry.
 fn registry_rows(mut rows: Vec<(String, Command)>) -> Vec<(String, Command)> {
-    rows.retain(|(_, command)| !matches!(command, Command::RunPreset(_)));
+    rows.retain(|(_, command)| !matches!(command, Command::RunPreset(_) | Command::RunPipeline(_)));
     rows
 }
 

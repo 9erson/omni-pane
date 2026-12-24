@@ -168,10 +168,15 @@ impl Workspace {
         (selected.len() == 1 && selected[0].is_file()).then_some(PresetSubject::Files(selected))
     }
 
-    /// `Run Preset: <name>` rows for ⌘K and the Inspector's Transforms.
+    /// `Run Preset: <name>` and `Run Pipeline: <name>` rows for ⌘K and the
+    /// Inspector's Transforms.
     pub(crate) fn preset_rows(&self, cx: &App) -> Vec<(String, Command)> {
+        let pipelines = self
+            .pipeline_rows(cx)
+            .into_iter()
+            .map(|(key, name)| (format!("Run Pipeline: {name}"), Command::RunPipeline(key)));
         let (Some(subject), Some(library)) = (self.preset_subject(cx), library(cx)) else {
-            return Vec::new();
+            return pipelines.collect();
         };
         library
             .presets
@@ -183,6 +188,7 @@ impl Workspace {
                     Command::RunPreset(preset_key(&preset.id)),
                 )
             })
+            .chain(pipelines)
             .collect()
     }
 
@@ -205,10 +211,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(name) = library(cx)
-            .and_then(|library| library.get(&id))
-            .map(|preset| preset.name.clone())
-        else {
+        let Some(name) = library(cx).and_then(|library| {
+            library.get(&id).map(|p| p.name.clone()).or_else(|| {
+                let recipe = library.recipes.iter().find(|r| r.id == id)?;
+                Some(recipe.name.clone())
+            })
+        }) else {
             return;
         };
         let input = cx.new(|cx| {
@@ -269,12 +277,19 @@ pub(crate) fn render_section(
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
     let library = library(cx)?.clone();
-    let heading = "conversion presets presets.toml";
+    let heading = "conversion presets pipelines recipes presets.toml";
     let all = heading.contains(query);
-    let shown: Vec<&ConvertPreset> = library
+    let shown: Vec<(&str, &str, bool)> = library
         .presets
         .iter()
-        .filter(|preset| all || preset.name.to_lowercase().contains(query))
+        .map(|p| (p.id.as_str(), p.name.as_str(), p.builtin))
+        .chain(
+            library
+                .recipes
+                .iter()
+                .map(|r| (r.id.as_str(), r.name.as_str(), r.builtin)),
+        )
+        .filter(|(_, name, _)| all || name.to_lowercase().contains(query))
         .collect();
     if !all && shown.is_empty() {
         return None;
@@ -283,7 +298,7 @@ pub(crate) fn render_section(
     let rows: Vec<AnyElement> = shown
         .into_iter()
         .enumerate()
-        .map(|(index, preset)| render_row(this, index, preset, cx))
+        .map(|(index, (id, name, builtin))| render_row(this, index, id, name, builtin, cx))
         .collect();
     Some(
         div()
@@ -291,7 +306,7 @@ pub(crate) fn render_section(
             .flex()
             .flex_col()
             .gap_1()
-            .child("Conversion Presets")
+            .child("Conversion Presets & Pipelines")
             .when_some(library.error.clone(), |el, error| {
                 el.child(
                     div()
@@ -339,18 +354,19 @@ pub(crate) fn render_section(
 fn render_row(
     this: &Workspace,
     index: usize,
-    preset: &ConvertPreset,
+    id: &str,
+    name: &str,
+    builtin: bool,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let builtin = preset.builtin;
     let renaming = this
         .preset_manager
         .rename
         .as_ref()
-        .filter(|(id, _)| *id == preset.id)
+        .filter(|(renamed, _)| renamed == id)
         .map(|(_, input)| input.clone());
-    let confirming = this.preset_manager.confirm_delete.as_deref() == Some(preset.id.as_str());
-    let (rename_id, copy_id, delete_id) = (preset.id.clone(), preset.id.clone(), preset.id.clone());
+    let confirming = this.preset_manager.confirm_delete.as_deref() == Some(id);
+    let (rename_id, copy_id, delete_id) = (id.to_owned(), id.to_owned(), id.to_owned());
     div()
         .flex()
         .items_center()
@@ -359,9 +375,9 @@ fn render_row(
         .child(match &renaming {
             Some(input) => div().flex_1().child(Input::new(input).xsmall()),
             None => div().flex_1().min_w_0().truncate().child(if builtin {
-                format!("{} · Built-in", preset.name)
+                format!("{name} · Built-in")
             } else {
-                preset.name.clone()
+                name.to_owned()
             }),
         })
         .when(renaming.is_some(), |el| {
