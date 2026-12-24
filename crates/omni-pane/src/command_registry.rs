@@ -72,6 +72,7 @@ pub(crate) const KEY_CTX_SHEET_EDIT_INPUT: &str = "SheetCellEdit > Input";
 /// binding rows use [`KEY_CTX_SHEET_EDIT_INPUT`] so the predicate's depth
 /// matches the input's own bindings and the later registration wins.
 pub(crate) const KEY_CTX_SHEET_EDIT_PRIMARY: &str = "SheetCellEdit";
+pub(crate) const KEY_CTX_VIDEO_NON_INPUT: &str = "VideoViewer && !Input";
 pub(crate) const KEY_CTX_AUDIO_NON_INPUT: &str = "AudioViewer && !Input";
 pub(crate) const KEY_CTX_FILES_NON_INPUT: &str = "Files && !Input";
 
@@ -1412,6 +1413,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Video),
     ),
     spec(
+        "Seek to Start",
+        video(VideoCommand::SeekTo(0)),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
         "Seek Audio Backward",
         audio(AudioCommand::SeekBackward),
         CommandScope::Viewer(ViewerKind::Audio),
@@ -2160,6 +2166,12 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         KEY_CTX_DOC_FIND_INPUT,
     ),
     ("escape", doc(DocCommand::CloseFind), KEY_CTX_DOC_FIND_INPUT),
+    // AVKit owns the seek keys.
+    (
+        "space",
+        video(VideoCommand::PlayPause),
+        KEY_CTX_VIDEO_NON_INPUT,
+    ),
     // Audio viewer (5)
     (
         "space",
@@ -2616,6 +2628,7 @@ mod tests {
             KEY_CTX_PDF_EDIT_INPUT,
             KEY_CTX_SHEET,
             KEY_CTX_AUDIO,
+            KEY_CTX_VIDEO,
             KEY_CTX_DOC,
             KEY_CTX_BROWSER,
             KEY_CTX_FIND_ROOTS,
@@ -3607,10 +3620,8 @@ mod palette_parity_tests {
         )));
     }
 
-    /// #499: video verbs show only on a video tab, dispatch the AVKit verb
-    /// set, and take no binding anywhere; absolute seek stays out.
     #[test]
-    fn video_rows_gate_on_a_video_tab_without_bindings() {
+    fn video_rows_gate_on_a_video_tab_and_only_play_pause_binds_space() {
         let video_tab = Tab {
             resource: Resource::Media {
                 path: "/a.mp4".into(),
@@ -3623,6 +3634,7 @@ mod palette_parity_tests {
             ("Play/Pause Video", VideoCommand::PlayPause),
             ("Seek Backward", VideoCommand::SeekBackward),
             ("Seek Forward", VideoCommand::SeekForward),
+            ("Seek to Start", VideoCommand::SeekTo(0)),
         ] {
             let command = video(verb);
             assert_eq!(palette_label(&command), Some(label));
@@ -3630,12 +3642,20 @@ mod palette_parity_tests {
             assert!(on(Some(&video_tab)));
             assert!(!on(None));
             assert!(GLOBAL_SHORTCUTS.iter().all(|(_, c, _)| *c != command));
-            assert!(CONTEXT_BINDINGS.iter().all(|(_, c, _)| *c != command));
+            let bindings: Vec<_> = CONTEXT_BINDINGS
+                .iter()
+                .filter(|(_, c, _)| *c == command)
+                .map(|&(key, _, context)| (key, context))
+                .collect();
+            match verb {
+                VideoCommand::PlayPause => {
+                    assert_eq!(bindings, [("space", "VideoViewer && !Input")])
+                }
+                VideoCommand::SeekBackward
+                | VideoCommand::SeekForward
+                | VideoCommand::SeekTo(_) => assert!(bindings.is_empty()),
+            }
         }
-        assert!(palette_iter().all(|(_, command)| !matches!(
-            command,
-            Command::Viewer(ViewerCommand::Video(VideoCommand::SeekTo(_)))
-        )));
     }
 
     /// #500: editor rows on the existing edit verbs and bindings.

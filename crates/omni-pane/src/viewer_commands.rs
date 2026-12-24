@@ -477,10 +477,7 @@ pub(crate) enum AudioCommand {
     SelectAll,
 }
 
-/// Video viewer verbs (#407). The minimal interim set for the routing
-/// slice: the dispatch arm is an explicit no-op stub until native AVKit
-/// playback lands in the host ticket, and there are no palette rows yet
-/// (registry parity is the third ticket).
+/// AVKit transport commands. The palette uses `SeekTo(0)` for Seek to Start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum VideoCommand {
     PlayPause,

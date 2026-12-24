@@ -1,0 +1,145 @@
+//! Exercise the installed keymap and command runner in a real workspace.
+use crate::command_registry::{CommandScope, PALETTE_COMMANDS};
+use crate::shortcuts_sheet::{ShortcutCategory, build_cheatsheet};
+use crate::viewer_commands::{VideoCommand, ViewerCommand};
+use crate::{Command, Database, Overlay, Preferences, Workspace};
+use gpui::{AppContext, Focusable, TestAppContext};
+use omni_core::{Resource, Session, Store, ViewerKind};
+
+#[gpui::test]
+fn video_palette_shortcuts_and_space_follow_focus(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().join(format!("omni-video-space-{}.mp4", std::process::id()));
+    std::fs::write(&path, b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom").unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(
+            Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        crate::commands::install(cx);
+    });
+    let mut workspace = None;
+    let window = cx.add_window(|w, cx| {
+        let ws = cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], w, cx));
+        workspace = Some(ws.clone());
+        gpui_component::Root::new(ws, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.run_until_parked();
+    let video = window
+        .update(cx, |_, w, cx| {
+            w.activate_window();
+            let ws = workspace.read(cx);
+            let view = ws.active_view().unwrap().as_video().unwrap().clone();
+            let palette = ws.palette_matches(w, cx);
+            let rows: Vec<_> = PALETTE_COMMANDS
+                .iter()
+                .filter(|row| matches!(row.command, Command::Viewer(ViewerCommand::Video(_))))
+                .collect();
+            assert_eq!(rows.len(), 4);
+            for row in rows {
+                assert_eq!(row.scope, CommandScope::Viewer(ViewerKind::Video));
+                assert_eq!(
+                    palette
+                        .iter()
+                        .filter(|(_, cmd)| *cmd == row.command)
+                        .count(),
+                    1
+                );
+            }
+            w.focus(&view.read(cx).focus_handle(cx));
+            view
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let sheet = build_cheatsheet(&Default::default());
+    let entries = &sheet
+        .iter()
+        .find(|s| s.category == ShortcutCategory::Viewers)
+        .unwrap()
+        .entries;
+    let play = Command::Viewer(ViewerCommand::Video(VideoCommand::PlayPause));
+    let label = crate::command_registry::palette_label(&play).unwrap();
+    let hints: Vec<_> = entries
+        .iter()
+        .filter(|e| e.action == label)
+        .map(|e| e.shortcut.as_str())
+        .collect();
+    assert_eq!(hints, ["Space"]);
+
+    let key = |cx: &mut TestAppContext, key: &str| {
+        window
+            .update(cx, |_, w, cx| {
+                w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let playing = |cx: &mut TestAppContext| cx.update(|cx| video.read(cx).is_playing());
+    assert!(!playing(cx));
+    key(cx, "space");
+    assert!(playing(cx));
+    key(cx, "space");
+    assert!(!playing(cx));
+
+    key(cx, "cmd-k");
+    key(cx, "space");
+    cx.update(|cx| {
+        let Some(Overlay::Palette { input, .. }) = &workspace.read(cx).overlay else {
+            panic!("palette input")
+        };
+        assert_eq!(input.read(cx).value().as_ref(), " ");
+    });
+    assert!(!playing(cx));
+    key(cx, "escape");
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(Command::SplitRight, w, cx);
+                ws.run(Command::NewTab, w, cx);
+                assert!(
+                    !ws.palette_matches(w, cx)
+                        .iter()
+                        .any(|(_, cmd)| matches!(cmd, Command::Viewer(ViewerCommand::Video(_))))
+                );
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    key(cx, "space");
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let Resource::Editor(doc) = ws.state.tab(ws.state.current()).unwrap().resource else {
+            panic!("split editor")
+        };
+        assert_eq!(ws.buffers.text(doc), Some(" "));
+    });
+    assert!(!playing(cx));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn menu_matches_the_registry_then_offers_local_file_handoff() {
+    use crate::viewer_shell::{ViewerMenuEntry, ViewerMenuRow};
+    let mut expected: Vec<_> = PALETTE_COMMANDS
+        .iter()
+        .filter(|row| row.scope == CommandScope::Viewer(ViewerKind::Video))
+        .map(|row| {
+            ViewerMenuEntry::Row(ViewerMenuRow {
+                label: row.label.into(),
+                command: row.command,
+            })
+        })
+        .collect();
+    expected.push(ViewerMenuEntry::Separator);
+    for (label, command) in [
+        ("Show in Finder", Command::ShowInFinder),
+        ("Open With…", Command::OpenWith),
+    ] {
+        expected.push(ViewerMenuEntry::Row(ViewerMenuRow {
+            label: label.into(),
+            command,
+        }));
+    }
+    assert_eq!(super::menu_rows(), expected);
+}
