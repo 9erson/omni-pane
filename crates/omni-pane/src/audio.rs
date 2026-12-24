@@ -2663,13 +2663,19 @@ impl AudioView {
                 // Load (or reload) the edit buffer for every decodable source.
                 let edit_path = this.path.clone();
                 let edit_generation = this.shell.watch.generation();
+                let edit_baseline = this.edit_baseline;
                 let edit_work = cx
                     .background_executor()
                     .spawn(async move { load_edit_source(&edit_path, observed, &|| false) });
                 cx.spawn_in(window, async move |weak, cx| {
                     let load = edit_work.await;
                     let _ = weak.update_in(cx, |this, _, cx| {
-                        if !this.shell.watch.fresh(edit_generation) {
+                        // Never load disk samples over unsaved edits, a save
+                        // in flight, or a revision saved since this read.
+                        if !this.shell.watch.fresh(edit_generation)
+                            || this.shell.skip_reload(this.is_dirty())
+                            || this.edit_baseline != edit_baseline
+                        {
                             return;
                         }
                         match load {
