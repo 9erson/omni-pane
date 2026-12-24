@@ -496,3 +496,88 @@ fn truncated_and_foreign_rtf_say_so() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[gpui::test]
+fn the_outline_navigates_every_format_and_word_panels_stay_on_word(cx: &mut TestAppContext) {
+    use crate::docx::DocPanel;
+    for format in FORMATS {
+        let f = Fixture::open(cx, &format!("outline.{format}"), |path| {
+            let filler =
+                |n: usize| -> Vec<String> { (0..60).map(|i| format!("p{n}-{i}")).collect() };
+            if format == "odt" {
+                let text = |n: usize| -> String {
+                    filler(n)
+                        .iter()
+                        .map(|t| format!("<text:p>{t}</text:p>"))
+                        .collect()
+                };
+                crate::odt_edit::tests::build_odt(
+                    path,
+                    &format!(
+                        r#"<text:h text:outline-level="1">One</text:h>{}<text:h text:outline-level="3">Two</text:h>{}"#,
+                        text(1),
+                        text(2)
+                    ),
+                );
+            } else {
+                let text = |n: usize| -> String {
+                    filler(n)
+                        .iter()
+                        .map(|t| format!("<w:p><w:r><w:t>{t}</w:t></w:r></w:p>"))
+                        .collect()
+                };
+                let heading = |level: u8, text: &str| {
+                    format!(
+                        r#"<w:p><w:pPr><w:pStyle w:val="Heading{level}"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+                    )
+                };
+                crate::docx_edit::tests::write_body(
+                    path,
+                    &format!(
+                        "{}{}{}{}",
+                        heading(1, "One"),
+                        text(1),
+                        heading(3, "Two"),
+                        text(2)
+                    ),
+                    &[],
+                );
+            }
+        });
+        let view = f.view(cx);
+        let rows = cx.update(|cx| view.read(cx).metadata());
+        for row in [
+            ("Headings", "2"),
+            ("Outline", "  One"),
+            ("Outline", "      Two"),
+        ] {
+            assert!(
+                rows.contains(&(row.0.into(), row.1.into())),
+                "{format} {row:?}"
+            );
+        }
+        f.run(cx, DocCommand::Review(DocPanel::Outline));
+        cx.update(|cx| {
+            assert_eq!(view.read(cx).panel_for_test(), Some(DocPanel::Outline));
+            view.update(cx, |view, cx| view.open_heading(1, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.panel_for_test(), None);
+            assert_eq!(view.position_for_test().block, 61, "{format}");
+        });
+
+        // The Word-only panels never open on an ODT tab.
+        for panel in [
+            DocPanel::Comments,
+            DocPanel::Revisions,
+            DocPanel::Assets,
+            DocPanel::Compare,
+        ] {
+            f.run(cx, DocCommand::Review(panel));
+            let open = cx.update(|cx| view.read(cx).panel_for_test());
+            assert_eq!(open.is_some(), format == "docx", "{format} {panel:?}");
+        }
+    }
+}

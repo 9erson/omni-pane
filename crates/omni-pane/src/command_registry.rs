@@ -920,14 +920,14 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         doc(DocCommand::ToggleList),
         CommandScope::EditableDocument,
     ),
-    // #402: the review panels and Word exports are DOCX-only verbs; the
+    spec(
+        "Document Outline",
+        doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    // #402: the other review panels and Word exports are DOCX-only verbs; the
     // `DocxDocument` scope keeps them off ODT tabs while the shared rows
     // above stay format-neutral.
-    spec(
-        "Word Outline",
-        doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
-        CommandScope::DocxDocument,
-    ),
     spec(
         "Word Comments",
         doc(DocCommand::Review(crate::docx::DocPanel::Comments)),
@@ -2555,12 +2555,13 @@ mod tests {
             doc(DocCommand::ToggleEdit),
             doc(DocCommand::SaveEdits),
             doc(DocCommand::ZoomIn),
+            doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
         ] {
             assert!(applies(Some(&docx_tab), cmd), "{cmd:?} on docx");
             assert!(applies(Some(&odt_tab), cmd), "{cmd:?} on odt");
         }
         for cmd in [
-            doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
+            doc(DocCommand::Review(crate::docx::DocPanel::Comments)),
             doc(DocCommand::Export(crate::docx::DocExport::Text)),
         ] {
             assert!(applies(Some(&docx_tab), cmd), "{cmd:?} on docx");

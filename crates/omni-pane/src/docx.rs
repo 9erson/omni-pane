@@ -214,6 +214,7 @@ pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands:
         return false;
     };
     match cmd {
+        DocCommand::Review(DocPanel::Outline) => true,
         DocCommand::Review(_) | DocCommand::Export(_) => format == DocFormat::Docx,
         DocCommand::ToggleEdit | DocCommand::SaveEdits => format.is_editable(),
         command if command.needs_edit_mode() => format.is_editable(),
@@ -471,7 +472,6 @@ fn parse_numbering(xml: &[u8]) -> Numbering {
 #[derive(Default)]
 struct Review {
     properties: Vec<(String, String)>,
-    outline: Vec<String>,
     comments: Vec<String>,
     revisions: Vec<String>,
     assets: Vec<(String, u64)>,
@@ -663,23 +663,30 @@ fn shared_paragraph_block(p: &Paragraph) -> document_text::Block {
 }
 
 impl DocxDocument {
+    /// Outline rows of any format, indented by level.
+    fn outline_lines(&self) -> Vec<String> {
+        document_text::outline(&self.model)
+            .into_iter()
+            .map(|entry| format!("{}{}", "  ".repeat(entry.level.into()), entry.text))
+            .collect()
+    }
+
+    /// Reading-view index of the nth outline entry's heading.
+    fn outline_block(&self, entry: usize) -> Option<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| matches!(block, Block::Paragraph(p) if p.heading.is_some()))
+            .nth(entry)
+            .map(|(index, _)| index)
+    }
+
     fn collect_text(&mut self) {
         let mut paragraphs = Vec::new();
         for block in &self.blocks {
             match block {
                 Block::Paragraph(p) => {
                     let text = p.text();
-                    if let Some(heading) = p.heading {
-                        let depth = match heading {
-                            Heading::Title => 0,
-                            Heading::H(n) => n,
-                        };
-                        self.review.outline.push(format!(
-                            "{}{}",
-                            "  ".repeat(depth as usize),
-                            text
-                        ));
-                    }
                     paragraphs.push(text);
                 }
                 Block::Table { rows, .. } => {
@@ -2270,6 +2277,24 @@ impl DocxView {
         cx.notify();
     }
 
+    /// Leaves the outline and scrolls to one of its headings.
+    pub(crate) fn open_heading(&mut self, entry: usize, cx: &mut Context<Self>) {
+        let Some(block) = self.doc.as_ref().and_then(|doc| doc.outline_block(entry)) else {
+            return;
+        };
+        self.panel = None;
+        self.restore = Some(DocPosition {
+            block: block as u32,
+            within: 0,
+        });
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn panel_for_test(&self) -> Option<DocPanel> {
+        self.panel
+    }
+
     fn zoom_scale(&self) -> f64 {
         crate::viewer::doc_zoom_scale(&self.zoom)
     }
@@ -2812,8 +2837,8 @@ impl DocxView {
                     _ => doc.mode.label().into(),
                 },
             ));
-            // Review-derived rows are DOCX-only (#402): ODT has no review
-            // comments, revisions, embedded-media inventory or outline panel.
+            // Review-derived rows are DOCX-only (#402): the other formats have
+            // no comment, revision or embedded-media inventory.
             if self.format == DocFormat::Docx {
                 rows.push(("Comments".into(), doc.review.comments.len().to_string()));
                 rows.push((
@@ -2821,13 +2846,19 @@ impl DocxView {
                     doc.review.revisions.len().to_string(),
                 ));
                 rows.push(("Embedded media".into(), doc.review.assets.len().to_string()));
-                rows.push(("Headings".into(), doc.review.outline.len().to_string()));
-                for heading in doc.review.outline.iter().take(12) {
-                    rows.push(("Outline".into(), heading.clone()));
-                }
-                if doc.review.outline.len() > 12 {
-                    rows.push(("Outline".into(), "See Word Outline for all headings".into()));
-                }
+            }
+            let outline = doc.outline_lines();
+            if self.format == DocFormat::Docx || !outline.is_empty() {
+                rows.push(("Headings".into(), outline.len().to_string()));
+            }
+            for heading in outline.iter().take(12) {
+                rows.push(("Outline".into(), heading.clone()));
+            }
+            if outline.len() > 12 {
+                rows.push((
+                    "Outline".into(),
+                    "See Document Outline for all headings".into(),
+                ));
             }
             if self.format == DocFormat::Docx
                 && let Some(refusal) = &doc.save_refusal
@@ -3001,7 +3032,7 @@ impl DocxView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let (title, lines) = match panel {
-            DocPanel::Outline => ("Outline", doc.review.outline.clone()),
+            DocPanel::Outline => ("Outline", doc.outline_lines()),
             DocPanel::Comments => ("Comments", doc.review.comments.clone()),
             DocPanel::Revisions => ("Tracked changes", doc.review.revisions.clone()),
             DocPanel::Assets => (
@@ -3052,14 +3083,24 @@ impl DocxView {
         if lines.is_empty() {
             column = column.child("No entries");
         }
-        for line in lines {
-            column = column.child(
-                div()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(line),
-            );
+        for (index, line) in lines.into_iter().enumerate() {
+            let hover = cx.theme().muted;
+            let row = div()
+                .id(("docx-review-row", index))
+                .py_2()
+                .border_b_1()
+                .border_color(cx.theme().border);
+            column = column.child(match panel {
+                DocPanel::Outline => {
+                    let depth = line.len() - line.trim_start().len();
+                    row.pl(px(depth as f32 * 8.))
+                        .cursor_pointer()
+                        .hover(move |row| row.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_heading(index, cx)))
+                        .child(line.trim_start().to_owned())
+                }
+                _ => row.child(line),
+            });
         }
         div()
             .size_full()
@@ -4274,7 +4315,7 @@ mod tests {
                 .unwrap()
                 .contains("tracked changes")
         );
-        assert_eq!(doc.review.outline.len(), 2);
+        assert_eq!(doc.outline_lines(), ["Annual Report", "    Custom styled"]);
         assert_eq!(doc.review.revisions.len(), 2);
         assert!(doc.review.revisions[1].contains("would delete"));
         assert!(doc.text.contains("inserted keeps tail"));
@@ -4555,6 +4596,7 @@ mod tests {
             cmd(DocCommand::ToggleEdit),
             cmd(DocCommand::SaveEdits),
             cmd(DocCommand::ZoomIn),
+            cmd(DocCommand::Review(DocPanel::Outline)),
         ] {
             assert!(doc_menu_row_applies(DocFormat::Odt, &command));
             assert!(doc_menu_row_applies(DocFormat::Docx, &command));
@@ -4562,7 +4604,7 @@ mod tests {
         // DOCX-only rows never appear on ODT tabs, and non-doc commands
         // stay out of the doc context menu entirely.
         for command in [
-            cmd(DocCommand::Review(DocPanel::Outline)),
+            cmd(DocCommand::Review(DocPanel::Comments)),
             cmd(DocCommand::Export(DocExport::Text)),
         ] {
             assert!(!doc_menu_row_applies(DocFormat::Odt, &command));

@@ -254,6 +254,28 @@ pub fn plain_text(doc: &Document) -> String {
     text_entries(doc).join("\n\n")
 }
 
+/// One heading of a document's outline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineEntry {
+    /// `0` for a title, `1..=6` for heading levels.
+    pub level: u8,
+    pub text: String,
+}
+
+/// The document's headings in order, whatever format they came from.
+pub fn outline(doc: &Document) -> Vec<OutlineEntry> {
+    doc.blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Heading { level, runs, .. } => Some(OutlineEntry {
+                level: *level,
+                text: runs.iter().map(Run::as_text).collect(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Control operations
 // ---------------------------------------------------------------------------
@@ -1330,5 +1352,29 @@ mod tests {
         ] {
             assert!(!preserves(&one, &Document { blocks: other }));
         }
+    }
+
+    #[test]
+    fn outline_lists_headings_with_their_levels() {
+        let heading = |level, text: &str| Block::Heading {
+            level,
+            runs: vec![Run::plain(text), bold_span("!")],
+            source: Source::default(),
+        };
+        let doc = Document {
+            blocks: vec![
+                heading(0, "Report"),
+                para(vec![Run::plain("body")]),
+                heading(2, "Part"),
+            ],
+        };
+        let entries: Vec<_> = outline(&doc)
+            .into_iter()
+            .map(|entry| (entry.level, entry.text))
+            .collect();
+        assert_eq!(
+            entries,
+            [(0, "Report!".to_owned()), (2, "Part!".to_owned())]
+        );
     }
 }
