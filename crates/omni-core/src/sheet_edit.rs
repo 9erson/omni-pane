@@ -291,24 +291,197 @@ pub fn header_sort_toggle(current: Option<(usize, bool)>, col: usize) -> Option<
     }
 }
 
-/// Visual rows refer back to immutable source indices. Sorting is stable
-/// and typed (#525) — numbers numerically, ISO-8601 dates chronologically,
-/// other text case-insensitively — preserving identifiers and the optional
-/// first header row.
+/// A per-column filter comparison operator (#526).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+impl FilterOp {
+    /// The operator's display glyph (the palette the Tools panel cycles).
+    pub fn glyph(self) -> &'static str {
+        match self {
+            FilterOp::Lt => "<",
+            FilterOp::Le => "≤",
+            FilterOp::Gt => ">",
+            FilterOp::Ge => "≥",
+            FilterOp::Eq => "=",
+        }
+    }
+
+    fn verdict(self, cell: &FilterValue, operand: &FilterValue) -> bool {
+        match (cell, operand) {
+            (FilterValue::Number(x), FilterValue::Number(y)) => match self {
+                FilterOp::Lt => x < y,
+                FilterOp::Le => x <= y,
+                FilterOp::Gt => x > y,
+                FilterOp::Ge => x >= y,
+                FilterOp::Eq => x == y,
+            },
+            (FilterValue::Date(x), FilterValue::Date(y)) => match self {
+                FilterOp::Lt => x < y,
+                FilterOp::Le => x <= y,
+                FilterOp::Gt => x > y,
+                FilterOp::Ge => x >= y,
+                FilterOp::Eq => x == y,
+            },
+            // Substring fallback: only "contains" is meaningful, whatever
+            // the operator glyph says — today's matching survives per column.
+            (FilterValue::Text(cell_text), FilterValue::Text(operand)) => {
+                cell_text.to_lowercase().contains(&operand.to_lowercase())
+            }
+            // Type mismatch (e.g. `> 100` against a text cell): the row is
+            // not a match, like a spreadsheet's typed filter.
+            _ => false,
+        }
+    }
+}
+
+/// The parsed type of a filter operand or cell value (#526): a finite
+/// number, an ISO-8601 timestamp, or text (the case-insensitive substring
+/// fallback).
+#[derive(Clone, Debug, PartialEq)]
+enum FilterValue {
+    Number(f64),
+    Date((i32, u32, u32, u32, u32, u32)),
+    Text(String),
+}
+
+fn filter_value(value: &str) -> FilterValue {
+    let trimmed = value.trim();
+    if let Ok(n) = trimmed.parse::<f64>()
+        && n.is_finite()
+    {
+        return FilterValue::Number(n);
+    }
+    if let Some(date) = parse_iso_date(trimmed) {
+        return FilterValue::Date(date);
+    }
+    FilterValue::Text(trimmed.to_owned())
+}
+
+/// One per-column predicate (#526).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetFilter {
+    pub col: usize,
+    pub op: FilterOp,
+    pub operand: String,
+}
+
+impl SheetFilter {
+    /// The chip label shown above the grid, e.g. `Qty > 100`.
+    pub fn chip_label(&self, column_label: impl Fn(usize) -> String) -> String {
+        format!(
+            "{} {} {}",
+            column_label(self.col),
+            self.op.glyph(),
+            self.operand.trim()
+        )
+    }
+
+    /// The type-aware verdict for one cell value.
+    pub fn matches_value(&self, value: &str) -> bool {
+        self.op
+            .verdict(&filter_value(value), &filter_value(&self.operand))
+    }
+}
+
+/// The ordered per-column predicate list for one sheet (#526). All active
+/// predicates apply together; filters are viewer runtime state and never
+/// persist.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SheetFilters {
+    predicates: Vec<SheetFilter>,
+}
+
+impl SheetFilters {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.predicates.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.predicates.len()
+    }
+
+    pub fn predicates(&self) -> &[SheetFilter] {
+        &self.predicates
+    }
+
+    /// Append a predicate. An identical predicate is not duplicated.
+    pub fn add(&mut self, filter: SheetFilter) {
+        if !self.predicates.contains(&filter) {
+            self.predicates.push(filter);
+        }
+    }
+
+    /// Remove the predicate at `index`; out-of-range is a no-op.
+    pub fn remove(&mut self, index: usize) {
+        if index < self.predicates.len() {
+            self.predicates.remove(index);
+        }
+    }
+
+    /// Drop predicates bound to the removed columns and shift columns after
+    /// them left (structure changes, #529).
+    pub fn remove_columns(&mut self, col: usize, count: usize) {
+        self.predicates
+            .retain(|f| f.col < col || f.col >= col + count);
+        for f in &mut self.predicates {
+            if f.col >= col {
+                f.col = f.col.saturating_sub(count);
+            }
+        }
+    }
+
+    /// Shift columns at or after `at` right (structure changes, #529);
+    /// predicates past the sheet's column count are dropped by the caller
+    /// via [`SheetFilters::clamp_columns`].
+    pub fn insert_columns(&mut self, at: usize, count: usize) {
+        for f in &mut self.predicates {
+            if f.col >= at {
+                f.col += count;
+            }
+        }
+    }
+
+    /// Drop predicates pointing past the sheet's last column.
+    pub fn clamp_columns(&mut self, cols: usize) {
+        self.predicates.retain(|f| f.col < cols);
+    }
+
+    /// Whether `row` satisfies every predicate, compared over effective
+    /// cell values (unsaved edits included) via the `value` accessor.
+    pub fn matches<'a>(&self, row: usize, value: impl Fn(usize) -> &'a str) -> bool {
+        self.predicates
+            .iter()
+            .all(|f| f.matches_value(value(f.col)))
+    }
+}
+
+/// Visual rows refer back to immutable source indices. Filtering consumes
+/// the per-column typed predicates (#526) over effective values; sorting
+/// is stable and typed (#525) — numbers numerically, ISO-8601 dates
+/// chronologically, other text case-insensitively — preserving identifiers
+/// and the optional first header row.
 pub fn visible_order<'a>(
     rows: usize,
     cols: usize,
     header: bool,
-    filter: &str,
+    filters: &SheetFilters,
     sort: Option<(usize, bool)>,
     value: impl Fn(usize, usize) -> &'a str,
 ) -> Vec<usize> {
-    let needle = filter.to_lowercase();
     let mut order: Vec<_> = (0..rows)
         .filter(|&r| {
-            (header && r == 0)
-                || needle.is_empty()
-                || (0..cols).any(|c| value(r, c).to_lowercase().contains(&needle))
+            (header && r == 0) || filters.is_empty() || filters.matches(r, |c| value(r, c))
         })
         .collect();
     if let Some((c, desc)) = sort.filter(|(c, _)| *c < cols) {
@@ -675,14 +848,35 @@ mod tests {
         // Numeric column: "10" sorts after "2", never lexically between "1" and "2".
         let cells = [["n"], ["10"], ["2"], ["1"]];
         assert_eq!(
-            visible_order(4, 1, false, "", Some((0, false)), |r, c| cells[r][c]),
+            visible_order(
+                4,
+                1,
+                false,
+                &SheetFilters::new(),
+                Some((0, false)),
+                |r, c| cells[r][c]
+            ),
             [3, 2, 1, 0],
             "numeric ascending is 1, 2, 10, then the text row"
         );
         // Stability: equal case-insensitive keys keep their relative order.
         let rows = [["k"], ["Apple"], ["apple"], ["APPLE"], ["banana"]];
-        let first = visible_order(5, 1, true, "", Some((0, false)), |r, c| rows[r][c]);
-        let second = visible_order(5, 1, true, "", Some((0, false)), |r, c| rows[r][c]);
+        let first = visible_order(
+            5,
+            1,
+            true,
+            &SheetFilters::new(),
+            Some((0, false)),
+            |r, c| rows[r][c],
+        );
+        let second = visible_order(
+            5,
+            1,
+            true,
+            &SheetFilters::new(),
+            Some((0, false)),
+            |r, c| rows[r][c],
+        );
         assert_eq!(first, second, "re-sorting is stable");
         assert_eq!(&first[1..], &[1, 2, 3, 4], "equal keys keep row order");
     }
@@ -722,6 +916,122 @@ mod tests {
     }
 
     #[test]
+    fn filter_operators_verdict_by_type() {
+        let f = |op, operand: &str| SheetFilter {
+            col: 0,
+            op,
+            operand: operand.into(),
+        };
+        // Numeric operands.
+        assert!(f(FilterOp::Gt, "100").matches_value("150"));
+        assert!(!f(FilterOp::Gt, "100").matches_value("100"));
+        assert!(f(FilterOp::Ge, "100").matches_value("100"));
+        assert!(f(FilterOp::Lt, "100").matches_value("99.5"));
+        assert!(f(FilterOp::Le, "100").matches_value("100"));
+        assert!(f(FilterOp::Eq, "2").matches_value("2.0"));
+        assert!(!f(FilterOp::Eq, "2").matches_value("2.1"));
+        // ISO-8601 date operands compare chronologically.
+        assert!(f(FilterOp::Gt, "2024-01-01").matches_value("2024-06-15"));
+        assert!(!f(FilterOp::Gt, "2024-01-01").matches_value("2023-12-31"));
+        assert!(f(FilterOp::Le, "2024-01-02 09:00").matches_value("2024-1-2"));
+        assert!(f(FilterOp::Eq, "2024-02-29").matches_value("2024-02-29"));
+        // A numeric operand against a text cell is a type mismatch: no match.
+        assert!(!f(FilterOp::Gt, "100").matches_value("lots"));
+    }
+
+    #[test]
+    fn filter_operand_parses_numbers_dates_then_falls_back_to_substring() {
+        // Neither number nor date: case-insensitive substring, for every op.
+        for op in [
+            FilterOp::Gt,
+            FilterOp::Ge,
+            FilterOp::Lt,
+            FilterOp::Le,
+            FilterOp::Eq,
+        ] {
+            let f = SheetFilter {
+                col: 0,
+                op,
+                operand: "Wid".into(),
+            };
+            assert!(f.matches_value("widget"), "{op:?}");
+            assert!(!f.matches_value("gadget"), "{op:?}");
+        }
+        assert!(
+            SheetFilter {
+                col: 0,
+                op: FilterOp::Eq,
+                operand: "WID".into()
+            }
+            .matches_value("widget")
+        );
+    }
+
+    #[test]
+    fn filters_compose_in_order_over_effective_values() {
+        let grid = [
+            ["item", "qty", "day"],
+            ["widget", "150", "2024-06-01"],
+            ["gadget", "50", "2024-07-01"],
+            ["widget", "200", "2024-02-02"],
+            ["gadget", "80", "2024-08-15"],
+        ];
+        let mut filters = SheetFilters::new();
+        filters.add(SheetFilter {
+            col: 0,
+            op: FilterOp::Eq,
+            operand: "widget".into(),
+        });
+        filters.add(SheetFilter {
+            col: 1,
+            op: FilterOp::Gt,
+            operand: "100".into(),
+        });
+        filters.add(SheetFilter {
+            col: 2,
+            op: FilterOp::Ge,
+            operand: "2024-01-01".into(),
+        });
+        assert_eq!(
+            visible_order(5, 3, false, &filters, None, |r, c| grid[r][c]),
+            [1, 3],
+            "both predicates apply: widget rows with qty > 100 in or after 2024"
+        );
+        // Editing an effective value flips the verdict (unsaved edits count).
+        let edited = |r: usize, c: usize| if (r, c) == (3, 1) { "20" } else { grid[r][c] };
+        assert_eq!(
+            visible_order(5, 3, false, &filters, None, edited),
+            [1],
+            "the unsaved edit moves row 3 out of the qty predicate"
+        );
+        // Removing the chip un-narrows.
+        filters.remove(1);
+        assert_eq!(
+            visible_order(5, 3, false, &filters, None, edited),
+            [1, 3],
+            "dropping the qty predicate restores the second widget row"
+        );
+        // Duplicate predicates are not stacked twice.
+        let mut dedup = SheetFilters::new();
+        dedup.add(SheetFilter {
+            col: 0,
+            op: FilterOp::Eq,
+            operand: "widget".into(),
+        });
+        dedup.add(SheetFilter {
+            col: 0,
+            op: FilterOp::Eq,
+            operand: "widget".into(),
+        });
+        assert_eq!(dedup.len(), 1);
+        // Chip labels carry column, glyph and operand.
+        assert_eq!(
+            dedup.predicates()[0].chip_label(|c| grid[0][c].to_owned()),
+            "item = widget"
+        );
+    }
+
+    #[test]
     fn order_is_view_only_stable_and_header_aware() {
         let cells = [
             ["ID", "Name"],
@@ -730,13 +1040,26 @@ mod tests {
             ["00", "else"],
             ["01", "bank"],
         ];
+        let mut bank = SheetFilters::new();
+        bank.add(SheetFilter {
+            col: 1,
+            op: FilterOp::Eq,
+            operand: "BANK".into(),
+        });
         assert_eq!(
-            visible_order(5, 2, true, "BANK", Some((0, false)), |r, c| cells[r][c]),
+            visible_order(5, 2, true, &bank, Some((0, false)), |r, c| cells[r][c]),
             [0, 2, 4, 1]
         );
+        let mut missing = SheetFilters::new();
+        missing.add(SheetFilter {
+            col: 1,
+            op: FilterOp::Eq,
+            operand: "missing".into(),
+        });
         assert_eq!(
-            visible_order(5, 2, false, "missing", None, |r, c| cells[r][c]),
-            Vec::<usize>::new()
+            visible_order(5, 2, false, &missing, None, |r, c| cells[r][c]),
+            Vec::<usize>::new(),
+            "the substring fallback still excludes non-matching rows"
         );
     }
 }

@@ -1009,12 +1009,18 @@ pub struct SheetView {
     /// from the pure `CellEditSession` in omni-core.
     cell_edit: Option<omni_core::sheet_edit::CellEditSession>,
     order: Arc<Vec<usize>>,
-    filter: String,
+    /// Ordered per-column predicates (#526); viewer runtime state, never
+    /// persisted.
+    filters: omni_core::sheet_edit::SheetFilters,
+    /// The operator the Tools panel's filter composer offers next.
+    filter_op: omni_core::sheet_edit::FilterOp,
     sort: Option<(usize, bool)>,
     header: bool,
     formulas: bool,
     delimiter: Option<char>,
     query: gpui::Entity<gpui_component::input::InputState>,
+    /// The filter composer's operand input (Tools panel, #526).
+    filter_input: gpui::Entity<gpui_component::input::InputState>,
     panel: Panel,
     export: Export,
     paste: Vec<Vec<String>>,
@@ -1059,13 +1065,17 @@ impl SheetView {
             edit_subscription: None,
             cell_edit: None,
             order: Arc::default(),
-            filter: String::new(),
+            filters: omni_core::sheet_edit::SheetFilters::new(),
+            filter_op: omni_core::sheet_edit::FilterOp::Gt,
             sort: None,
             header: false,
             formulas: false,
             delimiter: None,
-            query: cx.new(|cx| {
-                gpui_component::input::InputState::new(window, cx).placeholder("Find or filter")
+            query: cx
+                .new(|cx| gpui_component::input::InputState::new(window, cx).placeholder("Find")),
+            filter_input: cx.new(|cx| {
+                gpui_component::input::InputState::new(window, cx)
+                    .placeholder("Operand · 100 or 2024-01-01")
             }),
             panel: Panel::None,
             export: Export::default(),
@@ -1552,6 +1562,11 @@ impl SheetView {
                 .set_cell(self.sheet as usize, r, c, &sheet.grid[r][c].text, value)
         {
             self.save_status = Some("Unsaved changes".into());
+            // Predicates run over effective values: an edit can move the
+            // cell in or out of the visible set (#526).
+            if !self.filters.is_empty() {
+                self.recompute_order();
+            }
         }
         if let Some(direction) = direction
             && let Some(sheet) = &self.loaded
@@ -1588,7 +1603,10 @@ impl SheetView {
         cx.notify();
     }
 
-    fn refresh_order(&mut self) {
+    /// Recompute the visual order from the live predicates and sort. The
+    /// selection survives when its head is still visible so an edit under
+    /// active filters does not throw the user off the cell.
+    fn recompute_order(&mut self) {
         let Some(sheet) = &self.loaded else {
             return;
         };
@@ -1596,10 +1614,23 @@ impl SheetView {
             sheet.rows as usize,
             sheet.cols as usize,
             self.header,
-            &self.filter,
+            &self.filters,
             self.sort,
             |r, c| sheet.value(&self.edits, self.sheet, r, c),
         ));
+        if let Some((_, head)) = self.selection {
+            let sheet_start = sheet.start;
+            let rel = (head.0 - sheet_start.0) as usize;
+            if !self.order.contains(&rel) {
+                self.selection = None;
+                self.drag_last = None;
+            }
+        }
+        self.selection_cache.take();
+    }
+
+    fn refresh_order(&mut self) {
+        self.recompute_order();
         self.selection = None;
         self.selection_cache.take();
         self.drag_last = None;
@@ -1641,7 +1672,7 @@ impl SheetView {
         };
         let mut label = at(r0, c0);
         if r0 != r1 || c0 != c1 {
-            if r0 != r1 && (self.sort.is_some() || !self.filter.is_empty()) {
+            if r0 != r1 && (self.sort.is_some() || !self.filters.is_empty()) {
                 label.push_str(&format!(" … {} ({} rows)", at(r1, c1), r1 - r0 + 1));
             } else {
                 label.push_str(&format!(":{}", at(r1, c1)));
@@ -1951,7 +1982,7 @@ impl SheetView {
         self.edits.reset();
         self.close_editor();
         self.disk_source = None;
-        self.filter.clear();
+        self.filters = omni_core::sheet_edit::SheetFilters::new();
         self.sort = None;
         self.order = Arc::default();
         self.selection_cache.take();
@@ -2427,7 +2458,12 @@ impl Focusable for SheetView {
 #[derive(Clone, Copy)]
 enum SheetAction {
     Panel(Panel),
-    Filter,
+    /// Cycle the filter composer's comparison operator (#526).
+    FilterOp,
+    /// Add a predicate on the selected column from the operand input (#526).
+    AddFilter,
+    /// Remove the chip's predicate (#526).
+    RemoveFilter(usize),
     Reset,
     Find,
     Sort(bool),
@@ -2465,20 +2501,46 @@ impl SheetView {
         let query = self.query.read(cx).value().to_string();
         match action {
             A::Panel(p) => self.panel = if self.panel == p { Panel::None } else { p },
-            A::Header | A::Filter | A::Reset | A::Sort(_) => {
+            A::Header | A::Reset | A::Sort(_) => {
                 match action {
                     A::Header => self.header = !self.header,
-                    A::Filter => self.filter = query,
                     A::Reset => {
-                        self.filter.clear();
+                        self.filters = omni_core::sheet_edit::SheetFilters::new();
                         self.sort = None;
                     }
                     A::Sort(desc) => self.sort = Some((col, desc)),
                     _ => unreachable!(),
                 }
-                if !matches!(action, A::Header) || self.sort.is_some() || !self.filter.is_empty() {
+                if !matches!(action, A::Header) || self.sort.is_some() || !self.filters.is_empty() {
                     self.refresh_order();
                 }
+            }
+            A::FilterOp => {
+                use omni_core::sheet_edit::FilterOp as F;
+                self.filter_op = match self.filter_op {
+                    F::Gt => F::Ge,
+                    F::Ge => F::Lt,
+                    F::Lt => F::Le,
+                    F::Le => F::Eq,
+                    F::Eq => F::Gt,
+                };
+            }
+            A::AddFilter => {
+                let operand = self.filter_input.read(cx).value().trim().to_owned();
+                if operand.is_empty() {
+                    self.save_status = Some("Type a filter operand first".into());
+                } else {
+                    self.filters.add(omni_core::sheet_edit::SheetFilter {
+                        col,
+                        op: self.filter_op,
+                        operand,
+                    });
+                    self.refresh_order();
+                }
+            }
+            A::RemoveFilter(index) => {
+                self.filters.remove(index);
+                self.refresh_order();
             }
             A::Find => {
                 let needle = query.to_lowercase();
@@ -2728,7 +2790,7 @@ impl SheetView {
                 A::DiscardCopy,
             ));
         }
-        if self.sort.is_some() || !self.filter.is_empty() {
+        if self.sort.is_some() || !self.filters.is_empty() {
             main = main.child(button(
                 "sheet-reset-order",
                 format!("Reset · {} / {} rows", self.order.len(), sheet.rows),
@@ -2736,6 +2798,32 @@ impl SheetView {
             ));
         }
         surface = surface.child(main);
+        // Filter chips (#526): every active predicate is a removable chip
+        // so the filtering columns stay visible at a glance.
+        if !self.filters.is_empty() {
+            let label = |col: usize| column_label(sheet.start.1 + col as u32);
+            let mut chips = bar("sheet-filter-chips");
+            for (i, f) in self.filters.predicates().iter().enumerate() {
+                chips = chips.child(
+                    div()
+                        .id(("sheet-filter-chip", i))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(cx.theme().muted)
+                        .text_size(px(11.))
+                        .child(f.chip_label(label))
+                        .child(button(
+                            "sheet-filter-chip-remove",
+                            "×".into(),
+                            A::RemoveFilter(i),
+                        )),
+                );
+            }
+            surface = surface.child(chips);
+        }
         if self.editing && self.edit_target.is_none() {
             surface = surface.child(
                 bar("sheet-no-selection")
@@ -2825,6 +2913,8 @@ impl SheetView {
         match self.panel {
             Panel::None => {}
             Panel::Tools => {
+                // Find stays find-only (#526): the query input no longer
+                // filters, it only steps matches.
                 let mut tools = bar("sheet-query")
                     .child(
                         div()
@@ -2833,7 +2923,6 @@ impl SheetView {
                             .child(gpui_component::input::Input::new(&self.query).small()),
                     )
                     .child(button("sheet-find-next", "Next".into(), A::Find))
-                    .child(button("sheet-apply-filter", "Filter".into(), A::Filter))
                     .child(button("sheet-reset", "Reset".into(), A::Reset))
                     .child(button(
                         "sheet-header",
@@ -2863,6 +2952,33 @@ impl SheetView {
                     ));
                 }
                 surface = surface.child(tools);
+                // The filter composer (#526): predicates are managed from
+                // the Tools panel against the selected column.
+                let col_label = column_label(
+                    sheet.start.1 + self.selected_source().map_or(0, |(_, c)| c) as u32,
+                );
+                let filter_col = self.selected_source().map(|(_, c)| c);
+                let mut compose = bar("sheet-filter-composer")
+                    .child("Filter".to_string())
+                    .child(
+                        div()
+                            .w(px(130.))
+                            .flex_shrink_0()
+                            .child(gpui_component::input::Input::new(&self.filter_input).small()),
+                    )
+                    .child(button(
+                        "sheet-filter-op",
+                        self.filter_op.glyph().to_string().into(),
+                        A::FilterOp,
+                    ));
+                if filter_col.is_some() {
+                    compose = compose.child(button(
+                        "sheet-filter-add",
+                        format!("Add on {col_label}").into(),
+                        A::AddFilter,
+                    ));
+                }
+                surface = surface.child(compose);
             }
             Panel::Record | Panel::Source => {
                 if let Some((r, _)) = self.selected_source() {
@@ -3112,6 +3228,36 @@ impl SheetView {
     /// The current visual (sorted) row order, for asserting rendered order.
     pub(crate) fn visual_order_for_test(&self) -> Vec<usize> {
         self.order.as_ref().clone()
+    }
+
+    /// The chip labels of the active predicates (#526).
+    pub(crate) fn filter_chips_for_test(&self) -> Vec<String> {
+        self.filters
+            .predicates()
+            .iter()
+            .map(|f| f.chip_label(|col| column_label(col as u32)))
+            .collect()
+    }
+
+    /// Add a predicate exactly as the Tools panel's Add button does (#526).
+    pub(crate) fn add_filter_for_test(
+        &mut self,
+        col: usize,
+        op: omni_core::sheet_edit::FilterOp,
+        operand: &str,
+    ) {
+        self.filters.add(omni_core::sheet_edit::SheetFilter {
+            col,
+            op,
+            operand: operand.to_owned(),
+        });
+        self.refresh_order();
+    }
+
+    /// Remove a chip exactly as its `×` button does (#526).
+    pub(crate) fn remove_filter_for_test(&mut self, index: usize) {
+        self.filters.remove(index);
+        self.refresh_order();
     }
 
     /// The window point at the center of column `col`'s header cell (the
