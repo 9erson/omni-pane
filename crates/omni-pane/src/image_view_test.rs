@@ -386,3 +386,29 @@ fn inspector_reports_strippable_metadata_without_writing(cx: &mut TestAppContext
     );
     assert_eq!(listing(), before);
 }
+
+#[gpui::test]
+fn export_writes_a_chosen_copy_and_never_overwrites(cx: &mut TestAppContext) {
+    let h = harness(cx, "export", "a.png", folder);
+    assert!(h.palette(cx).iter().any(|l| l == "Export…"));
+    let source = std::fs::read(h.dir.join("a.png")).unwrap();
+
+    let target = h.dir.join("copy.jpg");
+    h.run(cx, ImageViewCommand::Export);
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    assert_eq!(image::image_dimensions(&target).unwrap(), (40, 30));
+
+    let occupied = h.dir.join("d.png");
+    let before = std::fs::read(&occupied).unwrap();
+    h.run(cx, ImageViewCommand::Export);
+    cx.simulate_new_path_selection(|_| Some(occupied.clone()));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&occupied).unwrap(), before);
+    assert!(
+        h.toasts(cx)
+            .iter()
+            .any(|t| t.contains("Refusing to overwrite"))
+    );
+    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
+}

@@ -25,6 +25,8 @@ pub(crate) enum ImageViewCommand {
     PlayAnimation,
     NextFrame,
     PreviousFrame,
+    /// Save a copy to a destination and format chosen in the save panel.
+    Export,
     /// Open the Resize… dialog on a resizable source.
     OpenResize,
     /// Write a sibling at exactly these dimensions. Dispatched by the resize
@@ -102,6 +104,7 @@ impl ImageViewCommand {
             | Self::PlayAnimation
             | Self::NextFrame
             | Self::PreviousFrame
+            | Self::Export
             | Self::OpenResize
             | Self::ResizeTo { .. }
             | Self::ToggleSvgSource
@@ -472,6 +475,7 @@ mod tests {
             ImageViewCommand::PlayAnimation,
             ImageViewCommand::NextFrame,
             ImageViewCommand::PreviousFrame,
+            ImageViewCommand::Export,
             ImageViewCommand::OpenResize,
             ImageViewCommand::ToggleSvgSource,
             ImageViewCommand::SelectRepresentation(1),

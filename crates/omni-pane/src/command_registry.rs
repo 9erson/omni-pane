@@ -498,6 +498,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Export…",
+        img(ImageViewCommand::Export),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Convert to PNG",
         img(ImageViewCommand::ConvertToPng),
         CommandScope::Viewer(ViewerKind::Image),

@@ -1495,6 +1495,7 @@ impl ImageView {
             ImageViewCommand::NextImage
             | ImageViewCommand::PreviousImage
             | ImageViewCommand::CopyImage
+            | ImageViewCommand::Export
             | ImageViewCommand::ResizeTo { .. } => return,
             // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.

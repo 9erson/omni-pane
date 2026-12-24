@@ -570,6 +570,23 @@ fn write_rgba_exclusive(
     jpeg_quality: u8,
 ) -> Result<(), String> {
     let file = open_output_exclusive(output)?;
+    let mut writer = std::io::BufWriter::new(file);
+    let written = encode_rgba(rgba, &mut writer, out_format, jpeg_quality)
+        .and_then(|()| writer.flush().map_err(|e| e.to_string()));
+    if written.is_err() {
+        // This call created the file, so removing the half-written one
+        // cannot touch anyone else's data.
+        let _ = std::fs::remove_file(output);
+    }
+    written
+}
+
+fn encode_rgba(
+    rgba: image::RgbaImage,
+    writer: &mut (impl Write + std::io::Seek),
+    out_format: image::ImageFormat,
+    jpeg_quality: u8,
+) -> Result<(), String> {
     if out_format == image::ImageFormat::Jpeg {
         let mut flattened = image::RgbaImage::from_pixel(
             rgba.width(),
@@ -577,7 +594,7 @@ fn write_rgba_exclusive(
             image::Rgba([255, 255, 255, 255]),
         );
         image::imageops::overlay(&mut flattened, &rgba, 0, 0);
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, jpeg_quality);
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, jpeg_quality);
         return encoder
             .encode_image(&image::DynamicImage::ImageRgba8(flattened))
             .map_err(|e| e.to_string());
@@ -590,7 +607,7 @@ fn write_rgba_exclusive(
         // percent of file size. Compression level stays at the encoder
         // default.
         let encoder = image::codecs::png::PngEncoder::new_with_quality(
-            std::io::BufWriter::new(file),
+            writer,
             image::codecs::png::CompressionType::Default,
             image::codecs::png::FilterType::Up,
         );
@@ -599,7 +616,7 @@ fn write_rgba_exclusive(
             .map_err(|e| e.to_string());
     }
     image::DynamicImage::ImageRgba8(rgba)
-        .write_to(&mut std::io::BufWriter::new(file), out_format)
+        .write_to(writer, out_format)
         .map_err(|e| e.to_string())
 }
 
@@ -1119,6 +1136,45 @@ pub fn apply_resize(source: &Path, plan: &ResizePlan) -> Result<String, String> 
     };
     write_rgba_exclusive(resized, &plan.output, encoder_format(format)?, quality)?;
     Ok(format!("Wrote {}", plan.output.display()))
+}
+
+/// The encoder an export destination asks for, by its extension, refusing an
+/// occupied path: the save panel never gets to overwrite anything.
+pub fn plan_export(
+    destination: &Path,
+    dimensions: (u32, u32),
+) -> Result<image::ImageFormat, String> {
+    if exceeds_pixel_cap(u64::from(dimensions.0), u64::from(dimensions.1)) {
+        return Err("Image exceeds the 50-megapixel transform limit; not exported".into());
+    }
+    let extension = destination
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let format = match extension.as_str() {
+        "png" => image::ImageFormat::Png,
+        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+        "webp" => image::ImageFormat::WebP,
+        "bmp" => image::ImageFormat::Bmp,
+        "tif" | "tiff" => image::ImageFormat::Tiff,
+        _ => return Err("Export needs a .png, .jpg, .webp, .bmp or .tiff name".into()),
+    };
+    // `symlink_metadata` also catches a dangling link sitting on the name.
+    if destination.symlink_metadata().is_ok() {
+        return Err(format!(
+            "Refusing to overwrite an existing output: {}",
+            destination.display()
+        ));
+    }
+    Ok(format)
+}
+
+/// Encode `rgba` to `destination` under [`plan_export`]'s rules.
+pub fn export_rgba(rgba: image::RgbaImage, destination: &Path) -> Result<String, String> {
+    let format = plan_export(destination, rgba.dimensions())?;
+    write_rgba_exclusive(rgba, destination, format, DEFAULT_JPEG_QUALITY)?;
+    Ok(format!("Wrote {}", destination.display()))
 }
 
 fn decode_raster(source: &Path) -> Result<image::DynamicImage, String> {
@@ -2249,5 +2305,35 @@ mod resize_tests {
         assert_eq!(aspect_locked((4000, 3000), 800, true), 600);
         assert_eq!(aspect_locked((4000, 3000), 600, false), 800);
         assert_eq!(aspect_locked((1000, 1), 2, true), 1);
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn destination_extension_picks_the_format_and_occupied_paths_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        assert_eq!(
+            plan_export(&at("a.JPEG"), (4, 4)),
+            Ok(image::ImageFormat::Jpeg)
+        );
+        assert_eq!(
+            plan_export(&at("a.webp"), (4, 4)),
+            Ok(image::ImageFormat::WebP)
+        );
+        assert!(plan_export(&at("a.gif"), (4, 4)).is_err());
+        assert!(plan_export(&at("plain"), (4, 4)).is_err());
+        let cap = plan_export(&at("a.png"), (10_000, 6_000)).unwrap_err();
+        assert!(cap.contains("50-megapixel"), "{cap}");
+
+        std::fs::write(at("taken.png"), "keep me").unwrap();
+        let rgba = image::RgbaImage::new(2, 2);
+        assert!(export_rgba(rgba.clone(), &at("taken.png")).is_err());
+        assert_eq!(std::fs::read_to_string(at("taken.png")).unwrap(), "keep me");
+        export_rgba(rgba, &at("new.png")).unwrap();
+        assert_eq!(source_dimensions(&at("new.png")), Some((2, 2)));
     }
 }

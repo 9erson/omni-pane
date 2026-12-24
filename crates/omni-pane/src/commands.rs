@@ -1740,6 +1740,7 @@ impl Workspace {
                             return self.step_image(FolderStep::Previous, w, cx);
                         }
                         ImageViewCommand::CopyImage => return self.copy_image(w, cx),
+                        ImageViewCommand::Export => return self.export_image(w, cx),
                         ImageViewCommand::ResizeTo {
                             width,
                             height,
@@ -1823,6 +1824,49 @@ impl Workspace {
                     &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
                 )),
                 Err(error) => this.report_toast(format!("Copy failed: {error}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Save the shown image where the save panel says. The panel only picks
+    /// a name: an occupied destination is refused, and the source is read
+    /// only.
+    fn export_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let id = self.state.current();
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
+            return;
+        };
+        let Some(job) = view.read(cx).pixel_job() else {
+            return;
+        };
+        let (width, height) = job.dimensions;
+        if omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height)) {
+            self.report_toast("Image exceeds the 50-megapixel limit; not exported", cx);
+            return;
+        }
+        let Some(source) = self.path(id).cloned() else {
+            return;
+        };
+        let directory = source
+            .parent()
+            .unwrap_or(std::path::Path::new("/"))
+            .to_path_buf();
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        let suggested = format!("{stem}-export.png");
+        let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn_in(w, async move |this, cx| {
+            let Ok(Ok(Some(destination))) = answer.await else {
+                return;
+            };
+            let work = cx.background_executor().spawn(async move {
+                (job.decode)()
+                    .and_then(|rgba| omni_core::media_transforms::export_rgba(rgba, &destination))
+            });
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(message) => this.report_toast(message, cx),
+                Err(error) => this.report_toast(format!("Export failed: {error}"), cx),
             });
         })
         .detach();
