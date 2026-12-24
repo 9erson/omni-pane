@@ -88,7 +88,7 @@ enum WorkbookContainer {
     Delimited,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Delimited {
     source: Arc<str>,
     delimiter: char,
@@ -96,7 +96,7 @@ struct Delimited {
     ragged: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Inventory {
     formulas: BTreeMap<CellRef, String>,
     hidden: Vec<String>,
@@ -111,8 +111,9 @@ fn address((row, col): CellRef) -> String {
 }
 
 /// Parsed workbook state for the active sheet, held per open tab until the next
-/// parse replaces it.
-#[derive(Debug)]
+/// parse replaces it. Cloned (then modified) by structural row/column
+/// operations (#529); the `Arc<LoadedSheet>` snapshots stay immutable.
+#[derive(Clone, Debug)]
 pub(crate) struct LoadedSheet {
     pub sheet_names: Vec<String>,
     /// Absolute `(row, col)` of the used range's first cell so the grid keeps
@@ -1015,6 +1016,10 @@ pub struct SheetView {
     /// The in-flight header-border drag: `(col, start pointer x, start
     /// width)`; a double-click on the border autofits instead.
     resize_drag: Option<(usize, f64, f64)>,
+    /// Pre-op grid snapshots for structural deletes (#529): undoing a
+    /// delete restores the whole sheet wholesale. `Arc` clones, so they
+    /// cost nothing until a delete actually happens.
+    struct_snapshots: Vec<Arc<LoadedSheet>>,
     /// Ordered per-column predicates (#526); viewer runtime state, never
     /// persisted.
     filters: omni_core::sheet_edit::SheetFilters,
@@ -1073,6 +1078,7 @@ impl SheetView {
             order: Arc::default(),
             col_widths: omni_core::sheet_edit::ColumnWidths::new(0, COL_WIDTH),
             resize_drag: None,
+            struct_snapshots: Vec::new(),
             filters: omni_core::sheet_edit::SheetFilters::new(),
             filter_op: omni_core::sheet_edit::FilterOp::Gt,
             sort: None,
@@ -1426,6 +1432,10 @@ impl SheetView {
                 self.commit_cell_edit(Some(omni_core::sheet_edit::CommitMove::Right), window, cx)
             }
             SheetCommand::CancelCellEdit => self.cancel_cell_edit(window, cx),
+            SheetCommand::InsertRow => self.structural_from_selection(true, true, cx),
+            SheetCommand::DeleteRow => self.structural_from_selection(true, false, cx),
+            SheetCommand::InsertColumn => self.structural_from_selection(false, true, cx),
+            SheetCommand::DeleteColumn => self.structural_from_selection(false, false, cx),
         }
     }
 
@@ -2035,6 +2045,7 @@ impl SheetView {
                         let cols = sheet_data.cols as usize;
                         this.col_widths = omni_core::sheet_edit::ColumnWidths::new(cols, COL_WIDTH);
                         this.resize_drag = None;
+                        this.struct_snapshots.clear();
                         this.loaded = Some(sheet_data);
                         this.refresh_order();
                         this.error = None;
@@ -2706,10 +2717,23 @@ impl SheetView {
                 }
             }
             A::Undo | A::Redo => {
-                if matches!(action, A::Undo) {
-                    self.edits.undo();
+                let undo = matches!(action, A::Undo);
+                let outcome = if undo {
+                    self.edits.undo()
                 } else {
-                    self.edits.redo();
+                    self.edits.redo()
+                };
+                // A structural step asks the host to mirror the change on
+                // its grid (#529): undo applies the inverse, redo the op
+                // forward.
+                if let Some(omni_core::sheet_edit::EditOutcome::Structure { sheet, op }) = outcome
+                    && sheet == self.sheet as usize
+                {
+                    if undo {
+                        self.undo_structure(op, cx);
+                    } else {
+                        self.apply_structure(op, cx);
+                    }
                 }
                 self.close_editor();
                 self.paste.clear();
@@ -3313,6 +3337,14 @@ impl SheetView {
         Some(point(px(x as f32), px(y as f32)))
     }
 
+    /// The grid's `(rows, cols)` used-range shape, for structural tests.
+    pub(crate) fn grid_shape_for_test(&self) -> (u32, u32) {
+        self.loaded
+            .as_ref()
+            .map(|s| (s.rows, s.cols))
+            .unwrap_or((0, 0))
+    }
+
     /// The current visual (sorted) row order, for asserting rendered order.
     pub(crate) fn visual_order_for_test(&self) -> Vec<usize> {
         self.order.as_ref().clone()
@@ -3360,8 +3392,10 @@ impl SheetView {
         self.edits.undo_step_count()
     }
 
-    pub(crate) fn undo_for_test(&mut self) {
-        self.edits.undo();
+    /// The toolbar Undo exactly as the Undo button runs it (structural
+    /// outcomes mirror onto the grid, #529).
+    pub(crate) fn run_undo_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_action(SheetAction::Undo, window, cx);
     }
 
     /// The window point at the center of column `col`'s header cell (the
@@ -3404,6 +3438,241 @@ impl SheetView {
 
     pub(crate) fn resize_column_for_test(&mut self, col: usize, width: f64) {
         self.col_widths.resize(col, width);
+    }
+}
+
+/// Insert `count` blank rows at `at` (used-range coordinates, #529).
+fn insert_grid_rows(
+    grid: Vec<Vec<SheetCell>>,
+    at: usize,
+    count: usize,
+    cols: usize,
+) -> Vec<Vec<SheetCell>> {
+    let blank = || (0..cols).map(|_| SheetCell::blank()).collect::<Vec<_>>();
+    let total = grid.len();
+    let mut out = Vec::with_capacity(total + count);
+    for (i, row) in grid.into_iter().enumerate() {
+        if i == at {
+            for _ in 0..count {
+                out.push(blank());
+            }
+        }
+        out.push(row);
+    }
+    if at >= total {
+        for _ in 0..count {
+            out.push(blank());
+        }
+    }
+    out
+}
+
+/// Remove rows `at..at+count` and shift everything after them up (#529).
+fn delete_grid_rows(grid: Vec<Vec<SheetCell>>, at: usize, count: usize) -> Vec<Vec<SheetCell>> {
+    grid.into_iter()
+        .enumerate()
+        .filter_map(|(i, row)| (i < at || i >= at + count).then_some(row))
+        .collect()
+}
+
+/// Insert `count` blank columns at `at` in every row (#529).
+fn insert_grid_cols(grid: Vec<Vec<SheetCell>>, at: usize, count: usize) -> Vec<Vec<SheetCell>> {
+    grid.into_iter()
+        .map(|row| {
+            let at = at.min(row.len());
+            let mut out = Vec::with_capacity(row.len() + count);
+            out.extend(row[..at].iter().cloned());
+            out.extend((0..count).map(|_| SheetCell::blank()));
+            out.extend(row[at..].iter().cloned());
+            out
+        })
+        .collect()
+}
+
+/// Remove columns `at..at+count` from every row and shift the rest left (#529).
+fn delete_grid_cols(grid: Vec<Vec<SheetCell>>, at: usize, count: usize) -> Vec<Vec<SheetCell>> {
+    grid.into_iter()
+        .map(|row| {
+            let end = (at + count).min(row.len());
+            let at = at.min(row.len());
+            let mut out = row[..at].to_vec();
+            out.extend(row[end..].iter().cloned());
+            out
+        })
+        .collect()
+}
+
+impl SheetView {
+    /// Apply a structural op to the sheet (#529): mirror the pure
+    /// `StructureOp` shift onto the grid, keep a pre-op snapshot for
+    /// deletes, and fold the change into the undo/redo and dirty machinery
+    /// through `SheetEdits::apply_structure`.
+    fn apply_structure(&mut self, op: omni_core::sheet_edit::StructureOp, cx: &mut Context<Self>) {
+        let Some(current) = self.loaded.clone() else {
+            return;
+        };
+        let cols = current.cols as usize;
+        let (grid, rows, new_cols) = match op {
+            omni_core::sheet_edit::StructureOp::InsertRows { at, count } => (
+                insert_grid_rows(current.grid.clone(), at, count, cols),
+                current.rows + count as u32,
+                cols,
+            ),
+            omni_core::sheet_edit::StructureOp::DeleteRows { at, count } => (
+                delete_grid_rows(current.grid.clone(), at, count),
+                current.rows.saturating_sub(count as u32),
+                cols,
+            ),
+            omni_core::sheet_edit::StructureOp::InsertCols { at, count } => (
+                insert_grid_cols(current.grid.clone(), at, count),
+                current.rows,
+                cols + count,
+            ),
+            omni_core::sheet_edit::StructureOp::DeleteCols { at, count } => (
+                delete_grid_cols(current.grid.clone(), at, count),
+                current.rows,
+                cols.saturating_sub(count),
+            ),
+        };
+        if op.is_deletion() {
+            self.struct_snapshots.push(current.clone());
+        }
+        let used_cells = grid
+            .iter()
+            .flat_map(|row| row.iter())
+            .filter(|cell| !cell.text.is_empty())
+            .count() as u64;
+        let mut sheet = (*current).clone();
+        sheet.grid = grid;
+        sheet.rows = rows;
+        sheet.cols = new_cols as u32;
+        sheet.used_cells = used_cells;
+        self.loaded = Some(Arc::new(sheet));
+        self.edits.apply_structure(self.sheet as usize, op);
+        self.sync_axes_after_structure(op, new_cols);
+        self.close_editor();
+        self.refresh_order();
+        cx.notify();
+    }
+
+    /// Undo a structural op (#529): deletes restore their snapshot
+    /// wholesale; inserts shrink back. Mirrors
+    /// `SheetEdits::unapply_structure` on the grid.
+    fn undo_structure(&mut self, op: omni_core::sheet_edit::StructureOp, cx: &mut Context<Self>) {
+        let Some(current) = self.loaded.clone() else {
+            return;
+        };
+        let cols = current.cols as usize;
+        let mut restored_cols = cols;
+        let restored = match op {
+            omni_core::sheet_edit::StructureOp::InsertRows { at, count } => {
+                let grid = delete_grid_rows(current.grid.clone(), at, count);
+                let rows = current.rows.saturating_sub(count as u32);
+                let mut sheet = (*current).clone();
+                sheet.grid = grid;
+                sheet.rows = rows;
+                sheet.used_cells = Self::used_cells_of(&sheet);
+                self.loaded = Some(Arc::new(sheet));
+                None
+            }
+            omni_core::sheet_edit::StructureOp::DeleteRows { .. } => {
+                self.struct_snapshots.pop().map(|snap| {
+                    restored_cols = snap.cols as usize;
+                    snap
+                })
+            }
+            omni_core::sheet_edit::StructureOp::InsertCols { at, count } => {
+                let grid = delete_grid_cols(current.grid.clone(), at, count);
+                let new_cols = cols.saturating_sub(count);
+                let mut sheet = (*current).clone();
+                sheet.grid = grid;
+                sheet.cols = new_cols as u32;
+                sheet.used_cells = Self::used_cells_of(&sheet);
+                restored_cols = new_cols;
+                self.loaded = Some(Arc::new(sheet));
+                None
+            }
+            omni_core::sheet_edit::StructureOp::DeleteCols { .. } => {
+                self.struct_snapshots.pop().map(|snap| {
+                    restored_cols = snap.cols as usize;
+                    snap
+                })
+            }
+        };
+        if let Some(snapshot) = restored {
+            self.loaded = Some(snapshot);
+        }
+        if let Some(sheet) = &self.loaded {
+            self.col_widths.set_count(sheet.cols as usize);
+        }
+        self.close_editor();
+        self.refresh_order();
+        cx.notify();
+    }
+
+    fn used_cells_of(sheet: &LoadedSheet) -> u64 {
+        sheet
+            .grid
+            .iter()
+            .flat_map(|row| row.iter())
+            .filter(|cell| !cell.text.is_empty())
+            .count() as u64
+    }
+
+    /// Keep the column-bound runtime views (filters, sort, widths) aligned
+    /// with a structural column change (#529).
+    fn sync_axes_after_structure(&mut self, op: omni_core::sheet_edit::StructureOp, cols: usize) {
+        match op {
+            omni_core::sheet_edit::StructureOp::InsertRows { .. }
+            | omni_core::sheet_edit::StructureOp::DeleteRows { .. } => {}
+            omni_core::sheet_edit::StructureOp::InsertCols { at, count } => {
+                self.filters.insert_columns(at, count);
+                if let Some((c, desc)) = self.sort
+                    && c >= at
+                {
+                    self.sort = Some((c + count, desc));
+                }
+            }
+            omni_core::sheet_edit::StructureOp::DeleteCols { at, count } => {
+                self.filters.remove_columns(at, count);
+                if let Some((c, desc)) = self.sort {
+                    self.sort = if (at..at + count).contains(&c) {
+                        None
+                    } else if c >= at + count {
+                        Some((c - count, desc))
+                    } else {
+                        Some((c, desc))
+                    };
+                }
+            }
+        }
+        self.filters.clamp_columns(cols);
+        self.col_widths.set_count(cols);
+    }
+
+    /// The structural verb bodies (#529): the op anchors at the selection
+    /// head's used-range coordinates.
+    fn structural_from_selection(&mut self, vertical: bool, insert: bool, cx: &mut Context<Self>) {
+        let Some((r, c)) = self.selected_source() else {
+            return;
+        };
+        if self.loaded.as_ref().is_some_and(|s| s.is_empty()) {
+            return;
+        }
+        let op = match (vertical, insert) {
+            (true, true) => omni_core::sheet_edit::StructureOp::InsertRows { at: r, count: 1 },
+            (true, false) => omni_core::sheet_edit::StructureOp::DeleteRows { at: r, count: 1 },
+            (false, true) => omni_core::sheet_edit::StructureOp::InsertCols { at: c, count: 1 },
+            (false, false) => omni_core::sheet_edit::StructureOp::DeleteCols { at: c, count: 1 },
+        };
+        self.apply_structure(op, cx);
+        // Put the selection back near the operation site.
+        if let Some(sheet) = &self.loaded
+            && let Some(cell) =
+                self.clamp_cell((sheet.start.0 + r as u32, sheet.start.1 + c as u32))
+        {
+            self.selection = Some((cell, cell));
+        }
     }
 }
 
@@ -3538,6 +3807,28 @@ impl Render for SheetView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn grid_transforms_insert_and_delete_shift_cells_and_blanks() {
+        let grid = grid_from(&[&["a", "b"], &["c", "d"], &["e", "f"]]);
+        // Insert two rows at 1: blanks land between, everything after shifts.
+        let out = insert_grid_rows(grid.clone(), 1, 2, 2);
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[1][0].text, "");
+        assert_eq!(out[3][1].text, "d");
+        // Delete removes a band and shifts up.
+        let out = delete_grid_rows(grid.clone(), 1, 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1][0].text, "e");
+        // Column ops mirror on the column axis.
+        let out = insert_grid_cols(grid.clone(), 1, 1);
+        assert_eq!(out[0].len(), 3);
+        assert_eq!(out[0][2].text, "b");
+        assert_eq!(out[2][1].text, "");
+        let out = delete_grid_cols(grid, 0, 1);
+        assert_eq!(out[2].len(), 1);
+        assert_eq!(out[2][0].text, "f");
+    }
 
     #[::core::prelude::v1::test]
     fn column_labels_follow_spreadsheet_ordering() {

@@ -10,6 +10,43 @@ pub struct CellCoord {
     pub col: usize,
 }
 
+/// One structural change (#529): real row/column insertion or deletion
+/// over the sheet's used range, in used-range coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructureOp {
+    InsertRows { at: usize, count: usize },
+    DeleteRows { at: usize, count: usize },
+    InsertCols { at: usize, count: usize },
+    DeleteCols { at: usize, count: usize },
+}
+
+impl StructureOp {
+    /// Whether executing this op (forward) destroys content, so the host
+    /// keeps a grid snapshot for the inverse.
+    pub fn is_deletion(self) -> bool {
+        matches!(
+            self,
+            StructureOp::DeleteRows { .. } | StructureOp::DeleteCols { .. }
+        )
+    }
+}
+
+/// What one undo or redo step did (#527/#529): a single cell edit, or a
+/// structural change the host must mirror onto its grid (applying the
+/// inverse for an undo, the op forward for a redo).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditOutcome {
+    Cell {
+        sheet: usize,
+        coord: CellCoord,
+        previous: String,
+    },
+    Structure {
+        sheet: usize,
+        op: StructureOp,
+    },
+}
+
 /// Undo entry recording the previous string value of a single cell.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct UndoEntry {
@@ -19,12 +56,23 @@ struct UndoEntry {
     revision: u64,
 }
 
-/// One history step: a single-cell edit, or a folded batch of edits that
-/// undoes and redoes as one entry (#527).
+/// A structural history step (#529): the op plus the overrides a delete
+/// destroyed, restored on undo.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StructEntry {
+    sheet: usize,
+    op: StructureOp,
+    removed: Vec<(CellCoord, String)>,
+    revision: u64,
+}
+
+/// One history step: a single-cell edit, a folded batch of edits (#527),
+/// or a structural change (#529).
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum UndoStep {
     Single(UndoEntry),
     Batch(Vec<UndoEntry>),
+    Struct(StructEntry),
 }
 
 impl UndoStep {
@@ -32,6 +80,7 @@ impl UndoStep {
         match self {
             UndoStep::Single(entry) => entry.revision,
             UndoStep::Batch(entries) => entries.first().map(|e| e.revision).unwrap_or_default(),
+            UndoStep::Struct(entry) => entry.revision,
         }
     }
 }
@@ -217,7 +266,7 @@ impl SheetEdits {
     /// Undo the most recent history step — one cell edit or one whole
     /// batch (#527). Returns the coordinate of the final entry reverted,
     /// if any.
-    pub fn undo(&mut self) -> Option<(usize, CellCoord, String)> {
+    pub fn undo(&mut self) -> Option<EditOutcome> {
         let step = self.undo.pop()?;
         let restored = match &step {
             UndoStep::Single(entry) => {
@@ -229,7 +278,11 @@ impl SheetEdits {
                     previous: current,
                     revision: self.revision,
                 }));
-                Some((entry.sheet, entry.coord, entry.previous.clone()))
+                Some(EditOutcome::Cell {
+                    sheet: entry.sheet,
+                    coord: entry.coord,
+                    previous: entry.previous.clone(),
+                })
             }
             UndoStep::Batch(entries) => {
                 let mut redo_entries = Vec::with_capacity(entries.len());
@@ -243,11 +296,30 @@ impl SheetEdits {
                         previous: current,
                         revision: self.revision,
                     });
-                    last = Some((entry.sheet, entry.coord, entry.previous.clone()));
+                    last = Some(EditOutcome::Cell {
+                        sheet: entry.sheet,
+                        coord: entry.coord,
+                        previous: entry.previous.clone(),
+                    });
                 }
                 redo_entries.reverse();
                 self.redo.push(UndoStep::Batch(redo_entries));
                 last
+            }
+            UndoStep::Struct(entry) => {
+                self.unapply_structure(entry.sheet, &entry.op, &entry.removed);
+                // The redo re-applies the original op forward; the removed
+                // set is recaptured there, so mirroring the entry is enough.
+                self.redo.push(UndoStep::Struct(StructEntry {
+                    sheet: entry.sheet,
+                    op: entry.op,
+                    removed: entry.removed.clone(),
+                    revision: self.revision,
+                }));
+                Some(EditOutcome::Structure {
+                    sheet: entry.sheet,
+                    op: entry.op,
+                })
             }
         };
         self.revision = step.revision();
@@ -257,7 +329,7 @@ impl SheetEdits {
     /// Redo the most recently undone history step with matching
     /// granularity (#527). Returns the coordinate of the final entry
     /// re-applied, if any.
-    pub fn redo(&mut self) -> Option<(usize, CellCoord, String)> {
+    pub fn redo(&mut self) -> Option<EditOutcome> {
         let step = self.redo.pop()?;
         let reapplied = match &step {
             UndoStep::Single(entry) => {
@@ -269,7 +341,11 @@ impl SheetEdits {
                     previous: current,
                     revision: self.revision,
                 }));
-                Some((entry.sheet, entry.coord, entry.previous.clone()))
+                Some(EditOutcome::Cell {
+                    sheet: entry.sheet,
+                    coord: entry.coord,
+                    previous: entry.previous.clone(),
+                })
             }
             UndoStep::Batch(entries) => {
                 let mut undo_entries = Vec::with_capacity(entries.len());
@@ -283,14 +359,141 @@ impl SheetEdits {
                         previous: current,
                         revision: self.revision,
                     });
-                    last = Some((entry.sheet, entry.coord, entry.previous.clone()));
+                    last = Some(EditOutcome::Cell {
+                        sheet: entry.sheet,
+                        coord: entry.coord,
+                        previous: entry.previous.clone(),
+                    });
                 }
                 self.undo.push(UndoStep::Batch(undo_entries));
                 last
             }
+            UndoStep::Struct(entry) => {
+                // Re-apply forward; the removed set is recaptured live —
+                // undo restored exactly those overrides, so the capture
+                // matches.
+                let _ = self.apply_structure(entry.sheet, entry.op);
+                Some(EditOutcome::Structure {
+                    sheet: entry.sheet,
+                    op: entry.op,
+                })
+            }
         };
         self.revision = step.revision();
         reapplied
+    }
+
+    /// Apply a structural op (#529): overlays in deleted bands are
+    /// captured, keys past the boundary shift, and one history entry is
+    /// recorded. Returns the captured `(coord, value)` overrides a delete
+    /// removed (empty for inserts).
+    pub fn apply_structure(&mut self, sheet: usize, op: StructureOp) -> Vec<(CellCoord, String)> {
+        let mut removed = Vec::new();
+        let mut new_overrides = BTreeMap::new();
+        for (key, value) in std::mem::take(&mut self.overrides) {
+            let (sh, mut coord) = key;
+            match op {
+                StructureOp::InsertRows { at, count } => {
+                    if coord.row >= at {
+                        coord.row += count;
+                    }
+                }
+                StructureOp::DeleteRows { at, count } => {
+                    if coord.row >= at + count {
+                        coord.row -= count;
+                    } else if coord.row >= at {
+                        if sh == sheet {
+                            removed.push((coord, value));
+                        } else {
+                            new_overrides.insert(key, value);
+                        }
+                        continue;
+                    }
+                }
+                StructureOp::InsertCols { at, count } => {
+                    if coord.col >= at {
+                        coord.col += count;
+                    }
+                }
+                StructureOp::DeleteCols { at, count } => {
+                    if coord.col >= at + count {
+                        coord.col -= count;
+                    } else if coord.col >= at {
+                        if sh == sheet {
+                            removed.push((coord, value));
+                        } else {
+                            new_overrides.insert(key, value);
+                        }
+                        continue;
+                    }
+                }
+            }
+            new_overrides.insert((sh, coord), value);
+        }
+        self.overrides = new_overrides;
+        removed.sort_by(|a, b| (a.0.row, a.0.col).cmp(&(b.0.row, b.0.col)));
+        self.undo.push(UndoStep::Struct(StructEntry {
+            sheet,
+            op,
+            removed: removed.clone(),
+            revision: self.revision,
+        }));
+        self.redo.clear();
+        self.advance_revision();
+        removed
+    }
+
+    /// The inverse shift of a structural step (undo, #529): inserts shrink
+    /// back, deletes regrow and restore their captured overrides.
+    pub fn unapply_structure(
+        &mut self,
+        sheet: usize,
+        op: &StructureOp,
+        removed: &[(CellCoord, String)],
+    ) {
+        let mut new_overrides = BTreeMap::new();
+        for (key, value) in std::mem::take(&mut self.overrides) {
+            let (sh, mut coord) = key;
+            match *op {
+                StructureOp::InsertRows { at, count } => {
+                    // Rows at..at+count stop existing.
+                    if coord.row >= at + count {
+                        coord.row -= count;
+                    } else if coord.row >= at {
+                        continue;
+                    }
+                }
+                StructureOp::DeleteRows { at, count } => {
+                    // Rows past the gap grow back.
+                    if coord.row >= at {
+                        coord.row += count;
+                    }
+                }
+                StructureOp::InsertCols { at, count } => {
+                    if coord.col >= at + count {
+                        coord.col -= count;
+                    } else if coord.col >= at {
+                        continue;
+                    }
+                }
+                StructureOp::DeleteCols { at, count } => {
+                    if coord.col >= at {
+                        coord.col += count;
+                    }
+                }
+            }
+            new_overrides.insert((sh, coord), value);
+        }
+        // A delete's destroyed overrides come back at their coordinates.
+        if matches!(
+            op,
+            StructureOp::DeleteRows { .. } | StructureOp::DeleteCols { .. }
+        ) {
+            for (coord, value) in removed {
+                new_overrides.insert((sheet, *coord), value.clone());
+            }
+        }
+        self.overrides = new_overrides;
     }
 
     pub fn override_count(&self) -> usize {
@@ -967,13 +1170,27 @@ mod tests {
 
         // Undo restores previous value.
         let reverted = edits.undo().expect("undo entry");
-        assert_eq!(reverted, (0, CellCoord { row: 1, col: 2 }, "old".into()));
+        assert_eq!(
+            reverted,
+            EditOutcome::Cell {
+                sheet: 0,
+                coord: CellCoord { row: 1, col: 2 },
+                previous: "old".into()
+            }
+        );
         assert_eq!(edits.cell_value(0, 1, 2, "old"), "old");
 
         // Redo re-applies the undone value.
         assert!(edits.can_redo());
         let reapplied = edits.redo().expect("redo entry");
-        assert_eq!(reapplied, (0, CellCoord { row: 1, col: 2 }, "new".into()));
+        assert_eq!(
+            reapplied,
+            EditOutcome::Cell {
+                sheet: 0,
+                coord: CellCoord { row: 1, col: 2 },
+                previous: "new".into()
+            }
+        );
         assert_eq!(edits.cell_value(0, 1, 2, "old"), "new");
         assert!(!edits.can_redo());
 
@@ -995,7 +1212,11 @@ mod tests {
         // Undo brings back "changed" and remembers "orig" (not "") for redo.
         assert_eq!(
             edits.undo(),
-            Some((0, CellCoord { row: 0, col: 0 }, "changed".into()))
+            Some(EditOutcome::Cell {
+                sheet: 0,
+                coord: CellCoord { row: 0, col: 0 },
+                previous: "changed".into()
+            })
         );
         assert_eq!(edits.cell_value(0, 0, 0, "orig"), "changed");
         assert_eq!(edits.override_count(), 1);
@@ -1004,7 +1225,11 @@ mod tests {
         // Second undo restores baseline cleanly and clears dirty + overrides.
         assert_eq!(
             edits.undo(),
-            Some((0, CellCoord { row: 0, col: 0 }, "orig".into()))
+            Some(EditOutcome::Cell {
+                sheet: 0,
+                coord: CellCoord { row: 0, col: 0 },
+                previous: "orig".into()
+            })
         );
         assert_eq!(edits.override_count(), 0);
         assert!(!edits.is_dirty());
@@ -1012,12 +1237,20 @@ mod tests {
         // Redo reapplies "changed", second redo restores baseline without override.
         assert_eq!(
             edits.redo(),
-            Some((0, CellCoord { row: 0, col: 0 }, "changed".into()))
+            Some(EditOutcome::Cell {
+                sheet: 0,
+                coord: CellCoord { row: 0, col: 0 },
+                previous: "changed".into()
+            })
         );
         assert_eq!(edits.override_count(), 1);
         assert_eq!(
             edits.redo(),
-            Some((0, CellCoord { row: 0, col: 0 }, "orig".into()))
+            Some(EditOutcome::Cell {
+                sheet: 0,
+                coord: CellCoord { row: 0, col: 0 },
+                previous: "orig".into()
+            })
         );
         assert_eq!(edits.override_count(), 0);
         assert_eq!(edits.cell_value(0, 0, 0, "orig"), "orig");
@@ -1391,6 +1624,106 @@ mod tests {
         assert_eq!(edits.cell_value(0, 1, 1, "x"), "x");
         edits.undo();
         assert_eq!(edits.cell_value(0, 0, 0, "a"), "a");
+    }
+
+    #[test]
+    fn insert_and_delete_shift_overlays_and_undo_restores_them() {
+        let mut edits = SheetEdits::new();
+        // Overlays on row 1 and row 3.
+        assert!(edits.set_cell(0, 1, 2, "a", "A1".into()));
+        assert!(edits.set_cell(0, 3, 0, "b", "B3".into()));
+
+        // Inserting two rows at 0 pushes everything down.
+        edits.apply_structure(0, StructureOp::InsertRows { at: 0, count: 2 });
+        assert_eq!(
+            edits.cell_value(0, 3, 2, "a"),
+            "A1",
+            "row 1 shifted to row 3"
+        );
+        assert_eq!(
+            edits.cell_value(0, 5, 0, "b"),
+            "B3",
+            "row 3 shifted to row 5"
+        );
+        assert!(edits.is_dirty(), "structural changes dirty the sheet");
+
+        // Undo restores the prior structure exactly.
+        match edits.undo() {
+            Some(EditOutcome::Structure { sheet: 0, op }) => {
+                assert_eq!(op, StructureOp::InsertRows { at: 0, count: 2 })
+            }
+            other => panic!("expected a structure outcome, got {other:?}"),
+        }
+        assert_eq!(edits.cell_value(0, 1, 2, "a"), "A1");
+        assert_eq!(edits.cell_value(0, 3, 0, "b"), "B3");
+
+        // Deleting the row carrying an overlay captures it for undo.
+        edits.apply_structure(0, StructureOp::DeleteRows { at: 1, count: 1 });
+        assert_eq!(
+            edits.cell_value(0, 2, 0, "b"),
+            "B3",
+            "row 3 shifted up to row 2"
+        );
+        assert_eq!(
+            edits.cell_value(0, 1, 2, "a"),
+            "a",
+            "the deleted row's overlay is gone"
+        );
+        edits.undo();
+        assert_eq!(
+            edits.cell_value(0, 1, 2, "a"),
+            "A1",
+            "undo of delete restores the destroyed overlay"
+        );
+        edits.redo();
+        assert_eq!(edits.cell_value(0, 3, 2, "a"), "a", "redo deletes it again");
+        assert_eq!(
+            edits.cell_value(0, 2, 0, "b"),
+            "B3",
+            "redo re-shifts the surviving overlay"
+        );
+    }
+
+    #[test]
+    fn column_structure_shifts_and_restores_overlays() {
+        let mut edits = SheetEdits::new();
+        assert!(edits.set_cell(0, 0, 1, "x", "colB".into()));
+        assert!(edits.set_cell(0, 0, 3, "y", "colD".into()));
+        edits.apply_structure(0, StructureOp::InsertCols { at: 0, count: 1 });
+        assert_eq!(edits.cell_value(0, 0, 2, "x"), "colB");
+        edits.undo();
+        assert_eq!(edits.cell_value(0, 0, 1, "x"), "colB");
+        edits.apply_structure(0, StructureOp::DeleteCols { at: 1, count: 1 });
+        assert_eq!(
+            edits.cell_value(0, 0, 1, "x"),
+            "x",
+            "the deleted column is gone"
+        );
+        assert_eq!(
+            edits.cell_value(0, 0, 2, "y"),
+            "colD",
+            "column D shifted to C"
+        );
+        edits.undo();
+        assert_eq!(
+            edits.cell_value(0, 0, 1, "x"),
+            "colB",
+            "undo restores the deleted column's overlay"
+        );
+        assert_eq!(edits.cell_value(0, 0, 3, "y"), "colD");
+    }
+
+    #[test]
+    fn structure_participates_in_dirty_and_revision_tracking() {
+        let mut edits = SheetEdits::new();
+        edits.apply_structure(0, StructureOp::InsertRows { at: 0, count: 1 });
+        assert!(edits.is_dirty());
+        edits.clear_dirty();
+        assert!(!edits.is_dirty());
+        edits.undo();
+        assert!(edits.is_dirty(), "undoing away from the saved node dirties");
+        edits.redo();
+        assert!(!edits.is_dirty(), "redoing back to the saved node cleans");
     }
 
     #[test]

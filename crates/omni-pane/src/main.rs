@@ -105,6 +105,8 @@ mod sheet_column_resize_test;
 mod sheet_filter_chips_test;
 #[cfg(test)]
 mod sheet_sort_click_test;
+#[cfg(test)]
+mod sheet_structure_test;
 mod shortcuts_sheet;
 #[cfg(test)]
 mod sidebar_keyboard_test;

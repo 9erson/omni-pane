@@ -669,6 +669,29 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         sheet(SheetCommand::SaveEdits),
         CommandScope::Viewer(ViewerKind::Sheet),
     ),
+    // #529: structural verbs. Registry rows so palette, shortcuts sheet
+    // and the generated context menu share one truth (ADR-0001); no
+    // default keybindings anywhere.
+    spec(
+        "Insert Row",
+        sheet(SheetCommand::InsertRow),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Delete Row",
+        sheet(SheetCommand::DeleteRow),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Insert Column",
+        sheet(SheetCommand::InsertColumn),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Delete Column",
+        sheet(SheetCommand::DeleteColumn),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
     spec(
         "Zoom In",
         sheet(SheetCommand::ZoomIn),

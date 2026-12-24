@@ -158,7 +158,11 @@ fn fifty_by_five_paste_is_one_undo_entry(cx: &mut TestAppContext) {
     );
 
     // One undo restores the entire pre-paste state.
-    cx.update(|cx| sheet.update(cx, |sheet, _| sheet.undo_for_test()));
+    window
+        .update(cx, |_, window, cx| {
+            sheet.update(cx, |sheet, cx| sheet.run_undo_for_test(window, cx));
+        })
+        .unwrap();
     cx.run_until_parked();
     assert_eq!(
         cx.update(|cx| sheet.read(cx).undo_step_count_for_test()),

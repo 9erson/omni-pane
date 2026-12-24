@@ -214,6 +214,15 @@ pub(crate) enum SheetCommand {
     /// refocus the grid (#417). Bound to Escape while the cell-edit input
     /// is focused.
     CancelCellEdit,
+    /// Insert a row above the selection head's row (#529). No default
+    /// keybinding.
+    InsertRow,
+    /// Delete the selection head's row and shift the rest up (#529).
+    DeleteRow,
+    /// Insert a column left of the selection head's column (#529).
+    InsertColumn,
+    /// Delete the selection head's column and shift the rest left (#529).
+    DeleteColumn,
 }
 
 /// Word document viewer verbs. `ZoomBy` carries a continuous pinch factor
