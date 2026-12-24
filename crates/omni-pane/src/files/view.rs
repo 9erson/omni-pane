@@ -787,6 +787,10 @@ impl Files {
                     // ⌘Down on a file: permanent open-and-focus.
                     // #228: the sidebar goes through the non-focus-stealing
                     // seam.
+                    if self.index().is_some_and(|i| self.rows[i].unavailable()) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if tree {
                         cx.emit(FileEvent::SidebarOpen(p))
                     } else {
@@ -799,6 +803,10 @@ impl Files {
                 NavDecision::OpenFolder(p) => {
                     // ⌘Down on a folder keeps opening it in a directory
                     // tab; directory-tab Enter drills in.
+                    if self.index().is_some_and(|i| self.rows[i].unavailable()) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if tree {
                         cx.emit(FileEvent::Navigate(p));
                     } else {

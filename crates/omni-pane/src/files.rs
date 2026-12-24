@@ -503,6 +503,8 @@ pub struct Files {
     volume_source: Arc<dyn volumes::VolumeSource>,
     /// The volumes the current listing shows.
     volumes: Vec<omni_core::sidebar::Volume>,
+    /// True once the initial sidebar refresh has read `volume_source`.
+    volumes_loaded: bool,
     /// Watches the volume source while the sidebar is on screen (#658).
     volume_poll: Option<Task<()>>,
     /// Unified navigation state for the directory tab (#278): the active
@@ -781,6 +783,7 @@ impl Files {
             collapsed: HashSet::new(),
             volume_source: default_volume_source(),
             volumes: vec![],
+            volumes_loaded: false,
             volume_poll: None,
             selected_section: RowSection::Entry,
             selected_band: SidebarSection::Workspace,
@@ -1246,6 +1249,7 @@ impl Files {
         let source = self.volume_source.clone();
         self.volume_poll = Some(cx.spawn(async move |weak, cx| {
             loop {
+                cx.background_executor().timer(VOLUME_POLL).await;
                 let source = source.clone();
                 let volumes = cx
                     .background_executor()
@@ -1253,13 +1257,16 @@ impl Files {
                     .await;
                 let alive = weak.update(cx, |this, cx| {
                     if this.volumes != volumes {
-                        this.refresh(cx);
+                        this.refresh_with_volumes(
+                            omni_core::scan_generation::ScrollIntent::Keep,
+                            Some(volumes),
+                            cx,
+                        );
                     }
                 });
                 if alive.is_err() {
                     break;
                 }
-                cx.background_executor().timer(VOLUME_POLL).await;
             }
         }));
     }
@@ -1271,7 +1278,12 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         self.volume_source = source;
+        self.volumes_loaded = false;
         self.refresh(cx)
+    }
+    #[cfg(test)]
+    pub(crate) fn folder_count_cached_for_test(&self, path: &Path) -> bool {
+        self.folder_counts.lock().is_ok_and(|c| c.contains(path))
     }
     #[cfg(test)]
     pub(crate) fn error_for_test(&self) -> Option<String> {
@@ -1461,6 +1473,13 @@ impl Files {
             }
         }
     }
+    fn invalidate_folder_counts_under<'a>(&self, prefixes: impl IntoIterator<Item = &'a Path>) {
+        if let Ok(mut counts) = self.folder_counts.lock() {
+            for p in prefixes {
+                counts.invalidate_under(p);
+            }
+        }
+    }
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         // #276: ordinary refreshes (watcher, operations, toggles) leave any
         // pending navigation scroll reset alone.
@@ -1477,6 +1496,15 @@ impl Files {
         intent: omni_core::scan_generation::ScrollIntent,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_with_volumes(intent, None, cx)
+    }
+
+    fn refresh_with_volumes(
+        &mut self,
+        intent: omni_core::scan_generation::ScrollIntent,
+        prefetched_volumes: Option<Vec<omni_core::sidebar::Volume>>,
+        cx: &mut Context<Self>,
+    ) {
         use omni_core::scan_generation::{ScanDecision, ScrollIntent as Intent};
         self.refresh_git_badges(cx);
         let roots = self.roots.clone();
@@ -1487,6 +1515,8 @@ impl Files {
         };
         let volume_source = self.volume_source.clone();
         let previous = self.volumes.clone();
+        let poll_volumes = self.history.current().is_none()
+            && (self.volume_poll.is_some() || !self.volumes_loaded);
         // Favorites render in their own section even when the same path is
         // also a workspace root: both rows appear, each with its own identity.
         let pins: Vec<PathBuf> = self.favorites.paths().to_vec();
@@ -1505,10 +1535,20 @@ impl Files {
         let cache = self.cache.clone();
         let load = cx.background_executor().spawn(async move {
             let mut sidebar = sidebar;
-            // Directory tabs have no sidebar sections.
-            if dir.is_none() {
-                sidebar.volumes = omni_core::sidebar::listed_volumes(volume_source.volumes());
-            }
+            let loaded_volumes = if dir.is_none() {
+                if let Some(volumes) = prefetched_volumes {
+                    sidebar.volumes = volumes;
+                    true
+                } else if poll_volumes {
+                    sidebar.volumes = omni_core::sidebar::listed_volumes(volume_source.volumes());
+                    true
+                } else {
+                    sidebar.volumes = previous.clone();
+                    false
+                }
+            } else {
+                false
+            };
             // Forget everything under an ejected volume before listing, so
             // nothing tries to read it and report an error.
             let ejected = omni_core::sidebar::ejected_volumes(&previous, &sidebar.volumes);
@@ -1538,11 +1578,11 @@ impl Files {
             // Index and HEAD changes (staging, commits, checkouts, branch
             // switches) re-token badges even when no browsed file moved.
             let git_watch = git_status::watch_paths_for_roots(&roots_for_git);
-            (list, git_watch, sidebar.volumes, ejected)
+            (list, git_watch, sidebar.volumes, ejected, loaded_volumes)
         });
         let generation = self.scan_coord.begin(intent);
         self.scan = Some(cx.spawn(async move |weak, cx| {
-            let (list, git_watch, volumes, ejected) = load.await;
+            let (list, git_watch, volumes, ejected, loaded_volumes) = load.await;
             let _ = weak.update(cx, |this, cx| {
                 // #276: an out-of-order completion from an older generation
                 // is silently discarded — rows, selection and scroll stay.
@@ -1566,9 +1606,12 @@ impl Files {
                 }
                 this.watched = list.watched;
                 this.volumes = volumes;
+                if loaded_volumes {
+                    this.volumes_loaded = true;
+                }
                 for gone in &ejected {
                     this.expanded.retain(|p| !p.starts_with(gone));
-                    this.invalidate_folder_counts([gone.as_path()]);
+                    this.invalidate_folder_counts_under([gone.as_path()]);
                 }
                 if list.error.is_some() {
                     this.error = list.error

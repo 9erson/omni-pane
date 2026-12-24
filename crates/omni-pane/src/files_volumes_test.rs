@@ -119,6 +119,10 @@ fn sidebar_follows_mounts_and_unmounts(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.update(|cx| files.read(cx).watched_for_test().contains(&volume)));
+    assert!(
+        cx.update(|cx| files.read(cx).folder_count_cached_for_test(&root)),
+        "descendant folder count is cached before eject"
+    );
 
     std::fs::remove_dir_all(&volume).unwrap();
     source.mounted.lock().unwrap().clear();
@@ -130,6 +134,10 @@ fn sidebar_follows_mounts_and_unmounts(cx: &mut TestAppContext) {
         assert_eq!(f.error_for_test(), None, "quietly");
         assert!(f.expanded_dirs().iter().all(|p| !p.starts_with(&volume)));
         assert!(f.watched_for_test().iter().all(|p| !p.starts_with(&volume)));
+        assert!(
+            !f.folder_count_cached_for_test(&root),
+            "eject drops descendant cached folder counts"
+        );
         assert_eq!(f.selected(), None);
         assert_eq!(f.roots(), vec![root.clone()]);
         let missing = f.missing_rows_for_test();
@@ -146,13 +154,15 @@ fn sidebar_follows_mounts_and_unmounts(cx: &mut TestAppContext) {
     assert!(has_volume(&rows(&files, cx)));
     assert!(cx.update(|cx| files.read(cx).missing_rows_for_test().is_empty()));
 
-    // Hidden sidebar: no polling at all.
+    // Hidden sidebar: no polling at all, even on manual refresh.
     cx.update(|cx| files.update(cx, |f, cx| f.set_sidebar_visible(false, cx)));
     cx.run_until_parked();
     let reads = source.reads.load(Ordering::SeqCst);
     source.mounted.lock().unwrap().clear();
     tick(cx);
     tick(cx);
+    cx.update(|cx| files.update(cx, |f, cx| f.refresh(cx)));
+    cx.run_until_parked();
     assert_eq!(source.reads.load(Ordering::SeqCst), reads);
     assert!(has_volume(&rows(&files, cx)));
     let _ = std::fs::remove_dir_all(&dir);

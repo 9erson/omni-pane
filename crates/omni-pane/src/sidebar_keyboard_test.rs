@@ -439,6 +439,12 @@ fn location_rows_refuse_destructive_keyboard_actions(cx: &mut TestAppContext) {
         press(&window, cx, "down");
         assert!(selected(&files, cx).is_some_and(|p| !p.as_os_str().is_empty()));
     }
+    press(&window, cx, "end");
+    assert!(selected(&files, cx).is_some_and(|p| !p.as_os_str().is_empty()));
+    for _ in 0..12 {
+        press(&window, cx, "up");
+        assert!(selected(&files, cx).is_some_and(|p| !p.as_os_str().is_empty()));
+    }
 
     let attempt = |paths: Vec<PathBuf>, cx: &mut TestAppContext| {
         window
@@ -515,5 +521,108 @@ fn location_rows_refuse_destructive_keyboard_actions(cx: &mut TestAppContext) {
     assert_eq!(
         cx.update(|cx| files.read(cx).inline_edit_for_test()),
         Some((EditKind::Rename, desktop.clone()))
+    );
+}
+
+#[gpui::test]
+fn cmd_down_on_unavailable_location_or_volume_emits_nothing(cx: &mut TestAppContext) {
+    struct StaticVolumes(Vec<omni_core::sidebar::Volume>);
+    impl files::volumes::VolumeSource for StaticVolumes {
+        fn volumes(&self) -> Vec<omni_core::sidebar::Volume> {
+            self.0.clone()
+        }
+    }
+
+    let home = temp_tree("missing-loc-home");
+    // Ensure Desktop does NOT exist so the Location row is unavailable.
+    let missing_desktop = home.join("Desktop");
+    let _ = std::fs::remove_dir_all(&missing_desktop);
+    let missing_vol = home.join("MissingVol");
+    let _ = std::fs::remove_dir_all(&missing_vol);
+    files::set_test_locations_home(home.clone());
+
+    let (window, files, rec, _root) = sidebar_window("cmd-down-unavail", cx);
+    cx.update(|cx| {
+        files.update(cx, |f, cx| {
+            f.set_volume_source_for_test(
+                std::sync::Arc::new(StaticVolumes(vec![omni_core::sidebar::Volume {
+                    path: missing_vol.clone(),
+                    name: "MissingVol".into(),
+                    hidden: false,
+                }])),
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+
+    // ⌘↓ on an unavailable Location row emits nothing.
+    cx.update(|cx| {
+        files.update(cx, |f, cx| {
+            f.select(&missing_desktop, RowSection::Location, cx);
+        })
+    });
+    press(&window, cx, "cmd-down");
+    assert!(rec.borrow().opens.is_empty());
+    assert!(rec.borrow().navigated.is_empty());
+
+    // ⌘↓ on an unavailable Volume row emits nothing.
+    cx.update(|cx| {
+        files.update(cx, |f, cx| {
+            f.select(&missing_vol, RowSection::Volume, cx);
+        })
+    });
+    press(&window, cx, "cmd-down");
+    assert!(rec.borrow().opens.is_empty());
+    assert!(rec.borrow().navigated.is_empty());
+}
+
+#[gpui::test]
+fn volume_row_refuses_delete_and_duplicate_actions(cx: &mut TestAppContext) {
+    struct StaticVolumes(Vec<omni_core::sidebar::Volume>);
+    impl files::volumes::VolumeSource for StaticVolumes {
+        fn volumes(&self) -> Vec<omni_core::sidebar::Volume> {
+            self.0.clone()
+        }
+    }
+
+    let vol_dir = temp_tree("vol-refuse");
+    let (window, files, _rec, _root) = sidebar_window("vol-refuse-sb", cx);
+    cx.update(|cx| {
+        files.update(cx, |f, cx| {
+            f.set_volume_source_for_test(
+                std::sync::Arc::new(StaticVolumes(vec![omni_core::sidebar::Volume {
+                    path: vol_dir.clone(),
+                    name: "ScratchVol".into(),
+                    hidden: false,
+                }])),
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |_, window, cx| {
+            files.update(cx, |f, cx| {
+                f.select(&vol_dir, RowSection::Volume, cx);
+                assert!(!f.selection_allows(&Verb::DeleteFile));
+                assert!(!f.selection_allows(&Verb::Duplicate));
+                assert!(!f.selection_allows(&Verb::RenameFile));
+                f.trash(vol_dir.clone(), cx);
+                f.duplicate(vol_dir.clone(), cx);
+                f.run_verb(Verb::RenameFile, vol_dir.clone(), window, cx);
+                f.run_verb(Verb::MoveToFolder, vol_dir.clone(), window, cx);
+                f.run_verb(Verb::CutFiles, vol_dir.clone(), window, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(vol_dir.is_dir(), "volume mount must not be trashed");
+    assert_eq!(cx.update(|cx| files.read(cx).inline_edit_for_test()), None);
+    assert_eq!(files::clipboard_for_test(), None);
+    assert!(
+        cx.update(|cx| files.read(cx).undo_ids_for_test())
+            .is_empty()
     );
 }
