@@ -431,6 +431,114 @@ fn a_bar_hosted_session_outlives_its_cell_leaving_the_viewport(cx: &mut TestAppC
     );
 }
 
+#[gpui::test]
+fn an_untouched_enter_on_the_raw_formula_seed_is_a_noop_from_either_host(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = workspace_window(cx, "formula.xlsx", &formula_book_bytes());
+    sheet_command(cx, &window, &workspace, SheetCommand::ToggleEdit);
+    focus_and_select(cx, &window, &workspace, 1, 0);
+    let sheet = sheet_view(cx, &workspace);
+    let untouched = |cx: &TestAppContext| {
+        (
+            cx.update(|cx| sheet.read(cx).cell_value_for_test(1, 0)),
+            cx.update(|cx| sheet.read(cx).undo_step_count_for_test()),
+            cx.update(|cx| sheet.read(cx).save_status_for_test()),
+        )
+    };
+
+    // ⌘E opens the bar seeded with the raw formula text.
+    sheet_command(cx, &window, &workspace, SheetCommand::FocusFormulaBar);
+    assert_eq!(
+        edit_state(cx, &workspace),
+        Some(((0, 1, 0), "=2+3".to_string()))
+    );
+
+    // Untouched Enter is a cancel-equivalent: the cached result survives,
+    // no dirty flag, no undo entry, no selection movement.
+    type_key(cx, &window, "enter");
+    assert_eq!(edit_state(cx, &workspace), None);
+    assert_eq!(
+        untouched(cx),
+        ("2".to_string(), 0, None),
+        "the literal formula text never reached the cell"
+    );
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).selection_source_for_test()),
+        Some((1, 0)),
+        "a no-op commit does not move the selection"
+    );
+
+    // The same untouched session re-hosted into the cell overlay commits
+    // identically: one shared session, one no-edit semantics.
+    sheet_command(cx, &window, &workspace, SheetCommand::FocusFormulaBar);
+    sheet_command(cx, &window, &workspace, SheetCommand::FocusGrid);
+    assert_eq!(
+        edit_state(cx, &workspace),
+        Some(((0, 1, 0), "=2+3".to_string()))
+    );
+    type_key(cx, &window, "enter");
+    assert_eq!(edit_state(cx, &workspace), None);
+    assert_eq!(
+        untouched(cx),
+        ("2".to_string(), 0, None),
+        "both hosts of the raw seed no-op identically"
+    );
+
+    // Any actual typing keeps the current behavior: the literal text is
+    // what commits, with the usual dirty flag and undo entry.
+    sheet_command(cx, &window, &workspace, SheetCommand::FocusFormulaBar);
+    type_key(cx, &window, "x");
+    assert_eq!(
+        edit_state(cx, &workspace),
+        Some(((0, 1, 0), "=2+3x".to_string()))
+    );
+    type_key(cx, &window, "enter");
+    assert_eq!(edit_state(cx, &workspace), None);
+    assert_eq!(
+        untouched(cx),
+        ("=2+3x".to_string(), 1, Some("Unsaved changes".to_string())),
+        "a typed change commits as before"
+    );
+}
+
+#[gpui::test]
+fn a_double_click_preserved_seed_still_commits_as_a_noop(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = workspace_window(cx, "formula.xlsx", &formula_book_bytes());
+    sheet_command(cx, &window, &workspace, SheetCommand::ToggleEdit);
+    focus_and_select(cx, &window, &workspace, 1, 0);
+    let sheet = sheet_view(cx, &workspace);
+    let position = cx
+        .update(|cx| sheet.read(cx).cell_point_for_test(1, 0))
+        .unwrap();
+
+    // Double-click preserves the cached value in the overlay.
+    let mut visual = gpui::VisualTestContext::from_window((*window).into(), cx);
+    for click_count in [1, 2] {
+        visual.simulate_event(gpui::MouseDownEvent {
+            position,
+            button: gpui::MouseButton::Left,
+            click_count,
+            first_mouse: false,
+            modifiers: gpui::Modifiers::none(),
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        edit_state(cx, &workspace),
+        Some(((0, 1, 0), "2".to_string())),
+        "double-click seeds the cached value, not the formula text"
+    );
+
+    // Untouched Enter stays a no-op: value equal to baseline, no write.
+    type_key(cx, &window, "enter");
+    assert_eq!(edit_state(cx, &workspace), None);
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).cell_value_for_test(1, 0)),
+        "2"
+    );
+    assert_eq!(cx.update(|cx| sheet.read(cx).undo_step_count_for_test()), 0);
+    assert_eq!(cx.update(|cx| sheet.read(cx).save_status_for_test()), None);
+}
+
 #[test]
 fn focus_verbs_have_registry_rows_and_the_shortcut_binding() {
     use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_SHEET, PALETTE_COMMANDS};

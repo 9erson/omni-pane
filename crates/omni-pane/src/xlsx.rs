@@ -1737,6 +1737,17 @@ impl SheetView {
         // the input here is the final word at commit time.
         session.set_draft(self.edit_input.read(cx).value().to_string());
         let (_, r, c) = session.target();
+        // An untouched raw seed (#419): Enter on a session opened on a
+        // formula cell must not overwrite the cached result with the
+        // literal formula text, so the commit is a cancel-equivalent.
+        if self
+            .loaded
+            .as_ref()
+            .is_some_and(|sheet| session.unchanged_raw_commit(&sheet.grid[r][c].text))
+        {
+            self.discard_cell_edit(session, window, cx);
+            return;
+        }
         let (_, _, _, value) = session.commit();
         self.close_editor();
         self.paste.clear();
@@ -1782,6 +1793,18 @@ impl SheetView {
         let Some(session) = self.cell_edit.take() else {
             return;
         };
+        self.discard_cell_edit(session, window, cx);
+    }
+
+    /// The write-less exit shared by Escape and the untouched raw-seed
+    /// Enter (#419): no write, no dirty flag, no undo entry, cell
+    /// unchanged; the grid takes focus back.
+    fn discard_cell_edit(
+        &mut self,
+        session: omni_core::sheet_edit::CellEditSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let _ = session.cancel();
         self.close_editor();
         self.paste.clear();
@@ -1823,7 +1846,7 @@ impl SheetView {
         };
         if fresh {
             let current = self.raw_value(&sheet, r, c);
-            let mut session = omni_core::sheet_edit::CellEditSession::preserved(
+            let mut session = omni_core::sheet_edit::CellEditSession::preserved_raw(
                 self.sheet as usize,
                 r,
                 c,

@@ -1092,6 +1092,12 @@ pub struct CellEditSession {
     original: String,
     draft: String,
     host: EditHost,
+    /// The seed is the raw cell source (formula text, #419) rather than the
+    /// displayed value. An untouched commit of such a seed would overwrite
+    /// the cached result with the literal formula text, so
+    /// [`CellEditSession::unchanged_raw_commit`] flags it as a no-op
+    /// instead. Rehosting keeps the flag: both hosts share one semantics.
+    raw_seed: bool,
 }
 
 /// Where the selection goes after a commit lands.
@@ -1115,6 +1121,7 @@ impl CellEditSession {
             original: current.to_owned(),
             draft: seed.to_string(),
             host: EditHost::Cell,
+            raw_seed: false,
         }
     }
 
@@ -1127,6 +1134,24 @@ impl CellEditSession {
             original: current.to_owned(),
             draft: current.to_owned(),
             host: EditHost::Cell,
+            raw_seed: false,
+        }
+    }
+
+    /// The formula bar's fresh session (#419): like
+    /// [`CellEditSession::preserved`], but seeded with the raw cell source
+    /// — formula text when the cell has one, else the effective value. An
+    /// untouched commit stays a no-op; see
+    /// [`CellEditSession::unchanged_raw_commit`].
+    pub fn preserved_raw(sheet: usize, row: usize, col: usize, current: &str) -> Self {
+        Self {
+            sheet,
+            row,
+            col,
+            original: current.to_owned(),
+            draft: current.to_owned(),
+            host: EditHost::Cell,
+            raw_seed: true,
         }
     }
 
@@ -1147,6 +1172,18 @@ impl CellEditSession {
     /// restarting (fresh inputs are reserved for new cells only).
     pub fn rehost(&mut self, host: EditHost) {
         self.host = host;
+    }
+
+    /// Whether committing the current state would only echo the raw seed
+    /// back over the cell (#419): the session was seeded from the raw cell
+    /// source, the draft is untouched, and that source differs from the
+    /// baseline display text — i.e. a formula cell whose cached result the
+    /// literal formula text would overwrite. The host treats this as a
+    /// cancel-equivalent (no write, no dirty, no undo entry); any actual
+    /// typing keeps the literal text as the commit. Host-independent:
+    /// rehosting keeps the verdict, so both hosts commit identically.
+    pub fn unchanged_raw_commit(&self, baseline: &str) -> bool {
+        self.raw_seed && self.draft == self.original && self.original != baseline
     }
 
     pub fn draft(&self) -> &str {
@@ -1312,6 +1349,50 @@ mod tests {
         let mut session = CellEditSession::seeded(0, 1, 1, "old", 'n');
         session.set_draft("new text".into());
         assert_eq!(session.cancel(), (0, 1, 1, "old".into()));
+    }
+
+    #[test]
+    fn an_untouched_raw_seed_over_a_different_baseline_is_a_noop_commit() {
+        // The formula-bar seed on a formula cell: raw formula text over a
+        // cached result — committing it would replace the value.
+        let session = CellEditSession::preserved_raw(0, 1, 0, "=2+3");
+        assert!(session.unchanged_raw_commit("2"));
+        assert!(
+            !CellEditSession::preserved_raw(0, 1, 0, "42").unchanged_raw_commit("42"),
+            "a raw seed equal to the baseline text is an ordinary no-write commit"
+        );
+    }
+
+    #[test]
+    fn typing_turns_a_raw_seed_into_a_real_commit() {
+        let mut session = CellEditSession::preserved_raw(0, 1, 0, "=2+3");
+        session.set_draft("=2+3 ".into());
+        assert!(
+            !session.unchanged_raw_commit("2"),
+            "the user's literal text is what commits"
+        );
+    }
+
+    #[test]
+    fn the_preserved_host_never_flags_a_raw_noop() {
+        // Double-click preserves the displayed value, so its unchanged
+        // commit was already a no-op; the raw flag must not change that.
+        let preserved = CellEditSession::preserved(0, 1, 0, "=2+3");
+        assert!(!preserved.unchanged_raw_commit("2"));
+    }
+
+    #[test]
+    fn rehosting_keeps_the_raw_noop_verdict_identical_across_hosts() {
+        let mut session = CellEditSession::preserved_raw(0, 1, 0, "=2+3");
+        let run = |mut session: CellEditSession, host: EditHost| {
+            session.rehost(host);
+            session.unchanged_raw_commit("2")
+        };
+        assert_eq!(
+            run(session.clone(), EditHost::Cell),
+            run(session, EditHost::FormulaBar),
+            "both hosts of one shared session commit the unchanged seed identically"
+        );
     }
 
     #[test]
