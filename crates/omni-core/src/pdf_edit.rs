@@ -345,6 +345,60 @@ pub enum PdfEditOp {
     DeleteFormOverlay { page: usize, index: usize },
 }
 
+impl PdfEditOp {
+    /// Map a zero-based page index from before this op to its position after
+    /// applying the op to a document of `page_count` pages. Returns `None`
+    /// when the page was deleted.
+    pub fn map_page_index(&self, page: usize, page_count: usize) -> Option<usize> {
+        match self {
+            PdfEditOp::DeletePages { indices } => {
+                let Ok(indices) = normalized(indices, page_count) else {
+                    return Some(page);
+                };
+                if indices.binary_search(&page).is_ok() {
+                    return None;
+                }
+                let ahead = indices.partition_point(|&i| i < page);
+                Some(page - ahead)
+            }
+            PdfEditOp::MovePages { indices, to } => {
+                let Ok(indices) = normalized(indices, page_count) else {
+                    return Some(page);
+                };
+                if *to > page_count {
+                    return Some(page);
+                }
+                let ahead = indices.partition_point(|&i| i < *to);
+                let insert_at = to - ahead;
+                if let Ok(pos) = indices.binary_search(&page) {
+                    return Some(insert_at + pos);
+                }
+                let rest_idx = page - indices.partition_point(|&i| i < page);
+                if rest_idx < insert_at {
+                    Some(rest_idx)
+                } else {
+                    Some(rest_idx + indices.len())
+                }
+            }
+            PdfEditOp::InsertBlankPage { at } => {
+                if *at <= page_count && page >= *at {
+                    Some(page + 1)
+                } else {
+                    Some(page)
+                }
+            }
+            PdfEditOp::InsertPagesFromFile { at, count, .. } => {
+                if *at <= page_count && page >= *at {
+                    Some(page + count)
+                } else {
+                    Some(page)
+                }
+            }
+            _ => Some(page),
+        }
+    }
+}
+
 /// One undo/redo snapshot of the whole logical document: the page list
 /// plus the markup epoch. Markup annotations (#442) live only in the
 /// worker's byte snapshots; the epoch is the session's honest memory that
@@ -2583,4 +2637,48 @@ fn form_overlays_turn_with_their_page_and_block_cropping() {
         }),
         Err("Save the placed form fields before cropping".to_owned())
     );
+}
+
+#[test]
+fn edit_op_map_page_index_tracks_delete_move_and_insert() {
+    let del = PdfEditOp::DeletePages {
+        indices: vec![1, 3],
+    };
+    assert_eq!(del.map_page_index(0, 5), Some(0));
+    assert_eq!(del.map_page_index(1, 5), None);
+    assert_eq!(del.map_page_index(2, 5), Some(1));
+    assert_eq!(del.map_page_index(3, 5), None);
+    assert_eq!(del.map_page_index(4, 5), Some(2));
+
+    let move_fwd = PdfEditOp::MovePages {
+        indices: vec![0, 2],
+        to: 4,
+    };
+    assert_eq!(move_fwd.map_page_index(0, 5), Some(2));
+    assert_eq!(move_fwd.map_page_index(1, 5), Some(0));
+    assert_eq!(move_fwd.map_page_index(2, 5), Some(3));
+    assert_eq!(move_fwd.map_page_index(3, 5), Some(1));
+    assert_eq!(move_fwd.map_page_index(4, 5), Some(4));
+
+    let move_back = PdfEditOp::MovePages {
+        indices: vec![3, 4],
+        to: 1,
+    };
+    assert_eq!(move_back.map_page_index(0, 5), Some(0));
+    assert_eq!(move_back.map_page_index(1, 5), Some(3));
+    assert_eq!(move_back.map_page_index(2, 5), Some(4));
+    assert_eq!(move_back.map_page_index(3, 5), Some(1));
+    assert_eq!(move_back.map_page_index(4, 5), Some(2));
+
+    let blank = PdfEditOp::InsertBlankPage { at: 2 };
+    assert_eq!(blank.map_page_index(1, 5), Some(1));
+    assert_eq!(blank.map_page_index(2, 5), Some(3));
+
+    let imported = PdfEditOp::InsertPagesFromFile {
+        at: 1,
+        count: 2,
+        path: PathBuf::from("other.pdf"),
+    };
+    assert_eq!(imported.map_page_index(0, 5), Some(0));
+    assert_eq!(imported.map_page_index(1, 5), Some(3));
 }

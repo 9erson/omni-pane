@@ -430,6 +430,11 @@ enum WorkerReq {
         request: permissions::SavePermissions,
         reply: oneshot::Sender<Result<PathBuf, String>>,
     },
+    #[cfg(test)]
+    InspectPermissions {
+        path: PathBuf,
+        reply: oneshot::Sender<Result<(i32, u32), String>>,
+    },
     /// Atomic in-place save of the edited document (#438): serialize in the
     /// worker, re-verify the on-disk stamp just before the rename, and
     /// report the fresh stamp so the watch lifecycle re-arms. Pending
@@ -897,6 +902,23 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                     .get(&doc_id)
                     .ok_or_else(|| "PDF document closed".to_owned())
                     .and_then(|doc| request.run(pdfium, doc));
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            WorkerReq::InspectPermissions { path, reply } => {
+                let result = fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| {
+                        let bindings = pdfium.bindings();
+                        let handle = bindings.FPDF_LoadMemDocument(&bytes, None);
+                        if handle.is_null() {
+                            return Err("PDFium failed to open document".into());
+                        }
+                        let rev = bindings.FPDF_GetSecurityHandlerRevision(handle);
+                        let bits = bindings.FPDF_GetDocPermissions(handle) as u32;
+                        bindings.FPDF_CloseDocument(handle);
+                        Ok((rev, bits))
+                    });
                 let _ = reply.send(result);
             }
             WorkerReq::SaveDocument {
@@ -2775,12 +2797,12 @@ impl PdfView {
 
     /// Open the inline name editor on the bookmark for `page`.
     fn begin_bookmark_rename(&mut self, page: u32, w: &mut Window, cx: &mut Context<Self>) {
+        self.rail = Some(Rail::Marks);
         if !self.bookmarks.contains(page) {
             self.edit_status = Some("No bookmark on this page · add one first".into());
             cx.notify();
             return;
         }
-        self.rail = Some(Rail::Marks);
         self.bookmark_editing = Some(page);
         let name = self.bookmarks.name(page).unwrap_or_default().to_owned();
         self.bookmark_input.update(cx, |input, cx| {
@@ -3403,6 +3425,10 @@ impl PdfView {
                 reply: tx,
             })
             .is_ok();
+        let prev_count = pre.page_count();
+        let bookmark_op = (structural
+            && !matches!(op, omni_core::pdf_edit::PdfEditOp::CropPages { .. }))
+        .then(|| (op.clone(), prev_count));
         self.page_mutation = true;
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
@@ -3420,9 +3446,14 @@ impl PdfView {
                 }
                 this.page_mutation = false;
                 match result {
-                    Ok(outcome) => {
-                        this.apply_layout_outcome(outcome, structural, reanchor, window, cx)
-                    }
+                    Ok(outcome) => this.apply_layout_outcome(
+                        outcome,
+                        structural,
+                        reanchor,
+                        bookmark_op,
+                        window,
+                        cx,
+                    ),
                     Err(reason) => {
                         this.session.restore_snapshot(&pre);
                         if matches!(op, omni_core::pdf_edit::PdfEditOp::CropPages { .. }) {
@@ -3449,6 +3480,7 @@ impl PdfView {
         outcome: MutationOutcome,
         structural: bool,
         reanchor: Option<u32>,
+        bookmark_op: Option<(omni_core::pdf_edit::PdfEditOp, usize)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3473,6 +3505,14 @@ impl PdfView {
             self.draw_draft = None;
             self.selected_shape = None;
             self.shape_drag = None;
+            self.bookmarks.retain_len(count);
+        } else if let Some((op, prev_count)) = bookmark_op {
+            self.bookmarks.remap(count, |p| {
+                op.map_page_index(p as usize, prev_count)
+                    .and_then(|i| u32::try_from(i).ok())
+            });
+        } else if structural {
+            self.bookmarks.retain_len(count);
         }
         self.page_sizes = layout.page_sizes;
         self.page_labels = omni_core::pdf_reading::PageLabels::from_labels(layout.page_labels);
@@ -3494,6 +3534,7 @@ impl PdfView {
         self.link_cache.clear();
         if structural {
             self.clear_selection();
+            self.bookmark_editing = None;
             // Shape indices shift with the pages (#443): the drag and the
             // selection identity are stale.
             self.draw_draft = None;
@@ -3600,7 +3641,7 @@ impl PdfView {
                 }
                 this.page_mutation = false;
                 match result {
-                    Ok(outcome) => this.apply_layout_outcome(outcome, true, None, window, cx),
+                    Ok(outcome) => this.apply_layout_outcome(outcome, true, None, None, window, cx),
                     Err(reason) => {
                         // The worker never moved: put the session back so
                         // both sides still agree.
@@ -4649,7 +4690,10 @@ impl PdfView {
             }
             PdfCommand::ToggleBookmark => {
                 if self.probed && self.error.is_none() {
-                    self.bookmarks.toggle(self.current_page);
+                    let added = self.bookmarks.toggle(self.current_page);
+                    if !added && self.bookmark_editing == Some(self.current_page) {
+                        self.bookmark_editing = None;
+                    }
                     if self.rail == Some(Rail::Marks) {
                         self.rail_scroll.scroll_to_item(
                             self.bookmarks.entries().len().saturating_sub(1),
@@ -5344,6 +5388,7 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) {
         self.permission_dialog = None;
+        self.bookmark_editing = None;
         // Replace the masked editor as well as its value to discard undo history.
         if password.is_some() || self.error.as_deref() == Some(ENCRYPTED_REASON) {
             self.password_input = Self::new_password_input(window, cx);
@@ -6634,6 +6679,9 @@ impl PdfView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.bookmarks.remove(page);
+                            if this.bookmark_editing == Some(page) {
+                                this.bookmark_editing = None;
+                            }
                             cx.notify();
                         })),
                 )
@@ -6744,12 +6792,11 @@ impl PdfView {
         // selection onto the moved pages via the worker's outcome.
         let pre = self.session.clone();
         let was_dirty = self.session.is_dirty();
-        let outcome = match self
-            .session
-            .apply(&omni_core::pdf_edit::PdfEditOp::MovePages {
-                indices: from.clone(),
-                to,
-            }) {
+        let move_op = omni_core::pdf_edit::PdfEditOp::MovePages {
+            indices: from.clone(),
+            to,
+        };
+        let outcome = match self.session.apply(&move_op) {
             Ok(outcome) => outcome,
             Err(reason) => {
                 self.edit_status = Some(reason);
@@ -6790,6 +6837,7 @@ impl PdfView {
                 reply: tx,
             })
             .is_ok();
+        let prev_count = pre.page_count();
         self.page_mutation = true;
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
@@ -6805,7 +6853,14 @@ impl PdfView {
                 }
                 this.page_mutation = false;
                 match result {
-                    Ok(outcome) => this.apply_layout_outcome(outcome, true, None, window, cx),
+                    Ok(outcome) => this.apply_layout_outcome(
+                        outcome,
+                        true,
+                        None,
+                        Some((move_op, prev_count)),
+                        window,
+                        cx,
+                    ),
                     Err(reason) => {
                         this.session.restore_snapshot(&pre);
                         this.edit_status = Some(reason);
@@ -9884,6 +9939,126 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn worker_pdf_permissions_owner_only_reports_pdfium_flags() {
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-perm-flags-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("owner-only.pdf");
+        let source = build_searchable_test_pdf(&["protected"]);
+        fs::write(&path, &source).unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4490, path.clone());
+        let plan = PermissionPlan::new(
+            String::new(),
+            "admin".into(),
+            [false, false, false, true, true],
+        )
+        .unwrap();
+        let (reply, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::SetPermissions {
+                doc_id: 4490,
+                request: permissions::SavePermissions {
+                    path: path.clone(),
+                    expected: stamp,
+                    copy: true,
+                    current_owner: String::new(),
+                    plan,
+                },
+                reply,
+            })
+            .unwrap();
+        let copy = smol::block_on(rx).unwrap().unwrap();
+        let (opened_stamp, _) = open_for_edit(&worker, 4491, copy.clone());
+        assert!(opened_stamp.exists);
+        let (reply, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::InspectPermissions { path: copy, reply })
+            .unwrap();
+        let (rev, bits) = smol::block_on(rx).unwrap().unwrap();
+        // AES-256 (PDF 2.0) uses security handler revision 6. pdfium-render
+        // 0.8.37 only maps R2..=R4 in its enum wrappers, so read PDFium's raw
+        // permission bitmask directly.
+        assert!(rev >= 5, "expected AES-256 security revision, got {rev}");
+        assert_eq!(bits & (1 << 2), 0, "print bit should be cleared");
+        assert_eq!(bits & (1 << 3), 0, "modify bit should be cleared");
+        assert_eq!(bits & (1 << 4), 0, "copy/extract bit should be cleared");
+        assert_eq!(bits & (1 << 5), 0, "annotate bit should be cleared");
+        assert_ne!(bits & (1 << 8), 0, "fill forms bit should be set");
+        assert_ne!(bits & (1 << 9), 0, "accessibility bit should be set");
+        assert_ne!(bits & (1 << 10), 0, "assemble bit should be set");
+        assert_eq!(bits & (1 << 11), 0, "high-quality print should be cleared");
+        worker.tx.send(WorkerReq::Close { doc_id: 4490 }).unwrap();
+        worker.tx.send(WorkerReq::Close { doc_id: 4491 }).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_crop_rotated_page_round_trips() {
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-crop-rot-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("rotated.pdf");
+        fs::write(&source, build_searchable_test_pdf(&["rotated"])).unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4395, source.clone());
+        let rotated = mutate(
+            &worker,
+            4395,
+            PageMutation::Rotate {
+                deltas: vec![(0, 1)],
+            },
+        );
+        assert_eq!(rotated.page_sizes[0], (792., 612.));
+        let mut sel = CropSelection::default();
+        sel.press((0., 0.), (0.05, 0.05));
+        sel.drag((0.5, 0.5));
+        sel.release();
+        let media = CropBox::new((0., 0., 612., 792.)).unwrap();
+        let bounds = sel.bounds(media, 1);
+        let cropped = mutate(
+            &worker,
+            4395,
+            PageMutation::Crop {
+                indices: vec![0],
+                bounds,
+            },
+        );
+        assert_eq!(cropped.page_sizes[0], (396., 306.));
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::SaveDocument {
+                doc_id: 4395,
+                path: source.clone(),
+                expected: Some(stamp),
+                redactions: Vec::new(),
+                reply: tx,
+            })
+            .unwrap();
+        smol::block_on(rx).unwrap().unwrap();
+        open_for_edit(&worker, 4396, source);
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExtractText {
+                doc_id: 4396,
+                page_index: 0,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            })
+            .unwrap();
+        let info = smol::block_on(rx).unwrap().unwrap().info;
+        assert_eq!(info.media_box, Some((0., 0., 612., 792.)));
+        assert_eq!(info.crop_box, Some(bounds.points()));
+        assert_eq!(info.rotation, 1);
+        worker.tx.send(WorkerReq::Close { doc_id: 4395 }).unwrap();
+        worker.tx.send(WorkerReq::Close { doc_id: 4396 }).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[::core::prelude::v1::test]
     fn worker_crop_current_and_all_preserve_media_through_save_and_copy() {
         let Ok(worker) = ensure_engine() else { return };
         let dir = std::env::temp_dir().join(format!("omni-pdf-crop-{}", std::process::id()));
@@ -11728,6 +11903,181 @@ mod tests {
                 this.apply_pdf_command(PdfCommand::CloseFind, w, cx);
                 assert!(this.permission_dialog.is_none());
                 assert!(!this.is_dirty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pdf_permissions_guards_unsaved_keywords_drafts_close_and_read_only(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, window, _) = edit_test_view(cx, "permissions-unsaved");
+        window
+            .update(cx, |this, w, cx| {
+                // Dirty keywords block edit_permissions.
+                this.inspect.keywords.draft.add("confidential").unwrap();
+                this.edit_permissions(w, cx);
+                assert!(this.permission_dialog.is_none());
+                assert!(
+                    this.export_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("keyword"))
+                );
+
+                // close_permissions skips reload when dirty (external change observed).
+                let mut changed = this.info.stamp;
+                changed.len += 42;
+                this.shell.watch.observe(changed);
+                let gen_before = this.shell.watch.generation();
+                this.close_permissions(w, cx);
+                assert_eq!(this.shell.watch.generation(), gen_before);
+                assert!(this.keywords_dirty());
+
+                // Revert keywords, then verify form_draft and shape_text_draft block too.
+                this.inspect.keywords.draft.revert();
+                this.form_draft = true;
+                this.edit_permissions(w, cx);
+                assert!(this.permission_dialog.is_none());
+                assert!(
+                    this.export_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("form or text"))
+                );
+                this.form_draft = false;
+
+                this.shape_text_draft = true;
+                this.edit_permissions(w, cx);
+                assert!(this.permission_dialog.is_none());
+                this.shape_text_draft = false;
+
+                // Read-only source (.ai) marks the dialog read-only and refuses
+                // Save PDF while keeping Export Copy available.
+                let original_path = this.path.clone();
+                this.path = original_path.with_extension("ai");
+                this.edit_permissions(w, cx);
+                assert!(
+                    this.permission_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.read_only)
+                );
+                this.write_permissions(false, w, cx);
+                assert!(!this.saving_pdf);
+                assert!(this.permission_dialog.is_some());
+                this.path = original_path;
+
+                // Clean close_permissions reloads on external change and preserves export_message.
+                this.export_message = Some("Saved copy · out.pdf".into());
+                this.close_permissions(w, cx);
+                assert_eq!(this.shell.watch.generation(), gen_before + 1);
+                assert_eq!(this.export_message.as_deref(), Some("Saved copy · out.pdf"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pdf_bookmarks_remap_on_structural_outcomes_and_clear_editing(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        use omni_core::pdf_edit::{PdfEditOp, PdfEditSession};
+        use omni_core::pdf_reading::PdfBookmark;
+
+        let (_, window, _) = edit_test_view(cx, "bookmark-remap");
+        window
+            .update(cx, |this, w, cx| {
+                this.probed = true;
+                this.page_sizes = vec![(612., 792.); 4];
+                this.session = PdfEditSession::original(4);
+                this.bookmarks = omni_core::pdf_reading::PdfBookmarks::from_entries(vec![
+                    PdfBookmark {
+                        page: 0,
+                        name: Some("P0".into()),
+                    },
+                    PdfBookmark {
+                        page: 1,
+                        name: Some("P1".into()),
+                    },
+                    PdfBookmark {
+                        page: 3,
+                        name: Some("P3".into()),
+                    },
+                ]);
+
+                // Rename with rail closed and no bookmark on current page opens Marks rail.
+                this.current_page = 2;
+                this.rail = None;
+                this.apply_pdf_command(PdfCommand::RenameBookmark, w, cx);
+                assert_eq!(this.rail, Some(Rail::Marks));
+                assert!(this.edit_status.is_some());
+
+                // Editing clears on ToggleBookmark removal.
+                this.current_page = 1;
+                this.begin_bookmark_rename(1, w, cx);
+                assert_eq!(this.bookmark_editing, Some(1));
+                this.apply_pdf_command(PdfCommand::ToggleBookmark, w, cx);
+                assert_eq!(this.bookmark_editing, None);
+                this.apply_pdf_command(PdfCommand::ToggleBookmark, w, cx);
+                this.bookmarks.rename(1, "P1");
+
+                let make_outcome = |n: usize| MutationOutcome {
+                    layout: LayoutSnapshot {
+                        page_sizes: vec![(612., 792.); n],
+                        page_labels: Vec::new(),
+                        max_page_width: 612.,
+                        max_page_height: 792.,
+                    },
+                };
+
+                // Delete page 1 drops P1 and shifts P3 -> 2; clears bookmark_editing.
+                let del = PdfEditOp::DeletePages { indices: vec![1] };
+                this.session.apply(&del).unwrap();
+                this.bookmark_editing = Some(0);
+                this.apply_layout_outcome(make_outcome(3), true, None, Some((del, 4)), w, cx);
+                assert_eq!(this.bookmark_editing, None);
+                assert_eq!(this.bookmarks.name(0), Some("P0"));
+                assert_eq!(this.bookmarks.name(2), Some("P3"));
+                assert_eq!(this.bookmarks.entries().len(), 2);
+
+                // Move page 0 to end (to: 3) shifts P0 -> 2, P3 -> 1.
+                let mv = PdfEditOp::MovePages {
+                    indices: vec![0],
+                    to: 3,
+                };
+                this.session.apply(&mv).unwrap();
+                this.apply_layout_outcome(make_outcome(3), true, None, Some((mv, 3)), w, cx);
+                assert_eq!(this.bookmarks.name(2), Some("P0"));
+                assert_eq!(this.bookmarks.name(1), Some("P3"));
+
+                // Insert blank at 1 shifts P3 -> 2, P0 -> 3.
+                let ins = PdfEditOp::InsertBlankPage { at: 1 };
+                this.session.apply(&ins).unwrap();
+                this.apply_layout_outcome(make_outcome(4), true, None, Some((ins, 3)), w, cx);
+                assert_eq!(this.bookmarks.name(2), Some("P3"));
+                assert_eq!(this.bookmarks.name(3), Some("P0"));
+
+                // Insert 2 pages from file at 0 shifts P3 -> 4, P0 -> 5.
+                let imp = PdfEditOp::InsertPagesFromFile {
+                    at: 0,
+                    count: 2,
+                    path: PathBuf::from("extra.pdf"),
+                };
+                this.session.apply(&imp).unwrap();
+                this.apply_layout_outcome(make_outcome(6), true, None, Some((imp, 4)), w, cx);
+                assert_eq!(this.bookmarks.name(4), Some("P3"));
+                assert_eq!(this.bookmarks.name(5), Some("P0"));
+
+                // MediaState::Pdf persists valid remapped indices.
+                let Resource::Media { state, .. } = this.resource() else {
+                    panic!("PDF media resource expected");
+                };
+                let MediaState::Pdf { bookmarks, .. } = state else {
+                    panic!("PDF state expected");
+                };
+                assert!(bookmarks.iter().all(|b| (b.page as usize) < 6));
+                assert_eq!(bookmarks.len(), 2);
+
+                // Reload clears bookmark_editing.
+                this.bookmark_editing = Some(4);
+                this.reload_with_password(None, w, cx);
+                assert_eq!(this.bookmark_editing, None);
             })
             .unwrap();
     }

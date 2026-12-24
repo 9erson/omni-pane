@@ -11,6 +11,12 @@ pub(super) struct SavePermissions {
     pub plan: PermissionPlan,
 }
 
+const MAX_PERMISSIONS_BYTES: u64 = 128 * 1024 * 1024;
+
+fn is_read_only_path(path: &Path) -> bool {
+    super::read_only_source(path) || fs::metadata(path).is_ok_and(|m| m.permissions().readonly())
+}
+
 impl SavePermissions {
     pub(super) fn run(self, pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Result<PathBuf, String> {
         let check = || crate::file_watch::check_save_conflict(&self.path, Some(self.expected));
@@ -21,17 +27,22 @@ impl SavePermissions {
                     .into(),
             );
         }
+        if self.expected.len > MAX_PERMISSIONS_BYTES {
+            return Err("PDF exceeds the 128 MiB permissions limit".into());
+        }
         let protected = !export::unprotected(doc);
         // PDFium's save API cannot preserve security. Authenticate against
         // the original encrypted bytes, never against a decrypted snapshot.
         let bytes = if protected {
-            if self.expected.len > 128 * 1024 * 1024 {
-                return Err("Protected PDF exceeds the 128 MiB unlock limit".into());
-            }
             fs::read(&self.path).map_err(|e| e.to_string())?
         } else {
-            doc.save_to_bytes()
-                .map_err(|_| "Cannot serialize PDF edits")?
+            let bytes = doc
+                .save_to_bytes()
+                .map_err(|_| "Cannot serialize PDF edits")?;
+            if bytes.len() as u64 > MAX_PERMISSIONS_BYTES {
+                return Err("PDF exceeds the 128 MiB permissions limit".into());
+            }
+            bytes
         };
         let output = self
             .plan
@@ -77,15 +88,29 @@ pub(super) struct PermissionDialog {
     open: Entity<InputState>,
     owner: Entity<InputState>,
     allowed: [bool; 5],
+    pub(super) read_only: bool,
     error: Option<String>,
 }
 
 impl PdfView {
+    fn permissions_edit_blocker(&self) -> Option<&'static str> {
+        if self.form_busy() || self.form_draft || self.shape_text_draft {
+            return Some("Finish or save pending form or text edits before changing permissions");
+        }
+        if self.keywords_dirty() {
+            return Some("Save or revert keyword edits before changing permissions");
+        }
+        None
+    }
+
     pub(super) fn edit_permissions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.permission_dialog.is_some() || self.saving_pdf || self.exporting.is_some() {
             return;
         }
-        if let Some(reason) = self.redaction_export_blocker() {
+        if let Some(reason) = self
+            .redaction_export_blocker()
+            .or_else(|| self.permissions_edit_blocker())
+        {
             self.export_message = Some(reason.into());
             cx.notify();
             return;
@@ -113,11 +138,13 @@ impl PdfView {
             .as_ref()
             .unwrap_or(&open)
             .update(cx, |input, cx| input.focus(w, cx));
+        let read_only = is_read_only_path(&self.path);
         self.permission_dialog = Some(PermissionDialog {
             current,
             open,
             owner,
             allowed: [true; 5],
+            read_only,
             error: None,
         });
         cx.notify();
@@ -130,26 +157,47 @@ impl PdfView {
         self.permission_dialog = None;
         // The watcher records a change while the dialog is open but defers
         // reloading. On Cancel, rejoin the disk revision if no edits remain.
-        if !self.session.is_dirty()
+        if !self.is_dirty()
             && self
                 .shell
                 .watch
                 .observed()
                 .is_some_and(|s| s.changed_from(&self.info.stamp))
         {
+            let message = self.export_message.clone();
             self.reload(w, cx);
+            self.export_message = message;
         }
         w.focus(&self.shell.focus);
         cx.notify();
     }
 
     pub(super) fn write_permissions(&mut self, copy: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.saving_pdf || self.page_mutation || self.doc.is_none() {
+            return;
+        }
+        if !copy {
+            if let Some(reason) = self
+                .redaction_export_blocker()
+                .or_else(|| self.permissions_edit_blocker())
+            {
+                if let Some(dialog) = &mut self.permission_dialog {
+                    dialog.error = Some(reason.into());
+                    cx.notify();
+                }
+                return;
+            }
+            if is_read_only_path(&self.path) {
+                if let Some(dialog) = &mut self.permission_dialog {
+                    dialog.error = Some("Read-only PDF · export a copy instead".into());
+                    cx.notify();
+                }
+                return;
+            }
+        }
         let (Some(dialog), Some(doc)) = (&mut self.permission_dialog, &self.doc) else {
             return;
         };
-        if self.saving_pdf || self.page_mutation {
-            return;
-        }
         let value = |field: &Entity<InputState>| field.read(cx).value().to_string();
         let current_owner = dialog.current.as_ref().map(value).unwrap_or_default();
         if self.info.protected && current_owner.is_empty() {
@@ -321,7 +369,10 @@ impl PdfView {
                         Button::new("pdf-permissions-save")
                             .small()
                             .primary()
-                            .disabled(disabled)
+                            .disabled(disabled || dialog.read_only)
+                            .when(dialog.read_only, |b| {
+                                b.tooltip("Read-only PDF · export a copy instead")
+                            })
                             .label(if busy { "Saving…" } else { "Save PDF" })
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.write_permissions(false, w, cx)),

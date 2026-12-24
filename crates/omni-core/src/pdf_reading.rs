@@ -181,6 +181,39 @@ impl PdfBookmarks {
         self.entries.len() != before
     }
 
+    /// Remap bookmark page indices through `map` (returning `None` drops the
+    /// bookmark) and clamp any surviving index past `page_count` into range.
+    /// When two entries would land on the same page, the first entry wins.
+    pub fn remap(&mut self, page_count: usize, map: impl Fn(u32) -> Option<u32>) {
+        if page_count == 0 {
+            self.entries.clear();
+            return;
+        }
+        let max_page = (page_count - 1) as u32;
+        let mut next = Vec::with_capacity(self.entries.len());
+        for mut entry in self.entries.drain(..) {
+            let Some(mapped) = map(entry.page) else {
+                continue;
+            };
+            let page = mapped.min(max_page);
+            if next
+                .iter()
+                .any(|existing: &PdfBookmark| existing.page == page)
+            {
+                continue;
+            }
+            entry.page = page;
+            next.push(entry);
+        }
+        self.entries = next;
+    }
+
+    /// Clamp any out-of-range bookmark into `0..page_count` (dropping all
+    /// entries when `page_count == 0`), keeping the first entry on collision.
+    pub fn retain_len(&mut self, page_count: usize) {
+        self.remap(page_count, Some);
+    }
+
     /// Bookmarks in insertion order (the order the user created them).
     pub fn entries(&self) -> &[PdfBookmark] {
         &self.entries
@@ -562,5 +595,54 @@ mod tests {
         assert_eq!(PdfLayoutMode::SinglePage.label(), "Single Page");
         assert_eq!(PdfLayoutMode::TwoPages.label(), "Two Pages");
         assert_eq!(PdfLayoutMode::ContactSheet.label(), "Contact Sheet");
+    }
+
+    #[test]
+    fn bookmarks_remap_drops_deleted_clamps_out_of_range_and_dedups() {
+        let mut marks = PdfBookmarks::from_entries(vec![
+            PdfBookmark {
+                page: 0,
+                name: Some("Cover".into()),
+            },
+            PdfBookmark {
+                page: 1,
+                name: Some("Drop".into()),
+            },
+            PdfBookmark {
+                page: 2,
+                name: Some("Body".into()),
+            },
+            PdfBookmark {
+                page: 9,
+                name: Some("Far".into()),
+            },
+        ]);
+        marks.remap(3, |p| match p {
+            1 => None,
+            2 => Some(1),
+            other => Some(other),
+        });
+        assert_eq!(
+            marks.entries(),
+            &[
+                PdfBookmark {
+                    page: 0,
+                    name: Some("Cover".into()),
+                },
+                PdfBookmark {
+                    page: 1,
+                    name: Some("Body".into()),
+                },
+                PdfBookmark {
+                    page: 2,
+                    name: Some("Far".into()),
+                },
+            ]
+        );
+        marks.retain_len(2);
+        assert_eq!(marks.entries().len(), 2);
+        assert_eq!(marks.name(1), Some("Body"));
+        marks.retain_len(0);
+        assert!(marks.entries().is_empty());
     }
 }
