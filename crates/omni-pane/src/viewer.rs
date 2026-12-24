@@ -1687,8 +1687,8 @@ impl ImageView {
     }
 
     /// Show the neighboring image in place: same tab, zoom back to fit.
-    /// Refused while the SVG split holds source edits that exist nowhere on
-    /// disk, since loading another file would discard them.
+    /// Refused while the tab holds image edits, keywords or SVG source that
+    /// exist nowhere on disk, since loading another file would discard them.
     pub(crate) fn step_folder(
         &mut self,
         step: FolderStep,
@@ -1701,6 +1701,9 @@ impl ImageView {
         };
         if self.has_unsaved_svg_draft(cx) {
             return Err("Unsaved SVG source edits: Save Copy or Reset first");
+        }
+        if self.edits.is_dirty() {
+            return Err("Unsaved image edits: Save or revert them first");
         }
         if self.keywords.draft.is_dirty() {
             return Err("Unsaved keywords: Save or revert them first");

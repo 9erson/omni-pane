@@ -142,6 +142,37 @@ fn arrows_step_through_the_folder_in_place(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn stepping_never_discards_unsaved_image_edits(cx: &mut TestAppContext) {
+    let h = harness(cx, "step-dirty", "a.png", folder);
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    for step in [ImageViewCommand::NextImage, ImageViewCommand::PreviousImage] {
+        h.run(cx, step);
+        assert_eq!(
+            h.record(cx).0,
+            h.dir.join("a.png"),
+            "the edited image stays"
+        );
+        assert!(
+            cx.update(|cx| view.read(cx).is_dirty()),
+            "the edit survives"
+        );
+    }
+    assert!(
+        h.toasts(cx)
+            .iter()
+            .any(|toast| toast.contains("Unsaved image edits")),
+        "the refusal says why"
+    );
+
+    h.run(cx, ImageViewCommand::RevertToSaved);
+    cx.simulate_prompt_answer("Revert");
+    cx.run_until_parked();
+    h.run(cx, ImageViewCommand::NextImage);
+    assert_eq!(h.record(cx).0, h.dir.join("d.png"));
+}
+
+#[gpui::test]
 fn navigation_rows_hide_without_another_image(cx: &mut TestAppContext) {
     let h = harness(cx, "single", "a.png", |dir| {
         png(&dir.join("a.png"), 4, 4);
@@ -747,6 +778,9 @@ fn view_rotation_persists_per_tab_and_navigation_resets_it(cx: &mut TestAppConte
         .update(cx, |workspace, cx| workspace.persist(cx));
     assert_eq!(persisted(cx), upright.rotated_cw());
 
+    h.run(cx, ImageViewCommand::RevertToSaved);
+    cx.simulate_prompt_answer("Revert");
+    cx.run_until_parked();
     h.run(cx, ImageViewCommand::NextImage);
     assert_eq!(persisted(cx), upright);
     assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
@@ -1330,6 +1364,9 @@ fn animated_and_apng_sources_refuse_in_place_saves(cx: &mut TestAppContext) {
     // An animated PNG decodes fine but is refused the same way: the GIF/WebP
     // probe never sees it, so the save gate sniffs the `acTL` chunk itself.
     png_with_actl(&h.dir.join("marked.png"));
+    h.run(cx, ImageViewCommand::RevertToSaved);
+    cx.simulate_prompt_answer("Revert");
+    cx.run_until_parked();
     h.run(cx, ImageViewCommand::NextImage);
     assert_eq!(h.record(cx).0, h.dir.join("marked.png"));
     let marked = h.view(cx);
