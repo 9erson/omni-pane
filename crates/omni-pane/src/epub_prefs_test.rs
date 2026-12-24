@@ -128,7 +128,7 @@ fn active_prefs(
     cx.update(|cx| {
         let tab = workspace.read(cx).state.current();
         workspace.read(cx).views.get(&tab).and_then(|view| {
-            view.as_large()
+            view.as_epub()
                 .and_then(|large| large.read(cx).reader_prefs().cloned())
         })
     })

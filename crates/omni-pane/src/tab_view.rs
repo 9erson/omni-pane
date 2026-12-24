@@ -1,8 +1,8 @@
 use crate::{
-    Workspace, audio::AudioView, browser::Browser, commands::Command, docx::DocxView, files::Files,
-    json_tree::JsonTreeView, large_file::LargeFile, markdown::MarkdownView, pdf::PdfView,
-    terminal::Terminal, video::VideoView, viewer::ImageView, viewer_commands::ViewerCommand,
-    xlsx::SheetView,
+    Workspace, audio::AudioView, browser::Browser, commands::Command, docx::DocxView,
+    epub::EpubView, files::Files, json_tree::JsonTreeView, large_file::LargeFile,
+    markdown::MarkdownView, pdf::PdfView, terminal::Terminal, video::VideoView, viewer::ImageView,
+    viewer_commands::ViewerCommand, xlsx::SheetView,
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, Window, div,
@@ -246,6 +246,7 @@ pub(super) enum TabView {
     Markdown(Entity<MarkdownView>),
     JsonTree(Entity<JsonTreeView>),
     Video(Entity<VideoView>),
+    Epub(Entity<EpubView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),
@@ -420,6 +421,18 @@ impl TabView {
         Self::Video(view)
     }
 
+    pub(super) fn epub(
+        path: PathBuf,
+        tab: Id,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let on_command = command_callback(cx.weak_entity(), tab);
+        let view = cx.new(|cx| EpubView::new(path, on_command, w, cx));
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        Self::Epub(view)
+    }
+
     pub(super) fn media(
         path: PathBuf,
         state: MediaState,
@@ -438,6 +451,7 @@ impl TabView {
             MediaState::Markdown {} => Self::markdown(path, tab, w, cx),
             MediaState::Json {} => Self::json_tree(path, tab, w, cx),
             MediaState::Video {} => Self::video(path, tab, w, cx),
+            MediaState::Epub {} => Self::epub(path, tab, w, cx),
         }
     }
 
@@ -458,6 +472,7 @@ impl TabView {
             Self::Markdown(v) => Some(v.read(cx).resource()),
             Self::JsonTree(v) => Some(v.read(cx).resource()),
             Self::Video(v) => Some(v.read(cx).resource()),
+            Self::Epub(v) => Some(v.read(cx).resource()),
             Self::Large(_) | Self::Editor(_) | Self::Error(_) => None,
         }
     }
@@ -501,6 +516,10 @@ impl TabView {
                 let view = view.clone();
                 view.update(cx, |v, cx| v.set_path(updated, w, cx));
             }
+            Self::Epub(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.set_path(updated, w, cx));
+            }
             Self::Directory(view) => {
                 let view = view.clone();
                 view.update(cx, |v, cx| v.navigate(updated, cx));
@@ -520,6 +539,7 @@ impl TabView {
             Self::Markdown(v) => Some(v.focus_handle(cx)),
             Self::JsonTree(v) => Some(v.focus_handle(cx)),
             Self::Video(v) => Some(v.focus_handle(cx)),
+            Self::Epub(v) => Some(v.focus_handle(cx)),
             Self::Editor(v) => Some(v.focus_handle(cx)),
             Self::Directory(v) => Some(v.focus_handle(cx)),
             Self::Terminal(v) => Some(v.focus_handle(cx)),
@@ -533,6 +553,7 @@ impl TabView {
             Self::Terminal(t) => Some(t.read(cx).title()),
             Self::Browser(b) => Some(b.read(cx).title()),
             Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Pdf(_)
             | Self::Sheet(_)
@@ -557,6 +578,7 @@ impl TabView {
             Self::Pdf(view) => view.read(cx).is_dirty(),
             Self::Editor(_)
             | Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
@@ -578,6 +600,7 @@ impl TabView {
             Self::Pdf(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
             Self::Editor(_)
             | Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
@@ -593,6 +616,7 @@ impl TabView {
         match self {
             Self::Terminal(t) => t.read(cx).busy(),
             Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Pdf(_)
             | Self::Sheet(_)
@@ -615,6 +639,7 @@ impl TabView {
             // queried from it directly (rate > 0), audio-viewer parity.
             Self::Video(v) => v.read(cx).is_playing(),
             Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Pdf(_)
             | Self::Sheet(_)
@@ -629,10 +654,10 @@ impl TabView {
         }
     }
 
-    /// The embedded paged view, for EPUB reading-surface dispatch (#383).
-    pub(super) fn as_large(&self) -> Option<&Entity<LargeFile>> {
+    /// The EPUB view, for the live-selection palette gate and tests.
+    pub(super) fn as_epub(&self) -> Option<&Entity<EpubView>> {
         match self {
-            Self::Large(view) => Some(view),
+            Self::Epub(view) => Some(view),
             _ => None,
         }
     }
@@ -648,7 +673,8 @@ impl TabView {
     pub(super) fn is_large(&self) -> bool {
         match self {
             Self::Large(_) => true,
-            Self::Image(_)
+            Self::Epub(_)
+            | Self::Image(_)
             | Self::Pdf(_)
             | Self::Sheet(_)
             | Self::Audio(_)
@@ -665,7 +691,7 @@ impl TabView {
     }
 
     pub(super) fn tab_icon_override(&self) -> Option<IconName> {
-        self.is_large().then_some(IconName::Frame)
+        (self.is_large() || matches!(self, Self::Epub(_))).then_some(IconName::Frame)
     }
 
     pub(super) fn inspector_metadata(&self, cx: &App) -> Vec<(String, String)> {
@@ -681,6 +707,7 @@ impl TabView {
             Self::JsonTree(view) => view.read(cx).metadata(),
             Self::Video(view) => view.read(cx).metadata(),
             Self::Large(view) => view.read(cx).metadata(),
+            Self::Epub(view) => view.read(cx).metadata(cx),
             Self::Editor(_) | Self::Directory(_) | Self::Error(_) => Vec::new(),
         }
     }
@@ -708,6 +735,7 @@ impl TabView {
             Self::JsonTree(view) => view.read(cx).summary(),
             Self::Video(view) => view.read(cx).summary(),
             Self::Large(view) => view.read(cx).summary(),
+            Self::Epub(view) => view.read(cx).summary(cx),
             Self::Directory(view) => {
                 let files = view.read(cx);
                 let dir = files.directory();
@@ -849,7 +877,7 @@ impl TabView {
                 }
                 audio.footer_error()
             }
-            Self::Large(_) => {
+            Self::Large(_) | Self::Epub(_) => {
                 if let TabSummary::LargeFile {
                     file_type,
                     file_size,
@@ -934,6 +962,7 @@ impl TabView {
             Self::JsonTree(view) => view.clone().into_any_element(),
             Self::Video(view) => view.clone().into_any_element(),
             Self::Large(view) => view.clone().into_any_element(),
+            Self::Epub(view) => view.clone().into_any_element(),
             Self::Error(error) => div().p_4().child(error.clone()).into_any_element(),
         }
     }
@@ -1003,6 +1032,15 @@ impl TabView {
                     false
                 }
             }
+            Self::Epub(view) => {
+                if let ViewerCommand::Epub(epub) = cmd {
+                    let view = view.clone();
+                    view.update(cx, |view, cx| view.apply_epub_command(epub, cx));
+                    true
+                } else {
+                    false
+                }
+            }
             Self::Large(_)
             | Self::Markdown(_)
             | Self::JsonTree(_)
@@ -1020,6 +1058,7 @@ impl TabView {
         match self {
             Self::Editor(input) => Some(input),
             Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Pdf(_)
             | Self::Sheet(_)
@@ -1039,6 +1078,7 @@ impl TabView {
         match self {
             Self::Directory(files) => Some(files),
             Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Pdf(_)
             | Self::Sheet(_)
@@ -1058,6 +1098,7 @@ impl TabView {
         match self {
             Self::Terminal(terminal) => Some(terminal),
             Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Pdf(_)
             | Self::Sheet(_)
@@ -1077,6 +1118,7 @@ impl TabView {
         match self {
             Self::Browser(browser) => Some(browser),
             Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Pdf(_)
             | Self::Sheet(_)
@@ -1098,6 +1140,7 @@ impl TabView {
         match self {
             Self::Video(view) => Some(view),
             Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Pdf(_)
             | Self::Sheet(_)
@@ -1146,6 +1189,7 @@ impl TabView {
                 Some((ToolbarViewKind::Audio, view.is_editing(), view.is_dirty()))
             }
             Self::Large(_)
+            | Self::Epub(_)
             | Self::Image(_)
             | Self::Pdf(_)
             | Self::JsonTree(_)

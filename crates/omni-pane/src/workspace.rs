@@ -382,6 +382,21 @@ impl Workspace {
                     linked.push(id);
                 }
             }
+            // Sessions saved before EPUB became a viewer kind (#475) hold
+            // books as paged file tabs; reopen those in the EPUB viewer.
+            if let Resource::File(path) = &self.state.tabs()[&id].resource
+                && omni_core::viewer::file_route(path)
+                    == omni_core::viewer::FileRoute::Viewer(omni_core::viewer::ViewerKind::Epub)
+            {
+                let path = path.clone();
+                self.state.set_tab_resource(
+                    id,
+                    Resource::Media {
+                        path,
+                        state: MediaState::Epub {},
+                    },
+                );
+            }
             let view = match self.state.tabs()[&id].resource.clone() {
                 Resource::Editor(d) => match self.editor(id, d, w, cx) {
                     view if view.is_error()

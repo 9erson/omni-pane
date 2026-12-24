@@ -196,7 +196,7 @@ fn chapter_export_dispatch_routes_through_the_live_reader(cx: &mut TestAppContex
             .views
             .get(&tab)
             .and_then(|view| {
-                view.as_large().map(|large| {
+                view.as_epub().map(|large| {
                     let large = large.read(cx);
                     (
                         large.epub_export_plan(),
@@ -258,7 +258,7 @@ fn export_commands_are_a_noop_without_a_reader(cx: &mut TestAppContext) {
     let plan = cx.update(|cx| {
         let tab = workspace.read(cx).state.current();
         workspace.read(cx).views.get(&tab).and_then(|view| {
-            view.as_large()
+            view.as_epub()
                 .and_then(|large| large.read(cx).epub_export_plan())
         })
     });

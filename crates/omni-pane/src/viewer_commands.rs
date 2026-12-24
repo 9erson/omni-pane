@@ -299,6 +299,15 @@ pub(crate) enum VideoCommand {
     SeekTo(u64),
 }
 
+/// EPUB viewer verbs (#475).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum EpubCommand {
+    /// Previous chapter in the picker's order, clamped at the start.
+    PreviousChapter,
+    /// Next chapter, clamped at the end.
+    NextChapter,
+}
+
 /// The wrapped viewer command: the payload names its owning viewer by type.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum ViewerCommand {
@@ -308,6 +317,7 @@ pub(crate) enum ViewerCommand {
     Audio(AudioCommand),
     Doc(DocCommand),
     Video(VideoCommand),
+    Epub(EpubCommand),
 }
 
 impl ViewerCommand {
@@ -320,6 +330,7 @@ impl ViewerCommand {
             Self::Audio(_) => omni_core::ViewerKind::Audio,
             Self::Doc(_) => omni_core::ViewerKind::Doc,
             Self::Video(_) => omni_core::ViewerKind::Video,
+            Self::Epub(_) => omni_core::ViewerKind::Epub,
         }
     }
 }

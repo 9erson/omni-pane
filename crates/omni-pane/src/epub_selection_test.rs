@@ -13,12 +13,18 @@ use crate::command_registry::{
 };
 use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
+use crate::viewer_commands::{EpubCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
 
 fn workspace_on_epub(cx: &mut TestAppContext) -> (gpui::WindowHandle<Root>, Entity<Workspace>) {
-    let dir = std::env::temp_dir().join(format!("omni-epub-sel-{}", std::process::id()));
+    // Per test thread: tests run in parallel and each rewrites its book.
+    let dir = std::env::temp_dir().join(format!(
+        "omni-epub-sel-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("book.epub");
     write_epub(&path);
@@ -61,14 +67,14 @@ fn run_in_window(
 fn active_large<'a>(
     workspace: &'a Entity<Workspace>,
     cx: &'a TestAppContext,
-) -> Option<Entity<crate::large_file::LargeFile>> {
+) -> Option<Entity<crate::epub::EpubView>> {
     cx.update(|cx| {
         let tab = workspace.read(cx).state.current();
         workspace
             .read(cx)
             .views
             .get(&tab)
-            .and_then(|v| v.as_large().cloned())
+            .and_then(|v| v.as_epub().cloned())
     })
 }
 
@@ -238,7 +244,12 @@ fn copy_selection_dispatch_writes_reading_order_text_and_palette_gates_on_select
 
     // Clearing the selection (chapter switch) removes the row and makes
     // the copy a no-op again.
-    run_in_window(&window, &workspace, cx, Command::NextChapter);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter)),
+    );
     cx.run_until_parked();
     cx.update(|cx| {
         assert!(!large.read(cx).epub_selection_live());

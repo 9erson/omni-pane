@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_EPUB, palette_label};
 use crate::commands::Command;
+use crate::viewer_commands::{EpubCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
@@ -127,7 +128,7 @@ fn reader_current(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Opt
     cx.update(|cx| {
         let tab = workspace.read(cx).state.current();
         workspace.read(cx).views.get(&tab).and_then(|view| {
-            view.as_large()
+            view.as_epub()
                 .and_then(|large| large.read(cx).reader())
                 .map(|reader| reader.current)
         })
@@ -136,78 +137,69 @@ fn reader_current(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Opt
 
 #[test]
 fn chapter_commands_are_registry_rows_with_epub_scope() {
-    assert_eq!(palette_label(&Command::NextChapter), Some("Next Chapter"));
     assert_eq!(
-        palette_label(&Command::PreviousChapter),
+        palette_label(&Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::NextChapter
+        ))),
+        Some("Next Chapter")
+    );
+    assert_eq!(
+        palette_label(&Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::PreviousChapter
+        ))),
         Some("Previous Chapter")
     );
     assert!(
         CONTEXT_BINDINGS
             .iter()
             .any(|(key, command, context)| *key == "right"
-                && *command == Command::NextChapter
+                && *command == Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter))
                 && *context == KEY_CTX_EPUB)
     );
     assert!(
         CONTEXT_BINDINGS
             .iter()
             .any(|(key, command, context)| *key == "left"
-                && *command == Command::PreviousChapter
+                && *command == Command::Viewer(ViewerCommand::Epub(EpubCommand::PreviousChapter))
                 && *context == KEY_CTX_EPUB)
     );
 }
 
 #[test]
-fn chapter_commands_apply_only_to_epub_paged_tabs() {
-    let epub = std::env::temp_dir().join(format!("omni-epub-scope-{}.epub", std::process::id()));
-    write_epub(&epub);
-    let text = std::env::temp_dir().join(format!("omni-epub-scope-{}.txt", std::process::id()));
-    std::fs::write(&text, b"plain notes").unwrap();
-    let epub = epub.canonicalize().unwrap();
-    let text = text.canonicalize().unwrap();
-
-    let epub_tab = Some(&omni_core::Tab {
-        resource: Resource::File(epub),
+fn chapter_commands_apply_only_to_epub_viewer_tabs() {
+    let book = omni_core::Tab {
+        resource: Resource::Media {
+            path: "/tmp/book.epub".into(),
+            state: omni_core::MediaState::Epub {},
+        },
         pinned: false,
         preview: false,
-    });
-    let text_tab = Some(&omni_core::Tab {
-        resource: Resource::File(text),
+    };
+    let paged = omni_core::Tab {
+        resource: Resource::File("/tmp/notes.bin".into()),
         pinned: false,
         preview: false,
-    });
-    // The reading surface classifies by mimetype (pager), so the registry
-    // gate is driven by reader presence, not by the `.epub` extension.
-    assert!(crate::command_registry::command_applies(
-        epub_tab,
-        None,
-        None,
-        None,
-        false,
-        &[],
-        &Command::NextChapter,
-        true
-    ));
-    assert!(!crate::command_registry::command_applies(
-        text_tab,
-        None,
-        None,
-        None,
-        false,
-        &[],
-        &Command::NextChapter,
-        false
-    ));
-    assert!(!crate::command_registry::command_applies(
-        text_tab,
-        None,
-        None,
-        None,
-        false,
-        &[],
-        &Command::PreviousChapter,
-        false
-    ));
+    };
+    for command in [
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::PreviousChapter)),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter)),
+    ] {
+        for (tab, expected) in [(&book, true), (&paged, false)] {
+            assert_eq!(
+                crate::command_registry::command_applies(
+                    Some(tab),
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &command,
+                    false
+                ),
+                expected
+            );
+        }
+    }
 }
 
 #[test]
@@ -225,11 +217,7 @@ fn epub_commands_do_not_apply_without_a_live_reader() {
         pinned: false,
         preview: false,
     });
-    for command in [
-        Command::NextChapter,
-        Command::PreviousChapter,
-        Command::ExportEpubPdf,
-    ] {
+    for command in [Command::ExportEpubPdf] {
         assert!(!crate::command_registry::command_applies(
             epub_tab,
             None,
@@ -252,21 +240,41 @@ fn next_and_previous_chapter_dispatch_move_the_reader_with_clamping(cx: &mut Tes
     // resolved chapter list loaded at chapter 1.
     assert_eq!(reader_current(&workspace, cx), Some(0));
 
-    run_in_window(&window, &workspace, cx, Command::NextChapter);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter)),
+    );
     cx.run_until_parked();
     assert_eq!(reader_current(&workspace, cx), Some(1));
 
     // Clamped at the end.
-    run_in_window(&window, &workspace, cx, Command::NextChapter);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter)),
+    );
     cx.run_until_parked();
     assert_eq!(reader_current(&workspace, cx), Some(1));
 
-    run_in_window(&window, &workspace, cx, Command::PreviousChapter);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::PreviousChapter)),
+    );
     cx.run_until_parked();
     assert_eq!(reader_current(&workspace, cx), Some(0));
 
     // Clamped at the start.
-    run_in_window(&window, &workspace, cx, Command::PreviousChapter);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::PreviousChapter)),
+    );
     cx.run_until_parked();
     assert_eq!(reader_current(&workspace, cx), Some(0));
 }
@@ -279,8 +287,42 @@ fn chapter_commands_are_noops_without_a_reader(cx: &mut TestAppContext) {
         std::fs::write(path, b"plain notes").unwrap();
     });
     cx.run_until_parked();
-    run_in_window(&window, &workspace, cx, Command::NextChapter);
-    run_in_window(&window, &workspace, cx, Command::PreviousChapter);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter)),
+    );
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::PreviousChapter)),
+    );
     cx.run_until_parked();
     assert_eq!(reader_current(&workspace, cx), None);
+}
+
+#[gpui::test]
+fn a_session_saved_with_a_paged_book_tab_reopens_in_the_epub_viewer(cx: &mut TestAppContext) {
+    // Before #475 books persisted as `Resource::File`; restoring one must
+    // land in the reading surface, not the paged fallback.
+    let (window, workspace) = workspace_on(cx, "epub-dispatch-legacy", write_epub);
+    cx.run_until_parked();
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let tab = workspace.state.current();
+                let Resource::Media { path, .. } = workspace.state.tabs()[&tab].resource.clone()
+                else {
+                    panic!("book opens as a viewer tab");
+                };
+                workspace.state.set_tab_resource(tab, Resource::File(path));
+                workspace.views.remove(&tab);
+                workspace.ensure_visible(window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(reader_current(&workspace, cx), Some(0));
 }

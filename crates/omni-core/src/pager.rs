@@ -243,6 +243,16 @@ pub fn is_container(head: &[u8]) -> bool {
     head.starts_with(b"SQLite format 3\0") || archive::recognized(head)
 }
 
+/// Whether `path` is a zip container the pager's own classification admits
+/// as an EPUB book (#475): a `.epub` extension, or a readable `mimetype`
+/// member declaring `application/epub+zip`. The same rule the archive
+/// overview applies, so the route seam and the reading surface can never
+/// disagree. Bounded: reads the container head plus at most the first
+/// 64 bytes of the member.
+pub fn is_epub_file(path: &Path) -> bool {
+    archive::is_epub_file(path)
+}
+
 pub const PAGE: u64 = 64 * 1024;
 const LIST_PAGE: u64 = 50;
 

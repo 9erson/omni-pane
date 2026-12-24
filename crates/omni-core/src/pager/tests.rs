@@ -1002,6 +1002,27 @@ fn epub_reading_surface_seam_resolves_chapters_and_content() -> Result<()> {
 }
 
 #[test]
+fn epub_books_route_to_the_epub_viewer_and_other_zips_stay_paged() -> Result<()> {
+    use crate::viewer::{FileRoute, ViewerKind, file_route};
+    let dir = tempdir()?;
+    let book = dir.path().join("book.epub");
+    write_epub_fixture(&book)?;
+    assert_eq!(file_route(&book), FileRoute::Viewer(ViewerKind::Epub));
+    // The `mimetype` member classifies a book without the extension.
+    let renamed = dir.path().join("book.zip");
+    fs::copy(&book, &renamed)?;
+    assert_eq!(file_route(&renamed), FileRoute::Viewer(ViewerKind::Epub));
+
+    let plain = dir.path().join("plain.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&plain)?);
+    zip.start_file("notes.txt", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(b"notes")?;
+    zip.finish()?;
+    assert_eq!(file_route(&plain), FileRoute::Paged);
+    Ok(())
+}
+
+#[test]
 fn epub_reading_surface_seam_rejects_non_epub_archives() -> Result<()> {
     use zip::{ZipWriter, write::SimpleFileOptions};
     let dir = tempdir()?;

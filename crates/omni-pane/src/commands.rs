@@ -170,13 +170,6 @@ pub(super) enum Command {
     /// Run the active file-backed `.py` document in a fresh terminal tab.
     RunPythonScript,
     CloseFindRoots,
-    /// EPUB reading surface navigation (#383): previous chapter of the
-    /// active tab's reader, clamped at the start. Registered under
-    /// `EpubReader`; keyboard, palette and the reader context menu share it.
-    PreviousChapter,
-    /// EPUB reading surface navigation (#383): next chapter of the active
-    /// tab's reader, clamped at the end.
-    NextChapter,
     /// EPUB reading surface export (#384): write the whole book as a
     /// bounded PDF to a user-chosen new path. Registered under
     /// `EpubReader`; toolbar, keyboard, palette and the reader context menu
@@ -1757,28 +1750,6 @@ impl Workspace {
                     browser.update(cx, |browser, cx| browser.run_command(nav, w, cx));
                 }
             }
-            Command::NextChapter | Command::PreviousChapter => {
-                // EPUB reading-surface navigation (#383): the applicability
-                // guard scopes the commands to paged EPUB tabs, so the same
-                // registry row is a no-op everywhere else.
-                let current = self.state.current();
-                let active = self.state.tab(current);
-                if !command_applies(
-                    active,
-                    None,
-                    None,
-                    None,
-                    false,
-                    &[],
-                    &cmd,
-                    self.epub_reader_active(cx),
-                ) {
-                    return;
-                }
-                if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
-                    view.update(cx, |large, cx| large.chapter_command(cmd, cx));
-                }
-            }
             Command::ExportEpubPdf => {
                 // #384: same EPUB-tab gate as chapter navigation, then the
                 // whole-book plan comes from the reading surface's reader
@@ -1798,7 +1769,7 @@ impl Workspace {
                 ) {
                     return;
                 }
-                let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) else {
+                let Some(crate::tab_view::TabView::Epub(view)) = self.views.get(&current) else {
                     return;
                 };
                 let Some(plan) = view.read(cx).epub_export_plan() else {
@@ -1834,8 +1805,8 @@ impl Workspace {
                 ) {
                     return;
                 }
-                if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
-                    view.update(cx, |large, cx| large.copy_epub_selection(cx));
+                if let Some(crate::tab_view::TabView::Epub(view)) = self.views.get(&current) {
+                    view.update(cx, |epub, cx| epub.copy_epub_selection(cx));
                 }
             }
             Command::ToggleFocusedReading => {
@@ -1857,8 +1828,8 @@ impl Workspace {
                 ) {
                     return;
                 }
-                if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
-                    view.update(cx, |large, cx| large.toggle_epub_focused(cx));
+                if let Some(crate::tab_view::TabView::Epub(view)) = self.views.get(&current) {
+                    view.update(cx, |epub, cx| epub.toggle_epub_focused(cx));
                 }
             }
             Command::ExportEpubText(scope) | Command::ExportEpubMarkdown(scope) => {
@@ -1887,7 +1858,7 @@ impl Workspace {
                 ) {
                     return;
                 }
-                let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) else {
+                let Some(crate::tab_view::TabView::Epub(view)) = self.views.get(&current) else {
                     return;
                 };
                 let Some(plan) = view.read(cx).epub_export_plan() else {
@@ -1955,8 +1926,8 @@ impl Workspace {
                 ) {
                     return;
                 }
-                if let Some(crate::tab_view::TabView::Large(view)) = self.views.get(&current) {
-                    view.update(cx, |large, cx| large.reader_pref_command(cmd, cx));
+                if let Some(crate::tab_view::TabView::Epub(view)) = self.views.get(&current) {
+                    view.update(cx, |epub, cx| epub.reader_pref_command(cmd, cx));
                 }
             }
             Command::Viewer(viewer_command) => {
@@ -2180,8 +2151,8 @@ impl Workspace {
     fn epub_reader_active(&self, cx: &App) -> bool {
         self.views
             .get(&self.state.current())
-            .and_then(|v| v.as_large())
-            .is_some_and(|large| large.read(cx).reader().is_some())
+            .and_then(|v| v.as_epub())
+            .is_some_and(|epub| epub.read(cx).reader().is_some())
     }
 
     /// Whether the active tab's EPUB reading surface holds a live chapter
@@ -2191,8 +2162,8 @@ impl Workspace {
     pub(crate) fn epub_selection_live(&self, cx: &App) -> bool {
         self.views
             .get(&self.state.current())
-            .and_then(|v| v.as_large())
-            .is_some_and(|large| large.read(cx).epub_selection_live())
+            .and_then(|v| v.as_epub())
+            .is_some_and(|epub| epub.read(cx).epub_selection_live())
     }
 
     pub(super) fn palette_matches(&self, w: &Window, cx: &App) -> Vec<(String, Command)> {

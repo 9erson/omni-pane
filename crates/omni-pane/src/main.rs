@@ -16,6 +16,7 @@ mod editor_apply_test;
 mod editor_token_test;
 #[cfg(test)]
 mod editor_watch_test;
+mod epub;
 #[cfg(test)]
 mod epub_dispatch_test;
 #[cfg(test)]

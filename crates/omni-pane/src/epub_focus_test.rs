@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use crate::command_registry::{CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, palette_label};
 use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
+use crate::viewer_commands::{EpubCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
@@ -65,14 +66,14 @@ fn run_in_window(
 fn active_large<'a>(
     workspace: &'a Entity<Workspace>,
     cx: &'a TestAppContext,
-) -> Option<Entity<crate::large_file::LargeFile>> {
+) -> Option<Entity<crate::epub::EpubView>> {
     cx.update(|cx| {
         let tab = workspace.read(cx).state.current();
         workspace
             .read(cx)
             .views
             .get(&tab)
-            .and_then(|v| v.as_large().cloned())
+            .and_then(|v| v.as_epub().cloned())
     })
 }
 
@@ -83,7 +84,7 @@ fn reader_snapshot(
     cx.update(|cx| {
         let tab = workspace.read(cx).state.current();
         workspace.read(cx).views.get(&tab).and_then(|view| {
-            view.as_large()
+            view.as_epub()
                 .and_then(|large| large.read(cx).reader())
                 .map(|reader| (reader.current, reader.focused))
         })
@@ -210,7 +211,12 @@ fn toggle_flips_reader_state_and_keeps_place_and_selection(cx: &mut TestAppConte
     assert_eq!(reader_snapshot(&workspace, cx), Some((0, true)));
 
     // Navigation inside the mode: the same registry prev/next still route.
-    run_in_window(&window, &workspace, cx, Command::NextChapter);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter)),
+    );
     cx.run_until_parked();
     assert_eq!(reader_snapshot(&workspace, cx), Some((1, true)));
 

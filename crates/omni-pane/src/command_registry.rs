@@ -5,7 +5,8 @@
 use crate::browser::BrowserCommand;
 use crate::commands::{Command, EpubExportScope};
 use crate::viewer_commands::{
-    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+    AudioCommand, DocCommand, EpubCommand, ImageViewCommand, PdfCommand, SheetCommand,
+    ViewerCommand,
 };
 use omni_core::{MediaState, Resource, Tab, ViewerKind};
 use std::path::Path;
@@ -21,8 +22,7 @@ pub(crate) const KEY_CTX_AUDIO: &str = "AudioViewer";
 pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
 /// #407: ready for later Video bindings and scope gating; no rows yet.
 pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
-/// EPUB reading surface (#383): attached by the reader surface embedded in
-/// the paged view when the pager classifies the file as an EPUB.
+/// EPUB viewer surface (#383, #475).
 pub(crate) const KEY_CTX_EPUB: &str = "EpubReader";
 /// #394: ⌘C under the reader's own non-input context, so a focused edit
 /// input (chapter search fields etc.) keeps its own copy.
@@ -109,6 +109,9 @@ const fn audio(c: AudioCommand) -> Command {
 }
 const fn doc(c: DocCommand) -> Command {
     Command::Viewer(ViewerCommand::Doc(c))
+}
+const fn epub(c: EpubCommand) -> Command {
+    Command::Viewer(ViewerCommand::Epub(c))
 }
 const fn bnav(c: BrowserCommand) -> Command {
     Command::BrowserNav(c)
@@ -1093,13 +1096,13 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec(
         "Previous Chapter",
-        Command::PreviousChapter,
-        CommandScope::EpubReader,
+        epub(EpubCommand::PreviousChapter),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     spec(
         "Next Chapter",
-        Command::NextChapter,
-        CommandScope::EpubReader,
+        epub(EpubCommand::NextChapter),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     spec(
         "Export Book as PDF…",
@@ -1538,10 +1541,10 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     // EPUB reading surface (#383): prev/next chapter under the reader's own
     // key context, so ←/→ and PageUp/PageDown never shadow the pager or
     // editor — they only bind while an EPUB reading surface is focused.
-    ("left", Command::PreviousChapter, KEY_CTX_EPUB),
-    ("pageup", Command::PreviousChapter, KEY_CTX_EPUB),
-    ("right", Command::NextChapter, KEY_CTX_EPUB),
-    ("pagedown", Command::NextChapter, KEY_CTX_EPUB),
+    ("left", epub(EpubCommand::PreviousChapter), KEY_CTX_EPUB),
+    ("pageup", epub(EpubCommand::PreviousChapter), KEY_CTX_EPUB),
+    ("right", epub(EpubCommand::NextChapter), KEY_CTX_EPUB),
+    ("pagedown", epub(EpubCommand::NextChapter), KEY_CTX_EPUB),
     // #384: Export Book as PDF under the reader's own key context so it
     // never shadows editor shortcuts.
     ("cmd-shift-e", Command::ExportEpubPdf, KEY_CTX_EPUB),
@@ -1589,6 +1592,7 @@ pub(crate) const fn viewer_context(kind: ViewerKind) -> Option<&'static str> {
         ViewerKind::Audio => Some(KEY_CTX_AUDIO),
         ViewerKind::Doc => Some(KEY_CTX_DOC),
         ViewerKind::Video => Some(KEY_CTX_VIDEO),
+        ViewerKind::Epub => Some(KEY_CTX_EPUB),
         ViewerKind::Markdown | ViewerKind::Json => None,
     }
 }
@@ -1601,7 +1605,6 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::Duplicate => Some(KEY_CTX_FILES),
         Command::GetInfo => Some(KEY_CTX_FILES),
         Command::BrowserNav(_) => Some(KEY_CTX_BROWSER),
-        Command::NextChapter | Command::PreviousChapter => Some(KEY_CTX_EPUB),
         Command::ExportEpubPdf => Some(KEY_CTX_EPUB),
         Command::CopyEpubSelection => Some(KEY_CTX_EPUB),
         // #395: the toggle carries no default binding, so the context
