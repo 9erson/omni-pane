@@ -1024,19 +1024,24 @@ impl Render for Workspace {
                 metadata = crate::inspector::summary_rows(summary);
                 metadata.extend(selection_rows);
             } else {
-                let view = self.views.get(&current);
                 let path = inspected.as_ref().or_else(|| self.path(current)).cloned();
                 if let Some(path) = &path {
                     metadata = crate::inspector::inspector_file_metadata(path);
                     let git = self.explorer.read(cx).git_label(path).or_else(|| {
-                        view.and_then(|v| v.as_directory())
+                        self.views
+                            .get(&current)
+                            .and_then(|v| v.as_directory())
                             .and_then(|d| d.read(cx).git_label(path))
                     });
                     if let Some(status) = git {
                         metadata.push(("Git".into(), status));
                     }
                     metadata.extend(self.inspector_kind.detect(path));
+                    if let Some(checksum_row) = self.inspector_checksum_row(path, cx) {
+                        metadata.push(checksum_row);
+                    }
                 }
+                let view = self.views.get(&current);
                 if inspected.is_none()
                     && let Some(view) = view
                 {
@@ -1743,6 +1748,22 @@ impl Render for Workspace {
                                                         Tooltip::new(tip.clone()).build(w, cx)
                                                     },
                                                 );
+                                            }
+                                            if style.copyable {
+                                                let click_label = label.clone();
+                                                let click_value = value.clone();
+                                                value_el = value_el
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(cx.theme().primary))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.copy_inspector_metadata(
+                                                                &click_label,
+                                                                &click_value,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ));
                                             }
                                             div()
                                                 .mt_2()

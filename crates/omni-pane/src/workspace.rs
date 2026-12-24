@@ -122,6 +122,67 @@ impl Workspace {
         cx.notify();
     }
 
+    /// #514: copy a standard Inspector metadata value (full untruncated text)
+    /// to the clipboard and raise the standard confirmation pill. Heading and
+    /// notice rows are rejected by the shared `metadata_row_style` descriptor.
+    pub(super) fn copy_inspector_metadata(
+        &mut self,
+        label: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !crate::inspector::metadata_row_style(label, value).copyable {
+            return false;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.to_string()));
+        self.report_toast(crate::inspector::metadata_copy_toast(label), cx);
+        true
+    }
+
+    /// #516: lazy, stamp-keyed, bounded SHA-256 checksum row for regular
+    /// files, computed on the background executor only while the Metadata
+    /// section is expanded.
+    pub(super) fn inspector_checksum_row(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, String)> {
+        use omni_core::checksum::{CHECKSUM_MAX_BYTES, ChecksumDecision, FileStamp};
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let stamp = FileStamp {
+            path: path.to_path_buf(),
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        };
+        match self.inspector_checksum.decide(&stamp, CHECKSUM_MAX_BYTES) {
+            ChecksumDecision::UseCached(digest) => Some(("SHA-256".into(), digest)),
+            ChecksumDecision::Oversize(label) => Some(("SHA-256".into(), label)),
+            ChecksumDecision::InFlight => Some(("SHA-256".into(), "Calculating…".into())),
+            ChecksumDecision::Compute => {
+                self.inspector_checksum.mark_in_flight(stamp.clone());
+                let bg_path = path.to_path_buf();
+                let bg = cx.background_executor().spawn(async move {
+                    omni_core::checksum::sha256_file(&bg_path, CHECKSUM_MAX_BYTES)
+                });
+                cx.spawn(async move |weak, cx| {
+                    let result = bg.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match result {
+                            Some(digest) => this.inspector_checksum.store(stamp, digest),
+                            None => this.inspector_checksum.clear_in_flight(&stamp),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                Some(("SHA-256".into(), "Calculating…".into()))
+            }
+        }
+    }
+
     /// Toggle one Inspector section, returning the new expanded flag.
     #[cfg(test)]
     pub(super) fn toggle_inspector_section(
@@ -164,6 +225,7 @@ impl Workspace {
             toasts: Default::default(),
             inline_rename: None,
             inspector_kind: Default::default(),
+            inspector_checksum: Default::default(),
             source_info: Default::default(),
             inspector_sections: Default::default(),
             inspected: Default::default(),

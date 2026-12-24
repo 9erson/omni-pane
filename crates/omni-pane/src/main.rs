@@ -265,6 +265,7 @@ struct Workspace {
     /// Per-window Inspector section collapse state (Preview, Transforms,
     /// Metadata). Defaults expanded; runtime-only, never persisted.
     inspector_kind: inspector::DetectedKind,
+    inspector_checksum: omni_core::checksum::ChecksumCache,
     source_info: omni_core::source_info::SourceInfo,
     inspector_sections: inspector::InspectorSections,
     /// Window-runtime Get Info inspected-target state (#309, #519): current

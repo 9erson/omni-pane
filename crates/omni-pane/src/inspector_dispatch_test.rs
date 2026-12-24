@@ -22,7 +22,9 @@ fn take_workspace(slot: &WorkspaceSlot) -> Entity<Workspace> {
 fn text_workspace(
     cx: &mut TestAppContext,
 ) -> (gpui::WindowHandle<Root>, PathBuf, Entity<Workspace>) {
-    let dir = std::env::temp_dir().join(format!("omni-inspector-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("omni-inspector-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("notes.txt");
     std::fs::write(&path, b"banana\napple\nbanana\n").unwrap();
@@ -311,4 +313,57 @@ fn pinned_inspected_target_survives_tab_activation_and_keeps_history(cx: &mut Te
         assert_eq!(ws.inspected(), None);
         assert_eq!(ws.inspected_state().history(), &[other.clone()]);
     });
+}
+
+#[gpui::test]
+fn click_to_copy_metadata_writes_full_value_and_toast_but_skips_notice_and_heading(
+    cx: &mut TestAppContext,
+) {
+    let (_window, _path, workspace) = text_workspace(cx);
+    cx.run_until_parked();
+
+    let long_path = "/Users/example/very/long/path/that/will/truncate/in/sidebar/document.rs";
+    let copied = cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.copy_inspector_metadata("Path", long_path, cx)
+        })
+    });
+    assert!(copied, "standard metadata row must be copyable");
+    let clip = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert_eq!(clip, long_path, "copies full untruncated text");
+    let has_toast = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .toasts
+            .toasts()
+            .iter()
+            .any(|t| t.text == "Path copied")
+    });
+    assert!(has_toast, "raises confirmation pill");
+
+    // Heading and failure-notice rows copy nothing and raise no toast.
+    let (heading_copied, notice_copied) = cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| {
+            let h = workspace.copy_inspector_metadata("3 items selected", "", cx);
+            let n = workspace.copy_inspector_metadata(
+                crate::inspector::UNREADABLE_METADATA_LABEL,
+                "2",
+                cx,
+            );
+            (h, n)
+        })
+    });
+    assert!(!heading_copied);
+    assert!(!notice_copied);
+    let clip_after = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert_eq!(
+        clip_after, long_path,
+        "clipboard unchanged by non-copyable rows"
+    );
 }
