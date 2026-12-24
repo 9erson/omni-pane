@@ -144,12 +144,60 @@ pub fn check_save_conflict(path: &Path, expected: Option<Stamp>) -> Result<(), S
     };
     let current = Stamp::read(path);
     if current.changed_from(&expected) {
-        return Err(format!(
-            "Cannot save {}: the file changed on disk since it was opened.",
-            path.display()
-        ));
+        return Err(conflict_message(path));
     }
     Ok(())
+}
+
+/// The exact file revision a document was loaded from: the stamp plus a
+/// digest of every byte. The stamp alone misses a same-size rewrite that
+/// keeps the mtime and both fingerprinted ends, so package saves compare
+/// this instead. It costs one sequential read per check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revision {
+    pub stamp: Stamp,
+    /// `None` when the content could not be read, which never matches.
+    digest: Option<u64>,
+}
+
+impl Revision {
+    pub fn read(path: &Path) -> Self {
+        Self {
+            stamp: Stamp::read(path),
+            digest: content_digest(path),
+        }
+    }
+
+    /// Refuse when `path` no longer holds this revision.
+    pub fn check(&self, path: &Path) -> Result<(), String> {
+        check_save_conflict(path, Some(self.stamp))?;
+        if self.digest.is_none() || content_digest(path) != self.digest {
+            return Err(conflict_message(path));
+        }
+        Ok(())
+    }
+}
+
+fn content_digest(path: &Path) -> Option<u64> {
+    use std::hash::Hasher;
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf).ok()? {
+            0 => return Some(hasher.finish()),
+            n => hasher.write(&buf[..n]),
+        }
+    }
+}
+
+fn conflict_message(path: &Path) -> String {
+    format!(
+        "Cannot save {}: the file changed on disk since it was opened.",
+        path.display()
+    )
 }
 
 /// The embedded watch state a viewer carries.
@@ -339,7 +387,7 @@ pub fn short_error(raw: &str, fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::file_watch::{FileWatch, Stamp, check_save_conflict, short_error};
+    use crate::file_watch::{FileWatch, Revision, Stamp, check_save_conflict, short_error};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
@@ -539,6 +587,34 @@ mod tests {
         assert!(check_save_conflict(&file, Some(initial)).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rewrites one byte in the middle of `path`, keeping its size, mtime
+    /// and both fingerprinted ends.
+    #[test]
+    fn a_revision_catches_an_interior_edit_the_stamp_misses() {
+        let dir = std::env::temp_dir().join(format!("omni-revision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("package.bin");
+        let mut bytes = vec![b'a'; 20_000];
+        std::fs::write(&file, &bytes).unwrap();
+        let loaded = Revision::read(&file);
+        assert!(loaded.check(&file).is_ok());
+
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        bytes[10_000] = b'b';
+        std::fs::write(&file, &bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(check_save_conflict(&file, Some(loaded.stamp)).is_ok());
+        assert!(loaded.check(&file).unwrap_err().contains("changed on disk"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(loaded.check(&file).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

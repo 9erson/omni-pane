@@ -1,6 +1,7 @@
 use super::name;
 use crate::docx_edit::{self, EditMode};
-use crate::file_watch::Stamp;
+use crate::docx_patch;
+use crate::file_watch::Revision;
 use crate::save_flow::{SaveFailure, SavePlan};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::DocCommand;
@@ -13,9 +14,14 @@ use gpui_component::{
     button::Button,
     menu::{ContextMenuExt, PopupMenu},
 };
-use omni_core::document_text::{self, Document as SharedDocument};
+use omni_core::document_draft::DocumentDraft;
+use omni_core::document_text::{self, Align, Document as SharedDocument, Source};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
-use omni_core::{MediaState, Resource, viewer::doc_format_from_extension};
+use omni_core::xml_tree::escape;
+use omni_core::{
+    MediaState, Resource,
+    viewer::{DocPosition, doc_format_from_extension},
+};
 use quick_xml::{
     Decoder, Reader,
     events::{BytesStart, Event},
@@ -87,7 +93,14 @@ pub(crate) struct Run {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strikethrough: bool,
+    /// Hundredths of a point; `None` renders at the reading size.
+    pub size: Option<u32>,
+    pub color: Option<[u8; 3]>,
+    pub align: Option<Align>,
     pub link: Option<String>,
+    /// Ordinal of the `w:r` element, for in-place saves.
+    pub source: Source,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +109,8 @@ pub(crate) struct Paragraph {
     pub heading: Option<Heading>,
     /// `(kind, level, number)`; `number` is the per-level ordered counter.
     pub list: Option<(ListKind, u8, u64)>,
+    /// Ordinal of the `w:p` element, for in-place saves.
+    pub source: Source,
 }
 
 impl Paragraph {
@@ -115,6 +130,7 @@ pub(crate) enum Block {
     Paragraph(Paragraph),
     Table {
         rows: Vec<Vec<Cell>>,
+        source: Source,
     },
     /// Inline image; `image` indexes `DocxDocument::images`.
     Image {
@@ -123,6 +139,7 @@ pub(crate) enum Block {
 }
 
 pub(crate) struct DocxDocument {
+    format: DocFormat,
     pub blocks: Vec<Block>,
     pub text: String,
     /// The same content mapped into the shared omni-core document-text
@@ -131,7 +148,15 @@ pub(crate) struct DocxDocument {
     pub model: SharedDocument,
     pub(crate) words: usize,
     pub(crate) mode: EditMode,
+    /// The original text of every part a save patches, by name; empty when
+    /// the document cannot be saved in place.
+    pub(crate) raw: std::collections::BTreeMap<String, String>,
+    /// The paragraph style this document uses for each heading level.
+    pub(crate) heading_styles: docx_patch::HeadingStyles,
     review: Review,
+    /// Index into the images by package path (ODT), kept so a saved
+    /// document finds the images decoded when it was opened.
+    pictures: Pictures,
     /// Decoded inline images, in document order; moved into the view layer.
     pub images: Vec<image::RgbaImage>,
     pub title: Option<String>,
@@ -140,10 +165,11 @@ pub(crate) struct DocxDocument {
     pub tables: u32,
     pub images_shown: u32,
     pub truncated: bool,
-    /// ODT only (#402): the save-honesty refusal when the reader reported
-    /// features outside the bounded model; surfaced through the notices.
-    save_refusal: Option<String>,
+    /// Why the document cannot be saved in place, naming what would drop.
+    pub(crate) save_refusal: Option<String>,
 }
+
+type Pictures = std::collections::BTreeMap<String, usize>;
 
 /// Which word-processor format a doc tab holds (#402). DOCX keeps its
 /// review panels and Word exports; ODT shares the reading/edit/save
@@ -152,18 +178,21 @@ pub(crate) struct DocxDocument {
 pub(crate) enum DocFormat {
     Docx,
     Odt,
+    /// Open-only (#542): no Edit mode and no save path.
+    Rtf,
 }
 
 impl DocFormat {
     pub(crate) fn from_path(path: &Path) -> Self {
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("odt"))
-        {
-            Self::Odt
-        } else {
-            Self::Docx
+        match doc_format_from_extension(path) {
+            Some("ODT") => Self::Odt,
+            Some("RTF") => Self::Rtf,
+            _ => Self::Docx,
         }
+    }
+
+    pub(crate) fn is_editable(self) -> bool {
+        self != Self::Rtf
     }
 
     /// Label used in viewer status messages ("Word document"/"ODT document").
@@ -171,6 +200,7 @@ impl DocFormat {
         match self {
             Self::Docx => "Word document",
             Self::Odt => "ODT document",
+            Self::Rtf => "RTF document",
         }
     }
 }
@@ -184,7 +214,10 @@ pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands:
         return false;
     };
     match cmd {
+        DocCommand::Review(DocPanel::Outline) => true,
         DocCommand::Review(_) | DocCommand::Export(_) => format == DocFormat::Docx,
+        DocCommand::ToggleEdit | DocCommand::SaveEdits => format.is_editable(),
+        command if command.needs_edit_mode() => format.is_editable(),
         _ => true,
     }
 }
@@ -252,6 +285,25 @@ fn resolve_heading(style_id: &str, styles: &HashMap<String, StyleDef>) -> Option
     def.outline
         .filter(|level| *level < 6)
         .map(|level| Heading::H(level + 1))
+}
+
+/// The defined paragraph style for each heading level, preferring Word's
+/// own ids when several styles resolve to one level.
+fn heading_styles(styles: &HashMap<String, StyleDef>) -> docx_patch::HeadingStyles {
+    let mut ids: Vec<&String> = styles.keys().collect();
+    ids.sort_by_key(|id| {
+        let lower = id.to_ascii_lowercase();
+        (!lower.starts_with("heading") && lower != "title", *id)
+    });
+    let mut out = docx_patch::HeadingStyles::new();
+    for id in ids {
+        match resolve_heading(id, styles) {
+            Some(Heading::Title) => out.entry(0).or_insert_with(|| id.clone()),
+            Some(Heading::H(level)) => out.entry(level).or_insert_with(|| id.clone()),
+            None => continue,
+        };
+    }
+    out
 }
 
 fn is_on(val: Option<&str>) -> bool {
@@ -420,7 +472,6 @@ fn parse_numbering(xml: &[u8]) -> Numbering {
 #[derive(Default)]
 struct Review {
     properties: Vec<(String, String)>,
-    outline: Vec<String>,
     comments: Vec<String>,
     revisions: Vec<String>,
     assets: Vec<(String, u64)>,
@@ -536,19 +587,20 @@ fn shared_document(blocks: &[Block]) -> SharedDocument {
     for block in blocks {
         match block {
             Block::Paragraph(p) => out.push(shared_paragraph_block(p)),
-            Block::Table { rows } => out.push(shared_table(rows)),
+            Block::Table { rows, source } => out.push(shared_table(rows, *source)),
             Block::Image { .. } => {}
         }
     }
     SharedDocument { blocks: out }
 }
 
-fn shared_table(rows: &[Vec<Cell>]) -> document_text::Block {
+fn shared_table(rows: &[Vec<Cell>], source: Source) -> document_text::Block {
     document_text::Block::Table {
         rows: rows
             .iter()
             .map(|row| row.iter().map(shared_cell).collect())
             .collect(),
+        source,
     }
 }
 
@@ -560,6 +612,7 @@ fn shared_cell(cell: &Cell) -> document_text::Cell {
             .map(|p| document_text::Paragraph {
                 runs: shared_runs(&p.runs),
                 list: None,
+                source: p.source,
             })
             .collect(),
     }
@@ -573,7 +626,12 @@ fn shared_runs(runs: &[Run]) -> Vec<document_text::Run> {
                 bold: run.bold,
                 italic: run.italic,
                 underline: run.underline,
+                strikethrough: run.strikethrough,
+                size: run.size,
+                color: run.color,
+                align: run.align,
                 link: run.link.clone(),
+                source: run.source,
             },
         })
         .collect()
@@ -588,6 +646,7 @@ fn shared_paragraph_block(p: &Paragraph) -> document_text::Block {
                 Heading::H(level) => level,
             },
             runs,
+            source: p.source,
         },
         None => document_text::Block::Paragraph(document_text::Paragraph {
             runs,
@@ -598,31 +657,39 @@ fn shared_paragraph_block(p: &Paragraph) -> document_text::Block {
                 },
                 depth,
             }),
+            source: p.source,
         }),
     }
 }
 
 impl DocxDocument {
+    /// Outline rows of any format, indented by level.
+    fn outline_lines(&self) -> Vec<String> {
+        document_text::outline(&self.model)
+            .into_iter()
+            .map(|entry| format!("{}{}", "  ".repeat(entry.level.into()), entry.text))
+            .collect()
+    }
+
+    /// Reading-view index of the nth outline entry's heading.
+    fn outline_block(&self, entry: usize) -> Option<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| matches!(block, Block::Paragraph(p) if p.heading.is_some()))
+            .nth(entry)
+            .map(|(index, _)| index)
+    }
+
     fn collect_text(&mut self) {
         let mut paragraphs = Vec::new();
         for block in &self.blocks {
             match block {
                 Block::Paragraph(p) => {
                     let text = p.text();
-                    if let Some(heading) = p.heading {
-                        let depth = match heading {
-                            Heading::Title => 0,
-                            Heading::H(n) => n,
-                        };
-                        self.review.outline.push(format!(
-                            "{}{}",
-                            "  ".repeat(depth as usize),
-                            text
-                        ));
-                    }
                     paragraphs.push(text);
                 }
-                Block::Table { rows } => {
+                Block::Table { rows, .. } => {
                     for row in rows {
                         paragraphs.push(row.iter().map(Cell::text).collect::<Vec<_>>().join("\t"));
                     }
@@ -637,11 +704,24 @@ impl DocxDocument {
 
     fn notice(&self) -> String {
         let mut notes = Vec::new();
+        if self.format == DocFormat::Rtf {
+            if self.truncated {
+                notes.push("Preview truncated. The rest of this file is not shown.".to_owned());
+            }
+            if !self.review.omitted.is_empty() {
+                notes.push(format!("Not shown: {}.", self.review.omitted.join(", ")));
+            }
+            return notes.join(" ");
+        }
         if self.truncated {
             notes
                 .push("Preview truncated. Text editing and body exports are disabled.".to_string());
         }
-        if let Some(refusal) = &self.save_refusal {
+        // A Word refusal shows where it matters, beside the editor and in the
+        // Inspector; the Word preview itself is complete without it.
+        if self.format == DocFormat::Odt
+            && let Some(refusal) = &self.save_refusal
+        {
             notes.push(refusal.clone());
         }
         if !self.review.revisions.is_empty() {
@@ -712,32 +792,50 @@ pub(crate) fn read_part<R: std::io::Read + std::io::Seek>(
     (bytes.len() as u64 <= MAX_MEDIA_ENTRY_BYTES).then_some(bytes)
 }
 
+/// Decodes an inline image, downscaled to the retina box. Smaller images
+/// never scale up.
+fn decode_inline(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    Some(
+        if decoded.width() > MAX_INLINE_DIM || decoded.height() > MAX_INLINE_DIM {
+            decoded.thumbnail(MAX_INLINE_DIM, MAX_INLINE_DIM).to_rgba8()
+        } else {
+            decoded.to_rgba8()
+        },
+    )
+}
+
 struct ParaDraft {
     runs: Vec<Run>,
     style: Option<String>,
     num_id: Option<u32>,
     level: u8,
     in_cell: bool,
+    align: Option<Align>,
+    source: Source,
 }
 
 impl ParaDraft {
-    fn new(in_cell: bool) -> Self {
+    fn new(in_cell: bool, source: Source) -> Self {
         Self {
             runs: Vec::new(),
             style: None,
             num_id: None,
             level: 0,
             in_cell,
+            align: None,
+            source,
         }
     }
 }
 
-struct RunDraft {
-    text: String,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    link: Option<String>,
+/// How many elements of each kind opened so far, skipped subtrees included,
+/// so a source ordinal finds the same element in the raw markup.
+#[derive(Default)]
+struct Seen {
+    paragraphs: usize,
+    runs: usize,
+    tables: usize,
 }
 
 /// Ordered-list counters; dropping to a shallower level resets deeper ones
@@ -777,7 +875,9 @@ struct Parser {
     skip_until: Option<(&'static [u8], usize)>,
     frames: Vec<Frame>,
     para: Option<ParaDraft>,
-    run: Option<RunDraft>,
+    run: Option<Run>,
+    seen: Seen,
+    table_source: Source,
     /// External http(s) target for runs inside the current w:hyperlink.
     pending_hyperlink: Option<String>,
     in_text: bool,
@@ -798,12 +898,16 @@ impl Parser {
     ) -> Self {
         Self {
             doc: DocxDocument {
+                format: DocFormat::Docx,
                 blocks: Vec::new(),
                 words: 0,
                 text: String::new(),
                 model: SharedDocument::default(),
                 mode: EditMode::CopyOnly,
+                raw: Default::default(),
+                heading_styles: Default::default(),
                 review: Review::default(),
+                pictures: Default::default(),
                 images: Vec::new(),
                 title: None,
                 creator: None,
@@ -820,6 +924,8 @@ impl Parser {
             frames: vec![Frame::Body],
             para: None,
             run: None,
+            seen: Seen::default(),
+            table_source: Source::default(),
             pending_hyperlink: None,
             in_text: false,
             in_drawing: false,
@@ -853,20 +959,17 @@ impl Parser {
             return;
         }
         if let Some(para) = self.para.as_mut() {
-            para.runs.push(Run {
-                text: run.text,
-                bold: run.bold,
-                italic: run.italic,
-                underline: run.underline,
-                link: run.link,
-            });
+            para.runs.push(run);
         }
     }
 
     fn finish_paragraph(&mut self) {
-        let Some(draft) = self.para.take() else {
+        let Some(mut draft) = self.para.take() else {
             return;
         };
+        for run in &mut draft.runs {
+            run.align = draft.align;
+        }
         self.doc.paragraphs += 1;
         let heading = draft
             .style
@@ -888,6 +991,7 @@ impl Parser {
             runs: draft.runs,
             heading,
             list,
+            source: draft.source,
         };
         if draft.in_cell {
             self.cell_paragraphs.push(paragraph);
@@ -919,7 +1023,10 @@ impl Parser {
             return;
         }
         self.doc.tables += 1;
-        self.push_block(Block::Table { rows });
+        self.push_block(Block::Table {
+            rows,
+            source: self.table_source,
+        });
     }
 
     fn push_image(
@@ -947,15 +1054,8 @@ impl Parser {
         let Some(bytes) = read_part(archive, &part) else {
             return;
         };
-        let Ok(decoded) = image::load_from_memory(&bytes) else {
+        let Some(rgba) = decode_inline(&bytes) else {
             return;
-        };
-        // Downscale oversized images to the retina box; never upscale smaller
-        // ones (thumbnail would grow them without a quality gain).
-        let rgba = if decoded.width() > MAX_INLINE_DIM || decoded.height() > MAX_INLINE_DIM {
-            decoded.thumbnail(MAX_INLINE_DIM, MAX_INLINE_DIM).to_rgba8()
-        } else {
-            decoded.to_rgba8()
         };
         self.doc.images.push(rgba);
         let image = self.doc.images.len() - 1;
@@ -974,15 +1074,23 @@ impl Parser {
             b"p" => {
                 let in_cell = self.in_cell();
                 self.frames.push(Frame::Para);
-                self.para = Some(ParaDraft::new(in_cell));
+                self.para = Some(ParaDraft::new(
+                    in_cell,
+                    Source::at(self.seen.paragraphs - 1),
+                ));
             }
             b"r" if !empty => {
-                self.run = Some(RunDraft {
+                self.run = Some(Run {
                     text: String::new(),
                     bold: false,
                     italic: false,
                     underline: false,
+                    strikethrough: false,
+                    size: None,
+                    color: None,
+                    align: None,
                     link: self.pending_hyperlink.clone(),
+                    source: Source::at(self.seen.runs - 1),
                 });
             }
             b"t" => self.in_text = !empty,
@@ -1009,9 +1117,42 @@ impl Parser {
                 }
             }
             b"u" => {
-                let on = is_on(attr(decoder, start, b"val").as_deref());
+                let kind = attr(decoder, start, b"val");
+                let on = is_on(kind.as_deref()) && kind.as_deref() != Some("none");
                 if let Some(run) = self.run.as_mut() {
                     run.underline = on;
+                }
+            }
+            b"strike" | b"dstrike" => {
+                let on = is_on(attr(decoder, start, b"val").as_deref());
+                if let Some(run) = self.run.as_mut() {
+                    run.strikethrough = on;
+                }
+            }
+            b"sz" => {
+                if let Some(run) = self.run.as_mut() {
+                    // Half points.
+                    run.size = attr(decoder, start, b"val")
+                        .and_then(|value| value.trim().parse::<u32>().ok())
+                        .filter(|half| (1..=2000).contains(half))
+                        .map(|half| half * 50);
+                }
+            }
+            b"color" => {
+                if let Some(run) = self.run.as_mut() {
+                    run.color = attr(decoder, start, b"val")
+                        .and_then(|value| document_text::parse_color(&value));
+                }
+            }
+            b"jc" => {
+                if let Some(para) = self.para.as_mut().filter(|_| self.run.is_none()) {
+                    para.align = match attr(decoder, start, b"val").as_deref().map(str::trim) {
+                        Some("left" | "start") => Some(Align::Left),
+                        Some("center") => Some(Align::Center),
+                        Some("right" | "end") => Some(Align::Right),
+                        Some("both" | "distribute") => Some(Align::Justify),
+                        _ => None,
+                    };
                 }
             }
             b"pStyle" => {
@@ -1057,6 +1198,7 @@ impl Parser {
             }
             b"tbl" if !self.in_cell() && !self.frames.contains(&Frame::Table) => {
                 self.frames.push(Frame::Table);
+                self.table_source = Source::at(docx_patch::TABLES + self.seen.tables - 1);
             }
             b"tbl" => {
                 self.doc.review.omit("Nested tables");
@@ -1149,7 +1291,7 @@ impl Parser {
 
 /// Parses a docx file into a reading-view document. Runs on the background
 /// executor; contains no GPUI types.
-pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
+pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String> {
     let meta = fs::metadata(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
@@ -1159,7 +1301,7 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
     if meta.len() == 0 {
         return Err("File is empty".into());
     }
-    let stamp = Stamp::read(path);
+    let revision = Revision::read(path);
     let file = fs::File::open(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
@@ -1257,6 +1399,12 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
                     body = true;
                 }
                 depth += 1;
+                match local_name(tag).as_ref() {
+                    b"p" => parser.seen.paragraphs += 1,
+                    b"r" => parser.seen.runs += 1,
+                    b"tbl" => parser.seen.tables += 1,
+                    _ => {}
+                }
             }
             Event::End(_) => depth = depth.saturating_sub(1),
             Event::Eof if !body || depth != 0 => return Err("Malformed document.xml body".into()),
@@ -1312,18 +1460,61 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
     }
 
     let mut doc = parser.doc;
+    doc.heading_styles = heading_styles(&parser.styles);
     doc.collect_text();
-    if !protected
-        && !doc.truncated
-        && doc.review.omitted.is_empty()
-        && doc.review.revisions.is_empty()
-        && doc.review.comments.is_empty()
-        && doc.review.assets.is_empty()
-    {
-        doc.mode = docx_edit::edit_mode(&document, &doc.text);
+    // The body names exactly what would drop; the package only adds reasons
+    // the body cannot see.
+    (doc.mode, doc.save_refusal) = docx_edit::edit_mode(&document, &doc.text);
+    if doc.save_refusal.is_none() || protected || doc.truncated {
+        doc.save_refusal = package_refusal(&doc, protected);
     }
-    crate::file_watch::check_save_conflict(path, Some(stamp))?;
-    Ok((doc, stamp))
+    if doc.save_refusal.is_some() {
+        doc.mode = EditMode::CopyOnly;
+    }
+    if doc.mode != EditMode::CopyOnly {
+        doc.raw = docx_edit::raw_parts(&mut archive);
+    }
+    revision.check(path)?;
+    Ok((doc, revision))
+}
+
+/// Reasons outside the body that keep a Word document from saving in place.
+fn package_refusal(doc: &DocxDocument, protected: bool) -> Option<String> {
+    let review = &doc.review;
+    if protected {
+        return Some("This document is protected, signed, runs macros or records changes.".into());
+    }
+    if doc.truncated {
+        return Some("Only part of this document was loaded.".into());
+    }
+    let mut drops = Vec::new();
+    if !review.revisions.is_empty() {
+        drops.push("tracked changes".to_owned());
+    }
+    if !review.comments.is_empty() {
+        drops.push("comments".to_owned());
+    }
+    if let document_text::SaveVerdict::CopyOnly { reason } =
+        document_text::SaveVerdict::from_omissions(&drops)
+    {
+        return Some(reason);
+    }
+    // These parts would survive a save, but saving beside them is not
+    // supported yet.
+    let mut beside: Vec<String> = review
+        .omitted
+        .iter()
+        .map(|label| label.to_lowercase())
+        .collect();
+    if !review.assets.is_empty() {
+        beside.push("embedded media".into());
+    }
+    (!beside.is_empty()).then(|| {
+        format!(
+            "In-place saves do not support documents with {} yet.",
+            beside.join(", ")
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,16 +1523,40 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
 
 /// Format dispatch for the shared document viewer: `.odt` reads through the
 /// omni-core ODT seam, everything else keeps the DOCX parser.
-pub(crate) fn load_doc(path: &Path) -> Result<(DocxDocument, Stamp), String> {
+pub(crate) fn load_doc(path: &Path) -> Result<(DocxDocument, Revision), String> {
     match DocFormat::from_path(path) {
         DocFormat::Odt => load_odt(path),
+        DocFormat::Rtf => load_rtf(path),
         DocFormat::Docx => load_docx(path),
     }
 }
 
+/// Loads the bounded prefix of an `.rtf` file into the viewer's blocks.
+fn load_rtf(path: &Path) -> Result<(DocxDocument, Revision), String> {
+    let failed = |err: std::io::Error| {
+        crate::file_watch::short_error(&err.to_string(), "Unable to open document")
+    };
+    if !fs::metadata(path).map_err(failed)?.is_file() {
+        return Err("Not a regular file".into());
+    }
+    let revision = Revision::read(path);
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(failed)?
+        .take(omni_core::rtf::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    let rtf = omni_core::rtf::read_rtf(&bytes).map_err(|err| err.to_string())?;
+    let mut doc = doc_document_from_model(DocFormat::Rtf, &rtf.model, &Pictures::new());
+    doc.truncated = rtf.truncated;
+    doc.review.omitted = rtf.omissions;
+    revision.check(path)?;
+    Ok((doc, revision))
+}
+
 /// Loads an `.odt` package through `omni_core::odt` and maps the shared
 /// document-text model into the viewer's local blocks.
-fn load_odt(path: &Path) -> Result<(DocxDocument, Stamp), String> {
+fn load_odt(path: &Path) -> Result<(DocxDocument, Revision), String> {
     let meta = fs::metadata(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
@@ -1351,30 +1566,98 @@ fn load_odt(path: &Path) -> Result<(DocxDocument, Stamp), String> {
     if meta.len() == 0 {
         return Err("File is empty".into());
     }
-    let stamp = Stamp::read(path);
+    let revision = Revision::read(path);
     let bytes = fs::read(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
     let odt = omni_core::odt::read_odt(&bytes).map_err(|err| err.to_string())?;
-    let doc = doc_document_from_odt(odt);
-    crate::file_watch::check_save_conflict(path, Some(stamp))?;
-    Ok((doc, stamp))
+    let (images, pictures) = odt_pictures(&bytes, &odt.model);
+    let mut doc = doc_document_from_odt(odt, &pictures);
+    doc.images = images;
+    let frames = doc
+        .blocks
+        .iter()
+        .filter(|block| matches!(block, Block::Image { .. }))
+        .count();
+    if frames > doc.images_shown as usize {
+        doc.review
+            .omit(if pictures.len() >= MAX_INLINE_IMAGES as usize {
+                "Images beyond the first 50"
+            } else {
+                "Unavailable images"
+            });
+    }
+    if doc.mode != EditMode::CopyOnly {
+        doc.raw = omni_core::odt::raw_parts(&bytes);
+    }
+    revision.check(path)?;
+    Ok((doc, revision))
 }
 
-/// Maps an omni-core ODT document into the viewer's local block types.
+/// Decodes the package images a document's frames show, each once and up to
+/// the inline-image limit.
+fn odt_pictures(bytes: &[u8], model: &SharedDocument) -> (Vec<image::RgbaImage>, Pictures) {
+    let mut images = Vec::new();
+    let mut pictures = Pictures::new();
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return (images, pictures);
+    };
+    for block in &model.blocks {
+        let document_text::Block::Frame {
+            image: Some(name), ..
+        } = block
+        else {
+            continue;
+        };
+        if images.len() >= MAX_INLINE_IMAGES as usize {
+            break;
+        }
+        if pictures.contains_key(name) {
+            continue;
+        }
+        // An address outside the package has no member, so nothing loads.
+        if let Some(image) = read_part(&mut archive, name.trim_start_matches("./"))
+            .and_then(|bytes| decode_inline(&bytes))
+        {
+            pictures.insert(name.clone(), images.len());
+            images.push(image);
+        }
+    }
+    (images, pictures)
+}
+
+/// Maps an ODT document into the viewer, with its save verdict.
+fn doc_document_from_odt(odt: omni_core::odt::OdtDocument, pictures: &Pictures) -> DocxDocument {
+    let mut doc = doc_document_from_model(DocFormat::Odt, &odt.model, pictures);
+    (doc.mode, doc.save_refusal) = match omni_core::odt::save_verdict(&odt) {
+        omni_core::odt::SaveVerdict::Editable => (EditMode::Styled, None),
+        omni_core::odt::SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
+    };
+    doc
+}
+
+/// Maps a shared-model document into the viewer's local block types.
 /// Headings, styled runs and list marks carry over directly; ordered-list
 /// numbers are assigned here (per depth, reset when nesting drops), and
 /// table cells keep one paragraph per cell line at colspan 1.
-fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
+fn doc_document_from_model(
+    format: DocFormat,
+    model: &SharedDocument,
+    pictures: &Pictures,
+) -> DocxDocument {
     let mut counters = ListCounters::default();
     let mut paragraphs = 0u32;
     let mut tables = 0u32;
-    let blocks: Vec<Block> = odt
-        .model
+    let mut images_shown = 0u32;
+    let blocks: Vec<Block> = model
         .blocks
         .iter()
         .map(|block| match block {
-            omni_core::document_text::Block::Heading { level, runs } => {
+            omni_core::document_text::Block::Heading {
+                level,
+                runs,
+                source,
+            } => {
                 paragraphs += 1;
                 Block::Paragraph(Paragraph {
                     heading: Some(match level {
@@ -1383,6 +1666,7 @@ fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
                     }),
                     runs: local_runs(runs),
                     list: None,
+                    source: *source,
                 })
             }
             omni_core::document_text::Block::Paragraph(paragraph) => {
@@ -1404,9 +1688,17 @@ fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
                             (ListKind::Bullet, mark.depth, 0)
                         }
                     }),
+                    source: paragraph.source,
                 })
             }
-            omni_core::document_text::Block::Table { rows } => {
+            omni_core::document_text::Block::Frame { image, .. } => {
+                let shown = image.as_ref().and_then(|name| pictures.get(name));
+                images_shown += u32::from(shown.is_some());
+                Block::Image {
+                    image: shown.copied().unwrap_or(usize::MAX),
+                }
+            }
+            omni_core::document_text::Block::Table { rows, source } => {
                 tables += 1;
                 Block::Table {
                     rows: rows
@@ -1421,6 +1713,7 @@ fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
                                             runs: local_runs(&paragraph.runs),
                                             heading: None,
                                             list: None,
+                                            source: paragraph.source,
                                         })
                                         .collect(),
                                     colspan: 1,
@@ -1428,31 +1721,34 @@ fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
                                 .collect()
                         })
                         .collect(),
+                    source: *source,
                 }
             }
         })
         .collect();
-    let (mode, save_refusal) = match omni_core::odt::save_verdict(&odt) {
-        omni_core::odt::SaveVerdict::Editable => (EditMode::Styled, None),
-        omni_core::odt::SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
-    };
     let mut doc = DocxDocument {
+        format,
         blocks,
         words: 0,
         text: String::new(),
         model: SharedDocument::default(),
-        mode,
+        mode: EditMode::CopyOnly,
+        raw: Default::default(),
+        heading_styles: Default::default(),
         review: Review::default(),
+        pictures: pictures.clone(),
         images: Vec::new(),
         title: None,
         creator: None,
         paragraphs,
         tables,
-        images_shown: 0,
+        images_shown,
         truncated: false,
-        save_refusal,
+        save_refusal: None,
     };
     doc.collect_text();
+    // The viewer's blocks hold no image provenance; saves need it.
+    doc.model = model.clone();
     doc
 }
 
@@ -1465,7 +1761,12 @@ fn local_runs(runs: &[omni_core::document_text::Run]) -> Vec<Run> {
                 bold: style.bold,
                 italic: style.italic,
                 underline: style.underline,
+                strikethrough: style.strikethrough,
+                size: style.size,
+                color: style.color,
+                align: style.align,
                 link: style.link.clone(),
+                source: style.source,
             },
         })
         .collect()
@@ -1482,6 +1783,64 @@ const BODY_LINE_HEIGHT: f32 = 1.55;
 const IMAGE_MAX_HEIGHT: f32 = 480.;
 const LIST_LEVEL_INDENT: f32 = 20.;
 const LIST_MARKER_WIDTH: f32 = 26.;
+
+const RTF_READ_ONLY: &str = "RTF files are read-only.";
+
+/// The authored size the reading size stands for: Word's default body size.
+const BODY_POINTS: f32 = 11.;
+
+/// Reading size of a run in px, before zoom.
+fn run_size(run: &Run, inherited: f32) -> f32 {
+    run.size
+        .map_or(inherited, |size| {
+            size as f32 / 100. * BODY_SIZE / BODY_POINTS
+        })
+        .clamp(4., 200.)
+}
+
+/// An authored color, unless it would vanish into the theme's background
+/// (black text on a dark theme).
+fn readable_color([r, g, b]: [u8; 3], background: Hsla) -> Option<Hsla> {
+    let luminance = |color: gpui::Rgba| {
+        let linear = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    };
+    let color = gpui::rgb(u32::from_be_bytes([0, r, g, b]));
+    let (a, b) = (luminance(color), luminance(background.into()));
+    let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    (contrast >= 2.).then(|| color.into())
+}
+
+/// Splits runs after each stretch of spaces; `None` marks a line break.
+fn split_words(runs: &[Run]) -> Vec<Option<Run>> {
+    let mut out = Vec::new();
+    for run in runs {
+        for (index, line) in run.text.split('\n').enumerate() {
+            if index > 0 {
+                out.push(None);
+            }
+            let mut start = 0;
+            let mut space = false;
+            for (at, ch) in line.char_indices().chain([(line.len(), 'x')]) {
+                if (space && !ch.is_whitespace() || at == line.len()) && at > start {
+                    out.push(Some(Run {
+                        text: line[start..at].to_owned(),
+                        ..run.clone()
+                    }));
+                    start = at;
+                }
+                space = ch.is_whitespace();
+            }
+        }
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum DocPanel {
@@ -1506,7 +1865,9 @@ impl EditMode {
     fn label(self) -> &'static str {
         match self {
             Self::Plain => "Plain paragraphs · blank lines start new paragraphs",
-            Self::Styled => "Styled text · keep paragraph boundaries and spacing",
+            Self::Styled => {
+                "Styled text · formatting is kept when you save · blank lines start new paragraphs"
+            }
             Self::CopyOnly => "Simplified editing only · export a copy to keep your changes",
         }
     }
@@ -1573,7 +1934,7 @@ impl DocExport {
         doc: &DocxDocument,
         draft: Option<&str>,
         source: &Path,
-        stamp: Stamp,
+        revision: Revision,
     ) -> anyhow::Result<()> {
         let text = draft.unwrap_or(&doc.text);
         match self {
@@ -1584,10 +1945,7 @@ impl DocExport {
                 file.write_all(doc.markup(self == Self::Html, draft).as_bytes())?
             }
             Self::Media => {
-                let check = || {
-                    crate::file_watch::check_save_conflict(source, Some(stamp))
-                        .map_err(anyhow::Error::msg)
-                };
+                let check = || revision.check(source).map_err(anyhow::Error::msg);
                 check()?;
                 let mut archive = zip::ZipArchive::new(fs::File::open(source)?)?;
                 let mut writer = zip::ZipWriter::new(file);
@@ -1627,7 +1985,7 @@ impl DocxDocument {
     fn csv(&self) -> String {
         let mut out = String::new();
         for block in &self.blocks {
-            let Block::Table { rows } = block else {
+            let Block::Table { rows, .. } = block else {
                 continue;
             };
             if !out.is_empty() {
@@ -1655,7 +2013,6 @@ impl DocxDocument {
     }
 
     fn markup(&self, html: bool, draft: Option<&str>) -> String {
-        use docx_edit::escape_xml;
         use std::fmt::Write as _;
         let mut out = String::new();
         if html {
@@ -1663,8 +2020,8 @@ impl DocxDocument {
         }
         // Escape user text before adding any generated markup. Markdown
         // supports inline HTML and HTML tables, even with uneven rows.
-        let escape = |text: &str| {
-            let mut escaped = escape_xml(text).replace('\n', "<br>");
+        let inline = |text: &str| {
+            let mut escaped = escape(text).replace('\n', "<br>");
             if !html {
                 for ch in [
                     '\\', '`', '*', '_', '[', ']', '#', '!', '|', '~', '-', '+', '.',
@@ -1676,7 +2033,7 @@ impl DocxDocument {
         };
         if let Some(draft) = draft {
             for paragraph in draft.split("\n\n") {
-                let value = escape(paragraph);
+                let value = inline(paragraph);
                 if html {
                     let _ = writeln!(out, "<p>{value}</p>");
                 } else {
@@ -1709,18 +2066,19 @@ impl DocxDocument {
                         let _ = write!(out, "{}{prefix} ", "  ".repeat(depth as usize));
                     }
                     for run in &p.runs {
-                        let mut value = escape(&run.text);
+                        let mut value = inline(&run.text);
                         for (enabled, style) in [
                             (run.bold, "strong"),
                             (run.italic, "em"),
                             (run.underline, "u"),
+                            (run.strikethrough, "s"),
                         ] {
                             if enabled {
                                 value = format!("<{style}>{value}</{style}>");
                             }
                         }
                         if let Some(link) = &run.link {
-                            value = format!("<a href=\"{}\">{value}</a>", escape_xml(link));
+                            value = format!("<a href=\"{}\">{value}</a>", escape(link));
                         }
                         out.push_str(&value);
                     }
@@ -1729,7 +2087,7 @@ impl DocxDocument {
                     }
                     out.push_str("\n\n");
                 }
-                Block::Table { rows } => {
+                Block::Table { rows, .. } => {
                     out.push_str("<table>\n");
                     for row in rows {
                         out.push_str("<tr>");
@@ -1738,7 +2096,7 @@ impl DocxDocument {
                                 out,
                                 "<td colspan=\"{}\">{}</td>",
                                 cell.colspan,
-                                escape_xml(&cell.text()).replace('\n', "<br>")
+                                escape(&cell.text()).replace('\n', "<br>")
                             );
                         }
                         out.push_str("</tr>\n");
@@ -1749,6 +2107,41 @@ impl DocxDocument {
             }
         }
         out
+    }
+}
+
+/// The editor's find and replace bar (#549).
+struct FindBar {
+    open: bool,
+    match_case: bool,
+    query: gpui::Entity<gpui_component::input::InputState>,
+    replacement: gpui::Entity<gpui_component::input::InputState>,
+    /// Matches in the draft's text, refreshed whenever it or the query
+    /// changes.
+    matches: Vec<std::ops::Range<usize>>,
+    _query_sub: gpui::Subscription,
+}
+
+impl FindBar {
+    fn new(window: &mut Window, cx: &mut Context<DocxView>) -> Self {
+        let mut input = |placeholder: &'static str| {
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(placeholder))
+        };
+        let (query, replacement) = (input("Find"), input("Replace with"));
+        let _query_sub = cx.subscribe(&query, |this: &mut DocxView, _, event, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                this.refresh_matches(cx);
+                cx.notify();
+            }
+        });
+        Self {
+            open: false,
+            match_case: false,
+            query,
+            replacement,
+            matches: Vec::new(),
+            _query_sub,
+        }
     }
 }
 
@@ -1764,10 +2157,22 @@ pub struct DocxView {
     editing: bool,
     editor: gpui::Entity<gpui_component::input::InputState>,
     edit_loaded: bool,
-    loaded_stamp: Option<Stamp>,
+    /// The document edits started from. Saves always patch this original,
+    /// so sources and undo history stay valid across saves.
+    basis: Option<Arc<DocxDocument>>,
+    /// The styled model behind the editor's plain text.
+    draft: DocumentDraft,
+    /// The draft as last loaded or saved; anything else is unsaved.
+    saved: SharedDocument,
+    loaded: Option<Revision>,
     panel: Option<DocPanel>,
     _editor_sub: gpui::Subscription,
     save_status: Option<String>,
+    find: FindBar,
+    /// Scrolls the reading view; its children are the document's blocks.
+    scroll: gpui::ScrollHandle,
+    /// The position to show once the blocks have been laid out.
+    restore: Option<DocPosition>,
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
 }
 
@@ -1786,6 +2191,8 @@ impl DocxView {
                 if this.save_status.as_deref() == Some("Saved") {
                     this.save_status = None;
                 }
+                this.sync_draft(cx);
+                this.refresh_matches(cx);
                 cx.notify();
             }
         });
@@ -1796,6 +2203,7 @@ impl DocxView {
     pub fn new(
         path: PathBuf,
         zoom: omni_core::ZoomState,
+        position: DocPosition,
         open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
         on_command: Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>,
         window: &mut Window,
@@ -1803,6 +2211,7 @@ impl DocxView {
     ) -> Self {
         let (editor, _editor_sub) = Self::make_editor(window, cx);
         let shell = crate::viewer_shell::ViewerShell::new(&path, on_command, cx);
+        let find = FindBar::new(window, cx);
         let mut this = Self {
             format: DocFormat::from_path(&path),
             path,
@@ -1813,10 +2222,16 @@ impl DocxView {
             editing: false,
             editor,
             edit_loaded: false,
-            loaded_stamp: None,
+            basis: None,
+            draft: DocumentDraft::default(),
+            saved: SharedDocument::default(),
+            loaded: None,
             panel: None,
             _editor_sub,
             save_status: None,
+            find,
+            scroll: Default::default(),
+            restore: Some(position),
             open_url,
         };
         // Evict decoded inline-image textures from all windows on tab close.
@@ -1859,8 +2274,71 @@ impl DocxView {
     pub fn resource(&self) -> Resource {
         Resource::Media {
             path: self.path.clone(),
-            state: MediaState::Doc { zoom: self.zoom },
+            state: MediaState::Doc {
+                zoom: self.zoom,
+                position: self.position(),
+            },
         }
+    }
+
+    /// Where the reading view currently starts.
+    fn position(&self) -> DocPosition {
+        if let Some(waiting) = self.restore {
+            return waiting;
+        }
+        let block = self.scroll.top_item();
+        let Some(bounds) = self.scroll.bounds_for_item(block) else {
+            return DocPosition::default();
+        };
+        let above = self.scroll.bounds().top() - self.scroll.offset().y - bounds.top();
+        let within = f32::from(above) / f32::from(bounds.size.height).max(1.) * 1000.;
+        DocPosition {
+            block: block as u32,
+            within: within.clamp(0., 1000.) as u16,
+        }
+    }
+
+    /// Scrolls to the waiting position after a layout, clamped to the blocks
+    /// and height the document has now.
+    fn apply_restore(&mut self, cx: &mut Context<Self>) {
+        let Some(position) = self.restore else {
+            return;
+        };
+        let blocks = self.doc.as_ref().map_or(0, |doc| doc.blocks.len());
+        let last = blocks.saturating_sub(1);
+        let block = position.block as usize;
+        let Some(bounds) = self.scroll.bounds_for_item(block.min(last)) else {
+            return;
+        };
+        self.restore = None;
+        let within = if block > last { 0 } else { position.within };
+        let y = if (block, within) == (0, 0) {
+            px(0.)
+        } else {
+            let into = bounds.size.height * (f32::from(within.min(1000)) / 1000.);
+            self.scroll.bounds().top() - bounds.top() - into
+        };
+        let y = y.clamp(-self.scroll.max_offset().height, px(0.));
+        self.scroll.set_offset(gpui::point(px(0.), y));
+        cx.notify();
+    }
+
+    /// Leaves the outline and scrolls to one of its headings.
+    pub(crate) fn open_heading(&mut self, entry: usize, cx: &mut Context<Self>) {
+        let Some(block) = self.doc.as_ref().and_then(|doc| doc.outline_block(entry)) else {
+            return;
+        };
+        self.panel = None;
+        self.restore = Some(DocPosition {
+            block: block as u32,
+            within: 0,
+        });
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn panel_for_test(&self) -> Option<DocPanel> {
+        self.panel
     }
 
     fn zoom_scale(&self) -> f64 {
@@ -1906,6 +2384,39 @@ impl DocxView {
             DocCommand::Export(format) => self.export(format, window, cx),
             DocCommand::ToggleEdit => self.toggle_edit(window, cx),
             DocCommand::SaveEdits => self.save_edits(cx).detach(),
+            DocCommand::Undo => self.step_history(false, window, cx),
+            DocCommand::Redo => self.step_history(true, window, cx),
+            DocCommand::Bold => self.toggle_style("Bold", document_text::toggle_bold, window, cx),
+            DocCommand::Italic => {
+                self.toggle_style("Italic", document_text::toggle_italic, window, cx)
+            }
+            DocCommand::Underline => {
+                self.toggle_style("Underline", document_text::toggle_underline, window, cx)
+            }
+            DocCommand::Strikethrough => self.toggle_style(
+                "Strikethrough",
+                document_text::toggle_strikethrough,
+                window,
+                cx,
+            ),
+            DocCommand::CycleHeading => self.cycle_heading(window, cx),
+            DocCommand::ToggleList => self.toggle_list(window, cx),
+            DocCommand::AddParagraph => self.add_paragraph(window, cx),
+            DocCommand::RemoveParagraph => self.remove_paragraph(window, cx),
+            DocCommand::NextCell => self.step_cell(true, window, cx),
+            DocCommand::PreviousCell => self.step_cell(false, window, cx),
+            DocCommand::ClearCell => self.clear_cell(window, cx),
+            DocCommand::OpenFind => self.open_find(window, cx),
+            DocCommand::CloseFind => self.close_find(window, cx),
+            DocCommand::FindNext => self.step_match(true, window, cx),
+            DocCommand::FindPrevious => self.step_match(false, window, cx),
+            DocCommand::ToggleMatchCase => {
+                self.find.match_case = !self.find.match_case;
+                self.refresh_matches(cx);
+                self.report_matches(cx);
+            }
+            DocCommand::ReplaceMatch => self.replace_match(window, cx),
+            DocCommand::ReplaceAll => self.replace_every_match(window, cx),
         }
     }
 
@@ -1924,10 +2435,587 @@ impl DocxView {
     pub fn is_dirty(&self, cx: &App) -> bool {
         self.shell.flow.is_saving()
             || (self.edit_loaded
-                && self
-                    .doc
-                    .as_ref()
-                    .is_some_and(|doc| self.editor.read(cx).value().as_ref() != doc.text.as_str()))
+                && (self.draft.document() != &self.saved
+                    || self.editor.read(cx).value().as_ref() != self.draft.text()))
+    }
+
+    /// Folds what was typed into the styled draft. Edits the model refuses
+    /// stay in the editor and block saving until they are undone.
+    fn sync_draft(&mut self, cx: &App) {
+        if self.edit_loaded {
+            let editor = self.editor.read(cx);
+            let _ = self.draft.sync(editor.value().as_ref(), editor.cursor());
+        }
+    }
+
+    fn refresh_matches(&mut self, cx: &App) {
+        self.find.matches = if self.find.open {
+            document_text::find_matches(
+                self.draft.text(),
+                self.find.query.read(cx).value().as_ref(),
+                self.find.match_case,
+            )
+        } else {
+            Vec::new()
+        };
+    }
+
+    fn report_matches(&mut self, cx: &mut Context<Self>) {
+        let count = self.find.matches.len();
+        self.status(
+            match count {
+                0 => "No matches.".to_owned(),
+                1 => "1 match.".to_owned(),
+                count => format!("{count} matches."),
+            },
+            cx,
+        );
+    }
+
+    /// Opens the bar, or returns to it, searching for the selected text.
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.edit_target(window, cx) else {
+            return;
+        };
+        self.find.open = true;
+        let selected = &self.draft.text()[range];
+        if !selected.is_empty() && !selected.contains('\n') {
+            let selected = selected.to_owned();
+            self.find
+                .query
+                .update(cx, |input, cx| input.set_value(selected, window, cx));
+        }
+        self.refresh_matches(cx);
+        self.save_status = None;
+        window.focus(&self.find.query.read(cx).focus_handle(cx));
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.open = false;
+        self.find.matches.clear();
+        self.save_status = None;
+        if let Some(focus) = self.edit_focus(cx) {
+            window.focus(&focus);
+        }
+        cx.notify();
+    }
+
+    /// Selects a match in the editor while focus stays in the bar.
+    fn show_match(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = window.focused(cx);
+        let range = self.find.matches[index].clone();
+        self.show_draft(range, window, cx);
+        if let Some(focused) = focused {
+            window.focus(&focused);
+        }
+        self.status(
+            format!("Match {} of {}.", index + 1, self.find.matches.len()),
+            cx,
+        );
+    }
+
+    /// Steps from the selection to the next or previous match, wrapping.
+    fn step_match(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.edit_target(window, cx) else {
+            return;
+        };
+        if self.find.query.read(cx).value().is_empty() {
+            self.open_find(window, cx);
+        }
+        // Stepping with the bar closed resumes the last search.
+        self.find.open = true;
+        self.refresh_matches(cx);
+        let matches = &self.find.matches;
+        if matches.is_empty() {
+            self.report_matches(cx);
+            return;
+        }
+        let on_match = matches.contains(&selection);
+        let index = if forward {
+            let from = if on_match {
+                selection.end
+            } else {
+                selection.start
+            };
+            let next = matches.partition_point(|found| found.start < from);
+            if next == matches.len() { 0 } else { next }
+        } else {
+            let before = matches.partition_point(|found| found.start < selection.start);
+            before.checked_sub(1).unwrap_or(matches.len() - 1)
+        };
+        self.show_match(index, window, cx);
+    }
+
+    fn replace_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.edit_target(window, cx) else {
+            return;
+        };
+        self.refresh_matches(cx);
+        if !self.find.matches.contains(&selection) {
+            // Nothing is replaced before the reader has seen it selected.
+            self.step_match(true, window, cx);
+            return;
+        }
+        let text = self.find.replacement.read(cx).value().to_string();
+        let after = selection.start + text.len();
+        match self
+            .draft
+            .replace_all(selection.clone(), &[selection], &text)
+        {
+            Ok(()) => {
+                let focused = window.focused(cx);
+                self.show_draft(after..after, window, cx);
+                if let Some(focused) = focused {
+                    window.focus(&focused);
+                }
+                self.step_match(true, window, cx);
+            }
+            Err(reason) => self.status(format!("Nothing was replaced: {reason}"), cx),
+        }
+    }
+
+    fn replace_every_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.edit_target(window, cx) else {
+            return;
+        };
+        self.refresh_matches(cx);
+        let matches = std::mem::take(&mut self.find.matches);
+        if matches.is_empty() {
+            self.report_matches(cx);
+            return;
+        }
+        let text = self.find.replacement.read(cx).value().to_string();
+        let result = self.draft.replace_all(selection, &matches, &text);
+        self.refresh_matches(cx);
+        let message = match result {
+            Ok(()) => {
+                let caret = matches[0].start + text.len();
+                let focused = window.focused(cx);
+                self.show_draft(caret..caret, window, cx);
+                if let Some(focused) = focused {
+                    window.focus(&focused);
+                }
+                match matches.len() {
+                    1 => "Replaced 1 match.".to_owned(),
+                    count => format!("Replaced {count} matches. Undo restores all of them."),
+                }
+            }
+            Err(reason) => format!("Nothing was replaced: {reason}"),
+        };
+        self.status(message, cx);
+    }
+
+    fn find_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::commands::Command;
+        use crate::viewer_commands::ViewerCommand;
+        let button = |id: &'static str, label: &'static str, command: DocCommand| {
+            let run = self.shell.workspace_run.clone();
+            let command = Command::Viewer(ViewerCommand::Doc(command));
+            let name = crate::command_registry::palette_label(&command).unwrap_or(label);
+            Button::new(id)
+                .label(label)
+                .small()
+                .tooltip(crate::commands::tooltip_text(name, command, window))
+                .on_click(move |_, window, cx| {
+                    if let Some(run) = &run {
+                        run(command, window, cx);
+                    }
+                })
+        };
+        let field = |input: &gpui::Entity<gpui_component::input::InputState>| {
+            div()
+                .w(px(180.))
+                .child(gpui_component::input::Input::new(input).small())
+        };
+        div()
+            .id("docx-find")
+            .key_context(crate::command_registry::KEY_CTX_DOC_FIND)
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(field(&self.find.query))
+            .child(button(
+                "docx-find-previous",
+                "Previous",
+                DocCommand::FindPrevious,
+            ))
+            .child(button("docx-find-next", "Next", DocCommand::FindNext))
+            .child({
+                use gpui_component::Selectable as _;
+                button("docx-find-case", "Aa", DocCommand::ToggleMatchCase)
+                    .selected(self.find.match_case)
+            })
+            .child(field(&self.find.replacement))
+            .child(button("docx-replace", "Replace", DocCommand::ReplaceMatch))
+            .child(button(
+                "docx-replace-all",
+                "Replace All",
+                DocCommand::ReplaceAll,
+            ))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{} found", self.find.matches.len())),
+            )
+            .child(button("docx-find-close", "Done", DocCommand::CloseFind))
+            .into_any_element()
+    }
+
+    /// The selected byte range of the draft text.
+    fn selection(&self, window: &mut Window, cx: &mut Context<Self>) -> std::ops::Range<usize> {
+        use gpui::EntityInputHandler as _;
+        let range = self
+            .editor
+            .update(cx, |input, cx| input.selected_text_range(true, window, cx))
+            .map_or(0..0, |selection| selection.range);
+        let text = self.draft.text();
+        let byte = |target: usize| {
+            let mut units = 0;
+            text.char_indices()
+                .find(|(_, ch)| {
+                    let reached = units >= target;
+                    units += ch.len_utf16();
+                    reached
+                })
+                .map_or(text.len(), |(at, _)| at)
+        };
+        byte(range.start)..byte(range.end)
+    }
+
+    /// Shows the draft's text with `selection` selected and in view.
+    fn show_draft(
+        &mut self,
+        selection: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::EntityInputHandler as _;
+        use gpui_component::input::RopeExt as _;
+        let text = self.draft.text().to_owned();
+        self.editor.update(cx, |input, cx| {
+            if input.value().as_ref() != text {
+                input.set_value(text.clone(), window, cx);
+            }
+            let caret = input.text().offset_to_position(selection.end);
+            input.set_cursor_position(caret, window, cx);
+            if !selection.is_empty() {
+                // The input's only public way to select a range: mark the
+                // same text as if composed, then end the composition.
+                let units = |end: usize| text[..end].encode_utf16().count();
+                input.replace_and_mark_text_in_range(
+                    Some(units(selection.start)..units(selection.end)),
+                    &text[selection.clone()],
+                    Some(0..0),
+                    window,
+                    cx,
+                );
+                input.unmark_text(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Prepares an editing verb: `None`, with the reason on screen, unless
+    /// the draft is open and holds everything the editor shows.
+    fn edit_target(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        if !self.editing || !self.edit_loaded {
+            self.status("Switch to Edit first.", cx);
+            return None;
+        }
+        self.sync_draft(cx);
+        if let Some(refusal) = self.draft.refusal() {
+            self.status(format!("Cannot continue: {refusal}"), cx);
+            return None;
+        }
+        Some(self.selection(window, cx))
+    }
+
+    fn toggle_style(
+        &mut self,
+        label: &str,
+        toggle: fn(&mut SharedDocument, std::ops::Range<usize>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(range) = self.edit_target(window, cx) else {
+            return;
+        };
+        if range.is_empty() {
+            self.status(format!("Select text to change {label}."), cx);
+            return;
+        }
+        let before = self.draft.document().clone();
+        let _ = self.draft.edit(range.clone(), |doc| {
+            toggle(doc, range.clone());
+            Ok(range.clone())
+        });
+        self.status(
+            if self.draft.document() == &before {
+                format!("{label} does not apply to this selection.")
+            } else {
+                format!("{label} changed for the selection.")
+            },
+            cx,
+        );
+    }
+
+    fn cycle_heading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.edit_target(window, cx) else {
+            return;
+        };
+        // ODT has no title level to store.
+        let title = self.format == DocFormat::Docx;
+        let mut level = None;
+        let _ = self.draft.edit(range.clone(), |doc| {
+            level = document_text::cycle_heading(doc, range.clone(), title);
+            Ok(range.clone())
+        });
+        self.status(
+            match level {
+                None => "Headings do not apply inside tables.".to_owned(),
+                Some(None) => "Paragraph is body text.".to_owned(),
+                Some(Some(0)) => "Paragraph is the title.".to_owned(),
+                Some(Some(level)) => format!("Paragraph is heading {level}."),
+            },
+            cx,
+        );
+    }
+
+    fn toggle_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.edit_target(window, cx) else {
+            return;
+        };
+        let mut kind = None;
+        let _ = self.draft.edit(range.clone(), |doc| {
+            kind = document_text::toggle_list(doc, range.clone());
+            Ok(range.clone())
+        });
+        self.status(
+            match kind {
+                None => "Lists apply to body paragraphs only.",
+                Some(None) => "Paragraph is outside any list.",
+                Some(Some(document_text::ListKind::Bullet)) => "Paragraph is in a bulleted list.",
+                Some(Some(document_text::ListKind::Ordered)) => "Paragraph is in a numbered list.",
+            },
+            cx,
+        );
+    }
+
+    /// Whether the classifier admits an in-place save of this document.
+    pub(crate) fn saves_in_place(&self) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|doc| doc.mode != EditMode::CopyOnly)
+    }
+
+    pub(crate) fn has_tables(&self) -> bool {
+        self.doc.as_ref().is_some_and(|doc| doc.tables > 0)
+    }
+
+    /// Selects a neighbouring cell's text, ready to be typed over.
+    fn step_cell(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.structure_target(window, cx) else {
+            return;
+        };
+        match document_text::step_cell(self.draft.document(), range.start, forward) {
+            Some(cell) => {
+                self.save_status = None;
+                self.show_draft(cell, window, cx);
+            }
+            None => self.status("This document has no tables.", cx),
+        }
+    }
+
+    fn clear_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.structure_target(window, cx) else {
+            return;
+        };
+        let mut caret = None;
+        let _ = self.draft.edit(range.clone(), |doc| {
+            caret = document_text::clear_cell(doc, range.start);
+            let after = caret.unwrap_or(range.start);
+            Ok(after..after)
+        });
+        match caret {
+            Some(caret) => {
+                self.save_status = None;
+                self.show_draft(caret..caret, window, cx);
+            }
+            None => self.status("Place the caret inside a table cell first.", cx),
+        }
+    }
+
+    /// The caret for a structural verb, refused with the document's own
+    /// reason when it cannot be saved in place.
+    fn structure_target(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let range = self.edit_target(window, cx)?;
+        if !self.saves_in_place() {
+            let refusal = self.doc.as_ref().and_then(|doc| doc.save_refusal.clone());
+            self.status(
+                format!(
+                    "The structure cannot be edited here. {}",
+                    refusal.unwrap_or_default()
+                ),
+                cx,
+            );
+            return None;
+        }
+        Some(range)
+    }
+
+    fn add_paragraph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.structure_target(window, cx) else {
+            return;
+        };
+        let mut caret = range.end;
+        let _ = self.draft.edit(range.clone(), |doc| {
+            caret = document_text::add_paragraph(doc, range.end);
+            Ok(caret..caret)
+        });
+        self.save_status = None;
+        self.show_draft(caret..caret, window, cx);
+    }
+
+    fn remove_paragraph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.structure_target(window, cx) else {
+            return;
+        };
+        let mut caret = range.start;
+        let result = self.draft.edit(range.clone(), |doc| {
+            caret = document_text::remove_paragraphs(doc, range.clone())?;
+            Ok(caret..caret)
+        });
+        match result {
+            Ok(()) => {
+                self.save_status = None;
+                self.show_draft(caret..caret, window, cx);
+            }
+            Err(reason) => self.status(reason, cx),
+        }
+    }
+
+    fn step_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing || !self.edit_loaded {
+            return;
+        }
+        self.sync_draft(cx);
+        // Undoing refused text returns to the last state the model holds.
+        let selection = if !redo && self.draft.refusal().is_some() {
+            let caret = self.selection(window, cx).start;
+            Some(caret..caret)
+        } else if redo {
+            self.draft.redo()
+        } else {
+            self.draft.undo()
+        };
+        if let Some(selection) = selection {
+            self.save_status = None;
+            self.show_draft(selection, window, cx);
+            self.sync_draft(cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_for_test(
+        &mut self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_draft(range, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn position_for_test(&self) -> DocPosition {
+        self.position()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_for_test(&mut self, position: DocPosition, cx: &mut Context<Self>) {
+        self.restore = Some(position);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selection_for_test(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::ops::Range<usize> {
+        self.selection(window, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_find_for_test(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (input, text) in [
+            (&self.find.query, query),
+            (&self.find.replacement, replacement),
+        ] {
+            let text = text.to_owned();
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_focused_for_test(&self, window: &Window, cx: &App) -> Option<bool> {
+        self.find
+            .open
+            .then(|| self.find.query.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_for_test(&self) -> &SharedDocument {
+        self.draft.document()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn editor_text_for_test(&self, cx: &App) -> String {
+        self.editor.read(cx).value().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_for_test(&self) -> String {
+        self.save_status.clone().unwrap_or_default()
+    }
+
+    /// Whether an editing row has something to act on: only in Edit mode, and
+    /// structural rows only where the classifier admits the save.
+    pub(crate) fn row_is_live(&self, command: &crate::commands::Command) -> bool {
+        let crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(command)) =
+            command
+        else {
+            return true;
+        };
+        (self.editing || !command.needs_edit_mode())
+            && (self.saves_in_place() || !(command.is_structural() || command.is_cell()))
+            && (self.has_tables() || !command.is_cell())
+    }
+
+    /// The editor's focus while editing: where ⌘Z and typing belong.
+    pub(crate) fn edit_focus(&self, cx: &App) -> Option<FocusHandle> {
+        self.editing.then(|| self.editor.read(cx).focus_handle(cx))
     }
 
     pub fn is_editing(&self) -> bool {
@@ -1940,9 +3028,13 @@ impl DocxView {
     }
 
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.format.is_editable() {
+            self.status(RTF_READ_ONLY, cx);
+            return;
+        }
         self.panel = None;
         if !self.editing && !self.edit_loaded {
-            let Some(doc) = &self.doc else {
+            let Some(doc) = self.doc.clone() else {
                 self.status(
                     format!(
                         "Cannot edit until the {} loads successfully.",
@@ -1966,50 +3058,65 @@ impl DocxView {
                 self.status("Could not load the complete text into the editor.", cx);
                 return;
             }
+            self.basis = Some(doc.clone());
+            self.draft = DocumentDraft::new(doc.model.clone());
+            self.saved = doc.model.clone();
             self.edit_loaded = true;
         }
         self.editing = !self.editing;
+        match self.edit_focus(cx) {
+            Some(focus) => window.focus(&focus),
+            None => window.focus(&self.shell.focus),
+        }
         self.save_status = None;
         cx.notify();
     }
 
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        self.sync_draft(cx);
         let copy_only_message = |doc: &DocxDocument, format: DocFormat| match format {
             DocFormat::Docx => {
-                "Cannot replace this Word document. Use Save Simplified Copy or Extract Text."
-                    .to_owned()
+                format!(
+                    "Cannot save in place. {} {}",
+                    doc.save_refusal.as_deref().unwrap_or_default(),
+                    docx_edit::COPY_GUIDANCE
+                )
             }
-            DocFormat::Odt => doc
+            DocFormat::Odt | DocFormat::Rtf => doc
                 .save_refusal
                 .clone()
-                .unwrap_or_else(|| "Cannot save this ODT document.".into()),
+                .unwrap_or_else(|| format!("Cannot save this {}.", format.label())),
         };
-        let failure = if self.shell.flow.is_saving() {
+        let failure = if !self.format.is_editable() {
+            Some(RTF_READ_ONLY.to_owned())
+        } else if self.shell.flow.is_saving() {
             Some("A save is already in progress.".to_owned())
-        } else if !self.edit_loaded || self.doc.is_none() || self.loaded_stamp.is_none() {
+        } else if !self.edit_loaded || self.basis.is_none() || self.loaded.is_none() {
             Some("Load the document in Edit before saving.".to_owned())
         } else if !self.is_dirty(cx) {
             self.status("No unsaved changes.", cx);
             return gpui::Task::ready(Ok(()));
-        } else if self
-            .doc
+        } else if let Some(doc) = self
+            .basis
             .as_ref()
-            .is_some_and(|d| d.mode == EditMode::CopyOnly)
+            .filter(|doc| doc.mode == EditMode::CopyOnly)
         {
-            let format = self.format;
-            self.doc.as_ref().map(|d| copy_only_message(d, format))
+            Some(copy_only_message(doc, self.format))
         } else {
-            None
+            self.draft
+                .refusal()
+                .map(|refusal| format!("Cannot save this {}: {refusal}", self.format.label()))
         };
         if let Some(message) = failure {
             self.status(message.clone(), cx);
             return gpui::Task::ready(Err(message));
         }
         let path = self.path.clone();
-        let expected = self.loaded_stamp.unwrap();
-        let doc = self.doc.clone().unwrap();
+        let expected = self.loaded.unwrap();
+        let basis = self.basis.clone().unwrap();
         let format = self.format;
-        let text = self.editor.read(cx).value().to_string();
+        let draft = self.draft.document().clone();
+        let saving = draft.clone();
         self.status("Saving…", cx);
         // Both document save paths ride the shared save flow's custom-writer
         // entry (spec #473): each writer stages and renames itself (the ODT
@@ -2028,28 +3135,30 @@ impl DocxView {
             |this| &mut this.shell,
             plan,
             move || {
-                let result: Result<(DocxDocument, Stamp), String> = match format {
-                    DocFormat::Docx => {
-                        docx_edit::save_docx_atomic(&path, expected, &doc.text, &text)
-                            .map_err(|err| err.to_string())
-                    }
-                    DocFormat::Odt => {
-                        crate::odt_edit::save_odt_atomic(&path, expected, &doc.model, &text)
-                            .map(|(saved, stamp)| (doc_document_from_odt(saved), stamp))
-                    }
+                let result: Result<(DocxDocument, Revision), String> = match format {
+                    DocFormat::Docx => docx_edit::save_docx_atomic(&path, expected, &basis, &draft)
+                        .map_err(|err| err.to_string()),
+                    DocFormat::Odt => crate::odt_edit::save_odt_atomic(
+                        &path, expected, &basis.raw, &draft,
+                    )
+                    .map(|(saved, revision)| {
+                        (doc_document_from_odt(saved, &basis.pictures), revision)
+                    }),
+                    DocFormat::Rtf => Err(RTF_READ_ONLY.to_owned()),
                 };
                 result
-                    .map(|(mut doc, stamp)| {
-                        // ODT saves carry no inline images; keep the drain uniform.
+                    .map(|(mut doc, revision)| {
+                        // The view already holds the decoded images.
                         doc.images.clear();
-                        (doc, stamp)
+                        ((doc, revision), revision.stamp)
                     })
                     .map_err(|err| SaveFailure::failed(format!("Save failed: {err}")))
             },
             |this, cx, result| {
                 let result = result
-                    .and_then(|(doc, stamp)| {
-                        this.loaded_stamp = Some(stamp);
+                    .and_then(|((doc, revision), stamp)| {
+                        this.loaded = Some(revision);
+                        this.saved = saving;
                         this.shell.load.file_size = stamp.len;
                         this.doc = Some(Arc::new(doc));
                         if this.is_dirty(cx) {
@@ -2138,12 +3247,13 @@ impl DocxView {
             rows.push((
                 "Editing".into(),
                 match (self.format, doc.mode) {
+                    (DocFormat::Rtf, _) => "Read-only".into(),
                     (DocFormat::Odt, EditMode::CopyOnly) => "Save refused".into(),
                     _ => doc.mode.label().into(),
                 },
             ));
-            // Review-derived rows are DOCX-only (#402): ODT has no review
-            // comments, revisions, embedded-media inventory or outline panel.
+            // Review-derived rows are DOCX-only (#402): the other formats have
+            // no comment, revision or embedded-media inventory.
             if self.format == DocFormat::Docx {
                 rows.push(("Comments".into(), doc.review.comments.len().to_string()));
                 rows.push((
@@ -2151,13 +3261,24 @@ impl DocxView {
                     doc.review.revisions.len().to_string(),
                 ));
                 rows.push(("Embedded media".into(), doc.review.assets.len().to_string()));
-                rows.push(("Headings".into(), doc.review.outline.len().to_string()));
-                for heading in doc.review.outline.iter().take(12) {
-                    rows.push(("Outline".into(), heading.clone()));
-                }
-                if doc.review.outline.len() > 12 {
-                    rows.push(("Outline".into(), "See Word Outline for all headings".into()));
-                }
+            }
+            let outline = doc.outline_lines();
+            if self.format == DocFormat::Docx || !outline.is_empty() {
+                rows.push(("Headings".into(), outline.len().to_string()));
+            }
+            for heading in outline.iter().take(12) {
+                rows.push(("Outline".into(), heading.clone()));
+            }
+            if outline.len() > 12 {
+                rows.push((
+                    "Outline".into(),
+                    "See Document Outline for all headings".into(),
+                ));
+            }
+            if self.format == DocFormat::Docx
+                && let Some(refusal) = &doc.save_refusal
+            {
+                rows.push(("Save in place".into(), refusal.clone()));
             }
             if !doc.notice().is_empty() {
                 rows.push(("Preview limits".into(), doc.notice()));
@@ -2188,14 +3309,21 @@ impl DocxView {
             return;
         }
         self.shell.watch.bump();
+        // A reload keeps the reader's place.
+        self.restore = Some(self.position());
         if self.edit_loaded {
             // A new editor also drops the stale undo history.
             (self.editor, self._editor_sub) = Self::make_editor(window, cx);
         }
         self.edit_loaded = false;
+        self.basis = None;
+        self.draft = DocumentDraft::default();
+        self.saved = SharedDocument::default();
+        self.find.open = false;
+        self.find.matches.clear();
         self.editing = false;
         self.panel = None;
-        self.loaded_stamp = None;
+        self.loaded = None;
         self.save_status = None;
         self.shell.load.file_size = 0;
         let generation = self.shell.watch.generation();
@@ -2209,13 +3337,13 @@ impl DocxView {
 
         let path = self.path.clone();
         let work = cx.background_executor().spawn(async move {
-            load_doc(&path).map(|(mut doc, stamp)| {
+            load_doc(&path).map(|(mut doc, revision)| {
                 let images = doc
                     .images
                     .drain(..)
                     .map(crate::viewer::rgba_to_render_image)
                     .collect();
-                (doc, images, stamp)
+                (doc, images, revision)
             })
         });
 
@@ -2232,10 +3360,10 @@ impl DocxView {
                 }
                 // The stamp arrives from the background probe; the reading
                 // view never stats on the main thread.
-                if let Ok((_, _, stamp)) = &outcome {
-                    this.shell.watch.observe(*stamp);
-                    this.loaded_stamp = Some(*stamp);
-                    this.shell.load.file_size = stamp.len;
+                if let Ok((_, _, revision)) = &outcome {
+                    this.shell.watch.observe(revision.stamp);
+                    this.loaded = Some(*revision);
+                    this.shell.load.file_size = revision.stamp.len;
                 }
                 match outcome {
                     Ok((doc, images, _)) => {
@@ -2255,7 +3383,7 @@ impl DocxView {
     }
 
     fn export(&mut self, format: DocExport, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(doc), Some(stamp)) = (self.doc.clone(), self.loaded_stamp) else {
+        let (Some(doc), Some(revision)) = (self.doc.clone(), self.loaded) else {
             self.status("Wait for the Word document to load before exporting.", cx);
             return;
         };
@@ -2293,7 +3421,7 @@ impl DocxView {
                     cx.background_executor()
                         .spawn(async move {
                             docx_edit::export_new(&path, extension, |file| {
-                                format.write(file, &doc, draft.as_deref(), &source, stamp)
+                                format.write(file, &doc, draft.as_deref(), &source, revision)
                             })
                             .map(|_| {
                                 format!(
@@ -2321,7 +3449,7 @@ impl DocxView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let (title, lines) = match panel {
-            DocPanel::Outline => ("Outline", doc.review.outline.clone()),
+            DocPanel::Outline => ("Outline", doc.outline_lines()),
             DocPanel::Comments => ("Comments", doc.review.comments.clone()),
             DocPanel::Revisions => ("Tracked changes", doc.review.revisions.clone()),
             DocPanel::Assets => (
@@ -2372,14 +3500,24 @@ impl DocxView {
         if lines.is_empty() {
             column = column.child("No entries");
         }
-        for line in lines {
-            column = column.child(
-                div()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(line),
-            );
+        for (index, line) in lines.into_iter().enumerate() {
+            let hover = cx.theme().muted;
+            let row = div()
+                .id(("docx-review-row", index))
+                .py_2()
+                .border_b_1()
+                .border_color(cx.theme().border);
+            column = column.child(match panel {
+                DocPanel::Outline => {
+                    let depth = line.len() - line.trim_start().len();
+                    row.pl(px(depth as f32 * 8.))
+                        .cursor_pointer()
+                        .hover(move |row| row.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_heading(index, cx)))
+                        .child(line.trim_start().to_owned())
+                }
+                _ => row.child(line),
+            });
         }
         div()
             .size_full()
@@ -2398,6 +3536,8 @@ impl DocxView {
             .into_any_element()
     }
 
+    /// One paragraph's text. GPUI shapes a text element at a single size, so
+    /// paragraphs mixing sizes lay out word by word on a shared baseline.
     fn run_text(
         &self,
         para: &Paragraph,
@@ -2407,12 +3547,73 @@ impl DocxView {
         color: Hsla,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let id = id.into();
+        let bold = para.heading.is_some();
+        let mut sizes = para.runs.iter().map(|run| run_size(run, size));
+        let first = sizes.next().unwrap_or(size);
+        let align = para.runs.iter().find_map(|run| run.align);
+        if sizes.all(|size| size == first) {
+            let text = self.styled_runs(&para.runs, id, first, line_height, bold, color, cx);
+            return div()
+                .w_full()
+                .min_w_0()
+                .map(|line| match align {
+                    Some(Align::Center) => line.text_center(),
+                    Some(Align::Right) => line.text_right(),
+                    // GPUI cannot justify; justified text reads left-aligned.
+                    _ => line,
+                })
+                .child(text)
+                .into_any_element();
+        }
+        let mut line = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .map(|line| match align {
+                Some(Align::Center) => line.justify_center(),
+                Some(Align::Right) => line.justify_end(),
+                _ => line,
+            });
+        for (index, word) in split_words(&para.runs).into_iter().enumerate() {
+            let Some(word) = word else {
+                line = line.child(div().w_full().h_0());
+                continue;
+            };
+            let size = run_size(&word, size);
+            line = line.child(self.styled_runs(
+                &[word],
+                gpui::ElementId::NamedChild(Box::new(id.clone()), index.to_string().into()),
+                size,
+                line_height,
+                bold,
+                color,
+                cx,
+            ));
+        }
+        line.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn styled_runs(
+        &self,
+        runs: &[Run],
+        id: gpui::ElementId,
+        size: f32,
+        line_height: f32,
+        bold: bool,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let accent = cx.theme().accent;
+        let background = cx.theme().background;
         let mut text = String::new();
         let mut highlights = Vec::new();
         let mut links: Vec<String> = Vec::new();
         let mut ranges = Vec::new();
-        for run in &para.runs {
+        for run in runs {
             let start = text.len();
             text.push_str(&run.text);
             let end = text.len();
@@ -2420,8 +3621,13 @@ impl DocxView {
                 continue;
             }
             let mut style = gpui::HighlightStyle::default();
+            let color = run
+                .color
+                .and_then(|authored| readable_color(authored, background))
+                .unwrap_or(color);
+            style.color = Some(color);
             // Headings render bold regardless of the run's own properties.
-            if run.bold || para.heading.is_some() {
+            if run.bold || bold {
                 style.font_weight = Some(FontWeight::BOLD);
             }
             if run.italic {
@@ -2443,6 +3649,12 @@ impl DocxView {
                     wavy: false,
                 });
             }
+            if run.strikethrough {
+                style.strikethrough = Some(gpui::StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(color),
+                });
+            }
             highlights.push((start..end, style));
         }
 
@@ -2453,16 +3665,23 @@ impl DocxView {
             ..Default::default()
         };
         let styled = gpui::StyledText::new(text).with_default_highlights(&text_style, highlights);
+        // The element shapes with the inherited size, so set it here too.
+        let sized = div()
+            .text_size(text_style.font_size)
+            .line_height(text_style.line_height);
         if ranges.is_empty() {
-            styled.into_any_element()
+            sized.child(styled).into_any_element()
         } else {
             let open_url = self.open_url.clone();
-            gpui::InteractiveText::new(id.into(), styled)
-                .on_click(ranges, move |index, window, cx| {
-                    if let Some(url) = links.get(index) {
-                        open_url(url, window, cx);
-                    }
-                })
+            sized
+                .child(gpui::InteractiveText::new(id, styled).on_click(
+                    ranges,
+                    move |index, window, cx| {
+                        if let Some(url) = links.get(index) {
+                            open_url(url, window, cx);
+                        }
+                    },
+                ))
                 .into_any_element()
         }
     }
@@ -2642,11 +3861,15 @@ impl TabCapabilities for gpui::Entity<DocxView> {
     ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
         use omni_core::tab_toolbar::ToolbarViewKind;
         let view = self.read(cx);
+        if !view.format.is_editable() {
+            return None;
+        }
         Some((ToolbarViewKind::Word, view.is_editing(), view.is_dirty(cx)))
     }
 
     fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
-        Some(gpui::Focusable::focus_handle(self, cx))
+        let view = self.read(cx);
+        Some(view.edit_focus(cx).unwrap_or(view.shell.focus.clone()))
     }
 
     fn element(&self) -> gpui::AnyElement {
@@ -2695,15 +3918,29 @@ impl Focusable for DocxView {
 }
 
 impl Render for DocxView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: gpui::AnyElement =
             if let (Some(panel), Some(doc)) = (self.panel, self.doc.as_ref()) {
                 self.review_view(panel, doc, cx)
             } else if self.editing {
-                gpui_component::input::Input::new(&self.editor)
-                    .h_full()
-                    .appearance(false)
-                    .bordered(false)
+                let editor = div()
+                    .flex_1()
+                    .min_h_0()
+                    .key_context(crate::command_registry::KEY_CTX_DOC_EDIT)
+                    .child(
+                        gpui_component::input::Input::new(&self.editor)
+                            .h_full()
+                            .appearance(false)
+                            .bordered(false),
+                    );
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .when(self.find.open, |frame| {
+                        frame.child(self.find_bar(window, cx))
+                    })
+                    .child(editor)
                     .into_any_element()
             } else if let Some(reason) = self.shell.load.error.clone() {
                 crate::viewer_shell::render_error_card(
@@ -2724,84 +3961,116 @@ impl Render for DocxView {
             } else {
                 let doc = self.doc.clone().expect("probed without a parsed document");
                 let empty = doc.blocks.is_empty();
-                let mut column = div()
-                    .w_full()
-                    .max_w(px(CONTENT_MAX_WIDTH))
-                    .flex()
-                    .flex_col();
+                // Blocks are direct children of the scroll container, so the
+                // scroll handle can find and reach each one.
+                let mut children = Vec::with_capacity(doc.blocks.len() + 2);
                 let mut image_index = 0usize;
                 for (index, block) in doc.blocks.iter().enumerate() {
-                    match block {
-                        Block::Paragraph(para) => {
-                            column = column.child(self.paragraph_element(para, index, cx));
-                        }
-                        Block::Table { rows } => {
-                            column = column.child(self.table_element(rows, index, cx));
-                        }
-                        Block::Image { image, .. } => {
-                            let Some(render) = self.images.get(*image) else {
-                                continue;
-                            };
-                            column = column.child(
-                                div().w_full().flex().justify_center().py(px(6.)).child(
-                                    img(render.clone())
-                                        .id(("docx-image", image_index))
-                                        .object_fit(ObjectFit::Contain)
-                                        .max_w_full()
-                                        .max_h(px(IMAGE_MAX_HEIGHT)),
-                                ),
-                            );
-                            image_index += 1;
-                        }
-                    }
+                    children.push(match block {
+                        Block::Paragraph(para) => self.paragraph_element(para, index, cx),
+                        Block::Table { rows, .. } => self.table_element(rows, index, cx),
+                        Block::Image { image } => match self.images.get(*image) {
+                            Some(render) => {
+                                image_index += 1;
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .justify_center()
+                                    .py(px(6.))
+                                    .child(
+                                        img(render.clone())
+                                            .id(("docx-image", image_index))
+                                            .object_fit(ObjectFit::Contain)
+                                            .max_w_full()
+                                            .max_h(px(IMAGE_MAX_HEIGHT)),
+                                    )
+                                    .into_any_element()
+                            }
+                            None => div()
+                                .w_full()
+                                .py(px(6.))
+                                .text_center()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Image not shown")
+                                .into_any_element(),
+                        },
+                    });
                 }
                 if doc.truncated {
-                    column = column.child(
+                    children.push(
                         div()
                             .mt(px(10.))
                             .text_size(px(12.))
                             .text_color(cx.theme().muted_foreground)
-                            .child("Document truncated for preview"),
+                            .child("Document truncated for preview")
+                            .into_any_element(),
                     );
                 }
                 if empty {
-                    column = column.child(
+                    children.push(
                         div()
                             .w_full()
                             .py(px(32.))
                             .flex()
                             .justify_center()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Empty document"),
+                            .child("Empty document")
+                            .into_any_element(),
                     );
                 }
 
-                // Definite widths down the chain: the scroll container stretches
-                // its column child, which centers the reading column capped at
-                // CONTENT_MAX_WIDTH; percentage widths against a flex-row parent
-                // resolve indefinite and collapse text to one character per line.
+                // Definite widths down the chain: each row stretches to the
+                // scroll container and centers a reading column capped at
+                // CONTENT_MAX_WIDTH; percentage widths against a flex-row
+                // parent resolve indefinite and collapse text to one
+                // character per line.
+                let rows = children.into_iter().map(|child| {
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .px(px(16.))
+                        .child(div().w_full().max_w(px(CONTENT_MAX_WIDTH)).child(child))
+                });
+                let view = cx.entity();
                 div()
-                    .id(("docx-scroll", self.shell.watch.generation()))
                     .size_full()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
+                    .relative()
                     .child(
                         div()
-                            .w_full()
+                            .id(("docx-scroll", self.shell.watch.generation()))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
                             .flex()
                             .flex_col()
-                            .items_center()
-                            .px(px(16.))
                             .py(px(24.))
-                            .child(column),
+                            .children(rows),
                     )
+                    .when(self.restore.is_some(), |frame| {
+                        // Lays out after the blocks, once their bounds exist.
+                        frame.child(
+                            gpui::canvas(
+                                move |_, _, cx| view.update(cx, |this, cx| this.apply_restore(cx)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_0(),
+                        )
+                    })
                     .into_any_element()
             };
 
         let mut messages = Vec::new();
         if let Some(message) = &self.save_status {
             messages.push(message.clone());
+        }
+        if self.editing
+            && let Some(refusal) = self.draft.refusal()
+        {
+            messages.push(format!("This edit cannot be saved: {refusal}"));
         }
         if let Some(doc) = &self.doc {
             if self.editing {
@@ -2811,6 +4080,11 @@ impl Render for DocxView {
                     (DocFormat::Odt, EditMode::CopyOnly) => messages
                         .push("Save refused — this document has features that would drop.".into()),
                     _ => messages.push(doc.mode.label().to_string()),
+                }
+                if self.format == DocFormat::Docx
+                    && let Some(refusal) = &doc.save_refusal
+                {
+                    messages.push(format!("{refusal} {}", docx_edit::COPY_GUIDANCE));
                 }
             } else if self.is_dirty(cx) && self.panel != Some(DocPanel::Compare) {
                 messages.push("Showing the loaded version. Unsaved edits remain in Edit.".into());
@@ -2849,7 +4123,7 @@ impl Render for DocxView {
             "Edit Document".to_owned()
         };
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            doc_menu_row_applies(self.format, c)
+            doc_menu_row_applies(self.format, c) && self.row_is_live(c)
         })
         .label_for(toggle_edit, edit_label)
         .separator_before(crate::commands::Command::Viewer(
@@ -2978,7 +4252,7 @@ mod tests {
   <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Report</w:t></w:r></w:p>
   <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="4"/></w:numPr></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>bold item</w:t></w:r></w:p>
   <w:tbl><w:tr><w:tc><w:p><w:r><w:t>one</w:t></w:r></w:p><w:p><w:r><w:t>two</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>three</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
-  <w:p><w:r><w:t>underlined </w:t></w:r><w:r><w:rPr><w:u/></w:rPr><w:t>link</w:t></w:r></w:p>
+  <w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t>underlined </w:t></w:r><w:r><w:rPr><w:strike/><w:color w:val="1F4E79"/><w:sz w:val="29"/><w:u/></w:rPr><w:t>link</w:t></w:r></w:p>
 </w:body></w:document>"#;
         build_docx(
             &path,
@@ -2998,6 +4272,7 @@ mod tests {
         assert_eq!(
             model.blocks[0],
             dtext::Block::Heading {
+                source: Default::default(),
                 level: 0,
                 runs: vec![dtext::Run::plain("Report")]
             }
@@ -3017,7 +4292,7 @@ mod tests {
             dtext::Run::Span { text, style }
                 if text == "bold item" && style.bold && style.link.is_none()
         ));
-        let dtext::Block::Table { rows } = &model.blocks[2] else {
+        let dtext::Block::Table { rows, .. } = &model.blocks[2] else {
             panic!("expected a table");
         };
         assert_eq!(rows.len(), 1);
@@ -3031,8 +4306,19 @@ mod tests {
         assert!(matches!(
             &last.runs[1],
             dtext::Run::Span { text, style }
-                if text == "link" && style.underline && style.link.is_none()
+                if text == "link"
+                    && style.underline
+                    && style.strikethrough
+                    && style.link.is_none()
+                    && style.size == Some(1450)
+                    && style.color == Some([0x1f, 0x4e, 0x79])
+                    && style.align == Some(Align::Justify)
         ));
+        // Mapping back into the viewer's own runs loses nothing.
+        let Block::Paragraph(viewer) = &doc.blocks[3] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(local_runs(&last.runs), viewer.runs);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3202,7 +4488,7 @@ mod tests {
 
         // Table with colspan header and a two-cell row. The image block sits
         // between the hyperlink paragraph and the (empty) image paragraph.
-        let Block::Table { rows } = &doc.blocks[11] else {
+        let Block::Table { rows, .. } = &doc.blocks[11] else {
             panic!("expected table block");
         };
         assert_eq!(rows.len(), 2);
@@ -3447,9 +4733,15 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         let (doc, stamp) = load_docx(&path).unwrap();
         assert_eq!(doc.mode, EditMode::CopyOnly);
-        assert!(docx_edit::save_docx_atomic(&path, stamp, &doc.text, "replace").is_err());
+        assert!(docx_edit::save_docx_atomic(&path, stamp, &doc, &doc.model).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert_eq!(doc.review.outline.len(), 2);
+        assert!(
+            doc.save_refusal
+                .as_deref()
+                .unwrap()
+                .contains("tracked changes")
+        );
+        assert_eq!(doc.outline_lines(), ["Annual Report", "    Custom styled"]);
         assert_eq!(doc.review.revisions.len(), 2);
         assert!(doc.review.revisions[1].contains("would delete"));
         assert!(doc.text.contains("inserted keeps tail"));
@@ -3530,7 +4822,7 @@ mod tests {
         let (doc, stamp) = load_docx(&path).unwrap();
         assert_eq!(doc.mode, EditMode::CopyOnly);
         let bytes = fs::read(&path).unwrap();
-        assert!(docx_edit::save_docx_atomic(&path, stamp, &doc.text, "replacement").is_err());
+        assert!(docx_edit::save_docx_atomic(&path, stamp, &doc, &doc.model).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3548,6 +4840,7 @@ mod tests {
             let entity = cx.new(|cx| {
                 DocxView::new(
                     path.clone(),
+                    Default::default(),
                     Default::default(),
                     Arc::new(|_, _, _| {}),
                     Arc::new(|_, _, _| {}),
@@ -3628,7 +4921,7 @@ mod tests {
         );
         let external = fs::read(&path).unwrap();
         update(cx, |v, w, cx| {
-            v.shell.watch.observe(Stamp::read(&v.path));
+            v.shell.watch.observe(Revision::read(&v.path).stamp);
             // The same change-detected step `poll_loop` runs for the
             // document viewer.
             if v.is_dirty(cx) {
@@ -3682,6 +4975,41 @@ mod tests {
         println!("corrupt fixture written to /tmp/omni-doc-corrupt.docx");
     }
 
+    #[test]
+    fn mixed_sizes_lay_out_by_word_and_colors_stay_readable() {
+        let run = |text: &str, size: Option<u32>| Run {
+            text: text.into(),
+            size,
+            ..local_runs(&[document_text::Run::plain("")])[0].clone()
+        };
+        let words = split_words(&[run("two  words\nnext", None), run(" big", Some(2200))]);
+        let texts: Vec<_> = words
+            .iter()
+            .map(|word| word.as_ref().map(|run| run.text.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                Some("two  "),
+                Some("words"),
+                None,
+                Some("next"),
+                Some(" "),
+                Some("big")
+            ]
+        );
+        assert_eq!(run_size(&run("", None), 18.), 18.);
+        assert_eq!(run_size(&run("", Some(1100)), 18.), BODY_SIZE);
+        assert_eq!(run_size(&run("", Some(2200)), 13.), BODY_SIZE * 2.);
+        let (white, black) = (gpui::white(), gpui::black());
+        assert!(readable_color([0; 3], white).is_some());
+        assert!(
+            readable_color([0; 3], black).is_none(),
+            "falls back to the theme"
+        );
+        assert!(readable_color([255, 0, 0], black).is_some());
+    }
+
     // -- #402: ODT opens through the same document viewer --------------------
 
     #[test]
@@ -3694,6 +5022,7 @@ mod tests {
             cmd(DocCommand::ToggleEdit),
             cmd(DocCommand::SaveEdits),
             cmd(DocCommand::ZoomIn),
+            cmd(DocCommand::Review(DocPanel::Outline)),
         ] {
             assert!(doc_menu_row_applies(DocFormat::Odt, &command));
             assert!(doc_menu_row_applies(DocFormat::Docx, &command));
@@ -3701,7 +5030,7 @@ mod tests {
         // DOCX-only rows never appear on ODT tabs, and non-doc commands
         // stay out of the doc context menu entirely.
         for command in [
-            cmd(DocCommand::Review(DocPanel::Outline)),
+            cmd(DocCommand::Review(DocPanel::Comments)),
             cmd(DocCommand::Export(DocExport::Text)),
         ] {
             assert!(!doc_menu_row_applies(DocFormat::Odt, &command));
@@ -3766,7 +5095,7 @@ mod tests {
             ODT_STYLES,
         );
         let (doc, stamp) = load_doc(&path).expect("odt loads");
-        assert!(stamp.exists);
+        assert!(stamp.stamp.exists);
         // The reading view flattens to exactly the shared model's text.
         assert_eq!(document_text::plain_text(&doc.model), doc.text);
         assert_eq!(
@@ -3780,6 +5109,11 @@ mod tests {
         );
         assert!(matches!(&doc.blocks[1], Block::Paragraph(p) if p.runs.len() == 3));
         let plain_run = |text: &str| Run {
+            align: Default::default(),
+            color: Default::default(),
+            size: Default::default(),
+            source: Default::default(),
+            strikethrough: Default::default(),
             text: text.into(),
             bold: false,
             italic: false,
@@ -3796,7 +5130,7 @@ mod tests {
             _ => panic!("expected ordered list paragraphs"),
         }
         match &doc.blocks[4] {
-            Block::Table { rows } => {
+            Block::Table { rows, .. } => {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].len(), 2);
                 assert_eq!(rows[0][0].colspan, 1);
@@ -3837,6 +5171,59 @@ mod tests {
         fs::write(&path, b"plain text, not a package").unwrap();
         let err = load_doc(&path).err().expect("broken odt refuses");
         assert!(!err.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_odt_shows_package_images_and_names_the_ones_it_cannot() {
+        let dir = std::env::temp_dir().join(format!("omni-doc-odt-img-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pictures.odt");
+        let frame = |name: &str| {
+            format!(
+                r#"<draw:frame><draw:image xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="{name}"/></draw:frame>"#
+            )
+        };
+        build_odt(
+            &path,
+            &format!(
+                "<text:p>{}text</text:p><text:p>{}{}</text:p>",
+                frame("Pictures/dot.png"),
+                frame("Pictures/dot.png"),
+                frame("Pictures/missing.png")
+            ),
+            "",
+        );
+        let package = fs::read(&path).unwrap();
+        let mut zip = zip::ZipWriter::new_append(std::io::Cursor::new(package)).unwrap();
+        zip.start_file("Pictures/dot.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&png_bytes()).unwrap();
+        fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+
+        let (doc, revision) = load_doc(&path).unwrap();
+        assert_eq!(doc.mode, EditMode::Styled, "frames no longer refuse");
+        assert_eq!((doc.images.len(), doc.images_shown), (1, 2));
+        let shown: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Image { image } => Some(*image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, [0, 0, usize::MAX]);
+        assert!(doc.notice().contains("Unavailable images"));
+
+        // Saved with a text edit, the package keeps its picture and frames.
+        let mut draft = doc.model.clone();
+        document_text::replace_range(&mut draft, 0..4, "words").unwrap();
+        let (saved, _) =
+            crate::odt_edit::save_odt_atomic(&path, revision, &doc.raw, &draft).unwrap();
+        assert_eq!(doc_document_from_odt(saved, &doc.pictures).images_shown, 2);
+        let (reopened, _) = load_doc(&path).unwrap();
+        assert_eq!((reopened.images.len(), reopened.images_shown), (1, 2));
+        assert_eq!(reopened.text, "words\n\n");
         fs::remove_dir_all(dir).unwrap();
     }
 }

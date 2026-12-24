@@ -449,13 +449,14 @@ impl TabView {
     pub(super) fn doc(
         path: PathBuf,
         zoom: ZoomState,
+        position: omni_core::viewer::DocPosition,
         tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
         let open_url = browser_opener(cx.weak_entity());
         let on_command = command_callback(cx.weak_entity(), tab);
-        let view = cx.new(|cx| DocxView::new(path, zoom, open_url, on_command, w, cx));
+        let view = cx.new(|cx| DocxView::new(path, zoom, position, open_url, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Doc(view)
     }
@@ -531,7 +532,7 @@ impl TabView {
             MediaState::Audio { position_ms, speed } => {
                 Self::audio(path, position_ms, speed, tab, w, cx)
             }
-            MediaState::Doc { zoom } => Self::doc(path, zoom, tab, w, cx),
+            MediaState::Doc { zoom, position } => Self::doc(path, zoom, position, tab, w, cx),
             MediaState::Markdown {} => Self::markdown(path, tab, w, cx),
             // HTML documents materialize as editors in `ensure_visible`; this
             // only covers a restored record whose path no longer reads as HTML.
@@ -784,6 +785,36 @@ impl TabView {
             ToolbarAction::HtmlToggleOutline => Command::ToggleHtmlOutline,
             ToolbarAction::WordToggleEdit => {
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))
+            }
+            ToolbarAction::WordBold => Command::Viewer(ViewerCommand::Doc(DocCommand::Bold)),
+            ToolbarAction::WordItalic => Command::Viewer(ViewerCommand::Doc(DocCommand::Italic)),
+            ToolbarAction::WordUnderline => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::Underline))
+            }
+            ToolbarAction::WordStrikethrough => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::Strikethrough))
+            }
+            ToolbarAction::WordCycleHeading => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::CycleHeading))
+            }
+            ToolbarAction::WordToggleList => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleList))
+            }
+            ToolbarAction::WordFind => Command::Viewer(ViewerCommand::Doc(DocCommand::OpenFind)),
+            ToolbarAction::WordAddParagraph => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::AddParagraph))
+            }
+            ToolbarAction::WordRemoveParagraph => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::RemoveParagraph))
+            }
+            ToolbarAction::WordNextCell => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::NextCell))
+            }
+            ToolbarAction::WordPreviousCell => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::PreviousCell))
+            }
+            ToolbarAction::WordClearCell => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::ClearCell))
             }
             ToolbarAction::SpreadsheetToggleEdit => {
                 Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit))

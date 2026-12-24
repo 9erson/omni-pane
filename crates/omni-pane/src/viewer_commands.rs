@@ -313,8 +313,87 @@ pub(crate) enum DocCommand {
     ToggleEdit,
     Review(crate::docx::DocPanel),
     Export(crate::docx::DocExport),
-    /// Save edit-buffer changes back to the .docx file atomically.
+    /// Save edit-buffer changes back to the document atomically.
     SaveEdits,
+    /// Undo or redo one step of the draft: typing, formatting and structure
+    /// share a history (#534).
+    Undo,
+    Redo,
+    /// Toggle inline formatting over the selection (#534).
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    /// Step the touched paragraphs through title, headings and body text.
+    CycleHeading,
+    /// Step the touched paragraphs through bulleted, numbered and no list.
+    ToggleList,
+    /// Open the find bar, seeded with the selection (#549).
+    OpenFind,
+    CloseFind,
+    FindNext,
+    FindPrevious,
+    ToggleMatchCase,
+    /// Replace the selected match and move on to the next.
+    ReplaceMatch,
+    /// Replace every match as one undo step.
+    ReplaceAll,
+    /// Add an empty paragraph after the current one (#552).
+    AddParagraph,
+    /// Remove the paragraphs the selection touches (#552).
+    RemoveParagraph,
+    /// Select the text of the next or previous table cell (#555).
+    NextCell,
+    PreviousCell,
+    /// Empty the current table cell.
+    ClearCell,
+}
+
+impl DocCommand {
+    /// Structural verbs, offered only when the document can be saved.
+    pub(crate) const fn is_structural(self) -> bool {
+        matches!(self, Self::AddParagraph | Self::RemoveParagraph)
+    }
+
+    /// Table cell verbs, offered only when the document can be saved and has
+    /// a table.
+    pub(crate) const fn is_cell(self) -> bool {
+        matches!(self, Self::NextCell | Self::PreviousCell | Self::ClearCell)
+    }
+
+    /// Verbs that act on the draft and only exist in Edit mode.
+    pub(crate) const fn needs_edit_mode(self) -> bool {
+        match self {
+            Self::Undo
+            | Self::Redo
+            | Self::Bold
+            | Self::Italic
+            | Self::Underline
+            | Self::Strikethrough
+            | Self::CycleHeading
+            | Self::ToggleList
+            | Self::OpenFind
+            | Self::CloseFind
+            | Self::FindNext
+            | Self::FindPrevious
+            | Self::ToggleMatchCase
+            | Self::ReplaceMatch
+            | Self::ReplaceAll
+            | Self::AddParagraph
+            | Self::RemoveParagraph
+            | Self::NextCell
+            | Self::PreviousCell
+            | Self::ClearCell => true,
+            Self::ZoomIn
+            | Self::ZoomOut
+            | Self::ZoomBy(_)
+            | Self::ZoomActual
+            | Self::ToggleEdit
+            | Self::Review(_)
+            | Self::Export(_)
+            | Self::SaveEdits => false,
+        }
+    }
 }
 
 /// Audio player verbs.
@@ -452,6 +531,7 @@ impl ViewerCommand {
             Self::Pdf(_) => keys::KEY_CTX_PDF,
             Self::Sheet(_) => keys::KEY_CTX_SHEET,
             Self::Audio(_) => keys::KEY_CTX_AUDIO,
+            Self::Doc(command) if command.needs_edit_mode() => keys::KEY_CTX_DOC_EDIT,
             Self::Doc(_) => keys::KEY_CTX_DOC,
             Self::Video(_) => keys::KEY_CTX_VIDEO,
             Self::Epub(_) => keys::KEY_CTX_EPUB,

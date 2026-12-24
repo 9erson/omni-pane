@@ -307,6 +307,17 @@ impl ZoomState {
     }
 }
 
+/// A reading position that survives reflow: the topmost visible block and
+/// how far into it the view starts. Viewers clamp it to the loaded content.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocPosition {
+    #[serde(default)]
+    pub block: u32,
+    /// Thousandths of the block's height above the view.
+    #[serde(default)]
+    pub within: u16,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum MediaState {
@@ -337,10 +348,13 @@ pub enum MediaState {
         #[serde(default = "default_audio_speed")]
         speed: f32,
     },
-    /// DOCX reading view.
+    /// Word and OpenDocument reading view.
     Doc {
         #[serde(default)]
         zoom: ZoomState,
+        /// Where reading stopped; records from before #540 start at the top.
+        #[serde(default)]
+        position: DocPosition,
     },
     /// Markdown reading preview; nothing to persist yet.
     Markdown {},
@@ -441,6 +455,7 @@ impl MediaState {
             },
             ViewerKind::Doc => Self::Doc {
                 zoom: ZoomState::default(),
+                position: DocPosition::default(),
             },
             ViewerKind::Markdown => Self::Markdown {},
             ViewerKind::Html => Self::Html {},
@@ -473,7 +488,7 @@ impl MediaState {
             Self::Image { zoom, .. }
             | Self::Pdf { zoom, .. }
             | Self::Sheet { zoom, .. }
-            | Self::Doc { zoom } => zoom.is_valid(),
+            | Self::Doc { zoom, .. } => zoom.is_valid(),
             Self::Audio { speed, .. } => {
                 speed.is_finite() && (MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED).contains(speed)
             }
@@ -1192,6 +1207,8 @@ pub fn doc_format_from_extension(path: &Path) -> Option<&'static str> {
         Some("DOCX")
     } else if ext.eq_ignore_ascii_case("odt") {
         Some("ODT")
+    } else if ext.eq_ignore_ascii_case("rtf") {
+        Some("RTF")
     } else {
         None
     }
@@ -1378,6 +1395,14 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
         }
         Some(ty) if is_audio_mime(ty.mime_type()) => Some(ViewerKind::Audio),
         Some(ty) if is_doc_mime(ty.mime_type()) => Some(ViewerKind::Doc),
+        // RTF routes by extension (#542); RTF text under another name keeps
+        // that name's route.
+        Some(ty)
+            if ty.mime_type() == "application/rtf"
+                && doc_format_from_extension(path) == Some("RTF") =>
+        {
+            Some(ViewerKind::Doc)
+        }
         Some(ty)
             if image_format_from_mime(ty.mime_type(), format_from_extension(path)).is_some() =>
         {
@@ -2956,6 +2981,16 @@ mod tests {
         assert_eq!(doc_format_from_extension(Path::new("a.odt")), Some("ODT"));
         assert_eq!(doc_format_from_extension(Path::new("a.ODT")), Some("ODT"));
         assert_eq!(doc_format_from_extension(Path::new("a.docx")), Some("DOCX"));
+        assert_eq!(doc_format_from_extension(Path::new("a.RTF")), Some("RTF"));
+        let rtf = Some(&br"{\rtf1 text}"[..]);
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("a.rtf"), rtf),
+            Some(ViewerKind::Doc)
+        );
+        assert_ne!(
+            detect_kind_from_bytes(Path::new("a.txt"), rtf),
+            Some(ViewerKind::Doc)
+        );
         assert_eq!(doc_format_from_extension(Path::new("a.doc")), None);
     }
 
@@ -3057,12 +3092,29 @@ mod tests {
         assert_eq!(
             default_doc,
             MediaState::Doc {
-                zoom: ZoomState::default()
+                zoom: ZoomState::default(),
+                position: DocPosition::default(),
             }
         );
 
         let minimal: MediaState = serde_json::from_str(r#"{"kind":"doc"}"#).unwrap();
         assert_eq!(minimal, default_doc);
+        // A record from before reading positions keeps its zoom.
+        let mut old = serde_json::to_value(&default_doc).unwrap();
+        old.as_object_mut().unwrap().remove("position");
+        assert_eq!(
+            serde_json::from_value::<MediaState>(old).unwrap(),
+            default_doc
+        );
+        let read = MediaState::Doc {
+            zoom: ZoomState::default(),
+            position: DocPosition {
+                block: 12,
+                within: 250,
+            },
+        };
+        let stored = serde_json::to_string(&read).unwrap();
+        assert_eq!(serde_json::from_str::<MediaState>(&stored).unwrap(), read);
 
         let roundtrip: MediaState =
             serde_json::from_str(&serde_json::to_string(&default_doc).unwrap()).unwrap();

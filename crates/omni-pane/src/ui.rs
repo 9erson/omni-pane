@@ -1669,6 +1669,11 @@ impl Workspace {
                 .view_mode(self.preview_only(tab) || !edit_mode, md_state.split)
                 .markdown_controls(md_state);
         }
+        if let Some(crate::tab_view::TabView::Doc(view)) = self.views.get(&tab)
+            && view.read(cx).saves_in_place()
+        {
+            toolbar = toolbar.document_structure(view.read(cx).has_tables());
+        }
         if kind == ToolbarViewKind::Html {
             let (has_outline, open) = self.html_outline_state(tab);
             toolbar = toolbar

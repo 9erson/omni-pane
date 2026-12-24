@@ -41,6 +41,19 @@ pub enum ToolbarAction {
     HtmlToggleOutline,
     /// Toggle Word document preview/edit.
     WordToggleEdit,
+    /// Document formatting verbs, Edit mode only.
+    WordBold,
+    WordItalic,
+    WordUnderline,
+    WordStrikethrough,
+    WordCycleHeading,
+    WordToggleList,
+    WordFind,
+    WordAddParagraph,
+    WordRemoveParagraph,
+    WordNextCell,
+    WordPreviousCell,
+    WordClearCell,
     /// Toggle spreadsheet view/edit.
     SpreadsheetToggleEdit,
     /// Toggle audio play/edit.
@@ -79,6 +92,8 @@ pub enum ToolbarIcon {
     Outline,
     /// Split heading-follow toggle glyph.
     Follow,
+    /// No glyph; the button shows its label alone.
+    None,
 }
 
 /// A left-aligned tool button (currently: conditional Save in edit mode).
@@ -172,6 +187,22 @@ impl TabToolbar {
                 },
                 enabled: true,
             });
+        }
+        self
+    }
+
+    /// Appends the structural document verbs to an Edit toolbar. Callers
+    /// pass only documents whose classifier admits a save.
+    pub fn document_structure(mut self, tables: bool) -> Self {
+        if self
+            .left
+            .iter()
+            .any(|b| b.action == ToolbarAction::WordBold)
+        {
+            self.left.extend(STRUCTURE_BUTTONS);
+            if tables {
+                self.left.extend(CELL_BUTTONS);
+            }
         }
         self
     }
@@ -306,7 +337,7 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
             active: false,
         });
     }
-    let left = if edit_mode {
+    let mut left = if edit_mode {
         vec![ToolbarButton {
             label: "Save",
             icon: ToolbarIcon::Save,
@@ -317,11 +348,74 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
     } else {
         Vec::new()
     };
+    if edit_mode && kind == ToolbarViewKind::Word {
+        left.extend(DOCUMENT_BUTTONS);
+    }
     TabToolbar {
         left,
         views: Some(views),
     }
 }
+
+const fn document_button(
+    label: &'static str,
+    action: ToolbarAction,
+    tooltip: &'static str,
+) -> ToolbarButton {
+    ToolbarButton {
+        label,
+        icon: ToolbarIcon::None,
+        action,
+        tooltip,
+        enabled: true,
+    }
+}
+
+/// The document formatting group, in the order the registry lists it.
+const DOCUMENT_BUTTONS: [ToolbarButton; 7] = [
+    document_button("Bold", ToolbarAction::WordBold, "Bold"),
+    document_button("Italic", ToolbarAction::WordItalic, "Italic"),
+    document_button("Underline", ToolbarAction::WordUnderline, "Underline"),
+    document_button(
+        "Strikethrough",
+        ToolbarAction::WordStrikethrough,
+        "Strikethrough",
+    ),
+    document_button(
+        "Heading",
+        ToolbarAction::WordCycleHeading,
+        "Cycle Heading Level",
+    ),
+    document_button("List", ToolbarAction::WordToggleList, "Toggle List"),
+    document_button(
+        "Find",
+        ToolbarAction::WordFind,
+        "Find and Replace in Document…",
+    ),
+];
+
+const STRUCTURE_BUTTONS: [ToolbarButton; 2] = [
+    document_button("Add ¶", ToolbarAction::WordAddParagraph, "Add Paragraph"),
+    document_button(
+        "Remove ¶",
+        ToolbarAction::WordRemoveParagraph,
+        "Remove Paragraph",
+    ),
+];
+
+const CELL_BUTTONS: [ToolbarButton; 3] = [
+    document_button("Next Cell", ToolbarAction::WordNextCell, "Next Table Cell"),
+    document_button(
+        "Previous Cell",
+        ToolbarAction::WordPreviousCell,
+        "Previous Table Cell",
+    ),
+    document_button(
+        "Clear Cell",
+        ToolbarAction::WordClearCell,
+        "Clear Table Cell",
+    ),
+];
 
 /// The Run toolbar for a Python editor tab (issue #340): one always-enabled
 /// left-aligned Run item, no Views group.

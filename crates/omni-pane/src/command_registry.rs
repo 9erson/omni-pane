@@ -23,6 +23,14 @@ pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
 pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
 pub(crate) const KEY_CTX_AUDIO: &str = "AudioViewer";
 pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
+/// Wrapper of the document editor's text field (#534), so the document's
+/// other inputs keep their own keys. Bindings use the descendant form: it
+/// matches at the field's depth, where context-free globals also rank.
+pub(crate) const KEY_CTX_DOC_EDIT: &str = "DocEdit";
+pub(crate) const KEY_CTX_DOC_EDIT_INPUT: &str = "DocEdit > Input";
+/// The document's find bar (#549), isolated from the editor's bindings.
+pub(crate) const KEY_CTX_DOC_FIND: &str = "DocFind";
+pub(crate) const KEY_CTX_DOC_FIND_INPUT: &str = "DocFind > Input";
 /// #407: the video viewer surface; its palette rows carry no bindings.
 pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
 /// EPUB viewer surface (#383, #475).
@@ -106,6 +114,9 @@ pub(crate) enum CommandScope {
     /// carries the `.docx` extension, so review panels and Word exports stay
     /// off ODT tabs while shared doc rows remain.
     DocxDocument,
+    /// Edit and save verbs (#542): a doc tab in a format that can be
+    /// written. RTF is read-only and never offers them.
+    EditableDocument,
 }
 
 /// What the Files surfaces offer the applicability gate.
@@ -1016,21 +1027,117 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Edit / Preview Document",
         doc(DocCommand::ToggleEdit),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     spec(
         "Save Document",
         doc(DocCommand::SaveEdits),
+        CommandScope::EditableDocument,
+    ),
+    // #534: draft verbs, live in Edit mode only.
+    spec(
+        "Undo Document Edit",
+        doc(DocCommand::Undo),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Redo Document Edit",
+        doc(DocCommand::Redo),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Bold",
+        doc(DocCommand::Bold),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Italic",
+        doc(DocCommand::Italic),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Underline",
+        doc(DocCommand::Underline),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Strikethrough",
+        doc(DocCommand::Strikethrough),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Cycle Heading Level",
+        doc(DocCommand::CycleHeading),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Toggle List",
+        doc(DocCommand::ToggleList),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Add Paragraph",
+        doc(DocCommand::AddParagraph),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Remove Paragraph",
+        doc(DocCommand::RemoveParagraph),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Next Table Cell",
+        doc(DocCommand::NextCell),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Previous Table Cell",
+        doc(DocCommand::PreviousCell),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Clear Table Cell",
+        doc(DocCommand::ClearCell),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Find and Replace in Document…",
+        doc(DocCommand::OpenFind),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Find Next in Document",
+        doc(DocCommand::FindNext),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Find Previous in Document",
+        doc(DocCommand::FindPrevious),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Match Case in Document Find",
+        doc(DocCommand::ToggleMatchCase),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Replace Match in Document",
+        doc(DocCommand::ReplaceMatch),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Replace All in Document",
+        doc(DocCommand::ReplaceAll),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Document Outline",
+        doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
         CommandScope::Viewer(ViewerKind::Doc),
     ),
-    // #402: the review panels and Word exports are DOCX-only verbs; the
+    // #402: the other review panels and Word exports are DOCX-only verbs; the
     // `DocxDocument` scope keeps them off ODT tabs while the shared rows
     // above stay format-neutral.
-    spec(
-        "Word Outline",
-        doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
-        CommandScope::DocxDocument,
-    ),
     spec(
         "Word Comments",
         doc(DocCommand::Review(crate::docx::DocPanel::Comments)),
@@ -1546,6 +1653,18 @@ pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
     epub(EpubCommand::DecreaseFontSize),
     epub(EpubCommand::CycleFontFamily),
     epub(EpubCommand::CycleAppearance),
+    // #534: the document formatting verbs without a default key.
+    doc(DocCommand::Strikethrough),
+    doc(DocCommand::CycleHeading),
+    doc(DocCommand::ToggleList),
+    doc(DocCommand::ToggleMatchCase),
+    doc(DocCommand::ReplaceMatch),
+    doc(DocCommand::ReplaceAll),
+    doc(DocCommand::AddParagraph),
+    doc(DocCommand::RemoveParagraph),
+    doc(DocCommand::NextCell),
+    doc(DocCommand::PreviousCell),
+    doc(DocCommand::ClearCell),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
@@ -1963,6 +2082,41 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("cmd-+", doc(DocCommand::ZoomIn), KEY_CTX_DOC),
     ("cmd--", doc(DocCommand::ZoomOut), KEY_CTX_DOC),
     ("cmd-0", doc(DocCommand::ZoomActual), KEY_CTX_DOC),
+    // #534: the input form outranks the global ⌘B/⌘I; the wrapper form
+    // resolves the shortcut hints in menus and tooltips.
+    ("cmd-b", doc(DocCommand::Bold), KEY_CTX_DOC_EDIT),
+    ("cmd-b", doc(DocCommand::Bold), KEY_CTX_DOC_EDIT_INPUT),
+    ("cmd-i", doc(DocCommand::Italic), KEY_CTX_DOC_EDIT),
+    ("cmd-i", doc(DocCommand::Italic), KEY_CTX_DOC_EDIT_INPUT),
+    ("cmd-u", doc(DocCommand::Underline), KEY_CTX_DOC_EDIT),
+    ("cmd-u", doc(DocCommand::Underline), KEY_CTX_DOC_EDIT_INPUT),
+    ("cmd-f", doc(DocCommand::OpenFind), KEY_CTX_DOC_EDIT),
+    ("cmd-f", doc(DocCommand::OpenFind), KEY_CTX_DOC_EDIT_INPUT),
+    ("cmd-g", doc(DocCommand::FindNext), KEY_CTX_DOC_EDIT),
+    ("cmd-g", doc(DocCommand::FindNext), KEY_CTX_DOC_EDIT_INPUT),
+    ("cmd-g", doc(DocCommand::FindNext), KEY_CTX_DOC_FIND_INPUT),
+    (
+        "cmd-shift-g",
+        doc(DocCommand::FindPrevious),
+        KEY_CTX_DOC_EDIT,
+    ),
+    (
+        "cmd-shift-g",
+        doc(DocCommand::FindPrevious),
+        KEY_CTX_DOC_EDIT_INPUT,
+    ),
+    (
+        "cmd-shift-g",
+        doc(DocCommand::FindPrevious),
+        KEY_CTX_DOC_FIND_INPUT,
+    ),
+    ("enter", doc(DocCommand::FindNext), KEY_CTX_DOC_FIND_INPUT),
+    (
+        "shift-enter",
+        doc(DocCommand::FindPrevious),
+        KEY_CTX_DOC_FIND_INPUT,
+    ),
+    ("escape", doc(DocCommand::CloseFind), KEY_CTX_DOC_FIND_INPUT),
     // Audio viewer (5)
     (
         "space",
@@ -2071,6 +2225,7 @@ pub(crate) fn requires_loaded_view(command: &Command) -> bool {
                     | CommandScope::Markdown
                     | CommandScope::HtmlEditor
                     | CommandScope::Viewer(_)
+                    | CommandScope::EditableDocument
             )
     })
 }
@@ -2170,6 +2325,9 @@ pub(crate) fn scope_applies(
             })
         ),
         CommandScope::Viewer(kind) => viewer.is_some_and(|(owner, _)| owner == kind),
+        CommandScope::EditableDocument => viewer.is_some_and(|(kind, path)| {
+            kind == ViewerKind::Doc && crate::docx::DocFormat::from_path(path).is_editable()
+        }),
         // #402: a doc tab whose file is a `.docx`. Gate on the tab's own
         // extension — the format the viewer loaded — not on the active path.
         CommandScope::DocxDocument => viewer.is_some_and(|(kind, path)| {
@@ -2762,12 +2920,13 @@ mod tests {
             doc(DocCommand::ToggleEdit),
             doc(DocCommand::SaveEdits),
             doc(DocCommand::ZoomIn),
+            doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
         ] {
             assert!(applies(Some(&docx_tab), cmd), "{cmd:?} on docx");
             assert!(applies(Some(&odt_tab), cmd), "{cmd:?} on odt");
         }
         for cmd in [
-            doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
+            doc(DocCommand::Review(crate::docx::DocPanel::Comments)),
             doc(DocCommand::Export(crate::docx::DocExport::Text)),
         ] {
             assert!(applies(Some(&docx_tab), cmd), "{cmd:?} on docx");

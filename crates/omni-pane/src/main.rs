@@ -6,8 +6,11 @@ mod command_registry;
 mod commands;
 mod completions;
 mod copy_target;
+#[cfg(test)]
+mod doc_edit_test;
 mod docx;
 mod docx_edit;
+mod docx_patch;
 mod drag;
 #[cfg(test)]
 mod duplicate_tab_test;
