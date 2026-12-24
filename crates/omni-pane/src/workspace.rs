@@ -765,6 +765,7 @@ impl Workspace {
         self.teardown_pane_menu_popover_plain();
         self.overlay = None;
         self.palette_files_focus = None;
+        self.palette_prior_focus = None;
     }
 
     pub(super) fn overlay(&self) -> Option<&crate::Overlay> {

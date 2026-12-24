@@ -1201,7 +1201,7 @@ impl Workspace {
             }
             Command::CloseFindRoots => {
                 if matches!(self.overlay, Some(Overlay::FindRoots { .. })) {
-                    self.overlay = None;
+                    self.dismiss_overlay();
                     self.focus_current(w, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -1472,8 +1472,10 @@ impl Workspace {
                 // Preserve which Explorer surface (sidebar or directory tab)
                 // holds focus when the palette opens: palette execution moves
                 // focus to the palette input, and Copy Path must still
-                // resolve the Explorer-focused selection.
-                if matches!(cmd, Command::Palette | Command::FindFile) {
+                // resolve the Explorer-focused selection. Reopening over
+                // another overlay keeps the surface remembered first: focus
+                // sits in that overlay's own input by then.
+                if self.overlay.is_none() && matches!(cmd, Command::Palette | Command::FindFile) {
                     self.palette_files_focus = self.focused_files(w, cx);
                     self.palette_prior_focus = w.focused(cx);
                 }
@@ -1863,6 +1865,7 @@ impl Workspace {
         }
         if self.overlay.is_none() {
             self.palette_files_focus = None;
+            self.palette_prior_focus = None;
             // An inline create/rename input opened by the command keeps
             // keyboard focus.
             if !matches!(cmd, Command::Quit) && !self.inline_edit_focused(w, cx) {
@@ -1942,8 +1945,7 @@ impl Workspace {
                             .id("dismiss-overlay")
                             .child("Close")
                             .on_click(cx.listener(|this, _, w, cx| {
-                                this.overlay = None;
-                                this.palette_files_focus = None;
+                                this.dismiss_overlay();
                                 this.focus_current(w, cx);
                             })),
                     ),

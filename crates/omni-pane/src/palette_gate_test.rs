@@ -568,3 +568,76 @@ fn palette_toggle_word_wrap_writes_the_preference_first(cx: &mut TestAppContext)
     assert_eq!(wrap(cx), !before);
     crate::clear_test_settings_file();
 }
+
+/// Select `a` in the visible sidebar and `b` in the directory tab, with
+/// keyboard focus on the directory tab.
+fn select_both_surfaces(f: &Fixture, cx: &mut TestAppContext) -> Entity<files::Files> {
+    let dir = focus_directory(f, cx);
+    let sidebar = f
+        .window
+        .update(cx, |_, _, cx| {
+            f.workspace.update(cx, |ws, _| {
+                ws.state.set_explorer(true);
+                ws.sidebar().clone()
+            })
+        })
+        .unwrap();
+    select(f, &sidebar, std::slice::from_ref(&f.a), cx);
+    select(f, &dir, std::slice::from_ref(&f.b), cx);
+    dir
+}
+
+fn run(f: &Fixture, command: Command, cx: &mut TestAppContext) {
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, cx| ws.run(command, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn focus_sidebar(f: &Fixture, cx: &mut TestAppContext) {
+    f.window
+        .update(cx, |_, window, cx| {
+            let handle = f.workspace.read(cx).explorer_focus(cx);
+            window.focus(&handle);
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// The surface remembered for the palette must not outlive the overlay: a
+/// later sidebar command would otherwise act on the directory tab.
+#[gpui::test]
+fn closing_find_across_roots_forgets_the_palette_surface(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    select_both_surfaces(&f, cx);
+    run_from_palette(&f, Command::FindAcrossRoots, cx);
+    run(&f, Command::CloseFindRoots, cx);
+
+    focus_sidebar(&f, cx);
+    run(&f, Command::Duplicate, cx);
+    assert!(f.root.join("a copy.txt").exists(), "sidebar selection");
+    assert!(!f.root.join("b copy.txt").exists(), "directory untouched");
+}
+
+/// Pressing ⌘K again keeps the surface focused before the first press.
+#[gpui::test]
+fn reopening_the_palette_keeps_the_focused_surface(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    select_both_surfaces(&f, cx);
+    run(&f, Command::Palette, cx);
+    run_from_palette(&f, Command::Duplicate, cx);
+    assert!(f.root.join("b copy.txt").exists(), "directory selection");
+    assert!(!f.root.join("a copy.txt").exists(), "sidebar untouched");
+}
+
+#[gpui::test]
+fn palette_opened_from_the_sidebar_acts_on_the_sidebar(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    select_both_surfaces(&f, cx);
+    focus_sidebar(&f, cx);
+    run_from_palette(&f, Command::Duplicate, cx);
+    assert!(f.root.join("a copy.txt").exists(), "sidebar selection");
+    assert!(!f.root.join("b copy.txt").exists(), "directory untouched");
+}
