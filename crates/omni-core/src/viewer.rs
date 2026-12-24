@@ -37,6 +37,7 @@ pub enum ViewerKind {
     Html,
     Json,
     Video,
+    Model3d,
     Epub,
 }
 
@@ -374,6 +375,14 @@ pub enum MediaState {
     /// book's own sidecar (`omni_core::epub_prefs`), keyed by canonical
     /// path, so a restored tab re-derives exactly where reading stopped.
     Epub {},
+    Model3d {
+        #[serde(default)]
+        camera: crate::model3d::CameraPreset,
+        #[serde(default)]
+        renderer: crate::model3d::Renderer,
+        #[serde(default)]
+        double_sided: bool,
+    },
 }
 
 impl Default for MediaState {
@@ -461,6 +470,11 @@ impl MediaState {
             ViewerKind::Html => Self::Html {},
             ViewerKind::Json => Self::Json {},
             ViewerKind::Video => Self::Video {},
+            ViewerKind::Model3d => Self::Model3d {
+                camera: Default::default(),
+                renderer: Default::default(),
+                double_sided: false,
+            },
             ViewerKind::Epub => Self::Epub {},
         }
     }
@@ -476,6 +490,7 @@ impl MediaState {
             Self::Html { .. } => ViewerKind::Html,
             Self::Json { .. } => ViewerKind::Json,
             Self::Video { .. } => ViewerKind::Video,
+            Self::Model3d { .. } => ViewerKind::Model3d,
             Self::Epub { .. } => ViewerKind::Epub,
         }
     }
@@ -496,6 +511,7 @@ impl MediaState {
             | Self::Html { .. }
             | Self::Json { .. }
             | Self::Video { .. }
+            | Self::Model3d { .. }
             | Self::Epub { .. } => true,
         }
     }
@@ -1353,6 +1369,9 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     ) {
         return Some(ViewerKind::Sheet);
     }
+    if crate::model3d::detect(path, head).is_some() {
+        return Some(ViewerKind::Model3d);
+    }
     // PDF-compatible Adobe Illustrator files (#435): a leading `%PDF` stream
     // opens the PDF viewer even when `infer`'s scan window misses it later in
     // the file. Illustrator PostScript without a PDF stream stays `None` so
@@ -1559,6 +1578,10 @@ pub fn file_route(path: &Path) -> FileRoute {
         return FileRoute::Paged;
     }
     let kind = detect_kind_from_bytes(path, head.as_deref());
+    // USDZ is ZIP-backed. Never send a model to the generic archive browser.
+    if kind == Some(ViewerKind::Model3d) {
+        return FileRoute::Viewer(ViewerKind::Model3d);
+    }
     let package = matches!(kind, Some(ViewerKind::Doc | ViewerKind::Sheet))
         && !matches!(spreadsheet_format_from_extension(path), Some("CSV" | "TSV"));
     if !package
@@ -2992,6 +3015,41 @@ mod tests {
             Some(ViewerKind::Doc)
         );
         assert_eq!(doc_format_from_extension(Path::new("a.doc")), None);
+    }
+
+    #[test]
+    fn model3d_routes_before_archives_but_zip_members_do_not_change_the_route() {
+        use std::io::{Cursor, Write};
+        let dir = std::env::temp_dir().join(format!("omni-model-route-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in [
+            "usd", "USDZ", "usda", "usdc", "gltf", "glb", "stl", "obj", "ply", "abc", "mtlx", "vdb",
+        ] {
+            let path = dir.join(format!("asset.{ext}"));
+            std::fs::write(&path, b"damaged").unwrap();
+            assert_eq!(
+                file_route(&path),
+                FileRoute::Viewer(ViewerKind::Model3d),
+                "{ext}"
+            );
+        }
+        for (name, member, route) in [
+            (
+                "model.usdz",
+                "scene.usda",
+                FileRoute::Viewer(ViewerKind::Model3d),
+            ),
+            ("bundle.zip", "mesh.gltf", FileRoute::Paged),
+        ] {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(member, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"{}").unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+            assert_eq!(file_route(&path), route);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -99,6 +99,7 @@ mod menu_bar;
 #[cfg(test)]
 mod menu_dispatch_test;
 mod menu_refresh;
+mod model3d;
 mod native_menu;
 mod open_with;
 mod palette;

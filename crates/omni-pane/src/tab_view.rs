@@ -10,6 +10,7 @@ use crate::{
     json_tree::JsonTreeView,
     large_file::LargeFile,
     markdown::MarkdownView,
+    model3d::ModelView,
     pdf::PdfView,
     terminal::Terminal,
     video::VideoView,
@@ -208,6 +209,11 @@ impl InspectorPreview {
                     subtitle: join(vec![format_bytes(*file_size), file_type.clone()]),
                 }
             }
+            TabSummary::Model3d { metadata, .. } => Self::Card {
+                icon: IconName::Frame,
+                badge: metadata.format.into(),
+                subtitle: metadata.summary(),
+            },
             TabSummary::Video {
                 container,
                 file_size,
@@ -325,6 +331,7 @@ pub(super) enum TabView {
     Doc(Entity<DocxView>),
     Markdown(Entity<MarkdownView>),
     JsonTree(Entity<JsonTreeView>),
+    Model3d(Entity<ModelView>),
     Video(Entity<VideoView>),
     Epub(Entity<EpubView>),
     Editor(Entity<InputState>),
@@ -545,6 +552,12 @@ impl TabView {
             // only covers a restored record whose path no longer reads as HTML.
             MediaState::Html {} => Self::paged(path, tab, w, cx),
             MediaState::Json {} => Self::json_tree(path, tab, w, cx),
+            MediaState::Model3d { .. } => {
+                let run = command_callback(cx.weak_entity(), tab);
+                let view = cx.new(|cx| ModelView::new(path, state, run, w, cx));
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::Model3d(view)
+            }
             MediaState::Video {} => Self::video(path, tab, w, cx),
             MediaState::Epub {} => Self::epub(path, tab, w, cx),
         }
@@ -564,6 +577,7 @@ impl TabView {
             Self::Doc(view) => view,
             Self::Markdown(view) => view,
             Self::JsonTree(view) => view,
+            Self::Model3d(view) => view,
             Self::Video(view) => view,
             Self::Epub(view) => view,
             Self::Editor(view) => view,

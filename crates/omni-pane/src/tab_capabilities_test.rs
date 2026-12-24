@@ -432,3 +432,27 @@ fn registry_applicability_agrees_with_the_live_view(cx: &mut TestAppContext) {
         .unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[gpui::test]
+fn model3d_viewer_shares_metadata_with_footer_and_inspector(cx: &mut TestAppContext) {
+    let dir = scratch_dir("model3d");
+    let path = dir.join("triangle.obj");
+    std::fs::write(&path, "v 0 0 0\nv 3 0 0\nv 0 4 0\nf 1 2 3\n").unwrap();
+    let (window, workspace) = workspace_window(cx, vec![path.clone()]);
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let view = &workspace.views[&workspace.state.current()];
+                assert!(
+                    view.inspector_metadata(cx)
+                        .contains(&("Triangles".into(), "1".into()))
+                );
+                let info = view.footer_info(None, None, w, cx);
+                assert!(info.left.contains("3 × 4 × 0"), "{info:?}");
+                assert!(info.right.contains("OBJ"), "{info:?}");
+                assert!(!view.is_dirty(cx));
+            });
+        })
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -31,6 +31,7 @@ pub(crate) const KEY_CTX_DOC_EDIT_INPUT: &str = "DocEdit > Input";
 /// The document's find bar (#549), isolated from the editor's bindings.
 pub(crate) const KEY_CTX_DOC_FIND: &str = "DocFind";
 pub(crate) const KEY_CTX_DOC_FIND_INPUT: &str = "DocFind > Input";
+pub(crate) const KEY_CTX_MODEL3D: &str = "Model3dViewer";
 /// #407: the video viewer surface; its palette rows carry no bindings.
 pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
 /// EPUB viewer surface (#383, #475).

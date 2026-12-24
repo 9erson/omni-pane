@@ -129,6 +129,10 @@ pub enum TabSummary {
         file_size: u64,
         file_type: String,
     },
+    Model3d {
+        metadata: crate::model3d::Metadata,
+        file_size: Option<u64>,
+    },
     /// Video container tab (#407): the footer identifies the container
     /// while playback is still unwired.
     Video {
@@ -389,6 +393,16 @@ impl TabFooterInfo {
                 left_parts.push(format_bytes(*file_size));
                 left_parts.push(file_type.clone());
                 right_parts.push("Large File".to_owned());
+            }
+            TabSummary::Model3d {
+                metadata,
+                file_size,
+            } => {
+                left_parts.push(metadata.summary());
+                right_parts.push(metadata.format.into());
+                if let Some(size) = file_size {
+                    right_parts.push(format_bytes(*size));
+                }
             }
             TabSummary::Video {
                 container,
