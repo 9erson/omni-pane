@@ -125,6 +125,7 @@ impl Workspace {
             buffers: omni_core::buffers::DocumentBuffers::new(),
             explorer,
             palette_files_focus: None,
+            palette_prior_focus: None,
             focus: cx.focus_handle(),
             zen: Default::default(),
             overlay: None,

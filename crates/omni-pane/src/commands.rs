@@ -1594,6 +1594,7 @@ impl Workspace {
                 // resolve the Explorer-focused selection.
                 if matches!(cmd, Command::Palette | Command::FindFile) {
                     self.palette_files_focus = self.focused_files(w, cx);
+                    self.palette_prior_focus = w.focused(cx);
                 }
                 self.overlay = Some(if matches!(cmd, Command::Palette | Command::FindFile) {
                     let input = cx.new(|cx| {
@@ -2174,6 +2175,14 @@ impl Workspace {
                 .then(|| self.selection_files(w, cx))
                 .flatten()
                 .map(|files| files.read(cx).selected_paths());
+            // Edit verbs forward to the focused element, which must be the
+            // one focused before the palette took over.
+            if matches!(cmd, Command::Undo | Command::Redo) {
+                match self.palette_prior_focus.take() {
+                    Some(focus) => w.focus(&focus),
+                    None => self.focus_current(w, cx),
+                }
+            }
             self.run_with_targets(cmd, targets, w, cx);
         }
         if self.overlay.is_none() {
@@ -2337,7 +2346,9 @@ impl Workspace {
                 && selection_files
                     .as_ref()
                     .is_none_or(|files| files.read(cx).selection_allows(command))
-                && !(paged && crate::command_registry::requires_loaded_view(command))
+                && !(paged
+                    && (crate::command_registry::requires_loaded_view(command)
+                        || matches!(command, Command::Undo | Command::Redo)))
                 && command_applies(
                     active,
                     Some(sniffed_json_language.as_str()),

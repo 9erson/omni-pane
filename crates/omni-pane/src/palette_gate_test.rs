@@ -495,3 +495,45 @@ fn palette_batch_close_protects_unsaved_tabs(cx: &mut TestAppContext) {
     assert!(cx.has_pending_prompt(), "dirty target prompts");
     assert!(alive(second, cx) && alive(first, cx));
 }
+
+#[gpui::test]
+fn palette_undo_and_redo_reach_the_editor(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let input = f
+        .window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, cx| {
+                ws.open_path(f.a.clone(), false, window, cx);
+                let id = ws.state.current();
+                ws.views[&id].as_editor().expect("editor view").clone()
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let value = |cx: &mut TestAppContext| cx.update(|cx| input.read(cx).value().to_string());
+    f.window
+        .update(cx, |_, window, cx| {
+            input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.insert("x", window, cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let edited = value(cx);
+    assert_ne!(edited, "a");
+
+    run_from_palette(&f, Command::Undo, cx);
+    assert_eq!(value(cx), "a");
+    run_from_palette(&f, Command::Redo, cx);
+    assert_eq!(value(cx), edited);
+
+    let glyphs = f
+        .window
+        .update(cx, |_, w, _| {
+            [Command::Undo, Command::Redo]
+                .map(|command| crate::commands::resolved_shortcut(command, w))
+        })
+        .unwrap();
+    assert_eq!(glyphs, [Some("⌘Z".to_owned()), Some("⇧⌘Z".to_owned())]);
+}

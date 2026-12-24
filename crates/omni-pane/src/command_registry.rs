@@ -293,6 +293,8 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::TrimTrailingWhitespace,
         CommandScope::Editor,
     ),
+    spec("Undo", Command::Undo, CommandScope::Editor),
+    spec("Redo", Command::Redo, CommandScope::Editor),
     spec("Base64 Encode", Command::Base64Encode, CommandScope::Editor),
     spec("Base64 Decode", Command::Base64Decode, CommandScope::Editor),
     spec("URL Encode", Command::UrlEncode, CommandScope::Editor),
@@ -1645,6 +1647,11 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
 ];
 
 pub(crate) fn requires_loaded_view(command: &Command) -> bool {
+    // Undo / Redo forward to whatever input holds focus, including one on a
+    // read-only large-file view.
+    if matches!(command, Command::Undo | Command::Redo) {
+        return false;
+    }
     PALETTE_COMMANDS.iter().any(|s| {
         s.command == *command
             && matches!(
@@ -3144,6 +3151,24 @@ mod palette_parity_tests {
             command,
             Command::Viewer(ViewerCommand::Video(VideoCommand::SeekTo(_)))
         )));
+    }
+
+    /// #500: editor rows on the existing edit verbs and bindings.
+    #[test]
+    fn undo_and_redo_rows_are_editor_scoped_on_the_unified_verbs() {
+        for (label, command, key) in [
+            ("Undo", Command::Undo, "cmd-z"),
+            ("Redo", Command::Redo, "cmd-shift-z"),
+        ] {
+            assert_eq!(palette_label(&command), Some(label));
+            assert!(!applies(&command, true.into()));
+            assert!(!requires_loaded_view(&command));
+            assert!(
+                GLOBAL_SHORTCUTS
+                    .iter()
+                    .any(|(k, c, _)| *k == key && *c == command)
+            );
+        }
     }
 
     /// #495: the selection verbs gate on an Explorer selection.
