@@ -174,6 +174,10 @@ pub(super) enum Command {
     BatchOptimize,
     /// Text or logo watermark on the Image tab or the file selection (#639).
     WatermarkImage,
+    /// A thumbnail per file of the tab or selection (#643).
+    GenerateThumbnail,
+    /// One grid image of the tab's pages or frames, or the selection (#643).
+    CreateContactSheet,
     /// Run a saved or built-in conversion preset (#626), keyed by its id.
     RunPreset(u64),
     /// Run a saved or built-in pipeline recipe (#637), keyed by its id.
@@ -1644,6 +1648,14 @@ impl Workspace {
                 } else {
                     self.open_batch_sheet(operation, paths, w, cx);
                 }
+            }
+            Command::GenerateThumbnail | Command::CreateContactSheet => {
+                let operation = if cmd == Command::GenerateThumbnail {
+                    omni_core::convert::OperationKind::Thumbnail
+                } else {
+                    omni_core::convert::OperationKind::ContactSheet
+                };
+                self.open_still_sheet(operation, explicit, w, cx);
             }
             Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
             Command::EditAudioMetadata => self.open_audio_tag_sheet(explicit, w, cx),
@@ -3726,6 +3738,9 @@ impl CommandGate<'_> {
                         crate::convert_sheet::vector_command_offers(info.format, *command)
                     })
                 }
+                Command::GenerateThumbnail | Command::CreateContactSheet => {
+                    !self.workspace.still_sources(self.cx).is_empty()
+                }
                 Command::WatermarkImage => {
                     self.convert_source
                         .as_ref()
@@ -3761,7 +3776,11 @@ impl CommandGate<'_> {
             && !(self.paged
                 && (crate::command_registry::requires_loaded_view(command)
                     || matches!(command, Command::Undo | Command::Redo)))
-            && command_applies_with_facts(
+            // #643: these also follow a multi-selection, checked above.
+            && (matches!(
+                command,
+                Command::GenerateThumbnail | Command::CreateContactSheet
+            ) || command_applies_with_facts(
                 self.active,
                 Some(self.sniffed_json_language.as_str()),
                 Some(self.pathed_json_language.as_str()),
@@ -3770,7 +3789,7 @@ impl CommandGate<'_> {
                 &self.file_targets,
                 Some(&self.path_facts),
                 command,
-            )
+            ))
     }
 }
 

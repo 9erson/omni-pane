@@ -125,7 +125,13 @@ fn menu_matches_the_registry_then_offers_local_file_handoff() {
         .iter()
         .filter(|row| {
             row.scope == CommandScope::Viewer(ViewerKind::Video)
-                || matches!(row.command, Command::Convert | Command::Optimize)
+                || matches!(
+                    row.command,
+                    Command::Convert
+                        | Command::Optimize
+                        | Command::GenerateThumbnail
+                        | Command::CreateContactSheet
+                )
         })
         .map(|row| {
             ViewerMenuEntry::Row(ViewerMenuRow {

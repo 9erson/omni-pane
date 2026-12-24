@@ -175,6 +175,8 @@ pub(crate) struct ConvertSheet {
     pub(crate) save_name: Option<Entity<InputState>>,
     /// The step chain, once "+ Add Step" was used (#637).
     pub(crate) chain: Option<chain::ChainState>,
+    /// The files a thumbnail or contact-sheet form works on (#643).
+    pub(crate) stills: Vec<PathBuf>,
 }
 
 impl ConvertSheet {
@@ -831,6 +833,73 @@ impl Workspace {
         self.present_convert_sheet(operation, source, targets, Some(batch), window, cx);
     }
 
+    /// The files `Generate Thumbnail…` and `Create Contact Sheet…` act on:
+    /// the multi-selection, else the file of the active tab.
+    pub(crate) fn still_sources(&self, cx: &App) -> Vec<PathBuf> {
+        let mut paths = self.multi_selection(cx);
+        if paths.is_empty()
+            && let Some(omni_core::Resource::Media { path, .. }) =
+                self.state.tab(self.state.current()).map(|t| &t.resource)
+        {
+            paths.push(path.clone());
+        }
+        if omni_core::thumbnail::applicable(&paths) {
+            paths
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `ConvertSheet` for a thumbnail per file or one contact sheet (#643).
+    pub(crate) fn open_still_sheet(
+        &mut self,
+        operation: OperationKind,
+        explicit: Option<Vec<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::thumbnail::{self, MediaKind};
+        let paths = explicit.unwrap_or_else(|| self.still_sources(cx));
+        let kinds: Vec<MediaKind> = paths.iter().filter_map(|p| MediaKind::of(p)).collect();
+        let Some(first) = paths.iter().find(|p| MediaKind::of(p).is_some()).cloned() else {
+            self.report_toast("No image, PDF or video in the selection", cx);
+            return;
+        };
+        let Some(info) = SourceInfo::from_path_hint(&first) else {
+            return;
+        };
+        if matches!(
+            self.views.get(&self.state.current()),
+            Some(crate::tab_view::TabView::Image(view)) if view.read(cx).is_dirty()
+        ) {
+            self.report_toast("Unsaved image edits are not included; save them first", cx);
+        }
+        // A video tab's playhead picks the frame; at the start, choose one.
+        let mut prefill = OptionValues::new();
+        if let Some(at) = self.video_prefill(None, cx).remove("timestamp_ms")
+            && at != OptionValue::Int(0)
+        {
+            prefill.insert("frame_ms".into(), at);
+        }
+        let source = ConvertSource {
+            info,
+            display_name: match paths.as_slice() {
+                [only] => crate::name(only),
+                _ => format!("{} items selected", paths.len()),
+            },
+            base_path: first,
+            editor_snapshot: None,
+            prefill,
+            page: None,
+        };
+        crate::pdf::register_thumbnail_pages();
+        let targets = thumbnail::targets(operation, &kinds, paths.len() == 1);
+        self.present_convert_sheet(operation, source, targets, None, window, cx);
+        if let Some(sheet) = self.convert_sheet_mut() {
+            sheet.stills = paths;
+        }
+    }
+
     /// First open of a session: probe local engines, then refresh the sheet.
     fn rescan_engines_for_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if crate::engines::has_scanned(cx) {
@@ -849,6 +918,10 @@ impl Workspace {
                 let Some(sheet) = this.convert_sheet_mut() else {
                     return;
                 };
+                // Still forms (#643) need no engines.
+                if !sheet.stills.is_empty() {
+                    return;
+                }
                 let targets = match &mut sheet.batch {
                     Some(batch) => {
                         batch.caps = found;
@@ -937,6 +1010,7 @@ impl Workspace {
             suffix: None,
             save_name: None,
             chain: None,
+            stills: Vec::new(),
         };
         if let Some(target) = initial_target {
             sheet.select_target(target, window, cx);
@@ -1256,6 +1330,15 @@ impl Workspace {
             (paths.len() >= 2 && paths.iter().all(|p| omni_core::audio_tags::is_taggable(p)))
                 .then_some(("Edit Audio Metadata…", Command::EditAudioMetadata)),
         )
+        .chain(
+            omni_core::thumbnail::applicable(&paths)
+                .then_some([
+                    ("Generate Thumbnail…", Command::GenerateThumbnail),
+                    ("Create Contact Sheet…", Command::CreateContactSheet),
+                ])
+                .into_iter()
+                .flatten(),
+        )
         .collect()
     }
 
@@ -1494,6 +1577,16 @@ impl Workspace {
                     },
                 )
             }
+            RouteProvider::Still { target } => {
+                let Some(sheet) = self.convert_sheet_mut() else {
+                    return;
+                };
+                let (stills, suffix) = (sheet.stills.clone(), sheet.suffix.clone());
+                match omni_core::thumbnail::job(operation, target, stills, values, suffix) {
+                    Some(job) => job,
+                    None => return,
+                }
+            }
             RouteProvider::WebPdf
             | RouteProvider::Capture
             | RouteProvider::Website
@@ -1715,7 +1808,9 @@ pub(crate) fn render_overlay_convert(
                     .child(opt.summary),
             )
         })
-        .child(presets::render_row(sheet, cx))
+        .when(sheet.stills.is_empty(), |el| {
+            el.child(presets::render_row(sheet, cx))
+        })
         .child(
             // Long forms (FFmpeg video) scroll; the Run button stays put.
             div()
@@ -1727,7 +1822,9 @@ pub(crate) fn render_overlay_convert(
                 .gap_2()
                 .children(form_rows),
         )
-        .child(chain::render(sheet, cx))
+        .when(sheet.stills.is_empty(), |el| {
+            el.child(chain::render(sheet, cx))
+        })
         .when_some(fidelity_notes.filter(|n| !n.is_empty()), |el, notes| {
             el.child(
                 div()
@@ -1792,6 +1889,10 @@ pub(crate) fn render_overlay_convert(
                             "Run Pipeline"
                         } else if sheet.operation == OperationKind::Optimize {
                             "Optimize"
+                        } else if sheet.operation == OperationKind::Thumbnail {
+                            "Generate"
+                        } else if sheet.operation == OperationKind::ContactSheet {
+                            "Create"
                         } else if sheet.operation == OperationKind::Watermark {
                             "Watermark"
                         } else {

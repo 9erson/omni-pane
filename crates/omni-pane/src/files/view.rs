@@ -2015,6 +2015,7 @@ impl Files {
             batch_convert_available: applies(omni_core::convert::OperationKind::Convert),
             batch_optimize_available: applies(omni_core::convert::OperationKind::Optimize),
             watermark_available: applies(omni_core::convert::OperationKind::Watermark),
+            stills_available: omni_core::thumbnail::applicable(&ordered),
             audio_tags_available: ordered
                 .iter()
                 .all(|path| omni_core::audio_tags::is_taggable(path)),
@@ -2291,6 +2292,18 @@ impl Files {
             ),
             ExplorerMenuAction::Watermark => self.dispatch_explicit(
                 crate::commands::Command::WatermarkImage,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::GenerateThumbnail => self.dispatch_explicit(
+                crate::commands::Command::GenerateThumbnail,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::CreateContactSheet => self.dispatch_explicit(
+                crate::commands::Command::CreateContactSheet,
                 self.menu_targets(p),
                 w,
                 cx,

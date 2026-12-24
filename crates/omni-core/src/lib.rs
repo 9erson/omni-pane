@@ -118,6 +118,7 @@ pub mod tab_footer;
 pub mod tab_reveal;
 pub mod tab_title;
 pub mod tab_toolbar;
+pub mod thumbnail;
 pub mod tools;
 pub mod transforms;
 pub mod ui_state;

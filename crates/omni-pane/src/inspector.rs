@@ -790,6 +790,8 @@ pub(crate) fn inspector_transforms(
                     | Command::OptimizeSvg
                     | Command::TraceImage
                     | Command::WatermarkImage
+                    | Command::GenerateThumbnail
+                    | Command::CreateContactSheet
             ) || matches!(spec.command,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Video(verb))
                     if verb.edits_file()
@@ -988,6 +990,8 @@ mod tests {
                 "Compress",
                 "Trace Image to SVG…",
                 "Watermark Image…",
+                "Generate Thumbnail…",
+                "Create Contact Sheet…",
             ]
         );
     }
@@ -1014,6 +1018,8 @@ mod tests {
                 "Compress",
                 "Trace Image to SVG…",
                 "Watermark Image…",
+                "Generate Thumbnail…",
+                "Create Contact Sheet…",
             ]
         );
     }
@@ -1026,9 +1032,13 @@ mod tests {
             let labels: Vec<_> = rows.iter().map(|(label, _)| *label).collect();
             // HEIC can be watermarked (#639); the others stay export-only.
             let expected: &[&str] = if path.ends_with(".heic") {
-                &["Watermark Image…"]
+                &[
+                    "Watermark Image…",
+                    "Generate Thumbnail…",
+                    "Create Contact Sheet…",
+                ]
             } else {
-                &[]
+                &["Generate Thumbnail…", "Create Contact Sheet…"]
             };
             assert_eq!(labels, expected, "{path}");
         }
@@ -1041,12 +1051,25 @@ mod tests {
             .iter()
             .map(|(label, _)| *label)
             .collect();
-        assert_eq!(labels, ["Export SVG as Vector PDF…", "Optimize SVG Copy…"]);
+        assert_eq!(
+            labels,
+            [
+                "Export SVG as Vector PDF…",
+                "Optimize SVG Copy…",
+                "Generate Thumbnail…",
+                "Create Contact Sheet…"
+            ]
+        );
         for path in ["/tmp/anim.gif"] {
-            assert!(
+            let labels: Vec<_> =
                 inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None)
-                    .is_empty(),
-                "{path} must hide Transforms"
+                    .iter()
+                    .map(|(label, _)| *label)
+                    .collect();
+            assert_eq!(
+                labels,
+                ["Generate Thumbnail…", "Create Contact Sheet…"],
+                "{path}"
             );
         }
     }
@@ -1062,7 +1085,13 @@ mod tests {
         let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
         assert_eq!(
             labels,
-            ["Merge PDF Copies…", "Review PDF OCR…", "Edit Permissions…"]
+            [
+                "Generate Thumbnail…",
+                "Create Contact Sheet…",
+                "Merge PDF Copies…",
+                "Review PDF OCR…",
+                "Edit Permissions…"
+            ]
         );
     }
 
@@ -1148,7 +1177,13 @@ mod tests {
                 .collect();
             // Tracing is a registry conversion (#630), not a one-click preset.
             rows.retain(|(_, command)| {
-                !matches!(command, Command::TraceImage | Command::WatermarkImage)
+                !matches!(
+                    command,
+                    Command::TraceImage
+                        | Command::WatermarkImage
+                        | Command::GenerateThumbnail
+                        | Command::CreateContactSheet
+                )
             });
             assert_eq!(rows.len(), presets.len(), "{source:?}");
             for (_, cmd) in &rows {

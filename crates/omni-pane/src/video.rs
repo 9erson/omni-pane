@@ -504,7 +504,11 @@ fn menu_rows() -> Vec<ViewerMenuEntry> {
     let mut rows = ViewerMenuBuilder::registry(|cmd| {
         matches!(
             cmd,
-            Command::Viewer(ViewerCommand::Video(_)) | Command::Convert | Command::Optimize
+            Command::Viewer(ViewerCommand::Video(_))
+                | Command::Convert
+                | Command::Optimize
+                | Command::GenerateThumbnail
+                | Command::CreateContactSheet
         )
     })
     .build();

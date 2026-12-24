@@ -74,6 +74,14 @@ pub fn set_svg_rasterizer(rasterizer: SvgRasterizer) {
     let _ = SVG_RASTERIZER.set(rasterizer);
 }
 
+/// An SVG drawn with its longer side at least `side` pixels.
+pub(crate) fn rasterize_svg_at_least(path: &Path, side: u32) -> Result<RgbaImage, String> {
+    let rasterize = SVG_RASTERIZER
+        .get()
+        .ok_or("SVG rendering is unavailable in this process")?;
+    rasterize(path, SvgSize::AtLeast(side))
+}
+
 fn svg_size(values: &OptionValues) -> SvgSize {
     match opt_choice(values, "svg_size_by", "natural") {
         "scale" => SvgSize::Scale(opt_int(values, "svg_scale", 2).clamp(1, 4) as f64),

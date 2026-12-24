@@ -1191,6 +1191,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Always,
     ),
     spec(
+        "Generate Thumbnail…",
+        Command::GenerateThumbnail,
+        CommandScope::Always,
+    ),
+    spec(
+        "Create Contact Sheet…",
+        Command::CreateContactSheet,
+        CommandScope::Always,
+    ),
+    spec(
         "Toggle SVG Source Split",
         img(ImageViewCommand::ToggleSvgSource),
         CommandScope::Viewer(ViewerKind::Image),
@@ -2839,6 +2849,8 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::BatchConvert,
     Command::BatchOptimize,
     Command::WatermarkImage,
+    Command::GenerateThumbnail,
+    Command::CreateContactSheet,
     Command::MergeAudio,
     Command::EditAudioMetadata,
     Command::CreateArchive,
@@ -3915,6 +3927,15 @@ pub(crate) fn command_applies_with_facts(
         let json = sniffed_json_language == Some("json") || ext == "json";
         return matches!(tab.map(|t| &t.resource), Some(Resource::Editor(_)))
             && target.applies(&ext, json);
+    }
+    // #643: thumbnails follow the tab's own file.
+    if matches!(
+        command,
+        Command::GenerateThumbnail | Command::CreateContactSheet
+    ) {
+        return tab
+            .and_then(Tab::viewer)
+            .is_some_and(|(_, path)| omni_core::thumbnail::MediaKind::of(path).is_some());
     }
     // #639: watermarking follows the tab's own file.
     if matches!(command, Command::WatermarkImage) {

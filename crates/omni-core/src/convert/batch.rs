@@ -663,6 +663,7 @@ pub(crate) fn produce(
         RouteProvider::Capture | RouteProvider::Website => {
             return Err("Capture one page at a time".into());
         }
+        RouteProvider::Still { .. } => return Err("Not a conversion step".into()),
         RouteProvider::PlannedOnly => {
             Err(format!("{} output is not available yet", target.label()))
         }

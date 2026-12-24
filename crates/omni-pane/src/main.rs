@@ -201,6 +201,8 @@ mod slideshow;
 mod speech;
 #[cfg(test)]
 mod speech_share_dispatch_test;
+#[cfg(test)]
+mod still_dispatch_test;
 mod svg_raster;
 #[cfg(test)]
 mod svg_viewer_test;

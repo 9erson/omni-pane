@@ -15,6 +15,8 @@ mod markup_window_tests;
 mod ocr;
 mod permissions;
 mod print_source;
+mod thumbs;
+pub(crate) use thumbs::register_thumbnail_pages;
 mod redact;
 mod shapes;
 mod signatures;
@@ -364,9 +366,8 @@ impl RasterBitmap {
 }
 
 enum WorkerReq {
-    /// Runs a test body on the engine thread: pdfium is not thread-safe, so
-    /// tests must never call it beside the shared worker.
-    #[cfg(test)]
+    /// Runs a closure on the engine thread: pdfium is not thread-safe, so
+    /// nothing may call it beside the shared worker.
     OnEngine(Box<dyn FnOnce(&Pdfium) + Send>),
     Open {
         doc_id: u64,
@@ -770,7 +771,6 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
     let mut history: HashMap<u64, DocHistory> = HashMap::new();
     while let Ok(req) = rx.recv() {
         match req {
-            #[cfg(test)]
             WorkerReq::OnEngine(body) => body(pdfium),
             WorkerReq::Open {
                 doc_id,
@@ -8077,6 +8077,9 @@ impl Render for PdfView {
             use crate::viewer_commands::{PdfCommand, ViewerCommand};
             let pdf = |c| Command::Viewer(ViewerCommand::Pdf(c));
             let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+                if matches!(c, Command::GenerateThumbnail | Command::CreateContactSheet) {
+                    return true;
+                }
                 if matches!(
                     c,
                     Command::Viewer(ViewerCommand::Pdf(PdfCommand::CopySelection,))

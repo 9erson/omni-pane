@@ -69,6 +69,9 @@ pub enum ExplorerMenuAction {
     BatchConvert,
     BatchOptimize,
     Watermark,
+    /// #643: only present when an image, PDF or video is selected.
+    GenerateThumbnail,
+    CreateContactSheet,
     /// #640: join the selected audio files into one.
     MergeAudio,
     /// #632: tags and cover art of one or more audio files.
@@ -110,6 +113,7 @@ pub struct ExplorerMenuFlags {
     pub batch_convert_available: bool,
     pub batch_optimize_available: bool,
     pub watermark_available: bool,
+    pub stills_available: bool,
     pub merge_audio_available: bool,
     pub audio_tags_available: bool,
 }
@@ -125,6 +129,7 @@ impl Default for ExplorerMenuFlags {
             batch_convert_available: false,
             batch_optimize_available: false,
             watermark_available: false,
+            stills_available: false,
             merge_audio_available: false,
             audio_tags_available: false,
         }
@@ -184,6 +189,8 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::BatchConvert => "Batch Convert…",
         ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
         ExplorerMenuAction::Watermark => "Watermark Image…",
+        ExplorerMenuAction::GenerateThumbnail => "Generate Thumbnail…",
+        ExplorerMenuAction::CreateContactSheet => "Create Contact Sheet…",
         ExplorerMenuAction::MergeAudio => "Merge Audio Files…",
         ExplorerMenuAction::EditAudioMetadata => "Edit Audio Metadata…",
     }
@@ -454,6 +461,20 @@ pub fn build_explorer_menu(
     if flags.watermark_available {
         item(&mut entries, ExplorerMenuAction::Watermark, true, None);
     }
+    if flags.stills_available {
+        item(
+            &mut entries,
+            ExplorerMenuAction::GenerateThumbnail,
+            true,
+            None,
+        );
+        item(
+            &mut entries,
+            ExplorerMenuAction::CreateContactSheet,
+            true,
+            None,
+        );
+    }
     if flags.audio_tags_available {
         item(
             &mut entries,
@@ -604,6 +625,7 @@ mod tests {
             batch_convert_available: true,
             batch_optimize_available: true,
             watermark_available: true,
+            stills_available: true,
             ..Default::default()
         };
         for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {

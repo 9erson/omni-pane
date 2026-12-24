@@ -502,6 +502,7 @@ pub enum OperationKind {
     ArchiveExtract,
     CaptureWebsite,
     Thumbnail,
+    ContactSheet,
     MetadataRead,
     MetadataWrite,
     Trim,
@@ -519,6 +520,7 @@ impl OperationKind {
             Self::ArchiveExtract => "Extract Archive",
             Self::CaptureWebsite => "Capture Website",
             Self::Thumbnail => "Thumbnail",
+            Self::ContactSheet => "Contact Sheet",
             Self::MetadataRead => "Read Metadata",
             Self::MetadataWrite => "Write Metadata",
             Self::Trim => "Trim",
@@ -772,6 +774,11 @@ pub enum RouteProvider {
     /// Capture Website URL… (#642), built by
     /// [`crate::capture::website::targets`]; no registry route uses it.
     Website,
+    /// Thumbnails and contact sheets (#643). Built by
+    /// [`crate::thumbnail::targets`]; no registry route uses it.
+    Still {
+        target: FormatId,
+    },
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
     PlannedOnly,
 }

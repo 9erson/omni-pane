@@ -4228,6 +4228,9 @@ impl Render for ImageView {
                 if matches!(c, Command::Convert) {
                     return is_svg_menu;
                 }
+                if matches!(c, Command::GenerateThumbnail | Command::CreateContactSheet) {
+                    return omni_core::thumbnail::MediaKind::of(&menu_path).is_some();
+                }
                 if matches!(c, Command::WatermarkImage) {
                     return omni_core::convert::SourceInfo::from_path_hint(&menu_path)
                         .is_some_and(|info| omni_core::convert::supports_watermark(&info));

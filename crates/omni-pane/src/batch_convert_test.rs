@@ -127,7 +127,9 @@ fn palette_and_inspector_offer_batch_verbs_only_for_convertible_multi_selections
             "Batch Convert…",
             "Batch Optimize…",
             "Watermark Image…",
-            "Create Archive…"
+            "Create Archive…",
+            "Generate Thumbnail…",
+            "Create Contact Sheet…"
         ]
     );
 }
@@ -245,7 +247,9 @@ fn sidebar_multi_selection_offers_the_same_batch_verbs(cx: &mut TestAppContext) 
             "Batch Convert…",
             "Batch Optimize…",
             "Watermark Image…",
-            "Create Archive…"
+            "Create Archive…",
+            "Generate Thumbnail…",
+            "Create Contact Sheet…"
         ]
     );
     assert!(h.offers(cx, "Batch Convert…"));
