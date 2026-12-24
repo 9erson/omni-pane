@@ -4,6 +4,7 @@ mod export;
 mod markup;
 mod ocr;
 mod permissions;
+mod redact;
 mod shapes;
 mod signatures;
 use super::{Command, name};
@@ -402,18 +403,25 @@ enum WorkerReq {
     },
     /// Atomic in-place save of the edited document (#438): serialize in the
     /// worker, re-verify the on-disk stamp just before the rename, and
-    /// report the fresh stamp so the watch lifecycle re-arms.
+    /// report the fresh stamp so the watch lifecycle re-arms. Pending
+    /// redaction edits (#445) scrub the staged copy first — after the
+    /// user's explicit confirmation, so nothing is destroyed silently.
     SaveDocument {
         doc_id: u64,
         path: PathBuf,
         expected: Option<Stamp>,
+        redactions: Vec<PageRedaction>,
         reply: oneshot::Sender<Result<SaveOutcome, String>>,
     },
     /// Serialize the current (edited) document into a never-overwrite
-    /// sibling copy (#438); the original file is never touched.
+    /// sibling copy (#438); the original file is never touched. Pending
+    /// redaction edits (#445) scrub the staged copy first, and the
+    /// `suffix` names the copy kind (`copy` or `redacted`).
     SaveCopy {
         doc_id: u64,
         source: PathBuf,
+        suffix: &'static str,
+        redactions: Vec<PageRedaction>,
         reply: oneshot::Sender<Result<PathBuf, String>>,
     },
     /// Extract every markup annotation (#442) for the Highlights & Notes
@@ -427,12 +435,25 @@ enum WorkerReq {
     },
     /// Serialize a flattened delivery copy (#442) — markup annotations
     /// baked into page content — into a never-overwrite sibling; the live
-    /// document and the original file are never touched.
+    /// document and the original file are never touched. Refused by the
+    /// viewer while redaction marks are pending (#445): the flattened
+    /// bytes must keep the redaction guarantee, so the marks are applied
+    /// (or removed) first.
     SaveFlattenedCopy {
         doc_id: u64,
         source: PathBuf,
         reply: oneshot::Sender<Result<PathBuf, String>>,
     },
+}
+
+/// One page's pending redaction marks (#445), addressed by the page's
+/// current index. The confirmed save stages these onto a copy of the
+/// document bytes before serializing, so the saved file's redacted
+/// regions hold no recoverable text.
+#[derive(Clone, Debug)]
+struct PageRedaction {
+    page: u32,
+    marks: Vec<omni_core::pdf_redact::RedactionMark>,
 }
 
 /// One worker-side page mutation (#438). All indices refer to the worker
@@ -469,15 +490,17 @@ enum PageMutation {
     /// never change the open document and annotations share one history.
     Annotate(markup::AnnotationEdit),
     /// Replace the baked markup tail on one page (#443/#444): remove the
-    /// previous `tail` objects and draw the page's shapes and signatures
-    /// in their place — one path object per shape, one page object per
-    /// signature — staged like `Annotate`.
+    /// previous `tail` objects, scrub any redaction regions (#445), and
+    /// draw the page's shapes, signatures and redaction boxes in their
+    /// place — one path object per shape, one page object per signature,
+    /// one opaque box per mark — staged like `Annotate`.
     Shapes {
         page: u32,
         tail: usize,
         shapes: Vec<omni_core::pdf_markup::CanvasShape>,
         signatures: Vec<omni_core::pdf_signature::SignaturePlacement>,
         contents: Vec<omni_core::pdf_signature::SignatureContent>,
+        redactions: Vec<omni_core::pdf_redact::RedactionMark>,
     },
     Undo,
     Redo,
@@ -650,6 +673,32 @@ fn clean_meta_value(doc: &PdfDocument<'_>, tag: PdfDocumentMetadataTagType) -> O
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+/// Serialize the document with the confirmed redaction scrub (#445)
+/// applied. The scrub runs on a staged copy, so the live document is never
+/// touched here: a failed scrub or write leaves the pending state intact.
+fn redacted_bytes(
+    pdfium: &Pdfium,
+    doc: &PdfDocument<'_>,
+    redactions: &[PageRedaction],
+) -> Result<Vec<u8>, String> {
+    let bytes = doc
+        .save_to_bytes()
+        .map_err(|_| "Cannot write the PDF".to_owned())?;
+    if redactions.is_empty() {
+        return Ok(bytes);
+    }
+    let mut staged = pdfium
+        .load_pdf_from_byte_vec(bytes, None)
+        .map_err(|_| "Cannot prepare the redaction".to_owned())?;
+    for edit in redactions {
+        redact::apply_redaction_scrub(&mut staged, edit.page, &edit.marks)?;
+    }
+    let scrubbed = staged
+        .save_to_bytes()
+        .map_err(|_| "Cannot write the PDF".to_owned())?;
+    omni_core::pdf_redact::prune_unused_resources(&scrubbed)
+}
+
 fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
     let mut docs: HashMap<u64, PdfDocument<'a>> = HashMap::new();
     let mut history: HashMap<u64, DocHistory> = HashMap::new();
@@ -791,16 +840,32 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                 doc_id,
                 path,
                 expected,
+                redactions,
                 reply,
             } => {
                 let result = docs
                     .get(&doc_id)
                     .ok_or_else(|| "PDF document closed".to_owned())
-                    .and_then(|doc| {
-                        let bytes = doc
-                            .save_to_bytes()
-                            .map_err(|_| "Cannot write the PDF".to_owned())?;
+                    .and_then(|doc| redacted_bytes(pdfium, doc, &redactions))
+                    .and_then(|bytes| {
+                        // Load before writing, so the swap below cannot fail
+                        // once the file is replaced.
+                        let scrubbed = if redactions.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                pdfium
+                                    .load_pdf_from_byte_vec(bytes.clone(), None)
+                                    .map_err(|_| "Cannot verify the redacted PDF".to_owned())?,
+                            )
+                        };
                         save_pdf_atomic(&path, &bytes, expected)?;
+                        // Permanent: the live document becomes the saved
+                        // bytes and every earlier snapshot is dropped.
+                        if let Some(scrubbed) = scrubbed {
+                            docs.insert(doc_id, scrubbed);
+                            history.remove(&doc_id);
+                        }
                         let stamp = Stamp::read(&path);
                         Ok(SaveOutcome {
                             stamp,
@@ -812,20 +877,20 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             WorkerReq::SaveCopy {
                 doc_id,
                 source,
+                suffix,
+                redactions,
                 reply,
             } => {
                 let result = docs
                     .get(&doc_id)
                     .ok_or_else(|| "PDF document closed".to_owned())
-                    .and_then(|doc| {
-                        let bytes = doc
-                            .save_to_bytes()
-                            .map_err(|_| "Cannot write the PDF".to_owned())?;
+                    .and_then(|doc| redacted_bytes(pdfium, doc, &redactions))
+                    .and_then(|bytes| {
                         let stem = source
                             .file_stem()
                             .and_then(|s| s.to_str())
                             .ok_or("Missing file name")?;
-                        let requested = source.with_file_name(format!("{stem}-copy.pdf"));
+                        let requested = source.with_file_name(format!("{stem}-{suffix}.pdf"));
                         publish_copy(&requested, |file| {
                             io::Write::write_all(file, &bytes).map_err(|e| e.to_string())
                         })
@@ -1089,7 +1154,10 @@ fn apply_page_mutation(
             shapes,
             signatures,
             contents,
-        } => shapes::apply_shape_mutation(doc, *page, *tail, shapes, signatures, contents),
+            redactions,
+        } => shapes::apply_shape_mutation(
+            doc, *page, *tail, shapes, signatures, contents, redactions,
+        ),
         PageMutation::Undo | PageMutation::Redo => {
             unreachable!("undo/redo are handled before this point")
         }
@@ -2019,6 +2087,15 @@ pub struct PdfView {
     /// The active canvas drawing tool (#443); `None` reads and annotates
     /// as before, keeping default tabs toolbar-free.
     draw_tool: Option<omni_core::pdf_markup::ShapeKind>,
+    /// The redact tool (#445): dragging a rectangle on the page marks a
+    /// pending region — an opaque preview box over intact text until the
+    /// confirmed save scrubs it.
+    redact_tool: bool,
+    /// The open redaction confirmation (#445): the regions/pages counts
+    /// the panel names. Set by `save_edits` or the palette when a dirty
+    /// session still carries pending marks; cleared by cancel or by
+    /// either confirmed save path.
+    redaction_confirm: Option<redact::RedactionConfirm>,
     /// The in-progress shape drag (#443): the page it started on and the
     /// pure draft growing with the pointer.
     draw_draft: Option<(u32, omni_core::pdf_markup::ShapeDraft)>,
@@ -2207,6 +2284,8 @@ impl PdfView {
             last_press_point: None,
             note_input,
             draw_tool: None,
+            redact_tool: false,
+            redaction_confirm: None,
             draw_draft: None,
             selected_shape: None,
             shape_drag: None,
@@ -2942,6 +3021,8 @@ impl PdfView {
             self.session = omni_core::pdf_edit::PdfEditSession::original(count);
             self.rail_selection.clear();
             self.draw_tool = None;
+            self.redact_tool = false;
+            self.redaction_confirm = None;
             self.draw_draft = None;
             self.selected_shape = None;
             self.shape_drag = None;
@@ -3201,7 +3282,38 @@ impl PdfView {
     /// stamp captured at open, so an external change is never overwritten.
     /// On success the watch re-arms on the fresh stamp and the session
     /// re-baselines (undo history survives).
+    ///
+    /// A dirty session that still carries pending redaction marks (#445)
+    /// never saves directly: it opens the explicit confirmation first —
+    /// nothing is destroyed silently — and the panel's buttons drive the
+    /// redacted save paths.
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        if self.session.is_dirty() && !self.pending_redactions().is_empty() {
+            self.begin_redaction_confirmation(cx);
+            // Not saved yet: a close that asked to save must keep the tab.
+            return Task::ready(Err("Confirm the redactions before saving".to_owned()));
+        }
+        self.save_edits_inner(Vec::new(), "Saved PDF", cx)
+    }
+
+    /// The confirmed redacted in-place save (#445): the worker scrubs a
+    /// staged copy — removing the covered text/image objects — before the
+    /// atomic write, and the live document swaps to the scrubbed result.
+    pub fn save_edits_redacted(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<(), String>> {
+        self.redaction_confirm = None;
+        let edits = self.pending_redactions();
+        self.save_edits_inner(edits, "Redacted PDF saved", cx)
+    }
+
+    fn save_edits_inner(
+        &mut self,
+        redactions: Vec<PageRedaction>,
+        success_status: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<(), String>> {
         if !self.session.is_dirty() {
             return Task::ready(Ok(()));
         }
@@ -3228,6 +3340,7 @@ impl PdfView {
         let doc_id = doc.id;
         let path = self.path.clone();
         let expected = self.info.stamp;
+        let scrubbed = !redactions.is_empty();
         let (tx, rx) = oneshot::channel();
         let sent = doc
             .tx
@@ -3235,6 +3348,7 @@ impl PdfView {
                 doc_id,
                 path: path.clone(),
                 expected: Some(expected),
+                redactions,
                 reply: tx,
             })
             .is_ok();
@@ -3252,8 +3366,12 @@ impl PdfView {
                         this.shell.watch.observe(outcome.stamp);
                         this.info.stamp = outcome.stamp;
                         this.file_size = outcome.file_size;
-                        this.session.commit_saved();
-                        this.edit_status = Some("Saved PDF".into());
+                        if scrubbed {
+                            this.reset_after_redacted_save(cx);
+                        } else {
+                            this.session.commit_saved();
+                        }
+                        this.edit_status = Some(success_status.into());
                         cx.notify();
                         Ok(())
                     }
@@ -3301,8 +3419,37 @@ impl PdfView {
 
     /// Save Copy (#438): serialize the current (edited) document into a
     /// never-overwrite sibling copy. The original file and the session's
-    /// dirty state stay untouched.
+    /// dirty state stay untouched. Pending redaction marks (#445) route
+    /// through the explicit confirmation instead — the copy's staged
+    /// bytes must keep the redaction guarantee, and nothing is destroyed
+    /// silently.
     fn save_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_dirty() && !self.pending_redactions().is_empty() {
+            self.begin_redaction_confirmation(cx);
+            return;
+        }
+        self.save_copy_inner("copy", Vec::new(), "Saving copy…", window, cx);
+    }
+
+    /// Save Redacted Copy (#445): serialize the current document into a
+    /// never-overwrite sibling whose marked regions hold no recoverable
+    /// text. Reached only through the explicit confirmation, so the
+    /// scrubbing the copy performs is never a surprise; the original
+    /// file and the session's dirty state stay untouched.
+    fn save_redacted_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.redaction_confirm = None;
+        let edits = self.pending_redactions();
+        self.save_copy_inner("redacted", edits, "Saving redacted copy…", window, cx);
+    }
+
+    fn save_copy_inner(
+        &mut self,
+        suffix: &'static str,
+        redactions: Vec<PageRedaction>,
+        busy_status: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(doc) = self.doc.as_ref() else {
             self.edit_status = Some("Open a readable PDF before saving a copy".to_owned());
             cx.notify();
@@ -3327,10 +3474,12 @@ impl PdfView {
             .send(WorkerReq::SaveCopy {
                 doc_id,
                 source: source.clone(),
+                suffix,
+                redactions,
                 reply: tx,
             })
             .is_ok();
-        self.edit_status = Some("Saving copy…".to_owned());
+        self.edit_status = Some(busy_status.to_owned());
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
             let result = if sent {
@@ -3682,8 +3831,18 @@ impl PdfView {
 
     /// Save Flattened Copy (#442): bake every markup annotation into page
     /// content in a never-overwrite sibling PDF. The live document and the
-    /// original file are never touched.
+    /// original file are never touched. Pending redaction marks (#445)
+    /// refuse honestly: a flattened delivery must keep the redaction
+    /// guarantee, and the flatten path would otherwise ship a black box
+    /// over intact text. Apply (or remove) the marks first.
     fn save_flattened_copy(&mut self, cx: &mut Context<Self>) {
+        if self.session.is_dirty() && !self.pending_redactions().is_empty() {
+            self.edit_status = Some(
+                "Apply or remove the pending redactions before saving a flattened copy".to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(doc) = self.doc.as_ref() else {
             self.edit_status = Some("Open a readable PDF before saving a copy".to_owned());
             cx.notify();
@@ -3827,7 +3986,31 @@ impl PdfView {
             PdfCommand::DrawInk => {
                 self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Ink, window, cx)
             }
-            PdfCommand::CancelDrawTool => self.cancel_draw_tool(cx),
+            PdfCommand::CancelDrawTool => {
+                self.cancel_draw_tool(cx);
+                self.cancel_redact_tool(cx);
+            }
+            // Permanent redaction (#445): the tool marks undoable regions,
+            // the confirmation gates every destruction, and the confirmed
+            // save makes it permanent — never a removable overlay.
+            PdfCommand::RedactRegion => self.toggle_redact_tool(window, cx),
+            PdfCommand::ApplyRedactions => self.begin_redaction_confirmation(cx),
+            PdfCommand::SaveRedactedCopy => {
+                if self.session.is_dirty() && !self.pending_redactions().is_empty() {
+                    self.begin_redaction_confirmation(cx);
+                } else {
+                    self.save_copy_inner(
+                        "redacted",
+                        Vec::new(),
+                        "Saving redacted copy…",
+                        window,
+                        cx,
+                    );
+                }
+            }
+            PdfCommand::DeleteRedaction(page, index) => {
+                self.delete_redaction(page, index, window, cx)
+            }
             PdfCommand::DeleteShape(page, index) => self.delete_shape(page, index, window, cx),
             PdfCommand::RecolorShape(page, index) => self.recolor_shape(page, index, window, cx),
             // Signatures (#444): capture, place and delete through the
@@ -3927,6 +4110,10 @@ impl PdfView {
             PdfCommand::OpenFind => self.open_search(window, cx),
             PdfCommand::FindNext => self.cycle_search(true, cx),
             PdfCommand::FindPrevious => self.cycle_search(false, cx),
+            PdfCommand::CloseFind if self.redaction_confirm.is_some() => {
+                self.cancel_redaction_confirmation(cx);
+                cx.stop_propagation();
+            }
             PdfCommand::CloseFind => {
                 if self.export_format.is_some()
                     || self.exporting.is_some()
@@ -3991,6 +4178,11 @@ impl PdfView {
 
     fn can_export(&mut self, cx: &mut Context<Self>) -> bool {
         if self.exporting.is_some() {
+            return false;
+        }
+        if let Some(reason) = self.redaction_export_blocker() {
+            self.export_message = Some(reason.into());
+            cx.notify();
             return false;
         }
         if self.doc.is_none() {
@@ -5235,6 +5427,8 @@ impl PdfView {
         }
         if self.crop.is_some() {
             self.crop_press(event.position);
+        } else if self.redact_tool {
+            self.redact_press(event.position);
         } else if self.draw_tool.is_some() {
             self.draw_press(event.position);
         } else if self.signature_press(event.position) {
@@ -5250,7 +5444,13 @@ impl PdfView {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.draw_draft.is_some() {
-            self.draw_release(window, cx);
+            // The redact tool shares the draft slot; release dispatches
+            // by the active tool.
+            if self.redact_tool {
+                self.redact_release(window, cx);
+            } else {
+                self.draw_release(window, cx);
+            }
         }
         if self.shape_drag.is_some() {
             self.shape_drag_release(window, cx);
@@ -5535,6 +5735,14 @@ impl PdfView {
         }
         if self.crop.is_none()
             && let Some(layer) = self.signature_overlay(page_u32 as usize, dw, dh, pw)
+        {
+            card = card.child(layer);
+        }
+        // Pending redaction marks (#445): the live layer shows the black
+        // boxes and the in-progress drag the instant they happen, before
+        // the baked raster lands.
+        if self.crop.is_none()
+            && let Some(layer) = self.redact_overlay(page_u32 as usize, dw, dh)
         {
             card = card.child(layer);
         }
@@ -6063,6 +6271,9 @@ impl PdfView {
             (PdfCommand::DrawLine, "╱", "Draw Line"),
             (PdfCommand::DrawArrow, "↗", "Draw Arrow"),
             (PdfCommand::DrawInk, "✎", "Draw Ink Sketch"),
+            // The redact tool (#445) sits with the drawing tools: drag a
+            // region, then confirm before anything is destroyed.
+            (PdfCommand::RedactRegion, "▓", "Redact Region"),
         ];
         for (command, glyph, tip) in tools {
             let active = match command {
@@ -6073,6 +6284,7 @@ impl PdfView {
                 PdfCommand::DrawLine => self.draw_tool == Some(ShapeKind::Line),
                 PdfCommand::DrawArrow => self.draw_tool == Some(ShapeKind::Arrow),
                 PdfCommand::DrawInk => self.draw_tool == Some(ShapeKind::Ink),
+                PdfCommand::RedactRegion => self.redact_tool,
                 _ => false,
             };
             let run = self.shell.workspace_run.clone();
@@ -6104,8 +6316,8 @@ impl PdfView {
             .overflow_y_scroll()
             .on_action(cx.listener(|this, _: &Escape, _w, cx| this.cancel_note_edit(cx)));
         // One merged row list: worker-extracted annotations first, then
-        // the session-carried canvas shapes (#443), each under the active
-        // filter.
+        // the session-carried canvas shapes (#443), pending redaction
+        // marks (#445), each under the active filter.
         enum SidebarRow<'a> {
             Annotation(&'a omni_core::pdf_markup::AnnotationInfo),
             Shape(usize, usize, &'a omni_core::pdf_markup::CanvasShape),
@@ -6114,6 +6326,7 @@ impl PdfView {
                 usize,
                 &'a omni_core::pdf_signature::SignaturePlacement,
             ),
+            Redaction(usize, usize),
         }
         let mut filtered: Vec<SidebarRow> = self
             .markup
@@ -6129,16 +6342,16 @@ impl PdfView {
                 for (index, signature) in entry.signatures.iter().enumerate() {
                     filtered.push(SidebarRow::Signature(page, index, signature));
                 }
+                for index in 0..entry.redactions.len() {
+                    filtered.push(SidebarRow::Redaction(page, index));
+                }
             }
         }
         if filtered.is_empty() {
             let empty = if self.markup.is_empty()
-                && self
-                    .session
-                    .pages()
-                    .iter()
-                    .all(|p| p.shapes.is_empty() && p.signatures.is_empty())
-            {
+                && self.session.pages().iter().all(|p| {
+                    p.shapes.is_empty() && p.signatures.is_empty() && p.redactions.is_empty()
+                }) {
                 "No highlights, notes or shapes yet. Select text and choose Highlight, add a sticky note, or pick a drawing tool."
             } else {
                 "Nothing matches this filter"
@@ -6203,6 +6416,58 @@ impl PdfView {
                         }),
                     );
                     rows = rows.child(signature_row);
+                    continue;
+                }
+                if let SidebarRow::Redaction(page, index) = row {
+                    // Pending redaction marks (#445): removable until the
+                    // confirmed save, exactly like the other markup rows.
+                    let page_u32 = page as u32;
+                    let page_label = self.page_labels.label_for(page);
+                    let mut redaction_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div().flex().items_center().gap_1().child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Redaction · {page_label}")),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pdf-redaction-row-{page}-{index}"
+                                )))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.jump(page_u32, ScrollStrategy::Top);
+                                    this.reveal_hud(w, cx);
+                                    cx.notify();
+                                }))
+                                .child("Pending region"),
+                        );
+                    let delete_run = self.shell.workspace_run.clone();
+                    let delete = Command::Viewer(ViewerCommand::Pdf(PdfCommand::DeleteRedaction(
+                        page_u32, index,
+                    )));
+                    redaction_row = redaction_row.child(
+                        Button::new(SharedString::from(format!(
+                            "pdf-redaction-delete-{page}-{index}"
+                        )))
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .tooltip("Remove redaction mark")
+                        .on_click(move |_, w, cx| {
+                            if let Some(run) = &delete_run {
+                                run(delete, w, cx);
+                            }
+                        }),
+                    );
+                    rows = rows.child(redaction_row);
                     continue;
                 }
                 let SidebarRow::Shape(page, index, shape) = row else {
@@ -6912,6 +7177,9 @@ impl Render for PdfView {
                             | PdfCommand::SaveDocument
                             | PdfCommand::RevertToSaved
                             | PdfCommand::SaveCopy
+                            | PdfCommand::RedactRegion
+                            | PdfCommand::ApplyRedactions
+                            | PdfCommand::SaveRedactedCopy
                     ))
                 ) {
                     return page_editable;
@@ -7021,6 +7289,9 @@ impl Render for PdfView {
             .when(self.crop.is_some(), |el| el.child(self.crop_bar(cx)))
             .when_some(self.permission_dialog.as_ref(), |el, dialog| {
                 el.child(self.permissions_panel(dialog, cx))
+            })
+            .when(self.redaction_confirm.is_some(), |el| {
+                el.child(self.redaction_confirm_panel(cx))
             })
             .when(
                 self.permission_dialog.is_none() && self.crop.is_none(),
@@ -8795,6 +9066,7 @@ mod tests {
                         doc_id: 4390,
                         path: source.clone(),
                         expected: Some(stamp),
+                        redactions: Vec::new(),
                         reply: tx,
                     })
                     .unwrap();
@@ -8807,6 +9079,8 @@ mod tests {
                     .send(WorkerReq::SaveCopy {
                         doc_id: 4390,
                         source: source.clone(),
+                        suffix: "copy",
+                        redactions: Vec::new(),
                         reply: tx,
                     })
                     .unwrap();
@@ -8992,6 +9266,120 @@ mod tests {
                     cx,
                 );
                 assert_eq!(this.selected_shape, None);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn redact_tool_drag_marks_confirms_and_deletes_undoably(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        let (_path, window, dispatched) = edit_test_view(cx, "redact");
+        window
+            .update(cx, |this, w, cx| {
+                let left = (this.column_width(1.) - 612.) / 2.;
+                let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
+                let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
+                let press = |x: f64, y: f64| MouseDownEvent {
+                    position: pos(x, y),
+                    button: MouseButton::Left,
+                    ..Default::default()
+                };
+
+                // Activating the tool routes through the shared command
+                // surface and stays off the dirty list.
+                this.apply_pdf_command(PdfCommand::RedactRegion, w, cx);
+                assert!(this.redact_tool);
+                assert!(!this.is_dirty());
+
+                // A click is not a redaction region.
+                this.on_mouse_down(&press(300., 300.), w, cx);
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(300., 300.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(this.session.pages()[0].redactions.is_empty());
+
+                // A real drag commits exactly one undoable mark.
+                this.on_mouse_down(&press(153., 198.), w, cx);
+                this.on_mouse_move(
+                    &MouseMoveEvent {
+                        position: pos(459., 396.),
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(this.draw_draft.is_some(), "the draft is live mid-drag");
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(459., 396.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(this.draw_draft.is_none());
+                assert_eq!(this.session.pages()[0].redactions.len(), 1);
+                assert!(this.is_dirty() && this.can_undo());
+                assert!(matches!(
+                    dispatched.lock().unwrap().as_slice(),
+                    [Command::PromoteTab(_)]
+                ));
+                this.page_mutation = false;
+
+                // ⌘S with pending redactions opens the explicit
+                // confirmation instead of saving — nothing is destroyed
+                // silently, and the panel names the region and page.
+                let task = this.save_edits(cx);
+                assert!(
+                    smol::block_on(task).is_err(),
+                    "a close asking to save must keep the tab"
+                );
+                let confirm = this.redaction_confirm.clone().expect("the panel opens");
+                assert_eq!((confirm.regions, confirm.pages), (1, 1));
+                assert!(!this.saving_pdf, "an unconfirmed save never starts");
+
+                // Cancel keeps every pending mark.
+                this.cancel_redaction_confirmation(cx);
+                assert!(this.redaction_confirm.is_none());
+                assert!(this.is_dirty());
+
+                // Delete the mark through the shared command; the tool's
+                // CancelDrawTool also retires it.
+                this.apply_pdf_command(PdfCommand::DeleteRedaction(0, 0), w, cx);
+                assert!(this.session.pages()[0].redactions.is_empty());
+                this.page_mutation = false;
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+                assert_eq!(
+                    this.session.pages()[0].redactions.len(),
+                    1,
+                    "undo restores the mark"
+                );
+                this.page_mutation = false;
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+                assert!(this.session.pages()[0].redactions.is_empty());
+                assert!(!this.is_dirty() && !this.can_undo());
+
+                // Applying with nothing pending speaks instead of opening
+                // the panel.
+                this.apply_pdf_command(PdfCommand::ApplyRedactions, w, cx);
+                assert!(this.redaction_confirm.is_none());
+                assert!(this.edit_status.is_some());
+
+                // The shared cancel command retires the redact tool too
+                // (it stayed active for the whole flow above, like the
+                // drawing tools do), and the command toggles it back.
+                this.apply_pdf_command(PdfCommand::CancelDrawTool, w, cx);
+                assert!(!this.redact_tool);
+                this.apply_pdf_command(PdfCommand::RedactRegion, w, cx);
+                assert!(this.redact_tool);
             })
             .unwrap();
     }
@@ -9197,6 +9585,7 @@ mod tests {
                 doc_id: 4420,
                 path: source.clone(),
                 expected: Some(stamp),
+                redactions: Vec::new(),
                 reply: tx,
             })
             .unwrap();
@@ -9366,6 +9755,7 @@ mod tests {
                     shapes,
                     signatures: Vec::new(),
                     contents: Vec::new(),
+                    redactions: Vec::new(),
                 },
             )
             .expect("the shape mutation succeeds");
@@ -9522,6 +9912,7 @@ mod tests {
                 shapes: Vec::new(),
                 signatures: vec![ink.clone(), typed.clone()],
                 contents: contents.clone(),
+                redactions: Vec::new(),
             },
         )
         .expect("the signature mutation succeeds");
@@ -9550,6 +9941,7 @@ mod tests {
                 shapes: Vec::new(),
                 signatures: vec![ink.clone()],
                 contents: contents[..1].to_vec(),
+                redactions: Vec::new(),
             },
         )
         .expect("the tail replacement succeeds");
@@ -9588,6 +9980,294 @@ mod tests {
         );
 
         docs.remove(&4440);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// A redaction mark over the fixture's first text line: the string
+    /// starts at 72pt with a 24pt face on a 612×792 page, baseline at
+    /// 720pt from the bottom.
+    fn test_redaction_mark() -> omni_core::pdf_redact::RedactionMark {
+        omni_core::pdf_redact::RedactionMark::new((0.08, 0.03, 0.36, 0.12)).expect("valid mark")
+    }
+
+    /// One 612×792 page carrying a secret four ways under the top region —
+    /// page text, text inside a form XObject, image pixels and a sticky
+    /// note — plus a line of public text far below. All streams are
+    /// uncompressed, so an orphaned original would show up in a byte scan.
+    fn build_redaction_fixture(shared: bool) -> Vec<u8> {
+        fn stream(dict: &str, data: &str) -> String {
+            format!(
+                "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+                data.len()
+            )
+        }
+        let font = "/Font << /F1 3 0 R >>";
+        let resources = format!("/Resources << {font} /XObject << /Fm1 6 0 R /Im1 7 0 R >> >>");
+        let (tree, own) = if shared {
+            (resources.as_str(), "")
+        } else {
+            ("", resources.as_str())
+        };
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            format!("<< /Type /Pages /Kids [4 0 R 9 0 R] /Count 2 {tree} >>"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [8 0 R] {own} /Contents 5 0 R >>"
+            ),
+            stream(
+                "",
+                "BT /F1 24 Tf 72 720 Td (secret alpha) Tj ET\n/Fm1 Do\nq 120 0 0 12 72 682 cm /Im1 Do Q\nBT /F1 24 Tf 72 200 Td (public beta) Tj ET",
+            ),
+            stream(
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << {font} >>"
+                ),
+                "BT /F1 12 Tf 72 700 Td (secret formtext) Tj ET",
+            ),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 16 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                "secretpixels0000",
+            ),
+            "<< /Type /Annot /Subtype /Text /Rect [200 700 220 720] /Contents (secret note) >>"
+                .to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_owned(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    /// Whether `needle` appears in the file, raw or inside any Flate
+    /// stream.
+    fn pdf_bytes_contain(pdf: &[u8], needle: &str) -> bool {
+        let find = |hay: &[u8], n: &[u8]| hay.windows(n.len()).position(|w| w == n);
+        if find(pdf, needle.as_bytes()).is_some() {
+            return true;
+        }
+        let mut rest = pdf;
+        while let Some(at) = find(rest, b"stream") {
+            rest = &rest[at + 6..];
+            let body = rest
+                .strip_prefix(b"\r\n")
+                .or_else(|| rest.strip_prefix(b"\n"))
+                .unwrap_or(rest);
+            let mut out = Vec::new();
+            let _ = io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(body), &mut out);
+            if find(&out, needle.as_bytes()).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    const REDACTED_SECRETS: [&str; 4] = [
+        "secret alpha",
+        "secret formtext",
+        "secretpixels",
+        "secret note",
+    ];
+
+    /// The permanent-redaction guarantee (#445) through the real engine:
+    /// a pending mark destroys nothing, the confirmed save removes the
+    /// covered content from extraction, search and the file's bytes, the
+    /// region renders black, and no undo brings it back.
+    #[::core::prelude::v1::test]
+    fn worker_redaction_round_trip_scrubs_text_and_bakes_boxes() {
+        redaction_round_trip(4470, false);
+        // Resources inherited from the page tree, a common real layout.
+        redaction_round_trip(4480, true);
+    }
+
+    fn redaction_round_trip(base: u64, shared: bool) {
+        let Ok(worker) = ensure_engine() else {
+            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("omni-pdf-redact-{base}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("redact.pdf");
+        fs::write(&source, build_redaction_fixture(shared)).unwrap();
+        let original = fs::read(&source).unwrap();
+        for secret in REDACTED_SECRETS {
+            assert!(pdf_bytes_contain(&original, secret), "fixture: {secret}");
+        }
+
+        fn send<T>(worker: &PdfWorker, req: WorkerReq, rx: oneshot::Receiver<T>) -> T {
+            worker.tx.send(req).expect("worker alive");
+            smol::block_on(rx).expect("reply")
+        }
+        fn open(worker: &PdfWorker, doc_id: u64, path: &Path) {
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::Open {
+                doc_id,
+                path: path.to_path_buf(),
+                password: None,
+                reply: tx,
+            };
+            send(worker, req, rx).result.expect("open");
+        }
+        fn text(worker: &PdfWorker, doc_id: u64) -> String {
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::ExtractText {
+                doc_id,
+                page_index: 0,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            };
+            let page = send(worker, req, rx).expect("page extraction");
+            page.layout.map(|l| l.text).unwrap_or_default()
+        }
+        fn hits(worker: &PdfWorker, doc_id: u64, query: &str) -> usize {
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::Search {
+                doc_id,
+                query: query.to_owned(),
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            };
+            send(worker, req, rx).map_or(0, |m| m.len())
+        }
+        fn mutate(worker: &PdfWorker, doc_id: u64, mutation: PageMutation) -> Result<(), String> {
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::MutatePages {
+                doc_id,
+                mutation,
+                reply: tx,
+            };
+            send(worker, req, rx).map(|_| ())
+        }
+        let bake = |tail: usize, redactions: Vec<omni_core::pdf_redact::RedactionMark>| {
+            PageMutation::Shapes {
+                page: 0,
+                tail,
+                shapes: Vec::new(),
+                signatures: Vec::new(),
+                contents: Vec::new(),
+                redactions,
+            }
+        };
+        let edits = || {
+            vec![PageRedaction {
+                page: 0,
+                marks: vec![test_redaction_mark()],
+            }]
+        };
+        fn save(
+            worker: &PdfWorker,
+            doc_id: u64,
+            path: &Path,
+            expected: Option<Stamp>,
+            redactions: Vec<PageRedaction>,
+        ) -> Result<SaveOutcome, String> {
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::SaveDocument {
+                doc_id,
+                path: path.to_path_buf(),
+                expected,
+                redactions,
+                reply: tx,
+            };
+            send(worker, req, rx)
+        }
+
+        open(&worker, base, &source);
+        assert!(hits(&worker, base, "alpha") > 0);
+
+        // A pending mark destroys nothing, and removing it leaves the
+        // content intact.
+        mutate(&worker, base, bake(0, vec![test_redaction_mark()])).unwrap();
+        assert!(text(&worker, base).contains("secret alpha"));
+        mutate(&worker, base, bake(1, Vec::new())).unwrap();
+        assert!(text(&worker, base).contains("secret alpha"));
+        mutate(&worker, base, bake(0, vec![test_redaction_mark()])).unwrap();
+
+        // Save Redacted Copy scrubs the copy only.
+        let (tx, rx) = oneshot::channel();
+        let req = WorkerReq::SaveCopy {
+            doc_id: base,
+            source: source.clone(),
+            suffix: "redacted",
+            redactions: edits(),
+            reply: tx,
+        };
+        let copy = send(&worker, req, rx).expect("redacted copy");
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert!(
+            text(&worker, base).contains("secret alpha"),
+            "still pending"
+        );
+
+        // A refused write leaves the pending state intact too.
+        let stale = Stamp::synthetic(None, 1);
+        assert!(save(&worker, base, &source, Some(stale), edits()).is_err());
+        assert!(text(&worker, base).contains("secret alpha"));
+
+        let check = |doc_id: u64, path: &Path| {
+            let saved = fs::read(path).unwrap();
+            for secret in REDACTED_SECRETS {
+                assert!(
+                    !pdf_bytes_contain(&saved, secret),
+                    "{secret} survives in the bytes of {path:?}"
+                );
+            }
+            open(&worker, doc_id, path);
+            assert!(!text(&worker, doc_id).contains("secret"));
+            assert_eq!(hits(&worker, doc_id, "secret"), 0);
+            assert!(text(&worker, doc_id).contains("public beta"));
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::Raster {
+                doc_id,
+                page_index: 0,
+                pixel_w: 153,
+                pixel_h: 198,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            };
+            let bitmap = send(&worker, req, rx).expect("raster");
+            let pixel = |x: u32, y: u32| {
+                let at = ((y * bitmap.width + x) * 4) as usize;
+                bitmap.bgra[at..at + 3].to_vec()
+            };
+            for (x, y) in [(39, 17), (30, 20), (45, 15)] {
+                assert!(pixel(x, y).iter().all(|&c| c < 12), "black at ({x},{y})");
+            }
+            assert!(pixel(130, 100).iter().all(|&c| c > 200), "margin stays");
+        };
+        check(base + 1, &copy);
+
+        // The confirmed in-place save is permanent: file, live document
+        // and history.
+        save(&worker, base, &source, None, edits()).expect("redacted save");
+        check(base + 2, &source);
+        assert!(!text(&worker, base).contains("secret"));
+        assert!(mutate(&worker, base, PageMutation::Undo).is_err());
+
+        for doc_id in [base, base + 1, base + 2] {
+            worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+        }
         fs::remove_dir_all(dir).ok();
     }
 
@@ -9858,6 +10538,7 @@ mod tests {
                 doc_id,
                 path: saved_path.clone(),
                 expected: None,
+                redactions: Vec::new(),
                 reply: tx,
             })
             .unwrap();
@@ -9902,6 +10583,7 @@ mod tests {
                 doc_id: doc_id2,
                 path: source.clone(),
                 expected: Some(stamp),
+                redactions: Vec::new(),
                 reply: ctx,
             })
             .unwrap();
@@ -9918,6 +10600,7 @@ mod tests {
                 doc_id: doc_id2,
                 path: source.clone(),
                 expected: Some(first.stamp),
+                redactions: Vec::new(),
                 reply: stx,
             })
             .unwrap();
@@ -10014,6 +10697,8 @@ mod tests {
             .send(WorkerReq::SaveCopy {
                 doc_id,
                 source: source.clone(),
+                suffix: "copy",
+                redactions: Vec::new(),
                 reply: tx,
             })
             .unwrap();
@@ -10038,7 +10723,7 @@ mod tests {
             "the in-worker document still serves the original"
         );
         worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
-        worker.tx.send(WorkerReq::Close { doc_id: 4451 }).unwrap();
+        worker.tx.send(WorkerReq::Close { doc_id: 4461 }).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

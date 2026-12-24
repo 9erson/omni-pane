@@ -5582,6 +5582,7 @@ dependencies = [
  "block2",
  "calamine",
  "chrono",
+ "flate2",
  "futures",
  "gpui",
  "gpui-component",

@@ -12,6 +12,7 @@
 //! crop requests travel with the entry through reorders and history.
 
 use crate::pdf_markup::{CanvasShape, MarkupColor, MarkupKind};
+use crate::pdf_redact::RedactionMark;
 use crate::pdf_signature::SignaturePlacement;
 use std::path::PathBuf;
 
@@ -194,6 +195,12 @@ pub struct PdfPageEntry {
     /// the worker bakes them into page content, so they ride page moves
     /// and die with page deletion automatically.
     pub signatures: Vec<SignaturePlacement>,
+    /// Pending redaction marks on this page (#445), in mark order. The
+    /// worker bakes each mark as an opaque box immediately (the live
+    /// preview), but the mark stays session-owned: the underlying text is
+    /// only scrubbed — permanently — by the confirmed save, and removing
+    /// the mark before that save removes the box with it.
+    pub redactions: Vec<RedactionMark>,
 }
 
 /// What an applied operation did, so the rail can follow the pages it
@@ -292,6 +299,15 @@ pub enum PdfEditOp {
     },
     /// Delete the signature at `index` within `page` (#444).
     DeleteSignature { page: usize, index: usize },
+    /// Mark a rectangular region of `page` for redaction (#445). The mark
+    /// travels as normalized `(x, y, w, h)` from the top left; the worker
+    /// bakes an opaque box over it immediately while the underlying text
+    /// survives until the confirmed save scrubs it.
+    AddRedaction { page: usize, mark: RedactionMark },
+    /// Remove the pending redaction mark at `index` within `page` (#445).
+    /// Refused after nothing has been marked; before the confirmed save a
+    /// removed mark leaves nothing behind in the file.
+    DeleteRedaction { page: usize, index: usize },
 }
 
 /// One undo/redo snapshot of the whole logical document: the page list
@@ -343,6 +359,7 @@ impl PdfEditSession {
                     crop: None,
                     shapes: Vec::new(),
                     signatures: Vec::new(),
+                    redactions: Vec::new(),
                 })
                 .collect(),
         )
@@ -378,6 +395,13 @@ impl PdfEditSession {
         let outcome = match op {
             PdfEditOp::CropPages { indices, bounds } => {
                 let indices = normalized(indices, self.state.pages.len())?;
+                // Cropping re-frames the space marks are measured in.
+                if indices
+                    .iter()
+                    .any(|&i| !self.state.pages[i].redactions.is_empty())
+                {
+                    return Err("Apply or remove the redactions before cropping".to_owned());
+                }
                 for &i in &indices {
                     self.state.pages[i].crop = Some(*bounds);
                 }
@@ -449,6 +473,11 @@ impl PdfEditSession {
                 for &i in &indices {
                     let entry = &mut self.state.pages[i];
                     entry.rotation = entry.rotation.apply_delta(*quarter_turns);
+                    // Marks are in rendered-page space, so they turn with
+                    // the page and keep covering the same content.
+                    for mark in &mut entry.redactions {
+                        *mark = mark.rotated(*quarter_turns);
+                    }
                 }
                 PdfEditOutcome {
                     changed: true,
@@ -467,6 +496,7 @@ impl PdfEditSession {
                         crop: None,
                         shapes: Vec::new(),
                         signatures: Vec::new(),
+                        redactions: Vec::new(),
                     },
                 );
                 PdfEditOutcome {
@@ -493,6 +523,7 @@ impl PdfEditSession {
                         crop: None,
                         shapes: Vec::new(),
                         signatures: Vec::new(),
+                        redactions: Vec::new(),
                     })
                     .collect::<Vec<_>>();
                 self.state.pages.splice(*at..*at, entries);
@@ -640,6 +671,48 @@ impl PdfEditSession {
                 let list = &mut self.state.pages[*page].signatures;
                 if *index >= list.len() {
                     return Err(format!("Signature {} is out of range", index + 1));
+                }
+                list.remove(*index);
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            // Redaction marks (#445) share the baked-markup pipeline with
+            // shapes and signatures: session-owned, undoable pre-save, one
+            // markup epoch bump per change.
+            PdfEditOp::AddRedaction { page, mark } => {
+                self.markup_page_bounds(*page)?;
+                let list = &mut self.state.pages[*page].redactions;
+                // The mark must survive a validation round trip: a
+                // hand-built mark off the page or below the minimum
+                // extent refuses here, exactly like the signature
+                // placement's round trip.
+                if RedactionMark::new(mark.rect) != Some(*mark) {
+                    return Err("The redaction region is too small or off the page".to_owned());
+                }
+                if list.len() >= crate::pdf_redact::MAX_REDACTIONS_PER_PAGE {
+                    return Err("This page has too many redaction marks".to_owned());
+                }
+                if list.contains(&mark) {
+                    return Ok(PdfEditOutcome {
+                        changed: false,
+                        affected_at: None,
+                    });
+                }
+                list.push(*mark);
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::DeleteRedaction { page, index } => {
+                self.markup_page_bounds(*page)?;
+                let list = &mut self.state.pages[*page].redactions;
+                if *index >= list.len() {
+                    return Err(format!("Redaction mark {} is out of range", index + 1));
                 }
                 list.remove(*index);
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
@@ -1655,6 +1728,138 @@ fn shapes_ride_page_edits_and_die_with_their_page() {
     assert_eq!(s.pages()[0].shapes, vec![test_ink()]);
 }
 
+// --- Redaction marks (#445): pending, undoable, riding the pages ---
+
+#[cfg(test)]
+fn redaction_mark(rect: (f64, f64, f64, f64)) -> crate::pdf_redact::RedactionMark {
+    crate::pdf_redact::RedactionMark::new(rect).expect("test rect is valid")
+}
+
+#[test]
+fn redaction_add_delete_undo_and_validation() {
+    let mut s = PdfEditSession::original(2);
+    // A well-formed region marks the page and dirties the session.
+    assert!(
+        s.apply(&PdfEditOp::AddRedaction {
+            page: 0,
+            mark: redaction_mark((0.1, 0.1, 0.4, 0.2)),
+        })
+        .unwrap()
+        .changed
+    );
+    assert_eq!(s.pages()[0].redactions.len(), 1);
+    assert!(s.is_dirty() && s.can_undo());
+    assert_eq!(
+        s.pages()[0].redactions[0].rect,
+        (0.1, 0.1, 0.4, 0.2),
+        "the mark carries the normalized rect verbatim"
+    );
+
+    // Re-marking the exact same region is a no-op: no history entry.
+    assert!(
+        !s.apply(&PdfEditOp::AddRedaction {
+            page: 0,
+            mark: redaction_mark((0.1, 0.1, 0.4, 0.2)),
+        })
+        .unwrap()
+        .changed
+    );
+
+    // Degenerate, too-small and non-finite marks refuse without trace:
+    // the validation round trip catches hand-built marks.
+    for bad in [
+        (0.1, 0.1, 0.0, 0.2),
+        (0.1, 0.1, 0.001, 0.2),
+        (0.1, f64::NAN, 0.2, 0.2),
+    ] {
+        let bogus = crate::pdf_redact::RedactionMark { rect: bad };
+        assert!(
+            s.apply(&PdfEditOp::AddRedaction {
+                page: 0,
+                mark: bogus,
+            })
+            .is_err(),
+            "{bad:?} must refuse"
+        );
+    }
+    assert!(!s.can_redo());
+
+    // Out-of-range pages refuse.
+    assert!(
+        s.apply(&PdfEditOp::AddRedaction {
+            page: 5,
+            mark: redaction_mark((0.1, 0.1, 0.2, 0.2)),
+        })
+        .is_err()
+    );
+
+    // Deleting the mark returns the page to unmarked; undo brings it back.
+    assert!(
+        s.apply(&PdfEditOp::DeleteRedaction { page: 0, index: 0 })
+            .unwrap()
+            .changed
+    );
+    assert!(s.pages()[0].redactions.is_empty());
+    // Deleting past the end refuses honestly.
+    assert!(
+        s.apply(&PdfEditOp::DeleteRedaction { page: 0, index: 0 })
+            .is_err(),
+        "nothing left to delete"
+    );
+    assert!(s.undo(), "undo the delete");
+    assert_eq!(s.pages()[0].redactions.len(), 1);
+    assert!(s.undo(), "undo the add");
+    assert!(s.pages()[0].redactions.is_empty());
+    assert!(!s.is_dirty() && !s.can_undo());
+}
+
+#[test]
+fn redactions_are_capped_per_page_like_the_other_markup() {
+    let mut s = PdfEditSession::original(1);
+    for i in 0..crate::pdf_redact::MAX_REDACTIONS_PER_PAGE {
+        // Stack tiny non-overlapping marks down the page.
+        let y = (i as f64 * 0.006).min(0.99);
+        s.apply(&PdfEditOp::AddRedaction {
+            page: 0,
+            mark: redaction_mark((0.1, y, 0.3, crate::pdf_redact::MIN_REDACTION_EXTENT)),
+        })
+        .unwrap_or_else(|e| panic!("mark {i} refused: {e}"));
+    }
+    assert_eq!(
+        s.pages()[0].redactions.len(),
+        crate::pdf_redact::MAX_REDACTIONS_PER_PAGE
+    );
+    let refused = s.apply(&PdfEditOp::AddRedaction {
+        page: 0,
+        mark: redaction_mark((0.1, 0.5, 0.3, 0.05)),
+    });
+    assert!(refused.is_err(), "the cap is honest");
+    assert!(!s.can_redo(), "a refused op records nothing");
+}
+
+#[test]
+fn redaction_marks_ride_page_edits_and_die_with_their_page() {
+    let mut s = PdfEditSession::original(3);
+    s.apply(&PdfEditOp::AddRedaction {
+        page: 1,
+        mark: redaction_mark((0.2, 0.2, 0.3, 0.3)),
+    })
+    .unwrap();
+    s.apply(&PdfEditOp::MovePages {
+        indices: vec![1],
+        to: 0,
+    })
+    .unwrap();
+    assert_eq!(s.pages()[0].redactions.len(), 1, "the mark rides the move");
+    assert!(s.pages()[2].redactions.is_empty());
+
+    s.apply(&PdfEditOp::DeletePages { indices: vec![0] })
+        .unwrap();
+    assert!(s.pages().iter().all(|p| p.redactions.is_empty()));
+    assert!(s.undo());
+    assert_eq!(s.pages()[0].redactions.len(), 1, "undo restores page+mark");
+}
+
 #[test]
 fn shape_ops_refuse_out_of_range_and_invalid_shapes() {
     let mut s = PdfEditSession::original(2);
@@ -1884,5 +2089,32 @@ fn signatures_per_page_are_capped() {
     assert_eq!(
         s.pages()[0].signatures.len(),
         crate::pdf_signature::MAX_SIGNATURES_PER_PAGE
+    );
+}
+
+#[test]
+fn redaction_marks_turn_with_their_page_and_block_cropping() {
+    let mut s = PdfEditSession::original(1);
+    s.apply(&PdfEditOp::AddRedaction {
+        page: 0,
+        mark: redaction_mark((0.1, 0.2, 0.3, 0.4)),
+    })
+    .unwrap();
+    s.apply(&PdfEditOp::RotatePages {
+        indices: vec![0],
+        quarter_turns: 1,
+    })
+    .unwrap();
+    let (x, y, w, h) = s.pages()[0].redactions[0].rect;
+    for (got, want) in [(x, 0.4), (y, 0.1), (w, 0.4), (h, 0.3)] {
+        assert!((got - want).abs() < 1e-9, "{got} != {want}");
+    }
+    let crop = CropBox::new((0., 0., 100., 100.)).unwrap();
+    assert!(
+        s.apply(&PdfEditOp::CropPages {
+            indices: vec![0],
+            bounds: crop,
+        })
+        .is_err()
     );
 }

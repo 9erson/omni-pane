@@ -23,17 +23,20 @@
 
 use super::*;
 use omni_core::pdf_markup::{CanvasShape, SHAPE_STROKE_POINTS, ShapePath, shape_paths_in_points};
+use omni_core::pdf_redact::RedactionMark;
 use omni_core::pdf_signature::{
     SignatureContent, SignaturePlacement, signature_strokes_in_points, typed_rect_in_points,
 };
 
-/// Replace a page's baked markup region (#443/#444) with `shapes` and
-/// `signatures`: drop the previous `tail` objects, then draw each shape as
-/// one path object and each signature as one page object — a stroked path
-/// for ink, a text object for typed — so the tail always holds exactly
-/// `shapes.len() + signatures.len()` objects in that order. Runs on the
-/// staged copy `mutate_document_in_worker` prepares, so a failure never
-/// leaves a half-drawn tail behind.
+/// Replace a page's baked markup region (#443/#444) with `shapes`,
+/// `signatures` and the pending redaction `marks`: drop the previous
+/// `tail` objects, then draw each shape as one path object, each signature
+/// as one page object and each mark as one opaque box — so the tail always
+/// holds exactly `shapes.len() + signatures.len() + marks.len()` objects in
+/// that order. Nothing under a mark is removed here: that happens only in
+/// the confirmed save (`redact::apply_redaction_scrub`). Runs on the staged
+/// copy `mutate_document_in_worker` prepares, so a failure never leaves a
+/// half-drawn tail behind.
 pub(super) fn apply_shape_mutation(
     doc: &mut PdfDocument<'_>,
     page_index: u32,
@@ -41,6 +44,7 @@ pub(super) fn apply_shape_mutation(
     shapes: &[CanvasShape],
     signatures: &[SignaturePlacement],
     contents: &[SignatureContent],
+    marks: &[RedactionMark],
 ) -> Result<(), String> {
     let idx = u16::try_from(page_index).map_err(|_| "Page index out of bounds".to_owned())?;
     // The page box and rotation come off the live page first; the values
@@ -53,6 +57,15 @@ pub(super) fn apply_shape_mutation(
         let quarters = rotation_quarters(page.rotation().map_err(|_| "Invalid page rotation")?);
         (quarters, markup::visible_box(&page)?)
     };
+    // The redaction regions in unrotated page points: the frame the scrub
+    // removes objects from and the boxes bake into.
+    let targets = marks
+        .iter()
+        .map(|mark| {
+            mark.points_in(visible, quarters)
+                .ok_or("Cannot read the page boxes")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     // The stroked path objects (line shafts, arrow heads, ink, signature
     // ink) build against the document's bindings, so they are pre-built
     // before the page is borrowed mutably; pdfium-render exposes no
@@ -216,6 +229,20 @@ pub(super) fn apply_shape_mutation(
         page.objects_mut()
             .add_object(object)
             .map_err(|_| "Cannot draw the signature".to_owned())?;
+    }
+    // 2c. Draw each redaction mark as one opaque black box (#445). The
+    //     boxes close the tail: a shape edit on a redacted page redraws
+    //     them with everything else, and the post-save marks keep them
+    //     baked permanently.
+    for &(l, b, r, t) in &targets {
+        page.objects_mut()
+            .create_path_object_rect(
+                PdfRect::new_from_values(b as f32, l as f32, t as f32, r as f32),
+                None,
+                None,
+                Some(redact::redaction_fill()),
+            )
+            .map_err(|_| "Cannot bake the redaction box".to_owned())?;
     }
     // 3. Commit: with `Manual` strategy nothing regenerated along the
     //    way, and the save path serializes only regenerated content.

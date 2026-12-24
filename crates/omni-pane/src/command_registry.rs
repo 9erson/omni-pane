@@ -1224,6 +1224,25 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         pdf(PdfCommand::CancelDrawTool),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
+    // Permanent redaction (#445): mark regions, confirm explicitly, and
+    // only then destroy the covered text and pixels on save. The confirm
+    // and redacted-copy rows sit beside the save rows for palette and
+    // menu parity.
+    spec(
+        "Redact Region",
+        pdf(PdfCommand::RedactRegion),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Apply Redactions…",
+        pdf(PdfCommand::ApplyRedactions),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Save Redacted Copy…",
+        pdf(PdfCommand::SaveRedactedCopy),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
     // Signatures (#444): capture, manage and place through the encrypted
     // local library. The capture panel doubles as the manager (it lists,
     // places and deletes saved signatures), so one registry row covers

@@ -59,6 +59,7 @@ impl PdfView {
         }
         self.crop = None;
         self.clear_selection();
+        self.redact_tool = false;
         self.draw_tool = Some(kind);
         self.draw_draft = None;
         self.selected_shape = None;

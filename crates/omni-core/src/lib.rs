@@ -63,6 +63,7 @@ pub mod pdf_links;
 pub mod pdf_markup;
 pub mod pdf_permissions;
 pub mod pdf_reading;
+pub mod pdf_redact;
 pub mod pdf_selection;
 pub mod pdf_signature;
 pub mod print_options;

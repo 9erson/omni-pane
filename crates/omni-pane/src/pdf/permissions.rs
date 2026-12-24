@@ -94,6 +94,11 @@ impl PdfView {
         if self.permission_dialog.is_some() || self.saving_pdf || self.exporting.is_some() {
             return;
         }
+        if let Some(reason) = self.redaction_export_blocker() {
+            self.export_message = Some(reason.into());
+            cx.notify();
+            return;
+        }
         if self.doc.is_none() || self.page_mutation {
             self.export_message =
                 Some("Wait for an unlocked PDF to finish loading or editing".into());

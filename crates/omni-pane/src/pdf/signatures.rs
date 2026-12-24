@@ -549,57 +549,62 @@ impl PdfView {
         );
     }
 
-    /// Apply one shape-or-signature op (#443/#444) through the shared
-    /// page-edit session: the pure `PdfEditOp` keeps the dirty flag and
-    /// history honest while the worker mutation carries the page's full
-    /// post-op shape and signature lists plus the pre-op tail count, so
-    /// one staged write redraws exactly the baked region.
+    /// Apply one shape-, signature- or redaction op (#443/#444/#445)
+    /// through the shared page-edit session: the pure `PdfEditOp` keeps
+    /// the dirty flag and history honest while the worker mutation
+    /// carries the page's full post-op shape, signature and redaction
+    /// lists plus the pre-op tail count, so one staged write redraws
+    /// exactly the baked region.
     pub(super) fn apply_baked_markup_op(
         &mut self,
         op: PdfEditOp,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (page, tail, shapes, signatures, contents) = match &op {
+        let (page, tail, shapes, signatures, contents, redactions) = match &op {
             PdfEditOp::AddShape { page, shape } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
+                let redactions = self.redaction_list(*page);
                 let contents = self.signature_contents_for(&signatures);
-                let tail = shapes.len() + signatures.len();
+                let tail = shapes.len() + signatures.len() + redactions.len();
                 let mut next = shapes.clone();
                 next.push(shape.clone());
-                (*page as u32, tail, next, signatures, contents)
+                (*page as u32, tail, next, signatures, contents, redactions)
             }
             PdfEditOp::EditShape { page, index, shape } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
+                let redactions = self.redaction_list(*page);
                 let contents = self.signature_contents_for(&signatures);
-                let tail = shapes.len() + signatures.len();
+                let tail = shapes.len() + signatures.len() + redactions.len();
                 let mut next = shapes.clone();
                 if *index < next.len() {
                     next[*index] = shape.clone();
                 }
-                (*page as u32, tail, next, signatures, contents)
+                (*page as u32, tail, next, signatures, contents, redactions)
             }
             PdfEditOp::DeleteShape { page, index } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
+                let redactions = self.redaction_list(*page);
                 let contents = self.signature_contents_for(&signatures);
-                let tail = shapes.len() + signatures.len();
+                let tail = shapes.len() + signatures.len() + redactions.len();
                 let mut next = shapes.clone();
                 if *index < next.len() {
                     next.remove(*index);
                 }
-                (*page as u32, tail, next, signatures, contents)
+                (*page as u32, tail, next, signatures, contents, redactions)
             }
             PdfEditOp::AddSignature { page, placement } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
-                let tail = shapes.len() + signatures.len();
+                let redactions = self.redaction_list(*page);
+                let tail = shapes.len() + signatures.len() + redactions.len();
                 let mut next = signatures.clone();
                 next.push(placement.clone());
                 let contents = self.signature_contents_for(&next);
-                (*page as u32, tail, shapes, next, contents)
+                (*page as u32, tail, shapes, next, contents, redactions)
             }
             PdfEditOp::EditSignature {
                 page,
@@ -608,24 +613,46 @@ impl PdfView {
             } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
-                let tail = shapes.len() + signatures.len();
+                let redactions = self.redaction_list(*page);
+                let tail = shapes.len() + signatures.len() + redactions.len();
                 let mut next = signatures.clone();
                 if *index < next.len() {
                     next[*index] = placement.clone();
                 }
                 let contents = self.signature_contents_for(&next);
-                (*page as u32, tail, shapes, next, contents)
+                (*page as u32, tail, shapes, next, contents, redactions)
             }
             PdfEditOp::DeleteSignature { page, index } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
-                let tail = shapes.len() + signatures.len();
+                let redactions = self.redaction_list(*page);
+                let tail = shapes.len() + signatures.len() + redactions.len();
                 let mut next = signatures.clone();
                 if *index < next.len() {
                     next.remove(*index);
                 }
                 let contents = self.signature_contents_for(&next);
-                (*page as u32, tail, shapes, next, contents)
+                (*page as u32, tail, shapes, next, contents, redactions)
+            }
+            PdfEditOp::AddRedaction { page, mark } => {
+                let shapes = self.shape_list(*page);
+                let signatures = self.signature_list(*page);
+                let contents = self.signature_contents_for(&signatures);
+                let tail = shapes.len() + signatures.len() + self.redaction_list(*page).len();
+                let mut next = self.redaction_list(*page);
+                next.push(mark.clone());
+                (*page as u32, tail, shapes, signatures, contents, next)
+            }
+            PdfEditOp::DeleteRedaction { page, index } => {
+                let shapes = self.shape_list(*page);
+                let signatures = self.signature_list(*page);
+                let contents = self.signature_contents_for(&signatures);
+                let tail = shapes.len() + signatures.len() + self.redaction_list(*page).len();
+                let mut next = self.redaction_list(*page);
+                if *index < next.len() {
+                    next.remove(*index);
+                }
+                (*page as u32, tail, shapes, signatures, contents, next)
             }
             _ => return,
         };
@@ -652,6 +679,7 @@ impl PdfView {
                 shapes,
                 signatures,
                 contents,
+                redactions,
             },
             false,
             window,

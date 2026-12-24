@@ -479,6 +479,19 @@ pub(crate) enum PdfCommand {
     DrawInk,
     /// Deactivate the drawing tool and clear any draft or shape selection.
     CancelDrawTool,
+    /// Toggle the redact tool (#445): dragging a rectangle on the page
+    /// marks a pending region for permanent redaction.
+    RedactRegion,
+    /// Open the explicit redaction confirmation (#445), naming the
+    /// pending regions and pages and what a confirmed save destroys.
+    /// Nothing is scrubbed until one of its save buttons runs.
+    ApplyRedactions,
+    /// Save a never-overwrite sibling whose marked regions hold no
+    /// recoverable text (#445), via the same explicit confirmation. The
+    /// original file stays untouched.
+    SaveRedactedCopy,
+    /// Remove the pending redaction mark at `(page, index)` (#445).
+    DeleteRedaction(u32, usize),
     /// Delete the canvas shape at `(page, index)` (#443).
     DeleteShape(u32, usize),
     /// Cycle the canvas shape at `(page, index)` to the next palette
