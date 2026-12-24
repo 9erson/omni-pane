@@ -503,7 +503,7 @@ fn expanding_batch_job_shows_outcomes_copy_reveal_and_open(cx: &mut TestAppConte
     cx.run_until_parked();
 
     h.dispatch(cx, Command::ShowJobs);
-    h.click(cx, "jobs-expand-Mixed Batch");
+    h.click(cx, "jobs-expand-JobId(1)");
 
     let mut visual = VisualTestContext::from_window(h.window.into(), cx);
     visual.update(|window, cx| window.draw(cx).clear());
@@ -517,6 +517,21 @@ fn expanding_batch_job_shows_outcomes_copy_reveal_and_open(cx: &mut TestAppConte
     h.click(cx, "job-outcome-copy-2");
     let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
     assert_eq!(copied.as_deref(), Some("Permission denied: bad.txt"));
+
+    // Clicking the error text itself copies too.
+    cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("stale".into())));
+    h.click(cx, "job-outcome-error-JobId(1)-2");
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("Permission denied: bad.txt"));
+
+    // A deleted output is reported, not opened as an empty tab.
+    std::fs::rename(&expected_out, base.join("moved.out")).unwrap();
+    h.click(cx, "job-outcome-open-0");
+    h.workspace.read_with(cx, |ws, _| {
+        assert!(ws.has_overlay());
+        assert!(ws.state.tab_for_path(&expected_out).is_none());
+    });
+    std::fs::rename(base.join("moved.out"), &expected_out).unwrap();
 
     // Per-item Reveal in Finder routes through unified reveal seam.
     crate::finder_reveal::begin_reveal_capture();
@@ -681,6 +696,95 @@ fn quit_guard_prompts_with_active_count_and_cancels_on_confirm(cx: &mut TestAppC
     cx.update(|cx| {
         assert_eq!(JobManager::global(cx).read(cx).active_count(), 0);
     });
+}
+
+#[gpui::test]
+fn quit_guard_covers_every_window_and_prompts_once(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let (other, other_ws) = window(cx, vec![]);
+    other
+        .update(cx, |_, w, cx| {
+            other_ws.update(cx, |ws, cx| {
+                ws.run(Command::NewFile, w, cx);
+                let id = ws.state.current();
+                let input = ws
+                    .views
+                    .get(&id)
+                    .and_then(|v| v.as_editor())
+                    .unwrap()
+                    .clone();
+                input.update(cx, |input, cx| input.insert("unsaved", w, cx));
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let _held = cx.update(|cx| {
+        let job = Job::new(
+            JobKind::Convert,
+            ConcurrencyClass::HeavyExclusive,
+            "Held",
+            vec!["a".into()],
+            |_, _| Ok(()),
+        );
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.start_held(job, cx))
+    });
+
+    h.dispatch(cx, Command::Quit);
+    let (_, detail) = cx.pending_prompt().expect("quit prompt");
+    assert!(detail.contains("recovered at next launch"), "{detail}");
+
+    // A second window asking to quit adds no second prompt.
+    other
+        .update(cx, |_, w, cx| {
+            other_ws.update(cx, |ws, cx| ws.run(Command::Quit, w, cx));
+        })
+        .unwrap();
+    cx.simulate_prompt_answer("Wait");
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+}
+
+#[gpui::test]
+fn an_open_popover_repaints_elapsed_time_every_second(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let _held = cx.update(|cx| {
+        let job = Job::new(
+            JobKind::Convert,
+            ConcurrencyClass::HeavyExclusive,
+            "Held",
+            vec!["a".into()],
+            |_, _| Ok(()),
+        );
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.start_held(job, cx))
+    });
+    h.dispatch(cx, Command::ShowJobs);
+    cx.run_until_parked();
+    let repaints = Rc::new(Cell::new(0));
+    let count = repaints.clone();
+    cx.update(|cx| {
+        cx.observe(&h.workspace, move |_, _| count.set(count.get() + 1))
+            .detach();
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(repaints.get() >= 1);
+}
+
+#[gpui::test]
+fn show_jobs_from_the_palette_drops_the_remembered_focus(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    h.dispatch(cx, Command::Palette);
+    h.window
+        .update(cx, |_, w, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                assert!(ws.palette_prior_focus.is_some());
+                ws.run_palette_command(Command::ShowJobs, w, cx);
+                assert!(ws.palette_prior_focus.is_none());
+                assert!(ws.palette_files_focus.is_none());
+            });
+        })
+        .unwrap();
 }
 
 fn has_stage_dirs(dir: &Path) -> bool {

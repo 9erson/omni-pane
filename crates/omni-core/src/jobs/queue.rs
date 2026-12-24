@@ -294,6 +294,15 @@ impl JobQueue {
         record.progress = lock(&record.live).clone();
         if record.report.failed_items.is_empty() {
             record.job = None;
+        } else if let Some(job) = &mut record.job {
+            // Keep only what a retry needs; history holds up to 50 of these.
+            job.items = record
+                .report
+                .failed_items
+                .iter()
+                .filter_map(|index| job.items.get(*index).cloned())
+                .collect();
+            record.report.failed_items = (0..job.items.len()).collect();
         }
         (self.sink)(record.log_event());
         self.recent.push_back(record);
@@ -585,6 +594,8 @@ mod tests {
         let run = queue.start_ready(0).remove(0);
         finish(&mut queue, run, 1);
         let record = queue.get(id).unwrap();
+        assert_eq!(record.job.as_ref().unwrap().items, [items[1].clone()]);
+        assert_eq!(record.item_count(), 3);
         assert_eq!(record.state(), JobState::CompletedWithErrors);
         assert_eq!(record.summary().to_string(), "Processed 2 files · 1 failed");
         assert!(record.outcomes().contains(&JobItemOutcome::Failed {

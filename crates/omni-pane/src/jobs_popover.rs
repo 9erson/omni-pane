@@ -5,9 +5,10 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FocusHandle, KeyDownEvent, SharedString, Window, div,
+    AnyElement, ClipboardItem, Context, FocusHandle, KeyDownEvent, SharedString, Task, Window, div,
     prelude::*, px,
 };
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable, spinner::Spinner};
@@ -17,17 +18,35 @@ use omni_core::tab_footer::format_bytes;
 use crate::Workspace;
 use crate::commands::{Command, Overlay};
 
+const ELAPSED_TICK: Duration = Duration::from_secs(1);
+
 /// Runtime-only state of an open Job Activity Popover. Dropped when closed
 /// and never persisted.
 pub(crate) struct JobsPopover {
     pub(crate) focus: FocusHandle,
     /// Jobs whose per-item outcome rows are expanded.
     pub(crate) expanded: BTreeSet<JobId>,
+    /// Repaints the elapsed labels; dropped with the popover.
+    _tick: Task<()>,
 }
 
 impl JobsPopover {
-    pub(crate) fn new(focus: FocusHandle) -> Self {
+    pub(crate) fn new(focus: FocusHandle, cx: &mut Context<Workspace>) -> Self {
+        let tick = cx.spawn(async |this, cx| {
+            loop {
+                cx.background_executor().timer(ELAPSED_TICK).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.jobs.read(cx).has_active() {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
         Self {
+            _tick: tick,
             focus,
             expanded: BTreeSet::new(),
         }
@@ -53,7 +72,7 @@ impl Workspace {
         }
         let focus = cx.focus_handle();
         w.focus(&focus);
-        self.set_overlay(Overlay::Jobs(JobsPopover::new(focus)));
+        self.set_overlay(Overlay::Jobs(JobsPopover::new(focus, cx)));
         self.ensure_visible(w, cx);
         cx.notify();
     }
@@ -68,6 +87,28 @@ impl Workspace {
         self.ensure_visible(w, cx);
         self.focus_current(w, cx);
         cx.notify();
+    }
+
+    /// Open a job's output, unless it has since been moved or deleted: opening
+    /// a missing path would leave an empty tab and a Recents entry.
+    pub(crate) fn open_job_output(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.exists() {
+            let name = short_name(&path);
+            self.report_toast(format!("{name} was moved or deleted"), cx);
+            return;
+        }
+        self.close_jobs_popover(w, cx);
+        self.open_path(path, false, w, cx);
+    }
+
+    fn copy_job_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(message.to_owned()));
+        self.report_toast("Error reason copied", cx);
     }
 
     pub(crate) fn jobs_popover_toggle_expanded(&mut self, id: JobId, cx: &mut Context<Self>) {
@@ -319,8 +360,7 @@ fn render_outcome_row(
                             .on_click(cx.listener(
                                 move |this, _, w, cx| {
                                     cx.stop_propagation();
-                                    this.close_jobs_popover(w, cx);
-                                    this.open_path(open_target.clone(), false, w, cx);
+                                    this.open_job_output(open_target.clone(), w, cx);
                                 },
                             )),
                         ),
@@ -362,6 +402,8 @@ fn render_outcome_row(
             message,
         } => {
             let copy_text = message.clone();
+            let text_copy = message.clone();
+            let error_selector = format!("job-outcome-error-{raw_id}-{index}");
             div()
                 .id(SharedString::from(format!("job-outcome-{raw_id}-{index}")))
                 .debug_selector(move || format!("job-outcome-failed-{index}"))
@@ -390,9 +432,16 @@ fn render_outcome_row(
                         )
                         .child(
                             div()
+                                .id(SharedString::from(error_selector.clone()))
+                                .debug_selector(move || error_selector.clone())
                                 .min_w_0()
                                 .truncate()
-                                .child(format!("{source_name} — {message}")),
+                                .cursor_pointer()
+                                .child(format!("{source_name} — {message}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.copy_job_error(&text_copy, cx);
+                                })),
                         ),
                 )
                 .child(
@@ -404,8 +453,7 @@ fn render_outcome_row(
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        this.report_toast("Error reason copied", cx);
+                        this.copy_job_error(&copy_text, cx);
                     })),
                 )
                 .into_any_element()
@@ -485,8 +533,7 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
             )
             .on_click(cx.listener(move |this, _, w, cx| {
                 cx.stop_propagation();
-                this.close_jobs_popover(w, cx);
-                this.open_path(output.clone(), false, w, cx);
+                this.open_job_output(output.clone(), w, cx);
             })),
         );
     }
@@ -494,7 +541,7 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
         header_actions = header_actions.child(
             action_button(
                 format!("jobs-expand-{raw_id}"),
-                format!("jobs-expand-{}", job.title),
+                format!("jobs-expand-{raw_id}"),
                 if expanded { "Hide" } else { "Details" },
                 cx,
             )

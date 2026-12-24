@@ -40,6 +40,9 @@ pub(crate) struct JobManager {
     /// A progress poll is scheduled. It stops once nothing is active.
     polling: bool,
     waiters: HashMap<JobId, oneshot::Sender<JobResult>>,
+    /// The quit prompt is showing or a confirmed quit is waiting on cleanup.
+    /// App-wide, so no second window stacks another prompt (#620).
+    pub(crate) quit_pending: bool,
 }
 
 struct GlobalJobs(Entity<JobManager>);
@@ -374,7 +377,7 @@ impl Workspace {
                 move |this, _, w: &mut Window, cx| {
                     cx.stop_propagation();
                     this.finish_pill(job, cx);
-                    this.open_path(output.clone(), false, w, cx);
+                    this.open_job_output(output.clone(), w, cx);
                 },
             )))
         })

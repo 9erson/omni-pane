@@ -415,7 +415,6 @@ impl Workspace {
             command_gate_cache: Default::default(),
             toasts: Default::default(),
             jobs: crate::jobs::JobManager::global(cx),
-            quit_prompt_open: false,
             inline_rename: None,
             inspector_kind: Default::default(),
             inspector_checksum: Default::default(),
@@ -452,31 +451,18 @@ impl Workspace {
             // #464: quitting stops speech alongside the persist.
             crate::speech::stop_speaking();
             this.persist(cx);
-            // #620: cancel any active background jobs and wait briefly so
-            // JobStage directories drop cleanly before exit.
-            let jobs = this.jobs.clone();
-            let had_active = jobs.read(cx).has_active();
+            // #620: cancel any active background jobs and give their workers
+            // a moment to drop JobStage directories. The app stays borrowed
+            // while GPUI polls this future, so it must not read app state.
+            let had_active = this.jobs.read(cx).has_active();
             if had_active {
-                jobs.update(cx, |jobs, cx| jobs.cancel_all(cx));
+                this.jobs.update(cx, |jobs, cx| jobs.cancel_all(cx));
             }
             let executor = cx.background_executor().clone();
-            let async_app = cx.to_async();
             async move {
-                if !had_active {
-                    return;
-                }
-                const POLL_MS: u64 = 25;
-                const MAX_WAIT_MS: u64 = 500;
-                let mut waited = 0u64;
-                while waited < MAX_WAIT_MS {
-                    let still_active = async_app
-                        .update(|cx| jobs.read(cx).has_active())
-                        .unwrap_or(false);
-                    if !still_active {
-                        break;
-                    }
-                    executor.timer(Duration::from_millis(POLL_MS)).await;
-                    waited += POLL_MS;
+                if had_active {
+                    // Inside GPUI's 100 ms shutdown timeout.
+                    executor.timer(Duration::from_millis(80)).await;
                 }
             }
         })
@@ -1168,6 +1154,10 @@ impl Workspace {
 
     pub(super) fn set_overlay(&mut self, overlay: crate::Overlay) {
         self.teardown_pane_menu_popover_plain();
+        // The palette assigns `overlay` itself, so anything arriving here
+        // replaces it and its remembered focus is stale.
+        self.palette_files_focus = None;
+        self.palette_prior_focus = None;
         self.overlay = Some(overlay);
     }
 
@@ -2843,19 +2833,31 @@ impl Workspace {
             cx.quit();
             return;
         }
-        if self.quit_prompt_open {
+        if self.jobs.read(cx).quit_pending {
             return;
         }
-        self.quit_prompt_open = true;
-        let has_dirty_viewer = self.state.tabs().keys().any(|&i| {
-            !matches!(self.state.tabs()[&i].resource, Resource::Editor(_))
-                && self.views.get(&i).is_some_and(|v| v.is_dirty(cx))
-        });
-        let has_dirty_editor = self.state.tabs().keys().any(|&i| {
-            matches!(self.state.tabs()[&i].resource, Resource::Editor(_)) && self.dirty(i, cx)
-        });
-        let (title, detail) =
-            omni_core::jobs::quit_prompt_copy(active_count, has_dirty_editor, has_dirty_viewer);
+        self.jobs.update(cx, |jobs, _| jobs.quit_pending = true);
+        // Every window's tabs are at stake, not just the requesting one's.
+        // `self` is leased, so its own handle is skipped by the loop.
+        let (mut recovered, mut discarded) = self.unsaved_at_quit(cx);
+        let current = w.window_handle().window_id();
+        for handle in cx.windows() {
+            if handle.window_id() == current {
+                continue;
+            }
+            let _ = handle.update(cx, |_, w, cx| {
+                if let Ok(view) = gpui_component::Root::read(w, cx)
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                {
+                    let other = view.read(cx).unsaved_at_quit(cx);
+                    recovered |= other.0;
+                    discarded |= other.1;
+                }
+            });
+        }
+        let (title, detail) = omni_core::jobs::quit_prompt_copy(active_count, recovered, discarded);
         let response = w.prompt(
             PromptLevel::Warning,
             &title,
@@ -2863,44 +2865,45 @@ impl Workspace {
             &["Wait", "Cancel Jobs & Quit"],
             cx,
         );
-        cx.spawn_in(w, async move |weak, cx| {
-            let answer = response.await;
-            let cancel_and_quit = matches!(answer, Ok(1));
-            let jobs = weak
-                .update(cx, |this, cx| {
-                    this.quit_prompt_open = false;
-                    if cancel_and_quit {
-                        this.jobs.update(cx, |jobs, cx| jobs.cancel_all(cx));
-                        Some(this.jobs.clone())
-                    } else {
-                        None
-                    }
-                })
-                .ok()
-                .flatten();
-            if let Some(jobs) = jobs {
-                const POLL_MS: u64 = 25;
-                const MAX_WAIT_MS: u64 = 1_500;
-                let mut waited = 0u64;
-                while waited < MAX_WAIT_MS {
-                    let still_active = cx
-                        .update(|_, cx| jobs.read(cx).has_active())
-                        .unwrap_or(false);
-                    if !still_active {
-                        break;
-                    }
-                    cx.background_executor()
-                        .timer(Duration::from_millis(POLL_MS))
-                        .await;
-                    waited += POLL_MS;
-                }
-                let _ = weak.update(cx, |this, cx| {
-                    this.persist(cx);
-                    cx.quit();
-                });
+        // App-scoped: closing the requesting window must not abandon the quit
+        // after jobs were cancelled. Each window persists in `on_app_quit`.
+        let jobs = self.jobs.clone();
+        let app: &mut App = cx;
+        app.spawn(async move |cx| {
+            if !matches!(response.await, Ok(1)) {
+                let _ = jobs.update(cx, |jobs, _| jobs.quit_pending = false);
+                return;
             }
+            let _ = jobs.update(cx, |jobs, cx| jobs.cancel_all(cx));
+            const POLL_MS: u64 = 25;
+            const MAX_WAIT_MS: u64 = 1_500;
+            let mut waited = 0u64;
+            while waited < MAX_WAIT_MS && jobs.read_with(cx, |j, _| j.has_active()).unwrap_or(false)
+            {
+                cx.background_executor()
+                    .timer(Duration::from_millis(POLL_MS))
+                    .await;
+                waited += POLL_MS;
+            }
+            let _ = cx.update(|cx| cx.quit());
         })
         .detach();
+    }
+
+    /// What quitting does to this window's unsaved tabs: `.0` some come back
+    /// at next launch (text, imports), `.1` some edits are lost.
+    fn unsaved_at_quit(&self, cx: &App) -> (bool, bool) {
+        let mut recovered = false;
+        let mut discarded = false;
+        for (&id, tab) in self.state.tabs() {
+            if matches!(tab.resource, Resource::Editor(_)) {
+                recovered |= self.dirty(id, cx);
+            } else {
+                recovered |= self.is_import(id);
+                discarded |= self.views.get(&id).is_some_and(|v| v.is_dirty(cx));
+            }
+        }
+        (recovered, discarded)
     }
 
     pub(super) fn close_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {

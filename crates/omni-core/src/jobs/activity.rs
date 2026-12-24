@@ -138,8 +138,9 @@ pub fn quit_prompt_copy(
         detail.push_str(" Unsaved text and imports will be recovered at next launch.");
     }
     if has_dirty_viewer {
-        detail
-            .push_str(" Unsaved DOCX, spreadsheet, audio, image, or PDF edits will be discarded.");
+        detail.push_str(
+            " Unsaved DOCX, spreadsheet, audio, image, PDF, or 3D edits will be discarded.",
+        );
     }
     (title, detail)
 }
