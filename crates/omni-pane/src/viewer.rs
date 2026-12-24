@@ -10,10 +10,10 @@ use exif::{In, Reader as ExifReader, Tag};
 use futures::FutureExt;
 use gpui::{
     AnyImageCache, App, Asset, AssetLogger, Bounds, Context, Entity, FocusHandle, Focusable,
-    ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage,
-    ScrollDelta, ScrollWheelEvent, Subscription, Task, Timer, Window, canvas, div, hash,
-    image_cache, img, prelude::*, px,
+    ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
+    Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Task, Timer, Window,
+    canvas, div, hash, image_cache, img, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme, Sizable,
@@ -51,6 +51,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod crop;
 mod orientation;
 mod resize;
 
@@ -912,6 +913,7 @@ pub struct ImageView {
     native_info: Option<NativeImageInfo>,
     raster_alpha: bool,
     resize_dialog: Option<resize::ResizeDialog>,
+    crop: Option<crop::Crop>,
     /// Embedded sub-representations (#434): non-empty only for multi-image
     /// icon containers and photos carrying auxiliary ImageIO data.
     representations: Vec<ImageRepresentation>,
@@ -975,6 +977,7 @@ impl ImageView {
             native_info: None,
             raster_alpha: false,
             resize_dialog: None,
+            crop: None,
             representations: Vec::new(),
             selected_rep: 0,
             svg_info: None,
@@ -1039,6 +1042,7 @@ impl ImageView {
             ImageViewCommand::PlayAnimation => self.is_animated() && !self.transport.playing,
             ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
             ImageViewCommand::OpenResize => self.can_resize(),
+            ImageViewCommand::Crop => self.can_crop(),
             _ => true,
         }
     }
@@ -1507,6 +1511,7 @@ impl ImageView {
                 self.set_orientation(self.orientation.flipped_vertical())
             }
             ImageViewCommand::OpenResize => self.open_resize_dialog(window, cx),
+            ImageViewCommand::Crop => self.start_crop(window, cx),
             ImageViewCommand::PauseAnimation => self.transport.playing = false,
             ImageViewCommand::PlayAnimation => self.transport.playing = true,
             ImageViewCommand::NextFrame => self.step_frame(1),
@@ -1517,7 +1522,8 @@ impl ImageView {
             | ImageViewCommand::PreviousImage
             | ImageViewCommand::CopyImage
             | ImageViewCommand::Export
-            | ImageViewCommand::ResizeTo { .. } => return,
+            | ImageViewCommand::ResizeTo { .. }
+            | ImageViewCommand::ApplyCrop { .. } => return,
             // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng
@@ -1816,6 +1822,7 @@ impl ImageView {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
         self.resize_dialog = None;
+        self.crop = None;
         self.drop_turned(window, cx);
         self.probed = false;
         self.error = None;
@@ -2125,8 +2132,25 @@ impl ImageView {
         cx.notify();
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
-        if self.error.is_none() {
+    /// Esc and Return drive crop mode; otherwise keys pass through.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.crop.is_none() || event.keystroke.modifiers.modified() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.cancel_crop(cx);
+            }
+            "enter" => self.apply_crop(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.crop.is_some() {
+            self.crop_drag_start(event.position, cx);
+        } else if self.error.is_none() {
             self.drag_last = Some(event.position);
         }
     }
@@ -2134,6 +2158,11 @@ impl ImageView {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !event.dragging() {
             self.drag_last = None;
+            self.crop_drag_end();
+            return;
+        }
+        if self.crop.is_some() {
+            self.crop_drag_move(event.position, cx);
             return;
         }
         let Some(last) = self.drag_last else {
@@ -2152,6 +2181,7 @@ impl ImageView {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.drag_last = None;
+        self.crop_drag_end();
     }
 }
 
@@ -2545,6 +2575,8 @@ impl Render for ImageView {
                     .relative()
                     .child(content),
             )
+            .on_key_down(cx.listener(Self::on_key_down))
+            .children(self.crop_overlay(cx))
             .children(self.resize_card(cx))
             .context_menu(context_menu);
 

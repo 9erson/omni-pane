@@ -55,6 +55,10 @@ impl ImageView {
 
     pub(super) fn set_orientation(&mut self, orientation: ViewOrientation) {
         self.orientation = orientation;
+        // A selection drawn on the previous view no longer lines up.
+        if self.crop.is_some() {
+            self.crop = Some(Default::default());
+        }
         self.clamp_current_pan();
     }
 

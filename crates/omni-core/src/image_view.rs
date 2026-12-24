@@ -1,6 +1,7 @@
 //! GPUI-free decisions behind the image viewer: folder stepping today; view
 //! state the shell and the viewer share lands here so it stays testable.
 
+use crate::media_transforms::CropRect;
 use std::path::{Path, PathBuf};
 
 /// Which neighbor a folder step asks for.
@@ -29,6 +30,24 @@ pub fn folder_neighbor(
         })
         .find(|entry| is_image(entry))
         .cloned()
+}
+
+/// The whole-pixel rectangle between two drag corners given in displayed
+/// image pixels, clamped to the image. `None` when it covers no pixel.
+pub fn drag_rect(a: (f64, f64), b: (f64, f64), shown: (u32, u32)) -> Option<CropRect> {
+    let span = |a: f64, b: f64, limit: u32| {
+        let clamp = |v: f64| v.round().clamp(0.0, f64::from(limit)) as u32;
+        let (low, high) = (clamp(a.min(b)), clamp(a.max(b)));
+        (high > low).then(|| (low, high - low))
+    };
+    let (x, width) = span(a.0, b.0, shown.0)?;
+    let (y, height) = span(a.1, b.1, shown.1)?;
+    Some(CropRect {
+        x,
+        y,
+        width,
+        height,
+    })
 }
 
 /// Runtime-only transport of an animated image. It is never persisted: a
@@ -114,6 +133,45 @@ impl ViewOrientation {
         } else {
             (width, height)
         }
+    }
+
+    /// The source-pixel rectangle shown by `shown`, a rectangle on the
+    /// displayed image of a `source` sized original. `shown` must lie inside
+    /// the displayed image.
+    pub fn source_rect(self, shown: CropRect, source: (u32, u32)) -> CropRect {
+        let (width, height) = source;
+        let CropRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        } = shown;
+        // Undo the quarter turns, then the mirror.
+        let mut rect = match self.quarter_turns % 4 {
+            1 => CropRect {
+                x: y,
+                y: height - x - w,
+                width: h,
+                height: w,
+            },
+            2 => CropRect {
+                x: width - x - w,
+                y: height - y - h,
+                width: w,
+                height: h,
+            },
+            3 => CropRect {
+                x: width - y - h,
+                y: x,
+                width: h,
+                height: w,
+            },
+            _ => shown,
+        };
+        if self.flipped {
+            rect.x = width - rect.x - rect.width;
+        }
+        rect
     }
 
     /// The pixels as displayed.
@@ -214,6 +272,50 @@ mod tests {
             crate::media_transforms::oriented_rgba(image::DynamicImage::ImageRgba8(sample()), 6);
         let view = ViewOrientation::default().rotated_ccw();
         assert_eq!(view.apply(baked), sample());
+    }
+
+    #[test]
+    fn drags_become_clamped_pixel_rectangles() {
+        assert_eq!(
+            drag_rect((30.4, 20.0), (-5.0, 2.6), (40, 30)),
+            Some(CropRect {
+                x: 0,
+                y: 3,
+                width: 30,
+                height: 17
+            })
+        );
+        assert_eq!(drag_rect((5.0, 5.0), (5.2, 9.0), (40, 30)), None);
+        assert_eq!(drag_rect((50.0, 5.0), (60.0, 9.0), (40, 30)), None);
+    }
+
+    #[test]
+    fn source_rect_matches_cropping_the_displayed_pixels() {
+        use crate::media_transforms::crop_rgba;
+        let source =
+            image::RgbaImage::from_fn(5, 4, |x, y| image::Rgba([(y * 5 + x) as u8, 0, 0, 255]));
+        let base = ViewOrientation::default();
+        for view in [
+            base,
+            base.rotated_cw(),
+            base.rotated_ccw(),
+            base.rotated_cw().rotated_cw(),
+            base.flipped_horizontal(),
+            base.flipped_vertical(),
+            base.rotated_cw().flipped_horizontal(),
+            base.rotated_ccw().flipped_horizontal(),
+        ] {
+            let shown = CropRect {
+                x: 1,
+                y: 0,
+                width: 3,
+                height: 2,
+            };
+            let seen = crop_rgba(&view.apply(source.clone()), shown).unwrap();
+            let rect = view.source_rect(shown, source.dimensions());
+            let written = crop_rgba(&source, rect).unwrap();
+            assert_eq!(view.apply(written), seen, "{view:?}");
+        }
     }
 
     #[test]

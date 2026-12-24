@@ -840,6 +840,28 @@ pub fn center_square_rect(width: u32, height: u32) -> Option<CropRect> {
     })
 }
 
+/// Plan a free-form crop of `source`: writable raster sources under the
+/// 50-megapixel cap, into a never-overwriting `-cropped` sibling.
+pub fn plan_crop(source: &Path) -> Result<PathBuf, String> {
+    let format = source_format_for(source)
+        .filter(|format| !format.is_native_decode_only())
+        .ok_or("Crop requires a writable raster source")?;
+    if source_dimensions(source).is_some_and(|(w, h)| exceeds_pixel_cap(u64::from(w), u64::from(h)))
+    {
+        return Err("Image exceeds the 50-megapixel transform limit; not transformed".into());
+    }
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid file name")?;
+    let name = format!("{stem}-cropped.{}", format.extension());
+    Ok(avoid_collision(
+        source.parent().unwrap_or(Path::new("")),
+        name,
+        source,
+    ))
+}
+
 /// Crop `rect` from `rgba`, refusing zero-sized or out-of-bounds rectangles.
 pub fn crop_rgba(rgba: &image::RgbaImage, rect: CropRect) -> Result<image::RgbaImage, String> {
     if rect.width == 0 || rect.height == 0 {

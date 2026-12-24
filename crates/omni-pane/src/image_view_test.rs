@@ -460,3 +460,83 @@ fn view_rotation_persists_per_tab_and_navigation_resets_it(cx: &mut TestAppConte
     assert_eq!(persisted(cx), upright);
     assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
 }
+
+impl Harness {
+    /// Drag across the canvas between two displayed image pixels.
+    fn drag(&self, cx: &mut TestAppContext, from: (f64, f64), to: (f64, f64)) {
+        let view = self.view(cx);
+        let (from, to) = cx.update(|cx| {
+            let view = view.read(cx);
+            (view.window_point(from), view.window_point(to))
+        });
+        let window = gpui::VisualTestContext::from_window(self.window.into(), cx);
+        let mut window = window;
+        window.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+        window.simulate_mouse_move(to, gpui::MouseButton::Left, Default::default());
+        window.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    }
+
+    fn keys(&self, cx: &mut TestAppContext, keys: &str) {
+        cx.simulate_keystrokes(self.window.into(), keys);
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn crop_drag_maps_through_zoom_and_view_and_applies(cx: &mut TestAppContext) {
+    let h = harness(cx, "crop", "a.png", folder);
+    let labels = h.palette(cx);
+    assert!(labels.iter().any(|l| l == "Crop"));
+    assert!(labels.iter().any(|l| l == "Crop Center Square"));
+
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    h.run(cx, ImageViewCommand::ZoomActual);
+    h.run(cx, ImageViewCommand::Crop);
+    let view = h.view(cx);
+    // Displayed 30x40: the top-left 10x20 of the turned view is a 20x10
+    // rectangle at the bottom-left of the 40x30 file.
+    h.drag(cx, (0.0, 0.0), (10.0, 20.0));
+    let rect = cx.update(|cx| view.read(cx).crop_selection()).unwrap();
+    assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 20, 20, 10));
+
+    h.keys(cx, "enter");
+    assert!(!cx.update(|cx| view.read(cx).cropping()));
+    let written = h.dir.join("a-cropped.png");
+    assert_eq!(image::image_dimensions(&written).unwrap(), (20, 10));
+    assert!(h.toasts(cx).iter().any(|t| t.contains("a-cropped.png")));
+}
+
+#[gpui::test]
+fn escape_cancels_crop_without_writing(cx: &mut TestAppContext) {
+    let h = harness(cx, "crop-esc", "a.png", folder);
+    let entries = || std::fs::read_dir(&h.dir).unwrap().count();
+    let before = entries();
+    h.run(cx, ImageViewCommand::Crop);
+    h.drag(cx, (0.0, 0.0), (10.0, 10.0));
+    h.keys(cx, "escape");
+    let view = h.view(cx);
+    assert!(!cx.update(|cx| view.read(cx).cropping()));
+    h.keys(cx, "enter");
+    assert_eq!(entries(), before);
+}
+
+#[gpui::test]
+fn crop_past_the_pixel_cap_is_refused(cx: &mut TestAppContext) {
+    let h = harness(cx, "crop-cap", "big.png", |dir| {
+        image::GrayImage::new(10_000, 5_001)
+            .save(dir.join("big.png"))
+            .unwrap();
+    });
+    h.run(
+        cx,
+        ImageViewCommand::ApplyCrop {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        },
+    );
+    assert!(h.toasts(cx).iter().any(|t| t.contains("50-megapixel")));
+    assert!(!h.dir.join("big-cropped.png").exists());
+}

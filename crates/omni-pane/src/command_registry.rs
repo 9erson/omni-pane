@@ -568,6 +568,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Crop",
+        img(ImageViewCommand::Crop),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Crop Center Square",
         img(ImageViewCommand::CropSquare),
         CommandScope::Viewer(ViewerKind::Image),

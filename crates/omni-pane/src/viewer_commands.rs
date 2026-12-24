@@ -32,6 +32,16 @@ pub(crate) enum ImageViewCommand {
     FlipViewVertical,
     /// Save a copy to a destination and format chosen in the save panel.
     Export,
+    /// Enter in-canvas crop mode on a croppable source.
+    Crop,
+    /// Write the drawn rectangle (upright image pixels) to a sibling.
+    /// Dispatched by the crop overlay; no palette row.
+    ApplyCrop {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
     /// Open the Resize… dialog on a resizable source.
     OpenResize,
     /// Write a sibling at exactly these dimensions. Dispatched by the resize
@@ -114,6 +124,8 @@ impl ImageViewCommand {
             | Self::FlipViewHorizontal
             | Self::FlipViewVertical
             | Self::Export
+            | Self::Crop
+            | Self::ApplyCrop { .. }
             | Self::OpenResize
             | Self::ResizeTo { .. }
             | Self::ToggleSvgSource
@@ -489,6 +501,7 @@ mod tests {
             ImageViewCommand::FlipViewHorizontal,
             ImageViewCommand::FlipViewVertical,
             ImageViewCommand::Export,
+            ImageViewCommand::Crop,
             ImageViewCommand::OpenResize,
             ImageViewCommand::ToggleSvgSource,
             ImageViewCommand::SelectRepresentation(1),

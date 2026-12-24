@@ -1741,6 +1741,20 @@ impl Workspace {
                         }
                         ImageViewCommand::CopyImage => return self.copy_image(w, cx),
                         ImageViewCommand::Export => return self.export_image(w, cx),
+                        ImageViewCommand::ApplyCrop {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } => {
+                            let rect = omni_core::media_transforms::CropRect {
+                                x,
+                                y,
+                                width,
+                                height,
+                            };
+                            return self.crop_image(rect, w, cx);
+                        }
                         ImageViewCommand::ResizeTo {
                             width,
                             height,
@@ -1938,6 +1952,28 @@ impl Workspace {
                 let op = format!("resize:{width}x{height}");
                 self.spawn_transform(op, plan.output.clone(), w, cx, move || {
                     omni_core::media_transforms::apply_resize(&path, &plan)
+                });
+            }
+            Err(reason) => self.report_toast(reason, cx),
+        }
+    }
+
+    /// Write `rect` of the active image to a `-cropped` sibling.
+    fn crop_image(
+        &mut self,
+        rect: omni_core::media_transforms::CropRect,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.path(self.state.current()).cloned() else {
+            return;
+        };
+        match omni_core::media_transforms::plan_crop(&path) {
+            Ok(output) => {
+                let op = format!("crop:{}x{}", rect.width, rect.height);
+                self.spawn_transform(op, output.clone(), w, cx, move || {
+                    omni_core::media_transforms::crop_image(&path, &output, rect)
+                        .map(|()| format!("Wrote {}", output.display()))
                 });
             }
             Err(reason) => self.report_toast(reason, cx),
