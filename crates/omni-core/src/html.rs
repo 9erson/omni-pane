@@ -138,15 +138,88 @@ fn tokenize(src: &str) -> Vec<Token<'_>> {
     tokens
 }
 
-/// Elements that sit inside a line of text; everything else gets its own.
-const INLINE: [&str; 37] = [
-    "a", "abbr", "acronym", "b", "bdi", "bdo", "big", "br", "button", "cite", "code", "data",
-    "del", "dfn", "em", "font", "i", "img", "input", "ins", "kbd", "label", "mark", "q", "rp",
-    "rt", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u", "var", "wbr",
+/// Elements whose edges are line boundaries, so whitespace around them never
+/// shows. Anything not listed, custom elements included, may sit inside a line
+/// of text, where added whitespace would.
+const BLOCK: [&str; 60] = [
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "body",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "legend",
+    "li",
+    "listing",
+    "main",
+    "menu",
+    "nav",
+    "noframes",
+    "ol",
+    "optgroup",
+    "option",
+    "p",
+    "plaintext",
+    "pre",
+    "search",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "ul",
+    "xmp",
 ];
 
+/// Elements that render nothing: on their own line where a line break is
+/// already harmless, otherwise left touching the text around them.
+const HIDDEN: [&str; 9] = [
+    "area", "base", "link", "meta", "param", "script", "source", "style", "track",
+];
+
+fn is_block(name: &str) -> bool {
+    BLOCK.contains(&name)
+}
+
+fn is_hidden(name: &str) -> bool {
+    HIDDEN.contains(&name)
+}
+
 fn is_inline(name: &str) -> bool {
-    INLINE.contains(&name) || name == "textarea"
+    !is_block(name) && !is_hidden(name)
 }
 
 /// Whether opening `next` ends a still-open `top` whose close tag HTML lets
@@ -154,7 +227,7 @@ fn is_inline(name: &str) -> bool {
 fn implies_close(next: &str, top: &str) -> bool {
     match top {
         "li" => next == "li",
-        "p" => !is_inline(next),
+        "p" => is_block(next),
         "dt" | "dd" => matches!(next, "dt" | "dd"),
         "option" => matches!(next, "option" | "optgroup"),
         "td" | "th" => matches!(next, "td" | "th" | "tr" | "tbody" | "tfoot"),
@@ -170,51 +243,106 @@ const MAX_DEPTH: usize = 64;
 /// An element with only inline content stays on one line up to this width.
 const ONE_LINE: usize = 100;
 
+/// Open elements remembered for matching close tags.
+const MAX_OPEN: usize = 1024;
+
+fn is_space(c: char) -> bool {
+    c.is_ascii_whitespace()
+}
+
+struct Open {
+    name: String,
+    block: bool,
+    /// Whether its content is indented one level.
+    indent: bool,
+}
+
 #[derive(Default)]
 struct Lines {
     out: String,
     line: String,
-    stack: Vec<String>,
+    /// Indentation of `line`, fixed when its first content arrives.
+    line_depth: usize,
+    stack: Vec<Open>,
+    depth: usize,
     /// A source newline has been seen since the last content.
     newline: bool,
     blank: bool,
 }
 
 impl Lines {
-    fn emit(&mut self, content: &str) {
+    fn emit_at(&mut self, depth: usize, content: &str) {
         if self.blank && !self.out.is_empty() {
             self.out.push('\n');
         }
         self.blank = false;
         self.newline = false;
-        for _ in 0..self.stack.len() {
+        for _ in 0..depth {
             self.out.push_str(INDENT);
         }
         self.out.push_str(content);
-        self.out.push('\n');
+        // Unclosed verbatim content can already end the file with a newline.
+        if !content.ends_with('\n') {
+            self.out.push('\n');
+        }
+    }
+
+    fn emit(&mut self, content: &str) {
+        self.emit_at(self.depth, content);
     }
 
     fn flush(&mut self) {
         let line = std::mem::take(&mut self.line);
-        let line = line.trim_end_matches([' ', '\t', '\r', '\n']);
+        let line = line.trim_end_matches(is_space);
         if !line.is_empty() {
-            self.emit(line);
+            self.emit_at(self.line_depth, line);
         }
     }
 
     fn inline(&mut self, raw: &str) {
+        if self.line.is_empty() {
+            self.line_depth = self.depth;
+        }
         self.newline = false;
         self.line.push_str(raw);
+    }
+
+    /// Content that renders nothing. A line break next to it would show when
+    /// it touches text, so there it stays in the line.
+    fn hidden(&mut self, raw: &str) {
+        if self.line.is_empty() || self.line.ends_with(is_space) {
+            self.flush();
+            self.emit(raw);
+        } else {
+            self.inline(raw);
+        }
+    }
+
+    fn push(&mut self, name: &str, block: bool, indent: bool) {
+        if self.stack.len() < MAX_OPEN {
+            let indent = indent && self.depth < MAX_DEPTH;
+            self.depth += usize::from(indent);
+            self.stack.push(Open {
+                name: name.to_owned(),
+                block,
+                indent,
+            });
+        }
+    }
+
+    fn pop_to(&mut self, len: usize) {
+        for open in self.stack.drain(len..) {
+            self.depth -= usize::from(open.indent);
+        }
     }
 
     /// Text keeps the author's own line breaks and at most one blank line.
     fn text(&mut self, raw: &str) {
         for (i, part) in raw.split('\n').enumerate() {
             if i > 0 {
-                if self.line.trim().is_empty() {
+                if self.line.is_empty() {
                     // A second newline with nothing between: a blank line.
                     self.blank |= self.newline;
-                    self.line.clear();
                 } else {
                     self.flush();
                 }
@@ -223,11 +351,24 @@ impl Lines {
             let part = part.trim_end_matches('\r');
             if !self.line.is_empty() {
                 self.line.push_str(part);
-            } else if !part.trim_start().is_empty() {
-                self.inline(part.trim_start());
+            } else if !part.trim_start_matches(is_space).is_empty() {
+                self.inline(part.trim_start_matches(is_space));
             }
         }
     }
+}
+
+/// Whether a line break already follows an open tag, or is harmless there.
+fn breaks_after(next: Option<&Token>) -> bool {
+    next.is_some_and(|token| match &token.kind {
+        Kind::Text => token
+            .raw
+            .chars()
+            .take_while(|c| is_space(*c))
+            .any(|c| c == '\n'),
+        Kind::Open { name, .. } => is_block(name),
+        _ => false,
+    })
 }
 
 /// The index past the close tag matching the open tag at `open`, when
@@ -261,6 +402,8 @@ fn element_end(tokens: &[Token], open: usize, element: &str) -> usize {
 }
 
 /// Re-indent HTML: block elements on their own lines, two spaces per level.
+/// Whitespace is only added where a page does not show it, going by the
+/// elements' default styles.
 /// `pre`, `textarea`, `script`, `style` content and comments are copied
 /// exactly. Malformed input is indented as far as it can be understood.
 pub fn format(text: &str) -> String {
@@ -279,8 +422,7 @@ pub fn format(text: &str) -> String {
         match &token.kind {
             Kind::Text => lines.text(token.raw),
             Kind::Markup => {
-                if lines.line.trim().is_empty() {
-                    lines.line.clear();
+                if lines.line.is_empty() {
                     lines.emit(token.raw);
                 } else {
                     lines.inline(token.raw);
@@ -291,46 +433,75 @@ pub fn format(text: &str) -> String {
                 {
                     let end = element_end(&tokens, i - 1, name);
                     let verbatim = &src[token.start..tokens[end - 1].end];
-                    if name == "textarea" {
+                    let closed = matches!(tokens[end - 1].kind, Kind::Close { .. });
+                    if !closed {
+                        // The rest of the file: nothing after it to protect.
                         lines.inline(verbatim);
-                    } else {
+                        let line = std::mem::take(&mut lines.line);
+                        lines.emit_at(lines.line_depth, &line);
+                    } else if name == "textarea" {
+                        lines.inline(verbatim);
+                    } else if name == "pre" {
                         lines.flush();
                         lines.emit(verbatim);
+                    } else {
+                        lines.hidden(verbatim);
                     }
                     i = end;
                     continue;
                 }
-                if is_inline(name) {
+                if is_hidden(name) {
+                    lines.hidden(token.raw);
+                    continue;
+                }
+                let empty = *self_closing || VOID.contains(&name.as_str());
+                if !is_block(name) {
+                    let own_line = !empty && lines.line.is_empty() && breaks_after(tokens.get(i));
                     lines.inline(token.raw);
+                    if own_line {
+                        lines.flush();
+                    }
+                    if !empty {
+                        lines.push(name, false, own_line);
+                    }
                     continue;
                 }
                 lines.flush();
-                while lines
-                    .stack
-                    .last()
-                    .is_some_and(|top| implies_close(name, top))
+                while let Some(at) = lines.stack.iter().rposition(|open| open.block)
+                    && implies_close(name, &lines.stack[at].name)
                 {
-                    lines.stack.pop();
+                    lines.pop_to(at);
                 }
-                if *self_closing || VOID.contains(&name.as_str()) {
+                if empty {
                     lines.emit(token.raw);
                 } else if let Some(end) = one_line(&tokens, i - 1) {
                     lines.emit(&src[token.start..tokens[end - 1].end]);
                     i = end;
                 } else {
                     lines.emit(token.raw);
-                    if lines.stack.len() < MAX_DEPTH {
-                        lines.stack.push(name.clone());
-                    }
+                    lines.push(name, true, true);
                 }
             }
-            Kind::Close { name } if is_inline(name) => lines.inline(token.raw),
-            Kind::Close { name } => {
+            Kind::Close { name } if is_block(name) => {
                 lines.flush();
-                if let Some(at) = lines.stack.iter().rposition(|open| open == name) {
-                    lines.stack.truncate(at);
+                if let Some(at) = lines.stack.iter().rposition(|open| open.name == *name) {
+                    lines.pop_to(at);
                 }
                 lines.emit(token.raw);
+            }
+            Kind::Close { name } => {
+                let found = lines
+                    .stack
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take_while(|(_, open)| !open.block)
+                    .find(|(_, open)| open.name == *name)
+                    .map(|(at, _)| at);
+                if let Some(at) = found {
+                    lines.pop_to(at);
+                }
+                lines.inline(token.raw);
             }
         }
     }
@@ -490,7 +661,10 @@ impl Writer {
     }
 
     fn open(&mut self, marker: &'static str) {
-        self.pending.push(marker);
+        // Deeper runs of empty elements carry nothing worth marking.
+        if self.pending.len() < 64 {
+            self.pending.push(marker);
+        }
     }
 
     /// Close a marker; an element with no content leaves nothing behind.
@@ -621,7 +795,7 @@ fn convert(text: &str, markdown: bool) -> String {
                         if markdown {
                             w.open(HASHES[level - 1]);
                         }
-                    } else if !is_inline(name) {
+                    } else if is_block(name) {
                         w.break_line(if name == "p" { 2 } else { 1 });
                     }
                 }
@@ -670,7 +844,7 @@ fn convert(text: &str, markdown: bool) -> String {
                     if let Some(level) = heading_level(name) {
                         w.pending.retain(|m| *m != HASHES[level - 1]);
                         w.break_line(2);
-                    } else if !is_inline(name) && !matches!(name, "td" | "th") {
+                    } else if is_block(name) && !matches!(name, "td" | "th") {
                         w.break_line(1);
                     }
                 }
@@ -808,6 +982,44 @@ mod tests {
     }
 
     #[test]
+    fn no_whitespace_is_added_where_a_page_would_show_it() {
+        for same in [
+            "<p>a<my-icon></my-icon>b<output>5</output>€</p>",
+            "<span>$<meta itemprop=x content=USD>9</span>",
+            "a<script>x()</script>b",
+            "a<style>p{}</style>b<svg><path/></svg>c",
+        ] {
+            assert_eq!(to_plain_text(&format(same)), to_plain_text(same), "{same}");
+            assert_eq!(format(&format(same)), format(same), "{same}");
+        }
+        check(
+            "a<my-x></my-x>b<script>x()</script>c",
+            "a<my-x></my-x>b<script>x()</script>c",
+        );
+        check(
+            "a<select><option>x</option></select>b",
+            "a<select>\n<option>x</option>\n</select>b",
+        );
+        // A literal no-break space is content.
+        check(
+            "<div>\u{a0}\n<p>x</p></div>",
+            "<div>\n  \u{a0}\n  <p>x</p>\n</div>",
+        );
+    }
+
+    #[test]
+    fn multi_line_inline_and_custom_elements_indent() {
+        check(
+            "<my-app>\n<span>\n<b>x</b> <span>y</span>\n</span>\n</my-app>\n",
+            "<my-app>\n  <span>\n    <b>x</b> <span>y</span>\n  </span>\n</my-app>\n",
+        );
+        check(
+            "<select><option>a</option><option>b</option></select>",
+            "<select>\n  <option>a</option>\n  <option>b</option>\n</select>",
+        );
+    }
+
+    #[test]
     fn malformed_input_never_fails_and_settles() {
         for input in [
             "</div></p>",
@@ -816,6 +1028,10 @@ mod tests {
             "a < b > c",
             "<!-- never closed",
             "<script>never closed",
+            "<script>never closed\n",
+            "<!-- never closed\n",
+            "<b>x<textarea> never closed  \n",
+            "<b>\n<div></b>\n</div>",
             "<a href=\"x>y</a>",
             "<<<>>>",
             "<é><日本>",

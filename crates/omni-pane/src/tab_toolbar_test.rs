@@ -812,7 +812,7 @@ fn html_preview_follows_the_draft_after_the_debounce(cx: &mut TestAppContext) {
         Some(HtmlLoad::Draft {
             html: "<p>two</p>".into(),
             base: url.clone(),
-            grant: url.clone(),
+            grant: true,
         })
     );
 

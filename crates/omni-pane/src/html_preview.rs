@@ -5,14 +5,16 @@
 //!
 //! WebKit gives an in-memory page no access to local files on its own. A
 //! `file:` load grants that access to the whole web view, so a draft first
-//! loads the file on disk and then replaces it with the unsaved text, using
-//! the file's URL as its base. Nothing is written to disk.
+//! loads the file on disk and, once that load commits, replaces it with the
+//! unsaved text, using the file's URL as its base. Nothing is written to disk.
+//! With no file on disk there is nothing to load first (WebKit does not load
+//! folders), so that draft renders without its local assets.
 
 use crate::Workspace;
 use gpui::{AppContext, Context, Entity, Task, Window};
 use gpui_component::webview::WebView;
 use omni_core::{Id, Resource};
-use std::path::Path;
+use std::{cell::Cell, path::Path, rc::Rc};
 use url::Url;
 use wry::{NewWindowResponse, WebViewBuilder};
 
@@ -21,9 +23,13 @@ use wry::{NewWindowResponse, WebViewBuilder};
 pub(crate) enum HtmlLoad {
     /// The saved file, by its own URL.
     File(Url),
-    /// Unsaved text rendered as if it lived at `base`. `grant` is the URL
-    /// loaded first so relative assets are readable.
-    Draft { html: String, base: Url, grant: Url },
+    /// Unsaved text rendered as if it lived at `base`. With `grant`, the file
+    /// at `base` loads first so relative assets are readable.
+    Draft {
+        html: String,
+        base: Url,
+        grant: bool,
+    },
 }
 
 impl HtmlLoad {
@@ -34,15 +40,10 @@ impl HtmlLoad {
         if !dirty && on_disk {
             return Some(Self::File(base));
         }
-        let grant = if on_disk {
-            base.clone()
-        } else {
-            Url::from_directory_path(path.parent()?).ok()?
-        };
         Some(Self::Draft {
             html: text.to_owned(),
             base,
-            grant,
+            grant: on_disk,
         })
     }
 }
@@ -51,8 +52,8 @@ const LOOP_NOTICE: &str = "<!doctype html><meta charset=utf-8><body style=\"font
 This page keeps redirecting to a remote address, so the preview stopped following it.";
 
 pub(crate) enum PageEvent {
+    /// WebKit committed this page.
     Started(String),
-    Finished(String),
     NewTab(String),
 }
 
@@ -71,15 +72,67 @@ fn preview_allows(url: &str) -> bool {
     })
 }
 
+/// Whether the reader just clicked, or is pressing Return on, something. The
+/// navigation handler hears only a URL, and a page that redirects by itself
+/// must not be taken for a followed link.
+#[cfg(target_os = "macos")]
+fn reader_acted() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    }
+    const COMBINED_SESSION: i32 = 0;
+    const LEFT_MOUSE_UP: u32 = 2;
+    const RETURN: u16 = 36;
+    const KEYPAD_ENTER: u16 = 76;
+    // SAFETY: both only read the session's event counters.
+    unsafe {
+        CGEventSourceSecondsSinceLastEventType(COMBINED_SESSION, LEFT_MOUSE_UP) < 0.5
+            || CGEventSourceKeyState(COMBINED_SESSION, RETURN)
+            || CGEventSourceKeyState(COMBINED_SESSION, KEYPAD_ENTER)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn reader_acted() -> bool {
+    false
+}
+
+/// What to do when the preview lands on a remote page.
+#[derive(Debug, PartialEq, Eq)]
+enum Remote {
+    /// Open it in a browser tab and bring the document back.
+    OpenTab,
+    /// The page redirects by itself and already got its tab: stop there.
+    Stop,
+}
+
+/// Every followed link opens a tab. A page's own redirect opens only one for
+/// the life of the preview, so neither a timer nor a refresh per keystroke
+/// can keep opening tabs.
+fn on_remote(followed: bool, redirected: &mut bool) -> Remote {
+    if followed || !std::mem::replace(redirected, true) {
+        Remote::OpenTab
+    } else {
+        Remote::Stop
+    }
+}
+
 pub(crate) struct HtmlSurface {
     pub web: Entity<WebView>,
     /// Sequence number of the last applied [`HtmlLoad`].
     pub applied: u64,
+    /// The web view can read local files.
     granted: bool,
+    /// The current load came from disk, so its commit grants that access.
+    from_disk: bool,
     pending: Option<(String, Url)>,
     shown: bool,
-    /// Load sequence whose remote redirect already opened a browser tab.
-    redirected: Option<u64>,
+    /// The reader followed a remote link since the last load.
+    followed: Rc<Cell<bool>>,
+    /// A redirect of the page's own already opened a browser tab.
+    redirected: bool,
     _events: Task<()>,
 }
 
@@ -101,15 +154,21 @@ impl HtmlSurface {
             }
         });
         let load_tx = tx.clone();
+        let followed = Rc::new(Cell::new(false));
+        let on_navigate = followed.clone();
         let web = WebViewBuilder::new()
             .with_incognito(true)
-            .with_navigation_handler(|url| preview_allows(&url))
+            .with_navigation_handler(move |url| {
+                if is_remote(&url) && reader_acted() {
+                    on_navigate.set(true);
+                }
+                preview_allows(&url)
+            })
             .with_download_started_handler(|_, _| false)
             .with_on_page_load_handler(move |event, url| {
-                let _ = load_tx.try_send(match event {
-                    wry::PageLoadEvent::Started => PageEvent::Started(url),
-                    wry::PageLoadEvent::Finished => PageEvent::Finished(url),
-                });
+                if matches!(event, wry::PageLoadEvent::Started) {
+                    let _ = load_tx.try_send(PageEvent::Started(url));
+                }
             })
             .with_new_window_req_handler(move |url, _| {
                 if is_remote(&url) {
@@ -123,9 +182,11 @@ impl HtmlSurface {
             web: cx.new(|cx| WebView::new(web, window, cx)),
             applied: 0,
             granted: false,
+            from_disk: false,
             pending: None,
             shown: true,
-            redirected: None,
+            followed,
+            redirected: false,
             _events: events,
         })
     }
@@ -133,13 +194,18 @@ impl HtmlSurface {
     pub(crate) fn apply(&mut self, load: &HtmlLoad, seq: u64, cx: &mut Context<Workspace>) {
         self.applied = seq;
         self.pending = None;
+        self.followed.set(false);
+        self.from_disk = match load {
+            HtmlLoad::File(_) => true,
+            HtmlLoad::Draft { grant, .. } => *grant && !self.granted,
+        };
         match load {
             HtmlLoad::File(url) => self.load_url(url.as_str(), cx),
-            HtmlLoad::Draft { html, base, .. } if self.granted => self.load_string(html, base, cx),
-            HtmlLoad::Draft { html, base, grant } => {
+            HtmlLoad::Draft { html, base, .. } if self.from_disk => {
                 self.pending = Some((html.clone(), base.clone()));
-                self.load_url(grant.as_str(), cx);
+                self.load_url(base.as_str(), cx);
             }
+            HtmlLoad::Draft { html, base, .. } => self.load_string(html, base, cx),
         }
     }
 
@@ -187,16 +253,6 @@ impl Workspace {
     fn html_event(&mut self, tab: Id, event: PageEvent, w: &mut Window, cx: &mut Context<Self>) {
         match event {
             PageEvent::NewTab(url) => self.add(Resource::Browser(url), false, w, cx),
-            PageEvent::Finished(url) => {
-                if let Some(surface) = self.html_surface(tab)
-                    && url.starts_with("file:")
-                {
-                    surface.granted = true;
-                    if let Some((html, base)) = surface.pending.take() {
-                        surface.load_string(&html, &base, cx);
-                    }
-                }
-            }
             // The preview shows local pages only: a link or redirect to a
             // remote one moves to a browser tab and the document comes back.
             PageEvent::Started(url) if is_remote(&url) => {
@@ -210,15 +266,33 @@ impl Workspace {
                 let Some(surface) = self.html_surface(tab) else {
                     return;
                 };
-                if surface.redirected == Some(seq) {
-                    let _ = surface.web.read(cx).raw().load_html(LOOP_NOTICE);
-                    return;
+                // Another site can mean another web process, without the access.
+                surface.granted = false;
+                match on_remote(surface.followed.take(), &mut surface.redirected) {
+                    Remote::OpenTab => {
+                        surface.apply(&load, seq, cx);
+                        self.add(Resource::Browser(url), false, w, cx);
+                    }
+                    Remote::Stop => {
+                        surface.from_disk = false;
+                        surface.pending = None;
+                        let _ = surface.web.read(cx).raw().load_html(LOOP_NOTICE);
+                    }
                 }
-                surface.redirected = Some(seq);
-                surface.apply(&load, seq, cx);
-                self.add(Resource::Browser(url), false, w, cx);
             }
-            PageEvent::Started(_) => {}
+            PageEvent::Started(url) => {
+                // A draft without a file also commits under a `file:` URL,
+                // but only a load from disk brings read access.
+                if let Some(surface) = self.html_surface(tab)
+                    && url.starts_with("file:")
+                    && surface.from_disk
+                {
+                    surface.granted = true;
+                    if let Some((html, base)) = surface.pending.take() {
+                        surface.load_string(&html, &base, cx);
+                    }
+                }
+            }
         }
     }
 
@@ -296,7 +370,7 @@ mod tests {
             Some(HtmlLoad::Draft {
                 html: "<p>draft</p>".into(),
                 base: url.clone(),
-                grant: url.clone(),
+                grant: true,
             })
         );
         std::fs::remove_file(&path).unwrap();
@@ -305,10 +379,22 @@ mod tests {
             Some(HtmlLoad::Draft {
                 html: "gone".into(),
                 base: url,
-                grant: Url::from_directory_path(&dir).unwrap(),
+                grant: false,
             })
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn links_always_open_but_a_redirecting_page_opens_one_tab() {
+        let mut redirected = false;
+        for _ in 0..3 {
+            assert_eq!(on_remote(true, &mut redirected), Remote::OpenTab);
+        }
+        assert_eq!(on_remote(false, &mut redirected), Remote::OpenTab);
+        assert_eq!(on_remote(false, &mut redirected), Remote::Stop);
+        assert_eq!(on_remote(true, &mut redirected), Remote::OpenTab);
+        assert_eq!(on_remote(false, &mut redirected), Remote::Stop);
     }
 
     #[test]

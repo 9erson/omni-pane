@@ -223,16 +223,11 @@ pub enum PageLoadOutcome {
 #[derive(Debug, PartialEq, Eq)]
 pub enum NavigationFailureOutcome {
     /// No fallback is armed; the failure surfaces without a redirect.
-    /// A local path or `file:` URL did not load; report it, never search.
-    LocalFailure {
-        query: String,
-    },
     NoPendingFallback,
+    /// A local path or `file:` URL did not load; report it, never search.
+    LocalFailure { query: String },
     /// The original typed address should be retried once as a Google search.
-    FallbackSearch {
-        query: String,
-        url: String,
-    },
+    FallbackSearch { query: String, url: String },
 }
 
 #[derive(Debug, Default)]
