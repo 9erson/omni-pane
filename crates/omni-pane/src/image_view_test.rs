@@ -325,3 +325,43 @@ fn transport_pauses_and_steps_an_animation_without_persisting(cx: &mut TestAppCo
         "{record}"
     );
 }
+
+#[gpui::test]
+fn resize_dialog_prefills_and_applying_writes_a_sibling(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize", "a.png", folder);
+    assert!(h.palette(cx).iter().any(|l| l == "Resize…"));
+    h.run(cx, ImageViewCommand::OpenResize);
+    let view = h.view(cx);
+    let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
+    // PNG is lossless, so no quality field.
+    assert_eq!(fields, ("40".into(), "30".into(), None, true));
+
+    let source = std::fs::read(h.dir.join("a.png")).unwrap();
+    h.run(
+        cx,
+        ImageViewCommand::ResizeTo {
+            width: 12,
+            height: 9,
+            quality: 75,
+        },
+    );
+    let written = h.dir.join("a-resized-12x9.png");
+    assert_eq!(image::image_dimensions(&written).unwrap(), (12, 9));
+    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
+    assert!(
+        h.toasts(cx)
+            .iter()
+            .any(|t| t.contains("a-resized-12x9.png"))
+    );
+}
+
+#[gpui::test]
+fn resize_dialog_shows_quality_for_jpeg(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize-jpeg", "a.jpg", |dir| {
+        image::RgbImage::new(16, 8).save(dir.join("a.jpg")).unwrap();
+    });
+    h.run(cx, ImageViewCommand::OpenResize);
+    let view = h.view(cx);
+    let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
+    assert_eq!(fields.2.as_deref(), Some("75"));
+}

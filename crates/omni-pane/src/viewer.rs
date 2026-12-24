@@ -51,6 +51,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod resize;
+
 const CHECKER_PX: f32 = 10.0;
 
 /// Fill `bounds` with a checkerboard, painting only the squares inside the
@@ -892,6 +894,7 @@ pub struct ImageView {
     frame_shown_at: Option<Instant>,
     native_info: Option<NativeImageInfo>,
     raster_alpha: bool,
+    resize_dialog: Option<resize::ResizeDialog>,
     /// Embedded sub-representations (#434): non-empty only for multi-image
     /// icon containers and photos carrying auxiliary ImageIO data.
     representations: Vec<ImageRepresentation>,
@@ -951,6 +954,7 @@ impl ImageView {
             frame_shown_at: None,
             native_info: None,
             raster_alpha: false,
+            resize_dialog: None,
             representations: Vec::new(),
             selected_rep: 0,
             svg_info: None,
@@ -1011,6 +1015,7 @@ impl ImageView {
             ImageViewCommand::PauseAnimation => self.is_animated() && self.transport.playing,
             ImageViewCommand::PlayAnimation => self.is_animated() && !self.transport.playing,
             ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
+            ImageViewCommand::OpenResize => self.can_resize(),
             _ => true,
         }
     }
@@ -1465,6 +1470,7 @@ impl ImageView {
                 self.select_representation(index, window, cx);
                 return;
             }
+            ImageViewCommand::OpenResize => self.open_resize_dialog(window, cx),
             ImageViewCommand::PauseAnimation => self.transport.playing = false,
             ImageViewCommand::PlayAnimation => self.transport.playing = true,
             ImageViewCommand::NextFrame => self.step_frame(1),
@@ -1473,7 +1479,8 @@ impl ImageView {
             // copying reports through the toast pill.
             ImageViewCommand::NextImage
             | ImageViewCommand::PreviousImage
-            | ImageViewCommand::CopyImage => return,
+            | ImageViewCommand::CopyImage
+            | ImageViewCommand::ResizeTo { .. } => return,
             // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng
@@ -1771,6 +1778,7 @@ impl ImageView {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
+        self.resize_dialog = None;
         self.probed = false;
         self.error = None;
         self.dimensions = None;
@@ -2467,6 +2475,7 @@ impl Render for ImageView {
                     .relative()
                     .child(content),
             )
+            .children(self.resize_card(cx))
             .context_menu(context_menu);
 
         let body = if self.svg_split

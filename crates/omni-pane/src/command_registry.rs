@@ -523,6 +523,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Resize…",
+        img(ImageViewCommand::OpenResize),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Rotate 90° CW",
         img(ImageViewCommand::Rotate90Cw),
         CommandScope::Viewer(ViewerKind::Image),

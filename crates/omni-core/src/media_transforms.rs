@@ -1048,6 +1048,79 @@ pub fn encode_png(rgba: image::RgbaImage) -> Result<Vec<u8>, String> {
     Ok(bytes.into_inner())
 }
 
+/// Whether a resize of `format` honors an encoding quality. JPEG only: the
+/// WebP encoder is lossless and the other formats have no lossy mode.
+pub fn resize_quality_applies(format: SourceImageFormat) -> bool {
+    format == SourceImageFormat::Jpeg
+}
+
+/// The other dimension that keeps `original`'s aspect ratio when one edited
+/// dimension becomes `edited`; `edited_width` names which one was typed.
+pub fn aspect_locked(original: (u32, u32), edited: u32, edited_width: bool) -> u32 {
+    let (from, to) = if edited_width {
+        (original.0, original.1)
+    } else {
+        (original.1, original.0)
+    };
+    let scaled = f64::from(edited) * f64::from(to) / f64::from(from.max(1));
+    scaled.round().clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
+/// A custom-size resize that passed the refusals, ready to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResizePlan {
+    pub output: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub quality: u8,
+}
+
+/// Plan a resize of `source` to exactly `width` x `height`: writable raster
+/// sources only, non-zero target, the 50-megapixel cap on both ends, and a
+/// never-overwriting `-resized-WxH` sibling in the source's own format.
+pub fn plan_resize(
+    source: &Path,
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<ResizePlan, String> {
+    let format = source_format_for(source)
+        .filter(|format| !format.is_native_decode_only())
+        .ok_or("Resize requires a writable raster source")?;
+    if width == 0 || height == 0 {
+        return Err("Width and height must be at least 1 px".into());
+    }
+    let too_big = |w: u32, h: u32| exceeds_pixel_cap(u64::from(w), u64::from(h));
+    if source_dimensions(source).is_some_and(|(w, h)| too_big(w, h)) || too_big(width, height) {
+        return Err("Image exceeds the 50-megapixel transform limit; not transformed".into());
+    }
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid file name")?;
+    let name = format!("{stem}-resized-{width}x{height}.{}", format.extension());
+    Ok(ResizePlan {
+        output: avoid_collision(source.parent().unwrap_or(Path::new("")), name, source),
+        width,
+        height,
+        quality: quality.clamp(1, 100),
+    })
+}
+
+/// Run a [`ResizePlan`]: upright pixels, exact target size, exclusive create.
+pub fn apply_resize(source: &Path, plan: &ResizePlan) -> Result<String, String> {
+    let format = source_format_for(source).ok_or("unsupported raster source")?;
+    let oriented = decode_upright(source)?;
+    let resized = resize_rgba(oriented, plan.width, plan.height);
+    let quality = if resize_quality_applies(format) {
+        plan.quality
+    } else {
+        DEFAULT_JPEG_QUALITY
+    };
+    write_rgba_exclusive(resized, &plan.output, encoder_format(format)?, quality)?;
+    Ok(format!("Wrote {}", plan.output.display()))
+}
+
 fn decode_raster(source: &Path) -> Result<image::DynamicImage, String> {
     if source_format_for(source).is_some_and(SourceImageFormat::is_native_decode_only) {
         return decode_native_image(source, None);
@@ -1068,7 +1141,12 @@ fn encode_raster(
     output: &Path,
     format: SourceImageFormat,
 ) -> Result<(), String> {
-    let out_format = match format {
+    write_rgba_exclusive(rgba, output, encoder_format(format)?, COMPRESS_QUALITY)
+}
+
+/// The encoder that writes `format` back out.
+fn encoder_format(format: SourceImageFormat) -> Result<image::ImageFormat, String> {
+    Ok(match format {
         SourceImageFormat::Png => image::ImageFormat::Png,
         SourceImageFormat::Jpeg => image::ImageFormat::Jpeg,
         SourceImageFormat::WebP => image::ImageFormat::WebP,
@@ -1077,8 +1155,7 @@ fn encode_raster(
         SourceImageFormat::Heic | SourceImageFormat::Heif | SourceImageFormat::Avif => {
             return Err(format!("No same-format encoder for {format:?}"));
         }
-    };
-    write_rgba_exclusive(rgba, output, out_format, COMPRESS_QUALITY)
+    })
 }
 
 /// [`convert_image_ex`] with the EXIF orientation read from the source file.
@@ -2118,5 +2195,59 @@ mod clipboard_tests {
         let decoded = image::load_from_memory(&bytes).unwrap().into_rgba8();
         assert_eq!(decoded.dimensions(), (5, 3));
         assert_eq!(decoded.get_pixel(0, 0).0, [1, 2, 3, 40]);
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    fn jpeg(dir: &Path, width: u32, height: u32) -> PathBuf {
+        let path = dir.join("p.jpg");
+        image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 11) as u8, ((x + y) * 3) as u8])
+        })
+        .save(&path)
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn custom_size_writes_a_fresh_sibling_and_keeps_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = jpeg(dir.path(), 64, 48);
+        let before = std::fs::read(&source).unwrap();
+        let plan = plan_resize(&source, 30, 20, 90).unwrap();
+        assert_eq!(plan.output, dir.path().join("p-resized-30x20.jpg"));
+        apply_resize(&source, &plan).unwrap();
+        assert_eq!(source_dimensions(&plan.output), Some((30, 20)));
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+
+        let again = plan_resize(&source, 30, 20, 10).unwrap();
+        assert_eq!(again.output, dir.path().join("p-resized-30x20-1.jpg"));
+        apply_resize(&source, &again).unwrap();
+        let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+        assert!(size(&again.output) < size(&plan.output), "quality applies");
+        // A raced second run of the same plan refuses instead of clobbering.
+        assert!(apply_resize(&source, &again).is_err());
+    }
+
+    #[test]
+    fn refusals_name_the_cap_and_zero_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = jpeg(dir.path(), 8, 8);
+        let too_big = plan_resize(&source, 10_000, 6_000, 75).unwrap_err();
+        assert!(too_big.contains("50-megapixel"), "{too_big}");
+        assert!(plan_resize(&source, 0, 8, 75).is_err());
+    }
+
+    #[test]
+    fn quality_is_for_lossy_targets_and_aspect_locks_both_ways() {
+        assert!(resize_quality_applies(SourceImageFormat::Jpeg));
+        assert!(!resize_quality_applies(SourceImageFormat::WebP));
+        assert!(!resize_quality_applies(SourceImageFormat::Png));
+        assert_eq!(aspect_locked((4000, 3000), 800, true), 600);
+        assert_eq!(aspect_locked((4000, 3000), 600, false), 800);
+        assert_eq!(aspect_locked((1000, 1), 2, true), 1);
     }
 }

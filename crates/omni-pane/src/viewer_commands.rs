@@ -25,6 +25,15 @@ pub(crate) enum ImageViewCommand {
     PlayAnimation,
     NextFrame,
     PreviousFrame,
+    /// Open the Resize… dialog on a resizable source.
+    OpenResize,
+    /// Write a sibling at exactly these dimensions. Dispatched by the resize
+    /// dialog; no palette row.
+    ResizeTo {
+        width: u32,
+        height: u32,
+        quality: u8,
+    },
     /// One-click convert presets. Each is refused (clear pill, nothing
     /// written) when the source exceeds the 50-megapixel input cap, and a
     /// source already in the target format never offers the command.
@@ -93,6 +102,8 @@ impl ImageViewCommand {
             | Self::PlayAnimation
             | Self::NextFrame
             | Self::PreviousFrame
+            | Self::OpenResize
+            | Self::ResizeTo { .. }
             | Self::ToggleSvgSource
             | Self::SelectRepresentation(_) => None,
         }
@@ -461,6 +472,7 @@ mod tests {
             ImageViewCommand::PlayAnimation,
             ImageViewCommand::NextFrame,
             ImageViewCommand::PreviousFrame,
+            ImageViewCommand::OpenResize,
             ImageViewCommand::ToggleSvgSource,
             ImageViewCommand::SelectRepresentation(1),
         ];

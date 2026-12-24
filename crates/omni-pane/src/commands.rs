@@ -1740,6 +1740,11 @@ impl Workspace {
                             return self.step_image(FolderStep::Previous, w, cx);
                         }
                         ImageViewCommand::CopyImage => return self.copy_image(w, cx),
+                        ImageViewCommand::ResizeTo {
+                            width,
+                            height,
+                            quality,
+                        } => return self.resize_image(width, height, quality, w, cx),
                         _ => {}
                     }
                 }
@@ -1865,12 +1870,46 @@ impl Workspace {
         let Some(output) = omni_core::media_transforms::output_path(&path, preset) else {
             return;
         };
-        let op_label = preset.slug();
         let source = path.clone();
-        let output_path = output.clone();
-        let work = cx.background_executor().spawn(async move {
+        let written = output.clone();
+        self.spawn_transform(preset.slug(), written, w, cx, move || {
             omni_core::media_transforms::apply_preset(&source, &output, preset)
         });
+    }
+
+    /// Write the active image at a custom size beside it.
+    fn resize_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        quality: u8,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.path(self.state.current()).cloned() else {
+            return;
+        };
+        match omni_core::media_transforms::plan_resize(&path, width, height, quality) {
+            Ok(plan) => {
+                let op = format!("resize:{width}x{height}");
+                self.spawn_transform(op, plan.output.clone(), w, cx, move || {
+                    omni_core::media_transforms::apply_resize(&path, &plan)
+                });
+            }
+            Err(reason) => self.report_toast(reason, cx),
+        }
+    }
+
+    /// Run a sibling-writing job off the main thread and report it in a pill.
+    fn spawn_transform(
+        &mut self,
+        op_label: String,
+        output_path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        job: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        let work = cx.background_executor().spawn(async move { job() });
         cx.spawn_in(w, async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
