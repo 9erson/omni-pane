@@ -18,6 +18,8 @@ The editor starts from the loaded body flattened to plain text; blank lines sepa
 
 Edit mode adds a formatting group to the tab toolbar, mirrored in the palette and context menu: Bold (⌘B), Italic (⌘I), Underline (⌘U) and Strikethrough toggle the selection, Heading steps the current paragraphs through title (DOCX only), headings 1 to 6 and body text, and List steps them through bulleted, numbered and no list. Text typed next to formatted text continues its formatting. Undo (⌘Z) and Redo (⇧⌘Z) cover typing and formatting in one history that outlives a save.
 
+Font size, color and alignment show in Preview as authored, for both formats, and survive edits around and inside the text. Two display limits: justified text reads left-aligned, and a color that would vanish into the theme background, such as black on a dark theme, falls back to the theme color. The file keeps the authored values either way.
+
 Both formats save by patching the original markup. Paragraphs you did not change keep their exact bytes, and changed text keeps the fonts, spacing, links and styles it came from.
 
 - A DOCX saves in place when its body holds only markup this editor can keep: styled paragraphs and runs, lists, tabs and line breaks. Heading styles and list definitions are added only when the document lacks them.

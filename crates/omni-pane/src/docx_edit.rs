@@ -384,6 +384,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn size_color_and_alignment_survive_edits() {
+        let path = temp_docx("fidelity");
+        write_body(
+            &path,
+            r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:color w:val="C00000"/><w:sz w:val="36"/><w:szCs w:val="20"/></w:rPr><w:t>big red</w:t></w:r></w:p>"#,
+            &[],
+        );
+        let (doc, revision) = load_docx(&path).unwrap();
+        let mut draft = doc.model.clone();
+        toggle_bold(&mut draft, 0..3);
+        let (saved, _) = save_docx_atomic(&path, revision, &doc, &draft).unwrap();
+        for run in saved.model.blocks[0].runs().unwrap() {
+            let style = run.style();
+            assert_eq!(style.size, Some(1800));
+            assert_eq!(style.color, Some([0xc0, 0, 0]));
+            assert_eq!(style.align, Some(omni_core::document_text::Align::Center));
+        }
+        let body = part_text(&path, DOCUMENT_XML_ENTRY);
+        assert_eq!(
+            body.matches(r#"<w:sz w:val="36"/><w:szCs w:val="20"/>"#)
+                .count(),
+            2
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn markup_the_editor_cannot_keep_forces_a_copy() {
         let mode = |body: &str| {
             let path = temp_docx("modes");

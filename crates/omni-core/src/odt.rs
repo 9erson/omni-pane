@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use crate::document_text::SaveVerdict;
 use crate::document_text::{
-    Block, Cell, Document, ListKind, ListMark, Paragraph, Run, RunStyle, Source, merge_runs,
-    preserves, storable_text,
+    Align, Block, Cell, Document, ListKind, ListMark, Paragraph, Run, RunStyle, Source, merge_runs,
+    parse_color, preserves, storable_text,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -79,6 +79,10 @@ pub(crate) struct TextProps {
     pub italic: Option<bool>,
     pub underline: Option<bool>,
     pub strikethrough: Option<bool>,
+    pub size: Option<u32>,
+    pub color: Option<[u8; 3]>,
+    /// Paragraph styles only.
+    pub align: Option<Align>,
 }
 
 impl TextProps {
@@ -89,6 +93,9 @@ impl TextProps {
         set(&mut style.italic, self.italic);
         set(&mut style.underline, self.underline);
         set(&mut style.strikethrough, self.strikethrough);
+        style.size = self.size.or(style.size);
+        style.color = self.color.or(style.color);
+        style.align = self.align.or(style.align);
     }
 }
 
@@ -174,6 +181,29 @@ fn parse_content(xml: &str) -> Result<OdtDocument> {
     })
 }
 
+/// An absolute font size in hundredths of a point.
+fn parse_size(value: &str) -> Option<u32> {
+    let unit = value.len()
+        - value
+            .bytes()
+            .rev()
+            .take_while(u8::is_ascii_alphabetic)
+            .count();
+    let points = match &value[unit..] {
+        "pt" => 1.0,
+        "in" => 72.0,
+        "cm" => 72.0 / 2.54,
+        "mm" => 72.0 / 25.4,
+        "pc" => 12.0,
+        "px" => 0.75,
+        _ => return None,
+    };
+    let size = value[..unit].parse::<f64>().ok()? * points * 100.0;
+    (1.0..=100_000.0)
+        .contains(&size)
+        .then(|| size.round() as u32)
+}
+
 /// Bounded inline formatting of one automatic text or paragraph style.
 fn auto_style_of(style: roxmltree::Node) -> AutoStyle {
     let mut out = AutoStyle {
@@ -185,6 +215,15 @@ fn auto_style_of(style: roxmltree::Node) -> AutoStyle {
     for node in style.children().filter(|node| node.is_element()) {
         if !node.has_tag_name((NS_STYLE, "text-properties")) {
             out.modeled = false;
+            if node.has_tag_name((NS_STYLE, "paragraph-properties")) {
+                out.text.align = match node.attribute((NS_FO, "text-align")).map(str::trim) {
+                    Some("start" | "left") => Some(Align::Left),
+                    Some("center") => Some(Align::Center),
+                    Some("end" | "right") => Some(Align::Right),
+                    Some("justify") => Some(Align::Justify),
+                    _ => None,
+                };
+            }
             continue;
         }
         out.modeled &= !node.has_children();
@@ -201,6 +240,15 @@ fn auto_style_of(style: roxmltree::Node) -> AutoStyle {
                 }
                 (NS_FO, "font-style") => {
                     out.text.italic = Some(value.eq_ignore_ascii_case("italic"));
+                }
+                (NS_FO, "font-size") => {
+                    out.text.size = parse_size(value);
+                    // Relative sizes stay on the authored style.
+                    out.modeled &= out.text.size.is_some();
+                }
+                (NS_FO, "color") => {
+                    out.text.color = parse_color(value);
+                    out.modeled &= out.text.color.is_some();
                 }
                 (NS_STYLE, "text-underline-style") => out.text.underline = Some(on),
                 (NS_STYLE, "text-line-through-style") => out.text.strikethrough = Some(on),
@@ -1429,5 +1477,38 @@ mod tests {
         let body = r#"<table:table><table:table-row><table:table-cell><office:annotation/><text:p>a</text:p></table:table-cell></table:table-row></table:table>"#;
         let doc = read_odt(&fixture(body, &[])).unwrap();
         assert_eq!(doc.omissions, vec!["comments"]);
+    }
+
+    #[test]
+    fn size_color_and_alignment_read_from_styles_and_survive_edits() {
+        let styles = r##"<style:style style:name="P1" style:family="paragraph"><style:paragraph-properties fo:text-align="end"/><style:text-properties fo:font-size="18pt"/></style:style><style:style style:name="T1" style:family="text"><style:text-properties fo:color="#C00000" fo:font-size="0.5in"/></style:style><style:style style:name="T2" style:family="text"><style:text-properties fo:font-size="80%"/></style:style>"##;
+        let body = r#"<text:p text:style-name="P1">big <text:span text:style-name="T1">red</text:span> <text:span text:style-name="T2">relative</text:span></text:p><text:p>plain</text:p><text:p text:style-name="P1"/>"#;
+        let (before, xml, model) = edit_and_save("fidelity", body, styles, |model| {
+            let runs = model.blocks[0].runs().unwrap();
+            let look = |run: &Run| (run.style().size, run.style().color, run.style().align);
+            assert_eq!(look(&runs[0]), (Some(1800), None, Some(Align::Right)));
+            assert_eq!(
+                look(&runs[1]),
+                (Some(3600), Some([0xc0, 0, 0]), Some(Align::Right))
+            );
+            assert_eq!(look(&runs[3]).0, Some(1800), "relative sizes keep the base");
+            assert_eq!(
+                look(&model.blocks[1].runs().unwrap()[0]),
+                (None, None, None)
+            );
+            // Bold replaces the fully described span; its look moves along.
+            toggle_bold(model, 4..7);
+            // Text typed into an empty paragraph takes the paragraph's look.
+            let end = plain_text(model).len();
+            crate::document_text::replace_range(model, end..end, "new").unwrap();
+        });
+        let red = &model.blocks[0].runs().unwrap()[1];
+        assert!(red.style().bold);
+        assert_eq!(red.style().size, Some(3600));
+        assert_eq!(red.style().color, Some([0xc0, 0, 0]));
+        assert_eq!(model.blocks[2].runs().unwrap()[0].style().size, Some(1800));
+        // Untouched content and styles keep their bytes.
+        assert!(xml.contains(r#"<text:p>plain</text:p><text:p text:style-name="P1">new</text:p>"#));
+        assert!(xml.contains(styles) && before.contains(styles));
     }
 }

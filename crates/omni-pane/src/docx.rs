@@ -15,7 +15,7 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::document_draft::DocumentDraft;
-use omni_core::document_text::{self, Document as SharedDocument, Source};
+use omni_core::document_text::{self, Align, Document as SharedDocument, Source};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::xml_tree::escape;
 use omni_core::{MediaState, Resource, viewer::doc_format_from_extension};
@@ -91,6 +91,10 @@ pub(crate) struct Run {
     pub italic: bool,
     pub underline: bool,
     pub strikethrough: bool,
+    /// Hundredths of a point; `None` renders at the reading size.
+    pub size: Option<u32>,
+    pub color: Option<[u8; 3]>,
+    pub align: Option<Align>,
     pub link: Option<String>,
     /// Ordinal of the `w:r` element, for in-place saves.
     pub source: Source,
@@ -609,6 +613,9 @@ fn shared_runs(runs: &[Run]) -> Vec<document_text::Run> {
                 italic: run.italic,
                 underline: run.underline,
                 strikethrough: run.strikethrough,
+                size: run.size,
+                color: run.color,
+                align: run.align,
                 link: run.link.clone(),
                 source: run.source,
             },
@@ -761,6 +768,7 @@ struct ParaDraft {
     num_id: Option<u32>,
     level: u8,
     in_cell: bool,
+    align: Option<Align>,
     source: Source,
 }
 
@@ -772,6 +780,7 @@ impl ParaDraft {
             num_id: None,
             level: 0,
             in_cell,
+            align: None,
             source,
         }
     }
@@ -911,9 +920,12 @@ impl Parser {
     }
 
     fn finish_paragraph(&mut self) {
-        let Some(draft) = self.para.take() else {
+        let Some(mut draft) = self.para.take() else {
             return;
         };
+        for run in &mut draft.runs {
+            run.align = draft.align;
+        }
         self.doc.paragraphs += 1;
         let heading = draft
             .style
@@ -1037,6 +1049,9 @@ impl Parser {
                     italic: false,
                     underline: false,
                     strikethrough: false,
+                    size: None,
+                    color: None,
+                    align: None,
                     link: self.pending_hyperlink.clone(),
                     source: Source::at(self.seen.runs - 1),
                 });
@@ -1075,6 +1090,32 @@ impl Parser {
                 let on = is_on(attr(decoder, start, b"val").as_deref());
                 if let Some(run) = self.run.as_mut() {
                     run.strikethrough = on;
+                }
+            }
+            b"sz" => {
+                if let Some(run) = self.run.as_mut() {
+                    // Half points.
+                    run.size = attr(decoder, start, b"val")
+                        .and_then(|value| value.trim().parse::<u32>().ok())
+                        .filter(|half| (1..=2000).contains(half))
+                        .map(|half| half * 50);
+                }
+            }
+            b"color" => {
+                if let Some(run) = self.run.as_mut() {
+                    run.color = attr(decoder, start, b"val")
+                        .and_then(|value| document_text::parse_color(&value));
+                }
+            }
+            b"jc" => {
+                if let Some(para) = self.para.as_mut().filter(|_| self.run.is_none()) {
+                    para.align = match attr(decoder, start, b"val").as_deref().map(str::trim) {
+                        Some("left" | "start") => Some(Align::Left),
+                        Some("center") => Some(Align::Center),
+                        Some("right" | "end") => Some(Align::Right),
+                        Some("both" | "distribute") => Some(Align::Justify),
+                        _ => None,
+                    };
                 }
             }
             b"pStyle" => {
@@ -1588,6 +1629,9 @@ fn local_runs(runs: &[omni_core::document_text::Run]) -> Vec<Run> {
                 italic: style.italic,
                 underline: style.underline,
                 strikethrough: style.strikethrough,
+                size: style.size,
+                color: style.color,
+                align: style.align,
                 link: style.link.clone(),
                 source: style.source,
             },
@@ -1606,6 +1650,62 @@ const BODY_LINE_HEIGHT: f32 = 1.55;
 const IMAGE_MAX_HEIGHT: f32 = 480.;
 const LIST_LEVEL_INDENT: f32 = 20.;
 const LIST_MARKER_WIDTH: f32 = 26.;
+
+/// The authored size the reading size stands for: Word's default body size.
+const BODY_POINTS: f32 = 11.;
+
+/// Reading size of a run in px, before zoom.
+fn run_size(run: &Run, inherited: f32) -> f32 {
+    run.size
+        .map_or(inherited, |size| {
+            size as f32 / 100. * BODY_SIZE / BODY_POINTS
+        })
+        .clamp(4., 200.)
+}
+
+/// An authored color, unless it would vanish into the theme's background
+/// (black text on a dark theme).
+fn readable_color([r, g, b]: [u8; 3], background: Hsla) -> Option<Hsla> {
+    let luminance = |color: gpui::Rgba| {
+        let linear = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    };
+    let color = gpui::rgb(u32::from_be_bytes([0, r, g, b]));
+    let (a, b) = (luminance(color), luminance(background.into()));
+    let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    (contrast >= 2.).then(|| color.into())
+}
+
+/// Splits runs after each stretch of spaces; `None` marks a line break.
+fn split_words(runs: &[Run]) -> Vec<Option<Run>> {
+    let mut out = Vec::new();
+    for run in runs {
+        for (index, line) in run.text.split('\n').enumerate() {
+            if index > 0 {
+                out.push(None);
+            }
+            let mut start = 0;
+            let mut space = false;
+            for (at, ch) in line.char_indices().chain([(line.len(), 'x')]) {
+                if (space && !ch.is_whitespace() || at == line.len()) && at > start {
+                    out.push(Some(Run {
+                        text: line[start..at].to_owned(),
+                        ..run.clone()
+                    }));
+                    start = at;
+                }
+                space = ch.is_whitespace();
+            }
+        }
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum DocPanel {
@@ -2780,6 +2880,8 @@ impl DocxView {
             .into_any_element()
     }
 
+    /// One paragraph's text. GPUI shapes a text element at a single size, so
+    /// paragraphs mixing sizes lay out word by word on a shared baseline.
     fn run_text(
         &self,
         para: &Paragraph,
@@ -2789,12 +2891,73 @@ impl DocxView {
         color: Hsla,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let id = id.into();
+        let bold = para.heading.is_some();
+        let mut sizes = para.runs.iter().map(|run| run_size(run, size));
+        let first = sizes.next().unwrap_or(size);
+        let align = para.runs.iter().find_map(|run| run.align);
+        if sizes.all(|size| size == first) {
+            let text = self.styled_runs(&para.runs, id, first, line_height, bold, color, cx);
+            return div()
+                .w_full()
+                .min_w_0()
+                .map(|line| match align {
+                    Some(Align::Center) => line.text_center(),
+                    Some(Align::Right) => line.text_right(),
+                    // GPUI cannot justify; justified text reads left-aligned.
+                    _ => line,
+                })
+                .child(text)
+                .into_any_element();
+        }
+        let mut line = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .map(|line| match align {
+                Some(Align::Center) => line.justify_center(),
+                Some(Align::Right) => line.justify_end(),
+                _ => line,
+            });
+        for (index, word) in split_words(&para.runs).into_iter().enumerate() {
+            let Some(word) = word else {
+                line = line.child(div().w_full().h_0());
+                continue;
+            };
+            let size = run_size(&word, size);
+            line = line.child(self.styled_runs(
+                &[word],
+                gpui::ElementId::NamedChild(Box::new(id.clone()), index.to_string().into()),
+                size,
+                line_height,
+                bold,
+                color,
+                cx,
+            ));
+        }
+        line.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn styled_runs(
+        &self,
+        runs: &[Run],
+        id: gpui::ElementId,
+        size: f32,
+        line_height: f32,
+        bold: bool,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let accent = cx.theme().accent;
+        let background = cx.theme().background;
         let mut text = String::new();
         let mut highlights = Vec::new();
         let mut links: Vec<String> = Vec::new();
         let mut ranges = Vec::new();
-        for run in &para.runs {
+        for run in runs {
             let start = text.len();
             text.push_str(&run.text);
             let end = text.len();
@@ -2802,8 +2965,13 @@ impl DocxView {
                 continue;
             }
             let mut style = gpui::HighlightStyle::default();
+            let color = run
+                .color
+                .and_then(|authored| readable_color(authored, background))
+                .unwrap_or(color);
+            style.color = Some(color);
             // Headings render bold regardless of the run's own properties.
-            if run.bold || para.heading.is_some() {
+            if run.bold || bold {
                 style.font_weight = Some(FontWeight::BOLD);
             }
             if run.italic {
@@ -2841,16 +3009,23 @@ impl DocxView {
             ..Default::default()
         };
         let styled = gpui::StyledText::new(text).with_default_highlights(&text_style, highlights);
+        // The element shapes with the inherited size, so set it here too.
+        let sized = div()
+            .text_size(text_style.font_size)
+            .line_height(text_style.line_height);
         if ranges.is_empty() {
-            styled.into_any_element()
+            sized.child(styled).into_any_element()
         } else {
             let open_url = self.open_url.clone();
-            gpui::InteractiveText::new(id.into(), styled)
-                .on_click(ranges, move |index, window, cx| {
-                    if let Some(url) = links.get(index) {
-                        open_url(url, window, cx);
-                    }
-                })
+            sized
+                .child(gpui::InteractiveText::new(id, styled).on_click(
+                    ranges,
+                    move |index, window, cx| {
+                        if let Some(url) = links.get(index) {
+                            open_url(url, window, cx);
+                        }
+                    },
+                ))
                 .into_any_element()
         }
     }
@@ -3382,7 +3557,7 @@ mod tests {
   <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Report</w:t></w:r></w:p>
   <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="4"/></w:numPr></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>bold item</w:t></w:r></w:p>
   <w:tbl><w:tr><w:tc><w:p><w:r><w:t>one</w:t></w:r></w:p><w:p><w:r><w:t>two</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>three</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
-  <w:p><w:r><w:t>underlined </w:t></w:r><w:r><w:rPr><w:u/></w:rPr><w:t>link</w:t></w:r></w:p>
+  <w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t>underlined </w:t></w:r><w:r><w:rPr><w:strike/><w:color w:val="1F4E79"/><w:sz w:val="29"/><w:u/></w:rPr><w:t>link</w:t></w:r></w:p>
 </w:body></w:document>"#;
         build_docx(
             &path,
@@ -3436,8 +3611,19 @@ mod tests {
         assert!(matches!(
             &last.runs[1],
             dtext::Run::Span { text, style }
-                if text == "link" && style.underline && style.link.is_none()
+                if text == "link"
+                    && style.underline
+                    && style.strikethrough
+                    && style.link.is_none()
+                    && style.size == Some(1450)
+                    && style.color == Some([0x1f, 0x4e, 0x79])
+                    && style.align == Some(Align::Justify)
         ));
+        // Mapping back into the viewer's own runs loses nothing.
+        let Block::Paragraph(viewer) = &doc.blocks[3] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(local_runs(&last.runs), viewer.runs);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4093,6 +4279,41 @@ mod tests {
         println!("corrupt fixture written to /tmp/omni-doc-corrupt.docx");
     }
 
+    #[test]
+    fn mixed_sizes_lay_out_by_word_and_colors_stay_readable() {
+        let run = |text: &str, size: Option<u32>| Run {
+            text: text.into(),
+            size,
+            ..local_runs(&[document_text::Run::plain("")])[0].clone()
+        };
+        let words = split_words(&[run("two  words\nnext", None), run(" big", Some(2200))]);
+        let texts: Vec<_> = words
+            .iter()
+            .map(|word| word.as_ref().map(|run| run.text.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                Some("two  "),
+                Some("words"),
+                None,
+                Some("next"),
+                Some(" "),
+                Some("big")
+            ]
+        );
+        assert_eq!(run_size(&run("", None), 18.), 18.);
+        assert_eq!(run_size(&run("", Some(1100)), 18.), BODY_SIZE);
+        assert_eq!(run_size(&run("", Some(2200)), 13.), BODY_SIZE * 2.);
+        let (white, black) = (gpui::white(), gpui::black());
+        assert!(readable_color([0; 3], white).is_some());
+        assert!(
+            readable_color([0; 3], black).is_none(),
+            "falls back to the theme"
+        );
+        assert!(readable_color([255, 0, 0], black).is_some());
+    }
+
     // -- #402: ODT opens through the same document viewer --------------------
 
     #[test]
@@ -4191,6 +4412,9 @@ mod tests {
         );
         assert!(matches!(&doc.blocks[1], Block::Paragraph(p) if p.runs.len() == 3));
         let plain_run = |text: &str| Run {
+            align: Default::default(),
+            color: Default::default(),
+            size: Default::default(),
             source: Default::default(),
             strikethrough: Default::default(),
             text: text.into(),

@@ -4,7 +4,9 @@
 //! definitions are added to their parts only when the document lacks them.
 
 use anyhow::{Context, Result, ensure};
-use omni_core::document_text::{Block, Document, ListKind, ListMark, Run, RunStyle, SaveVerdict};
+use omni_core::document_text::{
+    Block, Document, ListKind, ListMark, Run, RunStyle, SaveVerdict, color_hex,
+};
 use omni_core::xml_tree::{NodeId, XmlTree, escape};
 use std::collections::{BTreeMap, HashMap};
 
@@ -446,6 +448,15 @@ impl Patch<'_> {
                 let markup = if wanted { on } else { off };
                 self.set_property(properties, RUN_ORDER, local, Some(markup))?;
             }
+        }
+        if let Some(size) = wanted.size.filter(|_| wanted.size != have.size) {
+            // Word stores half points.
+            let markup = format!(r#"<w:sz w:val="{}"/>"#, (size + 25) / 50);
+            self.set_property(properties, RUN_ORDER, "sz", Some(&markup))?;
+        }
+        if let Some(color) = wanted.color.filter(|_| wanted.color != have.color) {
+            let markup = format!(r#"<w:color w:val="{}"/>"#, color_hex(color));
+            self.set_property(properties, RUN_ORDER, "color", Some(&markup))?;
         }
         if self.tree.elements(properties).next().is_some() {
             self.tree.append(node, properties);

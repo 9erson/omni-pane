@@ -12,6 +12,22 @@
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Source(Option<u32>);
 
+/// Parses a six-digit RGB color with or without its leading `#`.
+pub fn parse_color(value: &str) -> Option<[u8; 3]> {
+    let hex = value.trim();
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
+/// Six lowercase hex digits for an RGB color.
+pub fn color_hex([r, g, b]: [u8; 3]) -> String {
+    format!("{r:02x}{g:02x}{b:02x}")
+}
+
 impl Source {
     pub fn at(index: usize) -> Self {
         Self(u32::try_from(index).ok())
@@ -34,13 +50,27 @@ impl PartialEq for Source {
 
 impl Eq for Source {}
 
-/// Active inline formatting flags carried on a text run.
+/// Paragraph alignment, carried on each of its runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+/// Active inline formatting carried on a text run.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RunStyle {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
     pub strikethrough: bool,
+    /// Authored font size in hundredths of a point; `None` inherits.
+    pub size: Option<u32>,
+    /// Authored RGB text color; `None` inherits.
+    pub color: Option<[u8; 3]>,
+    pub align: Option<Align>,
     /// An external http(s) link target; other schemes stay `None`.
     pub link: Option<String>,
     pub source: Source,
@@ -741,8 +771,10 @@ impl SaveVerdict {
 }
 
 /// Whether a saved document still holds everything the draft did: the same
-/// blocks, and for every character the same text, flags and link. Run
-/// boundaries may differ, because formats split and join runs freely.
+/// blocks, and for every character the same text and formatting. Run
+/// boundaries may differ, because formats split and join runs freely, and
+/// text the draft left at inherited size, color or alignment may read back
+/// with what its paragraph sets.
 pub fn preserves(draft: &Document, saved: &Document) -> bool {
     draft.blocks.len() == saved.blocks.len()
         && draft
@@ -785,6 +817,16 @@ fn preserves_paragraph(draft: &Paragraph, saved: &Paragraph) -> bool {
     draft.list == saved.list && preserves_runs(&draft.runs, &saved.runs)
 }
 
+fn preserves_style(draft: &RunStyle, saved: &RunStyle) -> bool {
+    let inherits = RunStyle {
+        size: draft.size.or(saved.size),
+        color: draft.color.or(saved.color),
+        align: draft.align.or(saved.align),
+        ..draft.clone()
+    };
+    inherits == *saved
+}
+
 fn preserves_runs(draft: &[Run], saved: &[Run]) -> bool {
     fn chars(runs: &[Run]) -> impl Iterator<Item = (char, &RunStyle)> {
         runs.iter()
@@ -794,7 +836,7 @@ fn preserves_runs(draft: &[Run], saved: &[Run]) -> bool {
     chars(draft).all(|(ch, style)| {
         saved
             .next()
-            .is_some_and(|(saved_ch, saved)| ch == saved_ch && style == saved)
+            .is_some_and(|(saved_ch, saved)| ch == saved_ch && preserves_style(style, saved))
     }) && saved.next().is_none()
 }
 

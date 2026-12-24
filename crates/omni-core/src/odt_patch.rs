@@ -3,7 +3,7 @@
 //! attributes keep their exact bytes, and only changed paragraphs get new
 //! inline content, still wrapped in the spans and links they came from.
 
-use crate::document_text::{Block, Document, ListKind, ListMark, Run, RunStyle};
+use crate::document_text::{Block, Document, ListKind, ListMark, Run, RunStyle, color_hex};
 use crate::odt::{NS_FO, NS_OFFICE, NS_STYLE, NS_TEXT, NS_XLINK, Styles, styles_of};
 use crate::xml_tree::{NodeId, XmlTree, escape};
 use anyhow::{Context, Result, bail, ensure};
@@ -410,6 +410,15 @@ impl Patch<'_> {
             r#" style:text-line-through-style="solid" style:text-line-through-type="single""#,
             r#" style:text-line-through-style="none""#,
         );
+        if let Some(size) = wanted.size.filter(|_| wanted.size != have.size) {
+            let points = f64::from(size) / 100.0;
+            attrs.push_str(&format!(
+                r#" fo:font-size="{points}pt" style:font-size-asian="{points}pt" style:font-size-complex="{points}pt""#
+            ));
+        }
+        if let Some(color) = wanted.color.filter(|_| wanted.color != have.color) {
+            attrs.push_str(&format!(r##" fo:color="#{}""##, color_hex(color)));
+        }
         if attrs.is_empty() {
             return None;
         }
@@ -520,6 +529,8 @@ impl Patch<'_> {
                 wanted.underline,
                 wanted.strikethrough,
             )
+            || wanted.size.is_some_and(|size| have.size != Some(size))
+            || wanted.color.is_some_and(|color| have.color != Some(color))
     }
 
     /// Adds the new styles to `office:automatic-styles`, creating it in its
