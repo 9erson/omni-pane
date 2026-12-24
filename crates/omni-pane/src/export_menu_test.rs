@@ -351,7 +351,7 @@ fn audio_rows_are_limited_to_what_the_source_supports(cx: &mut TestAppContext) {
         "Export Audio to MP3",
         "Export Audio to Opus",
     ];
-    let tagged = ["Export Tagged FLAC Copy", "Export Audio Tags as JSON"];
+    let tagged = ["Export Audio Tags as JSON"];
     for (name, extra) in [
         ("tone.wav", None),
         ("tone.m4a", Some("Extract AAC Stream")),
@@ -363,10 +363,12 @@ fn audio_rows_are_limited_to_what_the_source_supports(cx: &mut TestAppContext) {
             export_labels(&window, &workspace, cx) == expected
         });
         let inspector = inspector_labels(&workspace, cx);
-        assert_eq!(
-            inspector,
-            ["Edit a WAV Copy", "Copy Audio Technical Details"]
-        );
+        // Raw AAC streams carry no tags the editor writes.
+        let mut rows = vec!["Edit a WAV Copy", "Copy Audio Technical Details"];
+        if name != "tone.aac" {
+            rows.push("Edit Audio Metadata…");
+        }
+        assert_eq!(inspector, rows);
     }
 }
 

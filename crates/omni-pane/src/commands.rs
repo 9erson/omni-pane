@@ -162,6 +162,8 @@ pub(super) enum Command {
     /// Convert or optimize a multi-file selection (#624).
     BatchConvert,
     MergeAudio,
+    /// #632: tags and cover art of the selection or the active audio file.
+    EditAudioMetadata,
     BatchOptimize,
     /// Run a saved or built-in conversion preset (#626), keyed by its id.
     RunPreset(u64),
@@ -485,6 +487,7 @@ pub(super) enum Overlay {
     Convert(crate::convert_sheet::ConvertSheet),
     /// #640: split by markers or merge audio files.
     AudioJoin(crate::audio_join::AudioJoinSheet),
+    AudioTags(crate::audio_tag_sheet::AudioTagSheet),
     /// #620: the runtime-only Job Activity Popover.
     Jobs(crate::jobs_popover::JobsPopover),
 }
@@ -1621,6 +1624,7 @@ impl Workspace {
                 self.open_batch_sheet(operation, paths, w, cx);
             }
             Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
+            Command::EditAudioMetadata => self.open_audio_tag_sheet(explicit, w, cx),
             Command::RunPreset(key) => self.run_preset(key, w, cx),
             Command::RunPipeline(key) => self.run_pipeline(key, w, cx),
             Command::Zen => {
@@ -3307,6 +3311,7 @@ impl Workspace {
             Overlay::Convert(sheet) => sheet.operation.label(),
             Overlay::AudioJoin(sheet) => sheet.label(),
             Overlay::Jobs(_) => "Background Jobs",
+            Overlay::AudioTags(_) => "Edit Audio Metadata",
         };
         div()
             .absolute()
@@ -3363,6 +3368,11 @@ impl Workspace {
                     })
                     .when(matches!(overlay, Overlay::AudioJoin(_)), |el| {
                         el.child(crate::audio_join::render_overlay_audio_join(overlay, cx))
+                    })
+                    .when(matches!(overlay, Overlay::AudioTags(_)), |el| {
+                        el.child(crate::audio_tag_sheet::render_overlay_audio_tags(
+                            overlay, cx,
+                        ))
                     })
                     .when(matches!(overlay, Overlay::Jobs(_)), |el| {
                         el.child(crate::jobs_popover::render_overlay_jobs(
@@ -3612,6 +3622,7 @@ impl CommandGate<'_> {
                 Command::Slideshow(_) => self.slideshow_active,
                 Command::ZoomAll(_) => self.has_media_tabs,
                 Command::MergeAudio => self.workspace.merge_audio_offered(self.cx),
+                Command::EditAudioMetadata => self.workspace.audio_tags_offered(self.cx),
                 Command::CancelCurrentJob | Command::CancelAllJobs => self.has_active_jobs,
                 Command::ShowJobs => true,
                 Command::RetryLastFailedJob => self.has_retryable_failure,

@@ -1116,6 +1116,10 @@ impl Workspace {
         .into_iter()
         .filter(|(_, _, operation)| convert::batch_applicable(&paths, *operation))
         .map(|(label, command, _)| (label, command))
+        .chain(
+            (paths.len() >= 2 && paths.iter().all(|p| omni_core::audio_tags::is_taggable(p)))
+                .then_some(("Edit Audio Metadata…", Command::EditAudioMetadata)),
+        )
         .collect()
     }
 

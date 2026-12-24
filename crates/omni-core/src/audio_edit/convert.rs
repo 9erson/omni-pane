@@ -19,7 +19,6 @@ pub enum Target {
     EditWav,
     Wav(u32),
     Flac,
-    TaggedFlac,
     Aac,
     Mp3,
     Opus,
@@ -41,7 +40,7 @@ impl Target {
     pub fn extension(self) -> &'static str {
         match self {
             Self::EditWav | Self::Wav(_) => "wav",
-            Self::Flac | Self::TaggedFlac => "flac",
+            Self::Flac => "flac",
             Self::Aac | Self::RemuxM4a => "m4a",
             Self::Mp3 => "mp3",
             Self::Opus => "opus",
@@ -329,7 +328,6 @@ pub struct Conversion {
     pub stream: usize,
     pub solo: Option<usize>,
     pub range_ms: Option<(u64, u64)>,
-    pub tags: Option<[String; 3]>,
 }
 
 impl Conversion {
@@ -371,7 +369,7 @@ impl Conversion {
                 Target::EditWav | Target::Wav(0..=16) => "pcm_s16le",
                 Target::Wav(17..=24) => "pcm_s24le",
                 Target::Wav(_) => "pcm_s32le",
-                Target::Flac | Target::TaggedFlac => "flac",
+                Target::Flac => "flac",
                 Target::Aac => "aac",
                 Target::Mp3 => "libmp3lame",
                 Target::Opus => "libopus",
@@ -384,12 +382,6 @@ impl Conversion {
             cmd.args(["-c:a", encoder]);
             if self.target == Target::RemuxM4a {
                 cmd.args(["-bsf:a", "aac_adtstoasc"]);
-            }
-        }
-        if let Some(values) = &self.tags {
-            for (key, value) in ["title", "artist", "album"].into_iter().zip(values) {
-                ensure!(value.len() <= 4096, "Tag exceeds 4096 bytes");
-                cmd.arg("-metadata").arg(format!("{key}={value}"));
             }
         }
         cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
@@ -445,7 +437,6 @@ mod tests {
                 stream: 0,
                 solo: None,
                 range_ms: None,
-                tags: None,
             };
             let path = job.execute(&input, &stage, &|| false).unwrap();
             let report = probe(&path, &|| false).unwrap();

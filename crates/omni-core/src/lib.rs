@@ -4,6 +4,7 @@ pub mod address_bar;
 pub mod animation;
 pub mod archive_extract;
 pub mod audio_edit;
+pub mod audio_tags;
 pub mod auto_pair;
 pub mod bitmap_decode;
 pub mod browser_visibility;

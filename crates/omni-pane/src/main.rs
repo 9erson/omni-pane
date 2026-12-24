@@ -6,6 +6,7 @@ mod audio;
 #[cfg(test)]
 mod audio_dispatch_test;
 mod audio_join;
+mod audio_tag_sheet;
 #[cfg(test)]
 mod batch_convert_test;
 mod browser;

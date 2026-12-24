@@ -501,6 +501,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::MergeAudio,
         CommandScope::Always,
     ),
+    // #632: gated on a taggable audio tab or selection.
+    spec(
+        "Edit Audio Metadata…",
+        Command::EditAudioMetadata,
+        CommandScope::Always,
+    ),
     spec(
         "Batch Optimize…",
         Command::BatchOptimize,
@@ -2104,16 +2110,6 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         audio(AudioCommand::RemuxM4a),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
-        "Edit Audio Tags for Copy",
-        audio(AudioCommand::EditTags),
-        CommandScope::Viewer(ViewerKind::Audio),
-    ),
-    export(
-        "Export Tagged FLAC Copy",
-        audio(AudioCommand::ExportTaggedFlac),
-        CommandScope::Viewer(ViewerKind::Audio),
-    ),
     export(
         "Export Audio Tags as JSON",
         audio(AudioCommand::ExportTags),
@@ -2786,6 +2782,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::BatchConvert,
     Command::BatchOptimize,
     Command::MergeAudio,
+    Command::EditAudioMetadata,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like

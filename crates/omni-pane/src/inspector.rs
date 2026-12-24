@@ -729,6 +729,16 @@ pub(crate) fn inspector_rows(
     rows
 }
 
+/// An audio tab whose container `Edit Audio Metadata…` can write.
+fn is_taggable_audio(tab: &Tab) -> bool {
+    matches!(
+        &tab.resource,
+        omni_core::Resource::Media { path, .. }
+            if omni_core::viewer::detect_kind(path) == Some(omni_core::ViewerKind::Audio)
+                && omni_core::audio_tags::is_taggable(path)
+    )
+}
+
 /// The applicable Inspector transform rows for the active tab, in registry
 /// order: the text transforms on any editor tab, the JSON and HTML verbs on
 /// those editors, the image transform presets on Image tabs
@@ -808,6 +818,10 @@ pub(crate) fn inspector_transforms(
             )
         })
         .map(|spec| (spec.label, spec.command))
+        .chain(
+            tab.filter(|tab| is_taggable_audio(tab))
+                .map(|_| ("Edit Audio Metadata…", Command::EditAudioMetadata)),
+        )
         .collect()
 }
 
@@ -942,10 +956,11 @@ mod tests {
             "Edit a WAV Copy",
             Command::Viewer(ViewerCommand::Audio(AudioCommand::EditWavCopy))
         )));
-        assert!(
-            rows.iter()
-                .all(|(_, command)| matches!(command, Command::Viewer(ViewerCommand::Audio(_))))
-        );
+        assert!(rows.contains(&("Edit Audio Metadata…", Command::EditAudioMetadata)));
+        assert!(rows.iter().all(|(_, command)| matches!(
+            command,
+            Command::Viewer(ViewerCommand::Audio(_)) | Command::EditAudioMetadata
+        )));
     }
 
     #[test]

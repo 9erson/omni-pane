@@ -4,7 +4,7 @@
 
 Use Space to play or pause, click the channel display to seek, and use Set A and Set B to loop a range. The loop follows the playback timer and can overshoot by a tick. Add marker stores a timestamp for this tab. Next marker also visits WAV cues, FLAC tracks and chapters reported by the container. Loop chapter makes the current interval available for export. Changing the display to a spectrogram keeps the transport and loop intact.
 
-The action buttons sit in labeled groups computed by a GPUI-free descriptor (`control_groups()`), so group membership, ordering and gating are pinned by unit tests rather than by the layout. Play mode shows **Selection** — the Set A/Set B/Clear loop button, Clear selection while a range is active, Add marker, Next marker and Loop chapter when markers exist — and **Playback** — Next stream for multi-stream files, Cycle solo for multi-channel audio, and the Waveform/Spectrogram toggle. **File** — Edit a WAV Copy, Copy details, Edit tags for copy, Export cover PNG when artwork exists, and Cancel export while a conversion runs — appears in both modes. Edit mode shows the **Editing** group instead: Cut, Copy, Paste, Trim, Normalize, Fade In, Fade Out, Undo, Redo, Select All and Export selection to WAV. The transport pill stays the play/pause home and belongs to no group. Every button still dispatches the same registered `AudioCommand` as the palette, shortcuts, Inspector and context menu.
+The action buttons sit in labeled groups computed by a GPUI-free descriptor (`control_groups()`), so group membership, ordering and gating are pinned by unit tests rather than by the layout. Play mode shows **Selection** — the Set A/Set B/Clear loop button, Clear selection while a range is active, Add marker, Next marker and Loop chapter when markers exist — and **Playback** — Next stream for multi-stream files, Cycle solo for multi-channel audio, and the Waveform/Spectrogram toggle. **File** — Edit a WAV Copy, Copy details, Export cover PNG when artwork exists, and Cancel export while a conversion runs — appears in both modes. Edit mode shows the **Editing** group instead: Cut, Copy, Paste, Trim, Normalize, Fade In, Fade Out, Undo, Redo, Select All and Export selection to WAV. The transport pill stays the play/pause home and belongs to no group. Every button still dispatches the same registered `AudioCommand` as the palette, shortcuts, Inspector and context menu.
 
 Exactly one waveform is drawn: the shared timeline canvas, in both Play and Edit modes. The transport's seek bar is a plain progress track — unplayed track, accent fill for the played portion and a distinct playhead marker at the current position — and clicking it seeks without selecting.
 
@@ -24,9 +24,19 @@ The Edit-mode header labels how saves work for the open format: Save in place (n
 
 Edit a WAV Copy creates a sibling PCM16 file and opens it for editing. The Inspector and command palette also offer WAV, FLAC, AAC in M4A, MP3 and tag JSON. The palette includes Opus, cover PNG, AAC stream extraction, raw AAC remux to M4A and Cancel Audio Export. Files use a `-copy` suffix and a number when needed. Publishing requires a writable source directory and a filesystem supporting hard links.
 
-Audio conversions in Edit use the selected samples from the current buffer. In Play they use the full unsaved buffer if one exists, otherwise the selected stream on disk or its A/B interval. Solo affects monitoring. AAC extraction and remux use the entire compatible disk stream. Artwork and tag reports come from the source. Edit tags for copy writes title, artist and album to a new FLAC file. These fields are temporary export options.
+Audio conversions in Edit use the selected samples from the current buffer. In Play they use the full unsaved buffer if one exists, otherwise the selected stream on disk or its A/B interval. Solo affects monitoring. AAC extraction and remux use the entire compatible disk stream. Artwork and tag reports come from the source. These fields are temporary export options.
 
 Converted audio omits original tags, artwork, cue points and extra chunks. PCM16 conversion reduces higher bit depths. Lossless encoding of a decoded lossy recording cannot recover missing detail. AAC, MP3 and Opus listening copies use lossy encoding.
+
+## Edit tags and cover art
+
+`Edit Audio Metadata…` (the Play view button, context menu, ⌘K, the Inspector and the Explorer menu) edits Title, Artist, Album, Album Artist, Track and Disc Number (`n` or `n/total`), Year, Genre, Composer, Comment and the cover (PNG or JPEG, up to 10 MiB) in MP3, FLAC, M4A/MP4, OGG Vorbis, Opus, AIFF and WAV. Audio is not re-encoded and FFmpeg is not needed. It acts on the Explorer multi-selection, otherwise on the active audio tab.
+
+With several files, a field they agree on is shown and a field they disagree on is left blank. Only what you change is written, so per-file titles and track numbers survive. **Clear all** removes a differing field. Replacing or removing the cover affects the front or untyped picture; back covers and other pictures stay.
+
+**Save** tags a private copy, reads it back and renames it over the original. It is refused if the file changed on disk since the sheet read it, if it is a link or read-only, or if an open tab holds unsaved audio edits of it. **Save Copy** writes a numbered `-copy` sibling and never replaces a file. A batch continues past a file that fails, and the sheet stays open with the first error and your values.
+
+Saving updates every tag the file already has (for example ID3v1 beside ID3v2). WAV gets both an ID3v2 chunk and an INFO list. Several values in one field are shown joined with `; `, and editing that field writes them as one value. Raw AAC and CAF are not supported.
 
 ## Optional tools and limits
 

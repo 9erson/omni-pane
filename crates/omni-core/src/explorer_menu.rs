@@ -69,6 +69,8 @@ pub enum ExplorerMenuAction {
     BatchOptimize,
     /// #640: join the selected audio files into one.
     MergeAudio,
+    /// #632: tags and cover art of one or more audio files.
+    EditAudioMetadata,
 }
 
 /// Everything the builder needs to know about the right-clicked target.
@@ -106,6 +108,7 @@ pub struct ExplorerMenuFlags {
     pub batch_convert_available: bool,
     pub batch_optimize_available: bool,
     pub merge_audio_available: bool,
+    pub audio_tags_available: bool,
 }
 
 impl Default for ExplorerMenuFlags {
@@ -119,6 +122,7 @@ impl Default for ExplorerMenuFlags {
             batch_convert_available: false,
             batch_optimize_available: false,
             merge_audio_available: false,
+            audio_tags_available: false,
         }
     }
 }
@@ -175,6 +179,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::BatchConvert => "Batch Convert…",
         ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
         ExplorerMenuAction::MergeAudio => "Merge Audio Files…",
+        ExplorerMenuAction::EditAudioMetadata => "Edit Audio Metadata…",
     }
 }
 
@@ -433,6 +438,14 @@ pub fn build_explorer_menu(
     if flags.batch_optimize_available {
         item(&mut entries, ExplorerMenuAction::BatchOptimize, true, None);
     }
+    if flags.audio_tags_available {
+        item(
+            &mut entries,
+            ExplorerMenuAction::EditAudioMetadata,
+            true,
+            None,
+        );
+    }
     if flags.merge_audio_available && !single {
         item(&mut entries, ExplorerMenuAction::MergeAudio, true, None);
     }
@@ -595,6 +608,31 @@ mod tests {
                 build_explorer_menu_default(surface, &target(), Default::default(), false, &[]);
             assert!(!actions(&none).contains(&ExplorerMenuAction::BatchConvert));
             assert!(!actions(&none).contains(&ExplorerMenuAction::BatchOptimize));
+        }
+    }
+
+    #[test]
+    fn edit_audio_metadata_is_offered_for_one_or_many_audio_files() {
+        for count in [1, 2] {
+            for offered in [false, true] {
+                let flags = ExplorerMenuFlags {
+                    audio_tags_available: offered,
+                    ..Default::default()
+                };
+                let mut selection = target();
+                selection.selection_count = count;
+                let menu = build_explorer_menu_default(
+                    ExplorerSurface::Sidebar,
+                    &selection,
+                    flags,
+                    false,
+                    &[],
+                );
+                assert_eq!(
+                    actions(&menu).contains(&ExplorerMenuAction::EditAudioMetadata),
+                    offered
+                );
+            }
         }
     }
 

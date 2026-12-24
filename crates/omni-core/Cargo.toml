@@ -58,6 +58,7 @@ webp = { version = "0.3.1", default-features = false }
 color_quant = "1.1"
 # Raster -> SVG tracing (#630): pure Rust, MIT/Apache-2.0.
 vtracer = "1"
+lofty = "0.26.0"
 
 [target.'cfg(unix)'.dependencies]
 # Kill an engine's whole process group on cancellation (#619).

@@ -893,8 +893,6 @@ pub(crate) enum AudioCommand {
     ExtractAac,
     RemuxM4a,
     ExportTags,
-    EditTags,
-    ExportTaggedFlac,
     ExportArtwork,
     /// `ConvertSheet` with every encoding option, trimmed to the selection.
     ConvertWithOptions,
