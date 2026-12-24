@@ -371,7 +371,7 @@ impl Workspace {
             if self.views.contains_key(&id) {
                 continue;
             }
-            // Materialize Markdown and legacy JSON tree sessions as editors.
+            // Materialize Markdown, HTML and legacy JSON tree sessions as editors.
             // Reuse any restored draft for this path before reading the disk.
             if let Resource::Media { path, state } = &self.state.tabs()[&id].resource {
                 let markdown = matches!(state, MediaState::Markdown {})
@@ -380,7 +380,9 @@ impl Workspace {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-                if markdown || json {
+                let html =
+                    matches!(state, MediaState::Html {}) && omni_core::viewer::is_html_path(path);
+                if markdown || html || json {
                     let doc = self.state.ensure_document_for_path(path.clone());
                     self.state.set_tab_resource(id, Resource::Editor(doc));
                     linked.push(id);
@@ -450,6 +452,7 @@ impl Workspace {
             self.drag_target.is_some(),
             self.open_popovers.open_count(),
         );
+        self.sync_html_surfaces(w, cx);
         let visible = if unobscured { active } else { vec![] };
         for (&id, view) in &self.views {
             if let Some(b) = view.as_browser() {

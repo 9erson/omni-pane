@@ -352,6 +352,7 @@ fn file_menu(
         // acts on its own tab.
         let run_reveal = run_cb.clone();
         let run_open_with = run_cb.clone();
+        let run_browser = run_cb.clone();
         menu = menu.item(
             PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
                 if let Some(run) = &run_reveal {
@@ -359,11 +360,18 @@ fn file_menu(
                 }
             }),
         );
-        menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
+        menu = menu.item(PopupMenuItem::new("Open With…").on_click(move |_, w, cx| {
             if let Some(run) = &run_open_with {
                 run(crate::commands::Command::OpenWith, w, cx);
             }
-        }))
+        }));
+        menu.item(
+            PopupMenuItem::new("Open in Default Browser").on_click(move |_, w, cx| {
+                if let Some(run) = &run_browser {
+                    run(crate::commands::Command::OpenInDefaultBrowser, w, cx);
+                }
+            }),
+        )
     }
 }
 

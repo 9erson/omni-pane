@@ -64,9 +64,15 @@ fn safe_download_name(value: &str) -> String {
     }
 }
 
-fn allowed_url(value: &str) -> bool {
+fn remote_url(value: &str) -> bool {
     url::Url::parse(value)
         .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
+/// Web pages and local files. WebKit itself keeps a remote page from
+/// navigating to a local one.
+fn allowed_url(value: &str) -> bool {
+    remote_url(value) || url::Url::parse(value).is_ok_and(|url| url.scheme() == "file")
 }
 
 impl Browser {
@@ -159,7 +165,7 @@ impl Browser {
                 let _ = title_tx.try_send(Message::Title(title));
             })
             .with_new_window_req_handler(move |url, _| {
-                if allowed_url(&url) {
+                if remote_url(&url) {
                     let _ = tab_tx.try_send(Message::NewTab(url));
                 }
                 NewWindowResponse::Deny
@@ -200,8 +206,16 @@ impl Browser {
             omni_core::address_bar::AddressBarInput::Navigate(url) => {
                 let target = url.clone();
                 self.nav.submit_navigate(value, target.clone());
-                self.navigate(&target, Some(url), window, cx);
-                self.schedule_failure_probe(target, cx);
+                let missing = url::Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .is_some_and(|path| !path.exists());
+                if missing {
+                    self.resolve_navigation_failure(window, cx);
+                } else {
+                    self.navigate(&target, Some(url), window, cx);
+                    self.schedule_failure_probe(target, cx);
+                }
             }
             omni_core::address_bar::AddressBarInput::Search(url) => {
                 self.nav.begin_search(value, url.clone());
@@ -245,9 +259,14 @@ impl Browser {
     /// omni-core state machine: fall back once to a Google search of the
     /// original typed string.
     fn resolve_navigation_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let NavigationFailureOutcome::FallbackSearch { query, url } =
-            self.nav.navigation_failed()
-        {
+        let outcome = self.nav.navigation_failed();
+        if let NavigationFailureOutcome::LocalFailure { query } = &outcome {
+            self.error = Some(format!("Couldn't open \u{201c}{query}\u{201d}."));
+            let typed = query.clone();
+            self.address
+                .update(cx, |input, cx| input.set_value(typed, window, cx));
+        }
+        if let NavigationFailureOutcome::FallbackSearch { query, url } = outcome {
             self.error = Some(format!(
                 "Couldn't reach the address. Searching Google for \u{201c}{query}\u{201d}\u{2026}"
             ));
@@ -518,10 +537,11 @@ mod tests {
     }
 
     #[test]
-    fn navigation_only_accepts_http_and_https() {
+    fn navigation_accepts_web_and_file_urls() {
         assert!(allowed_url("https://example.com/"));
         assert!(allowed_url("http://localhost:3000/"));
-        assert!(!allowed_url("file:///etc/passwd"));
+        assert!(allowed_url("file:///etc/hosts"));
+        assert!(!remote_url("file:///etc/hosts"), "pages cannot open files");
         assert!(!allowed_url("javascript:alert(1)"));
         assert!(!allowed_url("example.com"));
     }

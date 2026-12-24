@@ -214,6 +214,7 @@ impl ViewerMenuBuilder {
                     label: match command {
                         Command::ShowInFinder => "Show in Finder",
                         Command::OpenWith => "Open With…",
+                        Command::OpenInDefaultBrowser => "Open in Default Browser",
                         _ => unreachable!("tail is fixed"),
                     }
                     .to_owned(),
@@ -226,7 +227,11 @@ impl ViewerMenuBuilder {
 }
 
 /// The #326 external-handoff rows every viewer context menu appends.
-pub(crate) const EXTERNAL_HANDOFF_TAIL: [Command; 2] = [Command::ShowInFinder, Command::OpenWith];
+pub(crate) const EXTERNAL_HANDOFF_TAIL: [Command; 3] = [
+    Command::ShowInFinder,
+    Command::OpenWith,
+    Command::OpenInDefaultBrowser,
+];
 
 /// The presenter: turn the descriptor into a real popup menu, resolving
 /// shortcut hints live from the keymap and dispatching every row through
@@ -494,12 +499,12 @@ mod tests {
     #[test]
     fn rows_come_in_registry_order_with_the_tail_last() {
         let rows = rows_of(&ViewerMenuBuilder::registry(is_audio).build());
-        // Every registry audio row plus the two tail rows.
+        // Every registry audio row plus the three tail rows.
         let registry_audio_count = crate::command_registry::PALETTE_COMMANDS
             .iter()
             .filter(|spec| matches!(spec.command, Command::Viewer(ViewerCommand::Audio(_))))
             .count();
-        assert_eq!(rows.len(), registry_audio_count + 2);
+        assert_eq!(rows.len(), registry_audio_count + 3);
         // Registry order: the audio rows appear in the same relative order
         // as the registry lists them.
         let mut registry_labels = crate::command_registry::PALETTE_COMMANDS
@@ -511,19 +516,19 @@ mod tests {
         }
         // The tail closes the menu, after exactly one separator.
         let entries = ViewerMenuBuilder::registry(is_audio).build();
-        assert_eq!(entries[entries.len() - 3], ViewerMenuEntry::Separator);
-        assert_eq!(rows[rows.len() - 1].command, Command::OpenWith);
+        assert_eq!(entries[entries.len() - 4], ViewerMenuEntry::Separator);
+        assert_eq!(rows[rows.len() - 1].command, Command::OpenInDefaultBrowser);
     }
 
     #[test]
     fn build_never_doubles_a_trailing_separator() {
         let entries = ViewerMenuBuilder::registry(is_audio).separator().build();
         assert!(matches!(
-            entries[entries.len() - 3],
+            entries[entries.len() - 4],
             ViewerMenuEntry::Separator
         ));
         assert!(!matches!(
-            entries[entries.len() - 4],
+            entries[entries.len() - 5],
             ViewerMenuEntry::Separator
         ));
     }

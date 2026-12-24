@@ -688,3 +688,243 @@ fn json_rewrite_protects_duplicate_keys(cx: &mut TestAppContext) {
         });
     }
 }
+
+#[gpui::test]
+fn html_opens_as_an_editor_document_in_preview_with_views(cx: &mut TestAppContext) {
+    let (window, path, workspace) = workspace_window(cx, "page.html", |p| {
+        std::fs::write(p, "<h1>Saved</h1>").unwrap()
+    });
+    let (tab, doc, input) = window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let tab = ws.state.current();
+                let omni_core::Resource::Editor(doc) = ws.state.tabs()[&tab].resource else {
+                    panic!("HTML materializes as an editor document")
+                };
+                assert!(ws.preview_only(tab), "opens rendered");
+                assert!(ws.rewrite_editor_buffer(doc, "<h1>Draft</h1>".to_owned(), w, cx));
+                (tab, doc, ws.views[&tab].as_editor().unwrap().entity_id())
+            })
+        })
+        .unwrap();
+    for (command, segment) in [
+        (Command::PreviewHtml, 0),
+        (Command::SplitHtml, 2),
+        (Command::EditHtmlSource, 1),
+    ] {
+        run(cx, &window, &workspace, command);
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.state.current(), tab);
+            assert_eq!(ws.views[&tab].as_editor().unwrap().entity_id(), input);
+            let toolbar = ws.tab_toolbar_descriptor(tab, cx).unwrap();
+            let views = toolbar.views().unwrap();
+            assert_eq!(
+                views.iter().map(|v| v.label).collect::<Vec<_>>(),
+                ["Preview", "Edit", "Split"]
+            );
+            assert!(views[segment].active, "{command:?}");
+        });
+    }
+    run(cx, &window, &workspace, Command::Save);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "<h1>Draft</h1>");
+    assert!(!cx.update(|cx| workspace.read(cx).dirty(tab, cx)));
+    assert_eq!(
+        cx.update(|cx| workspace.read(cx).state.tabs()[&tab].resource.clone()),
+        omni_core::Resource::Editor(doc)
+    );
+}
+
+#[gpui::test]
+fn html_commands_follow_the_path_derived_language(cx: &mut TestAppContext) {
+    let (_window, _path, workspace) = workspace_window(cx, "plain.txt", |p| {
+        std::fs::write(p, "<h1>x</h1>").unwrap()
+    });
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let tab = ws.state.tab(ws.state.current());
+        let applies = |path: &str| {
+            crate::command_registry::command_applies(
+                tab,
+                None,
+                None,
+                Some(std::path::Path::new(path)),
+                false,
+                &[],
+                &Command::PreviewHtml,
+            )
+        };
+        assert!(applies("a.html") && applies("a.HTM") && applies("a.xhtml"));
+        assert!(!applies("plain.txt") && !applies("a.md"));
+        assert!(ws.tab_toolbar_descriptor(ws.state.current(), cx).is_none());
+    });
+}
+
+fn advance(cx: &mut TestAppContext, ms: u64) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn html_preview_follows_the_draft_after_the_debounce(cx: &mut TestAppContext) {
+    use crate::html_preview::HtmlLoad;
+    let (window, path, workspace) = workspace_window(cx, "live.html", |p| {
+        std::fs::write(p, "<p>saved</p>").unwrap()
+    });
+    advance(cx, 200);
+    let url = url::Url::from_file_path(&path).unwrap();
+    let load = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            ws.previews[&ws.state.current()].html_load.clone()
+        })
+    };
+    assert_eq!(load(cx), Some(HtmlLoad::File(url.clone())), "saved file");
+
+    let edit = |cx: &mut TestAppContext, text: &str| {
+        window
+            .update(cx, |_, w, cx| {
+                workspace.update(cx, |ws, cx| {
+                    let tab = ws.state.current();
+                    let omni_core::Resource::Editor(doc) = ws.state.tabs()[&tab].resource else {
+                        panic!()
+                    };
+                    assert!(ws.rewrite_editor_buffer(doc, text.to_owned(), w, cx));
+                    doc
+                })
+            })
+            .unwrap()
+    };
+    run(cx, &window, &workspace, Command::SplitHtml);
+    edit(cx, "<p>one</p>");
+    cx.run_until_parked();
+    advance(cx, 100);
+    assert_eq!(load(cx), Some(HtmlLoad::File(url.clone())), "still waiting");
+    // A second edit restarts the delay, so the first draft never loads.
+    let doc = edit(cx, "<p>two</p>");
+    cx.run_until_parked();
+    advance(cx, 100);
+    assert_eq!(load(cx), Some(HtmlLoad::File(url.clone())), "stale dropped");
+    advance(cx, 60);
+    assert_eq!(
+        load(cx),
+        Some(HtmlLoad::Draft {
+            html: "<p>two</p>".into(),
+            base: url.clone(),
+            grant: true,
+        })
+    );
+
+    // Saving goes back to the file, and a clean external reload refreshes it.
+    run(cx, &window, &workspace, Command::Save);
+    advance(cx, 200);
+    assert_eq!(load(cx), Some(HtmlLoad::File(url.clone())));
+    let seq = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            ws.previews[&ws.state.current()].html_seq
+        })
+    };
+    let before = seq(cx);
+    std::fs::write(&path, "<p>external</p>").unwrap();
+    window
+        .update(cx, |_, _, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.buffers.apply_reload(doc, "<p>external</p>"));
+                ws.changed(cx);
+                cx.notify();
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    advance(cx, 200);
+    assert_eq!(load(cx), Some(HtmlLoad::File(url)));
+    assert_eq!(seq(cx), before + 1);
+}
+
+#[gpui::test]
+fn format_html_is_one_undo_step_and_free_when_unchanged(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = workspace_window(cx, "min.html", |p| {
+        std::fs::write(p, "<div><p>x</p></div>").unwrap()
+    });
+    let state = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            let omni_core::Resource::Editor(doc) = ws.state.tabs()[&ws.state.current()].resource
+            else {
+                panic!()
+            };
+            let buffer = ws.buffers.get(doc).unwrap();
+            (buffer.text().to_owned(), buffer.revision())
+        })
+    };
+    run(cx, &window, &workspace, Command::EditHtmlSource);
+    run(cx, &window, &workspace, Command::FormatHtml);
+    let formatted = state(cx);
+    assert_eq!(formatted.0, "<div>\n  <p>x</p>\n</div>");
+    run(cx, &window, &workspace, Command::FormatHtml);
+    assert_eq!(state(cx), formatted, "no edit when nothing changes");
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.editor_history(false, w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(state(cx).0, "<div><p>x</p></div>");
+}
+
+#[gpui::test]
+fn html_outline_jumps_the_cursor_and_entity_commands_transform(cx: &mut TestAppContext) {
+    use omni_core::tab_toolbar::ToolbarAction;
+    let (window, _path, workspace) = workspace_window(cx, "outline.html", |p| {
+        std::fs::write(p, "<h1>A</h1>\n<p>x</p>\n  <h2>B &amp; C</h2>\n").unwrap()
+    });
+    let has_toggle = |cx: &mut TestAppContext| {
+        descriptor_of(&workspace, cx).is_some_and(|t| {
+            t.left_buttons()
+                .iter()
+                .any(|b| b.action == ToolbarAction::HtmlToggleOutline)
+        })
+    };
+    advance(cx, 200);
+    assert!(has_toggle(cx));
+    run(cx, &window, &workspace, Command::ToggleHtmlOutline);
+    let tab = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let tab = ws.state.current();
+        assert_eq!(ws.html_outline_state(tab), (true, true));
+        tab
+    });
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.jump_to_html_heading(tab, 1, w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let cursor = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            let p = ws.views[&tab].as_editor().unwrap().read(cx);
+            let p = p.cursor_position();
+            (p.line, p.character)
+        })
+    };
+    assert_eq!(cursor(cx), (2, 2));
+
+    run(cx, &window, &workspace, Command::EditHtmlSource);
+    assert!(!has_toggle(cx), "source view has no drawer");
+    let text = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            let omni_core::Resource::Editor(doc) = ws.state.tabs()[&tab].resource else {
+                panic!()
+            };
+            ws.buffers.get(doc).unwrap().text().to_owned()
+        })
+    };
+    run(cx, &window, &workspace, Command::HtmlEntityDecode);
+    assert_eq!(text(cx), "<h1>A</h1>\n<p>x</p>\n  <h2>B & C</h2>\n");
+    run(cx, &window, &workspace, Command::HtmlEntityEncode);
+    assert!(text(cx).starts_with("&lt;h1&gt;A&lt;/h1&gt;"));
+}

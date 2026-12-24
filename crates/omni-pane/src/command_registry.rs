@@ -80,6 +80,9 @@ pub(crate) enum CommandScope {
     PythonEditor,
     Markdown,
     MarkdownSource,
+    /// HTML mode and source verbs: editor documents whose path-derived
+    /// language is HTML.
+    HtmlEditor,
     /// Explorer commands gated on explorer visibility and a current selection.
     ExplorerSelection,
     /// Creation and Paste verbs (#494): a Files surface is present (visible
@@ -415,6 +418,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::FileOrFolderTarget,
     ),
     spec("Open With…", Command::OpenWith, CommandScope::FileTarget),
+    spec(
+        "Open in Default Browser",
+        Command::OpenInDefaultBrowser,
+        CommandScope::FileTarget,
+    ),
     spec("Toggle Inspector", Command::Inspector, CommandScope::Always),
     spec("Settings", Command::Settings, CommandScope::Always),
     spec(
@@ -1301,6 +1309,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Editor,
     ),
     spec(
+        "Export HTML as Plain Text…",
+        Command::Export(omni_core::export::Export::HtmlPlain),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export HTML as Markdown…",
+        Command::Export(omni_core::export::Export::HtmlMarkdown),
+        CommandScope::Editor,
+    ),
+    spec(
         "Export Source as Markdown Code Block…",
         Command::Export(omni_core::export::Export::Markdown),
         CommandScope::Editor,
@@ -1406,6 +1424,37 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         "Toggle Markdown Heading Follow",
         Command::ToggleMarkdownFollow,
         CommandScope::MarkdownSource,
+    ),
+    spec("Format HTML", Command::FormatHtml, CommandScope::HtmlEditor),
+    spec(
+        "Encode HTML Entities",
+        Command::HtmlEntityEncode,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
+        "Decode HTML Entities",
+        Command::HtmlEntityDecode,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
+        "Toggle HTML Outline",
+        Command::ToggleHtmlOutline,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
+        "Preview HTML",
+        Command::PreviewHtml,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
+        "Edit HTML Source",
+        Command::EditHtmlSource,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
+        "Split HTML Source and Preview",
+        Command::SplitHtml,
+        CommandScope::HtmlEditor,
     ),
     spec(
         "Run Python Script",
@@ -2020,6 +2069,7 @@ pub(crate) fn requires_loaded_view(command: &Command) -> bool {
                     | CommandScope::PythonEditor
                     | CommandScope::MarkdownSource
                     | CommandScope::Markdown
+                    | CommandScope::HtmlEditor
                     | CommandScope::Viewer(_)
             )
     })
@@ -2092,6 +2142,9 @@ pub(crate) fn scope_applies(
             is_editor
                 && active_path
                     .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
+        }
+        CommandScope::HtmlEditor => {
+            is_editor && active_path.is_some_and(omni_core::viewer::is_html_path)
         }
         CommandScope::PythonEditor => {
             is_editor

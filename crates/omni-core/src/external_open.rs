@@ -41,7 +41,13 @@ pub fn launch(launch: &ExternalLaunch) -> io::Result<()> {
     for arg in command_args(launch) {
         cmd.arg(arg);
     }
-    cmd.output().map(|_| ())
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Convenience: open `path` with its default application.

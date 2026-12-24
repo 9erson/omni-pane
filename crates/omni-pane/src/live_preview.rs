@@ -1,24 +1,38 @@
 //! Linked views are presentation state. The editor remains mounted in the
 //! workspace, so saves, recovery, watcher conflicts, undo and close decisions
 //! always use the same document. Never load a second copy from disk.
-use crate::{Workspace, commands::Command, tab_view::TabView};
+use crate::{
+    Workspace,
+    commands::Command,
+    html_preview::{HtmlLoad, HtmlSurface},
+    tab_view::TabView,
+};
 use gpui::{
     AnyElement, Context, Focusable, ScrollHandle, ScrollStrategy, Subscription, Task,
-    UniformListScrollHandle, Window, div, prelude::*,
+    UniformListScrollHandle, Window, div, prelude::*, px,
 };
 use gpui_component::{ActiveTheme, input::RopeExt};
 use omni_core::{
-    Id, Resource, markdown,
+    Id, Resource,
+    html::HeadingIndex,
+    markdown,
     source_preview::{JsonIndex, MarkdownIndex},
     tab_footer::TabFooterInfo,
 };
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Source,
     Preview,
     Split,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Markdown,
+    Json,
+    Html,
 }
 
 pub(super) enum Model {
@@ -29,7 +43,7 @@ pub(super) enum Model {
 pub(super) struct Preview {
     doc: Id,
     mode: Mode,
-    json: bool,
+    kind: Kind,
     requested: Option<u64>,
     pub revision: Option<u64>,
     pub model: Option<Model>,
@@ -43,11 +57,20 @@ pub(super) struct Preview {
     pub follow: bool,
     pub records: bool,
     pub collapsed: std::collections::HashSet<usize>,
+    /// HTML only: what the web view should show, and a counter that moves
+    /// each time that changes.
+    pub html_load: Option<HtmlLoad>,
+    pub html_seq: u64,
+    html_key: Option<(PathBuf, u64, bool)>,
+    /// Headings of the text in `html_load`, and its buffer revision.
+    pub html_headings: HeadingIndex,
+    html_revision: u64,
+    pub html: Option<HtmlSurface>,
 }
 
 impl Preview {
     pub(super) fn open_rendered(&mut self) {
-        self.mode = if self.json {
+        self.mode = if self.kind == Kind::Json {
             Mode::Split
         } else {
             Mode::Preview
@@ -93,7 +116,15 @@ impl Preview {
         }
     }
 
-    pub fn footer(&self, dirty: bool) -> TabFooterInfo {
+    /// `None` leaves the editor's own footer in place.
+    pub fn footer(&self, dirty: bool) -> Option<TabFooterInfo> {
+        if self.kind == Kind::Html {
+            return None;
+        }
+        Some(self.status_footer(dirty))
+    }
+
+    fn status_footer(&self, dirty: bool) -> TabFooterInfo {
         let status = if dirty { "Draft · " } else { "" };
         if let Some(reason) = &self.error {
             return TabFooterInfo::new(
@@ -136,6 +167,9 @@ impl Preview {
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
+        if self.kind == Kind::Html {
+            return Vec::new();
+        }
         let mut rows = vec![(
             "View".into(),
             if self.fresh() {
@@ -219,12 +253,23 @@ impl Workspace {
     pub(super) fn json_split(&self, tab: Id) -> bool {
         self.previews
             .get(&tab)
-            .is_some_and(|p| p.json && p.mode == Mode::Split)
+            .is_some_and(|p| p.kind == Kind::Json && p.mode == Mode::Split)
     }
     pub(super) fn markdown_split(&self, tab: Id) -> bool {
         self.previews
             .get(&tab)
-            .is_some_and(|p| !p.json && p.mode == Mode::Split)
+            .is_some_and(|p| p.kind == Kind::Markdown && p.mode == Mode::Split)
+    }
+    /// The tab currently renders an HTML page (Preview or Split).
+    pub(super) fn html_rendered(&self, tab: Id) -> bool {
+        self.previews
+            .get(&tab)
+            .is_some_and(|p| p.kind == Kind::Html && p.mode != Mode::Source)
+    }
+    pub(super) fn html_split(&self, tab: Id) -> bool {
+        self.previews
+            .get(&tab)
+            .is_some_and(|p| p.kind == Kind::Html && p.mode == Mode::Split)
     }
 
     /// State controlling the contextual Markdown toolbar's navigation controls.
@@ -236,7 +281,7 @@ impl Workspace {
         let Some(p) = self
             .previews
             .get(&tab)
-            .filter(|p| !p.json && p.mode != Mode::Source)
+            .filter(|p| p.kind == Kind::Markdown && p.mode != Mode::Source)
         else {
             return omni_core::tab_toolbar::MarkdownToolbarState::default();
         };
@@ -258,7 +303,7 @@ impl Workspace {
         if let Some(p) = self
             .previews
             .get_mut(&tab)
-            .filter(|p| !p.json && p.mode != Mode::Source)
+            .filter(|p| p.kind == Kind::Markdown && p.mode != Mode::Source)
         {
             p.outline = !p.outline;
             cx.notify();
@@ -270,7 +315,7 @@ impl Workspace {
         if let Some(p) = self
             .previews
             .get_mut(&tab)
-            .filter(|p| !p.json && p.mode == Mode::Split)
+            .filter(|p| p.kind == Kind::Markdown && p.mode == Mode::Split)
         {
             p.follow = !p.follow;
             if p.follow
@@ -290,7 +335,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let tab = self.state.current();
-        let json = matches!(command, Command::ShowJsonTree | Command::EditJsonSource);
+        let kind = match command {
+            Command::ShowJsonTree | Command::EditJsonSource => Kind::Json,
+            Command::PreviewHtml | Command::EditHtmlSource | Command::SplitHtml => Kind::Html,
+            _ => Kind::Markdown,
+        };
         let active = self.state.tab(tab);
         let languages = active.and_then(|t| match t.resource {
             Resource::Editor(d) => Some(self.json_gate_languages(d)),
@@ -307,7 +356,7 @@ impl Workspace {
         ) {
             return;
         }
-        if !json && matches!(self.views.get(&tab), Some(TabView::Markdown(_))) {
+        if kind == Kind::Markdown && matches!(self.views.get(&tab), Some(TabView::Markdown(_))) {
             if self.state.swap_markdown_tab(tab, false).is_none() {
                 return;
             }
@@ -316,12 +365,12 @@ impl Workspace {
             self.changed(cx);
         }
         self.refresh_previews(cx);
-        let Some(preview) = self.previews.get_mut(&tab).filter(|p| p.json == json) else {
+        let Some(preview) = self.previews.get_mut(&tab).filter(|p| p.kind == kind) else {
             return;
         };
         preview.mode = match command {
-            Command::ShowJsonTree | Command::SplitMarkdown => Mode::Split,
-            Command::PreviewMarkdown => Mode::Preview,
+            Command::ShowJsonTree | Command::SplitMarkdown | Command::SplitHtml => Mode::Split,
+            Command::PreviewMarkdown | Command::PreviewHtml => Mode::Preview,
             _ => Mode::Source,
         };
         preview.track_cursor(preview.cursor, true);
@@ -352,30 +401,37 @@ impl Workspace {
             let Some(buffer) = self.buffers.get(doc) else {
                 continue;
             };
-            let path = self.path(tab);
+            let path = self.path(tab).cloned();
+            let path = path.as_ref();
             let folder = path.and_then(|p| p.parent()).map(|p| p.to_owned());
             let json = if path.is_none() {
                 self.json_split(tab) || omni_core::buffers::json_content_sniffs(buffer.text())
             } else {
                 self.editor_language(doc) == "json"
             };
-            if !json
-                && !path
-                    .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
+            let kind = if json {
+                Kind::Json
+            } else if path
+                .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
             {
+                Kind::Markdown
+            } else if path.is_some_and(|p| omni_core::viewer::is_html_path(p)) {
+                Kind::Html
+            } else {
                 self.previews.remove(&tab);
                 continue;
-            }
+            };
             if self
                 .previews
                 .get(&tab)
-                .is_some_and(|p| p.doc != doc || p.json != json)
+                .is_some_and(|p| p.doc != doc || p.kind != kind)
             {
                 self.previews.remove(&tab);
             }
+            let dirty = self.buffers.is_dirty(doc);
             let preview = self.previews.entry(tab).or_insert_with(|| Preview {
                 doc,
-                json,
+                kind,
                 mode: Mode::Source,
                 requested: None,
                 revision: None,
@@ -389,6 +445,12 @@ impl Workspace {
                 follow: true,
                 records: false,
                 collapsed: Default::default(),
+                html_load: None,
+                html_seq: 0,
+                html_key: None,
+                html_headings: Default::default(),
+                html_revision: 0,
+                html: None,
                 _cursor_observer: cx.observe(input, move |this, input, cx| {
                     if let Some(p) = this.previews.get_mut(&tab) {
                         let cursor = input.read(cx).cursor();
@@ -399,6 +461,45 @@ impl Workspace {
                     }
                 }),
             });
+            // HTML renders in the WebKit surface, not from a parsed model.
+            if kind == Kind::Html {
+                let Some(path) = path.filter(|_| preview.mode != Mode::Source) else {
+                    continue;
+                };
+                let key = (path.clone(), buffer.revision(), dirty);
+                if preview.html_key.as_ref() == Some(&key) {
+                    continue;
+                }
+                preview.html_key = Some(key.clone());
+                // Dropping the old task cancels its delay.
+                preview.pending = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        let (path, revision, dirty) = &key;
+                        let Some(buffer) =
+                            this.buffers.get(doc).filter(|b| b.revision() == *revision)
+                        else {
+                            return;
+                        };
+                        let load = HtmlLoad::new(path, *dirty, buffer.text());
+                        let headings = HeadingIndex::new(buffer.text());
+                        if let Some(p) = this
+                            .previews
+                            .get_mut(&tab)
+                            .filter(|p| p.doc == doc && p.html_key.as_ref() == Some(&key))
+                        {
+                            p.html_load = load;
+                            p.html_headings = headings;
+                            p.html_revision = *revision;
+                            p.html_seq += 1;
+                            cx.notify();
+                        }
+                    });
+                }));
+                continue;
+            }
             let revision = buffer.revision();
             if preview.requested == Some(revision) {
                 continue;
@@ -428,7 +529,7 @@ impl Workspace {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        if json {
+                        if kind == Kind::Json {
                             JsonIndex::new(&text).map(|j| Model::Json(Arc::new(j)))
                         } else {
                             Ok(Model::Markdown(
@@ -447,7 +548,7 @@ impl Workspace {
                         return;
                     }
                     let Some(p) = this.previews.get_mut(&tab).filter(|p| {
-                        p.doc == doc && p.json == json && p.requested == Some(revision)
+                        p.doc == doc && p.kind == kind && p.requested == Some(revision)
                     }) else {
                         return;
                     };
@@ -464,6 +565,108 @@ impl Workspace {
                 });
             }));
         }
+    }
+
+    /// `(has headings, drawer open)` for a rendered HTML tab.
+    pub(super) fn html_outline_state(&self, tab: Id) -> (bool, bool) {
+        self.previews
+            .get(&tab)
+            .filter(|p| p.kind == Kind::Html && p.mode != Mode::Source)
+            .map_or((false, false), |p| {
+                (!p.html_headings.headings.is_empty(), p.outline)
+            })
+    }
+
+    pub(super) fn toggle_html_outline(&mut self, cx: &mut Context<Self>) {
+        let tab = self.state.current();
+        if let Some(p) = self
+            .previews
+            .get_mut(&tab)
+            .filter(|p| p.kind == Kind::Html && p.mode != Mode::Source)
+        {
+            p.outline = !p.outline;
+            cx.notify();
+        }
+    }
+
+    /// Outline jump: move the editor cursor to the heading's line, and bring
+    /// the same heading into view in the page. A row built from text the
+    /// buffer has since left does nothing.
+    pub(super) fn jump_to_html_heading(
+        &mut self,
+        tab: Id,
+        row: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((doc, revision, byte)) = self.previews.get(&tab).and_then(|p| {
+            let heading = p.html_headings.headings.get(row)?;
+            Some((p.doc, p.html_revision, heading.byte))
+        }) else {
+            return;
+        };
+        if self.state.current() != tab {
+            self.activate(tab, w, cx);
+        }
+        if self
+            .buffers
+            .get(doc)
+            .is_none_or(|b| b.revision() != revision)
+        {
+            return;
+        }
+        if let Some(input) = self.views.get(&tab).and_then(TabView::as_editor) {
+            let position = input.read(cx).text().offset_to_position(byte);
+            input.update(cx, |input, cx| input.set_cursor_position(position, w, cx));
+        }
+        if let Some(surface) = self.previews.get(&tab).and_then(|p| p.html.as_ref()) {
+            surface.scroll_to_heading(row, cx);
+        }
+    }
+
+    fn html_outline(&self, tab: Id, p: &Preview, cx: &mut Context<Self>) -> AnyElement {
+        let mut outline = div()
+            .id(("html-outline-rows", tab))
+            .max_h(px(180.))
+            .overflow_y_scroll()
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_size(px(12.))
+            .bg(cx.theme().muted)
+            .border_b_1()
+            .border_color(cx.theme().border);
+        for (row, heading) in p.html_headings.headings.iter().enumerate() {
+            outline = outline.child(
+                div()
+                    .id(("html-heading", row))
+                    .pl(px(f32::from(heading.level - 1) * 12.0))
+                    .py_0p5()
+                    .px_1()
+                    .rounded_sm()
+                    .truncate()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().background))
+                    .child(if heading.title.is_empty() {
+                        "(untitled)".to_owned()
+                    } else {
+                        heading.title.clone()
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.jump_to_html_heading(tab, row, w, cx)
+                    })),
+            );
+        }
+        if p.html_headings.truncated {
+            outline = outline.child(
+                div()
+                    .text_color(cx.theme().warning)
+                    .child("Outline truncated"),
+            );
+        }
+        outline.into_any_element()
     }
 
     pub(super) fn jump_to_source(
@@ -511,7 +714,21 @@ impl Workspace {
             return source;
         };
         let mut panel = div().size_full().flex().flex_col().overflow_hidden();
-        if !p.fresh() {
+        if p.kind == Kind::Html {
+            if p.outline && !p.html_headings.headings.is_empty() {
+                panel = panel.child(self.html_outline(tab, p, cx));
+            }
+            if let Some(error) = &p.error {
+                panel = panel.child(
+                    div()
+                        .px_2()
+                        .text_color(cx.theme().warning)
+                        .child(error.clone()),
+                );
+            } else if let Some(surface) = &p.html {
+                panel = panel.child(div().flex_1().min_h_0().child(surface.web.clone()));
+            }
+        } else if !p.fresh() {
             let message = p.error.clone().unwrap_or_else(|| "Updating…".into());
             panel = panel.child(div().px_2().text_color(cx.theme().warning).child(
                 if p.model.is_some() {
@@ -526,7 +743,9 @@ impl Workspace {
             Some(Model::Json(index)) => self.live_json(tab, p, index, cx),
             None => div().into_any_element(),
         };
-        panel = panel.child(content);
+        if p.kind != Kind::Html {
+            panel = panel.child(content);
+        }
         if p.mode == Mode::Preview {
             return panel.into_any_element();
         }

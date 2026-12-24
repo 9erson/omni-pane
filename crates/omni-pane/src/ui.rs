@@ -710,7 +710,7 @@ impl Workspace {
             let info = self
                 .previews
                 .get(&pane.active)
-                .map(|p| p.footer(self.dirty(pane.active, cx)))
+                .and_then(|p| p.footer(self.dirty(pane.active, cx)))
                 .unwrap_or_else(|| view.footer_info(active_path, buffer, w, cx));
             pane_el = pane_el.child(
                 div()
@@ -962,6 +962,7 @@ impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
         self.refresh_previews(cx);
+        self.sync_html_surfaces(w, cx);
         // #325: refresh the native File menu's Open With section only when
         // the resolved target file changed — the planner dedups on the
         // resolved file key, so typing or unrelated updates never rebuild
@@ -1620,7 +1621,9 @@ impl Workspace {
                     // Run item directly from the current path — untitled
                     // scratchpads gain it on Save As, `.pyi` stubs and plain
                     // editors stay chrome-free (issue #340).
-                    if is_editor && !markdown_source {
+                    let html_source =
+                        is_editor && path.is_some_and(|p| omni_core::viewer::is_html_path(p));
+                    if is_editor && !markdown_source && !html_source {
                         if let Some(toolbar) = omni_core::tab_toolbar::python_editor_run_toolbar(
                             path.map(|p| p.as_path()),
                         ) {
@@ -1645,10 +1648,14 @@ impl Workspace {
                         )
                         .map(|toolbar| toolbar.json_split(self.json_split(tab)));
                     }
-                    markdown_source.then(|| {
+                    (markdown_source || html_source).then(|| {
                         let dirty = self.dirty(tab, cx);
                         (
-                            ToolbarViewKind::Markdown,
+                            if html_source {
+                                ToolbarViewKind::Html
+                            } else {
+                                ToolbarViewKind::Markdown
+                            },
                             dirty || !self.preview_only(tab),
                             dirty,
                         )
@@ -1659,8 +1666,14 @@ impl Workspace {
         if kind == ToolbarViewKind::Markdown {
             let md_state = self.markdown_toolbar_state(tab);
             toolbar = toolbar
-                .markdown_mode(self.preview_only(tab) || !edit_mode, md_state.split)
+                .view_mode(self.preview_only(tab) || !edit_mode, md_state.split)
                 .markdown_controls(md_state);
+        }
+        if kind == ToolbarViewKind::Html {
+            let (has_outline, open) = self.html_outline_state(tab);
+            toolbar = toolbar
+                .view_mode(self.preview_only(tab) || !edit_mode, self.html_split(tab))
+                .html_outline(has_outline, open);
         }
         (!toolbar.is_empty()).then_some(toolbar)
     }

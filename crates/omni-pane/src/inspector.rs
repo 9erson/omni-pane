@@ -613,50 +613,53 @@ pub(crate) fn inspector_transforms(
     PALETTE_COMMANDS
         .iter()
         .filter(|spec| {
-            matches!(spec.scope, CommandScope::Editor | CommandScope::JsonEditor)
-                && matches!(
-                    spec.command,
-                    Command::Export(_)
-                        | Command::SortLines
-                        | Command::DeduplicateLines
-                        | Command::TrimTrailingWhitespace
-                        | Command::Base64Encode
-                        | Command::Base64Decode
-                        | Command::UrlEncode
-                        | Command::UrlDecode
-                        | Command::ConvertTimestamp
-                        | Command::FormatJson
-                        | Command::MinifyJson
-                        | Command::CheckSchema
-                        | Command::ValidateJson
-                )
-                || matches!(spec.command,
-                    Command::Viewer(crate::viewer_commands::ViewerCommand::Image(image_cmd))
-                        if image_cmd.preset().is_some()
-                )
-                || matches!(
-                    spec.command,
-                    Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
-                        crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng
-                            | crate::viewer_commands::PdfCommand::ExportAllPagesAsPng
-                            | crate::viewer_commands::PdfCommand::ExportPdf
-                            | crate::viewer_commands::PdfCommand::ExportRotated
-                            | crate::viewer_commands::PdfCommand::MergePdf
-                            | crate::viewer_commands::PdfCommand::ExportPng
-                            | crate::viewer_commands::PdfCommand::ExportJpeg
-                            | crate::viewer_commands::PdfCommand::ExportText
-                            | crate::viewer_commands::PdfCommand::ExportNotes
-                            | crate::viewer_commands::PdfCommand::RecognizeText
-                    )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
-                        crate::viewer_commands::AudioCommand::EditWavCopy
-                            | crate::viewer_commands::AudioCommand::ExportWav
-                            | crate::viewer_commands::AudioCommand::ExportFlac
-                            | crate::viewer_commands::AudioCommand::ExportAac
-                            | crate::viewer_commands::AudioCommand::ExportMp3
-                            | crate::viewer_commands::AudioCommand::ExportTags
-                            | crate::viewer_commands::AudioCommand::CopyDetails
-                    ))
-                )
+            matches!(
+                spec.scope,
+                CommandScope::Editor | CommandScope::JsonEditor | CommandScope::HtmlEditor
+            ) && matches!(
+                spec.command,
+                Command::Export(_)
+                    | Command::SortLines
+                    | Command::DeduplicateLines
+                    | Command::TrimTrailingWhitespace
+                    | Command::Base64Encode
+                    | Command::Base64Decode
+                    | Command::UrlEncode
+                    | Command::UrlDecode
+                    | Command::ConvertTimestamp
+                    | Command::FormatHtml
+                    | Command::HtmlEntityEncode
+                    | Command::HtmlEntityDecode
+                    | Command::FormatJson
+                    | Command::MinifyJson
+                    | Command::CheckSchema
+                    | Command::ValidateJson
+            ) || matches!(spec.command,
+                Command::Viewer(crate::viewer_commands::ViewerCommand::Image(image_cmd))
+                    if image_cmd.preset().is_some()
+            ) || matches!(
+                spec.command,
+                Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
+                    crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng
+                        | crate::viewer_commands::PdfCommand::ExportAllPagesAsPng
+                        | crate::viewer_commands::PdfCommand::ExportPdf
+                        | crate::viewer_commands::PdfCommand::ExportRotated
+                        | crate::viewer_commands::PdfCommand::MergePdf
+                        | crate::viewer_commands::PdfCommand::ExportPng
+                        | crate::viewer_commands::PdfCommand::ExportJpeg
+                        | crate::viewer_commands::PdfCommand::ExportText
+                        | crate::viewer_commands::PdfCommand::ExportNotes
+                        | crate::viewer_commands::PdfCommand::RecognizeText
+                )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
+                    crate::viewer_commands::AudioCommand::EditWavCopy
+                        | crate::viewer_commands::AudioCommand::ExportWav
+                        | crate::viewer_commands::AudioCommand::ExportFlac
+                        | crate::viewer_commands::AudioCommand::ExportAac
+                        | crate::viewer_commands::AudioCommand::ExportMp3
+                        | crate::viewer_commands::AudioCommand::ExportTags
+                        | crate::viewer_commands::AudioCommand::CopyDetails
+                ))
+            )
         })
         .filter(|spec| {
             command_applies(
@@ -719,6 +722,31 @@ mod tests {
         let rows = inspector_transforms(Some(&editor()), Some("text"), Some("text"), None);
         let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
         assert_eq!(labels, TEXT_TRANSFORMS);
+    }
+
+    #[test]
+    fn html_editor_adds_its_exports_and_format_after_the_text_transforms() {
+        let rows = inspector_transforms(
+            Some(&editor()),
+            Some("text"),
+            Some("html"),
+            Some(Path::new("/tmp/page.HTM")),
+        );
+        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
+        assert_eq!(
+            labels,
+            [
+                &TEXT_TRANSFORMS[..8],
+                &["Export HTML as Plain Text…", "Export HTML as Markdown…"],
+                &TEXT_TRANSFORMS[8..],
+                &[
+                    "Format HTML",
+                    "Encode HTML Entities",
+                    "Decode HTML Entities"
+                ],
+            ]
+            .concat()
+        );
     }
 
     #[test]
