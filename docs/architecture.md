@@ -79,6 +79,8 @@ The session `Document` record keeps an optional `EditorView` (cursor byte offset
 
 Auto-pairing rules are `omni_core::auto_pair`. The editor wrapper consumes the keystroke in the capture phase and applies the pair as one replacement, so it is one buffer edit and one undo entry.
 
+File > Open Recent is a dynamic menu slot fed by the session recents through `menu_refresh`: a changed recents snapshot in the active window re-installs the bar once, filtering missing files at that point. Rows dispatch `Command::OpenRecent` with their path in `RunExplicit`.
+
 ## Inspector metadata and outlines
 
 Get Info and the active file share filesystem rows. An explicit target suppresses unrelated previews, rename and transforms. Folder kind counts use the current listing. Selection summaries use known file lengths and report unreadable metadata separately. Browser origin and load events come from the WebView. The terminal exposes its local shell PID and age while running. No page scripts, terminal output or project commands are run to collect metadata.

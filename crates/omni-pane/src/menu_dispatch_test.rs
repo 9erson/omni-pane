@@ -159,3 +159,23 @@ fn explicit_show_in_finder_with_only_missing_targets_is_a_quiet_no_op(cx: &mut T
         );
     });
 }
+
+/// #508: an Open Recent row opens its file and ranks it newest, even when
+/// the file already has a tab.
+#[gpui::test]
+fn open_recent_rows_open_and_rerank(cx: &mut TestAppContext) {
+    let (window, workspace, missing) = setup(cx);
+    let dir = missing.parent().unwrap().canonicalize().unwrap();
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    for path in [&a, &b, &a] {
+        dispatch_menu(&window, Command::OpenRecent, vec![path.clone()], cx);
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.path(ws.state.current()), Some(path));
+            assert_eq!(ws.state.recents().first(), Some(path));
+        });
+    }
+    dispatch_menu(&window, Command::OpenRecent, vec![missing], cx);
+    workspace.read_with(cx, |ws, _| {
+        assert_eq!(ws.path(ws.state.current()), Some(&a))
+    });
+}

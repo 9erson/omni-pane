@@ -966,7 +966,12 @@ impl Render for Workspace {
         // the resolved target file changed — the planner dedups on the
         // resolved file key, so typing or unrelated updates never rebuild
         // the bar. Empty rows render the submenu disabled.
-        if crate::menu_refresh::refresh(&self.resolve_file_targets(w, cx)) {
+        let targets_changed = crate::menu_refresh::refresh(&self.resolve_file_targets(w, cx));
+        // Only the active window feeds Open Recent, so two windows never
+        // take turns rebuilding the bar.
+        let recents_changed =
+            w.is_window_active() && crate::menu_refresh::refresh_recents(self.state.recents());
+        if targets_changed || recents_changed {
             crate::commands::refresh_native_menus(cx);
         }
         let layout = if self.zen.is_on() {

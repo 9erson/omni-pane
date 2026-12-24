@@ -135,6 +135,8 @@ pub(super) enum Command {
     /// Read-only Keyboard Shortcuts cheatsheet overlay (⌘/).
     Shortcuts,
     FindAcrossRoots,
+    /// #508: a File > Open Recent row; the path rides `RunExplicit`.
+    OpenRecent,
     /// #505: editor font size zoom through the one persisted setting.
     IncreaseEditorFontSize,
     DecreaseEditorFontSize,
@@ -503,6 +505,21 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
                 items: render_menu_entries(items),
             }),
             MenuEntry::OpenWithMenu => open_with_menu_item(),
+            MenuEntry::OpenRecentMenu => MenuItem::submenu(Menu {
+                name: "Open Recent".into(),
+                items: crate::menu_refresh::recent_rows()
+                    .into_iter()
+                    .map(|(label, path)| {
+                        MenuItem::action(
+                            gpui::SharedString::from(label),
+                            RunExplicit {
+                                command: Command::OpenRecent,
+                                targets: vec![path],
+                            },
+                        )
+                    })
+                    .collect(),
+            }),
         })
         .collect()
 }
@@ -1403,6 +1420,17 @@ impl Workspace {
             Command::ToggleMarkdownFollow => self.toggle_markdown_follow(cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
             Command::EditorFind(verb) => self.find_verb(verb, w, cx),
+            Command::OpenRecent => {
+                let Some(path) = explicit.and_then(|paths| paths.into_iter().next()) else {
+                    return;
+                };
+                if !path.is_file() {
+                    self.report_toast(format!("{} no longer exists", path.display()), cx);
+                    return;
+                }
+                self.state.record_recent(&path);
+                self.open_path(path, false, w, cx);
+            }
             Command::IncreaseEditorFontSize
             | Command::DecreaseEditorFontSize
             | Command::ResetEditorFontSize => {
