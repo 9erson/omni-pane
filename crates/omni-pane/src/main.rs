@@ -87,6 +87,8 @@ mod files_path_bar_test;
 mod files_sidebar_path_bar_test;
 #[cfg(test)]
 mod files_undo_test;
+#[cfg(test)]
+mod files_volumes_test;
 mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;

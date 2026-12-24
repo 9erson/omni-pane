@@ -19,7 +19,7 @@ Directory tabs sort by clicking a column header (Name, Date Modified, Size, Kind
 
 The Explorer sidebar is split into sections: Favorites, then Workspace (only when there are workspace roots), then Locations, then Mounted Volumes. Every header collapses and expands on click and shows a chevron for its state; headers are never selected and keyboard movement skips them. All sections start expanded in every window. Collapsing affects only that window and is not remembered. Folder expansion inside a section survives collapsing it.
 
-Mounted Volumes lists the startup volume first and then every other mounted, user-accessible volume by name; hidden system volumes are left out. Volume rows behave and are protected exactly like Location rows. A move onto another volume is refused with the source left in place; hold ⌥ while dragging to copy.
+Mounted Volumes lists the startup volume first and then every other mounted, user-accessible volume by name; hidden system volumes are left out. While the sidebar is open, mounting a volume adds it and ejecting one removes it within a few seconds, without an error; favorites and workspace roots on an ejected volume stay, dimmed, and work again after it is remounted. Volume rows behave and are protected exactly like Location rows. A move onto another volume is refused with the source left in place; hold ⌥ while dragging to copy.
 
 Favorites holds only what you put there: a new install starts with it empty, and a saved list (including an empty one) loads as it was. Desktop, Documents and Downloads are always under Locations, so Find Across Roots and the file finder cover them only when you add them as favorites or workspace roots.
 

@@ -749,7 +749,7 @@ impl Files {
                     // #229: instant preview on file steps rides #228's
                     // non-focus-stealing seam; folder steps stay select-only.
                     let row = &self.rows[index];
-                    if let Some(p) = preview.filter(|_| !(row.missing && row.section.is_fixed())) {
+                    if let Some(p) = preview.filter(|_| !row.unavailable()) {
                         cx.emit(FileEvent::SidebarPreview(p));
                     }
                     cx.notify();
@@ -1218,6 +1218,7 @@ impl Files {
         let external = p.clone();
         let secondary_target = p.clone();
         let secondary_section = row.section;
+        let unavailable = row.unavailable();
         let band = row.band;
         // #372: this row hosts the inline rename field when it matches the
         // active `Command::Rename` target. Section-aware disambiguation: a
@@ -1384,8 +1385,8 @@ impl Files {
                     } else {
                         RowSurface::DirectoryTab
                     };
-                    // A missing Location is unavailable, not a file (#571).
-                    if row.missing && row.section.is_fixed() {
+                    // A missing root or Location is unavailable, not a file (#571).
+                    if unavailable {
                         cx.notify();
                         return;
                     }
@@ -1439,7 +1440,7 @@ impl Files {
                 };
                 if classify_secondary_click(PointerButton::Left, pointer_mods)
                     == SecondaryClick::Yes
-                    || (row.missing && row.section.is_fixed())
+                    || unavailable
                 {
                     return;
                 }

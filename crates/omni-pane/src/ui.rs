@@ -991,6 +991,11 @@ impl Render for Workspace {
         self.sync_drag_frame(w, cx);
         self.refresh_previews(cx);
         self.sync_html_surfaces(w, cx);
+        // #658: Mounted Volumes follows the system only while the sidebar shows.
+        let explorer_visible = self.state.explorer();
+        self.explorer.update(cx, |files, cx| {
+            files.set_sidebar_visible(explorer_visible, cx)
+        });
         // #325: refresh the native File menu's Open With section only when
         // the resolved target file changed — the planner dedups on the
         // resolved file key, so typing or unrelated updates never rebuild

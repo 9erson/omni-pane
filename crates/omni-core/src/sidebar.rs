@@ -69,6 +69,15 @@ pub fn listed_volumes(mut volumes: Vec<Volume>) -> Vec<Volume> {
     volumes
 }
 
+/// Mount points listed `before` and gone `after`.
+pub fn ejected_volumes(before: &[Volume], after: &[Volume]) -> Vec<PathBuf> {
+    before
+        .iter()
+        .filter(|old| !after.iter().any(|new| new.path == old.path))
+        .map(|old| old.path.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

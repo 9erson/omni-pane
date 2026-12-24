@@ -158,6 +158,11 @@ fn compare_keys(
 /// Injectable filesystem listing seam (reused by #176 folder sizes).
 pub(super) trait DirSource: Send + Sync {
     fn read_dir(&self, path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, String>;
+
+    /// Whether a workspace root is gone from disk. A stat, never a read.
+    fn is_missing(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
 /// Pure display label for the directory-tab Kind column. Does not reuse the
@@ -318,6 +323,10 @@ pub(super) fn files_in_listing_order(dir: &Path, hidden: bool, keep: &Path) -> V
 pub(super) struct FsDirSource;
 
 impl DirSource for FsDirSource {
+    fn is_missing(&self, path: &Path) -> bool {
+        !path.exists()
+    }
+
     fn read_dir(&self, path: &Path, hidden: bool, details: bool) -> Result<Vec<Row>, String> {
         Ok(read_entries(path, hidden, details)?
             .into_iter()
@@ -430,8 +439,12 @@ impl ListingCache {
                 for p in roots.iter().filter(|_| open) {
                     let mut root = Row::folder(p.clone(), false);
                     root.favorite = favorites.matches(p, canonicalize(p).as_deref());
+                    // A root on an ejected volume stays, dimmed and closed.
+                    root.missing = source.is_missing(p);
+                    root.folder = !root.missing;
+                    let open_root = root.folder && expanded.contains(p);
                     list.rows.push(root);
-                    if expanded.contains(p) {
+                    if open_root {
                         let pushed = self.flatten_dir(
                             p, 1, expanded, hidden, false, &favorites, source, &mut list,
                         );
@@ -593,6 +606,12 @@ pub(super) struct Row {
 }
 
 impl Row {
+    /// A missing root or fixed row can't be opened or previewed. Missing
+    /// favorites keep their own long-standing behavior.
+    pub fn unavailable(&self) -> bool {
+        self.missing && !self.section.is_favorite()
+    }
+
     fn folder(path: PathBuf, favorite: bool) -> Self {
         Self {
             path,

@@ -215,6 +215,8 @@ impl Focusable for Files {
     }
 }
 
+const VOLUME_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
 thread_local! {static CLIP:RefCell<Option<(Vec<PathBuf>,bool)>>=const{RefCell::new(None)};}
 /// #333 windowed-test seam: the current internal Copy/Cut clipboard.
 #[cfg(test)]
@@ -501,6 +503,8 @@ pub struct Files {
     volume_source: Arc<dyn volumes::VolumeSource>,
     /// The volumes the current listing shows.
     volumes: Vec<omni_core::sidebar::Volume>,
+    /// Watches the volume source while the sidebar is on screen (#658).
+    volume_poll: Option<Task<()>>,
     /// Unified navigation state for the directory tab (#278): the active
     /// directory plus the back/forward stacks every entry point shares.
     history: DirHistory,
@@ -777,6 +781,7 @@ impl Files {
             collapsed: HashSet::new(),
             volume_source: default_volume_source(),
             volumes: vec![],
+            volume_poll: None,
             selected_section: RowSection::Entry,
             selected_band: SidebarSection::Workspace,
             selection: omni_core::selection_model::SelectionModel::default(),
@@ -1228,6 +1233,62 @@ impl Files {
         self.expanded.insert(path);
         self.refresh(cx)
     }
+    /// Poll the volume source while the sidebar is visible and refresh only
+    /// when the listed volumes change. Hiding the sidebar stops the poll.
+    pub(crate) fn set_sidebar_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.volume_poll = None;
+            return;
+        }
+        if self.volume_poll.is_some() || self.history.current().is_some() {
+            return;
+        }
+        let source = self.volume_source.clone();
+        self.volume_poll = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                let source = source.clone();
+                let volumes = cx
+                    .background_executor()
+                    .spawn(async move { omni_core::sidebar::listed_volumes(source.volumes()) })
+                    .await;
+                let alive = weak.update(cx, |this, cx| {
+                    if this.volumes != volumes {
+                        this.refresh(cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(VOLUME_POLL).await;
+            }
+        }));
+    }
+    /// Swap in a fake volume source and relist.
+    #[cfg(test)]
+    pub(crate) fn set_volume_source_for_test(
+        &mut self,
+        source: Arc<dyn volumes::VolumeSource>,
+        cx: &mut Context<Self>,
+    ) {
+        self.volume_source = source;
+        self.refresh(cx)
+    }
+    #[cfg(test)]
+    pub(crate) fn error_for_test(&self) -> Option<String> {
+        self.error.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn missing_rows_for_test(&self) -> Vec<PathBuf> {
+        self.rows
+            .iter()
+            .filter(|r| r.missing && !r.section.is_fixed())
+            .map(|r| r.path.clone())
+            .collect()
+    }
+    #[cfg(test)]
+    pub(crate) fn watched_for_test(&self) -> &HashSet<PathBuf> {
+        &self.watched
+    }
     /// Refresh the git status dots in background work; missing git or
     /// non-repository roots degrade silently to no badges. Previously
     /// rendered badges remain until the fresher result swaps in: the
@@ -1425,10 +1486,11 @@ impl Files {
             volumes: Vec::new(),
         };
         let volume_source = self.volume_source.clone();
+        let previous = self.volumes.clone();
         // Favorites render in their own section even when the same path is
         // also a workspace root: both rows appear, each with its own identity.
         let pins: Vec<PathBuf> = self.favorites.paths().to_vec();
-        let (dir, expanded, hidden) = (
+        let (dir, mut expanded, hidden) = (
             self.history.current().map(Path::to_path_buf),
             self.expanded.clone(),
             self.hidden,
@@ -1447,6 +1509,20 @@ impl Files {
             if dir.is_none() {
                 sidebar.volumes = omni_core::sidebar::listed_volumes(volume_source.volumes());
             }
+            // Forget everything under an ejected volume before listing, so
+            // nothing tries to read it and report an error.
+            let ejected = omni_core::sidebar::ejected_volumes(&previous, &sidebar.volumes);
+            if !ejected.is_empty() {
+                expanded.retain(|p| !ejected.iter().any(|gone| p.starts_with(gone)));
+                if let Ok(mut cache) = cache.lock() {
+                    for gone in &ejected {
+                        cache.invalidate_under(gone);
+                        if let Some(mount_dir) = gone.parent() {
+                            cache.invalidate(mount_dir);
+                        }
+                    }
+                }
+            }
             let list = match cache.lock() {
                 Ok(mut c) => c.load(
                     &roots,
@@ -1462,11 +1538,11 @@ impl Files {
             // Index and HEAD changes (staging, commits, checkouts, branch
             // switches) re-token badges even when no browsed file moved.
             let git_watch = git_status::watch_paths_for_roots(&roots_for_git);
-            (list, git_watch, sidebar.volumes)
+            (list, git_watch, sidebar.volumes, ejected)
         });
         let generation = self.scan_coord.begin(intent);
         self.scan = Some(cx.spawn(async move |weak, cx| {
-            let (list, git_watch, volumes) = load.await;
+            let (list, git_watch, volumes, ejected) = load.await;
             let _ = weak.update(cx, |this, cx| {
                 // #276: an out-of-order completion from an older generation
                 // is silently discarded — rows, selection and scroll stay.
@@ -1490,6 +1566,10 @@ impl Files {
                 }
                 this.watched = list.watched;
                 this.volumes = volumes;
+                for gone in &ejected {
+                    this.expanded.retain(|p| !p.starts_with(gone));
+                    this.invalidate_folder_counts([gone.as_path()]);
+                }
                 if list.error.is_some() {
                     this.error = list.error
                 }
