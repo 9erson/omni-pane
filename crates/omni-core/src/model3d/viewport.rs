@@ -142,6 +142,35 @@ fn edge(a: Point, b: Point, x: f32, y: f32) -> f32 {
     (x - a[0]) * (b[1] - a[1]) - (y - a[1]) * (b[0] - a[0])
 }
 
+/// Minimum positive perspective denominator `3. - z` allowed by clipping
+/// and pin projection, preventing singularities and inverted geometry near
+/// or behind the eye plane `z = 3`.
+const NEAR_DENOM: f32 = 0.05;
+const NEAR_Z: f32 = 3. - NEAR_DENOM;
+
+/// Clip a view-space triangle against the half-space `z <= max_z`,
+/// preserving winding order. Returns up to 4 vertices (triangle or quad).
+fn clip_near(tri: [Point; 3], max_z: f32) -> ([Point; 4], usize) {
+    let mut out = [[0.; 3]; 4];
+    let mut count = 0;
+    for i in 0..3 {
+        let a = tri[i];
+        let b = tri[(i + 1) % 3];
+        let a_in = a[2] <= max_z;
+        let b_in = b[2] <= max_z;
+        if a_in {
+            out[count] = a;
+            count += 1;
+        }
+        if a_in != b_in {
+            let t = (max_z - a[2]) / (b[2] - a[2]);
+            out[count] = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, max_z];
+            count += 1;
+        }
+    }
+    (out, count)
+}
+
 /// One mesh in a #458 scene render, with an optional tint. Comparison draws
 /// the added model tinted so the two read apart in the shared camera.
 pub struct SceneMesh<'a> {
@@ -189,21 +218,30 @@ pub fn render_scene(
     let mut budget = 32_000_000usize;
     let rotate = camera.rotation();
     // Screen mapping shared by triangles and pins.
-    let project = |p: Point| -> (f32, f32, f32) {
-        let v = rotate(std::array::from_fn(|i| {
-            (p[i] - center[i]) / radius - camera.target[i]
-        }));
+    let project_view = |v: Point| -> Option<[f32; 3]> {
         let depth = if camera.perspective {
-            3. / (3. - v[2])
+            let denom = 3. - v[2];
+            if !denom.is_finite() || denom < NEAR_DENOM {
+                return None;
+            }
+            3. / denom
         } else {
             v[2]
         };
         let scale = camera.scale * 0.45 * if camera.perspective { depth } else { 1. };
-        (
-            (0.5 + camera.offset[0] + scale * v[0]) * size as f32,
-            (0.5 + camera.offset[1] - scale * v[1]) * size as f32,
-            depth,
-        )
+        let sx = (0.5 + camera.offset[0] + scale * v[0]) * size as f32;
+        let sy = (0.5 + camera.offset[1] - scale * v[1]) * size as f32;
+        if !sx.is_finite() || !sy.is_finite() || !depth.is_finite() {
+            return None;
+        }
+        Some([sx, sy, depth])
+    };
+    let project = |p: Point| -> Option<(f32, f32, f32)> {
+        let v = rotate(std::array::from_fn(|i| {
+            (p[i] - center[i]) / radius - camera.target[i]
+        }));
+        let [sx, sy, depth] = project_view(v)?;
+        Some((sx, sy, depth))
     };
     for item in meshes {
         for triangle in &item.mesh.triangles {
@@ -212,56 +250,66 @@ pub fn render_scene(
                     (p[i] - center[i]) / radius - camera.target[i]
                 }))
             });
-            let [a, b, c] = view.map(|[x, y, z]| {
-                let depth = if camera.perspective { 3. / (3. - z) } else { z };
-                let scale = camera.scale * 0.45 * if camera.perspective { depth } else { 1. };
-                [
-                    (0.5 + camera.offset[0] + scale * x) * size as f32,
-                    (0.5 + camera.offset[1] - scale * y) * size as f32,
-                    depth,
-                ]
-            });
-            let area = edge(a, b, c[0], c[1]);
-            if area.abs() < 1e-5 || (!double_sided && area < 0.) {
-                continue;
-            }
-            let bounds = |i: usize| {
-                let lo = a[i].min(b[i]).min(c[i]) as usize;
-                let hi = a[i].max(b[i]).max(c[i]).ceil() as usize;
-                lo.min(size)..hi.min(size)
-            };
-            let xs = bounds(0);
-            let ys = bounds(1);
-            budget = budget
-                .checked_sub(xs.len() * ys.len())
-                .ok_or("Too much overlapping geometry. Zoom out or reset the view.")?;
-            if xs.is_empty() || ys.is_empty() {
-                continue;
-            }
-            let light = lighting(view, area.signum(), item.tint);
-            let width = |a: Point, b: Point| (a[0] - b[0]).hypot(a[1] - b[1]) * 0.95;
-            let widths = if wire {
-                [width(b, c), width(c, a), width(a, b)]
+            let (clipped, count) = if camera.perspective {
+                clip_near(view, NEAR_Z)
             } else {
-                [0.; 3]
+                ([view[0], view[1], view[2], [0.; 3]], 3)
             };
-            for y in ys {
-                for x in xs.clone() {
-                    let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
-                    let p = edge(b, c, u, v);
-                    let q = edge(c, a, u, v);
-                    let r = edge(a, b, u, v);
-                    if p * area < 0. || q * area < 0. || r * area < 0. {
-                        continue;
-                    }
-                    if wire && p.abs() > widths[0] && q.abs() > widths[1] && r.abs() > widths[2] {
-                        continue;
-                    }
-                    let depth = (p * a[2] + q * b[2] + r * c[2]) / area;
-                    let index = y * size + x;
-                    if depth > depths[index] {
-                        depths[index] = depth;
-                        frame[index * 4..index * 4 + 4].copy_from_slice(&light);
+            if count < 3 {
+                continue;
+            }
+            for k in 1..(count - 1) {
+                let sub_view = [clipped[0], clipped[k], clipped[k + 1]];
+                let (Some(a), Some(b), Some(c)) = (
+                    project_view(sub_view[0]),
+                    project_view(sub_view[1]),
+                    project_view(sub_view[2]),
+                ) else {
+                    continue;
+                };
+                let area = edge(a, b, c[0], c[1]);
+                if !area.is_finite() || area.abs() < 1e-5 || (!double_sided && area < 0.) {
+                    continue;
+                }
+                let bounds = |i: usize| {
+                    let lo = a[i].min(b[i]).min(c[i]).max(0.).min(size as f32) as usize;
+                    let hi = a[i].max(b[i]).max(c[i]).ceil().max(0.).min(size as f32) as usize;
+                    lo..hi
+                };
+                let xs = bounds(0);
+                let ys = bounds(1);
+                budget = budget
+                    .checked_sub(xs.len() * ys.len())
+                    .ok_or("Too much overlapping geometry. Zoom out or reset the view.")?;
+                if xs.is_empty() || ys.is_empty() {
+                    continue;
+                }
+                let light = lighting(view, area.signum(), item.tint);
+                let width = |a: Point, b: Point| (a[0] - b[0]).hypot(a[1] - b[1]) * 0.95;
+                let widths = if wire {
+                    [width(b, c), width(c, a), width(a, b)]
+                } else {
+                    [0.; 3]
+                };
+                for y in ys {
+                    for x in xs.clone() {
+                        let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
+                        let p = edge(b, c, u, v);
+                        let q = edge(c, a, u, v);
+                        let r = edge(a, b, u, v);
+                        if p * area < 0. || q * area < 0. || r * area < 0. {
+                            continue;
+                        }
+                        if wire && p.abs() > widths[0] && q.abs() > widths[1] && r.abs() > widths[2]
+                        {
+                            continue;
+                        }
+                        let depth = (p * a[2] + q * b[2] + r * c[2]) / area;
+                        let index = y * size + x;
+                        if depth > depths[index] {
+                            depths[index] = depth;
+                            frame[index * 4..index * 4 + 4].copy_from_slice(&light);
+                        }
                     }
                 }
             }
@@ -269,7 +317,9 @@ pub fn render_scene(
     }
     // Pins draw after geometry, depth-tested so hidden pins stay hidden.
     for pin in pins {
-        let (sx, sy, depth) = project(pin.point);
+        let Some((sx, sy, depth)) = project(pin.point) else {
+            continue;
+        };
         let cx0 = sx.round() as isize;
         let cy0 = sy.round() as isize;
         const RADIUS: isize = 3;
@@ -351,6 +401,9 @@ impl Mesh {
             }
             let s = dot(e2, qv) * inv;
             if s > 1e-4 && best.as_ref().is_none_or(|(near, _)| s < *near) {
+                if camera.perspective && origin[2] + s * dir[2] > NEAR_Z {
+                    continue;
+                }
                 best = Some((s, view));
             }
         }
@@ -575,5 +628,71 @@ mod tests {
                 .any(|px| px[3] == 255 && px[0] > 80 && px[1] > 40 && px[2] < 40),
             "an orange-tinted pixel from the second mesh is drawn"
         );
+    }
+
+    #[test]
+    fn near_plane_clipping_avoids_singularities_and_inverted_triangles() {
+        let tri = [[-1., -1., 1.], [1., -1., 1.], [0., 1., 4.]];
+        let (clipped, count) = clip_near(tri, NEAR_Z);
+        assert_eq!(count, 4, "straddling triangle clips to a quad");
+        assert!(clipped[..count].iter().all(|v| v[2] <= NEAR_Z + 1e-5));
+
+        let behind = [[-1., -1., 3.1], [1., -1., 3.2], [0., 1., 4.]];
+        let (_, count) = clip_near(behind, NEAR_Z);
+        assert_eq!(count, 0, "triangle fully behind eye plane is culled");
+
+        // Move camera target strongly toward -z so vertices sit at and behind
+        // the perspective eye plane z = 3.
+        let mesh = Mesh::load("OBJ", b"v -1 -1 -1\nv 1 -1 -1\nv 0 1 1\nf 1 2 3").unwrap();
+        let mut cam = Camera::new(CameraPreset::Front);
+        cam.orbit(0.0, 0.0); // enable perspective
+        cam.set_target([0., 0., -5.], [0., 0., 0.], 1.);
+        // Exact eye plane z = 3 pin and behind-eye pin must be skipped cleanly.
+        let pins = [
+            Pin {
+                point: [0., 0., -2.], // view z = 3.0
+                color: [255, 0, 0, 255],
+            },
+            Pin {
+                point: [0., 0., -1.], // view z = 4.0
+                color: [0, 255, 0, 255],
+            },
+        ];
+        let frame = render_scene(
+            &[SceneMesh {
+                mesh: &mesh,
+                tint: None,
+            }],
+            &pins,
+            cam,
+            false,
+            false,
+            64,
+        )
+        .unwrap();
+        let has = |c: [u8; 4]| frame.chunks_exact(4).any(|px| px == c);
+        assert!(!has([255, 0, 0, 255]), "eye-plane pin is clipped");
+        assert!(!has([0, 255, 0, 255]), "behind-eye pin is clipped");
+
+        // Fully behind-eye mesh produces an empty frame without inverted backfaces.
+        let far = Mesh::load("OBJ", b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3").unwrap();
+        let mut behind_cam = Camera::new(CameraPreset::Front);
+        behind_cam.orbit(0.0, 0.0);
+        behind_cam.set_target([0., 0., -4.], [0., 0., 0.], 1.);
+        let empty = render_scene(
+            &[SceneMesh {
+                mesh: &far,
+                tint: None,
+            }],
+            &[],
+            behind_cam,
+            true,
+            false,
+            64,
+        )
+        .unwrap();
+        assert!(empty.chunks_exact(4).all(|px| px[3] == 0));
+        assert!(behind_cam.target()[2] < -3.);
+        assert!(far.probe(behind_cam, 32., 32., 64.).is_none());
     }
 }

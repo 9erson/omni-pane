@@ -100,9 +100,9 @@ pub(super) struct ModelView {
     /// Left-press position, kept apart from `drag` so a click that barely
     /// moves can probe the surface instead of orbiting.
     press: Option<gpui::Point<gpui::Pixels>>,
-    /// Viewport element size in px; click positions map into the square
-    /// render frame through it.
-    viewport_size: [f32; 2],
+    /// Viewport element bounds in window px; click positions subtract origin
+    /// and map into the square render frame through size.
+    viewport_bounds: gpui::Bounds<gpui::Pixels>,
     side: f32,
     notice: Option<&'static str>,
     rendering: bool,
@@ -110,6 +110,9 @@ pub(super) struct ModelView {
     // #458 surface annotations: session state, persisted only through the
     // explicit JSON sidecar copy (`Save Annotations Copy`; reload reads it).
     annotations: Vec<Annotation>,
+    /// Serialized snapshot matching the last loaded or saved annotations.
+    /// `None` when no sidecar has been loaded or saved yet.
+    annotations_saved_json: Option<String>,
     annotation_tool: bool,
     pick_target: bool,
     selected: Option<u64>,
@@ -132,6 +135,7 @@ pub(super) struct ModelView {
     source_status: Option<String>,
     source_notice: Option<String>,
     source_diag_task: Option<Task<()>>,
+    source_load_task: Option<Task<()>>,
 }
 
 /// The #458 comparison model and its pure bounds deltas against the tab's
@@ -190,12 +194,16 @@ impl ModelView {
             snapshot_rgba: None,
             drag: None,
             press: None,
-            viewport_size: [640.; 2],
+            viewport_bounds: gpui::Bounds::new(
+                gpui::Point::default(),
+                gpui::size(px(640.), px(640.)),
+            ),
             side: 640.,
             notice: None,
             rendering: false,
             pending: false,
             annotations: Vec::new(),
+            annotations_saved_json: None,
             annotation_tool: false,
             pick_target: false,
             selected: None,
@@ -213,6 +221,7 @@ impl ModelView {
             source_status: None,
             source_notice: None,
             source_diag_task: None,
+            source_load_task: None,
             shell: ViewerShell::new(&path, run, cx),
             state,
             metadata: Metadata::default(),
@@ -469,6 +478,9 @@ impl ModelView {
                     w.focus(&this.shell.focus);
                     if e.click_count == 2 {
                         this.apply(Model3dCommand::View(CameraPreset::Default), w, cx);
+                        this.drag = None;
+                        this.press = None;
+                        return;
                     }
                     this.drag = Some(e.position);
                     this.press = Some(e.position);
@@ -531,10 +543,7 @@ impl ModelView {
                             let _ = weak.update(cx, |this, _| {
                                 this.side =
                                     f32::from(bounds.size.width.min(bounds.size.height)).max(1.);
-                                this.viewport_size = [
-                                    f32::from(bounds.size.width).max(1.),
-                                    f32::from(bounds.size.height).max(1.),
-                                ];
+                                this.viewport_bounds = bounds;
                             });
                         }
                     },
@@ -583,7 +592,9 @@ impl ModelView {
             .children(self.annotation_status.as_deref().map(|text| {
                 status_row(
                     text.to_string(),
-                    text.starts_with("No ") || text.starts_with("Save failed"),
+                    text.starts_with("No ")
+                        || text.starts_with("Save failed")
+                        || text.starts_with("Annotation limit"),
                     cx,
                 )
             }));
@@ -615,14 +626,17 @@ impl ModelView {
         let Some(mesh) = self.mesh.clone() else {
             return;
         };
-        let [vw, vh] = self.viewport_size;
+        let vw = f32::from(self.viewport_bounds.size.width);
+        let vh = f32::from(self.viewport_bounds.size.height);
         let side = vw.min(vh);
         if side < 1. {
             return;
         }
+        let local_x = f32::from(position.x - self.viewport_bounds.origin.x);
+        let local_y = f32::from(position.y - self.viewport_bounds.origin.y);
         // The square frame is centered in the element (object-fit contain).
-        let fx = (f32::from(position.x) - (vw - side) * 0.5) / side * FRAME_SIDE;
-        let fy = (f32::from(position.y) - (vh - side) * 0.5) / side * FRAME_SIDE;
+        let fx = (local_x - (vw - side) * 0.5) / side * FRAME_SIDE;
+        let fy = (local_y - (vh - side) * 0.5) / side * FRAME_SIDE;
         if !(0. ..=FRAME_SIDE).contains(&fx) || !(0. ..=FRAME_SIDE).contains(&fy) {
             return;
         }
@@ -634,6 +648,14 @@ impl ModelView {
         if self.pick_target {
             self.camera.focus(hit.point, mesh.center(), mesh.radius());
         } else {
+            if self.annotations.len() >= model3d::ANNOTATION_LIMIT {
+                self.annotation_status = Some(format!(
+                    "Annotation limit reached ({})",
+                    model3d::ANNOTATION_LIMIT
+                ));
+                cx.notify();
+                return;
+            }
             let id = self.next_annotation_id;
             self.next_annotation_id += 1;
             self.annotations.push(Annotation::new(
@@ -722,7 +744,7 @@ impl ModelView {
     /// asset. The asset itself is never touched — the viewer's parsers are
     /// read-only, so the sidecar is the explicit persistence format.
     fn save_annotations_copy(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.annotations.is_empty() {
+        if self.annotations.is_empty() && self.annotations_saved_json.is_none() {
             self.annotation_status = Some("No annotations to save".into());
             cx.notify();
             return;
@@ -730,14 +752,16 @@ impl ModelView {
         let source = self.shell.watch.path().to_owned();
         let out = annotations_export_path(&source);
         let json = annotations_json(&self.annotations);
-        let work = cx.background_executor().spawn(async move {
-            std::fs::write(&out, json.as_bytes())
-                .map(|_| out.clone())
-                .map_err(|e| e.to_string())
-        });
+        let saved_json = json.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { model3d::write_annotations_exclusive(&out, &json).map(|()| out) });
         cx.spawn_in(w, async move |weak, cx| {
             let result = work.await;
             let _ = weak.update(cx, |this, cx| {
+                if result.is_ok() {
+                    this.annotations_saved_json = Some(saved_json);
+                }
                 this.annotation_status = Some(match &result {
                     Ok(out) => format!("Saved copy: {}", crate::name(out)),
                     Err(err) => format!("Save failed: {err}"),
@@ -746,6 +770,95 @@ impl ModelView {
             });
         })
         .detach();
+    }
+
+    fn has_unsaved_source_draft(&self, cx: &App) -> bool {
+        self.source_editor.as_ref().is_some_and(|editor| {
+            let draft = editor.read(cx).value().to_string();
+            Some(&draft) != self.source_text.as_ref()
+                && Some(&draft) != self.source_saved_draft.as_ref()
+        })
+    }
+
+    fn has_unsaved_annotations(&self) -> bool {
+        match &self.annotations_saved_json {
+            None => !self.annotations.is_empty(),
+            Some(saved) => annotations_json(&self.annotations) != *saved,
+        }
+    }
+
+    pub(super) fn is_dirty(&self, cx: &App) -> bool {
+        self.has_unsaved_source_draft(cx) || self.has_unsaved_annotations()
+    }
+
+    /// Persist any unsaved source-split draft and/or annotations as
+    /// never-overwrite sibling copies so the original asset stays untouched.
+    pub(super) fn save_edits(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let source_draft = self.has_unsaved_source_draft(cx).then(|| {
+            self.source_editor
+                .as_ref()
+                .map(|editor| editor.read(cx).value().to_string())
+        });
+        let source_draft = source_draft.flatten();
+        let annotations_payload = self
+            .has_unsaved_annotations()
+            .then(|| annotations_json(&self.annotations));
+        if source_draft.is_none() && annotations_payload.is_none() {
+            return Task::ready(Ok(()));
+        }
+        let path = self.shell.watch.path().to_owned();
+        let draft_for_io = source_draft.clone();
+        let ann_for_io = annotations_payload.clone();
+        let work = cx.background_executor().spawn(async move {
+            let source_result = draft_for_io
+                .as_deref()
+                .map(|draft| omni_core::media_transforms::write_text_copy_exclusive(&path, draft));
+            let ann_result = ann_for_io.as_deref().map(|json| {
+                let out = annotations_export_path(&path);
+                model3d::write_annotations_exclusive(&out, json).map(|()| out)
+            });
+            (source_result, ann_result)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (source_result, ann_result) = work.await;
+            let mut first_err: Option<String> = None;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(res) = source_result {
+                    match &res {
+                        Ok(out) => {
+                            this.source_saved_draft = source_draft;
+                            this.source_status = Some(format!("Saved copy: {}", crate::name(out)));
+                        }
+                        Err(err) => {
+                            this.source_status = Some(format!("Save copy failed: {err}"));
+                            if first_err.is_none() {
+                                first_err = Some(err.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(res) = ann_result {
+                    match &res {
+                        Ok(out) => {
+                            this.annotations_saved_json = annotations_payload;
+                            this.annotation_status =
+                                Some(format!("Saved copy: {}", crate::name(out)));
+                        }
+                        Err(err) => {
+                            this.annotation_status = Some(format!("Save failed: {err}"));
+                            if first_err.is_none() {
+                                first_err = Some(err.clone());
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        })
     }
 
     /// #458: attach a comparison mesh (a local file parsed by the same
@@ -895,7 +1008,10 @@ impl ModelView {
         self.notice = None;
         self.pending = false;
         self.drag = None;
+        self.press = None;
+        self.snapshot_rgba = None;
         self.source_diag_task = None;
+        self.source_load_task = None;
         // #458: a file change clears the comparison and the transient pick;
         // the annotation sidecar (the explicit persistence format) is
         // re-read below so saved pins come back after an external edit.
@@ -973,8 +1089,11 @@ impl ModelView {
                             Err(reason) => this.notice = Some(reason),
                         }
                         this.metadata = metadata;
-                        if let Some(pins) = annotations {
+                        if let Some(pins) = annotations
+                            && !this.has_unsaved_annotations()
+                        {
                             this.annotations = pins;
+                            this.annotations_saved_json = Some(annotations_json(&this.annotations));
                             this.selected = None;
                             this.next_annotation_id =
                                 this.annotations.iter().map(|a| a.id).max().unwrap_or(0) + 1;
@@ -1003,6 +1122,9 @@ impl ModelView {
             self.close_source_split(window, cx);
             return;
         }
+        if self.source_load_task.take().is_some() {
+            return;
+        }
         // While loading, format and size still describe the previous read.
         if !self.shell.load.probed {
             return;
@@ -1015,35 +1137,53 @@ impl ModelView {
             self.block_source_split(&reason, cx);
             return;
         }
-        match std::fs::metadata(&path) {
-            Ok(m) if m.len() > model3d::SOURCE_SPLIT_MAX_BYTES => {
-                let reason = model3d::source_split_reason(m.len(), admitted)
-                    .unwrap_or_else(|| "Source view unavailable".into());
-                self.block_source_split(&reason, cx);
-                return;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                self.block_source_split(
-                    &format!(
+        let generation = self.shell.watch.generation();
+        let max_bytes = model3d::SOURCE_SPLIT_MAX_BYTES;
+        let work = cx.background_executor().spawn(async move {
+            let mut bytes = Vec::new();
+            let file = std::fs::File::open(&path).map_err(|err| {
+                format!(
+                    "Source view unavailable: {}",
+                    crate::file_watch::short_error(&err.to_string(), "file cannot be read")
+                )
+            })?;
+            file.take(max_bytes + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|err| {
+                    format!(
                         "Source view unavailable: {}",
                         crate::file_watch::short_error(&err.to_string(), "file cannot be read")
-                    ),
-                    cx,
-                );
-                return;
+                    )
+                })?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(model3d::source_split_reason(bytes.len() as u64, admitted)
+                    .unwrap_or_else(|| "Source view unavailable".into()));
             }
-        }
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(_) => {
-                self.block_source_split(
-                    "Source view unavailable: file is not valid UTF-8 text",
-                    cx,
-                );
-                return;
-            }
-        };
+            String::from_utf8(bytes)
+                .map_err(|_| "Source view unavailable: file is not valid UTF-8 text".to_string())
+        });
+        self.source_load_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.source_load_task = None;
+                if !this.shell.watch.fresh(generation) || this.source_split {
+                    return;
+                }
+                match result {
+                    Ok(text) => this.open_source_split_with(format, text, window, cx),
+                    Err(reason) => this.block_source_split(&reason, cx),
+                }
+            });
+        }));
+    }
+
+    fn open_source_split_with(
+        &mut self,
+        format: &'static str,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.source_editor.is_none() {
             let text_for_editor = text.clone();
             // A code editor (with highlighting) only where the format is
@@ -1086,6 +1226,7 @@ impl ModelView {
 
     fn close_source_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.source_split = false;
+        self.source_load_task = None;
         self.source_diag_task = None;
         self.source_status = None;
         self.source_notice = None;
@@ -1139,12 +1280,33 @@ impl ModelView {
     }
 
     /// Restore the editor to the disk source; never rewrites the file.
+    /// Prompts before discarding an unsaved draft.
     fn reset_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let initial = self
-            .source_text
-            .clone()
-            .or_else(|| std::fs::read_to_string(self.shell.watch.path()).ok())
-            .unwrap_or_default();
+        if self.has_unsaved_source_draft(cx) {
+            let answer = window.prompt(
+                gpui::PromptLevel::Warning,
+                "Discard unsaved source draft?",
+                Some("Resetting restores the on-disk source and discards your unsaved draft."),
+                &["Discard", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(window, async move |weak, cx| {
+                if let Ok(0) = answer.await {
+                    let _ = weak.update_in(cx, |this, w, cx| {
+                        this.apply_source_reset(w, cx);
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+        self.apply_source_reset(window, cx);
+    }
+
+    fn apply_source_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(initial) = self.source_text.clone() else {
+            return;
+        };
         if let Some(editor) = &self.source_editor {
             let text = initial.clone();
             editor.update(cx, |state, cx| state.set_value(text, window, cx));
@@ -1405,14 +1567,39 @@ impl Render for ModelView {
                 )
                 .into_any_element()
         };
-        let rows = ViewerMenuBuilder::registry(
-            |cmd| matches!(cmd, Command::Viewer(v) if v.kind() == ViewerKind::Model3d),
-        )
-        .build();
+        let rows = menu_rows(
+            self.shell.load.probed && model3d::source_split_format(format),
+            model3d::vision_handoff_available(macos_major_version()),
+        );
         let run = self.shell.workspace_run.clone();
         surface
             .child(content)
             .context_menu(move |menu, w, _| fill_popup_menu(menu, &rows, &run, w))
+    }
+}
+
+fn menu_rows(
+    source_split: bool,
+    vision_handoff: bool,
+) -> Vec<crate::viewer_shell::ViewerMenuEntry> {
+    ViewerMenuBuilder::registry(|cmd| match cmd {
+        Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ToggleSourceSplit)) => source_split,
+        Command::Viewer(ViewerCommand::Model3d(Model3dCommand::PreviewOnVisionPro)) => {
+            vision_handoff
+        }
+        Command::Viewer(v) => v.kind() == ViewerKind::Model3d,
+        _ => false,
+    })
+    .build()
+}
+
+impl TabEdits for Entity<ModelView> {
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.read(cx).is_dirty(cx)
+    }
+
+    fn save_edits(&self, cx: &mut App) -> Task<Result<(), String>> {
+        self.update(cx, |this, cx| this.save_edits(cx))
     }
 }
 
@@ -1434,7 +1621,7 @@ impl ViewerVerbs for Entity<ModelView> {
 
 impl TabCapabilities for Entity<ModelView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
-        None
+        Some(self)
     }
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         Some(self)
@@ -1629,6 +1816,23 @@ mod tests {
             &Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ToggleSourceSplit))
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn menu_rows_gate_source_split_and_vision_handoff() {
+        let has = |rows: &[ViewerMenuEntry], cmd: Model3dCommand| {
+            let target = Command::Viewer(ViewerCommand::Model3d(cmd));
+            rows.iter()
+                .any(|e| matches!(e, ViewerMenuEntry::Row(row) if row.command == target))
+        };
+        let hidden = menu_rows(false, false);
+        assert!(!has(&hidden, Model3dCommand::ToggleSourceSplit));
+        assert!(!has(&hidden, Model3dCommand::PreviewOnVisionPro));
+        assert!(has(&hidden, Model3dCommand::ExportSnapshotPng));
+
+        let shown = menu_rows(true, true);
+        assert!(has(&shown, Model3dCommand::ToggleSourceSplit));
+        assert!(has(&shown, Model3dCommand::PreviewOnVisionPro));
     }
 }
 
@@ -1838,11 +2042,13 @@ fn model3d_source_split_and_snapshot_never_touch_the_original(cx: &mut gpui::Tes
     // Save Copy writes a numbered sibling; the original stays byte-identical.
     window
         .update(cx, |_, w, cx| {
+            assert!(!view.read(cx).is_dirty(cx));
             view.update(cx, |this, cx| {
                 let editor = this.source_editor.clone().expect("split open");
                 editor.update(cx, |state, cx| {
                     state.set_value("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", w, cx)
                 });
+                assert!(this.is_dirty(cx), "unsaved draft marks tab dirty");
                 this.save_source_copy(w, cx);
             });
         })
@@ -1851,6 +2057,7 @@ fn model3d_source_split_and_snapshot_never_touch_the_original(cx: &mut gpui::Tes
     window
         .update(cx, |_, _, cx| {
             let this = view.read(cx);
+            assert!(!this.is_dirty(cx), "saved draft copy clears dirty state");
             assert_eq!(
                 this.source_saved_draft,
                 Some("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".into())
@@ -2045,5 +2252,143 @@ fn model3d_compare_and_annotation_sidecar_round_trip(cx: &mut gpui::TestAppConte
             assert_eq!(view.read(cx).annotations.len(), 2);
         })
         .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[gpui::test]
+fn model3d_surface_click_uses_bounds_origin_and_enforces_annotation_limit(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::{Database, Preferences, Workspace, tab_view::TabView};
+    use gpui_component::Root;
+    use omni_core::{Session, Store};
+    let dir = std::env::temp_dir().join(format!(
+        "omni-m3d-origin-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tri.obj");
+    std::fs::write(&path, b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(omni_core::Settings::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let mut workspace = None;
+    let window = cx.add_window(|w, cx| {
+        let ws = cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], w, cx));
+        workspace = Some(ws.clone());
+        Root::new(ws, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.run_until_parked();
+    let view = window
+        .update(cx, |_, _, cx| {
+            let Some(TabView::Model3d(view)) = workspace.read(cx).active_view() else {
+                panic!("expected OBJ viewer")
+            };
+            view.clone()
+        })
+        .unwrap();
+    window
+        .update(cx, |_, w, cx| {
+            view.update(cx, |this, cx| {
+                this.camera.reset(CameraPreset::Front);
+                this.annotation_tool = true;
+                this.viewport_bounds = gpui::Bounds::new(
+                    gpui::point(px(240.), px(60.)),
+                    gpui::size(px(640.), px(640.)),
+                );
+                // Raw element-local center without origin offset falls outside.
+                this.surface_click(gpui::point(px(320.), px(320.)), w, cx);
+                assert!(this.annotations.is_empty(), "must subtract bounds.origin");
+                assert!(!this.is_dirty(cx));
+                // Window-space center (origin + 320, 320) hits the triangle.
+                this.surface_click(gpui::point(px(560.), px(380.)), w, cx);
+                assert_eq!(this.annotations.len(), 1);
+                assert!(this.is_dirty(cx), "placing a pin marks tab dirty");
+            });
+        })
+        .unwrap();
+    // Reload with a sidecar must not clobber unsaved annotations.
+    let disk_pins = vec![Annotation::new(9, [0., 0., 0.], [0., 0., 1.], 1., 0)];
+    std::fs::write(
+        model3d::annotations_sidecar_path(&path),
+        annotations_json(&disk_pins),
+    )
+    .unwrap();
+    window
+        .update(cx, |_, w, cx| {
+            view.update(cx, |this, cx| this.reload(w, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, w, cx| {
+            view.update(cx, |this, cx| {
+                assert_eq!(this.annotations.len(), 1);
+                assert_eq!(this.annotations[0].id, 1, "unsaved pin preserved on reload");
+                // Fill to ANNOTATION_LIMIT and confirm the next click is capped.
+                while this.annotations.len() < model3d::ANNOTATION_LIMIT {
+                    let id = this.next_annotation_id;
+                    this.next_annotation_id += 1;
+                    this.annotations
+                        .push(Annotation::new(id, [0., 0., 0.], [0., 0., 1.], 1., 0));
+                }
+                let id_before = this.next_annotation_id;
+                // Restore the offset bounds in case the reload re-layout
+                // updated them from the headless test window.
+                this.viewport_bounds = gpui::Bounds::new(
+                    gpui::point(px(240.), px(60.)),
+                    gpui::size(px(640.), px(640.)),
+                );
+                this.surface_click(gpui::point(px(560.), px(380.)), w, cx);
+                assert_eq!(this.annotations.len(), model3d::ANNOTATION_LIMIT);
+                assert_eq!(this.next_annotation_id, id_before);
+                assert!(
+                    this.annotation_status
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Annotation limit")),
+                    "{:?}",
+                    this.annotation_status
+                );
+            });
+        })
+        .unwrap();
+    // TabEdits::save_edits persists the sidecar copy and clears dirty state.
+    let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = result.clone();
+    cx.update(|cx| {
+        let task = TabEdits::save_edits(&view, cx);
+        cx.spawn(async move |_| {
+            *slot.lock().unwrap() = Some(task.await);
+        })
+        .detach();
+    });
+    cx.run_until_parked();
+    assert_eq!(result.lock().unwrap().take(), Some(Ok(())));
+    window
+        .update(cx, |_, _, cx| {
+            assert!(!view.read(cx).is_dirty(cx));
+        })
+        .unwrap();
+    // Existing sidecar was never clobbered; numbered sibling holds the 64 pins.
+    let saved_copy = dir.join("tri-annotations-1.json");
+    assert_eq!(
+        parse_annotations(&std::fs::read(&saved_copy).unwrap())
+            .unwrap()
+            .len(),
+        model3d::ANNOTATION_LIMIT
+    );
+    assert_eq!(
+        parse_annotations(&std::fs::read(model3d::annotations_sidecar_path(&path)).unwrap())
+            .unwrap(),
+        disk_pins
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

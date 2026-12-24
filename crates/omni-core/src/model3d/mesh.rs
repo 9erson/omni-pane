@@ -235,10 +235,14 @@ impl Mesh {
             vertices.push(xyz);
         }
         for _ in 0..faces? {
-            let n = if binary {
-                *bytes.split_off_first()?
+            let n: usize = if binary {
+                usize::from(*bytes.split_off_first()?)
             } else {
-                words.next()?.parse().ok()?
+                let n: usize = words.next()?.parse().ok()?;
+                if n > MAX_VERTICES {
+                    return None;
+                }
+                n
             };
             self.face((0..n).map(|_| {
                 let index = if binary {
@@ -427,6 +431,25 @@ mod tests {
         ] {
             assert_eq!(Mesh::load(format, bytes).unwrap().triangles, [points]);
         }
+    }
+
+    #[test]
+    fn ascii_ply_supports_polygons_over_255_vertices() {
+        let count = 256usize;
+        let mut ply = format!(
+            "ply\nformat ascii 1.0\nelement vertex {count}\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+        );
+        for i in 0..count {
+            let angle = (i as f32) * std::f32::consts::TAU / (count as f32);
+            ply.push_str(&format!("{} {} 0\n", angle.cos(), angle.sin()));
+        }
+        ply.push_str(&format!("{count}"));
+        for i in 0..count {
+            ply.push_str(&format!(" {i}"));
+        }
+        ply.push('\n');
+        let mesh = Mesh::load("PLY (ASCII)", ply.as_bytes()).unwrap();
+        assert_eq!(mesh.triangle_count(), count - 2);
     }
 
     #[test]

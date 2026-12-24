@@ -142,6 +142,21 @@ pub fn annotations_export_path(source: &Path) -> PathBuf {
     crate::media_transforms::avoid_collision(parent, format!("{stem}-annotations.json"), source)
 }
 
+/// Write an annotations sidecar without overwriting an existing file or
+/// following symlinks (exclusive create via `O_CREAT | O_EXCL`).
+pub fn write_annotations_exclusive(output: &Path, json: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut file = crate::media_transforms::open_output_exclusive(output)?;
+    let written = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|e| e.to_string());
+    if written.is_err() {
+        let _ = std::fs::remove_file(output);
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +238,56 @@ mod tests {
             dir.join("scene-annotations-1.json"),
             "occupied names rotate to numbered siblings"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_annotations_exclusive_refuses_existing_files_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "omni-annot-excl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("scene-annotations.json");
+        std::fs::write(&existing, b"keep-me").unwrap();
+        assert!(
+            write_annotations_exclusive(&existing, r#"{"version":1,"annotations":[]}"#).is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep-me");
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("target.json");
+            std::fs::write(&target, b"target-intact").unwrap();
+            let live_link = dir.join("live-link.json");
+            std::os::unix::fs::symlink(&target, &live_link).unwrap();
+            assert!(
+                write_annotations_exclusive(&live_link, r#"{"version":1,"annotations":[]}"#)
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "target-intact");
+
+            let missing_target = dir.join("missing-target.json");
+            let dangling_link = dir.join("dangling-link.json");
+            std::os::unix::fs::symlink(&missing_target, &dangling_link).unwrap();
+            assert!(
+                write_annotations_exclusive(&dangling_link, r#"{"version":1,"annotations":[]}"#)
+                    .is_err()
+            );
+            assert!(
+                !missing_target.exists(),
+                "dangling symlink target must not be created"
+            );
+        }
+
+        let fresh = dir.join("fresh-annotations.json");
+        let payload = r#"{"version":1,"annotations":[]}"#;
+        write_annotations_exclusive(&fresh, payload).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), payload);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

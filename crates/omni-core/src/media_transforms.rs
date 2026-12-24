@@ -671,7 +671,7 @@ fn encode_rgba(
 /// Exclusively create `output` for writing: a raced second run fails here
 /// instead of overwriting the first run's output (the plan-time exists()
 /// check is TOCTOU-racy).
-fn open_output_exclusive(output: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn open_output_exclusive(output: &Path) -> Result<std::fs::File, String> {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

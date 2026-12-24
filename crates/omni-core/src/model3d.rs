@@ -5,7 +5,7 @@ mod mesh;
 mod viewport;
 pub use annotations::{
     ANNOTATION_COLORS, ANNOTATION_LIMIT, Annotation, LABEL_MAX, annotations_export_path,
-    annotations_json, annotations_sidecar_path, parse_annotations,
+    annotations_json, annotations_sidecar_path, parse_annotations, write_annotations_exclusive,
 };
 pub use compare::{SceneComparison, compare_scenes};
 pub use mesh::{MESH_LIMIT, Mesh};
@@ -142,22 +142,24 @@ pub fn source_split_reason(size: u64, format: Option<&str>) -> Option<String> {
 }
 
 /// Apply-time gate for the `Toggle 3D Source Split` row: known-text formats
-/// by extension; STL/PLY are probed by their magic head so binary encodings
-/// gate off before the row dispatches.
+/// by extension (without opening or reading the file); STL/PLY are probed by
+/// their magic head so binary encodings gate off before the row dispatches.
 pub fn source_split_applies(path: &Path) -> bool {
-    let mut head = [0u8; 512];
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let read = file.read(&mut head).unwrap_or(0);
     match path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .as_deref()
     {
-        Some("usda" | "gltf" | "obj" | "mtlx") => true,
+        Some("usda" | "gltf" | "obj" | "mtlx") => {
+            std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        }
         Some("stl" | "ply") => {
+            let mut head = [0u8; 512];
+            let Ok(mut file) = std::fs::File::open(path) else {
+                return false;
+            };
+            let read = file.read(&mut head).unwrap_or(0);
             matches!(
                 detect(path, Some(&head[..read])),
                 Some("STL (ASCII)" | "PLY (ASCII)")
@@ -436,11 +438,17 @@ fn obj(m: &mut Metadata, text: &str) -> Option<()> {
 fn has_remote_uri(bytes: &[u8]) -> bool {
     memchr::memchr2_iter(b'h', b'H', bytes).any(|i| {
         let rest = &bytes[i..];
-        rest.get(..7)
-            .is_some_and(|s| s.eq_ignore_ascii_case(b"http://"))
-            || rest
-                .get(..8)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"https://"))
+        [
+            b"http://".as_slice(),
+            b"https://".as_slice(),
+            b"http:\\/\\/".as_slice(),
+            b"https:\\/\\/".as_slice(),
+        ]
+        .iter()
+        .any(|prefix| {
+            rest.get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        })
     })
 }
 
@@ -944,4 +952,16 @@ fn remote_references_are_reported_without_resolution() {
     let doc = br#"{"asset":{"version":"2.0"},"images":[{"uri":"https:\/\/example.org/a.png"}]}"#;
     let metadata = inspect(Path::new("sample.gltf"), doc, doc.len() as u64).unwrap();
     assert!(metadata.rows().iter().any(|(_, v)| v.contains("blocked")));
+    // Partial scans (> READ_LIMIT) skip serde_json unescaping, so escaped
+    // slashes must still be flagged directly from raw bytes.
+    let partial_https =
+        br#"{"asset":{"version":"2.0"},"images":[{"uri":"https:\/\/example.org/a.png"}]}"#;
+    let m = inspect(Path::new("big.gltf"), partial_https, READ_LIMIT + 1024).unwrap();
+    assert!(m.partial);
+    assert!(m.remote_references);
+    let partial_http =
+        br#"{"asset":{"version":"2.0"},"images":[{"uri":"HTTP:\/\/example.org/a.png"}]}"#;
+    let m = inspect(Path::new("big.gltf"), partial_http, READ_LIMIT + 1024).unwrap();
+    assert!(m.partial);
+    assert!(m.remote_references);
 }

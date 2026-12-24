@@ -2814,7 +2814,7 @@ impl Workspace {
         let dirty = self.state.tabs().keys().any(|&i| self.dirty(i, cx));
         if dirty || busy {
             let detail = if dirty_viewer {
-                "Unsaved text and imports will be recovered at next launch. Unsaved DOCX, spreadsheet, audio, image, or PDF edits will be discarded. Running terminals will stop."
+                "Unsaved text and imports will be recovered at next launch. Unsaved DOCX, spreadsheet, audio, image, PDF, or 3D edits will be discarded. Running terminals will stop."
             } else {
                 "Unsaved text and imports will be recovered at next launch. Running terminals will stop."
             };
