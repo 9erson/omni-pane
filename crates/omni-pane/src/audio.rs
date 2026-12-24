@@ -2153,7 +2153,7 @@ impl AudioView {
                     Ok(())
                 }
                 Err(failure) => {
-                    let reason = failure.message();
+                    let reason = save_failure_reason(failure);
                     this.edit_status = Some(format!("Save failed · {reason}"));
                     Err(reason)
                 }
@@ -2221,7 +2221,7 @@ impl AudioView {
                     Ok(())
                 }
                 Err(failure) => {
-                    let reason = failure.message();
+                    let reason = save_failure_reason(failure);
                     this.edit_status = Some(format!("Save failed · {reason}"));
                     Err(reason)
                 }
@@ -3677,6 +3677,16 @@ fn ffmpeg_target(format: &str) -> Target {
     }
 }
 
+/// The bare reason behind a failed save. The audio status line adds its own
+/// "Save failed · ", so the flow's I/O prefix must not repeat it.
+fn save_failure_reason(failure: SaveFailure) -> String {
+    let message = failure.message();
+    match message.strip_prefix("Save failed: ") {
+        Some(reason) => reason.to_owned(),
+        None => message,
+    }
+}
+
 /// The load-baseline re-verification both in-place save paths ride the
 /// flow's pre-rename hook (spec #473): the load-time `Stamp` must hold and
 /// the full-content fingerprint must match — so an interior rewrite with a
@@ -3766,6 +3776,18 @@ mod tests {
         ] {
             assert_eq!(ffmpeg_target(format), target);
         }
+    }
+
+    #[test]
+    fn save_failure_reasons_never_repeat_the_status_prefix() {
+        assert_eq!(
+            save_failure_reason(SaveFailure::io("disk full")),
+            "disk full"
+        );
+        assert_eq!(
+            save_failure_reason(SaveFailure::Conflict("changed on disk".into())),
+            "changed on disk"
+        );
     }
 
     /// The shared re-verification runs for FLAC, MP3 and the other
