@@ -109,6 +109,7 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             SEP,
             MenuEntry::OpenWithMenu,
             cmd("Show in Finder", Command::ShowInFinder),
+            cmd("Open in Default Browser", Command::OpenInDefaultBrowser),
             SEP,
             cmd("Close Tab", Command::Close),
             cmd("Reopen Closed Tab", Command::ReopenClosedTab),
@@ -242,6 +243,7 @@ mod tests {
                 "Save",
                 "Save As…",
                 "Show in Finder",
+                "Open in Default Browser",
                 "Close Tab",
                 "Reopen Closed Tab",
             ]
@@ -308,7 +310,14 @@ mod tests {
         assert!(save < save_as && save_as < open_with && open_with < show && show < close);
         // The section is grouped off from Save and Close by separators.
         assert!(matches!(file.items[open_with - 1], MenuEntry::Separator));
-        assert!(matches!(file.items[show + 1], MenuEntry::Separator));
+        assert!(matches!(
+            file.items[show + 1],
+            MenuEntry::Item {
+                command: Command::OpenInDefaultBrowser,
+                ..
+            }
+        ));
+        assert!(matches!(file.items[show + 2], MenuEntry::Separator));
     }
 
     #[test]

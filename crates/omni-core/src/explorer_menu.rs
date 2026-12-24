@@ -38,6 +38,8 @@ pub enum ExplorerMenuAction {
     /// #324: open the native application picker (the `Other…` row).
     OpenWithOther,
     ShowInFinder,
+    /// Hand the file to its default handler, the system browser for HTML.
+    OpenInDefaultBrowser,
     CopyPath,
     /// #320: shell-safe POSIX single-quoted variant of Copy Path.
     CopyPosixPath,
@@ -133,6 +135,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::OpenWithApp(_) => "Open With App",
         ExplorerMenuAction::OpenWithOther => "Other…",
         ExplorerMenuAction::ShowInFinder => "Show in Finder",
+        ExplorerMenuAction::OpenInDefaultBrowser => "Open in Default Browser",
         ExplorerMenuAction::CopyPath => "Copy Path",
         ExplorerMenuAction::CopyPosixPath => "Copy POSIX Path",
         ExplorerMenuAction::CopyName => "Copy Name",
@@ -308,6 +311,12 @@ pub fn build_explorer_menu(
         &mut entries,
         ExplorerMenuAction::ShowInFinder,
         target.exists,
+        None,
+    );
+    item(
+        &mut entries,
+        ExplorerMenuAction::OpenInDefaultBrowser,
+        open_with_enabled,
         None,
     );
     entries.push(MenuEntry::Separator);
@@ -511,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn primary_section_is_the_fixed_ten_in_canonical_order() {
+    fn primary_section_is_fixed_in_canonical_order() {
         let d = build_explorer_menu_default(
             ExplorerSurface::Sidebar,
             &target(),
@@ -524,6 +533,7 @@ mod tests {
             ExplorerMenuAction::Open,
             // #324: Open With occupies canonical slot 2 as a submenu header.
             ExplorerMenuAction::ShowInFinder,
+            ExplorerMenuAction::OpenInDefaultBrowser,
             ExplorerMenuAction::CopyPath,
             // #320: POSIX variant sits between Copy Path and Copy Name.
             ExplorerMenuAction::CopyPosixPath,
@@ -540,6 +550,12 @@ mod tests {
         // Open With submenu header greys in place (#324).
         let open_with = d.submenus().find(|s| s.label == "Open With").unwrap();
         assert!(!open_with.enabled);
+        // The browser handoff gates exactly like Open With.
+        let browser = d
+            .items()
+            .find(|i| i.command == ExplorerMenuAction::OpenInDefaultBrowser)
+            .unwrap();
+        assert_eq!(browser.enabled, open_with.enabled);
         for action in [ExplorerMenuAction::CopyName, ExplorerMenuAction::GetInfo] {
             let item = d.items().find(|i| i.command == action).unwrap();
             assert!(!item.enabled, "{action:?} must be visible but disabled");

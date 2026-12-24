@@ -34,6 +34,7 @@ pub enum ViewerKind {
     Audio,
     Doc,
     Markdown,
+    Html,
     Json,
     Video,
     Epub,
@@ -357,6 +358,9 @@ pub enum MediaState {
     },
     /// Markdown reading preview; nothing to persist yet.
     Markdown {},
+    /// HTML document preview; like Markdown, nothing to persist — mode,
+    /// scroll and cursor are runtime-only.
+    Html {},
     /// JSON structure tree, opened only via the "Show JSON Tree" palette
     /// command; nothing to persist. `.json` files never classify as `Json`
     /// in `detect_kind` — the editor owns them.
@@ -454,6 +458,7 @@ impl MediaState {
                 position: DocPosition::default(),
             },
             ViewerKind::Markdown => Self::Markdown {},
+            ViewerKind::Html => Self::Html {},
             ViewerKind::Json => Self::Json {},
             ViewerKind::Video => Self::Video {},
             ViewerKind::Epub => Self::Epub {},
@@ -468,6 +473,7 @@ impl MediaState {
             Self::Audio { .. } => ViewerKind::Audio,
             Self::Doc { .. } => ViewerKind::Doc,
             Self::Markdown { .. } => ViewerKind::Markdown,
+            Self::Html { .. } => ViewerKind::Html,
             Self::Json { .. } => ViewerKind::Json,
             Self::Video { .. } => ViewerKind::Video,
             Self::Epub { .. } => ViewerKind::Epub,
@@ -486,9 +492,11 @@ impl MediaState {
             Self::Audio { speed, .. } => {
                 speed.is_finite() && (MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED).contains(speed)
             }
-            Self::Markdown { .. } | Self::Json { .. } | Self::Video { .. } | Self::Epub { .. } => {
-                true
-            }
+            Self::Markdown { .. }
+            | Self::Html { .. }
+            | Self::Json { .. }
+            | Self::Video { .. }
+            | Self::Epub { .. } => true,
         }
     }
 }
@@ -1323,10 +1331,19 @@ pub fn markdown_format_from_extension(path: &Path) -> Option<&'static str> {
         .then_some("Markdown")
 }
 
+/// True for `.html`/`.htm`/`.xhtml` (case-insensitive) — the extensions of
+/// the HTML language. Classification never sniffs content, like Markdown.
+pub fn is_html_path(path: &Path) -> bool {
+    crate::languages::current_language(Some(path)) == "html"
+}
+
 pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<ViewerKind> {
     // Extension-only, ahead of any content sniffing.
     if markdown_format_from_extension(path).is_some() {
         return Some(ViewerKind::Markdown);
+    }
+    if is_html_path(path) {
+        return Some(ViewerKind::Html);
     }
     // Delimited text has no magic bytes: classification is extension-only,
     // and misnamed content keeps the extension's own classification.
@@ -3183,6 +3200,17 @@ mod tests {
         assert_eq!(default_md.kind(), ViewerKind::Markdown);
         assert!(default_md.is_valid());
         assert_eq!(default_md, MediaState::Markdown {});
+
+        for name in ["a.html", "a.HTM", "a.xhtml"] {
+            assert_eq!(
+                detect_kind_from_bytes(Path::new(name), Some(b"%PDF-1.7")),
+                Some(ViewerKind::Html),
+                "{name}"
+            );
+        }
+        let html = MediaState::for_kind(ViewerKind::Html);
+        assert_eq!(html.kind(), ViewerKind::Html);
+        assert!(html.is_valid());
         let minimal: MediaState = serde_json::from_str(r#"{"kind":"markdown"}"#).unwrap();
         assert_eq!(minimal, default_md);
         let roundtrip: MediaState =

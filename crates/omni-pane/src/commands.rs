@@ -139,6 +139,7 @@ pub(super) enum Command {
     /// target with a chosen application. Registered under `FileTarget`
     /// with no default shortcut; the picker lands in #322+.
     OpenWith,
+    OpenInDefaultBrowser,
     /// #325: launch the single resolved file target with the application
     /// chosen from the native File menu's `Open With` submenu. The argument
     /// indexes the cached discovery rows (`crate::menu_refresh`), mirroring
@@ -198,6 +199,13 @@ pub(super) enum Command {
     EditMarkdownSource,
     PreviewMarkdown,
     SplitMarkdown,
+    PreviewHtml,
+    FormatHtml,
+    ToggleHtmlOutline,
+    HtmlEntityEncode,
+    HtmlEntityDecode,
+    EditHtmlSource,
+    SplitHtml,
     ToggleMarkdownOutline,
     ToggleMarkdownFollow,
     EditJsonSource,
@@ -1611,6 +1619,21 @@ impl Workspace {
                     self.report_toast(crate::finder_reveal::reveal_failure_message(existing), cx);
                 }
             }
+            Command::OpenInDefaultBrowser => {
+                let targets = match explicit {
+                    Some(paths) => crate::file_target::probe_paths(&paths),
+                    None => self.resolve_file_targets(w, cx),
+                };
+                if !crate::file_target::file_target_applies(&targets) {
+                    return;
+                }
+                for target in &targets {
+                    if let Err(err) = omni_core::external_open::open_with_default(&target.path) {
+                        let name = target.path.display();
+                        self.report_toast(format!("Couldn't open {name}: {err}"), cx);
+                    }
+                }
+            }
             Command::OpenWith => {
                 // #323/#336: every resolved target must be an existing
                 // regular file (the #332 gate); all of them open together
@@ -1683,6 +1706,9 @@ impl Workspace {
             Command::EditMarkdownSource
             | Command::PreviewMarkdown
             | Command::SplitMarkdown
+            | Command::PreviewHtml
+            | Command::EditHtmlSource
+            | Command::SplitHtml
             | Command::EditJsonSource
             | Command::ShowJsonTree => self.switch_preview(cmd, w, cx),
             Command::ToggleMarkdownOutline => self.toggle_markdown_outline(cx),
@@ -1898,6 +1924,54 @@ impl Workspace {
                     });
                 })
                 .detach();
+            }
+            Command::ToggleHtmlOutline => self.toggle_html_outline(cx),
+            Command::HtmlEntityEncode | Command::HtmlEntityDecode => {
+                if !self
+                    .path(self.state.current())
+                    .is_some_and(|p| omni_core::viewer::is_html_path(p))
+                {
+                    return;
+                }
+                if cmd == Command::HtmlEntityEncode {
+                    self.apply_transform(
+                        "HTML entities encoded",
+                        |text, range| Ok(omni_core::transforms::html_entity_encode(text, range)),
+                        w,
+                        cx,
+                    );
+                } else {
+                    self.apply_transform(
+                        "HTML entities decoded",
+                        omni_core::transforms::html_entity_decode,
+                        w,
+                        cx,
+                    );
+                }
+            }
+            // Best effort by contract: it never fails and reports nothing.
+            Command::FormatHtml => {
+                let Some(Resource::Editor(doc)) = self
+                    .state
+                    .tab(self.state.current())
+                    .map(|t| t.resource.clone())
+                else {
+                    return;
+                };
+                if !self
+                    .path(self.state.current())
+                    .is_some_and(|p| omni_core::viewer::is_html_path(p))
+                {
+                    return;
+                }
+                let Some(text) = self.editor_text(doc) else {
+                    return;
+                };
+                let formatted = omni_core::html::format(&text);
+                if formatted != text {
+                    self.rewrite_editor_buffer(doc, formatted, w, cx);
+                }
+                cx.notify();
             }
             Command::FormatJson | Command::MinifyJson | Command::ValidateJson => {
                 let tab = self.state.current();

@@ -534,6 +534,9 @@ impl TabView {
             }
             MediaState::Doc { zoom, position } => Self::doc(path, zoom, position, tab, w, cx),
             MediaState::Markdown {} => Self::markdown(path, tab, w, cx),
+            // HTML documents materialize as editors in `ensure_visible`; this
+            // only covers a restored record whose path no longer reads as HTML.
+            MediaState::Html {} => Self::paged(path, tab, w, cx),
             MediaState::Json {} => Self::json_tree(path, tab, w, cx),
             MediaState::Video {} => Self::video(path, tab, w, cx),
             MediaState::Epub {} => Self::epub(path, tab, w, cx),
@@ -776,6 +779,10 @@ impl TabView {
             ToolbarAction::MarkdownToggleOutline => Command::ToggleMarkdownOutline,
             ToolbarAction::MarkdownToggleFollow => Command::ToggleMarkdownFollow,
             ToolbarAction::JsonSource => Command::EditJsonSource,
+            ToolbarAction::HtmlPreview => Command::PreviewHtml,
+            ToolbarAction::HtmlEdit => Command::EditHtmlSource,
+            ToolbarAction::HtmlSplit => Command::SplitHtml,
+            ToolbarAction::HtmlToggleOutline => Command::ToggleHtmlOutline,
             ToolbarAction::WordToggleEdit => {
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))
             }

@@ -18,6 +18,10 @@ pub enum TransformError {
     /// The timestamp text was neither a digit run of the right length nor
     /// a parseable ISO-8601 date-time.
     Timestamp,
+    /// HTML decode met a well-formed reference no character has.
+    UnknownEntity(String),
+    /// HTML decode met `&name` or `&#…` with no closing `;`.
+    TruncatedEntity(String),
 }
 
 impl core::fmt::Display for TransformError {
@@ -26,6 +30,8 @@ impl core::fmt::Display for TransformError {
             Self::Base64Decode => write!(f, "not valid Base64"),
             Self::UrlDecode => write!(f, "not valid percent-encoding"),
             Self::Timestamp => write!(f, "not a recognizable timestamp"),
+            Self::UnknownEntity(entity) => write!(f, "unknown entity {entity}"),
+            Self::TruncatedEntity(entity) => write!(f, "truncated entity {entity}"),
         }
     }
 }
@@ -405,6 +411,65 @@ pub fn url_decode(text: &str, range: Option<(usize, usize)>) -> Result<String, T
     })
 }
 
+/// Encode HTML Entities: exactly `&`, `<`, `>`, `"` and `'`.
+pub fn html_entity_encode(text: &str, range: Option<(usize, usize)>) -> String {
+    map_span(text, range, |input| {
+        let mut out = String::with_capacity(input.len());
+        for c in input.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&#39;"),
+                c => out.push(c),
+            }
+        }
+        out
+    })
+}
+
+/// Decode HTML Entities: named and numeric references. A `&` not followed by
+/// a letter, digit or `#` is ordinary text; anything else must be a complete,
+/// known reference.
+pub fn html_entity_decode(
+    text: &str,
+    range: Option<(usize, usize)>,
+) -> Result<String, TransformError> {
+    apply_to_span(text, range, |input| {
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(at) = rest.find('&') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at + 1..];
+            if !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '#') {
+                out.push('&');
+                continue;
+            }
+            match crate::html::decode_reference(rest) {
+                Some((value, used)) => {
+                    out.push_str(&value);
+                    rest = &rest[used..];
+                }
+                None => {
+                    let body: String = rest
+                        .chars()
+                        .take(32)
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '#')
+                        .collect();
+                    return Err(if rest[body.len()..].starts_with(';') {
+                        TransformError::UnknownEntity(format!("&{body};"))
+                    } else {
+                        TransformError::TruncatedEntity(format!("&{body}"))
+                    });
+                }
+            }
+        }
+        out.push_str(rest);
+        Ok(out)
+    })
+}
+
 /// Convert Timestamp: a 10-digit input is epoch seconds and a 13-digit
 /// input is epoch milliseconds (nonzero sub-second digits kept), both
 /// rendering as ISO-8601 UTC with a `Z` suffix; otherwise ISO-8601
@@ -626,5 +691,37 @@ mod tests {
         let text = "b\na\n";
         assert_eq!(sort_lines(text, Some((0, 0))), "a\nb\n");
         assert_eq!(deduplicate_lines(text, None), "b\na\n");
+    }
+
+    #[test]
+    fn html_entities_encode_the_five_reserved_characters() {
+        assert_eq!(
+            html_entity_encode("a<b>&\"'é", None),
+            "a&lt;b&gt;&amp;&quot;&#39;é"
+        );
+        assert_eq!(html_entity_encode("<<", Some((1, 2))), "<&lt;");
+    }
+
+    #[test]
+    fn html_entity_decode_is_strict_and_selection_exact() {
+        assert_eq!(
+            html_entity_decode("&lt;a&gt; &amp;amp; &#65;&#x1F600; &nbsp;& &; x&", None),
+            Ok("<a> &amp; A😀 \u{a0}& &; x&".to_owned())
+        );
+        assert_eq!(
+            html_entity_decode("&lt;&lt;", Some((4, 8))),
+            Ok("&lt;<".to_owned())
+        );
+        for (input, error) in [
+            ("ok &nope;", TransformError::UnknownEntity("&nope;".into())),
+            ("&#0;", TransformError::UnknownEntity("&#0;".into())),
+            ("&#xD800;", TransformError::UnknownEntity("&#xD800;".into())),
+            ("&#x;", TransformError::UnknownEntity("&#x;".into())),
+            ("&amp", TransformError::TruncatedEntity("&amp".into())),
+            ("a?x=1&y=2", TransformError::TruncatedEntity("&y".into())),
+            ("&#12", TransformError::TruncatedEntity("&#12".into())),
+        ] {
+            assert_eq!(html_entity_decode(input, None), Err(error), "{input}");
+        }
     }
 }

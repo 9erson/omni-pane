@@ -26,6 +26,7 @@ pub mod explorer_state;
 pub mod export;
 pub mod external_open;
 pub mod favorites;
+pub mod html;
 pub mod image_decoder;
 pub mod image_metadata;
 pub mod image_reps;
@@ -2661,6 +2662,7 @@ mod pin_promote_tests {
             ViewerKind::Audio,
             ViewerKind::Doc,
             ViewerKind::Markdown,
+            ViewerKind::Html,
             ViewerKind::Json,
             ViewerKind::Epub,
         ] {

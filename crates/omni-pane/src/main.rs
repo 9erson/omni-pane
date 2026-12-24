@@ -82,6 +82,7 @@ mod finder_reveal;
 mod gestures;
 #[cfg(test)]
 mod hidden_files_test;
+mod html_preview;
 mod icons;
 #[cfg(test)]
 mod image_representations_test;
