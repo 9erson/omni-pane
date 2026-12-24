@@ -2625,6 +2625,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::CapturePage,
         CommandScope::Capturable,
     ),
+    spec(
+        "Capture Website URL…",
+        Command::CaptureWebsite,
+        CommandScope::Always,
+    ),
     spec("Print…", Command::Print, CommandScope::Printable),
     // Utilities — New from Clipboard (#460). One row for the pasteboard
     // import, shared by palette and File menu; `ClipboardMedia` hides it
@@ -2804,6 +2809,8 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
 /// Global commands with no default binding that Settings can still bind.
 pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::DuplicateTab,
+    // #642
+    Command::CaptureWebsite,
     // #460: the ticket names ⌘N, but New Window owns that global key
     // already, so New from Clipboard ships unbound and rebindable.
     Command::NewFromClipboard,

@@ -251,6 +251,7 @@ impl ConvertSheet {
                 Ok(()) => Vec::new(),
                 Err(errs) => errs,
             };
+        self.check_website();
         for (&(key, _slot), message) in &self.parse_errors {
             if let Some(existing) = self.errors.iter_mut().find(|err| err.key == key) {
                 existing.message = message.clone();
@@ -272,6 +273,12 @@ impl ConvertSheet {
         let Some(opt) = self.targets.iter().find(|o| o.target == target).cloned() else {
             return;
         };
+        // A typed address and window survive switching between PDF and images.
+        let typed = if self.is_website() {
+            self.values.clone()
+        } else {
+            OptionValues::new()
+        };
         self.selected_target = Some(target);
         self.schema = opt.schema;
         if let Some(batch) = &mut self.batch {
@@ -284,7 +291,7 @@ impl ConvertSheet {
             self.schema = batch.plan.schema.clone();
         }
         self.values = self.schema.defaults(&self.source.info);
-        for (key, value) in &self.source.prefill {
+        for (key, value) in self.source.prefill.iter().chain(&typed) {
             if let Some(slot) = self.values.get_mut(key) {
                 *slot = value.clone();
             }
@@ -1322,6 +1329,10 @@ impl Workspace {
             self.submit_convert_job(job, window, cx);
             return;
         }
+        if opt.provider == RouteProvider::Website {
+            self.run_website_capture(opt.target, &values, base_path, window, cx);
+            return;
+        }
         if opt.provider == RouteProvider::Capture {
             let page = sheet.source.page.clone();
             let (job, served) = crate::web_capture::job(
@@ -1483,12 +1494,20 @@ impl Workspace {
                     },
                 )
             }
-            RouteProvider::WebPdf | RouteProvider::Capture | RouteProvider::PlannedOnly => return,
+            RouteProvider::WebPdf
+            | RouteProvider::Capture
+            | RouteProvider::Website
+            | RouteProvider::PlannedOnly => return,
         };
         self.submit_convert_job(job, window, cx);
     }
 
-    fn submit_convert_job(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_convert_job(
+        &mut self,
+        job: Job,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dismiss_overlay();
         self.ensure_visible(window, cx);
         JobManager::global(cx).update(cx, |jobs, cx| {

@@ -660,7 +660,9 @@ pub(crate) fn produce(
             }
         }
         RouteProvider::WebPdf => return Err("Export to PDF one file at a time".into()),
-        RouteProvider::Capture => return Err("Capture one page at a time".into()),
+        RouteProvider::Capture | RouteProvider::Website => {
+            return Err("Capture one page at a time".into());
+        }
         RouteProvider::PlannedOnly => {
             Err(format!("{} output is not available yet", target.label()))
         }

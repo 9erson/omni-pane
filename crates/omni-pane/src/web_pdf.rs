@@ -34,11 +34,12 @@ use objc2_foundation::{
     NSString, NSURL, NSURLRequest,
 };
 use objc2_web_kit::{
-    WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
-    WKPDFConfiguration, WKURLSchemeHandler, WKURLSchemeTask, WKWebView, WKWebViewConfiguration,
-    WKWebsiteDataStore,
+    WKContentWorld, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
+    WKNavigationDelegate, WKPDFConfiguration, WKURLSchemeHandler, WKURLSchemeTask, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore,
 };
 
+use omni_core::capture::website::WebsitePage;
 use omni_core::convert::{FormatId, SourceInfo};
 use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
 use omni_core::web_pdf::{
@@ -46,6 +47,8 @@ use omni_core::web_pdf::{
 };
 
 use crate::convert_sheet::ConvertSource;
+
+pub(crate) mod remote;
 
 /// Which tab an Export as PDF row belongs to. Each row has its own scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
@@ -72,10 +75,29 @@ pub(crate) enum Input {
     Document(Box<dyn Fn() -> Result<Document, String> + Send + Sync>),
     /// The page as a browser tab shows it now.
     Live,
+    /// An address loaded in its own isolated view (#642).
+    Website(WebsitePage),
+}
+
+/// An [`Input`] with its document built, as the main thread receives it.
+pub(crate) enum Page {
+    Document(Document),
+    Live,
+    Website(WebsitePage),
+}
+
+impl Input {
+    pub(crate) fn page(&self) -> Result<Page, String> {
+        Ok(match self {
+            Self::Document(build) => Page::Document(build()?),
+            Self::Live => Page::Live,
+            Self::Website(page) => Page::Website(page.clone()),
+        })
+    }
 }
 
 struct Request {
-    document: Option<Document>,
+    page: Page,
     cancelled: Arc<AtomicBool>,
     reply: mpsc::SyncSender<Result<Vec<u8>, String>>,
 }
@@ -86,6 +108,8 @@ const ASSET_LIMIT: u64 = 50 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// The least height, so a short page is not padded to a window's height.
 const VIEW_HEIGHT: f64 = 100.0;
+/// The tallest page drawn as one sheet, in CSS pixels.
+const MAX_CONTENT_HEIGHT: f64 = 200_000.0;
 
 /// The sheet's source for a browser tab: the file lands in Downloads under the
 /// page's title.
@@ -207,15 +231,12 @@ fn render_job(
         move |ctx, _| {
             ctx.check()?;
             ctx.step("Rendering");
-            let document = match &input {
-                Input::Document(build) => Some(build()?),
-                Input::Live => None,
-            };
+            let page = input.page()?;
             let cancelled = Arc::new(AtomicBool::new(false));
             let (reply, answer) = mpsc::sync_channel(1);
             requests
                 .send_blocking(Request {
-                    document,
+                    page,
                     cancelled: cancelled.clone(),
                     reply,
                 })
@@ -273,11 +294,7 @@ async fn answer<F: Future>(
 ) {
     let started = MainThreadMarker::new()
         .ok_or_else(|| "WebKit needs the main thread".to_owned())
-        .and_then(|mtm| match (request.document, live) {
-            (Some(document), _) => Render::document(document, setup, mtm),
-            (None, Some(web)) => Render::live(web.clone(), setup),
-            (None, None) => Err("The page is no longer open".into()),
-        });
+        .and_then(|mtm| Render::open(request.page, setup, live, mtm));
     let result = match started {
         Err(reason) => Err(reason),
         Ok(mut render) => loop {
@@ -314,7 +331,7 @@ fn serve(
 ) -> std::future::Ready<()> {
     std::thread::spawn(move || {
         while let Ok(request) = incoming.recv_blocking() {
-            if let Some(document) = request.document {
+            if let Page::Document(document) = request.page {
                 seen::DOCUMENTS.lock().unwrap().push((
                     document.root.unwrap_or_default(),
                     String::from_utf8_lossy(&document.html).into_owned(),
@@ -355,7 +372,8 @@ pub(crate) struct Render {
 
 struct Offscreen {
     window: Retained<NSWindow>,
-    loader: Retained<Loader>,
+    /// The load's outcome once there is one; owns the view's delegate.
+    loaded: Box<dyn Fn() -> Option<Result<(), String>>>,
 }
 
 impl Drop for Render {
@@ -371,6 +389,20 @@ impl Drop for Render {
 }
 
 impl Render {
+    pub(crate) fn open(
+        page: Page,
+        setup: PageSetup,
+        live: Option<&Retained<WKWebView>>,
+        mtm: MainThreadMarker,
+    ) -> Result<Self, String> {
+        match (page, live) {
+            (Page::Document(document), _) => Self::document(document, setup, mtm),
+            (Page::Website(page), _) => Self::website(&page, setup, mtm),
+            (Page::Live, Some(web)) => Self::live(web.clone(), setup),
+            (Page::Live, None) => Err("The page is no longer open".into()),
+        }
+    }
+
     pub(crate) fn document(
         document: Document,
         setup: PageSetup,
@@ -424,7 +456,10 @@ impl Render {
             web,
             setup,
             step: Step::Loading,
-            offscreen: Some(Offscreen { window, loader }),
+            offscreen: Some(Offscreen {
+                window,
+                loaded: Box::new(move || loader.ivars().loaded.borrow().clone()),
+            }),
             started: Instant::now(),
         })
     }
@@ -447,7 +482,7 @@ impl Render {
     /// Whether the page is ready to draw: a live one already is.
     pub(crate) fn loaded(&self) -> Option<Result<(), String>> {
         match &self.offscreen {
-            Some(offscreen) => offscreen.loader.ivars().loaded.borrow().clone(),
+            Some(offscreen) => (offscreen.loaded)(),
             None => Some(Ok(())),
         }
     }
@@ -521,17 +556,29 @@ impl Render {
             });
         });
         let script = "JSON.stringify([\
-document.readyState === 'complete' && Array.from(document.images).every(i => i.complete),\
+document.readyState === 'complete' && \
+Array.from(document.images).every(i => i.complete || i.loading === 'lazy'),\
 Math.max(document.documentElement.scrollWidth, window.innerWidth),\
 Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)])";
+        // The app's own world: page scripts cannot answer for it.
         unsafe {
             self.web
-                .evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&done));
+                .evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                    &NSString::from_str(script),
+                    None,
+                    &WKContentWorld::defaultClientWorld(self.web.mtm()),
+                    Some(&done),
+                );
         }
         slot
     }
 
     fn capture(&self, width: f64, height: f64) -> Step {
+        // An endless page would exhaust memory drawing one sheet.
+        if height > MAX_CONTENT_HEIGHT {
+            let refused = Err("The page is too tall for one long page".into());
+            return Step::Capturing(Rc::new(RefCell::new(Some(refused))));
+        }
         let slot: Slot<Result<Vec<u8>, String>> = Default::default();
         let answer = slot.clone();
         let done = RcBlock::new(move |data: *mut NSData, error: *mut NSError| {

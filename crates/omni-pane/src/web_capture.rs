@@ -29,14 +29,16 @@ use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
 use omni_core::web_pdf::PageSetup;
 
 use crate::Workspace;
-use crate::web_pdf::{Document, Input, Render};
+use crate::web_pdf::{Document, Input, Page, Render};
+
+mod sheet;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The page's size, its window in CSS pixels, and where it is scrolled.
 const MEASURE: &str = "(() => { const d = document.documentElement, b = document.body;
 return JSON.stringify([
-document.readyState === 'complete' && Array.from(document.images).every(i => i.complete),
+document.readyState === 'complete' && Array.from(document.images).every(i => i.complete || i.loading === 'lazy'),
 Math.max(d.scrollWidth, b ? b.scrollWidth : 0),
 Math.max(d.scrollHeight, b ? b.scrollHeight : 0),
 window.innerWidth, window.innerHeight, window.scrollX, window.scrollY]); })()";
@@ -142,6 +144,24 @@ impl Capture {
         let render = Render::document(document, page, mtm)?;
         render.resize(width.into(), height.into());
         Ok(Self::new(render, setup))
+    }
+
+    /// Load whatever a job asks for and shoot it.
+    pub(crate) fn open(
+        page: Page,
+        setup: CaptureSetup,
+        live: Option<&Retained<WKWebView>>,
+        mtm: MainThreadMarker,
+    ) -> Result<Self, String> {
+        match (page, live) {
+            (Page::Document(document), _) => Self::document(document, setup, mtm),
+            (Page::Website(page), _) => {
+                let render = Render::website(&page, PageSetup::default(), mtm)?;
+                Ok(Self::new(render, setup))
+            }
+            (Page::Live, Some(web)) => Self::live(web.clone(), setup),
+            (Page::Live, None) => Err("The page is no longer open".into()),
+        }
     }
 
     /// Shoot a page that is already on screen, without loading it again.
@@ -324,7 +344,7 @@ impl Workspace {
 type Shots = Result<(Plan, Vec<Tile>), String>;
 
 struct Request {
-    document: Option<Document>,
+    page: Page,
     cancelled: Arc<AtomicBool>,
     reply: mpsc::SyncSender<Shots>,
 }
@@ -360,15 +380,12 @@ fn capture_job(
         move |ctx, _| {
             ctx.check()?;
             ctx.step("Capturing");
-            let document = match &input {
-                Input::Document(build) => Some(build()?),
-                Input::Live => None,
-            };
+            let page = input.page()?;
             let cancelled = Arc::new(AtomicBool::new(false));
             let (reply, answer) = mpsc::sync_channel(1);
             requests
                 .send_blocking(Request {
-                    document,
+                    page,
                     cancelled: cancelled.clone(),
                     reply,
                 })
@@ -413,11 +430,7 @@ async fn serve(
     while let Ok(request) = incoming.recv().await {
         let started = MainThreadMarker::new()
             .ok_or_else(|| "WebKit needs the main thread".to_owned())
-            .and_then(|mtm| match (request.document, &live) {
-                (Some(document), _) => Capture::document(document, setup, mtm),
-                (None, Some(web)) => Capture::live(web.clone(), setup),
-                (None, None) => Err("The page is no longer open".into()),
-            });
+            .and_then(|mtm| Capture::open(request.page, setup, live.as_ref(), mtm));
         let result = match started {
             Err(reason) => Err(reason),
             Ok(mut capture) => loop {
@@ -446,7 +459,7 @@ fn serve(
 ) -> std::future::Ready<()> {
     std::thread::spawn(move || {
         while let Ok(request) = incoming.recv_blocking() {
-            if let Some(document) = request.document {
+            if let Page::Document(document) = request.page {
                 crate::web_pdf::seen::DOCUMENTS.lock().unwrap().push((
                     document.root.unwrap_or_default(),
                     String::from_utf8_lossy(&document.html).into_owned(),

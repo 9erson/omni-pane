@@ -155,6 +155,7 @@ pub(super) enum Command {
     ExportWebPdf(crate::web_pdf::Surface),
     /// Screenshot a browser page or an HTML or Markdown preview (#633).
     CapturePage,
+    CaptureWebsite,
     /// Open the schema-driven Convert sheet for the active tab (#622).
     Convert,
     /// Open the schema-driven Optimize / Compress sheet for the active tab (#622).
@@ -1616,6 +1617,7 @@ impl Workspace {
             }
             Command::ExportWebPdf(_) => self.open_web_pdf_sheet(w, cx),
             Command::CapturePage => self.open_capture_sheet(w, cx),
+            Command::CaptureWebsite => self.open_website_capture_sheet(w, cx),
             Command::Convert => {
                 self.open_convert_sheet(omni_core::convert::OperationKind::Convert, w, cx);
             }

@@ -648,3 +648,65 @@ fn capture_shoots_the_live_draft_beside_the_source(cx: &mut TestAppContext) {
     assert_eq!(read("shot.md"), "saved text");
     assert_eq!(read("shot.png"), "keep me");
 }
+
+/// #642: the palette command takes an address in the sheet, refuses other
+/// schemes, keeps it across targets and offers nothing that would store it.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn capture_website_takes_an_address_and_publishes_beside_nothing(cx: &mut TestAppContext) {
+    use omni_core::convert::{FormatId, OptionValue};
+    cx.executor().allow_parking();
+    let (window, workspace, dir) = setup(cx);
+    std::fs::write(dir.join("example.test.png"), "keep me").unwrap();
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(Command::CaptureWebsite, window, cx);
+                let Some(crate::commands::Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("no options sheet");
+                };
+                assert!(sheet.field_inputs.contains_key("url"));
+                assert!(!sheet.can_run(), "an empty address ran");
+            })
+        })
+        .unwrap();
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let Some(crate::commands::Overlay::Convert(sheet)) = ws.overlay_mut() else {
+                    panic!("no options sheet");
+                };
+                // Keep the test's file out of the real Downloads folder.
+                sheet.source.base_path = dir.join("Website.html");
+                ws.convert_set_value("url", OptionValue::Text("javascript:alert(1)".into()), cx);
+                let Some(crate::commands::Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("no options sheet");
+                };
+                assert!(sheet.error_for("url").is_some());
+                assert!(!sheet.can_run());
+                let address = "https://example.test/a?token=1";
+                ws.convert_set_value("url", OptionValue::Text(address.into()), cx);
+                ws.convert_select_target(FormatId::Png, window, cx);
+                let Some(crate::commands::Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("no options sheet");
+                };
+                assert!(sheet.can_run(), "{:?}", sheet.errors);
+                assert_eq!(sheet.preview_name(), Some("example.test-1.png"));
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    assert!(visual.debug_bounds("convert-target-png").is_some());
+    assert!(visual.debug_bounds("convert-presets").is_none());
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.convert_sheet_run(window, cx))
+        })
+        .unwrap();
+    wait_for(cx, "the capture", |_| {
+        dir.join("example.test-1.png").exists()
+    });
+    let kept = std::fs::read_to_string(dir.join("example.test.png")).unwrap();
+    assert_eq!(kept, "keep me");
+}

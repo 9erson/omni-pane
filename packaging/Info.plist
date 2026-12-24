@@ -27,5 +27,10 @@
     </array>
 	<key>NSContactsUsageDescription</key>
 	<string>Omni Pane suggests your own name, email, phone and address while you fill PDF forms. Nothing leaves this Mac.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoadsInWebContent</key>
+    <true/>
+  </dict>
 </dict>
 </plist>

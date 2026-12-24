@@ -245,6 +245,10 @@ impl Workspace {
 }
 
 pub(super) fn render_row(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyElement {
+    // A preset would write the typed address to disk.
+    if sheet.is_website() {
+        return div().into_any_element();
+    }
     let chips: Vec<(String, String)> = sheet
         .applicable_presets(cx)
         .into_iter()

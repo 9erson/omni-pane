@@ -125,6 +125,64 @@ pub(crate) fn live_page(mtm: MainThreadMarker) {
     assert_eq!(scroll_of(&web), "300");
 }
 
+/// The website job loads its address, writes beside an existing file, and a
+/// cancellation during the settle delay tears the view down with nothing
+/// written.
+pub(crate) fn website_job(mtm: MainThreadMarker) {
+    use omni_core::capture::website::WebsitePage;
+    use omni_core::jobs::{JobQueue, JobState, SchedulerPolicy};
+    let server = crate::web_pdf::remote::tests::Server::start();
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = dir.path().canonicalize().unwrap().join("site.png");
+    std::fs::write(&wanted, "keep me").unwrap();
+    let mut queue = JobQueue::new(SchedulerPolicy::for_cores(2));
+    let setup = setup(Area::Viewport, 1);
+    for cancel in [true, false] {
+        let input = Input::Website(WebsitePage {
+            url: server.url.clone(),
+            viewport: (400, 300),
+            wait_ms: if cancel { 15_000 } else { 0 },
+        });
+        let (job, requests) = capture_job(
+            "Capture".into(),
+            wanted.clone(),
+            wanted.clone(),
+            setup,
+            input,
+        );
+        let id = queue.enqueue(job, 0);
+        let run = queue.start_ready(0).remove(0);
+        let worker = std::thread::spawn(move || run.run());
+        let request = requests.recv_blocking().unwrap();
+        let mut capture = Capture::open(request.page, setup, None, mtm).unwrap();
+        if cancel {
+            for _ in 0..25 {
+                assert!(capture.poll().is_none());
+                turn();
+            }
+            assert!(queue.cancel(id, 0));
+            drop(capture);
+        } else {
+            let shots = loop {
+                if let Some(result) = capture.poll() {
+                    break result;
+                }
+                turn();
+            };
+            request.reply.send(shots).unwrap();
+        }
+        queue.finish(id, worker.join().unwrap(), 0);
+        let expected = if cancel {
+            JobState::Cancelled
+        } else {
+            JobState::Succeeded
+        };
+        assert_eq!(queue.get(id).unwrap().state(), expected);
+        assert_eq!(wanted.with_file_name("site-1.png").exists(), !cancel);
+    }
+    assert_eq!(std::fs::read_to_string(&wanted).unwrap(), "keep me");
+}
+
 /// The job writes beside an existing file, never over it, and a cancelled one
 /// writes nothing.
 pub(crate) fn job_publishes(mtm: MainThreadMarker) {
@@ -157,7 +215,7 @@ pub(crate) fn job_publishes(mtm: MainThreadMarker) {
         if cancel {
             assert!(queue.cancel(id, 0));
         } else {
-            let mut capture = Capture::document(request.document.unwrap(), setup, mtm).unwrap();
+            let mut capture = Capture::open(request.page, setup, None, mtm).unwrap();
             let shots = loop {
                 if let Some(result) = capture.poll() {
                     break result;
@@ -193,4 +251,9 @@ fn web_capture_keeps_a_live_pages_state() {
 #[test]
 fn web_capture_publishes_without_clobbering() {
     on_main_thread("web_capture_job");
+}
+
+#[test]
+fn web_capture_publishes_a_website() {
+    on_main_thread("website_job");
 }

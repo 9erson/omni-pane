@@ -461,6 +461,9 @@ fn add_button(
 }
 
 pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyElement {
+    if sheet.is_website() {
+        return div().into_any_element();
+    }
     let Some(chain) = &sheet.chain else {
         return div()
             .flex()

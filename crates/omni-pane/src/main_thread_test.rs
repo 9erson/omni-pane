@@ -22,6 +22,16 @@ const BODIES: &[(&str, Body)] = &[
     ("web_pdf_long_page", crate::web_pdf::tests::long_page),
     ("web_pdf_live_page", crate::web_pdf::tests::live_page),
     ("web_pdf_job", crate::web_pdf::tests::job_publishes),
+    ("website_job", crate::web_capture::tests::website_job),
+    (
+        "website_screenshots",
+        crate::web_pdf::remote::tests::screenshots,
+    ),
+    ("website_pdfs", crate::web_pdf::remote::tests::pdfs),
+    (
+        "website_unreachable",
+        crate::web_pdf::remote::tests::unreachable,
+    ),
     (
         "web_capture_document",
         crate::web_capture::tests::document_shots,

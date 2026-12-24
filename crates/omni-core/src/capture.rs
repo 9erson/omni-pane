@@ -2,6 +2,8 @@
 //! plan and its 50-megapixel cap, and the composition and encoding of the
 //! tiles. `omni-pane::web_capture` drives WebKit.
 
+pub mod website;
+
 use image::{RgbaImage, imageops};
 
 use crate::convert::{

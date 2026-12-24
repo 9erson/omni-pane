@@ -769,6 +769,9 @@ pub enum RouteProvider {
     /// WebKit page screenshot (#633). Built by [`crate::capture::targets`];
     /// no registry route uses it.
     Capture,
+    /// Capture Website URL… (#642), built by
+    /// [`crate::capture::website::targets`]; no registry route uses it.
+    Website,
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
     PlannedOnly,
 }
@@ -776,7 +779,10 @@ pub enum RouteProvider {
 impl RouteProvider {
     /// Whether a plain background job can run it, as batches and presets do.
     pub fn is_batchable(self) -> bool {
-        !matches!(self, Self::PlannedOnly | Self::WebPdf | Self::Capture)
+        !matches!(
+            self,
+            Self::PlannedOnly | Self::WebPdf | Self::Capture | Self::Website
+        )
     }
 }
 
