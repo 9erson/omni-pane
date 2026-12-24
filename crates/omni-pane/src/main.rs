@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod archive_dispatch_test;
 mod audio;
 #[cfg(test)]
 mod audio_dispatch_test;

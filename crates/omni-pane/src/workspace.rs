@@ -522,8 +522,9 @@ impl Workspace {
     }
 
     /// Every Files surface in this window (#272): the sidebar tree plus each
-    /// open directory tab.
-    fn favorites_surfaces(&self) -> Vec<Entity<Files>> {
+    /// open directory tab. Also the refresh fan-out after external writes,
+    /// such as whole-archive extraction (#413).
+    pub(crate) fn favorites_surfaces(&self) -> Vec<Entity<Files>> {
         let mut surfaces = vec![self.explorer.clone()];
         surfaces.extend(
             self.views

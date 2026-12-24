@@ -79,6 +79,7 @@ pub(crate) const KEY_CTX_FILES_NON_INPUT: &str = "Files && !Input";
 /// Where a registered command is applicable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CommandScope {
+    ArchiveListing,
     Always,
     Directory,
     Terminal,
@@ -124,6 +125,7 @@ pub(crate) enum CommandScope {
 /// What the Files surfaces offer the applicability gate.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FilesGate {
+    pub(crate) archive_listing: bool,
     pub(crate) selection: bool,
     pub(crate) surface: bool,
 }
@@ -134,6 +136,7 @@ impl From<bool> for FilesGate {
         Self {
             selection,
             surface: selection,
+            archive_listing: false,
         }
     }
 }
@@ -369,6 +372,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         "Focus Explorer",
         Command::FocusExplorer,
         CommandScope::Always,
+    ),
+    spec(
+        "Extract Archive…",
+        Command::ExtractArchive,
+        CommandScope::ArchiveListing,
+    ),
+    spec(
+        "Extract Here",
+        Command::ExtractHere,
+        CommandScope::ArchiveListing,
     ),
     spec("New File…", Command::NewFile, CommandScope::FilesSurface),
     spec(
@@ -2358,6 +2371,7 @@ pub(crate) fn scope_applies(
     );
     let viewer = tab.and_then(Tab::viewer);
     match scope {
+        CommandScope::ArchiveListing => files.archive_listing,
         CommandScope::Always => true,
         CommandScope::Directory => matches!(tab.map(|t| &t.resource), Some(Resource::Directory(_))),
         CommandScope::Terminal => matches!(tab.map(|t| &t.resource), Some(Resource::Terminal(_))),
@@ -3600,6 +3614,7 @@ mod palette_parity_tests {
     #[test]
     fn creation_and_paste_gate_on_a_files_surface() {
         let surface = FilesGate {
+            archive_listing: false,
             selection: false,
             surface: true,
         };

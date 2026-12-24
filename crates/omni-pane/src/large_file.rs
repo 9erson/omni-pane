@@ -1,9 +1,16 @@
+mod archive;
+
 use crate::file_watch::{FileWatch, Stamp};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use crate::{
+    command_registry::{CommandScope, PALETTE_COMMANDS},
+    viewer_shell::{ViewerMenuBuilder, fill_popup_menu},
+};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Render, Window,
     div, prelude::*, px,
 };
+use gpui_component::menu::ContextMenuExt;
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::Button,
@@ -32,12 +39,16 @@ pub struct LargeFile {
     error: Option<String>,
     notice: Option<String>,
     cancel: Arc<AtomicBool>,
+    extraction: Option<archive::Progress>,
     pub(crate) workspace_run: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
 }
 
 impl Drop for LargeFile {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(progress) = &self.extraction {
+            progress.cancelled.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -66,6 +77,7 @@ impl LargeFile {
             error: None,
             notice: None,
             cancel: Arc::default(),
+            extraction: None,
             workspace_run: Some(on_command),
         };
         result.load(Request::default(), window, cx);
@@ -434,6 +446,40 @@ impl Render for LargeFile {
         }
         let has_text = !self.input.read(cx).value().is_empty();
         let mut nav = bar("page-controls");
+        let listing = self.archive_listing();
+        let archive_rows = || {
+            PALETTE_COMMANDS
+                .iter()
+                .filter(|row| row.scope == CommandScope::ArchiveListing)
+        };
+        if let Some(progress) = &self.extraction {
+            let stopping = progress.cancelled.load(Ordering::Relaxed);
+            let status = if stopping {
+                "Cancelling…"
+            } else {
+                "Extracting…"
+            };
+            nav = nav
+                .child(format!("{status} · {} processed", progress.completed))
+                .child(
+                    button("Cancel Extraction", cx, |this, _, cx| {
+                        if let Some(progress) = &this.extraction {
+                            progress.cancelled.store(true, Ordering::Relaxed);
+                            cx.notify();
+                        }
+                    })
+                    .disabled(stopping),
+                );
+        } else if listing {
+            for row in archive_rows() {
+                let cmd = row.command;
+                nav = nav.child(button(row.label, cx, move |this, w, cx| {
+                    if let Some(run) = this.workspace_run.clone() {
+                        w.defer(cx, move |w, cx| run(cmd, w, cx));
+                    }
+                }));
+            }
+        }
         if let Some(view) = view {
             if matches!(view.mode, Mode::Sqlite(Some(_)) | Mode::Archive(Some(_))) {
                 nav = nav.child(button("Contents", cx, |this, w, cx| {
@@ -708,7 +754,18 @@ impl Render for LargeFile {
                 if view.choices.is_empty() {
                     list = list.child(div().p_2().child("No matching entries"));
                 }
-                body = body.child(list);
+                if listing {
+                    let rows = ViewerMenuBuilder::registry(|cmd| {
+                        archive_rows().any(|row| row.command == *cmd)
+                    })
+                    .build();
+                    let run = self.workspace_run.clone();
+                    body = body.child(
+                        list.context_menu(move |menu, w, _| fill_popup_menu(menu, &rows, &run, w)),
+                    );
+                } else {
+                    body = body.child(list);
+                }
             }
             if !matches!(view.mode, Mode::Archive(None)) || has_text {
                 body = body.child(

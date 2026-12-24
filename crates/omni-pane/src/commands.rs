@@ -190,6 +190,8 @@ pub(super) enum Command {
     ReadingView,
     CompareSaved,
     CloseReading,
+    ExtractArchive,
+    ExtractHere,
     Export(omni_core::export::Export),
     FormatJson,
     MinifyJson,
@@ -1075,6 +1077,9 @@ impl Workspace {
             }
             Command::ReadingView | Command::CompareSaved => {
                 self.show_reading(cmd == Command::CompareSaved, w, cx)
+            }
+            Command::ExtractArchive | Command::ExtractHere => {
+                self.extract_archive(cmd == Command::ExtractHere, w, cx);
             }
             Command::CloseReading => {
                 self.readings.remove(&self.state.current());
@@ -2591,6 +2596,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|files| !files.read(cx).selected_paths().is_empty());
         let files_gate = crate::command_registry::FilesGate {
+            archive_listing: self.archive_listing_active(cx).is_some(),
             selection: explorer_selection,
             surface: self.files_surface(w, cx).is_some(),
         };

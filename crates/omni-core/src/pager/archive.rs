@@ -23,10 +23,10 @@ pub(crate) fn is_zip(head: &[u8]) -> bool {
 pub(crate) fn is_tar(head: &[u8]) -> bool {
     head.get(257..262) == Some(b"ustar")
 }
-fn is_sevenz(head: &[u8]) -> bool {
+pub(crate) fn is_sevenz(head: &[u8]) -> bool {
     head.starts_with(b"7z\xBC\xAF\x27\x1C")
 }
-fn is_rar(head: &[u8]) -> bool {
+pub(crate) fn is_rar(head: &[u8]) -> bool {
     head.starts_with(b"Rar!\x1a\x07")
 }
 pub(crate) fn recognized(head: &[u8]) -> bool {
@@ -58,7 +58,7 @@ fn rar5_vint(head: &[u8], mut pos: usize) -> Option<(u64, usize)> {
 /// listing can refuse before the parser ever touches it. Pure header sniff:
 /// RAR4 volume flag lives in the main-header flags (bit 0), RAR5 in the main
 /// archive header's archive flags (bit 0) or the generic split flags.
-fn rar_split(head: &[u8]) -> bool {
+pub(crate) fn rar_split(head: &[u8]) -> bool {
     if head.starts_with(b"Rar!\x1a\x07\x00") {
         head.get(9) == Some(&0x73)
             && head
@@ -247,7 +247,7 @@ fn zip_index(
 // rejects pick-time disabled entries upstream.
 // The 7z crate's Display mirrors its Debug ("PasswordRequired"); name the
 // password case plainly for the error card.
-fn sevenz_error(error: sevenz_rust2::Error) -> anyhow::Error {
+pub(crate) fn sevenz_error(error: sevenz_rust2::Error) -> anyhow::Error {
     match error {
         sevenz_rust2::Error::PasswordRequired => {
             anyhow::anyhow!("7z archive is password protected")

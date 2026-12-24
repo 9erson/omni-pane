@@ -234,6 +234,35 @@ pub(crate) fn image_neighbor(current: &Path, hidden: bool, step: FolderStep) -> 
     folder_neighbor(current, &entries, step, is_image_file)
 }
 
+// Shared across windows. Ordinary operations retain their per-surface busy
+// guards and undo sequencing. Extraction needs exclusive access to all of them.
+#[derive(Default)]
+struct Operations(Arc<std::sync::atomic::AtomicIsize>);
+impl gpui::Global for Operations {}
+
+pub(crate) struct OperationGuard(Arc<std::sync::atomic::AtomicIsize>, isize);
+
+impl OperationGuard {
+    pub(crate) fn acquire(cx: &mut gpui::App, extraction: bool) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let state = &cx.default_global::<Operations>().0;
+        let delta = if extraction { -1 } else { 1 };
+        state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active == 0 || (!extraction && active > 0)).then_some(active + delta)
+            })
+            .ok()?;
+        Some(Self(state.clone(), delta))
+    }
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        self.0
+            .fetch_sub(self.1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Whether `current`'s folder offers another visible image. Cheap enough for
 /// applicability checks: no sort, and it stops at the first hit.
 pub(crate) fn has_image_neighbor(current: &Path, hidden: bool) -> bool {
@@ -1693,11 +1722,11 @@ impl Files {
     /// success (an explicit undo); `None` pushes the inverse as a new
     /// undoable entry instead.
     fn run(&mut self, op: Operation, undo_id: Option<u64>, cx: &mut Context<Self>) {
-        if self.busy {
+        let Some(guard) = OperationGuard::acquire(cx, false).filter(|_| !self.busy) else {
             self.error = Some("Another file operation is in progress".into());
             cx.notify();
             return;
-        }
+        };
         self.busy = true;
         // An accepted undo run registers its paths on the process-wide
         // sequencer first, so every operation task dispatched earlier — on
@@ -1708,6 +1737,7 @@ impl Files {
         }
         let ticket = operations::sequencer_dispatch();
         let work = cx.background_executor().spawn(async move {
+            let _guard = guard;
             let result = {
                 let touched = op.touched_paths();
                 // The outer Result guards sequencer observation ("superseded
@@ -1925,15 +1955,16 @@ impl Files {
         if ops.is_empty() {
             return;
         }
-        if self.busy {
+        let Some(guard) = OperationGuard::acquire(cx, false).filter(|_| !self.busy) else {
             self.error = Some("Another file operation is in progress".into());
             cx.notify();
             return;
-        }
+        };
         self.busy = true;
         let total = ops.len();
         let ticket = operations::sequencer_dispatch();
         let work = cx.background_executor().spawn(async move {
+            let _guard = guard;
             let touched: Vec<PathBuf> = ops.iter().flat_map(|op| op.touched_paths()).collect();
             match operations::sequencer_exclusive(ticket, &touched, || operations::run_batch(ops)) {
                 Ok(outcome) => (outcome, None),

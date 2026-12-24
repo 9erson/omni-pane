@@ -15,6 +15,8 @@ pub const DEFAULT_ENTRIES: usize = crate::pager::archive::ENTRIES;
 pub enum ConflictPolicy {
     /// Consult the shell's conflict sheet per collision (#415).
     Ask,
+    /// Publish a numbered sibling without replacing any existing name.
+    Numbered,
     ReplaceAll,
     SkipAll,
 }
@@ -141,13 +143,37 @@ pub fn summary(run: &Extraction) -> String {
     out
 }
 
+/// Add one actionable diagnostic to the counts, prioritizing read errors
+/// over skips (which often just describe directory entries).
+pub fn completion_message(run: &Extraction) -> String {
+    let mut text = summary(run);
+    let failure = run.outcomes.iter().find_map(|entry| match entry {
+        Outcome::Failed { name, message } => Some(format!("{name}: {message}")),
+        _ => None,
+    });
+    let detail = failure.or_else(|| {
+        run.outcomes.iter().find_map(|entry| match entry {
+            Outcome::Skipped { reason, .. } if *reason != SkipReason::NotRegular => {
+                Some(reason.label().to_owned())
+            }
+            _ => None,
+        })
+    });
+    if let Some(detail) = detail {
+        text.push_str(&format!(" · {detail}"));
+    }
+    text
+}
+
 /// Compose the destination path for one member from the listing's own
 /// archive-path guard (`pager::archive::safe`), joining sanitized
 /// components under the destination. `None` for names that must never
 /// reach the filesystem: traversal (`..`), absolute paths, Windows
 /// separators or drive letters, control characters, oversized names.
 pub fn target_path(destination: &Path, name: &str) -> Option<PathBuf> {
-    if !crate::pager::archive::safe(name) {
+    if !crate::pager::archive::safe(name)
+        || name.trim_end_matches('/').rsplit('/').next() == Some(".")
+    {
         return None;
     }
     let mut path = destination.to_path_buf();
@@ -157,16 +183,6 @@ pub fn target_path(destination: &Path, name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Extract the archive at `archive` into `destination` (#412). Only the
-/// names in `selection` are written (empty selection: every entry), under
-/// `policy` for collisions, with `password` for encrypted members, within
-/// `budget`, stopping when `cancelled` is set. Collisions under
-/// [`ConflictPolicy::Ask`] consult `on_conflict` per name. The source is
-/// opened read-only and never modified; every written path is composed
-/// through [`target_path`], so traversal names write nothing anywhere;
-/// nested archives come out as opaque files. Archive-level refusals (not
-/// an archive, over the listing's packed/entry caps, split volumes)
-/// surface as `Err` before anything is written.
 use crate::pager::archive as listing;
 use anyhow::{Result, ensure};
 use std::{
@@ -200,6 +216,7 @@ struct Runner<'a> {
     /// Names still owed by the archive; `None` selects everything.
     pending: Option<HashSet<&'a str>>,
     out: Extraction,
+    progress: &'a mut dyn FnMut(usize),
     used_entries: usize,
     used_bytes: u64,
 }
@@ -247,6 +264,7 @@ impl<'a> Runner<'a> {
             name: name.into(),
             reason,
         });
+        (self.progress)(self.out.outcomes.len());
     }
 
     fn fail(&mut self, name: &str, message: String) {
@@ -254,6 +272,7 @@ impl<'a> Runner<'a> {
             name: name.into(),
             message,
         });
+        (self.progress)(self.out.outcomes.len());
     }
 
     /// Write one member atomically: temp file in the destination, then a
@@ -265,9 +284,29 @@ impl<'a> Runner<'a> {
             self.mark(name, SkipReason::UnsafePath);
             return Ok(true);
         };
-        if target.exists() {
+        // A sanitized relative name can still escape through an existing
+        // directory symlink. Check each component before creating the next.
+        let mut parent = self.destination.to_owned();
+        for component in target
+            .parent()
+            .unwrap()
+            .strip_prefix(self.destination)?
+            .components()
+        {
+            parent.push(component);
+            if let Err(error) = fs::create_dir(&parent) {
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error.into());
+                }
+                if !fs::symlink_metadata(&parent)?.is_dir() {
+                    self.mark(name, SkipReason::UnsafePath);
+                    return Ok(true);
+                }
+            }
+        }
+        if self.policy != ConflictPolicy::Numbered && target.exists() {
             match self.policy {
-                ConflictPolicy::ReplaceAll => {}
+                ConflictPolicy::ReplaceAll | ConflictPolicy::Numbered => {}
                 ConflictPolicy::SkipAll => {
                     self.mark(name, SkipReason::Collision);
                     return Ok(true);
@@ -291,17 +330,40 @@ impl<'a> Runner<'a> {
                 },
             }
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let mut temp = tempfile::NamedTempFile::new_in(self.destination)?;
         temp.write_all(data)?;
-        temp.persist(&target)
-            .map_err(|e| anyhow::anyhow!("{}", e.error))?;
+        if self.policy == ConflictPolicy::Numbered {
+            let stem = target.file_stem().unwrap().to_string_lossy();
+            let ext = target
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            let mut candidate = target.clone();
+            for n in 1.. {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    self.out.cancelled = true;
+                    return Ok(false);
+                }
+                match temp.persist_noclobber(&candidate) {
+                    Ok(_) => break,
+                    Err(e)
+                        if e.error.kind() == std::io::ErrorKind::AlreadyExists
+                            && n <= DEFAULT_ENTRIES =>
+                    {
+                        temp = e.file;
+                        candidate = target.with_file_name(format!("{stem}-{n}{ext}"));
+                    }
+                    Err(e) => return Err(e.error.into()),
+                }
+            }
+        } else {
+            temp.persist(&target).map_err(|e| e.error)?;
+        }
         self.out.outcomes.push(Outcome::Written {
             name: name.into(),
             bytes: data.len() as u64,
         });
+        (self.progress)(self.out.outcomes.len());
         Ok(true)
     }
 }
@@ -365,6 +427,128 @@ fn extract_tar<R: Read>(archive: &mut tar::Archive<R>, runner: &mut Runner<'_>) 
     Ok(())
 }
 
+fn extract_sevenz(source: fs::File, runner: &mut Runner<'_>) -> Result<()> {
+    use sevenz_rust2::{ArchiveReader, Password};
+    let password = runner
+        .password
+        .map(Password::from)
+        .unwrap_or_else(Password::empty);
+    let mut reader = ArchiveReader::new_with_memory_limit(source, password, 128 * 1024)
+        .map_err(listing::sevenz_error)?;
+    reader.set_thread_count(1);
+    let archive = reader.archive();
+    ensure!(
+        archive.files.len() <= DEFAULT_ENTRIES,
+        "Too many 7z entries"
+    );
+    let mut names = HashSet::new();
+    ensure!(
+        archive.files.iter().all(|e| names.insert(e.name())),
+        "Duplicate 7z entries"
+    );
+    // Random reads of solid archives repeatedly inflate all preceding
+    // members. Walk each block once when the decoder can open every stream.
+    if archive.is_solid && (0..archive.files.len()).all(|i| !archive.is_file_encrypted(i)) {
+        use sevenz_rust2::EntryDecision;
+        reader
+            .for_each_entries_with_decision(|entry, stream| {
+                let name = entry.name();
+                let size = entry.size();
+                let regular = !entry.is_directory() && !entry.is_anti_item();
+                match runner.gate(name, size, regular, false) {
+                    Gate::Write => {
+                        let mut bytes = Vec::new();
+                        stream.take(size + 1).read_to_end(&mut bytes)?;
+                        if bytes.len() as u64 != size {
+                            runner.fail(name, "Member size mismatch".into());
+                        } else if !runner.place(name, &bytes).map_err(std::io::Error::other)? {
+                            return Ok(EntryDecision::Stop);
+                        }
+                    }
+                    Gate::Skip(reason) => runner.mark(name, reason),
+                    Gate::Unselected => {}
+                    Gate::Stop => return Ok(EntryDecision::Stop),
+                }
+                Ok(EntryDecision::Continue)
+            })
+            .map_err(listing::sevenz_error)?;
+        return Ok(());
+    }
+    for index in 0..archive.files.len() {
+        let entry = &reader.archive().files[index];
+        let name = entry.name().to_owned();
+        let size = entry.size();
+        let regular = !entry.is_directory() && !entry.is_anti_item();
+        match runner.gate(
+            &name,
+            size,
+            regular,
+            reader.archive().is_file_encrypted(index),
+        ) {
+            Gate::Write => match reader.read_file(&name) {
+                Ok(bytes) if bytes.len() as u64 == size => {
+                    if !runner.place(&name, &bytes)? {
+                        break;
+                    }
+                }
+                Ok(_) => runner.fail(&name, "Member size mismatch".into()),
+                Err(e) => runner.fail(&name, listing::sevenz_error(e).to_string()),
+            },
+            Gate::Skip(reason) => runner.mark(&name, reason),
+            Gate::Unselected => {}
+            Gate::Stop => break,
+        }
+    }
+    Ok(())
+}
+
+fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
+    let archive = match runner.password {
+        Some(password) => unrar::Archive::with_password(path, password),
+        None => unrar::Archive::new(path),
+    };
+    // Never let UnRAR choose output paths. Decode to bytes only after the gate.
+    let mut stream = archive.open_for_processing()?;
+    while let Some(cursor) = stream.read_header()? {
+        let entry = cursor.entry();
+        ensure!(
+            !entry.is_split(),
+            "Split or multi-volume RAR archives are not supported"
+        );
+        let name = entry.filename.to_string_lossy().into_owned();
+        let size = entry.unpacked_size;
+        match runner.gate(&name, size, !entry.is_directory(), entry.is_encrypted()) {
+            Gate::Write => {
+                let (bytes, rest) = cursor
+                    .read()
+                    .map_err(|e| anyhow::anyhow!("RAR member {name}: {e}"))?;
+                if bytes.len() as u64 != size {
+                    runner.fail(&name, "Member size mismatch".into());
+                } else if !runner.place(&name, &bytes)? {
+                    break;
+                }
+                stream = rest;
+                continue;
+            }
+            Gate::Skip(reason) => runner.mark(&name, reason),
+            Gate::Unselected => {}
+            Gate::Stop => break,
+        }
+        stream = cursor.skip()?;
+    }
+    Ok(())
+}
+
+/// Extract the archive at `archive` into `destination` (#412). Only the
+/// names in `selection` are written (empty selection: every entry), under
+/// `policy` for collisions, with `password` for encrypted members, within
+/// `budget`, stopping when `cancelled` is set. Collisions under
+/// [`ConflictPolicy::Ask`] consult `on_conflict` per name. The source is
+/// opened read-only and never modified; every written path is composed
+/// through [`target_path`], so traversal names write nothing anywhere;
+/// nested archives come out as opaque files. Archive-level refusals (not
+/// an archive, over the listing's packed/entry caps, split volumes)
+/// surface as `Err` before anything is written.
 pub fn extract(
     archive: &Path,
     destination: &Path,
@@ -374,6 +558,50 @@ pub fn extract(
     budget: Budget,
     cancelled: &AtomicBool,
     on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
+) -> Result<Extraction> {
+    run(
+        archive,
+        destination,
+        selection,
+        policy,
+        password,
+        budget,
+        cancelled,
+        on_conflict,
+        &mut |_| {},
+    )
+}
+
+/// Whole-listing command. Report completed entries and keep every existing file.
+pub fn extract_whole(
+    archive: &Path,
+    destination: &Path,
+    cancelled: &AtomicBool,
+    progress: &mut dyn FnMut(usize),
+) -> Result<Extraction> {
+    run(
+        archive,
+        destination,
+        &[],
+        ConflictPolicy::Numbered,
+        None,
+        Budget::default(),
+        cancelled,
+        &mut |_| ConflictChoice::Skip,
+        progress,
+    )
+}
+
+fn run(
+    archive: &Path,
+    destination: &Path,
+    selection: &[String],
+    policy: ConflictPolicy,
+    password: Option<&str>,
+    budget: Budget,
+    cancelled: &AtomicBool,
+    on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
+    progress: &mut dyn FnMut(usize),
 ) -> Result<Extraction> {
     fs::create_dir_all(destination)?;
     let mut source = fs::File::open(archive)?;
@@ -400,6 +628,7 @@ pub fn extract(
         on_conflict,
         pending,
         out: Extraction::default(),
+        progress,
         used_entries: 0,
         used_bytes: 0,
     };
@@ -442,6 +671,14 @@ pub fn extract(
                 Gate::Unselected => {}
             }
         }
+    } else if listing::is_sevenz(&head) {
+        extract_sevenz(source, &mut runner)?;
+    } else if listing::is_rar(&head) {
+        ensure!(
+            !listing::rar_split(&head),
+            "Split or multi-volume RAR archives are not supported"
+        );
+        extract_rar(archive, &mut runner)?;
     } else if listing::is_tar(&head) {
         extract_tar(&mut tar::Archive::new(source), &mut runner)?;
     } else {
@@ -508,7 +745,7 @@ pub fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io, io::Write, sync::Arc};
+    use std::{fs, io::Write, sync::Arc};
 
     use tempfile::tempdir;
 
@@ -530,6 +767,69 @@ mod tests {
     }
 
     #[test]
+    fn listing_formats_unpack_safe_files_only() -> Result<()> {
+        for (fixture, name, expected, count) in [
+            ("testdata/basic.7z", "notes.txt", "seven notes", 2),
+            ("fixtures/basic.rar", "docs/note.txt", "hello rar\n", 2),
+            ("fixtures/basic5.rar", "docs/note.txt", "hello rar\n", 1),
+        ] {
+            let dir = tempdir()?;
+            let dest = dir.path().join("out");
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/pager")
+                .join(fixture);
+            let run = extract(
+                &source,
+                &dest,
+                &[],
+                ConflictPolicy::SkipAll,
+                None,
+                Budget::default(),
+                &AtomicBool::new(false),
+                &mut no_conflicts(),
+            )?;
+            assert_eq!(run.extracted(), count);
+            assert_eq!(fs::read_to_string(dest.join(name))?, expected);
+            assert!(!dir.path().join("escape").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn whole_archive_progress_can_cancel_after_a_numbered_write() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("bundle.zip");
+        zip_fixture(&archive, &two_files());
+        fs::write(dir.path().join("notes.txt"), "keep")?;
+        let flag = AtomicBool::new(false);
+        let run = extract_whole(&archive, dir.path(), &flag, &mut |done| {
+            if done == 1 {
+                flag.store(true, Ordering::Relaxed);
+            }
+        })?;
+        assert!(run.cancelled);
+        assert_eq!(fs::read(dir.path().join("notes.txt"))?, b"keep");
+        assert_eq!(fs::read(dir.path().join("notes-1.txt"))?, b"hello");
+        assert!(!dir.path().join("fresh.txt").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whole_archive_never_follows_directory_links() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("bundle.zip");
+        let dest = dir.path().join("out");
+        fs::create_dir(&dest)?;
+        std::os::unix::fs::symlink(dir.path(), dest.join("link"))?;
+        zip_fixture(&archive, &[("link/escaped", vec![1])]);
+        let run = extract_whole(&archive, &dest, &AtomicBool::new(false), &mut |_| {})?;
+        assert_eq!(run.skipped(), 1);
+        assert!(!dir.path().join("escaped").exists());
+        Ok(())
+    }
+
+    #[test]
     fn traversal_names_never_compose_outside_the_destination() {
         let dest = Path::new("/dest");
         for hostile in [
@@ -541,6 +841,8 @@ mod tests {
             "a\0b",
             "",
             "a//b",
+            ".",
+            "a/.",
         ] {
             assert_eq!(
                 target_path(dest, hostile),
@@ -582,6 +884,29 @@ mod tests {
             ..Extraction::default()
         };
         assert_eq!(summary(&run), "Extracted 2 files · 2 skipped · 1 failed");
+        assert!(completion_message(&run).ends_with("f.txt: size mismatch"));
+
+        let skipped_only = Extraction {
+            outcomes: vec![
+                Outcome::Written {
+                    name: "a.txt".into(),
+                    bytes: 3,
+                },
+                Outcome::Skipped {
+                    name: "d".into(),
+                    reason: SkipReason::NotRegular,
+                },
+                Outcome::Skipped {
+                    name: "e.txt".into(),
+                    reason: SkipReason::Encrypted,
+                },
+            ],
+            ..Extraction::default()
+        };
+        assert_eq!(
+            completion_message(&skipped_only),
+            "Extracted 1 file · 2 skipped · Encrypted"
+        );
 
         let one = Extraction {
             outcomes: vec![Outcome::Written {
