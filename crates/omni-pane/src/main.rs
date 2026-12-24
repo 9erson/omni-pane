@@ -18,6 +18,8 @@ mod editor_find_test;
 #[cfg(test)]
 mod editor_token_test;
 #[cfg(test)]
+mod editor_view_test;
+#[cfg(test)]
 mod editor_watch_test;
 mod epub;
 #[cfg(test)]

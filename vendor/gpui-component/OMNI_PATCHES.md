@@ -5,6 +5,7 @@ component does not offer. Each change is marked `Omni patch`.
 
 - `set_match_highlights` / `match_highlights`: paint the app find bar's matches.
 - `reveal_offset`: scroll to a match without moving the cursor or focus.
-- `scroll_offset` / `restore_scroll_offset`: persist and restore editor scroll.
+- `scroll_offset` / `restore_scroll_offset` / `restore_cursor`: persist and
+  restore the editor position.
 
 Drop the copy and the `[patch.crates-io]` entry once upstream exposes these.

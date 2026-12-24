@@ -838,6 +838,14 @@ impl InputState {
         cx.notify();
     }
 
+    /// Omni patch: place the caret at a saved byte offset without taking
+    /// focus or scrolling.
+    pub fn restore_cursor(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = offset.min(self.text.len());
+        self.selected_range = (offset..offset).into();
+        cx.notify();
+    }
+
     /// Return the (0-based) [`Position`] of the cursor.
     pub fn cursor_position(&self) -> Position {
         let offset = self.cursor();

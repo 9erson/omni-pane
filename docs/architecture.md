@@ -75,6 +75,8 @@ One audio command truth (#371): the private button-only edit action enum is gone
 
 The editor find bar (`omni-pane::editor_find`) holds per-tab runtime state and reuses the literal matcher of `find_roots`; `Workspace::changed` recomputes matches so stale offsets never survive an edit. Replace and Replace All rewrite the live buffer through `rewrite_editor_buffer`, one shared undo entry each. `Command::EditorFind` rows are editor-scoped. Editor shortcuts live in `command_registry::EDITOR_SHORTCUTS`, bound under `TextEditor > Input` (and the find field) with Settings overrides applied, after a null action that disables gpui-component's own ⌘F there. Highlighting, reveal and scroll access come from the patched copy of gpui-component in `vendor/` (see its `OMNI_PATCHES.md`).
 
+The session `Document` record keeps an optional `EditorView` (cursor byte offset and scroll offset) for path-backed documents. It is updated from the editor view, saved on the debounced session cadence, clamped by `EditorView::clamped` at view construction, and read leniently so a bad value never fails the session.
+
 ## Inspector metadata and outlines
 
 Get Info and the active file share filesystem rows. An explicit target suppresses unrelated previews, rename and transforms. Folder kind counts use the current listing. Selection summaries use known file lengths and report unreadable metadata separately. Browser origin and load events come from the WebView. The terminal exposes its local shell PID and age while running. No page scripts, terminal output or project commands are run to collect metadata.

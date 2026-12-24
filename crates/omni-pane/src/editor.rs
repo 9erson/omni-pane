@@ -1,10 +1,10 @@
 mod watch;
 // Targeted imports (replacing the crate-root glob).
 use super::{TabView, Workspace, home};
-use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window};
+use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window, point, px};
 use gpui_component::input::{InputEvent, InputState, TabSize};
 use omni_core::buffers::Buffer;
-use omni_core::{Id, Resource, Tab};
+use omni_core::{EditorView, Id, Resource, Tab};
 use std::path::{Path, PathBuf};
 
 /// Single path-derived language accessor in `omni-pane`, wrapping
@@ -114,8 +114,27 @@ impl Workspace {
         // The one apply function makes the fresh view consistent with the
         // language, exactly as Save As will later.
         apply_language(&input, &language, cx);
+        if let Some(view) = self.state.doc(doc).and_then(|d| d.view) {
+            input.update(cx, |input, cx| {
+                restore_view(input, view.clamped(&input.value()), cx);
+            });
+        }
         // Cursor and selection changes do not emit InputEvent::Change.
-        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&input, move |this, input, cx| {
+            // #504: a moved caret or scroll joins the debounced session save.
+            let position = view_of(input.read(cx));
+            let stale = this
+                .state
+                .doc(doc)
+                .is_some_and(|d| d.path.is_some() && d.view.unwrap_or_default() != position);
+            if stale {
+                this.state.set_doc_view(doc, position);
+                this.changed(cx);
+            } else {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe_in(&input, w, move |this, source, event: &InputEvent, w, cx| {
             // Re-derive Python-ness from the document's current path so Save
             // As refreshes gating on live views without rebuilding them.
@@ -356,6 +375,21 @@ impl Workspace {
         }
         cx.notify();
     }
+}
+
+/// The position an editor view would be restored to.
+pub(super) fn view_of(input: &InputState) -> EditorView {
+    let scroll = input.scroll_offset();
+    EditorView {
+        cursor: input.cursor() as u64,
+        scroll_x: scroll.x.into(),
+        scroll_y: scroll.y.into(),
+    }
+}
+
+pub(super) fn restore_view(input: &mut InputState, view: EditorView, cx: &mut Context<InputState>) {
+    input.restore_cursor(view.cursor as usize, cx);
+    input.restore_scroll_offset(point(px(view.scroll_x), px(view.scroll_y)), cx);
 }
 
 /// Python-aware Enter: the component already inserted `\n` plus the previous
