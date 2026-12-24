@@ -181,6 +181,27 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             SEP,
             cmd("Zen Mode", Command::Zen),
             SEP,
+            cmd(
+                "Start Slideshow",
+                Command::Slideshow(crate::slideshow::SlideshowCommand::Start),
+            ),
+            cmd(
+                "Zoom All In",
+                Command::ZoomAll(crate::slideshow::ZoomAll::In),
+            ),
+            cmd(
+                "Zoom All Out",
+                Command::ZoomAll(crate::slideshow::ZoomAll::Out),
+            ),
+            cmd(
+                "Zoom All to Fit",
+                Command::ZoomAll(crate::slideshow::ZoomAll::Fit),
+            ),
+            cmd(
+                "Actual Size on All",
+                Command::ZoomAll(crate::slideshow::ZoomAll::Actual),
+            ),
+            SEP,
             cmd("Split Right", Command::SplitRight),
             cmd("Split Down", Command::SplitDown),
             cmd("Split Left", Command::SplitLeft),

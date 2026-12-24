@@ -6,6 +6,7 @@ use omni_core::{MediaState, Resource, Store};
 use std::path::{Path, PathBuf};
 
 use crate::commands::Command;
+use crate::slideshow::SlideshowCommand;
 use crate::tab_view::TabView;
 use crate::viewer::ImageView;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
@@ -56,6 +57,16 @@ fn png(path: &Path, width: u32, height: u32) {
 }
 
 impl Harness {
+    fn run_window(&self, cx: &mut TestAppContext, command: Command) {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.workspace
+                    .update(cx, |workspace, cx| workspace.run(command, window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
     fn run(&self, cx: &mut TestAppContext, command: ImageViewCommand) {
         self.window
             .update(cx, |_, window, cx| {
@@ -947,7 +958,7 @@ fn seconds(cx: &mut TestAppContext, seconds: u64) {
 }
 
 #[gpui::test]
-fn slideshow_advances_until_manual_navigation_or_escape(cx: &mut TestAppContext) {
+fn slideshow_is_a_window_mode_that_never_touches_the_tab(cx: &mut TestAppContext) {
     let h = harness(cx, "show", "a.png", folder);
     let shown = |cx: &mut TestAppContext| {
         let view = h.view(cx);
@@ -960,43 +971,89 @@ fn slideshow_advances_until_manual_navigation_or_escape(cx: &mut TestAppContext)
     assert!(has(cx, "Start Slideshow"));
     assert!(!has(cx, "Stop Slideshow"));
 
-    h.run(cx, ImageViewCommand::StartSlideshow);
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Start));
     assert!(has(cx, "Stop Slideshow"));
+    assert!(cx.update(|cx| h.workspace.read(cx).slideshow.active()));
+    let fullscreen = |cx: &mut TestAppContext| {
+        h.window
+            .update(cx, |_, window, _| window.is_fullscreen())
+            .unwrap()
+    };
+    assert!(
+        fullscreen(cx),
+        "entering the show takes the window full-screen"
+    );
+
+    // The tab does not move while the show advances.
     seconds(cx, 3);
-    assert_eq!(shown(cx), h.dir.join("d.png"));
-    seconds(cx, 1);
-    // The record follows, and carries nothing about the slideshow.
-    assert_eq!(h.record(cx).0, h.dir.join("d.png"));
+    assert_eq!(shown(cx), h.dir.join("a.png"));
+    assert_eq!(h.record(cx).0, h.dir.join("a.png"));
+
+    // Fit/Actual and interval cycle inside the show.
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::ToggleFitActual));
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::CycleInterval));
+    assert!(h.toasts(cx).iter().any(|t| t.contains("5 s")));
+    seconds(cx, 5);
+    assert_eq!(shown(cx), h.dir.join("a.png"));
+
+    // Escape leaves, restores the window and never dirties the tab.
+    h.keys(cx, "escape");
+    assert!(!cx.update(|cx| h.workspace.read(cx).slideshow.active()));
+    assert!(!fullscreen(cx), "leaving the show restores the window");
+    seconds(cx, 10);
+    assert_eq!(shown(cx), h.dir.join("a.png"));
     let view = h.view(cx);
     let record = cx.update(|cx| serde_json::to_string(&view.read(cx).resource()).unwrap());
     assert!(
         !record.contains("slideshow") && !record.contains("seconds"),
         "{record}"
     );
-
-    h.run(cx, ImageViewCommand::PreviousImage);
-    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
-    seconds(cx, 10);
-    assert_eq!(shown(cx), h.dir.join("a.png"));
-
-    h.run(cx, ImageViewCommand::CycleSlideshowInterval);
-    assert!(h.toasts(cx).iter().any(|t| t.contains("5 s")));
-    h.run(cx, ImageViewCommand::StartSlideshow);
-    seconds(cx, 3);
-    assert_eq!(shown(cx), h.dir.join("a.png"), "the interval is now 5 s");
-    h.keys(cx, "escape");
-    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
-    seconds(cx, 10);
-    assert_eq!(shown(cx), h.dir.join("a.png"));
 }
 
 #[gpui::test]
-fn slideshow_needs_a_second_image(cx: &mut TestAppContext) {
+fn slideshow_presents_the_folder_of_a_lone_image_tab(cx: &mut TestAppContext) {
+    let h = harness(cx, "show-folder", "a.png", folder);
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Start));
+    seconds(cx, 3);
+    // The deck steps the folder; the active tab stays untouched.
+    assert_eq!(h.record(cx).0, h.dir.join("a.png"));
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Next));
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Next));
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Next));
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Next));
+    // Wrap-around: four images in the folder.
+    let active = cx.update(|cx| h.workspace.read(cx).slideshow.active());
+    assert!(active);
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Stop));
+    assert!(!cx.update(|cx| h.workspace.read(cx).slideshow.active()));
+}
+
+#[gpui::test]
+fn slideshow_needs_media_to_present(cx: &mut TestAppContext) {
     let h = harness(cx, "show-one", "a.png", |dir| png(&dir.join("a.png"), 4, 4));
-    assert!(!h.palette(cx).iter().any(|l| l.contains("Slideshow")));
-    h.run(cx, ImageViewCommand::StartSlideshow);
-    let view = h.view(cx);
-    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+    // One static image still presents: its folder. With nothing else in the
+    // folder the show runs over the single slide.
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Start));
+    assert!(cx.update(|cx| h.workspace.read(cx).slideshow.active()));
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Stop));
+    assert!(!cx.update(|cx| h.workspace.read(cx).slideshow.active()));
+}
+
+#[gpui::test]
+fn closing_a_tab_in_the_deck_ends_the_show(cx: &mut TestAppContext) {
+    let h = harness(cx, "show-close", "a.png", folder);
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Start));
+    assert!(cx.update(|cx| h.workspace.read(cx).slideshow.active()));
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |workspace, cx| {
+                let id = workspace.state.current();
+                workspace.finish_close(id, window, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!cx.update(|cx| h.workspace.read(cx).slideshow.active()));
 }
 
 #[gpui::test]
@@ -1084,10 +1141,12 @@ fn stepping_keeps_unsaved_svg_edits(cx: &mut TestAppContext) {
     assert_eq!(h.record(cx).0, h.dir.join("a.svg"));
     assert!(h.toasts(cx).iter().any(|t| t.contains("Unsaved SVG")));
 
-    // A slideshow stops rather than discarding the draft.
-    h.run(cx, ImageViewCommand::StartSlideshow);
+    // A slideshow (a window mode now) leaves unsaved drafts untouched.
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Start));
     seconds(cx, 4);
-    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+    assert!(cx.update(|cx| h.workspace.read(cx).slideshow.active()));
+    assert_eq!(h.record(cx).0, h.dir.join("a.svg"));
+    h.run_window(cx, Command::Slideshow(SlideshowCommand::Stop));
     assert_eq!(h.record(cx).0, h.dir.join("a.svg"));
 }
 

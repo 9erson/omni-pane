@@ -783,6 +783,40 @@ pub(crate) fn render_overlay_settings(
                     })),
             )
         })
+        // Viewer Canvas Background (#462): the neutral tone behind images
+        // and PDF pages; System follows the theme.
+        .when("viewer canvas background".contains(&query), |el| {
+            let current = settings.canvas_background;
+            let next = current.cycle();
+            el.child(
+                div()
+                    .id("settings-canvas-background")
+                    .child(format!("Viewer canvas background · {}", current.label()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.canvas_background = next;
+                        this.update_preferences(settings, cx);
+                    })),
+            )
+        })
+        // 100% Scale Definition (#462): what Actual Size means.
+        .when(
+            "100 scale definition actual size dpi printout".contains(&query),
+            |el| {
+                let current = settings.actual_size;
+                let next = current.cycle();
+                el.child(
+                    div()
+                        .id("settings-actual-size")
+                        .child(format!("100% scale definition · {}", current.label()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.actual_size = next;
+                            this.update_preferences(settings, cx);
+                        })),
+                )
+            },
+        )
         // The default annotation author (#442): applied to newly created
         // PDF highlights and sticky notes; empty means unattributed.
         .when("author".contains(&query), |el| {

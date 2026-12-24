@@ -1107,10 +1107,12 @@ pub fn jpeg_set_dpi(bytes: &[u8], dpi: u32) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = bytes.to_vec();
-    out[11] = 1; // density units: dots per inch
+    // JFIF APP0 layout: version major/minor at 11/12, density units at 13,
+    // then the x and y densities as two u16s.
+    out[13] = 1; // density units: dots per inch
     let dpi16 = dpi.clamp(1, u16::MAX as u32) as u16;
-    out[12..14].copy_from_slice(&dpi16.to_be_bytes());
     out[14..16].copy_from_slice(&dpi16.to_be_bytes());
+    out[16..18].copy_from_slice(&dpi16.to_be_bytes());
     Some(out)
 }
 
@@ -1907,9 +1909,9 @@ mod tests {
         let bytes = out.into_inner();
         assert_eq!(&bytes[6..11], b"JFIF\0", "the encoder writes a JFIF header");
         let injected = jpeg_set_dpi(&bytes, 300).unwrap();
-        assert_eq!(injected[11], 1, "density units become inches");
-        assert_eq!(&injected[12..14], &300u16.to_be_bytes());
+        assert_eq!(injected[13], 1, "density units become inches");
         assert_eq!(&injected[14..16], &300u16.to_be_bytes());
+        assert_eq!(&injected[16..18], &300u16.to_be_bytes());
         assert!(image::load_from_memory(&injected).is_ok());
         assert!(jpeg_set_dpi(b"nope", 72).is_none());
         assert!(resolution_writable("PNG") && resolution_writable("JPEG"));

@@ -265,6 +265,15 @@ impl Drop for OperationGuard {
 
 /// Whether `current`'s folder offers another visible image. Cheap enough for
 /// applicability checks: no sort, and it stops at the first hit.
+/// #462: the folder's images in listing order (hidden files off, current
+/// included), for the slideshow's lone-image folder mode.
+pub(crate) fn folder_images_in_listing_order(dir: &Path, keep: &Path) -> Vec<PathBuf> {
+    listing::files_in_listing_order(dir, false, keep)
+        .into_iter()
+        .filter(|path| is_image_file(path))
+        .collect()
+}
+
 pub(crate) fn has_image_neighbor(current: &Path, hidden: bool) -> bool {
     let Some(entries) = current.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
         return false;

@@ -426,6 +426,7 @@ impl Workspace {
             open_popovers: Default::default(),
             pane_menu_popover: None,
             clipboard_imports: HashMap::new(),
+            slideshow: crate::slideshow::SlideShow::new(cx),
         };
         cx.observe_window_appearance(w, |_, w, cx| {
             crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
@@ -2216,6 +2217,11 @@ impl Workspace {
     }
 
     pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        // #462: closing any tab in the deck leaves the slideshow, so the
+        // restored layout never shows a stale presentation.
+        if self.slideshow.active() && self.slideshow.note_tab_closed(id) {
+            self.stop_slideshow(w, cx);
+        }
         // #464: speech halts immediately when its tab closes.
         crate::speech::note_tab_closed(id);
         // #460: an unsaved clipboard import's staged file never outlives

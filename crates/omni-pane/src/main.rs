@@ -129,6 +129,8 @@ mod password_sheet;
 #[cfg(test)]
 mod password_sheet_test;
 mod pdf;
+#[cfg(test)]
+mod presentation_test;
 mod print;
 #[cfg(test)]
 mod print_dispatch_test;
@@ -164,6 +166,7 @@ mod shortcuts_sheet;
 mod sidebar_keyboard_test;
 #[cfg(test)]
 mod sidebar_open_test;
+mod slideshow;
 mod speech;
 #[cfg(test)]
 mod speech_share_dispatch_test;
@@ -329,6 +332,8 @@ struct Workspace {
     /// state is runtime-only, never persisted. The staged file is deleted
     /// when the tab closes unsaved.
     clipboard_imports: HashMap<Id, std::path::PathBuf>,
+    /// Full-screen Slideshow session (#462). Ephemeral, never persisted.
+    slideshow: crate::slideshow::SlideShow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

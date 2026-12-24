@@ -131,6 +131,16 @@ pub(super) enum Command {
     CloseTabsToRight(Id),
     /// Window-scoped Zen focus toggle (render-time collapse).
     Zen,
+    /// Full-screen Slideshow verbs (#462): one per-window presentation over
+    /// the open media tabs (images, multipage TIFF pages, PDF pages), with
+    /// folder stepping for a lone image tab. Palette, View menu and the
+    /// overlay's own keys all dispatch these. Ephemeral; leaving restores
+    /// the prior layout, full-screen state and focus.
+    Slideshow(crate::slideshow::SlideshowCommand),
+    /// Zoom All (#462): apply one zoom verb to every open media tab
+    /// (Image, PDF, Sheet, Doc) in this window at once, tabs behind splits
+    /// and unmaterialized tabs included.
+    ZoomAll(crate::slideshow::ZoomAll),
     /// Unified global Toggle Hidden Files (#354): flips the single saved
     /// `show_hidden_files` preference and live-syncs the Explorer sidebar
     /// and every directory tab across all open windows via the shared
@@ -1085,6 +1095,18 @@ impl Workspace {
         if let Some(name) = palette_label(&cmd) {
             self.command_mru.record(name);
         }
+        // #462: while the slideshow is up, any command that is not one of
+        // its own verbs leaves it first — layout, full-screen state and
+        // focus restore before the command runs against the real window.
+        // The palette overlays the show instead of ending it.
+        if self.slideshow.active()
+            && !matches!(
+                cmd,
+                Command::Slideshow(_) | Command::Palette | Command::Quit
+            )
+        {
+            self.stop_slideshow(w, cx);
+        }
         match cmd {
             Command::Activate(id) => self.activate(id, w, cx),
             Command::Line(line) => {
@@ -1506,6 +1528,10 @@ impl Workspace {
                 self.sort_pins();
                 self.changed(cx);
             }
+            Command::Slideshow(command) => {
+                self.run_slideshow(command, w, cx);
+            }
+            Command::ZoomAll(kind) => self.zoom_all(kind, w, cx),
             Command::Zen => {
                 self.state.toggle_zen(&mut self.zen);
                 self.ensure_visible(w, cx);
@@ -2549,15 +2575,6 @@ impl Workspace {
                 if let Some(view) = self.views.get(&current) {
                     view.dispatch_viewer_command(viewer_command, w, cx);
                 }
-                if viewer_command
-                    == ViewerCommand::Image(
-                        crate::viewer_commands::ImageViewCommand::CycleSlideshowInterval,
-                    )
-                    && let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&current)
-                {
-                    let seconds = view.read(cx).slideshow_seconds();
-                    self.report_toast(format!("Slideshow interval: {seconds} s"), cx);
-                }
             }
         }
     }
@@ -2579,11 +2596,7 @@ impl Workspace {
             return;
         };
         let view = view.clone();
-        let stepped = view.update(cx, |view, cx| {
-            // Taking over by hand ends a slideshow.
-            view.stop_slideshow(cx);
-            view.step_folder(step, w, cx)
-        });
+        let stepped = view.update(cx, |view, cx| view.step_folder(step, w, cx));
         if let Err(reason) = stepped {
             self.report_toast(reason, cx);
         }
@@ -2646,6 +2659,146 @@ impl Workspace {
         }
         view.export_job(settings)
             .ok_or_else(|| "The image is still loading".into())
+    }
+
+    /// Zoom All (#462): apply one zoom verb to every open media tab in
+    /// this window — Image and PDF views dispatch their own verbs, Sheet
+    /// and Doc views theirs, and tabs whose views are not materialized yet
+    /// get their persisted zoom state rewritten so the change survives
+    /// activation. Fit lands on 100% for viewers without a fit mode.
+    fn zoom_all(
+        &mut self,
+        kind: crate::slideshow::ZoomAll,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::slideshow::ZoomAll;
+        use crate::viewer_commands::{DocCommand, ImageViewCommand, PdfCommand, SheetCommand};
+        let mut touched = false;
+        let ids: Vec<_> = self.state.tabs().keys().copied().collect();
+        for id in ids {
+            let Some(tab) = self.state.tab(id) else {
+                continue;
+            };
+            let Resource::Media { state, .. } = &tab.resource else {
+                continue;
+            };
+            let zoomed = match (&state, kind) {
+                (omni_core::MediaState::Image { .. }, _) => {
+                    let command = match kind {
+                        ZoomAll::In => ImageViewCommand::ZoomIn,
+                        ZoomAll::Out => ImageViewCommand::ZoomOut,
+                        ZoomAll::Fit => ImageViewCommand::ZoomFit,
+                        ZoomAll::Actual => ImageViewCommand::ZoomActual,
+                    };
+                    match self.views.get(&id) {
+                        Some(crate::tab_view::TabView::Image(view)) => {
+                            view.update(cx, |view, cx| view.apply_image_command(command, w, cx));
+                            true
+                        }
+                        _ => self.stored_media_zoom(id, kind, cx),
+                    }
+                }
+                (omni_core::MediaState::Pdf { .. }, _) => {
+                    let command = match kind {
+                        ZoomAll::In => PdfCommand::ZoomIn,
+                        ZoomAll::Out => PdfCommand::ZoomOut,
+                        ZoomAll::Fit => PdfCommand::ZoomFit,
+                        ZoomAll::Actual => PdfCommand::ZoomActual,
+                    };
+                    match self.views.get(&id) {
+                        Some(crate::tab_view::TabView::Pdf(view)) => {
+                            view.update(cx, |view, cx| view.apply_pdf_command(command, w, cx));
+                            true
+                        }
+                        _ => self.stored_media_zoom(id, kind, cx),
+                    }
+                }
+                (omni_core::MediaState::Sheet { .. } | omni_core::MediaState::Doc { .. }, kind) => {
+                    // These viewers have no fit mode: Fit lands on the
+                    // resting 100%, same as Actual.
+                    let applied = match (self.views.get(&id), kind) {
+                        (Some(crate::tab_view::TabView::Sheet(sheet)), ZoomAll::In) => {
+                            sheet.update(cx, |v, cx| {
+                                v.apply_sheet_command(SheetCommand::ZoomIn, w, cx)
+                            });
+                            true
+                        }
+                        (Some(crate::tab_view::TabView::Sheet(sheet)), ZoomAll::Out) => {
+                            sheet.update(cx, |v, cx| {
+                                v.apply_sheet_command(SheetCommand::ZoomOut, w, cx)
+                            });
+                            true
+                        }
+                        (
+                            Some(crate::tab_view::TabView::Sheet(sheet)),
+                            ZoomAll::Fit | ZoomAll::Actual,
+                        ) => {
+                            sheet.update(cx, |v, cx| {
+                                v.apply_sheet_command(SheetCommand::ZoomActual, w, cx)
+                            });
+                            true
+                        }
+                        (Some(crate::tab_view::TabView::Doc(doc)), ZoomAll::In) => {
+                            doc.update(cx, |v, cx| v.apply_doc_command(DocCommand::ZoomIn, w, cx));
+                            true
+                        }
+                        (Some(crate::tab_view::TabView::Doc(doc)), ZoomAll::Out) => {
+                            doc.update(cx, |v, cx| v.apply_doc_command(DocCommand::ZoomOut, w, cx));
+                            true
+                        }
+                        (
+                            Some(crate::tab_view::TabView::Doc(doc)),
+                            ZoomAll::Fit | ZoomAll::Actual,
+                        ) => {
+                            doc.update(cx, |v, cx| {
+                                v.apply_doc_command(DocCommand::ZoomActual, w, cx)
+                            });
+                            true
+                        }
+                        _ => self.stored_media_zoom(id, kind, cx),
+                    };
+                    applied
+                }
+                _ => false,
+            };
+            touched |= zoomed;
+        }
+        if touched {
+            self.changed(cx);
+        }
+    }
+
+    fn stored_media_zoom(
+        &mut self,
+        id: Id,
+        kind: crate::slideshow::ZoomAll,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::slideshow::ZoomAll;
+        let Some(tab) = self.state.tab(id) else {
+            return false;
+        };
+        let Resource::Media { .. } = &tab.resource else {
+            return false;
+        };
+        let mut resource = tab.resource.clone();
+        if let Resource::Media { state, .. } = &mut resource {
+            let zoom = match state {
+                omni_core::MediaState::Image { zoom, .. }
+                | omni_core::MediaState::Pdf { zoom, .. }
+                | omni_core::MediaState::Sheet { zoom, .. }
+                | omni_core::MediaState::Doc { zoom, .. } => zoom,
+                _ => return false,
+            };
+            match kind {
+                ZoomAll::Fit | ZoomAll::Actual => zoom.reset_fit(),
+                ZoomAll::In => crate::viewer::step_doc_zoom(zoom, true),
+                ZoomAll::Out => crate::viewer::step_doc_zoom(zoom, false),
+            }
+        }
+        self.state.set_tab_resource(id, resource);
+        true
     }
 
     /// Write the shown image, as the Export sheet chose, where the save
@@ -2999,6 +3152,17 @@ impl Workspace {
                     Some(crate::tab_view::TabView::Doc(view)) if !view.read(cx).row_is_live(command)
                 )
                 && self.image_offers(command, cx)
+                // #462: slideshow and Zoom All rows only exist when they
+                // can act — the show for its own verbs, media tabs for
+                // Zoom All.
+                && match command {
+                    Command::Slideshow(crate::slideshow::SlideshowCommand::Start) => {
+                        self.slideshow_available(cx)
+                    }
+                    Command::Slideshow(_) => self.slideshow.active(),
+                    Command::ZoomAll(_) => self.has_media_tabs(),
+                    _ => true,
+                }
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
                 && (!matches!(

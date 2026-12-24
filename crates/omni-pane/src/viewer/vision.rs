@@ -443,7 +443,6 @@ impl ImageView {
             return Some("No text found in this image".into());
         };
         // One canvas drag owner: crop and the selection tools step aside.
-        self.stop_slideshow(cx);
         self.cancel_crop(cx);
         self.selection = Default::default();
         self.drag_last = None;

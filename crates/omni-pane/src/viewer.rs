@@ -9,8 +9,8 @@ use crate::file_watch::Stamp;
 use exif::{In, Reader as ExifReader, Tag};
 use futures::FutureExt;
 use gpui::{
-    AnyImageCache, App, Asset, AssetLogger, Bounds, Context, Entity, FocusHandle, Focusable,
-    ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider,
+    AnyImageCache, App, AppContext as _, Asset, AssetLogger, Bounds, Context, Entity, FocusHandle,
+    Focusable, ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
     Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Task, Timer, Window,
     canvas, div, hash, image_cache, img, prelude::*, px,
@@ -60,13 +60,13 @@ use std::{
 pub(crate) mod adjust;
 mod crop;
 pub(crate) mod export;
+mod loupe;
 mod metadata;
 mod orientation;
 pub(crate) mod profile;
 mod rail;
 mod resize;
 mod selection;
-mod slideshow;
 pub(crate) mod vision;
 
 const CHECKER_PX: f32 = 10.0;
@@ -1236,7 +1236,14 @@ pub struct ImageView {
     /// session memory only — never written to any file.
     selection_clipboard: Option<RgbaImage>,
     keywords: crate::media_inspector::KeywordState,
-    slideshow: slideshow::Slideshow,
+    /// The floating loupe lens (#462); state machine in `viewer::loupe`.
+    loupe: loupe::Loupe,
+    /// The file's recorded resolution (#462), feeding the printout scale
+    /// definition. Filled by the probe.
+    dpi: Option<f64>,
+    /// Logical points one image pixel covers at 100% (#462). Refreshed at
+    /// render so zoom, overlays and the label share one truth.
+    display_unit: f64,
     /// The Live Text overlay (#452), valid only for the pixels it was read
     /// from.
     live_text: Option<vision::LiveTextSession>,
@@ -1328,7 +1335,9 @@ impl ImageView {
             selection: selection::SelectionSession::default(),
             selection_clipboard: None,
             keywords: Default::default(),
-            slideshow: Default::default(),
+            loupe: Default::default(),
+            dpi: None,
+            display_unit: 1.0,
             live_text: None,
             vision_busy: false,
             load_task: None,
@@ -1451,11 +1460,7 @@ impl ImageView {
             ImageViewCommand::DeselectSelection => {
                 self.selection_active() || self.selection.tool.is_some() || self.live_text_active()
             }
-            ImageViewCommand::StartSlideshow => {
-                !self.slideshow_running() && self.has_folder_neighbor(cx)
-            }
-            ImageViewCommand::StopSlideshow => self.slideshow_running(),
-            ImageViewCommand::CycleSlideshowInterval => self.has_folder_neighbor(cx),
+            ImageViewCommand::ToggleLoupe => self.probed && self.error.is_none(),
             // Edit session (#447): rows follow the session's own state, so
             // palette, context menu and toolbar show one truth.
             ImageViewCommand::ToggleEdit => self.probed && self.error.is_none(),
@@ -1607,6 +1612,51 @@ impl ImageView {
     #[cfg(test)]
     pub(crate) fn set_dimensions_for_test(&mut self, dimensions: (u32, u32)) {
         self.dimensions = Some(dimensions);
+    }
+
+    /// The tab's zoom state, for tests and the shell (#462).
+    pub(crate) fn zoom_state(&self) -> &ZoomState {
+        &self.zoom
+    }
+
+    /// Whether the loupe lens is up (#462).
+    pub(crate) fn loupe_active(&self) -> bool {
+        self.loupe.active()
+    }
+
+    /// Slideshow support (#462): the page count once probed — multipage
+    /// TIFF pages, else a single page.
+    pub(crate) fn page_count(&self) -> Option<usize> {
+        if !self.probed || self.error.is_some() {
+            return None;
+        }
+        Some(if self.is_multipage_tiff() {
+            self.representations.len()
+        } else {
+            1
+        })
+    }
+
+    /// Slideshow support (#462): a decode of `page`'s own pixels, leaving
+    /// the tab's selection, transport and zoom untouched.
+    pub(crate) fn slide_job(&self, page: usize) -> Option<PixelJob> {
+        if !self.probed || self.error.is_some() {
+            return None;
+        }
+        if let Some(rep) = self.representations.get(page) {
+            let path = self.path.clone();
+            let slot = rep.slot;
+            let dimensions = self.dimensions?;
+            return Some(PixelJob {
+                dimensions,
+                decode: Box::new(move || {
+                    decode_representation(&path, slot, None).map(DynamicImage::into_rgba8)
+                }),
+            });
+        }
+        (page == self.selected_rep)
+            .then(|| self.pixel_job())
+            .flatten()
     }
 
     /// Whether the canvas draws a checkerboard behind the image: the shown
@@ -1982,9 +2032,12 @@ impl ImageView {
     }
 
     fn image_and_view_size(&self) -> (f64, f64, f64, f64) {
+        // #462: the natural size in the chosen 100% unit, so Actual Size
+        // and the fit cap land where the scale definition says.
+        let unit = self.display_unit;
         let (iw, ih) = self
             .display_dimensions()
-            .map(|(w, h)| (w as f64, h as f64))
+            .map(|(w, h)| (f64::from(w) * unit, f64::from(h) * unit))
             .unwrap_or((1.0, 1.0));
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
         let vh = px_f64(self.viewport_bounds.size.height).max(1.0);
@@ -2126,23 +2179,19 @@ impl ImageView {
                 return;
             }
             ImageViewCommand::Export => {
-                self.stop_slideshow(cx);
                 let png = ExportSettings::for_format(ExportFormat::Png);
                 self.open_export_dialog(png, window, cx)
             }
             ImageViewCommand::ExportAsPdf => {
-                self.stop_slideshow(cx);
                 self.export_as_pdf(window, cx)
             }
             ImageViewCommand::OpenResize => {
-                self.stop_slideshow(cx);
                 self.open_resize_dialog(window, cx)
             }
             // Adjust Color (#450): the panel previews live over the current
             // pixels; Apply records one undoable step through the same seam
             // as the crop and size commits above.
             ImageViewCommand::OpenAdjustColor => {
-                self.stop_slideshow(cx);
                 self.open_adjust_panel(window, cx)
             }
             ImageViewCommand::AutoLevels => self.adjust_auto_levels(window, cx),
@@ -2154,21 +2203,18 @@ impl ImageView {
                 self.apply_edit(ImageEditOp::AdjustColor(adjustments), window, cx)
             }
             ImageViewCommand::AssignProfile => {
-                self.stop_slideshow(cx);
                 self.open_profile_picker(
                     crate::viewer_commands::ProfileMode::Assign,
                     cx,
                 );
             }
             ImageViewCommand::ConvertProfile => {
-                self.stop_slideshow(cx);
                 self.open_profile_picker(
                     crate::viewer_commands::ProfileMode::Convert,
                     cx,
                 );
             }
             ImageViewCommand::SoftProofProfile => {
-                self.stop_slideshow(cx);
                 self.open_profile_picker(
                     crate::viewer_commands::ProfileMode::SoftProof,
                     cx,
@@ -2179,7 +2225,6 @@ impl ImageView {
                 self.commit_profile(mode, index, window, cx)
             }
             ImageViewCommand::Crop => {
-                self.stop_slideshow(cx);
                 self.close_live_text(cx);
                 self.start_crop(window, cx)
             }
@@ -2237,11 +2282,12 @@ impl ImageView {
                     return;
                 };
                 let bounds = selection.bounds(dims);
+                let unit = self.display_unit;
                 self.zoom.zoom_to_rect(
-                    f64::from(bounds.x),
-                    f64::from(bounds.y),
-                    f64::from(bounds.width),
-                    f64::from(bounds.height),
+                    f64::from(bounds.x) * unit,
+                    f64::from(bounds.y) * unit,
+                    f64::from(bounds.width) * unit,
+                    f64::from(bounds.height) * unit,
                     iw,
                     ih,
                     vw,
@@ -2249,11 +2295,7 @@ impl ImageView {
                 );
                 zoomed = true;
             }
-            ImageViewCommand::StartSlideshow => self.start_slideshow(window, cx),
-            ImageViewCommand::StopSlideshow => {
-                self.stop_slideshow(cx);
-            }
-            ImageViewCommand::CycleSlideshowInterval => self.cycle_slideshow_interval(window, cx),
+            ImageViewCommand::ToggleLoupe => self.toggle_loupe(window, cx),
             ImageViewCommand::TogglePlayback => {
                 if self.is_animated() {
                     self.transport.playing = !self.transport.playing;
@@ -3160,6 +3202,7 @@ impl ImageView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.loupe.invalidate();
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
         if self.resize_focused(window, cx) {
@@ -3209,9 +3252,15 @@ impl ImageView {
         let work = cx
             .background_executor()
             .spawn(async move { probe_image_page(&path, target, page) });
+        // #462: the file's recorded resolution travels with the probe, so
+        // the printout scale definition has an honest dpi on every reload.
+        let dpi_path = self.path.clone();
+        let dpi_work = cx
+            .background_executor()
+            .spawn(async move { omni_core::presentation::image_dpi(&dpi_path) });
 
         self.load_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let outcome = work.await;
+            let (outcome, dpi) = futures::future::join(work, dpi_work).await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     if let Ok(
@@ -3226,6 +3275,7 @@ impl ImageView {
                     return;
                 }
                 this.shell.watch.observe(outcome.stamp);
+                this.dpi = dpi;
                 this.file_size = outcome.file_size;
                 this.format = outcome.format;
                 let orientation = outcome.exif.orientation;
@@ -3520,13 +3570,13 @@ impl ImageView {
         cx.notify();
     }
 
-    /// Esc leaves a slideshow or the resize dialog; Esc and Return drive crop
-    /// mode; otherwise keys pass through.
+    /// Esc drops the loupe lens, then the resize dialog; Esc and Return
+    /// drive crop mode; otherwise keys pass through.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        if event.keystroke.key == "escape" && self.stop_slideshow(cx) {
+        if event.keystroke.key == "escape" && self.loupe.dismiss(cx) {
             cx.stop_propagation();
             return;
         }
@@ -3579,6 +3629,10 @@ impl ImageView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.loupe.active() {
+            self.loupe_pointer(event.position);
+            cx.notify();
+        }
         if !event.dragging() {
             self.drag_last = None;
             self.crop_drag_end();
@@ -3751,9 +3805,6 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         if let Some(notice) = image.edit_notice.as_deref() {
             info.prepend(notice);
         }
-        if image.slideshow_running() {
-            info.prepend(&format!("Slideshow {} s", image.slideshow_seconds()));
-        }
         if let Some(frames) = image.frames.as_ref()
             && image.is_animated()
             && !image.transport.playing
@@ -3852,6 +3903,17 @@ impl Focusable for ImageView {
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_cache_result(cx);
+        // #462: the 100% unit follows the live scale definition and the
+        // screen's own metrics; SVG has no image pixels to scale.
+        self.display_unit = if self.format == "SVG" {
+            1.0
+        } else {
+            omni_core::presentation::image_points_per_pixel(
+                crate::slideshow::viewer_settings(cx).actual_size,
+                crate::slideshow::display_metrics(window, cx),
+                self.dpi,
+            )
+        };
         // The Adjust Color panel (#450) always derives through the `turned`
         // path: even a neutral draft flows through it so the histogram has a
         // display raster to bin, and a non-neutral draft folds in as the
@@ -4037,7 +4099,11 @@ impl Render for ImageView {
             )
             .relative()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            // #462: the Viewer Canvas Background preference, live.
+            .bg(crate::slideshow::canvas_color(
+                crate::slideshow::viewer_settings(cx),
+                cx,
+            ))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -4058,6 +4124,7 @@ impl Render for ImageView {
             .children(self.live_text_overlay(cx))
             .children(self.resize_card(cx))
             .children(self.export_card(cx))
+            .children(self.loupe_lens(cx))
             .children(self.adjust_card(cx))
             .children(self.profile_card(cx))
             .children(self.edit_toolbar(cx))

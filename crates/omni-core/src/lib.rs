@@ -76,6 +76,7 @@ pub mod pdf_reading;
 pub mod pdf_redact;
 pub mod pdf_selection;
 pub mod pdf_signature;
+pub mod presentation;
 pub mod print_options;
 pub mod python_completions;
 pub mod python_indent;
@@ -1845,6 +1846,8 @@ font_size = 16
                 show_hidden_files: false,
                 model3d: Default::default(),
                 pdf_author: String::new(),
+                canvas_background: Default::default(),
+                actual_size: Default::default(),
                 shortcuts: BTreeMap::new(),
             }
         );
@@ -1884,6 +1887,8 @@ font_size = 16
             show_hidden_files: true,
             model3d: Default::default(),
             pdf_author: String::new(),
+            canvas_background: Default::default(),
+            actual_size: Default::default(),
             shortcuts: BTreeMap::from([("save".into(), "cmd-s".into())]),
         };
         let encoded = toml::to_string(&settings)?;

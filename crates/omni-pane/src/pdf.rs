@@ -2,12 +2,14 @@ mod crop;
 mod draw;
 mod export;
 mod inspect;
+mod loupe;
 mod markup;
 mod ocr;
 mod permissions;
 mod redact;
 mod shapes;
 mod signatures;
+mod slides;
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
@@ -337,6 +339,17 @@ pub(crate) struct RasterBitmap {
     width: u32,
     height: u32,
     bgra: Vec<u8>,
+}
+
+impl RasterBitmap {
+    /// The worker draws BGRA; consumers want RGBA (#462).
+    pub(crate) fn into_rgba_image(self) -> Option<RgbaImage> {
+        let mut rgba = self.bgra;
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        RgbaImage::from_raw(self.width, self.height, rgba)
+    }
 }
 
 enum WorkerReq {
@@ -2030,6 +2043,12 @@ pub struct PdfView {
     page_editing: bool,
     /// Kept until dismissed so partial results and continuation stay visible.
     export_message: Option<String>,
+    /// The floating loupe lens (#462); state machine in `pdf::loupe`.
+    loupe: loupe::PdfLoupe,
+    /// Logical points one stored zoom unit covers (#462): 1 under the
+    /// pixel definition, screen-ppi/72 under the printout definition.
+    /// Refreshed at render so HUD, zoom input and dispatch agree.
+    print_unit: f64,
     /// Inline HUD edit inputs: click-to-edit zoom percentage and page number.
     zoom_input: Entity<InputState>,
     page_input: Entity<InputState>,
@@ -2287,6 +2306,8 @@ impl PdfView {
             matches_by_page: HashMap::new(),
             active_match: None,
             selection_page: None,
+            loupe: Default::default(),
+            print_unit: 1.0,
             selection_model: omni_core::pdf_selection::SelectionModel::default(),
             selection_drag: None,
             link_cache: HashMap::new(),
@@ -2388,7 +2409,9 @@ impl PdfView {
     }
 
     fn zoom_label(&self) -> String {
-        let scale = self.current_effective_scale();
+        // Stored zoom is a ratio of the 100% unit (#462); display relative
+        // percentages so 100% always names the chosen definition.
+        let scale = self.current_effective_scale() / self.print_unit.max(0.001);
         let pct = (scale * 100.0).round() as i64;
         if self.zoom.is_fit_page() {
             format!("{pct}% (Fit Page)")
@@ -2430,11 +2453,37 @@ impl PdfView {
     /// card through the pdfium worker's existing `WorkerReq::Raster` seam at
     /// thumbnail scale, without touching this tab's `page_cache` or
     /// `thumbnails` LRU. Returns `None` if the document is not loaded yet.
+    /// A raster of `page` at `display_scale` (page points to points),
+    /// answered on the pdfium worker thread, plus the page's point size.
+    /// #462: the shared request behind the loupe lens and the slideshow.
+    pub(crate) fn spawn_page_raster_reply(
+        &self,
+        page: u32,
+        display_scale: f64,
+    ) -> Option<(oneshot::Receiver<Result<RasterBitmap, String>>, (f64, f64))> {
+        let doc = self.doc.as_ref()?;
+        let worker = self.worker.as_ref()?;
+        let &(w, h) = self.page_sizes.get(page as usize)?;
+        let (pixel_w, pixel_h) = target_raster_dimensions(w, h, display_scale, self.backing_scale);
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Raster {
+                doc_id: doc.id,
+                page_index: page,
+                pixel_w,
+                pixel_h,
+                expected_gen: 0,
+                active_gen: Arc::new(AtomicU64::new(0)),
+                reply: tx,
+            })
+            .ok()?;
+        Some((rx, (w, h)))
+    }
+
     pub(crate) fn spawn_inspector_thumbnail(
         &self,
     ) -> Option<(oneshot::Receiver<Result<RasterBitmap, String>>, String)> {
-        let doc = self.doc.as_ref()?;
-        let worker = self.worker.as_ref()?;
         let &(w, h) = self.page_sizes.first()?;
         if w <= 0.0 || h <= 0.0 {
             return None;
@@ -2445,10 +2494,11 @@ impl PdfView {
         let pixel_w = (w * scale).round().clamp(16.0, max_w) as u32;
         let pixel_h = (h * scale).round().clamp(16.0, max_h) as u32;
         let (tx, rx) = oneshot::channel();
-        worker
+        self.worker
+            .as_ref()?
             .tx
             .send(WorkerReq::Raster {
-                doc_id: doc.id,
+                doc_id: self.doc.as_ref()?.id,
                 page_index: 0,
                 pixel_w,
                 pixel_h,
@@ -2755,7 +2805,8 @@ impl PdfView {
         if self.page_editing {
             self.page_editing = false;
         }
-        let pct = (self.current_effective_scale() * 100.0).round() as i64;
+        let pct =
+            (self.current_effective_scale() / self.print_unit.max(0.001) * 100.0).round() as i64;
         self.zoom_input.update(cx, |input, cx| {
             input.set_value(&pct.to_string(), window, cx);
             input.focus(window, cx);
@@ -2779,7 +2830,8 @@ impl PdfView {
             && !self.page_sizes.is_empty()
         {
             let old_scale = self.current_effective_scale();
-            self.zoom.set_scale(scale);
+            // The typed percentage is relative to the 100% unit (#462).
+            self.zoom.set_scale(scale * self.print_unit);
             let new_scale = self.current_effective_scale();
             let anchor_y = px_f64(self.viewport_bounds.size.height).max(1.0) * 0.5;
             self.adjust_scroll_for_scale_change(old_scale, new_scale, anchor_y);
@@ -3957,6 +4009,11 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) {
         use crate::viewer_commands::PdfCommand;
+        // The loupe owns Escape while it is up (#462); the find bar's own
+        // CloseFind binding answers only once the lens is down.
+        if cmd == PdfCommand::CloseFind && loupe::dismiss(self, cx) {
+            return;
+        }
         if self.permission_dialog.is_some() {
             match cmd {
                 PdfCommand::CloseFind | PdfCommand::CancelHudEdit => {
@@ -3969,6 +4026,7 @@ impl PdfView {
             return;
         }
         match cmd {
+            PdfCommand::ToggleLoupe => self.toggle_loupe(window, cx),
             PdfCommand::Crop => self.begin_crop(window, cx),
             PdfCommand::CropPage | PdfCommand::CropPages => {
                 self.apply_crop(matches!(cmd, PdfCommand::CropPages), window, cx)
@@ -4085,7 +4143,12 @@ impl PdfView {
                     PdfCommand::ZoomBy(factor) => self.zoom.zoom_by_factor(old_scale, factor),
                     PdfCommand::ZoomFit => self.zoom.reset_fit(),
                     PdfCommand::ZoomFitPage => self.zoom.set_fit_page(),
-                    PdfCommand::ZoomActual => self.zoom.set_actual_size(),
+                    PdfCommand::ZoomActual => {
+                        // #462: 100% under the printout definition puts the
+                        // page at its physical size; stored zoom stays a
+                        // ratio of the definition's unit.
+                        self.zoom.set_scale(self.print_unit);
+                    }
                     _ => unreachable!(),
                 }
                 let new_scale = self.current_effective_scale();
@@ -5617,9 +5680,13 @@ impl PdfView {
             }
             return;
         }
+        let loupe_moved = self.loupe_pointer(event.position);
         self.selection_drag_to(event.position, event.dragging());
         if self.probed && self.error.is_none() && !self.page_sizes.is_empty() {
             self.reveal_hud(window, cx);
+        }
+        if loupe_moved {
+            cx.notify();
         }
     }
 
@@ -7189,6 +7256,10 @@ impl Focusable for PdfView {
 
 impl Render for PdfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.print_unit = omni_core::presentation::pdf_points_per_point(
+            crate::slideshow::viewer_settings(cx).actual_size,
+            crate::slideshow::display_metrics(window, cx),
+        );
         let run_cb = self.shell.workspace_run.clone();
         // #444: the signature capture panel renders above the page area.
         let signature_panel = self.render_signature_panel(cx);
@@ -7332,7 +7403,11 @@ impl Render for PdfView {
             .flex_col()
             .relative()
             .overflow_hidden()
-            .bg(cx.theme().muted)
+            // #462: the Viewer Canvas Background preference, live.
+            .bg(crate::slideshow::canvas_color(
+                crate::slideshow::viewer_settings(cx),
+                cx,
+            ))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -7363,7 +7438,8 @@ impl Render for PdfView {
                 self.permission_dialog.is_none() && self.crop.is_none(),
                 |el| el.child(self.render_hud_overlay(window, cx)),
             )
-            .when_some(signature_panel, |el, panel| el.child(panel));
+            .when_some(signature_panel, |el, panel| el.child(panel))
+            .children(self.loupe_lens(cx));
 
         div()
             .id("pdf-viewer-menu")

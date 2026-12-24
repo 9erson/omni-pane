@@ -44,10 +44,9 @@ pub(crate) enum ImageViewCommand {
     FlipViewVertical,
     /// Save a copy to a destination and format chosen in the save panel.
     Export,
-    /// Advance through the folder on a timer until navigation or Esc.
-    StartSlideshow,
-    StopSlideshow,
-    CycleSlideshowInterval,
+    /// Toggle the floating loupe magnifier (#462): a cursor-following lens
+    /// that samples real pixels without changing the tab's zoom.
+    ToggleLoupe,
     /// Enter in-canvas crop mode on a croppable source.
     Crop,
     /// Cycle the crop rectangle's aspect constraint between freeform and the
@@ -316,9 +315,7 @@ impl ImageViewCommand {
             | Self::Export
             | Self::ExportAsPdf
             | Self::ExportWith(_)
-            | Self::StartSlideshow
-            | Self::StopSlideshow
-            | Self::CycleSlideshowInterval
+            | Self::ToggleLoupe
             | Self::Crop
             | Self::CycleCropAspect
             | Self::ApplyCrop { .. }
@@ -383,6 +380,10 @@ pub(crate) enum PdfCommand {
     /// viewport (width and height), re-fitting live on pane resize.
     ZoomFitPage,
     ZoomActual,
+    /// Toggle the floating loupe magnifier (#462) over the current page.
+    /// Dismissed by the same verb or by Escape (via CloseFind, which the
+    /// `!Input` context already binds).
+    ToggleLoupe,
     NextPage,
     PreviousPage,
     /// Go Back over the PDF's internal jump history (#436): the prior page
@@ -991,9 +992,7 @@ mod tests {
             ImageViewCommand::SaveCopy,
             ImageViewCommand::RevertToSaved,
             ImageViewCommand::Export,
-            ImageViewCommand::StartSlideshow,
-            ImageViewCommand::StopSlideshow,
-            ImageViewCommand::CycleSlideshowInterval,
+            ImageViewCommand::ToggleLoupe,
             ImageViewCommand::Crop,
             ImageViewCommand::OpenResize,
             ImageViewCommand::OpenAdjustColor,

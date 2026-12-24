@@ -50,6 +50,10 @@ pub struct Settings {
     /// The default annotation author (#442), applied to newly created PDF
     /// highlights and sticky notes. Empty means unattributed.
     pub pdf_author: String,
+    /// The colour behind images and PDF pages (#462).
+    pub canvas_background: crate::presentation::CanvasBackground,
+    /// What 100% zoom means (#462).
+    pub actual_size: crate::presentation::ScaleDefinition,
     pub shortcuts: BTreeMap<String, String>,
 }
 
@@ -92,6 +96,8 @@ impl Default for Settings {
             show_hidden_files: false,
             model3d: ModelDefaults::default(),
             pdf_author: String::new(),
+            canvas_background: Default::default(),
+            actual_size: Default::default(),
             shortcuts: BTreeMap::new(),
         }
     }
@@ -153,6 +159,20 @@ mod tests {
         let written = toml::to_string_pretty(&settings).expect("serialize");
         let parsed = Settings::parse(&written).expect("re-parse");
         assert_eq!(parsed.pdf_author, "Gerson Nazareth");
+    }
+
+    #[test]
+    fn viewer_preferences_default_for_old_files_and_round_trip() {
+        use crate::presentation::{CanvasBackground, ScaleDefinition};
+        let old = Settings::parse("font_size = 13\n").expect("legacy file parses");
+        assert_eq!(old.canvas_background, CanvasBackground::System);
+        assert_eq!(old.actual_size, ScaleDefinition::Pixel);
+        let written = "canvas_background = \"dark-gray\"\nactual_size = \"print\"\n";
+        let chosen = Settings::parse(written).expect("new keys parse");
+        assert_eq!(chosen.canvas_background, CanvasBackground::DarkGray);
+        assert_eq!(chosen.actual_size, ScaleDefinition::Print);
+        let again = Settings::parse(&toml::to_string_pretty(&chosen).unwrap()).unwrap();
+        assert_eq!(again, chosen);
     }
 
     #[test]

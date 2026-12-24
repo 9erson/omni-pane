@@ -2160,6 +2160,9 @@ impl Render for Workspace {
                     }),
             )
             .child(self.toast_pills(cx))
+            // #462: the slideshow sits above the panes and beneath the
+            // palette, so ⌘K still works mid-show.
+            .children(self.slideshow_overlay(w, cx))
             .child(self.render_overlay(w, cx))
             // The controlled pane-menu popover (non-macOS) renders last, above
             // every overlay sibling; its guard keeps browsers hidden beneath it.

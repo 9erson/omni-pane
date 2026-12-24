@@ -23,6 +23,9 @@ pub(crate) const KEY_CTX_IMAGE: &str = "ImageViewer";
 /// The image canvas with no text field (Adjust Size) focused, for bare keys
 /// that fields need to type.
 const KEY_CTX_IMAGE_CANVAS: &str = "ImageViewer && !Input";
+/// The full-screen slideshow overlay (#462); it owns focus while showing,
+/// so its bindings never collide with the hidden tab's own keys.
+pub(crate) const KEY_CTX_SLIDESHOW: &str = "Slideshow";
 pub(crate) const KEY_CTX_PDF: &str = "PdfViewer";
 pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
 pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
@@ -384,6 +387,61 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Always,
     ),
     spec("Zen Mode", Command::Zen, CommandScope::Always),
+    spec(
+        "Start Slideshow",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::Start),
+        CommandScope::Always,
+    ),
+    spec(
+        "Stop Slideshow",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::Stop),
+        CommandScope::Always,
+    ),
+    spec(
+        "Pause or Resume Slideshow",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::TogglePlayPause),
+        CommandScope::Always,
+    ),
+    spec(
+        "Next Slide",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::Next),
+        CommandScope::Always,
+    ),
+    spec(
+        "Previous Slide",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::Previous),
+        CommandScope::Always,
+    ),
+    spec(
+        "Slideshow Fit or Actual Size",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::ToggleFitActual),
+        CommandScope::Always,
+    ),
+    spec(
+        "Cycle Slideshow Interval",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::CycleInterval),
+        CommandScope::Always,
+    ),
+    spec(
+        "Zoom All In",
+        Command::ZoomAll(crate::slideshow::ZoomAll::In),
+        CommandScope::Always,
+    ),
+    spec(
+        "Zoom All Out",
+        Command::ZoomAll(crate::slideshow::ZoomAll::Out),
+        CommandScope::Always,
+    ),
+    spec(
+        "Zoom All to Fit",
+        Command::ZoomAll(crate::slideshow::ZoomAll::Fit),
+        CommandScope::Always,
+    ),
+    spec(
+        "Actual Size on All",
+        Command::ZoomAll(crate::slideshow::ZoomAll::Actual),
+        CommandScope::Always,
+    ),
     spec("Toggle Explorer", Command::Explorer, CommandScope::Always),
     spec(
         "Toggle Hidden Files",
@@ -603,18 +661,8 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
-        "Start Slideshow",
-        img(ImageViewCommand::StartSlideshow),
-        CommandScope::Viewer(ViewerKind::Image),
-    ),
-    spec(
-        "Stop Slideshow",
-        img(ImageViewCommand::StopSlideshow),
-        CommandScope::Viewer(ViewerKind::Image),
-    ),
-    spec(
-        "Cycle Slideshow Interval",
-        img(ImageViewCommand::CycleSlideshowInterval),
+        "Toggle Loupe",
+        img(ImageViewCommand::ToggleLoupe),
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
@@ -960,6 +1008,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Fit Page",
         pdf(PdfCommand::ZoomFitPage),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Toggle Loupe",
+        pdf(PdfCommand::ToggleLoupe),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
@@ -2452,6 +2505,37 @@ pub(crate) fn rebindable_shortcuts() -> Vec<(&'static str, Command)> {
 
 /// Viewer key-context bindings: `(key, command, context)`.
 pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
+    // #462: the slideshow overlay's own keys, bound in its key context.
+    (
+        "escape",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::Stop),
+        KEY_CTX_SLIDESHOW,
+    ),
+    (
+        "right",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::Next),
+        KEY_CTX_SLIDESHOW,
+    ),
+    (
+        "left",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::Previous),
+        KEY_CTX_SLIDESHOW,
+    ),
+    (
+        "space",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::TogglePlayPause),
+        KEY_CTX_SLIDESHOW,
+    ),
+    (
+        "f",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::ToggleFitActual),
+        KEY_CTX_SLIDESHOW,
+    ),
+    (
+        "i",
+        Command::Slideshow(crate::slideshow::SlideshowCommand::CycleInterval),
+        KEY_CTX_SLIDESHOW,
+    ),
     // Editor find field (#502)
     ("enter", find(FindVerb::Next), KEY_CTX_EDITOR_FIND_INPUT),
     (
@@ -2483,6 +2567,13 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("alt-right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
     ("left", img(ImageViewCommand::PreviousImage), KEY_CTX_IMAGE),
     ("right", img(ImageViewCommand::NextImage), KEY_CTX_IMAGE),
+    // #462: the loupe lens. The canvas-only context keeps the backtick
+    // typing a backtick inside text inputs (the SVG source editor).
+    (
+        "`",
+        img(ImageViewCommand::ToggleLoupe),
+        KEY_CTX_IMAGE_CANVAS,
+    ),
     ("pagedown", img(ImageViewCommand::NextPage), KEY_CTX_IMAGE),
     ("pageup", img(ImageViewCommand::PreviousPage), KEY_CTX_IMAGE),
     (
@@ -2612,6 +2703,9 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ),
     ("cmd-shift-g", pdf(PdfCommand::FindPrevious), KEY_CTX_PDF),
     ("escape", pdf(PdfCommand::CloseFind), KEY_CTX_PDF),
+    // #462: the loupe lens over PDF pages; outside inputs so the backtick
+    // still types in the HUD fields.
+    ("`", pdf(PdfCommand::ToggleLoupe), KEY_CTX_PDF_NON_INPUT),
     // #459: unified Print on ⌘P; the non-input form keeps HUD inputs' own
     // keystrokes untouched.
     ("cmd-p", Command::Print, KEY_CTX_PDF_NON_INPUT),
