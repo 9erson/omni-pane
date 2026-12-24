@@ -12,7 +12,7 @@ Personal **Bookmarks** (⌘B adds or removes one on the current page; ⌥⌘B op
 
 **PDF Metrics** in the Inspector shows the Media Box, Crop Box, and the active selection's coordinates and size. A palette command cycles the unit between points, inches, and centimeters (⌥⌘M); every value carries its unit.
 
-PDF-compatible **Adobe Illustrator** files (`.ai` with an embedded PDF stream) open here with the full viewer — search, zoom and text selection included. Illustrator files saved without a PDF stream stay out of the viewer and open as a read-only notice in the paged viewer instead. Apple **Localized PDF bundles** (`.lpdf`) resolve the localized PDF matching the system locale (falling back to English, then the first PDF inside the bundle) and open read-only here; the bundle's other locales stay untouched on disk.
+PDF-compatible **Adobe Illustrator** files (`.ai` with an embedded PDF stream) open here with the full viewer — search, zoom and text selection included. Illustrator files saved without a PDF stream stay out of the viewer and open as a read-only notice in the paged viewer instead. Apple **Localized PDF bundles** (`.lpdf`) resolve the localized PDF matching the preferred macOS language (falling back to the same language in another region, English, then the first PDF inside the bundle) and open read-only here, including when activated from Files or the Explorer; the bundle's other locales stay untouched on disk.
 
 The Inspector also shows dimensions, rotation, text coverage, fonts, and annotation and form counts for the current page as it loads. It also shows the PDF version, access state, producer, creator, and document dates when available. The viewer examines the first 2,048 bookmarks and lists up to 256 annotations and 16 fonts per page.
 
