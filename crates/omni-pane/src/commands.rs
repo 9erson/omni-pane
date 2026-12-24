@@ -756,7 +756,8 @@ fn build_menus() -> Vec<Menu> {
 
 fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<MenuItem> {
     use crate::menu_bar::{MenuEntry, OsEdit};
-    entries
+    let exports = crate::menu_refresh::export_rows();
+    crate::menu_bar::present(entries, !exports.is_empty())
         .iter()
         .map(|entry| match entry {
             MenuEntry::Item {
@@ -793,6 +794,13 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
                 items: render_menu_entries(items),
             }),
             MenuEntry::OpenWithMenu => open_with_menu_item(),
+            MenuEntry::ExportMenu => MenuItem::submenu(Menu {
+                name: "Export".into(),
+                items: exports
+                    .iter()
+                    .map(|&(label, command)| MenuItem::action(label, Run { command }))
+                    .collect(),
+            }),
             MenuEntry::OpenRecentMenu => MenuItem::submenu(Menu {
                 name: "Open Recent".into(),
                 items: crate::menu_refresh::recent_rows()
@@ -3412,6 +3420,12 @@ impl Workspace {
             epub_selection_live: self.epub_selection_live(cx),
             path_facts,
         }
+    }
+
+    /// The active tab's File > Export rows (#657).
+    pub(crate) fn export_rows(&self, w: &Window, cx: &App) -> Vec<(&'static str, Command)> {
+        let gate = self.command_gate(w, cx);
+        crate::command_registry::export_rows(|command| gate.allows(command))
     }
 
     pub(super) fn palette_matches(&self, w: &Window, cx: &App) -> Vec<(String, Command)> {

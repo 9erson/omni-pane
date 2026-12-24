@@ -4,7 +4,7 @@
 //! registry's applicability guards, so palette, ⌘K and the Inspector agree
 //! on what a tab can do. No GPUI, window or workspace state involved.
 
-use crate::command_registry::{CommandScope, PALETTE_COMMANDS, command_applies};
+use crate::command_registry::{CommandScope, PALETTE_COMMANDS, command_applies, is_export};
 use crate::commands::Command;
 use omni_core::Tab;
 #[cfg(test)]
@@ -702,6 +702,33 @@ mod sections_tests {
     }
 }
 
+/// Everything the Transforms section lists: the tab's [`inspector_transforms`]
+/// plus the image viewer's rail verbs, which replace them for a multipage
+/// TIFF. Marked exports live in File > Export instead (#657).
+pub(crate) fn inspector_rows(
+    tab: Option<&Tab>,
+    sniffed_json_language: Option<&str>,
+    pathed_json_language: Option<&str>,
+    active_path: Option<&Path>,
+    image: Option<&crate::viewer::ImageView>,
+) -> Vec<(&'static str, Command)> {
+    let mut rows = if image.is_some_and(|view| view.is_multipage_tiff()) {
+        Vec::new()
+    } else {
+        inspector_transforms(
+            tab,
+            sniffed_json_language,
+            pathed_json_language,
+            active_path,
+        )
+    };
+    if let Some(view) = image {
+        rows.extend(view.rail_commands());
+    }
+    rows.retain(|(_, command)| !is_export(command));
+    rows
+}
+
 /// The applicable Inspector transform rows for the active tab, in registry
 /// order: the 8 text transforms on any editor tab, the 3 JSON verbs added
 /// on JSON editors (`.json` by path or JSON-sniffed content), the image
@@ -778,6 +805,7 @@ pub(crate) fn inspector_transforms(
                 ))
             )
         })
+        .filter(|spec| !spec.export)
         .filter(|spec| {
             command_applies(
                 tab,
@@ -956,8 +984,6 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Convert to JPEG",
-                "Convert to WebP",
                 "Resize 50%",
                 "Resize 25%",
                 "Rotate 90° CW",
@@ -981,8 +1007,6 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Convert to PNG",
-                "Convert to WebP",
                 "Resize 50%",
                 "Resize 25%",
                 "Rotate 90° CW",
@@ -996,14 +1020,11 @@ mod tests {
     }
 
     #[test]
-    fn heic_and_avif_tabs_list_cross_format_converts_only() {
+    fn heic_and_avif_tabs_offer_only_exports_so_transforms_hide() {
         for path in ["/tmp/photo.heic", "/tmp/photo.heif", "/tmp/photo.avif"] {
-            let rows =
-                inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None);
-            let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
-            assert_eq!(
-                labels,
-                ["Convert to PNG", "Convert to JPEG", "Convert to WebP"],
+            assert!(
+                inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None)
+                    .is_empty(),
                 "{path}"
             );
         }
@@ -1122,7 +1143,11 @@ mod tests {
             if matches!(source, MediaSource::Pdf { .. }) {
                 rows.retain(|(label, _)| !label.ends_with('…'));
             }
-            let presets = presets_for(&source);
+            // Marked exports are File > Export's, not the Inspector's (#657).
+            let presets: Vec<_> = presets_for(&source)
+                .into_iter()
+                .filter(|p| !is_export(&preset_command(p)))
+                .collect();
             assert_eq!(rows.len(), presets.len(), "{source:?}");
             for (_, cmd) in &rows {
                 assert!(matches!(

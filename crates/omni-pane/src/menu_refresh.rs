@@ -107,6 +107,31 @@ pub(crate) fn enabled(command: &crate::commands::Command) -> bool {
         || PRINTABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A File > Export row: registry label and command.
+pub(crate) type ExportRow = (&'static str, crate::commands::Command);
+
+/// `None` while the export list is unchanged, so the bar stays as installed.
+pub(crate) fn plan_exports(prev: &[ExportRow], next: &[ExportRow]) -> Option<Vec<ExportRow>> {
+    (prev != next).then(|| next.to_vec())
+}
+
+static EXPORT_ROWS: Mutex<Vec<ExportRow>> = Mutex::new(Vec::new());
+
+/// Returns `true` when the File > Export list changed and the native menu bar
+/// must be re-installed.
+pub(crate) fn refresh_exports(rows: &[ExportRow]) -> bool {
+    let mut guard = EXPORT_ROWS.lock().expect("export rows mutex");
+    let Some(next) = plan_exports(&guard, rows) else {
+        return false;
+    };
+    *guard = next;
+    true
+}
+
+pub(crate) fn export_rows() -> Vec<ExportRow> {
+    EXPORT_ROWS.lock().expect("export rows mutex").clone()
+}
+
 /// Most rows the File > Open Recent submenu shows (#508).
 pub(crate) const RECENT_ROWS: usize = 10;
 
@@ -332,6 +357,16 @@ mod tests {
         assert_eq!(plan_recents(&Some(state.clone()), &recents), None);
         recents.swap(0, 3);
         assert!(plan_recents(&Some(state), &recents).is_some());
+    }
+
+    #[test]
+    fn export_list_rebuilds_only_when_it_changes() {
+        use crate::commands::Command;
+        let rows = [("Export…", Command::Save)];
+        assert_eq!(plan_exports(&[], &[]), None);
+        assert_eq!(plan_exports(&[], &rows), Some(rows.to_vec()));
+        assert_eq!(plan_exports(&rows, &rows), None);
+        assert_eq!(plan_exports(&rows, &[]), Some(Vec::new()));
     }
 
     #[test]

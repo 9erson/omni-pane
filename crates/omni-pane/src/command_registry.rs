@@ -183,6 +183,9 @@ pub(crate) struct CommandSpec {
     pub(crate) label: &'static str,
     pub(crate) command: Command,
     pub(crate) scope: CommandScope,
+    /// A separate-output export (#657): listed under File > Export and left
+    /// out of the Inspector's Transforms. The only record of that fact.
+    pub(crate) export: bool,
 }
 
 const fn model3d(c: Model3dCommand) -> Command {
@@ -221,7 +224,33 @@ const fn spec(label: &'static str, command: Command, scope: CommandScope) -> Com
         label,
         command,
         scope,
+        export: false,
     }
+}
+
+/// A [`spec`] row marked as a separate-output export.
+const fn export(label: &'static str, command: Command, scope: CommandScope) -> CommandSpec {
+    CommandSpec {
+        export: true,
+        ..spec(label, command, scope)
+    }
+}
+
+/// Whether `command` is a marked separate-output export.
+pub(crate) fn is_export(command: &Command) -> bool {
+    PALETTE_COMMANDS
+        .iter()
+        .any(|spec| spec.export && spec.command == *command)
+}
+
+/// The File > Export rows: every marked row `allows` passes, in registry
+/// order with registry labels.
+pub(crate) fn export_rows(allows: impl Fn(&Command) -> bool) -> Vec<(&'static str, Command)> {
+    PALETTE_COMMANDS
+        .iter()
+        .filter(|spec| spec.export && allows(&spec.command))
+        .map(|spec| (spec.label, spec.command))
+        .collect()
 }
 
 /// Static palette command table (zero heap allocation to iterate or search).
@@ -739,12 +768,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         img(ImageViewCommand::ToggleTiffThumbnails),
         CommandScope::Viewer(ViewerKind::Image),
     ),
-    spec(
+    export(
         "Export Current Page",
         img(ImageViewCommand::ExportCurrentPage),
         CommandScope::Viewer(ViewerKind::Image),
     ),
-    spec(
+    export(
         "Export All Pages",
         img(ImageViewCommand::ExportAllPages),
         CommandScope::Viewer(ViewerKind::Image),
@@ -764,17 +793,17 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         img(ImageViewCommand::ToggleFrameStrip),
         CommandScope::Viewer(ViewerKind::Image),
     ),
-    spec(
+    export(
         "Export Current Frame as PNG",
         img(ImageViewCommand::ExportCurrentFrame),
         CommandScope::Viewer(ViewerKind::Image),
     ),
-    spec(
+    export(
         "Export…",
         img(ImageViewCommand::Export),
         CommandScope::Viewer(ViewerKind::Image),
     ),
-    spec(
+    export(
         "Export as PDF…",
         img(ImageViewCommand::ExportAsPdf),
         CommandScope::Viewer(ViewerKind::Image),
@@ -849,17 +878,17 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         img(ImageViewCommand::SaveCopy),
         CommandScope::Viewer(ViewerKind::Image),
     ),
-    spec(
+    export(
         "Convert to PNG",
         img(ImageViewCommand::ConvertToPng),
         CommandScope::Viewer(ViewerKind::Image),
     ),
-    spec(
+    export(
         "Convert to JPEG",
         img(ImageViewCommand::ConvertToJpeg),
         CommandScope::Viewer(ViewerKind::Image),
     ),
-    spec(
+    export(
         "Convert to WebP",
         img(ImageViewCommand::ConvertToWebP),
         CommandScope::Viewer(ViewerKind::Image),
@@ -3834,6 +3863,79 @@ mod toggle_hidden_files_tests {
     /// ⌘. default, no Files-context binding, and exactly one Explorer &
     /// Files cheatsheet row with canonical ⌘. glyph and live override
     /// support.
+    /// #657: the export list is the marked rows that pass the gate, in
+    /// registry order with registry labels.
+    #[test]
+    fn export_rows_list_the_applicable_marked_image_rows_in_registry_order() {
+        let labels = |path: &str, kind: ViewerKind| {
+            let tab = Tab {
+                resource: Resource::Media {
+                    path: path.into(),
+                    state: MediaState::for_kind(kind),
+                },
+                pinned: false,
+                preview: false,
+            };
+            export_rows(|command| {
+                command_applies(Some(&tab), None, None, None, false, &[], command)
+            })
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect::<Vec<_>>()
+        };
+        // Page and frame rows need a loaded view's answer on top of this
+        // scope-only gate, which is what the windowed tests cover.
+        const FRAMES: [&str; 3] = [
+            "Export Current Page",
+            "Export All Pages",
+            "Export Current Frame as PNG",
+        ];
+        assert_eq!(
+            labels("/tmp/a.png", ViewerKind::Image),
+            [
+                &FRAMES[..],
+                &[
+                    "Export…",
+                    "Export as PDF…",
+                    "Convert to JPEG",
+                    "Convert to WebP"
+                ]
+            ]
+            .concat()
+        );
+        let folder = Tab {
+            resource: Resource::Directory("/tmp".into()),
+            pinned: false,
+            preview: false,
+        };
+        assert!(
+            export_rows(|command| {
+                command_applies(Some(&folder), None, None, None, false, &[], command)
+            })
+            .is_empty(),
+            "nothing marked applies to a directory yet"
+        );
+        assert!(export_rows(|_| false).is_empty());
+        // Saves, copies and in-place transforms are never listed.
+        let marked: Vec<_> = export_rows(|_| true).into_iter().map(|r| r.0).collect();
+        for excluded in [
+            "Save As",
+            "Save Image Copy",
+            "Resize 50%",
+            "Rotate 90° CW",
+            "Crop Center Square",
+            "Compress",
+            "Strip Metadata Copy",
+            "Remove Location Info…",
+        ] {
+            assert!(
+                palette_iter().any(|(label, _)| label == excluded),
+                "{excluded}"
+            );
+            assert!(!marked.contains(&excluded), "{excluded}");
+        }
+    }
+
     #[test]
     fn toggle_hidden_files_registers_once_and_globally() {
         // Palette: exactly one row, always applicable.

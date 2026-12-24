@@ -1,0 +1,201 @@
+//! Windowed tests for File > Export (#657): what the active tab lists, that
+//! a submenu item runs through the shared dispatch, and what stays in the
+//! Inspector's Transforms.
+
+use gpui::{AppContext as _, Entity, TestAppContext};
+use omni_core::Store;
+use std::path::{Path, PathBuf};
+
+use crate::commands::{Command, Run};
+use crate::tab_view::TabView;
+use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+use crate::{Database, Preferences, Workspace};
+
+type Window = gpui::WindowHandle<gpui_component::Root>;
+
+const TIFF: &[u8] = include_bytes!("../../omni-core/tests/fixtures/pages.tiff");
+
+fn animated_gif(path: &Path) {
+    use image::{Delay, Frame, Rgba, RgbaImage};
+    let file = std::fs::File::create(path).unwrap();
+    let frames = [[255, 0, 0, 255], [0, 255, 0, 255]].map(|color| {
+        Frame::from_parts(
+            RgbaImage::from_pixel(4, 4, Rgba(color)),
+            0,
+            0,
+            Delay::from_numer_denom_ms(60_000, 1),
+        )
+    });
+    image::codecs::gif::GifEncoder::new(file)
+        .encode_frames(frames)
+        .unwrap();
+}
+
+fn setup(cx: &mut TestAppContext) -> (Window, Entity<Workspace>, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("omni-export-menu-{}", std::process::id()));
+    let dir = dir.join(omni_core_unique());
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 30, 30, 255]))
+        .save(dir.join("a.png"))
+        .unwrap();
+    std::fs::write(dir.join("notes.txt"), "text").unwrap();
+    std::fs::write(dir.join("pages.tiff"), TIFF).unwrap();
+    animated_gif(&dir.join("anim.gif"));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+    let captured = slot.clone();
+    let window = cx.add_window(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, omni_core::Session::default(), Vec::new(), window, cx));
+        *captured.borrow_mut() = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    window
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    let workspace = slot.borrow().clone().expect("workspace captured");
+    (window, workspace, dir)
+}
+
+fn omni_core_unique() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .to_string()
+}
+
+fn open(window: &Window, workspace: &Entity<Workspace>, path: PathBuf, cx: &mut TestAppContext) {
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.open_path(path, false, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn export_labels(
+    window: &Window,
+    workspace: &Entity<Workspace>,
+    cx: &mut TestAppContext,
+) -> Vec<&'static str> {
+    window
+        .update(cx, |_, window, cx| {
+            workspace
+                .read(cx)
+                .export_rows(window, cx)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect()
+        })
+        .unwrap()
+}
+
+fn inspector_labels(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Vec<&'static str> {
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let current = ws.state.current();
+        let image = match ws.views.get(&current) {
+            Some(TabView::Image(view)) => Some(view.read(cx)),
+            _ => None,
+        };
+        crate::inspector::inspector_rows(ws.state.tab(current), None, None, None, image)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn export_rows_follow_the_active_tab(cx: &mut TestAppContext) {
+    let (window, workspace, dir) = setup(cx);
+    open(&window, &workspace, dir.join("a.png"), cx);
+    let png = [
+        "Export…",
+        "Export as PDF…",
+        "Convert to JPEG",
+        "Convert to WebP",
+    ];
+    assert_eq!(export_labels(&window, &workspace, cx), png);
+
+    // Get Info binds the Inspector elsewhere; File still follows the tab.
+    workspace.update(cx, |ws, cx| ws.bind_inspected(dir.join("notes.txt"), cx));
+    assert_eq!(export_labels(&window, &workspace, cx), png);
+
+    open(&window, &workspace, dir.join("notes.txt"), cx);
+    assert!(export_labels(&window, &workspace, cx).is_empty());
+}
+
+#[gpui::test]
+fn animation_rows_appear_once_frames_load_and_leave_the_inspector(cx: &mut TestAppContext) {
+    let (window, workspace, dir) = setup(cx);
+    open(&window, &workspace, dir.join("anim.gif"), cx);
+    assert!(export_labels(&window, &workspace, cx).contains(&"Export Current Frame as PNG"));
+    let inspector = inspector_labels(&workspace, cx);
+    assert!(inspector.contains(&"Next Frame"), "{inspector:?}");
+    assert!(!inspector.contains(&"Export Current Frame as PNG"));
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn multipage_tiff_lists_page_exports_outside_the_inspector(cx: &mut TestAppContext) {
+    let (window, workspace, dir) = setup(cx);
+    open(&window, &workspace, dir.join("pages.tiff"), cx);
+    let exports = export_labels(&window, &workspace, cx);
+    assert_eq!(
+        exports[..2],
+        ["Export Current Page", "Export All Pages"],
+        "{exports:?}"
+    );
+    let inspector = inspector_labels(&workspace, cx);
+    assert!(inspector.contains(&"Next Page"), "{inspector:?}");
+    assert!(inspector.iter().all(|label| !label.starts_with("Export")));
+}
+
+#[gpui::test]
+fn submenu_items_and_inspector_transforms_run_through_the_shared_dispatch(cx: &mut TestAppContext) {
+    let (window, workspace, dir) = setup(cx);
+    open(&window, &workspace, dir.join("a.png"), cx);
+    let image = |command| Command::Viewer(ViewerCommand::Image(command));
+    window
+        .update(cx, |_, window, cx| {
+            let command = image(ImageViewCommand::ConvertToJpeg);
+            window.dispatch_action(Box::new(Run { command }), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let (toasts, mru) = workspace.read_with(cx, |ws, _| {
+        let toasts: Vec<_> = ws.toasts.toasts().iter().map(|t| t.text.clone()).collect();
+        (toasts, ws.command_mru.rank("Convert to JPEG"))
+    });
+    assert!(
+        dir.join("a.jpg").exists(),
+        "the menu item converted {files:?} {toasts:?} {mru:?}"
+    );
+
+    open(&window, &workspace, dir.join("a.png"), cx);
+    assert!(inspector_labels(&workspace, cx).contains(&"Resize 50%"));
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(image(ImageViewCommand::Resize50), window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let siblings: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("a-") && name.ends_with(".png"))
+        .collect();
+    assert_eq!(siblings.len(), 1, "the transform wrote its copy");
+}

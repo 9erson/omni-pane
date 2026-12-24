@@ -11,7 +11,6 @@
 //! bar's structure is testable without GPUI.
 
 use crate::commands::Command;
-use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 
 /// OS-integrated edit role for an item: AppKit routes Cut/Copy/Paste/
 /// SelectAll to the standard `cut:`/`copy:`/`paste:`/`selectAll:` selectors
@@ -54,6 +53,21 @@ pub(crate) enum MenuEntry {
     /// Dynamic `Open Recent` submenu (#508), expanded from the cached
     /// recents rows. No rows leave the OS to gray it out.
     OpenRecentMenu,
+    /// Dynamic `Export` submenu (#657): the active tab's marked export rows.
+    /// Omitted entirely when there are none; see [`present`].
+    ExportMenu,
+}
+
+/// The entries to install: without exports the Export slot is dropped and the
+/// separators that surrounded it collapse to one.
+pub(crate) fn present(entries: &[MenuEntry], has_exports: bool) -> Vec<MenuEntry> {
+    let mut kept: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|entry| has_exports || *entry != MenuEntry::ExportMenu)
+        .collect();
+    kept.dedup_by(|a, b| *a == MenuEntry::Separator && *b == MenuEntry::Separator);
+    kept
 }
 
 /// One top-level menu of the bar.
@@ -127,16 +141,8 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             cmd("Save", Command::Save),
             cmd("Save As…", Command::SaveAs),
             SEP,
-            // #453: image delivery, the same registry rows the palette and
-            // the image context menu run.
-            cmd(
-                "Export…",
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Export)),
-            ),
-            cmd(
-                "Export as PDF…",
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::ExportAsPdf)),
-            ),
+            // #657: every marked export the active tab offers.
+            MenuEntry::ExportMenu,
             SEP,
             // #459: the unified Print — native macOS printing for Image,
             // PDF and Browser tabs.
@@ -232,15 +238,18 @@ pub(crate) const fn menu_bar() -> &'static [MenuBarMenu] {
 }
 
 /// Iterate actionable items (including through submenus) in display order.
-/// The dynamic [`MenuEntry::OpenWithMenu`] slot is skipped: its contents are
-/// discovered applications, not declared `Command` leaves.
+/// The dynamic [`MenuEntry::OpenWithMenu`] and [`MenuEntry::ExportMenu`]
+/// slots are skipped: their contents are resolved at install time, not
+/// declared `Command` leaves.
 #[allow(dead_code)]
 pub(crate) fn items<'a>(entries: &'a [MenuEntry]) -> impl Iterator<Item = &'a MenuEntry> {
     entries.iter().flat_map(|entry| match entry {
         MenuEntry::Submenu { items: sub, .. } => {
             Box::new(items(sub)) as Box<dyn Iterator<Item = _>>
         }
-        MenuEntry::OpenWithMenu => Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>,
+        MenuEntry::OpenWithMenu | MenuEntry::ExportMenu => {
+            Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>
+        }
         _ => Box::new(std::iter::once(entry)),
     })
 }
@@ -310,8 +319,6 @@ mod tests {
                 "Open Folder…",
                 "Save",
                 "Save As…",
-                "Export…",
-                "Export as PDF…",
                 "Print…",
                 "Show in Finder",
                 "Open in Default Browser",
@@ -330,6 +337,27 @@ mod tests {
                 .filter(|e| matches!(e, MenuEntry::Separator))
                 .count(),
             6
+        );
+    }
+
+    #[test]
+    fn export_slot_is_omitted_with_its_extra_separator_when_empty() {
+        let file = menus().iter().find(|m| m.label == "File").expect("File");
+        let shown = present(file.items, true);
+        assert_eq!(shown, file.items);
+        let slot = shown
+            .iter()
+            .position(|e| *e == MenuEntry::ExportMenu)
+            .expect("Export slot");
+        assert_eq!(shown[slot - 1], MenuEntry::Separator);
+        assert_eq!(shown[slot + 1], MenuEntry::Separator);
+        let hidden = present(file.items, false);
+        assert!(!hidden.contains(&MenuEntry::ExportMenu));
+        assert_eq!(hidden.len(), file.items.len() - 2);
+        assert!(
+            !hidden
+                .windows(2)
+                .any(|pair| pair == [MenuEntry::Separator, MenuEntry::Separator])
         );
     }
 

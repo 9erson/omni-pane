@@ -1010,7 +1010,10 @@ impl Render for Workspace {
             && crate::menu_refresh::refresh_printable(
                 crate::print::print_target(self.state.tab(self.state.current())).is_some(),
             );
-        if targets_changed || recents_changed || print_changed {
+        // #657: File > Export follows the active window's active tab.
+        let exports_changed =
+            w.is_window_active() && crate::menu_refresh::refresh_exports(&self.export_rows(w, cx));
+        if targets_changed || recents_changed || print_changed || exports_changed {
             crate::commands::refresh_native_menus(cx);
         }
         let layout = if self.zen.is_on() {
@@ -1496,26 +1499,21 @@ impl Render for Workspace {
                                 Some(Resource::Editor(doc)) => self.json_gate_languages(*doc),
                                 _ => (String::new(), String::new()),
                             };
-                        let transforms = if transforms_tab.is_some()
-                            && let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&current_id)
-                            && view.read(cx).is_multipage_tiff()
-                        {
-                            view.read(cx).rail_commands()
-                        } else {
-                            let mut rows = crate::inspector::inspector_transforms(
-                                transforms_tab,
-                                Some(sniffed_json_language.as_str()),
-                                Some(pathed_json_language.as_str()),
-                                active_path,
-                            );
-                            if transforms_tab.is_some()
-                                && let Some(crate::tab_view::TabView::Image(view)) =
-                                    self.views.get(&current_id)
+                        let image = match self.views.get(&current_id) {
+                            Some(crate::tab_view::TabView::Image(view))
+                                if transforms_tab.is_some() =>
                             {
-                                rows.extend(view.read(cx).rail_commands());
+                                Some(view.read(cx))
                             }
-                            rows
+                            _ => None,
                         };
+                        let transforms = crate::inspector::inspector_rows(
+                            transforms_tab,
+                            Some(sniffed_json_language.as_str()),
+                            Some(pathed_json_language.as_str()),
+                            active_path,
+                            image,
+                        );
                         // #624: a multi-selection replaces single-target
                         // transforms with the batch verbs that apply to it.
                         let transforms = match &summary {
