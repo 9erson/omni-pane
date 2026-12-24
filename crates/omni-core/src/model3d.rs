@@ -27,15 +27,17 @@ pub enum CameraPreset {
     Bottom,
 }
 
+/// The shipped renderer is the software rasterizer (#425 deferral): Shaded
+/// (`Automatic`) or Wireframe. The never-shipped RealityKit/Storm/Raytracer
+/// variants were dropped; legacy persisted values deserialize to the default
+/// instead of failing a session restore.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Renderer {
-    #[default]
-    Automatic,
     Wireframe,
-    RealityKit,
-    Storm,
-    Raytracer,
+    #[default]
+    #[serde(other)]
+    Automatic,
 }
 
 fn magic(head: &[u8]) -> Option<&'static str> {
@@ -501,6 +503,21 @@ fn parse(m: &mut Metadata, b: &[u8], size: u64) -> Option<()> {
                 m.triangles = Some(n.into());
             } else {
                 b.trim_ascii_start().strip_prefix(b"solid")?;
+                // Many exporters write binary STLs whose 80-byte header
+                // begins with `solid`. A genuine ASCII STL shows `facet
+                // normal` right after that header, so its absence in a
+                // partial window means this is binary content that slipped
+                // past the byte-count check (e.g. trailing comment bytes);
+                // label it honestly instead of claiming ASCII.
+                if m.partial
+                    && !b
+                        .split(|c| *c == b'\n')
+                        .any(|l| l.trim_ascii_start().starts_with(b"facet normal"))
+                {
+                    m.format = "STL (binary, partially read)";
+                    m.meshes = Some(1);
+                    return Some(());
+                }
                 m.format = "STL (ASCII)";
                 if !m.partial {
                     let s = text()?;
@@ -647,7 +664,7 @@ mod tests {
 
     #[test]
     fn model3d_session_restores_non_default_settings() {
-        let json = serde_json::json!({"kind":"model3d","camera":"top","renderer":"storm","double_sided":true});
+        let json = serde_json::json!({"kind":"model3d","camera":"top","renderer":"wireframe","double_sided":true});
         let state: MediaState = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(state.kind(), ViewerKind::Model3d);
         assert_eq!(serde_json::to_value(state).unwrap(), json);
@@ -655,6 +672,18 @@ mod tests {
             serde_json::from_str::<MediaState>(r#"{"kind":"model3d"}"#).unwrap(),
             MediaState::for_kind(ViewerKind::Model3d)
         );
+    }
+
+    #[test]
+    fn legacy_renderer_values_restore_as_the_default_renderer() {
+        for legacy in ["storm", "reality-kit", "raytracer"] {
+            let json = serde_json::json!({"kind":"model3d","renderer":legacy});
+            let state: MediaState = serde_json::from_value(json).unwrap();
+            let MediaState::Model3d { renderer, .. } = state else {
+                panic!("expected model3d state");
+            };
+            assert_eq!(renderer, Renderer::Automatic);
+        }
     }
 
     #[test]
@@ -740,6 +769,28 @@ mod tests {
                 "{ext}"
             );
         }
+    }
+
+    #[test]
+    fn oversized_binary_stl_with_solid_header_is_not_mislabeled_as_ascii() {
+        // Binary STL content whose 80-byte header begins with `solid` and
+        // whose byte count misses the binary formula: without the facet
+        // check this scanned as "STL (ASCII)" with triangles=None.
+        let mut binary = vec![0u8; 84];
+        binary[..6].copy_from_slice(b"solid ");
+        binary[80..84].copy_from_slice(&1_000_000u32.to_le_bytes());
+        binary.extend_from_slice(&[0u8; 50]); // one triangle record
+        let size = READ_LIMIT + binary.len() as u64;
+        let m = inspect(Path::new("export.stl"), &binary, size).unwrap();
+        assert_eq!(m.format, "STL (binary, partially read)");
+        assert!(m.partial);
+        assert_eq!(m.triangles, None);
+        assert_eq!(m.meshes, Some(1));
+        // A genuinely partial ASCII STL keeps its honest ASCII label.
+        let ascii = b"solid scan\nfacet normal 0 0 1\n";
+        let m = inspect(Path::new("scan.stl"), &ascii[..], size).unwrap();
+        assert_eq!(m.format, "STL (ASCII)");
+        assert!(m.partial);
     }
 
     #[test]
