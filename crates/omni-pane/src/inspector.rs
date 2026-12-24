@@ -470,13 +470,15 @@ pub(crate) struct MetadataRowStyle {
     pub(crate) value_class: MetadataTextClass,
     /// The label ellipsizes inside its bounded column.
     pub(crate) label_truncates: bool,
-    /// The value ellipsizes on one line within the remaining width.
-    pub(crate) value_truncates: bool,
     /// #514: standard metadata values copy on click; headings and failure
     /// notices stay non-copyable so every Inspector surface agrees.
     pub(crate) copyable: bool,
-    /// The full untruncated value text when a hover tooltip is warranted.
-    pub(crate) tooltip_text: Option<String>,
+}
+
+impl MetadataRowStyle {
+    pub(crate) fn value_tooltip<'a>(&self, value: &'a str, displayed: &str) -> Option<&'a str> {
+        (self.role == MetadataRowRole::Standard && displayed != value).then_some(value)
+    }
 }
 
 /// #514: toast wording when clicking a copyable Inspector metadata value.
@@ -487,16 +489,6 @@ pub(crate) fn metadata_copy_toast(label: &str) -> String {
 /// Bounded width of the label column, in px. Fixed-capped so values keep
 /// most of the row and long labels ellipsize instead of widening the row.
 pub(crate) const METADATA_LABEL_COLUMN_PX: f32 = 96.0;
-
-/// Char budget past which a value is assumed to ellipsize in a narrow
-/// sidebar (value column ≈ sidebar width minus the bounded label column,
-/// at the Inspector's standard text size) and carries a hover tooltip.
-/// Approximation by design (GPUI-free): values are counted in scalars, so
-/// wide glyphs (CJK ≈ 13px/char) can show a tooltip while fully fitting,
-/// and a value that truncates in a very narrow sidebar under the budget
-/// goes without one. Render-side truncation is unconditional, so the only
-/// cost is tooltip accuracy.
-const METADATA_VALUE_TRUNCATE_CHARS: usize = 24;
 
 /// Label of the failure-notice row emitted by the multi-selection summary
 /// (and classified by `is_failure_notice`); one shared literal so a wording
@@ -513,9 +505,7 @@ fn is_failure_notice(label: &str) -> bool {
 
 /// Resolves the #399 two-column row style for one metadata row: a quiet
 /// muted small label in a bounded column and a strong full-size value
-/// filling the rest, with a tooltip warranted exactly when the value is
-/// expected to truncate. Heading rows (empty value) keep their current
-/// style; failure notices stay fully visible.
+/// filling the rest. Tooltip eligibility depends on the final text layout.
 pub(crate) fn metadata_row_style(label: &str, value: &str) -> MetadataRowStyle {
     let role = if value.is_empty() {
         MetadataRowRole::Heading
@@ -524,8 +514,6 @@ pub(crate) fn metadata_row_style(label: &str, value: &str) -> MetadataRowStyle {
     } else {
         MetadataRowRole::Standard
     };
-    let value_truncates =
-        role == MetadataRowRole::Standard && value.chars().count() > METADATA_VALUE_TRUNCATE_CHARS;
     MetadataRowStyle {
         role,
         label_class: if role == MetadataRowRole::Heading {
@@ -535,9 +523,7 @@ pub(crate) fn metadata_row_style(label: &str, value: &str) -> MetadataRowStyle {
         },
         value_class: MetadataTextClass::StrongStandard,
         label_truncates: role == MetadataRowRole::Standard,
-        value_truncates,
         copyable: role == MetadataRowRole::Standard,
-        tooltip_text: value_truncates.then(|| value.to_string()),
     }
 }
 
@@ -1339,29 +1325,19 @@ mod tests {
     }
 
     #[test]
-    fn long_values_ellipsize_and_preserve_the_full_text_for_the_tooltip() {
-        let long = "/Users/gerson/very/deeply/nested/library/project/folder/example.txt";
-        let style = metadata_row_style("Path", long);
-        assert!(style.value_truncates, "long values ellipsize on one line");
-        assert_eq!(style.tooltip_text.as_deref(), Some(long));
+    fn short_value_gets_a_tooltip_only_in_a_narrow_column() {
+        let value = "Folder";
+        let style = metadata_row_style("Kind", value);
+        assert_eq!(style.value_tooltip(value, "Folder"), None);
+        assert_eq!(style.value_tooltip(value, "Fol…"), Some(value));
     }
 
     #[test]
-    fn a_tooltip_is_warranted_exactly_when_the_value_truncates() {
-        for value in ["5 bytes", "", "Folder", "Video · H.264 · 1920×1080"] {
-            let style = metadata_row_style("Kind", value);
-            assert_eq!(
-                style.tooltip_text.is_some(),
-                style.value_truncates,
-                "no tooltip for untruncated {value:?}"
-            );
-        }
-        let style = metadata_row_style(
-            "Path",
-            "/usr/local/share/overly/long/path/that/certainly/ellipsizes",
-        );
-        assert!(style.value_truncates);
-        assert!(style.tooltip_text.is_some());
+    fn long_values_ellipsize_and_preserve_the_full_text_for_the_tooltip() {
+        let long = "/Users/gerson/very/deeply/nested/library/project/folder/example.txt";
+        let style = metadata_row_style("Path", long);
+        assert_eq!(style.value_tooltip(long, "/Users/gerson/…"), Some(long));
+        assert_eq!(style.value_tooltip(long, long), None);
     }
 
     #[test]
@@ -1379,9 +1355,8 @@ mod tests {
         // no tooltip — only the rows below adopt the two-column anatomy.
         assert_eq!(style.label_class, MetadataTextClass::StrongStandard);
         assert!(!style.label_truncates);
-        assert!(!style.value_truncates);
         assert!(!style.copyable);
-        assert_eq!(style.tooltip_text, None);
+        assert_eq!(style.value_tooltip("", ""), None);
     }
 
     #[test]
@@ -1392,9 +1367,8 @@ mod tests {
         // strong emphasis and is never truncated or hidden behind a
         // tooltip, so the count is always fully readable.
         assert_eq!(style.value_class, MetadataTextClass::StrongStandard);
-        assert!(!style.value_truncates);
         assert!(!style.copyable);
-        assert_eq!(style.tooltip_text, None);
+        assert_eq!(style.value_tooltip("2", "…"), None);
     }
 
     #[test]

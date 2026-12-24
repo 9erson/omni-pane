@@ -958,6 +958,25 @@ impl Workspace {
     }
 }
 
+fn inspector_value_column(
+    i: usize,
+    role: crate::inspector::MetadataRowRole,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(("inspector-meta-value", i))
+        .flex_1()
+        .min_w_0()
+        .when(
+            role == crate::inspector::MetadataRowRole::Standard,
+            |column| {
+                // GPUI's truncate() sets nowrap, which can reuse the unconstrained
+                // measurement after flex sizing. Keep width-sensitive layout so the
+                // final column width determines the ellipsis.
+                column.whitespace_normal().line_clamp(1).text_ellipsis()
+            },
+        )
+}
+
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
@@ -2056,29 +2075,7 @@ impl Render for Workspace {
                                                     .text_size(px(11.))
                                                     .text_color(cx.theme().muted_foreground);
                                             }
-                                            let mut value_el = div()
-                                                .id(("inspector-meta-value", i))
-                                                .flex_1()
-                                                .min_w_0()
-                                                // #399 review: values ellipsize on
-                                                // one line unconditionally — the
-                                                // char budget only gates the
-                                                // tooltip, not the truncation, so
-                                                // wide glyphs and narrow sidebars
-                                                // still keep the row's shape.
-                                                .truncate();
-                                            // The same tooltip machinery the
-                                            // file lists use for truncated
-                                            // names: only truncated values
-                                            // carry the full untruncated text.
-                                            if let Some(tip) = &style.tooltip_text {
-                                                let tip = tip.clone();
-                                                value_el = value_el.tooltip(
-                                                    move |w: &mut Window, cx: &mut App| {
-                                                        Tooltip::new(tip.clone()).build(w, cx)
-                                                    },
-                                                );
-                                            }
+                                            let mut value_el = inspector_value_column(i, style.role);
                                             if style.copyable {
                                                 let click_label = label.clone();
                                                 let click_value = value.clone();
@@ -2095,13 +2092,29 @@ impl Render for Workspace {
                                                         },
                                                     ));
                                             }
+                                            if style.role == crate::inspector::MetadataRowRole::Standard {
+                                                // GPUI stores the post-ellipsis text in the layout.
+                                                // Read it on hover, after flex sizing and font shaping.
+                                                let full = SharedString::from(value);
+                                                let text = gpui::StyledText::new(full.clone());
+                                                let layout = text.layout().clone();
+                                                value_el = value_el.child(
+                                                    gpui::InteractiveText::new(("inspector-meta-text", i), text)
+                                                        .tooltip(move |_, w, cx| {
+                                                            style.value_tooltip(&full, &layout.text())
+                                                                .map(|tip| Tooltip::new(tip.to_owned()).build(w, cx))
+                                                        }),
+                                                );
+                                            } else {
+                                                value_el = value_el.child(value);
+                                            }
                                             div()
                                                 .mt_2()
                                                 .flex()
                                                 .min_w_0()
                                                 .gap_2()
                                                 .child(label_el.child(label))
-                                                .child(value_el.child(value))
+                                                .child(value_el)
                                                 .into_any_element()
                                         },
                                     ))
@@ -2632,4 +2645,33 @@ mod pin_button_tests {
             Some("Unpin Tab")
         );
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn inspector_tooltip_follows_the_rendered_value_column(cx: &mut gpui::TestAppContext) {
+    const VALUE: &str = "Folder";
+    struct Columns(Vec<gpui::TextLayout>);
+    impl Render for Columns {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clear();
+            div().children([120., 24.].into_iter().enumerate().map(|(i, width)| {
+                let text = gpui::StyledText::new(VALUE);
+                self.0.push(text.layout().clone());
+                div().flex().w(px(width)).child(
+                    inspector_value_column(i, crate::inspector::MetadataRowRole::Standard).child(
+                        gpui::InteractiveText::new(("inspector-test-value", i), text),
+                    ),
+                )
+            }))
+        }
+    }
+    let (columns, window) = cx.add_window_view(|_, _| Columns(Vec::new()));
+    window.update(|window, cx| {
+        window.draw(cx).clear();
+        let layouts = &columns.read(cx).0;
+        let style = crate::inspector::metadata_row_style("Kind", VALUE);
+        assert_eq!(style.value_tooltip(VALUE, &layouts[0].text()), None);
+        assert_eq!(style.value_tooltip(VALUE, &layouts[1].text()), Some(VALUE));
+    });
 }
