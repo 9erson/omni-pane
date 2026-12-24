@@ -266,6 +266,8 @@ struct Workspace {
     /// Metadata). Defaults expanded; runtime-only, never persisted.
     inspector_kind: inspector::DetectedKind,
     inspector_checksum: omni_core::checksum::ChecksumCache,
+    inspector_folder_stats: inspector::InspectorFolderStatsCache,
+    inspector_git: inspector::InspectorGitCache,
     source_info: omni_core::source_info::SourceInfo,
     inspector_sections: inspector::InspectorSections,
     /// Window-runtime Get Info inspected-target state (#309, #519): current

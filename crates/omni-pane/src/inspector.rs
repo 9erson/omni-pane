@@ -271,6 +271,30 @@ pub(crate) struct DetectedKind {
     stamp: Option<(std::path::PathBuf, std::time::SystemTime, u64)>,
     rows: Vec<(String, String)>,
 }
+
+/// #517: Window-runtime cache for the Inspector's Folder Statistics card,
+/// keyed on `(path, stamp, show_hidden_files)`. Never persisted.
+#[derive(Default)]
+pub(crate) struct InspectorFolderStatsCache {
+    pub(crate) cached: Option<(
+        (std::path::PathBuf, crate::file_watch::Stamp, bool),
+        crate::files::FolderStats,
+        Option<String>,
+    )>,
+    pub(crate) in_flight: Option<(std::path::PathBuf, crate::file_watch::Stamp, bool)>,
+}
+
+/// #518: Window-runtime cache for the Inspector's Git status rows (branch +
+/// per-file state), keyed on `(path, stamp)`. `None` result is cached too so
+/// paths outside any repository never re-run git on repaints. Never persisted.
+#[derive(Default)]
+pub(crate) struct InspectorGitCache {
+    pub(crate) cached: Option<(
+        (std::path::PathBuf, crate::file_watch::Stamp),
+        Option<crate::files::InspectorGitInfo>,
+    )>,
+    pub(crate) in_flight: Option<(std::path::PathBuf, crate::file_watch::Stamp)>,
+}
 impl DetectedKind {
     pub(crate) fn detect(&mut self, path: &Path) -> Vec<(String, String)> {
         let Ok(meta) = fs::metadata(path) else {

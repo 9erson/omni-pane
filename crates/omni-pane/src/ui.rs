@@ -1019,6 +1019,8 @@ impl Render for Workspace {
             None
         };
         let mut metadata = Vec::new();
+        let mut folder_stats_card: Option<(crate::files::FolderStats, Option<String>)> = None;
+        let mut folder_stats_loading = false;
         if self.state.inspector() && self.inspector_sections.metadata {
             if let Some(summary) = &summary {
                 metadata = crate::inspector::summary_rows(summary);
@@ -1027,18 +1029,20 @@ impl Render for Workspace {
                 let path = inspected.as_ref().or_else(|| self.path(current)).cloned();
                 if let Some(path) = &path {
                     metadata = crate::inspector::inspector_file_metadata(path);
-                    let git = self.explorer.read(cx).git_label(path).or_else(|| {
-                        self.views
-                            .get(&current)
-                            .and_then(|v| v.as_directory())
-                            .and_then(|d| d.read(cx).git_label(path))
-                    });
-                    if let Some(status) = git {
-                        metadata.push(("Git".into(), status));
+                    let git_rows = self.inspector_git_rows(path, cx);
+                    if !git_rows.is_empty() {
+                        metadata.extend(git_rows);
                     }
                     metadata.extend(self.inspector_kind.detect(path));
                     if let Some(checksum_row) = self.inspector_checksum_row(path, cx) {
                         metadata.push(checksum_row);
+                    }
+                    if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+                        if let Some(stats) = self.inspector_folder_stats(path, cx) {
+                            folder_stats_card = Some(stats);
+                        } else {
+                            folder_stats_loading = true;
+                        }
                     }
                 }
                 let view = self.views.get(&current);
@@ -1689,12 +1693,109 @@ impl Render for Workspace {
                                     cx,
                                 ))
                                 .when(sections.metadata, |d| {
+                                    let folder_card = if let Some((stats, count)) =
+                                        folder_stats_card
+                                    {
+                                        let total_str = stats.total.format();
+                                        let items_str =
+                                            count.unwrap_or_else(|| "0".to_owned());
+                                        Some(
+                                            div()
+                                                .mt_2()
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(cx.theme().border)
+                                                .bg(cx.theme().muted)
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Folder Statistics"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .justify_between()
+                                                        .text_size(px(12.))
+                                                        .child("Total size")
+                                                        .child(total_str),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .justify_between()
+                                                        .text_size(px(12.))
+                                                        .child("Items")
+                                                        .child(items_str),
+                                                )
+                                                .when(!stats.largest_children.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .mt_1()
+                                                            .text_size(px(11.))
+                                                            .text_color(
+                                                                cx.theme().muted_foreground,
+                                                            )
+                                                            .child("Largest children"),
+                                                    )
+                                                    .children(
+                                                        stats.largest_children.into_iter().map(
+                                                            |(name, sz)| {
+                                                                div()
+                                                                    .flex()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .text_size(px(11.))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .child(name),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .text_color(
+                                                                                cx.theme()
+                                                                                    .muted_foreground,
+                                                                            )
+                                                                            .child(sz.format()),
+                                                                    )
+                                                            },
+                                                        ),
+                                                    )
+                                                })
+                                                .into_any_element(),
+                                        )
+                                    } else if folder_stats_loading {
+                                        Some(
+                                            div()
+                                                .mt_2()
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(cx.theme().border)
+                                                .bg(cx.theme().muted)
+                                                .text_size(px(11.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Folder Statistics · Calculating…")
+                                                .into_any_element(),
+                                        )
+                                    } else {
+                                        None
+                                    };
                                     // #399: every row resolves its anatomy
                                     // through the pure descriptor at this
                                     // single builder site, so no Inspector
                                     // surface can drift. Heading rows keep
                                     // their pre-#399 stacked style.
-                                    d.children(metadata.into_iter().enumerate().map(
+                                    d.children(folder_card).children(metadata.into_iter().enumerate().map(
                                         |(i, (label, value))| {
                                             let style = crate::inspector::metadata_row_style(
                                                 &label, &value,

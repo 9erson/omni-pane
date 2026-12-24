@@ -183,6 +183,90 @@ impl Workspace {
         }
     }
 
+    /// #517: lazily compute Folder Statistics (total size, item count, largest
+    /// direct children) on the background executor for folder targets.
+    pub(super) fn inspector_folder_stats(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Option<(crate::files::FolderStats, Option<String>)> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        let stamp = crate::file_watch::Stamp::from_metadata(&meta);
+        let hidden = self.settings.show_hidden_files;
+        let key = (path.to_path_buf(), stamp, hidden);
+        if let Some((cached_key, stats, count)) = &self.inspector_folder_stats.cached
+            && cached_key == &key
+        {
+            return Some((stats.clone(), count.clone()));
+        }
+        if self.inspector_folder_stats.in_flight.as_ref() != Some(&key) {
+            self.inspector_folder_stats.in_flight = Some(key.clone());
+            let bg_path = path.to_path_buf();
+            let bg = cx
+                .background_executor()
+                .spawn(async move { crate::files::compute_folder_stats(&bg_path, hidden) });
+            cx.spawn(async move |weak, cx| {
+                let (stats, count) = bg.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.inspector_folder_stats.in_flight.as_ref() == Some(&key) {
+                        this.inspector_folder_stats.in_flight = None;
+                    }
+                    this.inspector_folder_stats.cached = Some((key, stats, count));
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        None
+    }
+
+    /// #518: lazily query git branch and per-file state on the background
+    /// executor; returns empty rows outside repositories or without git.
+    pub(super) fn inspector_git_rows(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, String)> {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return Vec::new();
+        };
+        let stamp = crate::file_watch::Stamp::from_metadata(&meta);
+        let key = (path.to_path_buf(), stamp);
+        if let Some((cached_key, info)) = &self.inspector_git.cached
+            && cached_key == &key
+        {
+            return match info {
+                Some(info) => vec![
+                    ("Git branch".into(), info.branch.clone()),
+                    ("Git status".into(), info.state.label().into()),
+                ],
+                None => Vec::new(),
+            };
+        }
+        if self.inspector_git.in_flight.as_ref() != Some(&key) {
+            self.inspector_git.in_flight = Some(key.clone());
+            let bg_path = path.to_path_buf();
+            let bg = cx
+                .background_executor()
+                .spawn(async move { crate::files::inspector_git_status(&bg_path) });
+            cx.spawn(async move |weak, cx| {
+                let info = bg.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.inspector_git.in_flight.as_ref() == Some(&key) {
+                        this.inspector_git.in_flight = None;
+                    }
+                    this.inspector_git.cached = Some((key, info));
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        Vec::new()
+    }
+
     /// Toggle one Inspector section, returning the new expanded flag.
     #[cfg(test)]
     pub(super) fn toggle_inspector_section(
@@ -226,6 +310,8 @@ impl Workspace {
             inline_rename: None,
             inspector_kind: Default::default(),
             inspector_checksum: Default::default(),
+            inspector_folder_stats: Default::default(),
+            inspector_git: Default::default(),
             source_info: Default::default(),
             inspector_sections: Default::default(),
             inspected: Default::default(),
