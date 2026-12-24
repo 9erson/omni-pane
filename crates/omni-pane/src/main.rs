@@ -100,6 +100,8 @@ mod pane_menu;
 mod pane_popover;
 mod pdf;
 mod reading;
+#[cfg(test)]
+mod reveal_activation_test;
 mod save_flow;
 mod settings_panel;
 #[cfg(test)]
