@@ -83,6 +83,8 @@ File > Open Recent is a dynamic menu slot fed by the session recents through `me
 
 Bindings are re-installed whenever the published shortcut overrides change: defaults, then overrides, with `NoAction` masks for keys the previous install held and the new one does not. The keymap is never cleared, so a component default sharing a removed override's key in the same context stays masked until relaunch. External `settings.toml` edits are polled, debounced and published through the same path as in-app saves; content equal to the published settings is ignored.
 
+Duplicate Tab builds the clone's resource in the shell and `Session::duplicate_tab` inserts it beside the source. Editor clones are new documents seeded from the source buffer and view.
+
 ## Inspector metadata and outlines
 
 Get Info and the active file share filesystem rows. An explicit target suppresses unrelated previews, rename and transforms. Folder kind counts use the current listing. Selection summaries use known file lengths and report unreadable metadata separately. Browser origin and load events come from the WebView. The terminal exposes its local shell PID and age while running. No page scripts, terminal output or project commands are run to collect metadata.

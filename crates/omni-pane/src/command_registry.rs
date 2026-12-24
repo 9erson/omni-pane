@@ -286,6 +286,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ConvertTimestamp,
         CommandScope::Editor,
     ),
+    spec("Duplicate Tab", Command::DuplicateTab, CommandScope::Editor),
     spec("Close Tab", Command::Close, CommandScope::Always),
     spec("Pin Tab", Command::Pin, CommandScope::Always),
     spec("Zen Mode", Command::Zen, CommandScope::Always),
@@ -1373,6 +1374,9 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("cmd-/", Command::Shortcuts, false),
 ];
 
+/// Global commands with no default binding that Settings can still bind.
+pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[Command::DuplicateTab];
+
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like
 /// global shortcuts, but live only while an editor or its find bar holds
 /// focus. A command's first row is its rebindable default; later rows are
@@ -1415,6 +1419,7 @@ pub(crate) fn rebindable_shortcuts() -> Vec<(&'static str, Command)> {
         .iter()
         .map(|&(key, command, _)| (key, command))
         .collect();
+    rows.extend(UNBOUND_SHORTCUTS.iter().map(|&command| ("", command)));
     for &(key, command) in EDITOR_SHORTCUTS {
         if !rows.iter().any(|(_, seen)| *seen == command) {
             rows.push((key, command));

@@ -21,8 +21,8 @@ use serde::Deserialize;
 
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_EDITOR_FIND_INPUT, KEY_CTX_EDITOR_INPUT,
-    KEY_CTX_EDITOR_REPLACE_INPUT, command_applies, editor_keys, label_context, palette_iter,
-    palette_label, rebindable_shortcuts,
+    KEY_CTX_EDITOR_REPLACE_INPUT, UNBOUND_SHORTCUTS, command_applies, editor_keys, label_context,
+    palette_iter, palette_label, rebindable_shortcuts,
 };
 use crate::viewer_commands::{AudioCommand, EpubCommand, ViewerCommand};
 
@@ -135,6 +135,9 @@ pub(super) enum Command {
     /// Read-only Keyboard Shortcuts cheatsheet overlay (⌘/).
     Shortcuts,
     FindAcrossRoots,
+    /// #510: clone the active tab, or a tab menu's own target, beside it.
+    DuplicateTab,
+    DuplicateTabAt(Id),
     /// #508: a File > Open Recent row; the path rides `RunExplicit`.
     OpenRecent,
     /// #505: editor font size zoom through the one persisted setting.
@@ -414,6 +417,20 @@ fn bind_shortcuts(cx: &mut App) {
         ] {
             installed.push((key.clone(), Some(ctx), command));
             editor_bindings.push(KeyBinding::new(&key, Run { command }, Some(ctx)));
+        }
+    }
+    for &command in UNBOUND_SHORTCUTS {
+        let custom = shortcuts.get(&format!("{command:?}"));
+        if let Some(key) = custom.filter(|key| valid_shortcut(key)) {
+            installed.push((key.clone(), None, command));
+            bindings.push(KeyBinding::new(key, Run { command }, None));
+        }
+    }
+    for &command in UNBOUND_SHORTCUTS {
+        let custom = shortcuts.get(&format!("{command:?}"));
+        if let Some(key) = custom.filter(|key| valid_shortcut(key)) {
+            installed.push((key.clone(), None, command));
+            bindings.push(KeyBinding::new(key, Run { command }, None));
         }
     }
     // A key another command now holds needs no mask: the newer binding wins.
@@ -1530,6 +1547,8 @@ impl Workspace {
             Command::ToggleMarkdownFollow => self.toggle_markdown_follow(cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
             Command::EditorFind(verb) => self.find_verb(verb, w, cx),
+            Command::DuplicateTab => self.duplicate_tab(self.state.current(), w, cx),
+            Command::DuplicateTabAt(id) => self.duplicate_tab(id, w, cx),
             Command::OpenRecent => {
                 let Some(path) = explicit.and_then(|paths| paths.into_iter().next()) else {
                     return;

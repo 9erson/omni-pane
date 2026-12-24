@@ -6,7 +6,7 @@
 
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_FILES, KEY_CTX_FILES_NON_INPUT,
-    UNBOUND_CHEATSHEET_COMMANDS, editor_keys, palette_label,
+    UNBOUND_CHEATSHEET_COMMANDS, UNBOUND_SHORTCUTS, editor_keys, palette_label,
 };
 use crate::commands::Command;
 use crate::files::Command as FilesCommand;
@@ -380,6 +380,7 @@ pub(crate) const fn categorize(command: &Command) -> ShortcutCategory {
         | Command::JumpToTab(_)
         | Command::JumpToLastTab
         | Command::ReopenClosedTab
+        | Command::DuplicateTab
         | Command::SplitRight
         | Command::SplitDown
         | Command::SplitLeft
@@ -485,6 +486,24 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
             .map(str::to_owned)
             .unwrap_or_else(|| name.clone());
         push_entry(&mut sections, categorize(&command), action, key);
+    }
+    for &command in UNBOUND_SHORTCUTS {
+        let key = overrides
+            .get(&format!("{command:?}"))
+            .filter(|key| crate::commands::valid_shortcut(key));
+        let (Some(action), Some(section)) = (
+            palette_label(&command),
+            sections
+                .iter_mut()
+                .find(|section| section.category == categorize(&command)),
+        ) else {
+            continue;
+        };
+        section.entries.push(ShortcutEntry {
+            action: action.to_owned(),
+            shortcut: key.map(|key| format_key(key)).unwrap_or_default(),
+            raw_keys: key.cloned().into_iter().collect(),
+        });
     }
     for (command, keys) in grouped_editor_keys(overrides) {
         let Some(action) = palette_label(&command) else {

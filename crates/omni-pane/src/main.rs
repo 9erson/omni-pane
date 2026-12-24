@@ -9,6 +9,8 @@ mod copy_target;
 mod docx;
 mod docx_edit;
 mod drag;
+#[cfg(test)]
+mod duplicate_tab_test;
 mod editor;
 #[cfg(test)]
 mod editor_apply_test;

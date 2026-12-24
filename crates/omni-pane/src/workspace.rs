@@ -692,6 +692,61 @@ impl Workspace {
         }
     }
 
+    /// #510: open a clone of `source` as a permanent tab right after it. An
+    /// editor clone is a new document carrying the source's draft, saved
+    /// baseline and position.
+    pub(super) fn duplicate_tab(&mut self, source: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.state.tab(source) else {
+            return;
+        };
+        let resource = match tab.resource {
+            Resource::Editor(doc) => self.duplicate_document(source, doc, cx),
+            _ => return,
+        };
+        let Some(resource) = resource else {
+            return;
+        };
+        if self.state.duplicate_tab(source, resource).is_some() {
+            self.inspected = None;
+            self.inspected_multi = None;
+            self.focus_current(w, cx);
+        }
+    }
+
+    fn duplicate_document(&mut self, source: Id, doc: Id, cx: &App) -> Option<Resource> {
+        let document = self.state.doc(doc)?.clone();
+        // A never-materialized document has only what the session kept.
+        let draft = self
+            .buffers
+            .get(doc)
+            .map(|b| (b.text().to_owned(), b.saved().to_owned()))
+            .or(document.recovery);
+        let view = self
+            .views
+            .get(&source)
+            .and_then(TabView::as_editor)
+            .map(|input| crate::editor::view_of(input.read(cx)))
+            .or(document.view);
+        let new = match document.path {
+            Some(path) => {
+                let new = self.state.create_document(path);
+                self.state.set_doc_recovery(new, draft);
+                if let Some(view) = view {
+                    self.state.set_doc_view(new, view);
+                }
+                new
+            }
+            None => {
+                let new = self.state.alloc_scratch();
+                let text = draft.map(|(text, _)| text).unwrap_or_default();
+                self.state
+                    .set_doc_recovery(new, Some((text, String::new())));
+                new
+            }
+        };
+        Some(Resource::Editor(new))
+    }
+
     pub(super) fn scratch(&mut self) -> Resource {
         Resource::Editor(self.state.alloc_scratch())
     }

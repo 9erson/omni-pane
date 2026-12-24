@@ -1010,6 +1010,26 @@ impl Session {
         verdict
     }
 
+    /// #510: insert `resource` as a permanent tab right after `source` in
+    /// its pane, pinned like it, and activate it. Records nothing in the
+    /// recents list or the closed-tab stack.
+    pub fn duplicate_tab(&mut self, source: Id, resource: Resource) -> Option<Id> {
+        let pinned = self.tabs.get(&source)?.pinned;
+        let pane = self
+            .layout
+            .panes()
+            .into_iter()
+            .find(|p| p.tabs.contains(&source))
+            .map(|p| p.id)?;
+        let new = self.insert_tab(resource, false);
+        self.tabs.get_mut(&new)?.pinned = pinned;
+        let tabs = &mut self.layout.pane_mut(pane).tabs;
+        let at = tabs.iter().position(|t| *t == source)? + 1;
+        tabs.insert(at, new);
+        self.activate(pane, new);
+        Some(new)
+    }
+
     /// Move a tab to another pane's end and activate it there.
     pub fn move_tab_to_pane(&mut self, tab: Id, dest: Id) {
         if dest == self.active && self.layout.pane(dest).active == tab {
