@@ -300,6 +300,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec("Close Tab", Command::Close, CommandScope::Always),
     spec("Pin Tab", Command::Pin, CommandScope::Always),
+    spec(
+        "Close Other Tabs",
+        Command::CloseOtherTabs,
+        CommandScope::Always,
+    ),
+    spec(
+        "Close Tabs to the Right",
+        Command::CloseTabsRight,
+        CommandScope::Always,
+    ),
     spec("Zen Mode", Command::Zen, CommandScope::Always),
     spec("Toggle Explorer", Command::Explorer, CommandScope::Always),
     spec(
@@ -3067,6 +3077,23 @@ mod palette_parity_tests {
             assert_eq!(palette_label(&command), Some(label));
             assert!(!applies(&command, true.into()));
         }
+    }
+
+    /// #498: the batch closes are always offered; the baked-in-target
+    /// forms stay menu-only.
+    #[test]
+    fn batch_close_rows_are_always_offered() {
+        for (label, command) in [
+            ("Close Other Tabs", Command::CloseOtherTabs),
+            ("Close Tabs to the Right", Command::CloseTabsRight),
+        ] {
+            assert_eq!(palette_label(&command), Some(label));
+            assert!(applies(&command, false.into()));
+        }
+        assert!(palette_iter().all(|(_, command)| !matches!(
+            command,
+            Command::CloseOthers(_) | Command::CloseTabsToRight(_)
+        )));
     }
 
     /// #495: the selection verbs gate on an Explorer selection.

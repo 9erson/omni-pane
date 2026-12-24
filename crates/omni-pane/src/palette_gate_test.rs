@@ -442,3 +442,56 @@ fn palette_directory_navigation_steps_the_tab_history(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(glyph.as_deref(), Some("⌘["));
 }
+
+#[gpui::test]
+fn palette_batch_close_protects_unsaved_tabs(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let open = |path: &PathBuf, cx: &mut TestAppContext| {
+        let path = path.clone();
+        f.window
+            .update(cx, |_, window, cx| {
+                f.workspace.update(cx, |ws, cx| {
+                    ws.open_path(path, false, window, cx);
+                    ws.state.current()
+                })
+            })
+            .unwrap()
+    };
+    let first = open(&f.a, cx);
+    let second = open(&f.b, cx);
+    cx.run_until_parked();
+    let activate = |id, cx: &mut TestAppContext| {
+        f.window
+            .update(cx, |_, window, cx| {
+                f.workspace
+                    .update(cx, |ws, cx| ws.run(Command::Activate(id), window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let alive =
+        |id, cx: &mut TestAppContext| cx.update(|cx| f.workspace.read(cx).state.tab(id).is_some());
+
+    activate(first, cx);
+    run_from_palette(&f, Command::CloseTabsRight, cx);
+    assert!(alive(first, cx) && !alive(second, cx));
+    assert!(!cx.has_pending_prompt(), "clean tabs close silently");
+
+    // A dirty tab must prompt instead of closing.
+    let second = open(&f.b, cx);
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, window, cx| {
+            let input = f.workspace.read(cx).views[&second]
+                .as_editor()
+                .expect("editor view")
+                .clone();
+            input.update(cx, |input, cx| input.set_value("unsaved", window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    activate(first, cx);
+    run_from_palette(&f, Command::CloseOtherTabs, cx);
+    assert!(cx.has_pending_prompt(), "dirty target prompts");
+    assert!(alive(second, cx) && alive(first, cx));
+}

@@ -109,6 +109,9 @@ pub(super) enum Command {
     DirectoryBack,
     DirectoryForward,
     DirectoryUp,
+    /// Active-tab forms of the per-tab context menu's batch closes (#498).
+    CloseOtherTabs,
+    CloseTabsRight,
     /// Unified Duplicate (⌘D): duplicate the Explorer/directory-tab selection
     /// with copy-style naming through the shared Files operation runner.
     /// Dispatched from shortcuts, palette and the Explorer row menu.
@@ -1191,6 +1194,10 @@ impl Workspace {
                 }
             }
             Command::CloseTab(id) => self.close(id, w, cx),
+            Command::CloseOtherTabs => self.run(Command::CloseOthers(self.state.current()), w, cx),
+            Command::CloseTabsRight => {
+                self.run(Command::CloseTabsToRight(self.state.current()), w, cx)
+            }
             // #215: promote a preview tab to permanent in place. The
             // GPUI-free `promote_preview` seam no-ops on permanent and
             // pinned tabs, so only a real promotion marks the session
