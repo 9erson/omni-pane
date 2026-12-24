@@ -25,6 +25,7 @@ pub mod explorer_state;
 pub mod export;
 pub mod external_open;
 pub mod favorites;
+pub mod html;
 pub mod image_decoder;
 pub mod image_reps;
 pub mod json;

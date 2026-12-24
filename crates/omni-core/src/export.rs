@@ -8,6 +8,8 @@ use std::{io::Write, path::Path};
 pub enum Export {
     Html,
     Plain,
+    HtmlPlain,
+    HtmlMarkdown,
     Markdown,
     Notebook,
     JsonLines,
@@ -27,8 +29,8 @@ impl Export {
         match self {
             Self::BinaryPlist => "plist",
             Self::Html => "html",
-            Self::Plain => "txt",
-            Self::Markdown => "md",
+            Self::Plain | Self::HtmlPlain => "txt",
+            Self::Markdown | Self::HtmlMarkdown => "md",
             Self::Notebook => "ipynb",
             Self::JsonLines => "jsonl",
             Self::Json => "json",
@@ -44,6 +46,9 @@ impl Export {
     pub fn applies(self, ext: &str, json: bool) -> bool {
         match self {
             Self::Html => matches!(ext, "md" | "markdown"),
+            Self::HtmlPlain | Self::HtmlMarkdown => {
+                crate::languages::extension_language(ext) == "html"
+            }
             Self::Plain => matches!(ext, "md" | "markdown" | "srt" | "vtt"),
             Self::Markdown => !matches!(ext, "md" | "markdown"),
             Self::BinaryPlist => ext == "plist",
@@ -97,6 +102,8 @@ impl Export {
                 crate::subtitles::parse(ext, text)?.plain_transcript()
             }
             Self::Html | Self::Plain => markdown(text, self == Self::Html),
+            Self::HtmlPlain => crate::html::to_plain_text(text),
+            Self::HtmlMarkdown => crate::html::to_markdown(text),
             target => {
                 let value = match ext {
                     "yaml" | "yml" => serde_yaml::from_str::<Value>(text)?,
@@ -287,6 +294,19 @@ mod tests {
         )
         .unwrap();
         assert!(html.contains("<h1>Heading</h1>") && !html.contains("<script>"));
+        for ext in ["html", "htm", "xhtml"] {
+            assert!(Export::HtmlPlain.applies(ext, false));
+            assert!(Export::HtmlMarkdown.applies(ext, false));
+        }
+        assert!(!Export::HtmlMarkdown.applies("md", false));
+        assert_eq!(Export::HtmlPlain.extension("html"), "txt");
+        assert_eq!(Export::HtmlMarkdown.extension("html"), "md");
+        assert_eq!(
+            Export::HtmlMarkdown
+                .convert("html", "<h1>T</h1><script>x</script>")
+                .unwrap(),
+            b"# T\n"
+        );
         assert!(Export::Plain.applies("srt", false));
         assert!(Export::Plain.applies("vtt", false));
         assert!(!Export::Plain.applies("txt", false));

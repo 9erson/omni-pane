@@ -199,6 +199,7 @@ pub(super) enum Command {
     PreviewMarkdown,
     SplitMarkdown,
     PreviewHtml,
+    FormatHtml,
     EditHtmlSource,
     SplitHtml,
     ToggleMarkdownOutline,
@@ -1879,6 +1880,30 @@ impl Workspace {
                     });
                 })
                 .detach();
+            }
+            // Best effort by contract: it never fails and reports nothing.
+            Command::FormatHtml => {
+                let Some(Resource::Editor(doc)) = self
+                    .state
+                    .tab(self.state.current())
+                    .map(|t| t.resource.clone())
+                else {
+                    return;
+                };
+                if !self
+                    .path(self.state.current())
+                    .is_some_and(|p| omni_core::viewer::is_html_path(p))
+                {
+                    return;
+                }
+                let Some(text) = self.editor_text(doc) else {
+                    return;
+                };
+                let formatted = omni_core::html::format(&text);
+                if formatted != text {
+                    self.rewrite_editor_buffer(doc, formatted, w, cx);
+                }
+                cx.notify();
             }
             Command::FormatJson | Command::MinifyJson | Command::ValidateJson => {
                 let tab = self.state.current();

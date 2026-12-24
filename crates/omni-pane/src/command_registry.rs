@@ -1219,6 +1219,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Editor,
     ),
     spec(
+        "Export HTML as Plain Text…",
+        Command::Export(omni_core::export::Export::HtmlPlain),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Export HTML as Markdown…",
+        Command::Export(omni_core::export::Export::HtmlMarkdown),
+        CommandScope::Editor,
+    ),
+    spec(
         "Export Source as Markdown Code Block…",
         Command::Export(omni_core::export::Export::Markdown),
         CommandScope::Editor,
@@ -1325,6 +1335,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ToggleMarkdownFollow,
         CommandScope::MarkdownSource,
     ),
+    spec("Format HTML", Command::FormatHtml, CommandScope::HtmlEditor),
     spec(
         "Preview HTML",
         Command::PreviewHtml,

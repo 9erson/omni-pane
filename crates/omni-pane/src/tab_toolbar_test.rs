@@ -842,3 +842,34 @@ fn html_preview_follows_the_draft_after_the_debounce(cx: &mut TestAppContext) {
     assert_eq!(load(cx), Some(HtmlLoad::File(url)));
     assert_eq!(seq(cx), before + 1);
 }
+
+#[gpui::test]
+fn format_html_is_one_undo_step_and_free_when_unchanged(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = workspace_window(cx, "min.html", |p| {
+        std::fs::write(p, "<div><p>x</p></div>").unwrap()
+    });
+    let state = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            let omni_core::Resource::Editor(doc) = ws.state.tabs()[&ws.state.current()].resource
+            else {
+                panic!()
+            };
+            let buffer = ws.buffers.get(doc).unwrap();
+            (buffer.text().to_owned(), buffer.revision())
+        })
+    };
+    run(cx, &window, &workspace, Command::EditHtmlSource);
+    run(cx, &window, &workspace, Command::FormatHtml);
+    let formatted = state(cx);
+    assert_eq!(formatted.0, "<div>\n  <p>x</p>\n</div>");
+    run(cx, &window, &workspace, Command::FormatHtml);
+    assert_eq!(state(cx), formatted, "no edit when nothing changes");
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.editor_history(false, w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(state(cx).0, "<div><p>x</p></div>");
+}
