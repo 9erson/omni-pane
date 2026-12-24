@@ -61,6 +61,7 @@ pub(crate) mod adjust;
 mod crop;
 pub(crate) mod export;
 mod loupe;
+pub(crate) mod markup;
 mod metadata;
 mod orientation;
 pub(crate) mod profile;
@@ -1232,6 +1233,13 @@ pub struct ImageView {
     /// The canvas selection session (#449): armed tool, committed
     /// selection, drag. Transient state, never part of the edit history.
     selection: selection::SelectionSession,
+    /// The markup session (#454): armed tool, draft, item selection and
+    /// the shared signature picker. Placement edits record into the edit
+    /// session as undoable ops; this state is transient.
+    markup: markup::MarkupSession,
+    /// The live subscription of the open callout editor's input, so its
+    /// Enter/Blur events commit.
+    callout_sub: Option<Subscription>,
     /// The pixels the last Copy/Cut Selection extracted (#449), held in
     /// session memory only — never written to any file.
     selection_clipboard: Option<RgbaImage>,
@@ -1333,6 +1341,8 @@ impl ImageView {
             embedded_profile: None,
             crop: None,
             selection: selection::SelectionSession::default(),
+            markup: markup::MarkupSession::default(),
+            callout_sub: None,
             selection_clipboard: None,
             keywords: Default::default(),
             loupe: Default::default(),
@@ -1445,6 +1455,25 @@ impl ImageView {
             }
             ImageViewCommand::Crop => self.can_crop(),
             ImageViewCommand::CycleCropAspect => self.crop.is_some(),
+            // Markup tools (#454): the same full-resolution gate as the
+            // selection tools, with the item verbs gated on a selection.
+            ImageViewCommand::MarkupSelect
+            | ImageViewCommand::MarkupRectangle
+            | ImageViewCommand::MarkupOval
+            | ImageViewCommand::MarkupLine
+            | ImageViewCommand::MarkupArrow
+            | ImageViewCommand::MarkupInk
+            | ImageViewCommand::MarkupPolygon
+            | ImageViewCommand::MarkupStar
+            | ImageViewCommand::MarkupBubble
+            | ImageViewCommand::MarkupText
+            | ImageViewCommand::MarkupLoupe
+            | ImageViewCommand::AddSignature => self.can_mark_up(),
+            ImageViewCommand::CancelMarkupTool => self.markup.any_active(),
+            ImageViewCommand::DeleteMarkupSelection => {
+                self.can_mark_up() && self.markup.selected.is_some()
+            }
+            ImageViewCommand::CycleMarkupColor => self.can_mark_up(),
             // Selection tools (#449): arming needs a full-resolution,
             // honestly-saveable raster; the verbs need a live selection.
             ImageViewCommand::SelectRectangle
@@ -1458,7 +1487,10 @@ impl ImageView {
             | ImageViewCommand::CropToSelection
             | ImageViewCommand::ZoomToSelection => self.selection_active(),
             ImageViewCommand::DeselectSelection => {
-                self.selection_active() || self.selection.tool.is_some() || self.live_text_active()
+                self.selection_active()
+                    || self.selection.tool.is_some()
+                    || self.live_text_active()
+                    || self.markup.tool.is_some()
             }
             ImageViewCommand::ToggleLoupe => self.probed && self.error.is_none(),
             // Edit session (#447): rows follow the session's own state, so
@@ -2241,6 +2273,48 @@ impl ImageView {
                 self.close_live_text(cx);
                 self.start_crop(window, cx)
             }
+            // Markup tools (#454): arming routes canvas drags into markup
+            // placement; each placed item is one undoable session step.
+            ImageViewCommand::MarkupSelect => self.arm_markup_tool(markup::MarkupTool::Select, window, cx),
+            ImageViewCommand::MarkupRectangle => {
+                self.arm_markup_tool(markup::MarkupTool::Rectangle, window, cx)
+            }
+            ImageViewCommand::MarkupOval => {
+                self.arm_markup_tool(markup::MarkupTool::Oval, window, cx)
+            }
+            ImageViewCommand::MarkupLine => {
+                self.arm_markup_tool(markup::MarkupTool::Line, window, cx)
+            }
+            ImageViewCommand::MarkupArrow => {
+                self.arm_markup_tool(markup::MarkupTool::Arrow, window, cx)
+            }
+            ImageViewCommand::MarkupInk => {
+                self.arm_markup_tool(markup::MarkupTool::Ink, window, cx)
+            }
+            ImageViewCommand::MarkupPolygon => {
+                self.arm_markup_tool(markup::MarkupTool::Polygon, window, cx)
+            }
+            ImageViewCommand::MarkupStar => {
+                self.arm_markup_tool(markup::MarkupTool::Star, window, cx)
+            }
+            ImageViewCommand::MarkupBubble => {
+                self.arm_markup_tool(markup::MarkupTool::Bubble, window, cx)
+            }
+            ImageViewCommand::MarkupText => {
+                self.arm_markup_tool(markup::MarkupTool::Text, window, cx)
+            }
+            ImageViewCommand::MarkupLoupe => {
+                self.arm_markup_tool(markup::MarkupTool::Loupe, window, cx)
+            }
+            ImageViewCommand::CancelMarkupTool => {
+                self.cancel_markup_tool(cx);
+            }
+            ImageViewCommand::DeleteMarkupSelection => {
+                self.delete_markup_selection(window, cx)
+            }
+            ImageViewCommand::CycleMarkupColor => self.cycle_markup_color(window, cx),
+            ImageViewCommand::AddSignature => self.open_signature_picker(cx),
+            ImageViewCommand::PlaceSignature(index) => self.place_signature(index, window, cx),
             // Crop and size commits (#448): each records one undoable step
             // in the edit session, exactly like the view turns above.
             ImageViewCommand::ApplyCrop { x, y, width, height } => {
@@ -2280,6 +2354,7 @@ impl ImageView {
             ImageViewCommand::InvertSelection => self.invert_selection(cx),
             ImageViewCommand::DeselectSelection => {
                 if !self.dismiss_live_text(cx) {
+                    self.cancel_markup_tool(cx);
                     self.deselect(cx);
                 }
             }
@@ -2858,6 +2933,59 @@ impl ImageView {
                 "image-sel-alpha",
                 "Instant Alpha",
                 ImageViewCommand::SelectInstantAlpha,
+                cx,
+            ))
+            .child(div().w(px(6.)))
+            // Markup tools (#454): the same registry commands the palette
+            // and context menu show; drags place items as undoable ops.
+            // The image-only kinds (polygon, star, bubble) and the
+            // signature picker ride the palette and context menu.
+            .child(button(
+                "image-markup-select",
+                "Markup",
+                ImageViewCommand::MarkupSelect,
+                cx,
+            ))
+            .child(button(
+                "image-markup-rect",
+                "□",
+                ImageViewCommand::MarkupRectangle,
+                cx,
+            ))
+            .child(button(
+                "image-markup-oval",
+                "◯",
+                ImageViewCommand::MarkupOval,
+                cx,
+            ))
+            .child(button(
+                "image-markup-arrow",
+                "➔",
+                ImageViewCommand::MarkupArrow,
+                cx,
+            ))
+            .child(button(
+                "image-markup-sketch",
+                "✎",
+                ImageViewCommand::MarkupInk,
+                cx,
+            ))
+            .child(button(
+                "image-markup-text",
+                "T",
+                ImageViewCommand::MarkupText,
+                cx,
+            ))
+            .child(button(
+                "image-markup-loupe",
+                "🔍",
+                ImageViewCommand::MarkupLoupe,
+                cx,
+            ))
+            .child(button(
+                "image-markup-color",
+                "Color",
+                ImageViewCommand::CycleMarkupColor,
                 cx,
             ))
             .child(div().w(px(6.)))
@@ -3609,9 +3737,16 @@ impl ImageView {
             return;
         }
         if self.crop.is_none() {
-            // Live Text (#452) or a selection session (#449) owns Esc while
-            // anything is active.
-            if event.keystroke.key == "escape" && (self.dismiss_live_text(cx) || self.deselect(cx))
+            // Live Text (#452), a markup session (#454) or a selection
+            // session (#449) owns Esc while anything is active; Enter
+            // closes a polygon drag.
+            if event.keystroke.key == "enter" && !self.markup.poly_points.is_empty() {
+                self.commit_polygon(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if event.keystroke.key == "escape"
+                && (self.dismiss_live_text(cx) || self.cancel_markup_tool(cx) || self.deselect(cx))
             {
                 cx.stop_propagation();
             }
@@ -3627,11 +3762,20 @@ impl ImageView {
         cx.stop_propagation();
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.crop.is_some() {
             self.crop_drag_start(event.position, cx);
         } else if self.live_text_active() {
             self.live_text_drag_start(event.position, cx);
+        } else if self.error.is_none() && self.markup.tool.is_some() {
+            // An armed markup tool routes presses into draft anchoring or
+            // item selection instead of panning (#454).
+            self.markup_drag_start(event.position, window, cx);
         } else if self.error.is_none() && self.selection.tool.is_some() {
             // An armed selection tool routes drags into selection drawing
             // instead of panning (#449).
@@ -3641,7 +3785,12 @@ impl ImageView {
         }
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.loupe.active() {
             self.loupe_pointer(event.position);
             cx.notify();
@@ -3651,6 +3800,7 @@ impl ImageView {
             self.crop_drag_end();
             self.selection_drag_end(cx);
             self.live_text_drag_end();
+            self.markup_drag_end(window, cx);
             return;
         }
         if self.live_text_active() {
@@ -3659,6 +3809,10 @@ impl ImageView {
         }
         if self.crop.is_some() {
             self.crop_drag_move(event.position, cx);
+            return;
+        }
+        if self.markup.draft.is_some() || self.markup.drag.is_some() {
+            self.markup_drag_move(event.position, cx);
             return;
         }
         if self.selection.drag.is_some() {
@@ -3679,11 +3833,12 @@ impl ImageView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.drag_last = None;
         self.crop_drag_end();
         self.selection_drag_end(cx);
         self.live_text_drag_end();
+        self.markup_drag_end(window, cx);
     }
 }
 
@@ -4135,6 +4290,8 @@ impl Render for ImageView {
             .children(self.crop_overlay(cx))
             .children(self.selection_overlay(cx))
             .children(self.live_text_overlay(cx))
+            .children(self.markup_overlay(cx))
+            .children(self.signature_picker_overlay(cx))
             .children(self.resize_card(cx))
             .children(self.export_card(cx))
             .children(self.loupe_lens(cx))

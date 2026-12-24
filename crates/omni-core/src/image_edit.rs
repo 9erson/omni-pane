@@ -65,6 +65,21 @@ pub enum ImageEditOp {
     RemoveBackground {
         mask: crate::image_vision::AlphaMask,
     },
+    /// Place one markup object (#454) over the current canvas: a shape,
+    /// polygon, star, bubble, text callout, loupe or placed signature.
+    /// Geometry rides normalized image space; the composite pass draws it
+    /// at whatever resolution the replay targets.
+    AddMarkup(crate::image_markup::MarkupItem),
+    /// Delete the markup item at `index` (the list order the session's
+    /// fold produces, which is also the z-order the composite draws).
+    RemoveMarkup(usize),
+    /// Move/resize/restyle/text-edit: the pane snapshots the item before a
+    /// drag and commits the replaced result, so undo replays exactly
+    /// without carrying gesture intermediates.
+    ReplaceMarkup {
+        index: usize,
+        item: crate::image_markup::MarkupItem,
+    },
 }
 
 impl ImageEditOp {
@@ -83,7 +98,10 @@ impl ImageEditOp {
             | Self::AdjustColor(_)
             | Self::AssignProfile { .. }
             | Self::ConvertProfile { .. }
-            | Self::RemoveBackground { .. } => view,
+            | Self::RemoveBackground { .. }
+            | Self::AddMarkup(_)
+            | Self::RemoveMarkup(_)
+            | Self::ReplaceMarkup { .. } => view,
         }
     }
 
@@ -109,6 +127,7 @@ impl ImageEditOp {
             Self::ClearSelection(_) | Self::AdjustColor(_) => size,
             Self::AssignProfile { .. } | Self::ConvertProfile { .. } => size,
             Self::RemoveBackground { .. } => size,
+            Self::AddMarkup(_) | Self::RemoveMarkup(_) | Self::ReplaceMarkup { .. } => size,
             _ => self.apply_to(ViewOrientation::default()).display_size(size),
         }
     }
@@ -155,6 +174,10 @@ impl ImageEditOp {
             Self::AssignProfile { .. } | Self::ConvertProfile { .. } => false,
             // A fully-foreground mask would leave every pixel untouched.
             Self::RemoveBackground { mask } => mask.is_full(),
+            // Markup mutations change the item list (the pane checks item
+            // equality and list bounds before recording, which alone knows
+            // both), so the model level never calls them no-ops.
+            Self::AddMarkup(_) | Self::RemoveMarkup(_) | Self::ReplaceMarkup { .. } => false,
             _ => false,
         }
     }
@@ -186,6 +209,9 @@ impl ImageEditOp {
             Self::AssignProfile { .. } => "Assign ColorSync Profile",
             Self::ConvertProfile { .. } => "Convert to Profile",
             Self::RemoveBackground { .. } => "Remove Background",
+            Self::AddMarkup(_) => "Add Markup",
+            Self::RemoveMarkup(_) => "Delete Markup",
+            Self::ReplaceMarkup { .. } => "Edit Markup",
         }
     }
 }
@@ -294,6 +320,11 @@ impl ImageEdits {
     /// pass 1.0 for the file's own pixels.
     pub fn apply_to_pixels(&self, base: image::RgbaImage, scale: f64) -> image::RgbaImage {
         let mut pixels = self.base.apply(base);
+        // Markup rides the same fold: each view/crop op remaps the placed
+        // items' normalized coordinates alongside the pixels, each markup
+        // op mutates the list, and one composite pass draws everything at
+        // the end — no extra full-size buffer per op.
+        let mut items: Vec<crate::image_markup::MarkupItem> = Vec::new();
         for op in &self.done {
             pixels = match op {
                 ImageEditOp::RotateCw
@@ -312,6 +343,14 @@ impl ImageEdits {
                         height: ((f64::from(rect.height) * scale).round() as u32).max(1),
                     };
                     let scaled = clamp_crop(scaled, pixels.dimensions());
+                    let (w, h) = pixels.dimensions();
+                    let normalized = (
+                        f64::from(scaled.x) / f64::from(w.max(1)),
+                        f64::from(scaled.y) / f64::from(h.max(1)),
+                        f64::from(scaled.width) / f64::from(w.max(1)),
+                        f64::from(scaled.height) / f64::from(h.max(1)),
+                    );
+                    items = crate::image_markup::crop_items(&items, normalized);
                     image::imageops::crop_imm(
                         &pixels,
                         scaled.x,
@@ -332,6 +371,8 @@ impl ImageEdits {
                             ((f64::from(*width) * scale).round() as u32).max(1),
                             ((f64::from(*height) * scale).round() as u32).max(1),
                         );
+                        // Normalized markup coordinates rescale with the
+                        // whole canvas; nothing to remap.
                         crate::media_transforms::resize_rgba(pixels, w, h)
                     } else {
                         pixels
@@ -359,8 +400,47 @@ impl ImageEdits {
                     let source = (!from_data.is_empty()).then_some(from_data.as_slice());
                     crate::image_colorsync::convert_pixels(&pixels, source, data).unwrap_or(pixels)
                 }
+                ImageEditOp::AddMarkup(item) => {
+                    if items.len() < crate::image_markup::MAX_MARKUP_ITEMS {
+                        items.push(item.clone());
+                    }
+                    pixels
+                }
+                ImageEditOp::RemoveMarkup(index) => {
+                    if *index < items.len() {
+                        items.remove(*index);
+                    }
+                    pixels
+                }
+                ImageEditOp::ReplaceMarkup { index, item } => {
+                    if *index < items.len() {
+                        items[*index] = item.clone();
+                    }
+                    pixels
+                }
             };
+            // The view ops remap placed items' coordinates exactly like
+            // they turn the pixels.
+            match op {
+                ImageEditOp::RotateCw => {
+                    items = items.iter().map(|i| i.turned(1)).collect();
+                }
+                ImageEditOp::RotateCcw => {
+                    items = items.iter().map(|i| i.turned(3)).collect();
+                }
+                ImageEditOp::Rotate180 => {
+                    items = items.iter().map(|i| i.turned(2)).collect();
+                }
+                ImageEditOp::FlipHorizontal => {
+                    items = items.iter().map(|i| i.flipped(true)).collect();
+                }
+                ImageEditOp::FlipVertical => {
+                    items = items.iter().map(|i| i.flipped(false)).collect();
+                }
+                _ => {}
+            }
         }
+        crate::image_markup::composite(&mut pixels, &items);
         pixels
     }
 
@@ -383,6 +463,75 @@ impl ImageEdits {
         self.done
             .iter()
             .any(|op| matches!(op, ImageEditOp::RemoveBackground { .. }))
+    }
+
+    /// The markup items the canvas shows right now (#454): the session's
+    /// markup ops folded over a `base`-sized file — placement, replacement
+    /// and removal in order, with every turn, flip and crop remapping the
+    /// placed coordinates the same way the pixels move. This is the list
+    /// the viewer overlays live and hit-tests against; the composite pass
+    /// draws the same list at save time.
+    pub fn markup_items(&self, base: (u32, u32)) -> Vec<crate::image_markup::MarkupItem> {
+        let mut items: Vec<crate::image_markup::MarkupItem> = Vec::new();
+        let mut size = self.base.display_size(base);
+        for op in &self.done {
+            match op {
+                ImageEditOp::RotateCw => {
+                    items = items.iter().map(|i| i.turned(1)).collect();
+                }
+                ImageEditOp::RotateCcw => {
+                    items = items.iter().map(|i| i.turned(3)).collect();
+                }
+                ImageEditOp::Rotate180 => {
+                    items = items.iter().map(|i| i.turned(2)).collect();
+                }
+                ImageEditOp::FlipHorizontal => {
+                    items = items.iter().map(|i| i.flipped(true)).collect();
+                }
+                ImageEditOp::FlipVertical => {
+                    items = items.iter().map(|i| i.flipped(false)).collect();
+                }
+                ImageEditOp::Crop { rect } => {
+                    let clamped = clamp_crop(*rect, size);
+                    let (w, h) = (size.0.max(1), size.1.max(1));
+                    let normalized = (
+                        f64::from(clamped.x) / f64::from(w),
+                        f64::from(clamped.y) / f64::from(h),
+                        f64::from(clamped.width) / f64::from(w),
+                        f64::from(clamped.height) / f64::from(h),
+                    );
+                    items = crate::image_markup::crop_items(&items, normalized);
+                }
+                // Resampling scales the whole canvas — normalized markup
+                // coordinates ride along unchanged.
+                ImageEditOp::Resize { resample: true, .. } => {}
+                ImageEditOp::AddMarkup(item) => {
+                    if items.len() < crate::image_markup::MAX_MARKUP_ITEMS {
+                        items.push(item.clone());
+                    }
+                }
+                ImageEditOp::RemoveMarkup(index) => {
+                    if *index < items.len() {
+                        items.remove(*index);
+                    }
+                }
+                ImageEditOp::ReplaceMarkup { index, item } => {
+                    if *index < items.len() {
+                        items[*index] = item.clone();
+                    }
+                }
+                _ => {}
+            }
+            size = op.clone().apply_size(size);
+        }
+        items
+    }
+
+    /// Whether the session carries placed markup (#454).
+    pub fn has_markup(&self) -> bool {
+        self.done
+            .iter()
+            .any(|op| matches!(op, ImageEditOp::AddMarkup(_)))
     }
 
     /// Whether the session recorded a color-manipulating edit (an Adjust
@@ -1857,6 +2006,138 @@ mod tests {
         );
         edits.undo();
         assert!(!edits.color_edits_recorded());
+    }
+
+    // --- #454: markup as session ops ---
+
+    fn star_item() -> crate::image_markup::MarkupItem {
+        crate::image_markup::MarkupItem::star(
+            crate::pdf_markup::DEFAULT_COLOR,
+            (0.1, 0.2, 0.3, 0.3),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn markup_ops_are_recorded_edits_that_undo_and_redo_exactly() {
+        let mut edits = ImageEdits::default();
+        edits.apply(ImageEditOp::AddMarkup(star_item()));
+        assert!(edits.is_dirty(), "placing markup is a recorded edit");
+        assert_eq!(edits.markup_items((100, 100)).len(), 1);
+        assert_eq!(edits.markup_items((100, 100))[0], star_item());
+        assert!(
+            !ImageEditOp::AddMarkup(star_item()).is_noop((100, 100), 72),
+            "placing is never a no-op"
+        );
+        assert_eq!(
+            ImageEditOp::AddMarkup(star_item()).label(),
+            "Add Markup",
+            "ops carry observability labels"
+        );
+
+        // Undo drops the placement; redo restores it.
+        edits.undo();
+        assert!(edits.markup_items((100, 100)).is_empty());
+        assert!(!edits.is_dirty());
+        edits.redo();
+        assert_eq!(edits.markup_items((100, 100)).len(), 1);
+
+        // Restyle rides ReplaceMarkup.
+        let green = crate::pdf_markup::PALETTE[1];
+        edits.apply(ImageEditOp::ReplaceMarkup {
+            index: 0,
+            item: star_item().recolored(green),
+        });
+        assert_eq!(
+            edits.markup_items((100, 100))[0],
+            star_item().recolored(green)
+        );
+        edits.undo();
+        assert_eq!(edits.markup_items((100, 100))[0], star_item());
+
+        // Delete rides RemoveMarkup.
+        edits.apply(ImageEditOp::RemoveMarkup(0));
+        assert!(edits.markup_items((100, 100)).is_empty());
+        edits.undo();
+        assert_eq!(edits.markup_items((100, 100)).len(), 1);
+    }
+
+    #[test]
+    fn out_of_range_markup_mutations_are_honored_as_noops() {
+        let mut edits = ImageEdits::default();
+        edits.apply(ImageEditOp::RemoveMarkup(3));
+        assert!(
+            !edits.is_dirty() || edits.markup_items((100, 100)).is_empty(),
+            "deleting nothing changes nothing"
+        );
+        // The pixel fold ignores an out-of-range index the same way.
+        let pixels = image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]));
+        let mut edits2 = ImageEdits::default();
+        edits2.apply(ImageEditOp::RemoveMarkup(9));
+        assert_eq!(edits2.apply_to_pixels(pixels.clone(), 1.0), pixels);
+    }
+
+    #[test]
+    fn markup_survives_turns_flips_and_composes_with_crops() {
+        let mut edits = ImageEdits::default();
+        edits.apply(ImageEditOp::AddMarkup(star_item()));
+        edits.apply(ImageEditOp::RotateCw);
+        // The box (0.1..0.4, 0.2..0.5) maps to (1-y, x) = (0.5..0.8, 0.1..0.4).
+        let bounds = edits.markup_items((100, 100))[0].bounds();
+        assert!(
+            (bounds.0 - 0.5).abs() < 1e-9 && (bounds.1 - 0.1).abs() < 1e-9,
+            "the item turned with the view: {bounds:?}"
+        );
+        assert_eq!(
+            edits.display_size((100, 100)),
+            (100, 100),
+            "markup never resizes"
+        );
+        // A crop of the right half (where the turned item now sits)
+        // remaps it into the new canvas's space.
+        edits.apply(ImageEditOp::Crop {
+            rect: crate::media_transforms::CropRect {
+                x: 50,
+                y: 0,
+                width: 50,
+                height: 100,
+            },
+        });
+        let bounds = edits.markup_items((100, 100))[0].bounds();
+        assert!(
+            (bounds.0 - 0.0).abs() < 1e-9 && (bounds.2 - 0.6).abs() < 1e-9,
+            "the crop remapped x into the new canvas: {bounds:?}"
+        );
+
+        // The composite carries the same story: the markup pixels land
+        // inside the cropped, turned raster.
+        let pixels = image::RgbaImage::from_pixel(100, 100, image::Rgba([9, 9, 9, 255]));
+        let folded = edits.apply_to_pixels(pixels, 1.0);
+        assert_eq!(folded.dimensions(), (50, 100), "the crop cut the raster");
+        let color = crate::pdf_markup::PALETTE[0];
+        let painted = folded
+            .pixels()
+            .filter(|p| p.0[..3] == [color.r, color.g, color.b])
+            .count();
+        assert!(painted > 0, "the markup bakes into the folded raster");
+
+        // Undoing the crop and the turn puts the item back verbatim.
+        edits.undo();
+        edits.undo();
+        assert_eq!(edits.markup_items((100, 100))[0], star_item());
+    }
+
+    #[test]
+    fn a_baked_save_clears_markup_like_every_other_session_edit() {
+        let mut edits = ImageEdits::default();
+        edits.apply(ImageEditOp::AddMarkup(star_item()));
+        edits.mark_saved();
+        assert!(!edits.is_dirty());
+        assert!(
+            edits.markup_items((100, 100)).is_empty(),
+            "the written file now carries the pixels"
+        );
+        assert!(!edits.has_markup());
     }
 
     #[test]

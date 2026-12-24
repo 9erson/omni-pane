@@ -98,6 +98,8 @@ mod icons;
 #[cfg(test)]
 mod image_export_test;
 #[cfg(test)]
+mod image_markup_test;
+#[cfg(test)]
 mod image_representations_test;
 #[cfg(test)]
 mod image_view_test;

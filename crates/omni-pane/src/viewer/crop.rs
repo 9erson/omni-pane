@@ -78,7 +78,9 @@ impl ImageView {
                 drag: None,
                 aspect: CropAspect::Free,
             });
-            // Return and Esc must have one owner.
+            // Return and Esc must have one owner. Markup (#454) yields the
+            // canvas to crop mode like every other tool.
+            self.cancel_markup_tool(cx);
             self.close_resize_dialog(window, cx);
             self.drag_last = None;
             window.focus(&self.shell.focus);

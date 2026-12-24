@@ -202,6 +202,48 @@ pub(crate) enum ImageViewCommand {
     /// positions clamp onto the list; the primary photo frame is position 0.
     /// No palette row — the representation rail's buttons dispatch it.
     SelectRepresentation(usize),
+    // Image markup (#454). Tools arm canvas drawing (drag to place), the
+    // item verbs act on the selected item, and all placement edits ride
+    // the shared image edit session as undoable ops — the same markup
+    // primitive model and signature library the PDF viewer uses.
+    /// Arm the markup selection tool: press selects the item under the
+    /// cursor; drags move it, handle drags resize it.
+    MarkupSelect,
+    /// Toggle the rectangle markup tool (drag draws one).
+    MarkupRectangle,
+    /// Toggle the oval markup tool.
+    MarkupOval,
+    /// Toggle the straight-line markup tool.
+    MarkupLine,
+    /// Toggle the arrow markup tool.
+    MarkupArrow,
+    /// Toggle the freehand sketch tool (the shared ink primitive).
+    MarkupInk,
+    /// Toggle the polygon tool (a drag lays its vertices; release closes).
+    MarkupPolygon,
+    /// Toggle the star tool (a five-pointed star in the dragged box).
+    MarkupStar,
+    /// Toggle the speech-bubble tool.
+    MarkupBubble,
+    /// Toggle the free-text callout tool: drag a box, then type.
+    MarkupText,
+    /// Toggle the loupe magnifier tool.
+    MarkupLoupe,
+    /// Deactivate the markup tool and clear any draft or selection.
+    /// Bound to Escape while the canvas owns focus.
+    CancelMarkupTool,
+    /// Delete the selected markup item as one undoable edit.
+    DeleteMarkupSelection,
+    /// Cycle the selected markup item (or the next placement's color) to
+    /// the next local palette color.
+    CycleMarkupColor,
+    /// Open the shared signature library picker (#454): the encrypted
+    /// store the PDF viewer writes, listed for placement on this image.
+    AddSignature,
+    /// Place saved signature `index` from the shared library at the
+    /// center of the image, as one undoable markup op. No palette row —
+    /// the picker's rows dispatch it.
+    PlaceSignature(usize),
 }
 
 impl ImageViewCommand {
@@ -239,6 +281,25 @@ impl ImageViewCommand {
                     | Self::SoftProofProfile
                     | Self::ToggleSoftProof
                     | Self::CommitProfile { .. }
+                    // Markup (#454): placement edits land on the shown
+                    // raster, same as the selection tools.
+                    | Self::MarkupSelect
+                    | Self::MarkupRectangle
+                    | Self::MarkupOval
+                    | Self::MarkupLine
+                    | Self::MarkupArrow
+                    | Self::MarkupInk
+                    | Self::MarkupPolygon
+                    | Self::MarkupStar
+                    | Self::MarkupBubble
+                    | Self::MarkupText
+                    | Self::MarkupLoupe
+                    | Self::CancelMarkupTool
+                    | Self::DeleteMarkupSelection
+                    | Self::CycleMarkupColor
+                    | Self::AddSignature
+                    | Self::PlaceSignature(_) // Save Copy decodes upright pixels and writes one frame;
+                                              // a multi-page container would silently flatten.
             )
     }
 
@@ -355,7 +416,23 @@ impl ImageViewCommand {
             | Self::RevertToSaved
             | Self::ShowLocationInMaps
             | Self::RemoveLocationInfo
-            | Self::SelectRepresentation(_) => None,
+            | Self::SelectRepresentation(_)
+            | Self::MarkupSelect
+            | Self::MarkupRectangle
+            | Self::MarkupOval
+            | Self::MarkupLine
+            | Self::MarkupArrow
+            | Self::MarkupInk
+            | Self::MarkupPolygon
+            | Self::MarkupStar
+            | Self::MarkupBubble
+            | Self::MarkupText
+            | Self::MarkupLoupe
+            | Self::CancelMarkupTool
+            | Self::DeleteMarkupSelection
+            | Self::CycleMarkupColor
+            | Self::AddSignature
+            | Self::PlaceSignature(_) => None,
         }
     }
 }

@@ -46,6 +46,10 @@ unrar = "0.5"
 tempfile = "3"
 jsonschema = { version = "0.37", default-features = false }
 crc32fast = "1"
+# Glyph rasterization for image markup text (#454): free-text callouts and
+# typed signatures composite into pixels, so core needs a font rasterizer
+# that works off the main thread without GPUI. Pure Rust, no system libs.
+ab_glyph = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Quartz filter registry parity test (#441): the QuartzFilterManager class is

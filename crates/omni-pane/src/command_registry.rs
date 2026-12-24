@@ -945,6 +945,86 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         img(ImageViewCommand::DeselectSelection),
         CommandScope::Viewer(ViewerKind::Image),
     ),
+    // Image markup (#454): the shared markup primitive model — the seven
+    // canvas shapes reuse the PDF viewer's own algebra, the image-only
+    // kinds (polygon, star, bubble, callout, loupe) live beside them, and
+    // signatures place from the same encrypted library. Every placement
+    // rides the image edit session as one undoable op.
+    spec(
+        "Markup Select",
+        img(ImageViewCommand::MarkupSelect),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Markup Rectangle",
+        img(ImageViewCommand::MarkupRectangle),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Markup Oval",
+        img(ImageViewCommand::MarkupOval),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Markup Line",
+        img(ImageViewCommand::MarkupLine),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Markup Arrow",
+        img(ImageViewCommand::MarkupArrow),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Markup Sketch",
+        img(ImageViewCommand::MarkupInk),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Markup Polygon",
+        img(ImageViewCommand::MarkupPolygon),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Markup Star",
+        img(ImageViewCommand::MarkupStar),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Speech Bubble",
+        img(ImageViewCommand::MarkupBubble),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Text Callout",
+        img(ImageViewCommand::MarkupText),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Loupe Magnifier",
+        img(ImageViewCommand::MarkupLoupe),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Add Signature…",
+        img(ImageViewCommand::AddSignature),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Cycle Markup Color",
+        img(ImageViewCommand::CycleMarkupColor),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Delete Markup",
+        img(ImageViewCommand::DeleteMarkupSelection),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Cancel Markup Tool",
+        img(ImageViewCommand::CancelMarkupTool),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
     spec(
         "Remove Background",
         img(ImageViewCommand::RemoveBackground),

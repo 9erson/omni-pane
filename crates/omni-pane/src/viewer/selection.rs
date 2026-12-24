@@ -129,6 +129,9 @@ impl ImageView {
         }
         self.cancel_crop(cx);
         self.close_live_text(cx);
+        // Markup (#454) yields the canvas to the selection tool like every
+        // other tool.
+        self.cancel_markup_tool(cx);
         self.selection = SelectionSession {
             tool: Some(tool),
             committed: self.selection.committed.take(),

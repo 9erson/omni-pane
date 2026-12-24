@@ -42,6 +42,7 @@ pub mod image_edit;
 pub mod image_export;
 pub mod image_keywords;
 pub mod image_location;
+pub mod image_markup;
 pub mod image_metadata;
 pub mod image_reps;
 pub mod image_selection;

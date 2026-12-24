@@ -336,8 +336,10 @@ impl ShapeKind {
         matches!(self, ShapeKind::Square | ShapeKind::Circle)
     }
 
-    /// The rounded (ellipse) family of the bounded kinds.
-    fn elliptical(self) -> bool {
+    /// The rounded (ellipse) family of the bounded kinds. Shared with the
+    /// image markup composite (#454), which rasterizes the same kinds in
+    /// pixel space.
+    pub fn elliptical(self) -> bool {
         matches!(self, ShapeKind::Oval | ShapeKind::Circle)
     }
 }
