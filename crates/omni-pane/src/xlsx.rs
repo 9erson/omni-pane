@@ -1039,6 +1039,9 @@ impl SheetView {
 
 pub struct SheetView {
     loaded_stamp: Option<crate::file_watch::Stamp>,
+    /// The delimited file's bytes as last loaded or saved. The stamp only
+    /// samples content, so saves compare these before replacing the file.
+    disk_source: Option<Arc<[u8]>>,
     exported_revision: Option<u64>,
     path: PathBuf,
     sheet: u32,
@@ -1136,6 +1139,7 @@ impl SheetView {
             edit_input,
             save_status: None,
             loaded_stamp: None,
+            disk_source: None,
             exported_revision: None,
             edit_target: None,
             edit_subscription: None,
@@ -2001,6 +2005,8 @@ impl SheetView {
         let Some(expected) = self.loaded_stamp else {
             return refuse(self, "Original file unavailable".into(), cx);
         };
+        let source = self.disk_source.clone();
+        let verify_path = self.path.clone();
         let snapshot = self.edits.snapshot();
         let revision = snapshot.revision();
         let sheet = self.sheet;
@@ -2009,7 +2015,10 @@ impl SheetView {
             "Save already in progress".into(),
             "Sheet changed while saving".into(),
             "Spreadsheet closed while saving".into(),
-        );
+        )
+        .with_reverify(Arc::new(move || {
+            source_reverify(&verify_path, source.as_deref())
+        }));
         self.shell.run_save(
             cx,
             |this| &mut this.shell,
@@ -2019,8 +2028,9 @@ impl SheetView {
             move |this, _cx, result| {
                 let status = match result {
                     Ok(outcome) => {
-                        // The next save guards against this write, not the load.
+                        // This save is the baseline for the next one.
                         this.loaded_stamp = Some(outcome.stamp);
+                        this.disk_source = Some(outcome.bytes.clone());
                         this.shell.load.file_size = outcome.bytes.len() as u64;
                         if this.edits.mark_saved(revision) {
                             Ok(())
@@ -2028,12 +2038,26 @@ impl SheetView {
                             Err("Earlier revision saved · newer changes remain".to_owned())
                         }
                     }
+                    Err(SaveFailure::Conflict(_)) => Err(DISK_CONFLICT.to_owned()),
                     Err(failure) => Err(failure.message()),
                 };
                 this.save_status = Some(status.clone().err().unwrap_or_else(|| "Saved".into()));
                 status
             },
         )
+    }
+}
+
+const DISK_CONFLICT: &str = "Save failed: File changed on disk · export a copy instead";
+
+/// The sheet's pre-rename check: every byte on disk must still match the
+/// accepted revision, so an interior same-size edit with a preserved mtime
+/// (invisible to the stamp) is refused too.
+fn source_reverify(path: &Path, source: Option<&[u8]>) -> Result<(), SaveFailure> {
+    if source == Some(fs::read(path).map_err(SaveFailure::io)?.as_slice()) {
+        Ok(())
+    } else {
+        Err(SaveFailure::Conflict(DISK_CONFLICT.into()))
     }
 }
 
@@ -2220,6 +2244,7 @@ impl SheetView {
         self.close_editor();
         self.filters = omni_core::sheet_edit::SheetFilters::new();
         self.filter_edit = None;
+        self.disk_source = None;
         self.sort = None;
         self.pristine = None;
         self.order = Arc::default();
@@ -2266,6 +2291,10 @@ impl SheetView {
                         this.resize_drag = None;
                         this.struct_snapshots.clear();
                         this.pristine = Some(sheet_data.clone());
+                        this.disk_source = sheet_data
+                            .delimited
+                            .as_ref()
+                            .map(|d| d.source.clone().into());
                         this.loaded = Some(sheet_data);
                         this.refresh_order();
                         this.shell.load.error = None;

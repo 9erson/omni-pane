@@ -102,7 +102,7 @@ impl SaveFlow {
 
 /// One save's per-viewer wording and serializer-owned verification: the
 /// busy message for a double save, the message when the file moved during
-/// the write (completion-time generation re-check), the message when the
+/// the write (completion-time target re-check), the message when the
 /// viewer itself closed mid-save, and an optional re-verification the flow
 /// re-runs immediately before the rename (the FFmpeg path's second
 /// stamp-and-fingerprint check).
@@ -135,21 +135,21 @@ impl SavePlan {
 }
 
 /// The shell's completion judgment, GPUI-free: clears the saving flag,
-/// re-checks the watch generation captured at dispatch (a set-path or
-/// reload mid-save supersedes the completion), and — only for a fresh
+/// re-checks the watch target captured at dispatch (a set-path mid-save
+/// supersedes the completion; a same-file refresh does not), and — only for a fresh
 /// success — observes the fresh stamp so the next save's conflict guard
 /// compares against what this save wrote. Returns the payload for the
 /// viewer's completion hook, or the failure it should render.
 pub(crate) fn judge_completion<T>(
     flow: &mut SaveFlow,
     watch: &mut FileWatch,
-    generation: u64,
+    target: u64,
     stale: &str,
     result: Result<(T, Stamp), SaveFailure>,
 ) -> Result<(T, Stamp), SaveFailure> {
     flow.finish();
     match result {
-        Ok((payload, stamp)) if watch.fresh(generation) => {
+        Ok((payload, stamp)) if watch.target() == target => {
             watch.observe(stamp);
             Ok((payload, stamp))
         }
@@ -260,7 +260,7 @@ mod tests {
 
     /// The dispatch sequence around a publish, minus GPUI: begin the flow,
     /// run serialize → publish, then judge the completion against the
-    /// generation a viewer would have captured.
+    /// target a viewer would have captured.
     fn run_attempt<T>(
         flow: &mut SaveFlow,
         watch: &mut FileWatch,
@@ -281,8 +281,8 @@ mod tests {
             publish_bytes(path, bytes, expected, Some(&race))
                 .map(|(stamp, bytes)| (T::from(bytes), stamp))
         });
-        let generation = watch.generation();
-        judge_completion(flow, watch, generation, stale, result)
+        let target = watch.target();
+        judge_completion(flow, watch, target, stale, result)
     }
 
     #[test]
@@ -471,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_generation_supersedes_the_completion_and_skips_the_observe() {
+    fn stale_target_supersedes_the_completion_and_skips_the_observe() {
         let dir = temp_dir("stale");
         let path = dir.join("book.csv");
         fs::write(&path, "v1\n").unwrap();
@@ -481,17 +481,11 @@ mod tests {
         let observed_before = watch.observed();
 
         flow.try_begin("busy").unwrap();
-        let generation = watch.generation();
+        let target = watch.target();
         let success: Result<(Arc<[u8]>, Stamp), SaveFailure> =
             Ok((Arc::from(b"v2\n".as_slice()), stamp(4)));
         watch.set_path(dir.join("other.csv"));
-        let judged = judge_completion(
-            &mut flow,
-            &mut watch,
-            generation,
-            "changed mid-save",
-            success,
-        );
+        let judged = judge_completion(&mut flow, &mut watch, target, "changed mid-save", success);
         assert_eq!(judged.unwrap_err().message(), "changed mid-save");
         assert!(!flow.is_saving());
         // `set_path` cleared the observed stamp (no residue); the superseded
