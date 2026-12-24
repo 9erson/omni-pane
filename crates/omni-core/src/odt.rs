@@ -840,6 +840,17 @@ fn write_runs(out: &mut String, runs: &[Run], styles: &[(RunStyle, String)]) {
 /// the original. Refuses when the original document carries features
 /// outside the bounded model.
 pub fn save_odt(path: &Path, model: &Document) -> Result<OdtDocument> {
+    save_odt_guarded(path, model, &mut |_| Ok(()))
+}
+
+/// [`save_odt`] with the caller's conflict check. `guard` runs with `None`
+/// before the package is read and with the verified staged file right before
+/// the rename; an error from either leaves the original untouched.
+pub fn save_odt_guarded(
+    path: &Path,
+    model: &Document,
+    guard: &mut dyn FnMut(Option<&Path>) -> Result<()>,
+) -> Result<OdtDocument> {
     ensure!(
         path.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("odt")),
@@ -847,6 +858,7 @@ pub fn save_odt(path: &Path, model: &Document) -> Result<OdtDocument> {
     );
     ensure!(fs::symlink_metadata(path)?.is_file(), "Not a regular file");
     validate_model(model)?;
+    guard(None)?;
     let normalized = normalize(model);
     let new_xml = content_xml(&normalized);
     let file = File::open(path).context("Cannot open the ODT file")?;
@@ -889,6 +901,7 @@ pub fn save_odt(path: &Path, model: &Document) -> Result<OdtDocument> {
             verified.model == normalized && verified.omissions.is_empty(),
             "ODT verification failed; the original file is unchanged"
         );
+        guard(Some(temp))?;
         fs::rename(temp, path)?;
         Ok(verified)
     })

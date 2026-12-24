@@ -2,7 +2,7 @@
 //! or surgical replacements in simple styled paragraphs. Extraction is a
 //! separate, create-only operation and never changes the save baseline.
 
-use crate::file_watch::{Stamp, check_save_conflict};
+use crate::file_watch::Revision;
 use anyhow::{Context, Result, bail, ensure};
 use quick_xml::{Reader, events::Event};
 use std::fs::{self, File};
@@ -212,12 +212,12 @@ fn staged<T>(path: &Path, write: impl FnOnce(File, &Path) -> Result<T>) -> Resul
 
 pub fn save_docx_atomic(
     path: &Path,
-    expected: Stamp,
+    expected: Revision,
     baseline: &str,
     text: &str,
-) -> Result<(crate::docx::DocxDocument, Stamp)> {
+) -> Result<(crate::docx::DocxDocument, Revision)> {
     ensure!(
-        expected.exists
+        expected.stamp.exists
             && path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("docx")),
@@ -225,7 +225,7 @@ pub fn save_docx_atomic(
     );
     ensure!(fs::symlink_metadata(path)?.is_file(), COPY_ONLY);
     valid_text(text)?;
-    let guard = || check_save_conflict(path, Some(expected)).map_err(anyhow::Error::msg);
+    let guard = || expected.check(path).map_err(anyhow::Error::msg);
     guard()?;
     let file = File::open(path)?;
     let permissions = file.metadata()?.permissions();
@@ -254,14 +254,14 @@ pub fn save_docx_atomic(
         let file = writer.finish()?;
         file.set_permissions(permissions)?;
         file.sync_all()?;
-        let (doc, stamp) = crate::docx::load_docx(temp).map_err(anyhow::Error::msg)?;
+        let (doc, revision) = crate::docx::load_docx(temp).map_err(anyhow::Error::msg)?;
         ensure!(
             !doc.truncated && doc.text == text && doc.images.is_empty(),
             "Word verification failed"
         );
         guard()?;
         fs::rename(temp, path)?;
-        Ok((doc, stamp))
+        Ok((doc, revision))
     })
 }
 

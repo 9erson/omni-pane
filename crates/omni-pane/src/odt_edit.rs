@@ -4,7 +4,7 @@
 //! the DOCX styled patch: edits that cannot be mapped back without guessing
 //! formatting are refused before anything is written.
 
-use crate::file_watch::{Stamp, check_save_conflict};
+use crate::file_watch::Revision;
 use omni_core::document_text::{self, Block, Document as SharedDocument, Run};
 use std::path::Path;
 
@@ -99,23 +99,30 @@ pub fn patch_model(baseline: &SharedDocument, draft: &str) -> Result<SharedDocum
 }
 
 /// Saves the edited text back to the original `.odt` package atomically:
-/// conflict check, model patch, then `save_odt` — which stages a temp
-/// package, verifies it by re-parsing, and renames only on success, so a
-/// refused or failing save never damages the original. Returns the saved
-/// document plus a fresh stamp so the viewer can swap its reading view
+/// model patch, then `save_odt_guarded` — which stages a temp package,
+/// verifies it by re-parsing, and renames only on success, so a refused or
+/// failing save never damages the original. The loaded revision is checked
+/// before the package is read and again right before the rename. Returns
+/// the saved document plus its revision so the viewer can swap its reading view
 /// onto the saved state.
 pub fn save_odt_atomic(
     path: &Path,
-    expected: Stamp,
+    expected: Revision,
     baseline: &SharedDocument,
     text: &str,
-) -> Result<(omni_core::odt::OdtDocument, Stamp), String> {
+) -> Result<(omni_core::odt::OdtDocument, Revision), String> {
     let patched = patch_model(baseline, text)?;
-    check_save_conflict(path, Some(expected))?;
-    let saved =
-        omni_core::odt::save_odt(path, &patched).map_err(|err| format!("{CANNOT_SAVE} {err}"))?;
-    let stamp = Stamp::read(path);
-    Ok((saved, stamp))
+    let mut saved_revision = expected;
+    let saved = omni_core::odt::save_odt_guarded(path, &patched, &mut |staged| {
+        expected.check(path).map_err(anyhow::Error::msg)?;
+        // The rename keeps the staged file's bytes and mtime.
+        if let Some(staged) = staged {
+            saved_revision = Revision::read(staged);
+        }
+        Ok(())
+    })
+    .map_err(|err| format!("{CANNOT_SAVE} {err}"))?;
+    Ok((saved, saved_revision))
 }
 
 #[cfg(test)]
@@ -340,7 +347,7 @@ mod tests {
         let dir = temp_dir("omni-odt-save");
         let path = dir.join("round.odt");
         build_odt(&path, r#"<text:p>before</text:p>"#);
-        let stamp = Stamp::read(&path);
+        let stamp = Revision::read(&path);
         let original = fs::read(&path).unwrap();
         let loaded = omni_core::odt::read_odt(&original)
             .map_err(|e| e.to_string())
@@ -349,7 +356,7 @@ mod tests {
         let (saved, new_stamp) = save_odt_atomic(&path, stamp, &loaded.model, draft).unwrap();
         assert_eq!(document_text::plain_text(&saved.model), draft);
         assert!(saved.omissions.is_empty());
-        assert!(new_stamp.changed_from(&stamp));
+        assert!(new_stamp.stamp.changed_from(&stamp.stamp));
         // The saved file reads back with the new text.
         let reread = omni_core::odt::read_odt(&fs::read(&path).unwrap())
             .map_err(|e| e.to_string())
@@ -362,7 +369,7 @@ mod tests {
         let dir = temp_dir("omni-odt-conflict");
         let path = dir.join("conflict.odt");
         build_odt(&path, r#"<text:p>before</text:p>"#);
-        let stale = Stamp::synthetic(None, 0);
+        let stale = Revision::read(&dir.join("missing.odt"));
         let original = fs::read(&path).unwrap();
         let loaded = omni_core::odt::read_odt(&original)
             .map_err(|e| e.to_string())
@@ -373,6 +380,31 @@ mod tests {
     }
 
     #[test]
+    fn save_refuses_an_edit_that_lands_while_the_package_is_staged() {
+        let dir = temp_dir("omni-odt-late-conflict");
+        let path = dir.join("late.odt");
+        build_odt(&path, r#"<text:p>before</text:p>"#);
+        let model = omni_core::odt::read_odt(&fs::read(&path).unwrap())
+            .unwrap()
+            .model;
+        let expected = Revision::read(&path);
+        let err = omni_core::odt::save_odt_guarded(&path, &model, &mut |staged| {
+            if staged.is_some() {
+                fs::write(&path, b"someone else").unwrap();
+            }
+            expected.check(&path).map_err(anyhow::Error::msg)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed on disk"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"someone else");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no staged leftovers"
+        );
+    }
+
+    #[test]
     fn save_refuses_documents_with_features_that_would_drop() {
         let dir = temp_dir("omni-odt-copyonly");
         let path = dir.join("frames.odt");
@@ -380,7 +412,7 @@ mod tests {
             &path,
             r#"<text:p>keep</text:p><draw:frame xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" svg:width="1cm" svg:height="1cm" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"><draw:text-box><text:p>framed</text:p></draw:text-box></draw:frame>"#,
         );
-        let stamp = Stamp::read(&path);
+        let stamp = Revision::read(&path);
         let original = fs::read(&path).unwrap();
         let loaded = omni_core::odt::read_odt(&original)
             .map_err(|e| e.to_string())

@@ -1,6 +1,6 @@
 use super::name;
 use crate::docx_edit::{self, EditMode};
-use crate::file_watch::Stamp;
+use crate::file_watch::Revision;
 use crate::save_flow::{SaveFailure, SavePlan};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::DocCommand;
@@ -1149,7 +1149,7 @@ impl Parser {
 
 /// Parses a docx file into a reading-view document. Runs on the background
 /// executor; contains no GPUI types.
-pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
+pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String> {
     let meta = fs::metadata(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
@@ -1159,7 +1159,7 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
     if meta.len() == 0 {
         return Err("File is empty".into());
     }
-    let stamp = Stamp::read(path);
+    let revision = Revision::read(path);
     let file = fs::File::open(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
@@ -1322,8 +1322,8 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
     {
         doc.mode = docx_edit::edit_mode(&document, &doc.text);
     }
-    crate::file_watch::check_save_conflict(path, Some(stamp))?;
-    Ok((doc, stamp))
+    revision.check(path)?;
+    Ok((doc, revision))
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,7 +1332,7 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Stamp), String> {
 
 /// Format dispatch for the shared document viewer: `.odt` reads through the
 /// omni-core ODT seam, everything else keeps the DOCX parser.
-pub(crate) fn load_doc(path: &Path) -> Result<(DocxDocument, Stamp), String> {
+pub(crate) fn load_doc(path: &Path) -> Result<(DocxDocument, Revision), String> {
     match DocFormat::from_path(path) {
         DocFormat::Odt => load_odt(path),
         DocFormat::Docx => load_docx(path),
@@ -1341,7 +1341,7 @@ pub(crate) fn load_doc(path: &Path) -> Result<(DocxDocument, Stamp), String> {
 
 /// Loads an `.odt` package through `omni_core::odt` and maps the shared
 /// document-text model into the viewer's local blocks.
-fn load_odt(path: &Path) -> Result<(DocxDocument, Stamp), String> {
+fn load_odt(path: &Path) -> Result<(DocxDocument, Revision), String> {
     let meta = fs::metadata(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
@@ -1351,14 +1351,14 @@ fn load_odt(path: &Path) -> Result<(DocxDocument, Stamp), String> {
     if meta.len() == 0 {
         return Err("File is empty".into());
     }
-    let stamp = Stamp::read(path);
+    let revision = Revision::read(path);
     let bytes = fs::read(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
     let odt = omni_core::odt::read_odt(&bytes).map_err(|err| err.to_string())?;
     let doc = doc_document_from_odt(odt);
-    crate::file_watch::check_save_conflict(path, Some(stamp))?;
-    Ok((doc, stamp))
+    revision.check(path)?;
+    Ok((doc, revision))
 }
 
 /// Maps an omni-core ODT document into the viewer's local block types.
@@ -1573,7 +1573,7 @@ impl DocExport {
         doc: &DocxDocument,
         draft: Option<&str>,
         source: &Path,
-        stamp: Stamp,
+        revision: Revision,
     ) -> anyhow::Result<()> {
         let text = draft.unwrap_or(&doc.text);
         match self {
@@ -1584,10 +1584,7 @@ impl DocExport {
                 file.write_all(doc.markup(self == Self::Html, draft).as_bytes())?
             }
             Self::Media => {
-                let check = || {
-                    crate::file_watch::check_save_conflict(source, Some(stamp))
-                        .map_err(anyhow::Error::msg)
-                };
+                let check = || revision.check(source).map_err(anyhow::Error::msg);
                 check()?;
                 let mut archive = zip::ZipArchive::new(fs::File::open(source)?)?;
                 let mut writer = zip::ZipWriter::new(file);
@@ -1764,7 +1761,7 @@ pub struct DocxView {
     editing: bool,
     editor: gpui::Entity<gpui_component::input::InputState>,
     edit_loaded: bool,
-    loaded_stamp: Option<Stamp>,
+    loaded: Option<Revision>,
     panel: Option<DocPanel>,
     _editor_sub: gpui::Subscription,
     save_status: Option<String>,
@@ -1813,7 +1810,7 @@ impl DocxView {
             editing: false,
             editor,
             edit_loaded: false,
-            loaded_stamp: None,
+            loaded: None,
             panel: None,
             _editor_sub,
             save_status: None,
@@ -1986,7 +1983,7 @@ impl DocxView {
         };
         let failure = if self.shell.flow.is_saving() {
             Some("A save is already in progress.".to_owned())
-        } else if !self.edit_loaded || self.doc.is_none() || self.loaded_stamp.is_none() {
+        } else if !self.edit_loaded || self.doc.is_none() || self.loaded.is_none() {
             Some("Load the document in Edit before saving.".to_owned())
         } else if !self.is_dirty(cx) {
             self.status("No unsaved changes.", cx);
@@ -2006,7 +2003,7 @@ impl DocxView {
             return gpui::Task::ready(Err(message));
         }
         let path = self.path.clone();
-        let expected = self.loaded_stamp.unwrap();
+        let expected = self.loaded.unwrap();
         let doc = self.doc.clone().unwrap();
         let format = self.format;
         let text = self.editor.read(cx).value().to_string();
@@ -2028,28 +2025,28 @@ impl DocxView {
             |this| &mut this.shell,
             plan,
             move || {
-                let result: Result<(DocxDocument, Stamp), String> = match format {
+                let result: Result<(DocxDocument, Revision), String> = match format {
                     DocFormat::Docx => {
                         docx_edit::save_docx_atomic(&path, expected, &doc.text, &text)
                             .map_err(|err| err.to_string())
                     }
                     DocFormat::Odt => {
                         crate::odt_edit::save_odt_atomic(&path, expected, &doc.model, &text)
-                            .map(|(saved, stamp)| (doc_document_from_odt(saved), stamp))
+                            .map(|(saved, revision)| (doc_document_from_odt(saved), revision))
                     }
                 };
                 result
-                    .map(|(mut doc, stamp)| {
+                    .map(|(mut doc, revision)| {
                         // ODT saves carry no inline images; keep the drain uniform.
                         doc.images.clear();
-                        (doc, stamp)
+                        ((doc, revision), revision.stamp)
                     })
                     .map_err(|err| SaveFailure::failed(format!("Save failed: {err}")))
             },
             |this, cx, result| {
                 let result = result
-                    .and_then(|(doc, stamp)| {
-                        this.loaded_stamp = Some(stamp);
+                    .and_then(|((doc, revision), stamp)| {
+                        this.loaded = Some(revision);
                         this.shell.load.file_size = stamp.len;
                         this.doc = Some(Arc::new(doc));
                         if this.is_dirty(cx) {
@@ -2195,7 +2192,7 @@ impl DocxView {
         self.edit_loaded = false;
         self.editing = false;
         self.panel = None;
-        self.loaded_stamp = None;
+        self.loaded = None;
         self.save_status = None;
         self.shell.load.file_size = 0;
         let generation = self.shell.watch.generation();
@@ -2209,13 +2206,13 @@ impl DocxView {
 
         let path = self.path.clone();
         let work = cx.background_executor().spawn(async move {
-            load_doc(&path).map(|(mut doc, stamp)| {
+            load_doc(&path).map(|(mut doc, revision)| {
                 let images = doc
                     .images
                     .drain(..)
                     .map(crate::viewer::rgba_to_render_image)
                     .collect();
-                (doc, images, stamp)
+                (doc, images, revision)
             })
         });
 
@@ -2232,10 +2229,10 @@ impl DocxView {
                 }
                 // The stamp arrives from the background probe; the reading
                 // view never stats on the main thread.
-                if let Ok((_, _, stamp)) = &outcome {
-                    this.shell.watch.observe(*stamp);
-                    this.loaded_stamp = Some(*stamp);
-                    this.shell.load.file_size = stamp.len;
+                if let Ok((_, _, revision)) = &outcome {
+                    this.shell.watch.observe(revision.stamp);
+                    this.loaded = Some(*revision);
+                    this.shell.load.file_size = revision.stamp.len;
                 }
                 match outcome {
                     Ok((doc, images, _)) => {
@@ -2255,7 +2252,7 @@ impl DocxView {
     }
 
     fn export(&mut self, format: DocExport, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(doc), Some(stamp)) = (self.doc.clone(), self.loaded_stamp) else {
+        let (Some(doc), Some(revision)) = (self.doc.clone(), self.loaded) else {
             self.status("Wait for the Word document to load before exporting.", cx);
             return;
         };
@@ -2293,7 +2290,7 @@ impl DocxView {
                     cx.background_executor()
                         .spawn(async move {
                             docx_edit::export_new(&path, extension, |file| {
-                                format.write(file, &doc, draft.as_deref(), &source, stamp)
+                                format.write(file, &doc, draft.as_deref(), &source, revision)
                             })
                             .map(|_| {
                                 format!(
@@ -3628,7 +3625,7 @@ mod tests {
         );
         let external = fs::read(&path).unwrap();
         update(cx, |v, w, cx| {
-            v.shell.watch.observe(Stamp::read(&v.path));
+            v.shell.watch.observe(Revision::read(&v.path).stamp);
             // The same change-detected step `poll_loop` runs for the
             // document viewer.
             if v.is_dirty(cx) {
@@ -3766,7 +3763,7 @@ mod tests {
             ODT_STYLES,
         );
         let (doc, stamp) = load_doc(&path).expect("odt loads");
-        assert!(stamp.exists);
+        assert!(stamp.stamp.exists);
         // The reading view flattens to exactly the shared model's text.
         assert_eq!(document_text::plain_text(&doc.model), doc.text);
         assert_eq!(
