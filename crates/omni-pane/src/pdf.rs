@@ -339,6 +339,10 @@ pub(crate) struct RasterBitmap {
 }
 
 enum WorkerReq {
+    /// Runs a test body on the engine thread: pdfium is not thread-safe, so
+    /// tests must never call it beside the shared worker.
+    #[cfg(test)]
+    OnEngine(Box<dyn FnOnce(&Pdfium) + Send>),
     Open {
         doc_id: u64,
         path: PathBuf,
@@ -704,6 +708,8 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
     let mut history: HashMap<u64, DocHistory> = HashMap::new();
     while let Ok(req) = rx.recv() {
         match req {
+            #[cfg(test)]
+            WorkerReq::OnEngine(body) => body(pdfium),
             WorkerReq::Open {
                 doc_id,
                 path,
@@ -9649,15 +9655,26 @@ mod tests {
         let _ = note_index;
     }
 
-    /// Bind the engine once and drive the worker functions directly: a
-    /// second `FPDF_InitLibrary` on the same dylib is undefined behavior,
-    /// so object introspection shares the worker's own binding.
-    fn shapes_test_engine() -> Option<Pdfium> {
-        let cwd = std::env::current_dir().ok();
-        let candidates = candidate_pdfium_paths(None, None, cwd.as_deref());
-        bind_pdfium_from_candidates(&candidates)
-            .ok()
-            .map(Pdfium::new)
+    /// Run `body` on the shared engine thread, re-raising its panic here.
+    /// Pdfium is not thread-safe: a second binding called from a test thread
+    /// races the worker other tests are using and crashes the process.
+    /// Skips when the engine dylib is absent.
+    fn on_engine_thread(body: fn(&Pdfium)) {
+        let Ok(worker) = ensure_engine() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        worker
+            .tx
+            .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
+                let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || body(pdfium),
+                )));
+            })))
+            .expect("PDF worker is running");
+        if let Err(panic) = rx.recv().expect("PDF worker answered") {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     /// The number of text objects on page 0 of the saved file.
@@ -9716,15 +9733,10 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn worker_shapes_bake_as_path_objects_and_round_trip_save_undo_flatten() {
-        let Some(engine) = shapes_test_engine() else {
-            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
-            return;
-        };
-        // Never destroy the library: other tests in this process run the
-        // shared worker on the same dylib, and `FPDF_DestroyLibrary` would
-        // pull the ground out from under it. `ManuallyDrop` keeps the
-        // documents borrowed from it alive past the test body.
-        let pdfium = std::mem::ManuallyDrop::new(engine);
+        on_engine_thread(shapes_round_trip);
+    }
+
+    fn shapes_round_trip(pdfium: &Pdfium) {
         let dir = std::env::temp_dir().join(format!("omni-pdf-shapes-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("shapes.pdf");
@@ -9854,11 +9866,11 @@ mod tests {
     /// flattened copy exactly like the shapes.
     #[::core::prelude::v1::test]
     fn worker_signatures_bake_as_one_object_each_and_round_trip_undo_flatten() {
+        on_engine_thread(signatures_round_trip);
+    }
+
+    fn signatures_round_trip(pdfium: &Pdfium) {
         use omni_core::pdf_signature::{SignatureContent, SignatureFont, SignaturePlacement};
-        let Some(engine) = shapes_test_engine() else {
-            return;
-        };
-        let pdfium = std::mem::ManuallyDrop::new(engine);
         let dir = std::env::temp_dir().join(format!("omni-pdf-sigw-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("sig.pdf");
