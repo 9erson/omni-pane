@@ -5570,6 +5570,7 @@ dependencies = [
  "infer",
  "jsonschema",
  "kamadak-exif",
+ "libc",
  "lopdf",
  "memchr",
  "objc2",

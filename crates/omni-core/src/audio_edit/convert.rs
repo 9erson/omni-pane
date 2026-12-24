@@ -1,16 +1,17 @@
-//! Optional local FFmpeg adapter. No shell, input playlists, network protocols,
-//! or user-supplied filter expressions. Write into a private staging directory
+//! Optional local FFmpeg adapter over the shared [`crate::tools`] discovery and
+//! runner. No input playlists or user-supplied filter expressions. Write into a private staging directory
 //! and publish by hard link so existing files can never be replaced.
+use crate::tools::{self, ToolCommand, ToolError, ToolId, ToolLimits, ToolOutput};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+pub use crate::tools::Encoders;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -108,73 +109,20 @@ pub fn publish(staged: &Path, source: &Path, target: Target) -> Result<PathBuf> 
     bail!("No available sibling filename")
 }
 
+/// Demuxers audio jobs may open, which rules out playlists.
+const INPUT_FORMATS: &str = "wav,flac,mp3,ogg,mov,aac,aiff,caf";
+
 pub fn available() -> bool {
-    tool("ffmpeg").is_ok()
+    tool(ToolId::Ffmpeg).is_ok()
 }
 
-/// Audio encoders discovered in the local FFmpeg build (#370). Classification
-/// and in-place saves inject or read this set, so tests never need a binary.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Encoders(std::collections::BTreeSet<String>);
-
-impl Encoders {
-    pub fn from_names(names: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
-        Self(names.into_iter().map(|n| n.as_ref().to_owned()).collect())
-    }
-
-    pub fn has(&self, name: &str) -> bool {
-        self.0.contains(name)
-    }
-
-    fn any(&self, names: &[&str]) -> bool {
-        names.iter().any(|n| self.0.contains(*n))
-    }
-}
-
-/// Parses `ffmpeg -encoders` output: encoder rows look like
-/// ` A....D flac  FLAC (Free Lossless Audio Codec)`; the audio codec-type
-/// flag `A` appears inside the leading flags field and the name follows. No
-/// other flag letter is `A`, so a containing check survives the leading
-/// blank column.
-fn parse_encoders(text: &str) -> Encoders {
-    let mut names = std::collections::BTreeSet::new();
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let flags = fields.next().unwrap_or("");
-        let name = fields.next().unwrap_or("");
-        if flags.contains('A') && !name.is_empty() {
-            names.insert(name.to_owned());
-        }
-    }
-    Encoders(names)
-}
-
-/// Runs the whitelisted local `ffmpeg -encoders` once per process and caches
-/// the audio encoder names. No shell, fixed argument list, stdout only.
+/// The local FFmpeg's audio encoders, from the shared discovery cache. Empty
+/// without FFmpeg.
 pub fn probe_encoders() -> Encoders {
-    static PROBED: std::sync::OnceLock<Encoders> = std::sync::OnceLock::new();
-    PROBED
-        .get_or_init(|| {
-            let Ok(path) = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-                .into_iter()
-                .map(|root| Path::new(root).join("ffmpeg"))
-                .find(|path| path.is_file())
-                .context("FFmpeg unavailable")
-            else {
-                return Encoders::default();
-            };
-            let Ok(output) = Command::new(path)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .arg("-hide_banner")
-                .arg("-encoders")
-                .output()
-            else {
-                return Encoders::default();
-            };
-            parse_encoders(&String::from_utf8_lossy(&output.stdout))
-        })
-        .clone()
+    tools::registry()
+        .tool(ToolId::Ffmpeg)
+        .map(|ffmpeg| ffmpeg.audio_encoders)
+        .unwrap_or_default()
 }
 
 /// The native Vorbis encoder exists in every FFmpeg build but is marked
@@ -189,7 +137,7 @@ fn vorbis_encoder() -> &'static str {
 
 /// Whether the local FFmpeg can encode a Vorbis stream into the OGG container.
 fn has_vorbis(encoders: &Encoders) -> bool {
-    encoders.any(&["libvorbis", "vorbis"])
+    encoders.has("libvorbis") || encoders.has("vorbis")
 }
 
 /// The FFmpeg encoder each in-place format needs (#370).
@@ -283,70 +231,56 @@ pub fn classify_edit(
     }
 }
 
-fn tool(name: &str) -> Result<Command> {
-    let path = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-        .into_iter()
-        .map(|root| Path::new(root).join(name))
-        .find(|path| path.is_file())
-        .with_context(|| format!("{name} unavailable. Install FFmpeg for this format."))?;
-    let mut cmd = Command::new(path);
-    cmd.stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::null())
-        .args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            "wav,flac,mp3,ogg,mov,aac,aiff,caf",
-        ]);
-    Ok(cmd)
+fn tool(id: ToolId) -> Result<ToolCommand> {
+    let command = tools::registry().command(id).map_err(|_| {
+        anyhow::anyhow!(
+            "{} unavailable. Install FFmpeg for this format.",
+            id.binary()
+        )
+    })?;
+    Ok(command)
 }
 
-fn run(
-    mut command: Command,
-    output: &Path,
-    max_bytes: u64,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<()> {
-    let start = Instant::now();
-    let mut child = command.spawn()?;
-    loop {
-        let size = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
-        if size >= max_bytes || cancelled() || start.elapsed() > Duration::from_secs(120) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("Audio job cancelled or exceeded its time or size limit");
-        }
-        if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "Audio tool could not process this stream");
-            ensure!(
-                (1..max_bytes).contains(&fs::metadata(output)?.len()),
-                "Empty or oversized audio result"
-            );
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+fn run(command: ToolCommand, max_bytes: u64, cancelled: &dyn Fn() -> bool) -> Result<ToolOutput> {
+    let limits = ToolLimits {
+        timeout: Duration::from_secs(120),
+        max_output_bytes: max_bytes,
+    };
+    command
+        .run(&limits, cancelled)
+        .map_err(|error| match error {
+            ToolError::Cancelled | ToolError::TimedOut(..) | ToolError::OutputTooLarge(..) => {
+                anyhow::anyhow!("Audio job cancelled or exceeded its time or size limit")
+            }
+            ToolError::Failed(..) => anyhow::anyhow!("Audio tool could not process this stream"),
+            error => error.into(),
+        })
 }
 
 pub fn probe(source: &Path, cancelled: &dyn Fn() -> bool) -> Result<serde_json::Value> {
-    let stage = Stage::new(&std::env::temp_dir())?;
-    let json = stage.0.join("probe.json");
-    let mut cmd = tool("ffprobe")?;
-    cmd.args([
-        "-show_format",
-        "-show_streams",
-        "-show_chapters",
-        "-of",
-        "json",
-        "-i",
-    ])
-    .arg(source.canonicalize()?)
-    .stdout(fs::File::create(&json)?);
-    run(cmd, &json, 2 * 1024 * 1024, cancelled)?;
-    Ok(serde_json::from_slice(&fs::read(json)?)?)
+    let command = tool(ToolId::Ffprobe)?
+        .args(["-format_whitelist", INPUT_FORMATS])
+        .args(["-show_format", "-show_streams", "-show_chapters"])
+        .args(["-of", "json", "-i"])
+        .arg(source.canonicalize()?);
+    let report = run(command, 2 * 1024 * 1024, cancelled)?;
+    Ok(serde_json::from_slice(&report.stdout)?)
+}
+
+/// Collects arguments across the branches below.
+#[derive(Default)]
+struct Args(Vec<OsString>);
+
+impl Args {
+    fn arg(&mut self, arg: impl Into<OsString>) -> &mut Self {
+        self.0.push(arg.into());
+        self
+    }
+
+    fn args<'a>(&mut self, args: impl IntoIterator<Item = &'a str>) -> &mut Self {
+        self.0.extend(args.into_iter().map(OsString::from));
+        self
+    }
 }
 
 pub struct Conversion {
@@ -364,14 +298,16 @@ impl Conversion {
         stage: &Stage,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<PathBuf> {
-        let mut cmd = tool("ffmpeg")?;
+        let ffmpeg = tool(ToolId::Ffmpeg)?;
+        let mut cmd = Args::default();
         let output = stage.0.join(format!("audio.{}", self.target.extension()));
         let limit = if self.target == Target::EditWav {
             super::MAX_EDIT_BYTES
         } else {
             512 * 1024 * 1024
         };
-        cmd.args(["-nostdin", "-n", "-xerror", "-i"])
+        cmd.args(["-format_whitelist", INPUT_FORMATS])
+            .args(["-n", "-xerror", "-i"])
             .arg(source.canonicalize()?);
         if self.target == Target::Artwork {
             cmd.args(["-map", "0:v:0", "-frames:v", "1", "-c:v", "png"]);
@@ -422,7 +358,11 @@ impl Conversion {
         ])
         .arg(limit.to_string())
         .arg(&output);
-        run(cmd, &output, limit, cancelled)?;
+        run(ffmpeg.args(cmd.0).output(&output), limit, cancelled)?;
+        ensure!(
+            (1..limit).contains(&fs::metadata(&output)?.len()),
+            "Empty or oversized audio result"
+        );
         if self.target == Target::EditWav {
             let info = super::WavInfo::inspect(fs::File::open(&output)?)?;
             info.check_edit(fs::metadata(&output)?.len())?;
@@ -494,24 +434,6 @@ mod tests {
             "pcm_s16le",
             "libvorbis",
         ])
-    }
-
-    #[test]
-    fn parse_encoders_reads_audio_rows_only() {
-        let text = "\
- A....D aac                 AAC (Advanced Audio Coding)\n\
- A..... aac_at              aac (AudioToolbox) (codec aac)\n\
- A....D flac                FLAC (Free Lossless Audio Codec)\n\
- A....D libmp3lame          libmp3lame MP3 (MPEG audio layer 3)\n\
- A..X.D vorbis              Vorbis\n\
- V.S... png                 PNG (Portable Network Graphics) image\n\
- DES... ass                 ASS (Advanced SSA) subtitle\n";
-        let encoders = parse_encoders(text);
-        for name in ["aac", "aac_at", "flac", "libmp3lame", "vorbis"] {
-            assert!(encoders.has(name), "missing {name}");
-        }
-        assert!(!encoders.has("png"));
-        assert!(!encoders.has("ass"));
     }
 
     #[test]

@@ -37,6 +37,7 @@ mod editor_token_test;
 mod editor_view_test;
 #[cfg(test)]
 mod editor_watch_test;
+mod engines;
 mod epub;
 #[cfg(test)]
 mod epub_dispatch_test;

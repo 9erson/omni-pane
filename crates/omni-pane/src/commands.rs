@@ -2029,6 +2029,7 @@ impl Workspace {
                         files: crate::palette::files_candidates(self.state.recents(), &[]),
                     }
                 } else if matches!(cmd, Command::Settings) {
+                    crate::engines::scan_if_needed(cx);
                     let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search settings"));
                     cx.subscribe_in(&search, w, |_, _, _: &InputEvent, _, cx| cx.notify())
                         .detach();

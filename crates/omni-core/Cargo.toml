@@ -51,6 +51,10 @@ crc32fast = "1"
 # that works off the main thread without GPUI. Pure Rust, no system libs.
 ab_glyph = "0.2"
 
+[target.'cfg(unix)'.dependencies]
+# Kill an engine's whole process group on cancellation (#619).
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Quartz filter registry parity test (#441): the QuartzFilterManager class is
 # only reachable through the ObjC runtime; production code uses its C API.

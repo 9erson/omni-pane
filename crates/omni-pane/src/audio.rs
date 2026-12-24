@@ -527,6 +527,9 @@ fn inspect_source(path: &Path, meta: &mut AudioMeta, stream: usize, cancelled: &
     let Ok(report) = convert::probe(path, cancelled) else {
         return;
     };
+    // Warm the shared cache here, off the main thread: the Edit-mode badge
+    // asks for the encoders while rendering.
+    probe_encoders();
     let Some(streams) = report["streams"].as_array() else {
         return;
     };
