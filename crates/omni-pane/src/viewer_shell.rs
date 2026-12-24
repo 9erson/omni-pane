@@ -425,7 +425,7 @@ impl ViewerShell {
     /// The custom-writer entry for formats whose writer stages and renames
     /// itself inside the serializer (the ODT package's verify-by-reparse,
     /// the DOCX raw-copy rewrite). The flow still owns the saving flag,
-    /// the background dispatch, the completion-time generation re-check
+    /// the background dispatch, the completion-time target re-check
     /// and the watch-stamp observation; the viewer's `work` closure owns
     /// only its format's bytes.
     pub(crate) fn run_save_with<V: 'static, T: Send + 'static>(
@@ -447,7 +447,7 @@ impl ViewerShell {
             return gpui::Task::ready(Err(message));
         }
         cx.notify();
-        let generation = self.watch.generation();
+        let target = self.watch.target();
         let background = cx.background_executor().spawn(async move { work() });
         let stale = plan.stale.clone();
         let closed = plan.closed.clone();
@@ -459,7 +459,7 @@ impl ViewerShell {
                     crate::save_flow::judge_completion(
                         &mut shell.flow,
                         &mut shell.watch,
-                        generation,
+                        target,
                         &stale,
                         result,
                     )

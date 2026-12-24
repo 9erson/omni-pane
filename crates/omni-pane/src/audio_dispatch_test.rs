@@ -550,3 +550,29 @@ fn switching_channel_keeps_unsaved_edits(cx: &mut TestAppContext) {
     run_audio_cmd(next, &workspace, &window, cx);
     assert!(audio_dirty(&workspace, cx), "the unsaved edit survives");
 }
+
+/// A playback refresh during a save does not retarget the view: the save
+/// still completes, clears dirty and becomes the next save's baseline.
+#[gpui::test]
+async fn switching_channel_mid_save_still_completes_the_save(cx: &mut TestAppContext) {
+    let (window, path, workspace) = edited_stereo_workspace(cx, "channel-saving");
+    let original = std::fs::read(&path).unwrap();
+    let audio = cx.update(|cx| workspace.read(cx).active_audio_view().expect("audio tab"));
+    let save = window
+        .update(cx, |_, window, cx| {
+            let save = audio.update(cx, |audio, cx| audio.save_edits(cx));
+            let next = Command::Viewer(ViewerCommand::Audio(AudioCommand::NextChannel));
+            workspace.update(cx, |ws, cx| ws.run(next, window, cx));
+            save
+        })
+        .unwrap();
+    assert_eq!(save.await, Ok(()));
+    cx.run_until_parked();
+    assert!(!audio_dirty(&workspace, cx));
+    assert_ne!(std::fs::read(&path).unwrap(), original);
+
+    let fade = Command::Viewer(ViewerCommand::Audio(AudioCommand::FadeOut));
+    run_audio_cmd(fade, &workspace, &window, cx);
+    let save = cx.update(|cx| audio.update(cx, |audio, cx| audio.save_edits(cx)));
+    assert_eq!(save.await, Ok(()), "the next save sees no false conflict");
+}

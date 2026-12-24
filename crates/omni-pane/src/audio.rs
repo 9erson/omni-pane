@@ -2106,7 +2106,7 @@ impl AudioView {
         }
         // The byte-exact in-place save rides the shared save flow (spec
         // #473): the flow owns the conflict guard, the unique no-clobber
-        // temp publish, the completion-time generation re-check and the
+        // temp publish, the completion-time target re-check and the
         // watch-stamp observation. The baseline's full-content fingerprint
         // re-verification rides the flow's pre-rename hook, so an interior
         // rewrite with a stable mtime is still refused.
@@ -2167,7 +2167,7 @@ impl AudioView {
     /// verification runs once before the encode inside the serializer and
     /// again immediately before the rename via the flow's re-verification
     /// hook, and the flow owns the conflict guard, the unique no-clobber
-    /// publish, the completion-time generation re-check and the
+    /// publish, the completion-time target re-check and the
     /// watch-stamp observation.
     fn save_edits_ffmpeg(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
         let Some(buf) = self.edit_buffer.as_ref() else {
