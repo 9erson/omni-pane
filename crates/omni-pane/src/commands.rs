@@ -94,6 +94,11 @@ pub(super) enum Command {
     /// Always applicable; no default keybinding.
     FocusExplorer,
     DeleteFile,
+    /// Promoted Explorer verbs (#494): run on the focused Files surface,
+    /// else the visible sidebar, else the active directory tab.
+    NewFile,
+    NewFolder,
+    PasteFiles,
     /// Unified Duplicate (⌘D): duplicate the Explorer/directory-tab selection
     /// with copy-style naming through the shared Files operation runner.
     /// Dispatched from shortcuts, palette and the Explorer row menu.
@@ -689,11 +694,25 @@ pub(super) fn valid_shortcut(key: &str) -> bool {
             .all(|part| Keystroke::parse(part).is_ok())
 }
 
+/// The shared Explorer shortcut-table row that carries a promoted command's
+/// binding.
+fn explorer_table_action(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::NewFolder => Some("New Folder"),
+        Command::PasteFiles => Some("Paste"),
+        _ => None,
+    }
+}
+
 /// Resolve the command's live shortcut against the window's keymap (custom
 /// Settings overrides included), formatted for display. Returns `None` when
 /// the command has no binding.
 pub(super) fn resolved_shortcut(command: Command, w: &Window) -> Option<String> {
     let action = Run { command };
+    // Explorer-surface keys live in the shared table, not the keymap.
+    if let Some(action) = explorer_table_action(&command) {
+        return crate::shortcuts_sheet::explorer_shortcut_glyph(action);
+    }
     let context = label_context(&command)
         .and_then(|name| KeyContext::parse(name).ok())
         .map(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx));
@@ -1321,6 +1340,15 @@ impl Workspace {
                     w,
                     cx,
                 );
+            }
+            Command::NewFile | Command::NewFolder | Command::PasteFiles => {
+                let Some(files) = self.files_surface(w, cx) else {
+                    return;
+                };
+                files.update(cx, |files, cx| {
+                    let folder = files.current_folder();
+                    files.run_verb(cmd, folder, w, cx)
+                });
             }
             Command::Duplicate => {
                 // Mirrors DeleteFile: a focused directory tab's Files view
@@ -2087,7 +2115,9 @@ impl Workspace {
         }
         if self.overlay.is_none() {
             self.palette_files_focus = None;
-            if !matches!(cmd, Command::Quit) {
+            // An inline create/rename input opened by the command keeps
+            // keyboard focus.
+            if !matches!(cmd, Command::Quit) && !self.inline_edit_focused(w, cx) {
                 self.focus_current(w, cx);
             }
         }
@@ -2214,6 +2244,10 @@ impl Workspace {
         let explorer_selection = self
             .selection_files(w, cx)
             .is_some_and(|files| !files.read(cx).selected_paths().is_empty());
+        let files_gate = crate::command_registry::FilesGate {
+            selection: explorer_selection,
+            surface: self.files_surface(w, cx).is_some(),
+        };
         let file_targets = self.resolve_file_targets(w, cx);
         let paged = self
             .views
@@ -2235,7 +2269,7 @@ impl Workspace {
                     Some(pathed_json_language.as_str()),
                     self.copyable_active_path(self.state.current())
                         .map(|p| p.as_path()),
-                    explorer_selection,
+                    files_gate,
                     &file_targets,
                     command,
                     epub_reader_active,

@@ -112,7 +112,7 @@ fn undo_by_id_refreshes_the_listing_after_restore(cx: &mut TestAppContext) {
     window
         .update(cx, |_, w, cx| {
             files.update(cx, |files, cx| {
-                files.command_for_test(Command::Paste, sub.clone(), w, cx)
+                files.run_verb(crate::commands::Command::PasteFiles, sub.clone(), w, cx)
             });
         })
         .unwrap();
@@ -220,7 +220,7 @@ fn undo_by_id_twice_is_inert_and_consumed_entry_does_not_return(cx: &mut TestApp
     window
         .update(cx, |_, w, cx| {
             files.update(cx, |files, cx| {
-                files.command_for_test(Command::Paste, sub.clone(), w, cx)
+                files.run_verb(crate::commands::Command::PasteFiles, sub.clone(), w, cx)
             });
         })
         .unwrap();

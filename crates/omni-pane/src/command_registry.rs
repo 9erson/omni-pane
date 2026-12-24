@@ -64,6 +64,9 @@ pub(crate) enum CommandScope {
     MarkdownSource,
     /// Explorer commands gated on explorer visibility and a current selection.
     ExplorerSelection,
+    /// Creation and Paste verbs (#494): a Files surface is present (visible
+    /// Explorer sidebar or active directory tab), no selection required.
+    FilesSurface,
     /// Copy Path / Copy POSIX Path: a copyable path target exists — the
     /// active tab exposes a filesystem path, or a visible Explorer holds a
     /// selection. Target resolution decides what actually copies.
@@ -85,6 +88,23 @@ pub(crate) enum CommandScope {
     /// EPUB chapter navigation (#383): the active tab is a paged file tab
     /// whose file is an EPUB the pager classifies.
     EpubReader,
+}
+
+/// What the Files surfaces offer the applicability gate.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FilesGate {
+    pub(crate) selection: bool,
+    pub(crate) surface: bool,
+}
+
+/// A selection implies a surface to hold it.
+impl From<bool> for FilesGate {
+    fn from(selection: bool) -> Self {
+        Self {
+            selection,
+            surface: selection,
+        }
+    }
 }
 
 /// One declarative palette command entry.
@@ -281,6 +301,13 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::FocusExplorer,
         CommandScope::Always,
     ),
+    spec("New File…", Command::NewFile, CommandScope::FilesSurface),
+    spec(
+        "New Folder…",
+        Command::NewFolder,
+        CommandScope::FilesSurface,
+    ),
+    spec("Paste", Command::PasteFiles, CommandScope::FilesSurface),
     spec(
         "Delete File",
         Command::DeleteFile,
@@ -1626,10 +1653,12 @@ pub(crate) fn scope_applies(
     sniffed_json_language: Option<&str>,
     _pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
-    explorer_selection: bool,
+    files: impl Into<FilesGate>,
     file_targets: &[crate::file_target::FileTarget],
     epub_reader_active: bool,
 ) -> bool {
+    let files = files.into();
+    let explorer_selection = files.selection;
     let is_editor = matches!(
         tab,
         Some(Tab {
@@ -1675,6 +1704,7 @@ pub(crate) fn scope_applies(
                 })
         }
         CommandScope::ExplorerSelection => explorer_selection,
+        CommandScope::FilesSurface => files.surface,
         CommandScope::CopyPathTarget => {
             crate::copy_target::copy_target_applies(active_path, explorer_selection)
         }
@@ -1722,11 +1752,12 @@ pub(crate) fn command_applies(
     sniffed_json_language: Option<&str>,
     pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
-    explorer_selection: bool,
+    files: impl Into<FilesGate>,
     file_targets: &[crate::file_target::FileTarget],
     command: &Command,
     epub_reader_active: bool,
 ) -> bool {
+    let files = files.into();
     if let Command::Export(target) = command {
         let ext = active_path
             .and_then(Path::extension)
@@ -1744,7 +1775,7 @@ pub(crate) fn command_applies(
             sniffed_json_language,
             pathed_json_language,
             active_path,
-            explorer_selection,
+            files,
             file_targets,
             false,
         ) {
@@ -1762,7 +1793,7 @@ pub(crate) fn command_applies(
                 sniffed_json_language,
                 pathed_json_language,
                 active_path,
-                explorer_selection,
+                files,
                 file_targets,
                 false,
             )
@@ -1810,7 +1841,7 @@ pub(crate) fn command_applies(
                 sniffed_json_language,
                 pathed_json_language,
                 active_path,
-                explorer_selection,
+                files,
                 file_targets,
                 epub_reader_active,
             )
@@ -2957,6 +2988,34 @@ mod tests {
             ));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod palette_parity_tests {
+    use super::*;
+
+    fn applies(command: &Command, files: FilesGate) -> bool {
+        command_applies(None, None, None, None, files, &[], command, false)
+    }
+
+    /// #494: creation and Paste need a Files surface, never a selection.
+    #[test]
+    fn creation_and_paste_gate_on_a_files_surface() {
+        let surface = FilesGate {
+            selection: false,
+            surface: true,
+        };
+        for (label, command) in [
+            ("New File…", Command::NewFile),
+            ("New Folder…", Command::NewFolder),
+            ("Paste", Command::PasteFiles),
+        ] {
+            assert_eq!(palette_label(&command), Some(label));
+            assert!(applies(&command, surface));
+            assert!(!applies(&command, FilesGate::default()));
+        }
+        assert!(!applies(&Command::DeleteFile, surface));
     }
 }
 

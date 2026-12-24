@@ -1285,9 +1285,38 @@ impl Workspace {
         self.views
             .get(&self.state.current())
             .and_then(|v| v.as_directory())
-            .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
+            .filter(|dir| {
+                // While the palette holds focus, the surface remembered at
+                // open time still counts as focused (#494).
+                gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w)
+                    || self.palette_files_focus.as_ref() == Some(*dir)
+            })
             .cloned()
             .or_else(|| self.state.explorer().then(|| self.explorer.clone()))
+    }
+
+    /// The Files surface creation and Paste act on, with no selection
+    /// required: [`Self::selection_files`], else the active directory tab.
+    /// Shared by dispatch and the palette's `FilesSurface` gate.
+    pub(super) fn files_surface(&self, w: &Window, cx: &App) -> Option<Entity<Files>> {
+        self.selection_files(w, cx).or_else(|| {
+            self.views
+                .get(&self.state.current())
+                .and_then(|v| v.as_directory())
+                .cloned()
+        })
+    }
+
+    /// Whether an inline create/rename/move input holds keyboard focus.
+    pub(super) fn inline_edit_focused(&self, w: &Window, cx: &App) -> bool {
+        let directory = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_directory());
+        directory
+            .into_iter()
+            .chain(std::iter::once(&self.explorer))
+            .any(|files| files.read(cx).inline_edit_focused(w, cx))
     }
 
     /// Gather the live copy-path inputs and run the GPUI-free resolver.

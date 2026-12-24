@@ -9,7 +9,7 @@ use crate::command_registry::{
     UNBOUND_CHEATSHEET_COMMANDS, palette_label,
 };
 use crate::commands::Command;
-use crate::files::Command as FilesCommand;
+use crate::files::{Command as FilesCommand, TableCommand};
 use crate::viewer_commands::{
     AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
 };
@@ -60,7 +60,7 @@ pub(crate) struct ExplorerShortcut {
     pub(crate) action: &'static str,
     /// `None` when the handler consuming this binding lives elsewhere
     /// (workspace action dispatch or the Files selection-navigation match).
-    pub(crate) files_command: Option<crate::files::Command>,
+    pub(crate) files_command: Option<crate::files::TableCommand>,
     /// The Explorer handler only consumes the binding when a row is selected.
     pub(crate) needs_selection: bool,
     /// Canonical glyph override when `Kbd::format` can't distinguish the key
@@ -94,7 +94,7 @@ const fn es(
     alt: bool,
     key: &'static str,
     action: &'static str,
-    files_command: Option<crate::files::Command>,
+    files_command: Option<crate::files::TableCommand>,
     needs_selection: bool,
 ) -> ExplorerShortcut {
     ExplorerShortcut {
@@ -116,7 +116,7 @@ const fn esd(
     alt: bool,
     key: &'static str,
     action: &'static str,
-    files_command: Option<crate::files::Command>,
+    files_command: Option<crate::files::TableCommand>,
     needs_selection: bool,
     display: &'static str,
 ) -> ExplorerShortcut {
@@ -146,7 +146,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "l",
         "Focus Location",
-        Some(FilesCommand::Location),
+        Some(TableCommand::Private(FilesCommand::Location)),
         false,
     ),
     es(
@@ -155,7 +155,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "[",
         "Go Back",
-        Some(FilesCommand::Back),
+        Some(TableCommand::Private(FilesCommand::Back)),
         false,
     ),
     es(
@@ -164,7 +164,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "]",
         "Go Forward",
-        Some(FilesCommand::Forward),
+        Some(TableCommand::Private(FilesCommand::Forward)),
         false,
     ),
     es(
@@ -173,7 +173,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "up",
         "Open Enclosing Folder",
-        Some(FilesCommand::Up),
+        Some(TableCommand::Private(FilesCommand::Up)),
         false,
     ),
     // Toggle Hidden Files (⌘.) retired from this table (#354): it is the
@@ -185,7 +185,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "r",
         "Refresh",
-        Some(FilesCommand::Refresh),
+        Some(TableCommand::Private(FilesCommand::Refresh)),
         false,
     ),
     es(
@@ -194,7 +194,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "z",
         "Undo",
-        Some(FilesCommand::Undo),
+        Some(TableCommand::Private(FilesCommand::Undo)),
         false,
     ),
     es(
@@ -203,7 +203,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "v",
         "Paste",
-        Some(FilesCommand::Paste),
+        Some(TableCommand::Unified(Command::PasteFiles)),
         false,
     ),
     es(
@@ -212,7 +212,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "n",
         "New Folder",
-        Some(FilesCommand::NewFolder),
+        Some(TableCommand::Unified(Command::NewFolder)),
         false,
     ),
     es(
@@ -221,7 +221,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "c",
         "Copy",
-        Some(FilesCommand::Copy),
+        Some(TableCommand::Private(FilesCommand::Copy)),
         true,
     ),
     // Copy Path is dispatched by the workspace ⌘⌥C global action, not
@@ -240,7 +240,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "x",
         "Cut",
-        Some(FilesCommand::Cut),
+        Some(TableCommand::Private(FilesCommand::Cut)),
         true,
     ),
     // Duplicate (⌘D) is dispatched through the workspace unified registry
@@ -253,7 +253,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "space",
         "Quick Look",
-        Some(FilesCommand::QuickLook),
+        Some(TableCommand::Private(FilesCommand::QuickLook)),
         true,
     ),
     // #374: F2 is retired — Enter (↩) starts the in-row rename on a single
@@ -1072,7 +1072,7 @@ mod tests {
         );
         assert_eq!(
             lookup_explorer_shortcut(true, false, false, "c").and_then(|entry| entry.files_command),
-            Some(FilesCommand::Copy)
+            Some(TableCommand::Private(FilesCommand::Copy))
         );
         // Selection-required entries carry the flag; navigation commands do not.
         let copy = lookup_explorer_shortcut(true, false, false, "c").unwrap();

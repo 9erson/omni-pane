@@ -113,7 +113,7 @@ fn clipboard_holds_the_whole_selection_and_paste_transfers_it(cx: &mut TestAppCo
     assert!(cut && paths == vec![a.clone(), b.clone()]);
 
     // ⌘V into the subfolder transfers the entire selection.
-    dispatch(&window, &files, Command::Paste, sub.clone(), cx);
+    paste(&window, &files, sub.clone(), cx);
     assert!(sub.join("a.txt").exists() && sub.join("b.txt").exists());
     assert!(!a.exists() && !b.exists());
     assert!(files::clipboard_for_test().is_none(), "consumed cut clears");
@@ -150,7 +150,7 @@ fn batch_duplicate_moves_and_trash_are_one_undoable_operation(cx: &mut TestAppCo
 
     // Cut/Paste transfer both items into the subfolder, one undo restores.
     dispatch(&window, &files, Command::Cut, a.clone(), cx);
-    dispatch(&window, &files, Command::Paste, sub.clone(), cx);
+    paste(&window, &files, sub.clone(), cx);
     assert!(sub.join("a.txt").exists() && sub.join("b.txt").exists());
     dispatch(&window, &files, Command::Undo, sub.clone(), cx);
     assert!(a.exists() && b.exists() && !sub.join("a.txt").exists());
@@ -239,4 +239,20 @@ fn protected_roots_stay_blocked(cx: &mut TestAppContext) {
     // The registered root was blocked: nothing was trashed.
     assert!(dir.exists() && nested.exists() && inside.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn paste(
+    window: &gpui::WindowHandle<Root>,
+    files: &Entity<files::Files>,
+    p: PathBuf,
+    cx: &mut TestAppContext,
+) {
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |files, cx| {
+                files.run_verb(crate::commands::Command::PasteFiles, p, w, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
 }

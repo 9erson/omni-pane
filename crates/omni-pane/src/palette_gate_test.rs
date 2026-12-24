@@ -239,3 +239,90 @@ fn no_selection_anywhere_hides_the_rows(cx: &mut TestAppContext) {
         "no selection on any surface must hide the rows: {labels:?}"
     );
 }
+
+/// Run a command the way ⌘K does: open the palette (focus moves to its
+/// input), then execute the row (#494).
+fn run_from_palette(f: &Fixture, command: Command, cx: &mut TestAppContext) {
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace
+                .update(cx, |ws, cx| ws.run(Command::Palette, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace
+                .update(cx, |ws, cx| ws.run_palette_command(command, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// Put keyboard focus on the directory tab, sidebar hidden.
+fn focus_directory(f: &Fixture, cx: &mut TestAppContext) -> Entity<files::Files> {
+    let dir = cx.update(|cx| dir_files(f, cx));
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, _| ws.state.set_explorer(false));
+            let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
+            window.focus(&handle);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    dir
+}
+
+#[gpui::test]
+fn files_surface_rows_need_no_selection(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    focus_directory(&f, cx);
+    let labels = palette_labels(&f, cx);
+    for label in ["New File…", "New Folder…", "Paste"] {
+        assert!(has_row(&labels, label), "{label} missing: {labels:?}");
+    }
+    assert!(!has_row(&labels, "Delete File"));
+}
+
+#[gpui::test]
+fn palette_new_file_opens_a_focused_inline_edit_in_the_directory(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = focus_directory(&f, cx);
+    for (command, kind) in [
+        (Command::NewFile, files::EditKind::NewFile),
+        (Command::NewFolder, files::EditKind::NewFolder),
+    ] {
+        run_from_palette(&f, command, cx);
+        let edit = cx.update(|cx| dir.read(cx).inline_edit_for_test());
+        assert_eq!(edit, Some((kind, f.root.clone())));
+        let focused = f
+            .window
+            .update(cx, |_, w, cx| dir.read(cx).inline_edit_focused(w, cx))
+            .unwrap();
+        assert!(focused, "dispatch must not pull focus off the input");
+        focus_directory(&f, cx);
+    }
+}
+
+#[gpui::test]
+fn palette_paste_transfers_into_the_focused_directory(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = focus_directory(&f, cx);
+    let sub = f.root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let source = sub.join("c.txt");
+    std::fs::write(&source, b"c").unwrap();
+    f.window
+        .update(cx, |_, window, cx| {
+            dir.update(cx, |files, cx| {
+                files.command_for_test(files::Command::Copy, source.clone(), window, cx)
+            });
+        })
+        .unwrap();
+    run_from_palette(&f, Command::PasteFiles, cx);
+    assert!(
+        f.root.join("c.txt").exists(),
+        "pasted into the tab's folder"
+    );
+    assert!(source.exists());
+}
