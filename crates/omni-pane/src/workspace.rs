@@ -412,6 +412,7 @@ impl Workspace {
             drag_target: None,
             drag_ui: Default::default(),
             command_mru: Default::default(),
+            command_gate_cache: Default::default(),
             toasts: Default::default(),
             jobs: crate::jobs::JobManager::global(cx),
             quit_prompt_open: false,
@@ -1993,10 +1994,15 @@ impl Workspace {
     pub(super) fn json_gate_languages(&self, doc: Id) -> (String, String) {
         let pathed = self.editor_language(doc);
         let sniffs = self.state.docs()[&doc].path.is_none()
-            && self
-                .buffers
-                .text(doc)
-                .is_some_and(omni_core::buffers::json_content_sniffs);
+            && self.buffers.revision(doc).is_some_and(|revision| {
+                self.command_gate_cache
+                    .borrow_mut()
+                    .json_sniffs(doc, revision, || {
+                        self.buffers
+                            .text(doc)
+                            .is_some_and(omni_core::buffers::json_content_sniffs)
+                    })
+            });
         if sniffs
             || (self.state.docs()[&doc].path.is_none() && self.json_split(self.state.current()))
         {

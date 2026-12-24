@@ -21,8 +21,8 @@ use serde::Deserialize;
 
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_EDITOR_FIND_INPUT, KEY_CTX_EDITOR_INPUT,
-    KEY_CTX_EDITOR_REPLACE_INPUT, UNBOUND_SHORTCUTS, command_applies, editor_keys, label_context,
-    palette_iter, palette_label, rebindable_shortcuts,
+    KEY_CTX_EDITOR_REPLACE_INPUT, UNBOUND_SHORTCUTS, command_applies, command_applies_with_facts,
+    editor_keys, label_context, palette_iter, palette_label, rebindable_shortcuts,
 };
 use crate::viewer_commands::{AudioCommand, EpubCommand, ViewerCommand};
 
@@ -3205,12 +3205,12 @@ impl Workspace {
             .is_some_and(|epub| epub.read(cx).epub_selection_live())
     }
 
-    pub(super) fn palette_matches(&self, w: &Window, cx: &App) -> Vec<(String, Command)> {
-        use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
-        // The active tab's ownership gate, shared by every Commands-mode
-        // path: viewer verbs defer to the owner-applicability function and
-        // editor verbs to the tab-kind checks below.
-        let active = self.state.tab(self.state.current());
+    /// Build the shared applicability gate for the active tab (#655).
+    /// Does not inspect `self.overlay`, so the menu bar can evaluate it
+    /// while the palette is closed.
+    pub(crate) fn command_gate<'a>(&'a self, w: &Window, cx: &'a App) -> CommandGate<'a> {
+        let current = self.state.current();
+        let active = self.state.tab(current);
         let (sniffed_json_language, pathed_json_language) = active
             .and_then(|tab| match &tab.resource {
                 Resource::Editor(doc) => Some(self.json_gate_languages(*doc)),
@@ -3225,79 +3225,65 @@ impl Workspace {
         let explorer_selection = selection_files
             .as_ref()
             .is_some_and(|files| !files.read(cx).selected_paths().is_empty());
+        let selection_gate = explorer_selection
+            .then(|| {
+                selection_files
+                    .as_ref()
+                    .map(|files| files.read(cx).selection_gate())
+            })
+            .flatten();
         let files_gate = crate::command_registry::FilesGate {
             archive_listing: self.archive_listing_active(cx).is_some(),
             selection: explorer_selection,
             surface: self.files_surface(w, cx).is_some(),
         };
         let file_targets = self.resolve_file_targets(w, cx);
-        let paged = self
-            .views
-            .get(&self.state.current())
-            .is_some_and(|v| v.is_large());
-        let md_toolbar = self.markdown_toolbar_state(self.state.current());
-        let convert_source = self.convert_source_info(cx);
-        let gate = |command: &Command| {
-            (*command != Command::CloseReading || self.readings.contains_key(&self.state.current()))
-                // #394: Copy Selection only exists while a chapter selection
-                // is live on the active reading surface.
-                && (*command != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
-                    || self.epub_selection_live(cx))
-                // Document draft verbs only exist in Edit mode (#534).
-                && !matches!(
-                    self.views.get(&self.state.current()),
-                    Some(crate::tab_view::TabView::Doc(view)) if !view.read(cx).row_is_live(command)
-                )
-                && self.image_offers(command, cx)
-                // #462: slideshow and Zoom All rows only exist when they
-                // can act — the show for its own verbs, media tabs for
-                // Zoom All.
-                && match command {
-                    Command::Slideshow(crate::slideshow::SlideshowCommand::Start) => {
-                        self.slideshow_available(cx)
-                    }
-                    Command::Slideshow(_) => self.slideshow.active(),
-                    Command::ZoomAll(_) => self.has_media_tabs(),
-                    Command::CancelCurrentJob | Command::CancelAllJobs => {
-                        self.jobs.read(cx).has_active()
-                    }
-                    Command::ShowJobs => true,
-                    Command::RetryLastFailedJob => self.jobs.read(cx).has_retryable_failure(),
-                    Command::ClearCompletedJobs => self.jobs.read(cx).has_completed(),
-                    Command::Convert => convert_source
-                        .as_ref()
-                        .is_some_and(omni_core::convert::supports_convert),
-                    Command::Optimize => convert_source
-                        .as_ref()
-                        .is_some_and(omni_core::convert::supports_optimize),
-                    _ => true,
-                }
-                && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
-                && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
-                && (!matches!(
-                    command,
-                    Command::DirectoryBack | Command::DirectoryForward | Command::DirectoryUp
-                ) || self
-                    .views
-                    .get(&self.state.current())
-                    .and_then(|v| v.as_directory())
-                    .is_some_and(|dir| dir.read(cx).history_step(command).is_some()))
-                && selection_files
-                    .as_ref()
-                    .is_none_or(|files| files.read(cx).selection_allows(command))
-                && !(paged
-                    && (crate::command_registry::requires_loaded_view(command)
-                        || matches!(command, Command::Undo | Command::Redo)))
-                && command_applies(
-                    active,
-                    Some(sniffed_json_language.as_str()),
-                    Some(pathed_json_language.as_str()),
-                    self.copyable_active_path(self.state.current())
-                        .map(|p| p.as_path()),
-                    files_gate,
-                    &file_targets,
-                    command)
-        };
+        let paged = self.views.get(&current).is_some_and(|v| v.is_large());
+        let md_toolbar = self.markdown_toolbar_state(current);
+        // #622: zero-I/O extension/language hint check, reusing the memoized
+        // JSON gate languages resolved above.
+        let convert_source = active.and_then(|tab| match &tab.resource {
+            Resource::Editor(doc) => {
+                let path = self.state.docs().get(doc).and_then(|d| d.path.as_deref());
+                let is_json = sniffed_json_language == "json" || pathed_json_language == "json";
+                Some(omni_core::convert::SourceInfo::for_editor_hint(
+                    path, is_json,
+                ))
+            }
+            Resource::Media { path, .. } => omni_core::convert::SourceInfo::from_path_hint(path),
+            _ => None,
+        });
+        let path_facts = self.command_gate_cache.borrow_mut().path_facts(active);
+        let jobs = self.jobs.read(cx);
+        CommandGate {
+            workspace: self,
+            cx,
+            current,
+            active,
+            sniffed_json_language,
+            pathed_json_language,
+            active_path: self.copyable_active_path(current).map(|p| p.as_path()),
+            files_gate,
+            file_targets,
+            selection_gate,
+            paged,
+            md_toolbar,
+            convert_source,
+            slideshow_available: self.slideshow_available(cx),
+            slideshow_active: self.slideshow.active(),
+            has_media_tabs: self.has_media_tabs(),
+            has_active_jobs: jobs.has_active(),
+            has_retryable_failure: jobs.has_retryable_failure(),
+            has_completed_jobs: jobs.has_completed(),
+            has_reading: self.readings.contains_key(&current),
+            epub_selection_live: self.epub_selection_live(cx),
+            path_facts,
+        }
+    }
+
+    pub(super) fn palette_matches(&self, w: &Window, cx: &App) -> Vec<(String, Command)> {
+        use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
+        let gate = self.command_gate(w, cx);
         if let Some(Overlay::Palette { palette, files, .. }) = &self.overlay {
             let query = palette.match_query();
             return match palette.mode {
@@ -3352,14 +3338,111 @@ impl Workspace {
                 }
                 PaletteMode::Commands => palette_matches(query, &self.command_mru)
                     .into_iter()
-                    .filter(|(_, c)| gate(c))
+                    .filter(|(_, c)| gate.allows(c))
                     .collect(),
             };
         }
         palette_matches("", &self.command_mru)
             .into_iter()
-            .filter(|(_, c)| gate(c))
+            .filter(|(_, c)| gate.allows(c))
             .collect()
+    }
+}
+
+/// Precomputed command applicability gate for the active tab, shared by the
+/// command palette and the native menu bar (#655) so both surfaces cannot
+/// drift. Evaluable while the palette overlay is closed; expensive path facts
+/// and untitled-buffer JSON sniffing are memoized on `Workspace`.
+pub(crate) struct CommandGate<'a> {
+    workspace: &'a Workspace,
+    cx: &'a App,
+    current: Id,
+    active: Option<&'a omni_core::Tab>,
+    sniffed_json_language: String,
+    pathed_json_language: String,
+    active_path: Option<&'a std::path::Path>,
+    files_gate: crate::command_registry::FilesGate,
+    file_targets: Vec<crate::file_target::FileTarget>,
+    selection_gate: Option<crate::files::SelectionGate>,
+    paged: bool,
+    md_toolbar: omni_core::tab_toolbar::MarkdownToolbarState,
+    convert_source: Option<omni_core::convert::SourceInfo>,
+    slideshow_available: bool,
+    slideshow_active: bool,
+    has_media_tabs: bool,
+    has_active_jobs: bool,
+    has_retryable_failure: bool,
+    has_completed_jobs: bool,
+    has_reading: bool,
+    epub_selection_live: bool,
+    path_facts: crate::command_registry::GatePathFacts,
+}
+
+impl CommandGate<'_> {
+    /// Whether `command` applies to the active tab right now.
+    pub(crate) fn allows(&self, command: &Command) -> bool {
+        (*command != Command::CloseReading || self.has_reading)
+            // #394: Copy Selection only exists while a chapter selection
+            // is live on the active reading surface.
+            && (*command != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
+                || self.epub_selection_live)
+            // Document draft verbs only exist in Edit mode (#534).
+            && !matches!(
+                self.workspace.views.get(&self.current),
+                Some(crate::tab_view::TabView::Doc(view)) if !view.read(self.cx).row_is_live(command)
+            )
+            && self.workspace.image_offers(command, self.cx)
+            // #462: slideshow and Zoom All rows only exist when they
+            // can act — the show for its own verbs, media tabs for
+            // Zoom All.
+            && match command {
+                Command::Slideshow(crate::slideshow::SlideshowCommand::Start) => {
+                    self.slideshow_available
+                }
+                Command::Slideshow(_) => self.slideshow_active,
+                Command::ZoomAll(_) => self.has_media_tabs,
+                Command::CancelCurrentJob | Command::CancelAllJobs => self.has_active_jobs,
+                Command::ShowJobs => true,
+                Command::RetryLastFailedJob => self.has_retryable_failure,
+                Command::ClearCompletedJobs => self.has_completed_jobs,
+                Command::Convert => self
+                    .convert_source
+                    .as_ref()
+                    .is_some_and(omni_core::convert::supports_convert),
+                Command::Optimize => self
+                    .convert_source
+                    .as_ref()
+                    .is_some_and(omni_core::convert::supports_optimize),
+                _ => true,
+            }
+            && (*command != Command::ToggleMarkdownOutline || self.md_toolbar.has_outline)
+            && (*command != Command::ToggleMarkdownFollow || self.md_toolbar.split)
+            && (!matches!(
+                command,
+                Command::DirectoryBack | Command::DirectoryForward | Command::DirectoryUp
+            ) || self
+                .workspace
+                .views
+                .get(&self.current)
+                .and_then(|v| v.as_directory())
+                .is_some_and(|dir| dir.read(self.cx).history_step(command).is_some()))
+            && self
+                .selection_gate
+                .as_ref()
+                .is_none_or(|gate| gate.allows(command))
+            && !(self.paged
+                && (crate::command_registry::requires_loaded_view(command)
+                    || matches!(command, Command::Undo | Command::Redo)))
+            && command_applies_with_facts(
+                self.active,
+                Some(self.sniffed_json_language.as_str()),
+                Some(self.pathed_json_language.as_str()),
+                self.active_path,
+                self.files_gate,
+                &self.file_targets,
+                Some(&self.path_facts),
+                command,
+            )
     }
 }
 

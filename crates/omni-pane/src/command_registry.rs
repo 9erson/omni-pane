@@ -3556,6 +3556,115 @@ pub(crate) fn scope_applies(
     }
 }
 
+/// Cached, metadata-keyed file classifications for the active tab's path,
+/// so evaluating every row of [`PALETTE_COMMANDS`] avoids repeated magic-byte
+/// reads, animation parses and STL/PLY probes per frame (#655).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GatePathFacts {
+    pub(crate) image_source_format: Option<omni_core::media_transforms::SourceImageFormat>,
+    pub(crate) is_svg: bool,
+    pub(crate) model3d_source_split: bool,
+}
+
+type PathStamp = Option<(Option<std::time::SystemTime>, u64)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PathFactKey {
+    kind: ViewerKind,
+    path: std::path::PathBuf,
+    stamp: PathStamp,
+}
+
+/// Per-window memoization cache for expensive inputs to
+/// `Workspace::command_gate` (#655). Keyed strictly on cheap metadata
+/// `(kind, path, modified, len)` and `(doc, buffer_revision)` so repeated
+/// evaluations do zero file reads and zero content sniffing.
+#[derive(Default)]
+pub(crate) struct CommandGateCache {
+    path_facts: Option<(PathFactKey, GatePathFacts)>,
+    json_sniff: Option<(omni_core::Id, u64, bool)>,
+}
+
+impl CommandGateCache {
+    pub(crate) fn json_sniffs(
+        &mut self,
+        doc: omni_core::Id,
+        revision: u64,
+        compute: impl FnOnce() -> bool,
+    ) -> bool {
+        if let Some((cached_doc, cached_rev, sniffs)) = self.json_sniff
+            && cached_doc == doc
+            && cached_rev == revision
+        {
+            return sniffs;
+        }
+        let sniffs = compute();
+        self.json_sniff = Some((doc, revision, sniffs));
+        sniffs
+    }
+
+    pub(crate) fn path_facts(&mut self, tab: Option<&Tab>) -> GatePathFacts {
+        let Some((kind @ (ViewerKind::Image | ViewerKind::Model3d), path)) =
+            tab.and_then(Tab::viewer)
+        else {
+            return GatePathFacts::default();
+        };
+        let stamp = std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.modified().ok(), meta.len()));
+        self.path_facts_with(kind, path, stamp, || probe_path_facts(kind, path))
+    }
+
+    fn path_facts_with(
+        &mut self,
+        kind: ViewerKind,
+        path: &Path,
+        stamp: PathStamp,
+        compute: impl FnOnce() -> GatePathFacts,
+    ) -> GatePathFacts {
+        if let Some((cached_key, cached_facts)) = &self.path_facts
+            && cached_key.kind == kind
+            && cached_key.path == path
+            && cached_key.stamp == stamp
+        {
+            return cached_facts.clone();
+        }
+        let facts = compute();
+        self.path_facts = Some((
+            PathFactKey {
+                kind,
+                path: path.to_path_buf(),
+                stamp,
+            },
+            facts.clone(),
+        ));
+        facts
+    }
+}
+
+fn probe_path_facts(kind: ViewerKind, path: &Path) -> GatePathFacts {
+    match kind {
+        ViewerKind::Image => {
+            let label = omni_core::viewer::detect_image_format(path);
+            let is_svg = label == Some("SVG");
+            let image_source_format = label
+                .filter(|&l| l != "SVG")
+                .and_then(|l| omni_core::media_transforms::source_format_for_label(path, l));
+            GatePathFacts {
+                image_source_format,
+                is_svg,
+                model3d_source_split: false,
+            }
+        }
+        ViewerKind::Model3d => GatePathFacts {
+            image_source_format: None,
+            is_svg: false,
+            model3d_source_split: omni_core::model3d::source_split_applies(path),
+        },
+        _ => GatePathFacts::default(),
+    }
+}
+
 /// Unified applicability check driven directly by `PALETTE_COMMANDS`.
 pub(crate) fn command_applies(
     tab: Option<&Tab>,
@@ -3564,6 +3673,31 @@ pub(crate) fn command_applies(
     active_path: Option<&Path>,
     files: impl Into<FilesGate>,
     file_targets: &[crate::file_target::FileTarget],
+    command: &Command,
+) -> bool {
+    command_applies_with_facts(
+        tab,
+        sniffed_json_language,
+        pathed_json_language,
+        active_path,
+        files,
+        file_targets,
+        None,
+        command,
+    )
+}
+
+/// Like [`command_applies`], reusing precomputed [`GatePathFacts`] when
+/// supplied so repeated row evaluations do zero file reads or content sniffs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn command_applies_with_facts(
+    tab: Option<&Tab>,
+    sniffed_json_language: Option<&str>,
+    pathed_json_language: Option<&str>,
+    active_path: Option<&Path>,
+    files: impl Into<FilesGate>,
+    file_targets: &[crate::file_target::FileTarget],
+    path_facts: Option<&GatePathFacts>,
     command: &Command,
 ) -> bool {
     let files = files.into();
@@ -3614,6 +3748,14 @@ pub(crate) fn command_applies(
         if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer
             && let Some(preset) = image_cmd.preset()
         {
+            if let Some(facts) = path_facts {
+                return facts.image_source_format.is_some_and(|format| {
+                    omni_core::media_transforms::presets_for(
+                        &omni_core::media_transforms::MediaSource::StaticRaster { format },
+                    )
+                    .contains(&preset)
+                });
+            }
             let Some((_, path)) = tab.and_then(Tab::viewer) else {
                 return false;
             };
@@ -3623,6 +3765,9 @@ pub(crate) fn command_applies(
             viewer,
             crate::viewer_commands::ViewerCommand::Image(ImageViewCommand::ToggleSvgSource)
         ) {
+            if let Some(facts) = path_facts {
+                return facts.is_svg;
+            }
             let Some((_, path)) = tab.and_then(Tab::viewer) else {
                 return false;
             };
@@ -3633,9 +3778,12 @@ pub(crate) fn command_applies(
                 // #457: the source split admits only UTF-8 text 3D formats,
                 // judged from the tab's own file (extension, plus a magic
                 // head probe for ASCII-vs-binary STL/PLY).
-                Model3dCommand::ToggleSourceSplit => tab
-                    .and_then(Tab::viewer)
-                    .is_some_and(|(_, path)| omni_core::model3d::source_split_applies(path)),
+                Model3dCommand::ToggleSourceSplit => match path_facts {
+                    Some(facts) => facts.model3d_source_split,
+                    None => tab
+                        .and_then(Tab::viewer)
+                        .is_some_and(|(_, path)| omni_core::model3d::source_split_applies(path)),
+                },
                 // #457: the spatial handoff exists only when the host macOS
                 // reports Vision Pro preview availability.
                 Model3dCommand::PreviewOnVisionPro => omni_core::model3d::vision_handoff_available(
@@ -5281,5 +5429,56 @@ mod browser_nav_tests {
                 .any(|&(key, _, _)| matches!(key, "cmd-r" | "cmd-l" | "cmd-[" | "cmd-]")),
             "browser shortcuts stay out of the global table"
         );
+    }
+
+    #[test]
+    fn command_gate_cache_reuses_path_facts_and_json_sniffs_until_key_changes() {
+        let mut cache = CommandGateCache::default();
+        let path = Path::new("/tmp/sample.png");
+        let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        let t2 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(11);
+        let mut calls = 0;
+
+        let first = cache.path_facts_with(ViewerKind::Image, path, Some((Some(t1), 42)), || {
+            calls += 1;
+            GatePathFacts {
+                image_source_format: Some(omni_core::media_transforms::SourceImageFormat::Png),
+                ..Default::default()
+            }
+        });
+        let second = cache.path_facts_with(ViewerKind::Image, path, Some((Some(t1), 42)), || {
+            calls += 1;
+            GatePathFacts::default()
+        });
+        assert_eq!(calls, 1, "same metadata key must hit cache");
+        assert_eq!(first, second);
+
+        // Changing the stamp invalidates the cached facts.
+        let third = cache.path_facts_with(ViewerKind::Image, path, Some((Some(t2), 42)), || {
+            calls += 1;
+            GatePathFacts {
+                is_svg: true,
+                ..Default::default()
+            }
+        });
+        assert_eq!(calls, 2, "changed metadata key must recompute");
+        assert!(third.is_svg);
+
+        // JSON content sniff memoizes on `(doc, revision)`.
+        let mut sniff_calls = 0;
+        assert!(cache.json_sniffs(1, 0, || {
+            sniff_calls += 1;
+            true
+        }));
+        assert!(cache.json_sniffs(1, 0, || {
+            sniff_calls += 1;
+            false
+        }));
+        assert_eq!(sniff_calls, 1, "same doc revision must reuse sniff");
+        assert!(!cache.json_sniffs(1, 1, || {
+            sniff_calls += 1;
+            false
+        }));
+        assert_eq!(sniff_calls, 2, "new revision must re-sniff");
     }
 }

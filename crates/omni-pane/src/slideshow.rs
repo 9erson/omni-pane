@@ -281,8 +281,20 @@ impl Workspace {
     }
 
     /// Whether anything can be presented: a palette/menu gate.
-    pub(crate) fn slideshow_available(&self, cx: &App) -> bool {
-        self.slideshow.active() || !self.slideshow_candidates(cx).is_empty()
+    /// Zero-I/O: any Image or PDF tab guarantees at least one slide without
+    /// scanning the folder of a lone static image.
+    pub(crate) fn slideshow_available(&self, _cx: &App) -> bool {
+        self.slideshow.active()
+            || self.state.tabs().values().any(|tab| {
+                matches!(
+                    tab.resource,
+                    Resource::Media {
+                        state: omni_core::MediaState::Image { .. }
+                            | omni_core::MediaState::Pdf { .. },
+                        ..
+                    }
+                )
+            })
     }
 
     /// Run a slideshow verb. `false` when the show is not live (or Start

@@ -236,6 +236,10 @@ impl DocumentBuffers {
         self.entries.get(&doc).map(Buffer::text)
     }
 
+    pub fn revision(&self, doc: Id) -> Option<u64> {
+        self.entries.get(&doc).map(Buffer::revision)
+    }
+
     pub fn is_dirty(&self, doc: Id) -> bool {
         self.entries.get(&doc).is_some_and(Buffer::is_dirty)
     }

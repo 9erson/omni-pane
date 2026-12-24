@@ -47,6 +47,36 @@ use omni_core::secondary_click::{
 };
 use omni_core::sidebar::SidebarSection;
 
+/// Precomputed Explorer-menu enablement flags for the current selection,
+/// built once per command-gate evaluation so checking every selection-gated
+/// registry row avoids re-probing targets and rebuilding the menu descriptor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelectionGate {
+    rename: bool,
+    move_to_folder: bool,
+    quick_look: bool,
+    copy: bool,
+    cut: bool,
+    terminal_here: bool,
+    delete_or_duplicate: bool,
+}
+
+impl SelectionGate {
+    pub(crate) fn allows(&self, cmd: &crate::commands::Command) -> bool {
+        use crate::commands::Command as Verb;
+        match cmd {
+            Verb::RenameFile => self.rename,
+            Verb::MoveToFolder => self.move_to_folder,
+            Verb::QuickLook => self.quick_look,
+            Verb::CopyFiles => self.copy,
+            Verb::CutFiles => self.cut,
+            Verb::TerminalHere => self.terminal_here,
+            Verb::DeleteFile | Verb::Duplicate => self.delete_or_duplicate,
+            _ => true,
+        }
+    }
+}
+
 /// An internal drag: the dragged paths (the whole ordered selection when the
 /// dragged row belongs to it, #334; a single path otherwise) plus whether
 /// the drag *origin* was a Favorites-section row (#271). The flag is
@@ -2009,32 +2039,40 @@ impl Files {
             .collect()
     }
 
-    /// Whether the current selection's context menu would enable the item a
-    /// unified command mirrors, so palette rows apply exactly when it does.
-    /// Commands without such an item are always allowed.
-    pub(crate) fn selection_allows(&self, cmd: &crate::commands::Command) -> bool {
-        use crate::commands::Command as Verb;
-        let action = match cmd {
-            Verb::RenameFile => ExplorerMenuAction::Rename,
-            Verb::MoveToFolder => ExplorerMenuAction::MoveToFolder,
-            Verb::QuickLook => ExplorerMenuAction::QuickLook,
-            Verb::CopyFiles => ExplorerMenuAction::Copy,
-            Verb::CutFiles => ExplorerMenuAction::Cut,
-            Verb::TerminalHere => ExplorerMenuAction::TerminalHere,
-            Verb::DeleteFile | Verb::Duplicate => {
-                return !self.selected_paths().iter().any(|p| self.is_fixed(p));
-            }
-            _ => return true,
-        };
-        build_explorer_menu_multi(
+    /// Snapshot of whether the current selection enables each mirrored
+    /// Explorer command, built with one target probe and menu pass.
+    pub(crate) fn selection_gate(&self) -> SelectionGate {
+        let paths = self.selected_paths();
+        let delete_or_duplicate = !paths.iter().any(|p| self.is_fixed(p));
+        let descriptor = build_explorer_menu_multi(
             ExplorerSurface::Sidebar,
-            &self.explorer_targets(&self.selected_paths()),
+            &self.explorer_targets(&paths),
             self.explorer_menu_flags(),
             &[],
             &mut |_, _| None,
-        )
-        .items()
-        .any(|item| item.command == action && item.enabled)
+        );
+        let enabled = |action| {
+            descriptor
+                .items()
+                .any(|item| item.command == action && item.enabled)
+        };
+        SelectionGate {
+            rename: enabled(ExplorerMenuAction::Rename),
+            move_to_folder: enabled(ExplorerMenuAction::MoveToFolder),
+            quick_look: enabled(ExplorerMenuAction::QuickLook),
+            copy: enabled(ExplorerMenuAction::Copy),
+            cut: enabled(ExplorerMenuAction::Cut),
+            terminal_here: enabled(ExplorerMenuAction::TerminalHere),
+            delete_or_duplicate,
+        }
+    }
+
+    /// Whether the current selection's context menu would enable the item a
+    /// unified command mirrors, so palette rows apply exactly when it does.
+    /// Commands without such an item are always allowed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn selection_allows(&self, cmd: &crate::commands::Command) -> bool {
+        self.selection_gate().allows(cmd)
     }
 
     /// Live capability flags shared by the row and background menus (#310).

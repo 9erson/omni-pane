@@ -312,6 +312,10 @@ struct Workspace {
     /// Per-window, in-memory most-recent-first record of executed palette
     /// rows feeding the palette's ranking. Never persisted.
     command_mru: palette::CommandMru,
+    /// Per-window memoization cache for [`Workspace::command_gate`] (#655):
+    /// path-sniffed viewer facts keyed on metadata stamp and untitled-buffer
+    /// JSON sniff keyed on `(doc, revision)`. Never persisted.
+    command_gate_cache: std::cell::RefCell<command_registry::CommandGateCache>,
     /// Per-window floating toast pill stack (runtime-only).
     toasts: omni_core::ToastStack,
     /// The app-scoped background job manager, shared by every window.

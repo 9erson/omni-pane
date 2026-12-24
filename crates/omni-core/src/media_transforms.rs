@@ -392,6 +392,13 @@ pub fn pdf_export_summary(out_dir: &Path, written: usize, truncated: bool) -> St
 /// WebP, PDF, unknown).
 pub fn source_format_for(path: &Path) -> Option<SourceImageFormat> {
     let label = crate::viewer::detect_image_format(path)?;
+    source_format_for_label(path, label)
+}
+
+/// Map an already-sniffed image-format label to a static raster source format,
+/// avoiding a second magic-byte read when the caller already ran
+/// [`crate::viewer::detect_image_format`].
+pub fn source_format_for_label(path: &Path, label: &str) -> Option<SourceImageFormat> {
     let animated = || {
         path.is_file()
             && crate::viewer::inspect_image_animation(path).is_some_and(|a| a.is_animated())
