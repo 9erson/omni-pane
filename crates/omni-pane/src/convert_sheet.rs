@@ -15,9 +15,9 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 use omni_core::convert::{
-    self, BatchPlan, BatchRequest, BatchSource, EngineAvailability, FidelitySeverity, FormatId,
-    OperationKind, OptionField, OptionKind, OptionSchema, OptionValue, OptionValues, OutputPolicy,
-    RouteProvider, SourceInfo, TargetOption, ValidationError,
+    self, BatchPlan, BatchRequest, BatchSource, EngineAvailability, FidelitySeverity,
+    FormatCategory, FormatId, OperationKind, OptionField, OptionKind, OptionSchema, OptionValue,
+    OptionValues, OutputPolicy, RouteProvider, SourceInfo, TargetOption, ValidationError,
 };
 use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
 use omni_core::tools::ToolCapabilities;
@@ -109,6 +109,36 @@ impl BatchState {
             summary: "Each file is re-encoded in its own format",
             provider: RouteProvider::PlannedOnly,
         }]
+    }
+}
+
+/// The file a vector job reads: the unsaved text written into the job's own
+/// stage, or `source` when the file on disk already matches.
+fn draft_source(
+    draft: &Option<(String, String)>,
+    stage: &JobStage,
+    source: &Path,
+) -> Result<PathBuf, String> {
+    let Some((extension, text)) = draft else {
+        return Ok(source.to_path_buf());
+    };
+    if std::fs::read(source).is_ok_and(|bytes| bytes == text.as_bytes()) {
+        return Ok(source.to_path_buf());
+    }
+    let staged = stage.file(&format!("draft.{extension}"));
+    std::fs::write(&staged, text).map_err(|e| e.to_string())?;
+    Ok(staged)
+}
+
+/// Whether one of the named vector commands (#630) applies to `format`.
+pub(crate) fn vector_command_offers(format: FormatId, command: Command) -> bool {
+    match command {
+        Command::ExportSvgPdf | Command::OptimizeSvg => format == FormatId::Svg,
+        Command::TraceImage => matches!(
+            format,
+            FormatId::Png | FormatId::Jpeg | FormatId::WebP | FormatId::Bmp | FormatId::Tiff
+        ),
+        _ => false,
     }
 }
 
@@ -541,12 +571,16 @@ impl Workspace {
                     info.duration_ms = Some(duration);
                     prefill.insert("trim".into(), OptionValue::TimeRange { start_ms, end_ms });
                 }
+                let draft = match self.views.get(&self.state.current()) {
+                    Some(crate::tab_view::TabView::Image(view)) => view.read(_cx).svg_draft(_cx),
+                    _ => None,
+                };
                 Some(ConvertSource {
                     prefill,
                     info,
                     display_name,
                     base_path: path.clone(),
-                    editor_snapshot: None,
+                    editor_snapshot: draft.map(|text| ("svg".to_owned(), text)),
                 })
             }
             _ => None,
@@ -587,6 +621,32 @@ impl Workspace {
             return;
         }
         self.present_convert_sheet(operation, source, targets, None, window, cx);
+    }
+
+    /// `ConvertSheet` for one of the named vector commands (#630), with its
+    /// target preselected.
+    pub(crate) fn open_vector_sheet(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .convert_source_info(cx)
+            .is_some_and(|info| vector_command_offers(info.format, command))
+        {
+            self.report_toast("Not available for the active tab", cx);
+            return;
+        }
+        let (operation, target) = match command {
+            Command::OptimizeSvg => (OperationKind::Optimize, FormatId::Svg),
+            Command::ExportSvgPdf => (OperationKind::Convert, FormatId::Pdf),
+            _ => (OperationKind::Convert, FormatId::Svg),
+        };
+        self.open_convert_sheet(operation, window, cx);
+        if let Some(sheet) = self.convert_sheet_mut() {
+            sheet.select_target(target, window, cx);
+        }
     }
 
     /// Open `ConvertSheet` over a file selection (#624).
@@ -698,7 +758,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        convert::exec::set_svg_rasterizer(crate::svg_raster::rasterize_rgba);
+        crate::svg_raster::register_converters();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter target format…"));
         cx.subscribe_in(
             &filter,
@@ -1082,6 +1142,7 @@ impl Workspace {
             return;
         };
         let operation = sheet.operation;
+        let sheet_format = sheet.source.info.format;
         let base_path = sheet.source.base_path.clone();
         let editor_snapshot = sheet.source.editor_snapshot.clone();
         let values = sheet.values.clone();
@@ -1090,6 +1151,10 @@ impl Workspace {
         if let Some(suffix) = &sheet.suffix {
             wanted = convert::suffixed_path(&wanted, suffix);
         }
+        // Vector sources convert what is on screen, saved or not.
+        let draft = editor_snapshot
+            .clone()
+            .filter(|_| sheet_format.category() == FormatCategory::Vector);
 
         let job = match opt.provider {
             RouteProvider::Image { target } => Job::new(
@@ -1104,6 +1169,8 @@ impl Workspace {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| format!("output.{}", target.extension()));
                     let staged = stage.file(&name);
+                    let source = draft_source(&draft, &stage, source)?;
+                    let source = source.as_path();
                     convert::exec::execute_image(source, &staged, target, &values)?;
                     let output = ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
                     if operation == OperationKind::Optimize {
@@ -1191,6 +1258,37 @@ impl Workspace {
                             &|fraction| ctx.fraction(fraction),
                         )?;
                         ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                        Ok(())
+                    },
+                )
+            }
+            RouteProvider::Vector { op, target } => {
+                let engines = crate::engines::current_registry(cx);
+                Job::new(
+                    JobKind::Convert,
+                    ConcurrencyClass::CpuBounded,
+                    title,
+                    vec![base_path],
+                    move |ctx, source| {
+                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                        let input = draft_source(&draft, &stage, source)?;
+                        let staged = omni_core::vector_convert::execute(
+                            op,
+                            target,
+                            &input,
+                            &stage,
+                            &values,
+                            engines,
+                            &|| ctx.is_cancelled(),
+                        )?;
+                        let output = omni_core::vector_convert::publish(ctx, &staged, &wanted)?;
+                        if operation == OperationKind::Optimize {
+                            ctx.completion_message(crate::jobs::size_delta_message(
+                                &input, &output,
+                            ));
+                        } else if let Some(note) = staged.note {
+                            ctx.completion_message(note);
+                        }
                         Ok(())
                     },
                 )

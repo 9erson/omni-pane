@@ -112,8 +112,7 @@ fn missing_and_broken_optional_tools_are_named_honestly() {
         .iter()
         .find(|t| t.target == FormatId::Pdf)
         .unwrap();
-    assert!(!pdf.is_available());
-    assert!(pdf.availability.reason().unwrap().contains("Inkscape"));
+    assert!(pdf.is_available(), "SVG to vector PDF is built in");
 
     // Audio encoder missing reports the exact encoder name.
     let wav = SourceInfo::new(FormatId::Wav);

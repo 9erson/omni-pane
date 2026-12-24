@@ -22,6 +22,7 @@ pub use schema::{
 use crate::audio_edit::convert::Target as AudioTarget;
 use crate::export::Export;
 use crate::tools::{Detection, ToolCapabilities, ToolId};
+use crate::vector_convert::VectorOp;
 use std::path::{Path, PathBuf};
 
 /// Coarse category grouping for formats in the registry.
@@ -80,6 +81,11 @@ pub enum FormatId {
     Jpeg2000,
     // Vector
     Svg,
+    Eps,
+    Ps,
+    Ai,
+    Wmf,
+    Emf,
     // Audio
     Wav,
     Flac,
@@ -145,6 +151,11 @@ impl FormatId {
         Self::Icns,
         Self::Jpeg2000,
         Self::Svg,
+        Self::Eps,
+        Self::Ps,
+        Self::Ai,
+        Self::Wmf,
+        Self::Emf,
         Self::Wav,
         Self::Flac,
         Self::Mp3,
@@ -205,7 +216,9 @@ impl FormatId {
             | Self::Ico
             | Self::Icns
             | Self::Jpeg2000 => FormatCategory::Image,
-            Self::Svg => FormatCategory::Vector,
+            Self::Svg | Self::Eps | Self::Ps | Self::Ai | Self::Wmf | Self::Emf => {
+                FormatCategory::Vector
+            }
             Self::Wav
             | Self::Flac
             | Self::Mp3
@@ -265,6 +278,11 @@ impl FormatId {
             Self::Icns => "ICNS",
             Self::Jpeg2000 => "JPEG 2000",
             Self::Svg => "SVG",
+            Self::Eps => "EPS",
+            Self::Ps => "PostScript",
+            Self::Ai => "Illustrator",
+            Self::Wmf => "WMF",
+            Self::Emf => "EMF",
             Self::Wav => "WAV",
             Self::Flac => "FLAC",
             Self::Mp3 => "MP3",
@@ -331,6 +349,11 @@ impl FormatId {
             Self::Icns => &["icns"],
             Self::Jpeg2000 => &["jp2"],
             Self::Svg => &["svg"],
+            Self::Eps => &["eps"],
+            Self::Ps => &["ps"],
+            Self::Ai => &["ai"],
+            Self::Wmf => &["wmf"],
+            Self::Emf => &["emf"],
             Self::Wav => &["wav"],
             Self::Flac => &["flac"],
             Self::Mp3 => &["mp3"],
@@ -415,7 +438,11 @@ impl FormatId {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or_default();
-        Self::from_extension(ext)
+        match Self::from_extension(ext) {
+            // Modern Illustrator files are PDF documents inside.
+            Some(Self::Ai) if starts_like_pdf(path) => Some(Self::Pdf),
+            format => format,
+        }
     }
 
     pub fn supports_alpha(self) -> bool {
@@ -678,6 +705,14 @@ impl SourceInfo {
     }
 }
 
+fn starts_like_pdf(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = [0; 5];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok_and(|()| &head == b"%PDF-")
+}
+
 fn probe_rgba_alpha(path: &Path) -> bool {
     use image::ImageDecoder as _;
     let Ok(reader) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) else {
@@ -723,6 +758,11 @@ pub enum RouteProvider {
     Ffmpeg {
         target: FormatId,
     },
+    /// Vector optimize, trace, PDF export and PostScript / metafiles (#630).
+    Vector {
+        op: VectorOp,
+        target: FormatId,
+    },
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
     PlannedOnly,
 }
@@ -765,6 +805,25 @@ impl ConversionRoute {
                         }
                         .into(),
                     }
+                }
+            }
+            // PostScript reaches SVG through a Ghostscript PDF, so both
+            // engines are needed.
+            EngineTier::OptionalCli(tool @ ToolId::Inkscape)
+                if matches!(
+                    self.provider,
+                    RouteProvider::Vector {
+                        op: VectorOp::PostScript,
+                        ..
+                    }
+                ) && !matches!(caps.detection(ToolId::Ghostscript), Detection::Ready(_)) =>
+            {
+                EngineAvailability::MissingTool {
+                    tool: ToolId::Ghostscript,
+                    reason: format!(
+                        "Requires Ghostscript and {} (Ghostscript is missing)",
+                        tool.name()
+                    ),
                 }
             }
             EngineTier::OptionalCli(tool) => match caps.detection(tool) {
@@ -1095,7 +1154,7 @@ pub fn fidelity_notes(
                 detail: if matches!(target, FormatId::Ico | FormatId::Icns) {
                     "The SVG is drawn once at the largest icon size.".into()
                 } else {
-                    "The SVG is drawn once at its own size.".into()
+                    "The SVG is drawn once, at the size chosen here.".into()
                 },
             });
         }
@@ -1138,6 +1197,31 @@ pub fn fidelity_notes(
                 title: "Metadata stripped".into(),
                 detail: "EXIF, XMP, and IPTC metadata are omitted from the new copy.".into(),
             });
+        }
+    }
+
+    // Vector disclosures.
+    if let RouteProvider::Vector { op, .. } = route.provider {
+        let info = |title: &str, detail: &str| FidelityNote {
+            severity: FidelitySeverity::Info,
+            title: title.into(),
+            detail: detail.into(),
+        };
+        match op {
+            VectorOp::Trace => notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Tracing approximates".into(),
+                detail: "Best for logos and diagrams. Large images are downscaled first.".into(),
+            }),
+            VectorOp::SvgOptimize => notes.push(info(
+                "Editor data removed",
+                "Comments, editor metadata and empty groups are not kept in the copy.",
+            )),
+            VectorOp::PostScript if target == FormatId::Png => notes.push(info(
+                "Rasterized",
+                "Each page becomes a PNG at the chosen DPI.",
+            )),
+            _ => {}
         }
     }
 

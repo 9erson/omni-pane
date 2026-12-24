@@ -1139,6 +1139,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Export SVG as Vector PDF…",
+        Command::ExportSvgPdf,
+        CommandScope::Always,
+    ),
+    spec(
+        "Optimize SVG Copy…",
+        Command::OptimizeSvg,
+        CommandScope::Always,
+    ),
+    spec(
+        "Trace Image to SVG…",
+        Command::TraceImage,
+        CommandScope::Always,
+    ),
+    spec(
         "Toggle SVG Source Split",
         img(ImageViewCommand::ToggleSvgSource),
         CommandScope::Viewer(ViewerKind::Image),
@@ -2754,6 +2769,9 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ClearCompletedJobs,
     Command::Convert,
     Command::Optimize,
+    Command::ExportSvgPdf,
+    Command::OptimizeSvg,
+    Command::TraceImage,
     Command::BatchConvert,
     Command::BatchOptimize,
 ];
@@ -3803,6 +3821,22 @@ pub(crate) fn command_applies_with_facts(
         let json = sniffed_json_language == Some("json") || ext == "json";
         return matches!(tab.map(|t| &t.resource), Some(Resource::Editor(_)))
             && target.applies(&ext, json);
+    }
+    // #630: the named vector verbs follow the tab's own file.
+    if matches!(
+        command,
+        Command::ExportSvgPdf | Command::OptimizeSvg | Command::TraceImage
+    ) {
+        let path = match tab.map(|t| &t.resource) {
+            Some(Resource::Media { path, .. }) => Some(path.as_path()),
+            Some(Resource::Editor(_)) => active_path,
+            _ => None,
+        };
+        return path
+            .and_then(omni_core::convert::SourceInfo::from_path_hint)
+            .is_some_and(|info| {
+                crate::convert_sheet::vector_command_offers(info.format, *command)
+            });
     }
     if let Command::Viewer(viewer) = command {
         // #627: markers and frame capture need AVFoundation, which cannot

@@ -41,3 +41,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package."color_quant"]
 opt-level = 3
+[profile.dev.package."vtracer"]
+opt-level = 3
+[profile.dev.package."visioncortex"]
+opt-level = 3

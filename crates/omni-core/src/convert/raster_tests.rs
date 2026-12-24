@@ -1,7 +1,7 @@
 //! #629: PNG optimization, lossy WebP and icon bundles through the execution
 //! seam the jobs use.
 
-use super::exec::{execute_image, set_svg_rasterizer};
+use super::exec::{SvgSize, execute_image, set_svg_rasterizer};
 use super::{
     FormatId, OperationKind, OptionValue, OptionValues, SourceInfo, available_targets_for_source,
 };
@@ -183,7 +183,10 @@ fn icon_sizes_can_be_chosen_but_not_all_dropped() {
 
 #[test]
 fn svg_is_rasterized_at_the_largest_icon_size() {
-    set_svg_rasterizer(|_, min_side| {
+    set_svg_rasterizer(|_, size| {
+        let SvgSize::AtLeast(min_side) = size else {
+            return Err("unexpected size".into());
+        };
         Ok(image::RgbaImage::from_pixel(
             min_side.max(1),
             min_side.max(1),

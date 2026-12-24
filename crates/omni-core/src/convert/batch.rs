@@ -453,6 +453,22 @@ fn run_item(
             )?;
             publish(&staged)?
         }
+        RouteProvider::Vector { op, target } => {
+            let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
+            let staged = crate::vector_convert::execute(
+                op,
+                target,
+                source,
+                &stage,
+                values,
+                crate::tools::registry(),
+                &|| ctx.is_cancelled(),
+            )?;
+            if let Some(note) = &staged.note {
+                ctx.completion_message(note.clone());
+            }
+            crate::vector_convert::publish(ctx, &staged, wanted)?
+        }
         RouteProvider::PlannedOnly => {
             return Err(format!("{} output is not available yet", target.label()));
         }

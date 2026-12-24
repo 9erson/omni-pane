@@ -155,6 +155,10 @@ pub(super) enum Command {
     Convert,
     /// Open the schema-driven Optimize / Compress sheet for the active tab (#622).
     Optimize,
+    /// #630: `ConvertSheet` preselected for one vector operation.
+    ExportSvgPdf,
+    OptimizeSvg,
+    TraceImage,
     /// Convert or optimize a multi-file selection (#624).
     BatchConvert,
     BatchOptimize,
@@ -1598,6 +1602,9 @@ impl Workspace {
             }
             Command::Optimize => {
                 self.open_convert_sheet(omni_core::convert::OperationKind::Optimize, w, cx);
+            }
+            Command::ExportSvgPdf | Command::OptimizeSvg | Command::TraceImage => {
+                self.open_vector_sheet(cmd, w, cx);
             }
             Command::BatchConvert | Command::BatchOptimize => {
                 let operation = if cmd == Command::BatchConvert {
@@ -3597,6 +3604,11 @@ impl CommandGate<'_> {
                     .convert_source
                     .as_ref()
                     .is_some_and(omni_core::convert::supports_optimize),
+                Command::ExportSvgPdf | Command::OptimizeSvg | Command::TraceImage => {
+                    self.convert_source.as_ref().is_some_and(|info| {
+                        crate::convert_sheet::vector_command_offers(info.format, *command)
+                    })
+                }
                 Command::BatchConvert | Command::BatchOptimize => self
                     .workspace
                     .batch_transforms(self.cx)

@@ -774,6 +774,9 @@ pub(crate) fn inspector_transforms(
                     | Command::MinifyJson
                     | Command::CheckSchema
                     | Command::ValidateJson
+            ) || matches!(
+                spec.command,
+                Command::ExportSvgPdf | Command::OptimizeSvg | Command::TraceImage
             ) || matches!(spec.command,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Video(verb))
                     if verb.edits_file()
@@ -965,6 +968,7 @@ mod tests {
                 "Crop Center Square",
                 "Strip Metadata Copy",
                 "Compress",
+                "Trace Image to SVG…",
             ]
         );
     }
@@ -989,6 +993,7 @@ mod tests {
                 "Crop Center Square",
                 "Strip Metadata Copy",
                 "Compress",
+                "Trace Image to SVG…",
             ]
         );
     }
@@ -1006,7 +1011,13 @@ mod tests {
 
     #[test]
     fn non_raster_image_tabs_hide_transforms() {
-        for path in ["/tmp/anim.gif", "/tmp/logo.svg"] {
+        let svg = media("/tmp/logo.svg", ViewerKind::Image);
+        let labels: Vec<_> = inspector_transforms(Some(&svg), None, None, None)
+            .iter()
+            .map(|(label, _)| *label)
+            .collect();
+        assert_eq!(labels, ["Export SVG as Vector PDF…", "Optimize SVG Copy…"]);
+        for path in ["/tmp/anim.gif"] {
             assert!(
                 inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None)
                     .is_empty(),
@@ -1110,6 +1121,8 @@ mod tests {
                 .into_iter()
                 .filter(|p| !is_export(&preset_command(p)))
                 .collect();
+            // Tracing is a registry conversion (#630), not a one-click preset.
+            rows.retain(|(_, command)| *command != Command::TraceImage);
             assert_eq!(rows.len(), presets.len(), "{source:?}");
             for (_, cmd) in &rows {
                 assert!(matches!(

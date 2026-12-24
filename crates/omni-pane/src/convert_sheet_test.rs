@@ -652,3 +652,121 @@ fn heic_target_offers_dpi_and_colour_space_and_writes_the_file(cx: &mut TestAppC
         Some((12, 8))
     );
 }
+
+const VECTOR_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+  <!-- editor comment -->
+  <metadata/>
+  <rect width="5" height="5" fill="red"/>
+</svg>
+"#;
+
+impl Harness {
+    /// Runs the open sheet and waits for its job.
+    fn confirm(&self, cx: &mut TestAppContext) {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.workspace
+                    .update(cx, |ws, cx| ws.convert_sheet_run(window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| JobManager::global(cx).read(cx).has_active()));
+    }
+
+    fn selected(&self, cx: &mut TestAppContext) -> (OperationKind, Option<FormatId>) {
+        cx.update(|cx| match self.workspace.read(cx).overlay() {
+            Some(Overlay::Convert(sheet)) => (sheet.operation, sheet.selected_target),
+            _ => panic!("ConvertSheet did not open"),
+        })
+    }
+}
+
+#[gpui::test]
+fn svg_tabs_export_vector_pdf_and_optimized_copies(cx: &mut TestAppContext) {
+    let h = harness(
+        cx,
+        &[("art.svg", VECTOR_SVG.into())],
+        ToolCapabilities::default(),
+    );
+    assert!(h.offers(cx, "Export SVG as Vector PDF…"));
+    assert!(h.offers(cx, "Optimize SVG Copy…"));
+    assert!(!h.offers(cx, "Trace Image to SVG…"));
+
+    h.run(cx, Command::ExportSvgPdf);
+    assert_eq!(
+        h.selected(cx),
+        (OperationKind::Convert, Some(FormatId::Pdf))
+    );
+    h.confirm(cx);
+    let pdf = std::fs::read(h.dir.path().join("art.pdf")).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+
+    h.run(cx, Command::OptimizeSvg);
+    assert_eq!(
+        h.selected(cx),
+        (OperationKind::Optimize, Some(FormatId::Svg))
+    );
+    h.confirm(cx);
+    let optimized = std::fs::read_to_string(h.dir.path().join("art-compressed.svg")).unwrap();
+    assert!(optimized.len() < VECTOR_SVG.len());
+    assert!(!optimized.contains("comment") && !optimized.contains("metadata"));
+    assert_eq!(
+        std::fs::read_to_string(h.dir.path().join("art.svg")).unwrap(),
+        VECTOR_SVG
+    );
+}
+
+#[gpui::test]
+fn image_tabs_trace_to_svg(cx: &mut TestAppContext) {
+    let h = harness(
+        cx,
+        &[("logo.jpg", jpeg_bytes())],
+        ToolCapabilities::default(),
+    );
+    assert!(h.offers(cx, "Trace Image to SVG…"));
+    assert!(!h.offers(cx, "Optimize SVG Copy…"));
+    h.run(cx, Command::TraceImage);
+    assert_eq!(
+        h.selected(cx),
+        (OperationKind::Convert, Some(FormatId::Svg))
+    );
+    h.confirm(cx);
+    let svg = std::fs::read_to_string(h.dir.path().join("logo.svg")).unwrap();
+    assert!(svg.contains("<svg"));
+}
+
+#[gpui::test]
+fn svg_exports_use_the_unsaved_split_draft(cx: &mut TestAppContext) {
+    let h = harness(
+        cx,
+        &[("art.svg", VECTOR_SVG.into())],
+        ToolCapabilities::default(),
+    );
+    h.window
+        .update(cx, |_, window, cx| {
+            let ws = h.workspace.read(cx);
+            let Some(crate::tab_view::TabView::Image(view)) = ws.views.get(&ws.state.current())
+            else {
+                panic!("expected an image tab");
+            };
+            let view = view.clone();
+            view.update(cx, |view, cx| {
+                view.apply_image_command(
+                    crate::viewer_commands::ImageViewCommand::ToggleSvgSource,
+                    window,
+                    cx,
+                );
+                view.set_svg_draft_for_test(&VECTOR_SVG.replace("red", "blue"), window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.run(cx, Command::OptimizeSvg);
+    h.confirm(cx);
+    let optimized = std::fs::read_to_string(h.dir.path().join("art-compressed.svg")).unwrap();
+    assert!(optimized.contains("blue"), "{optimized}");
+    assert_eq!(
+        std::fs::read_to_string(h.dir.path().join("art.svg")).unwrap(),
+        VECTOR_SVG
+    );
+}

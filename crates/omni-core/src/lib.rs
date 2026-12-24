@@ -115,6 +115,7 @@ pub mod tab_toolbar;
 pub mod tools;
 pub mod transforms;
 pub mod ui_state;
+pub mod vector_convert;
 pub mod video_convert;
 pub mod video_host_policy;
 pub mod viewer;

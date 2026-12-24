@@ -8,6 +8,7 @@
 //! embedded `data:` URIs keep working.
 
 use gpui::RenderImage;
+use omni_core::convert::exec::SvgSize;
 use omni_core::viewer::{
     SvgXmlError, clamp_svg_logical_size, plan_svg_raster_target, prepare_svg_for_render,
 };
@@ -120,38 +121,79 @@ fn render_tree(
     })
 }
 
-/// Straight-alpha pixels of the SVG file at `path`, one pixel per SVG unit,
-/// for conversion to a raster file (#628). Smaller drawings are scaled up
-/// until the longer side reaches `min_side` (icon bundles, #629).
-pub(crate) fn rasterize_rgba(
-    path: &std::path::Path,
-    min_side: u32,
-) -> Result<image::RgbaImage, String> {
+/// Hands the converters in `omni-core` their SVG renderers.
+pub(crate) fn register_converters() {
+    omni_core::convert::exec::set_svg_rasterizer(rasterize_rgba);
+    omni_core::vector_convert::set_svg_pdf_writer(svg_to_pdf);
+}
+
+/// Parses an SVG file under the viewer's size cap and href blocking.
+fn file_tree(path: &std::path::Path) -> Result<usvg::Tree, String> {
     let too_big = std::fs::metadata(path).map_err(|e| e.to_string())?.len()
         > omni_core::viewer::MAX_SVG_INSPECT_BYTES as u64;
     if too_big {
         return Err("SVG file is too large to rasterize".into());
     }
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let tree = usvg::Tree::from_str(&prepare_source(&text)?, &svg_usvg_options())
-        .map_err(|err| format!("Unable to parse SVG: {err}"))?;
+    usvg::Tree::from_str(&prepare_source(&text)?, &svg_usvg_options())
+        .map_err(|err| format!("Unable to parse SVG: {err}"))
+}
+
+/// Straight-alpha pixels of the SVG file at `path` for conversion to a raster
+/// file (#628), at its own size or the requested one (#630).
+pub(crate) fn rasterize_rgba(
+    path: &std::path::Path,
+    size: SvgSize,
+) -> Result<image::RgbaImage, String> {
+    let tree = file_tree(path)?;
     let natural = tree.size();
-    let scale = (min_side as f32 / natural.width().max(natural.height())).max(1.0);
-    let size = natural
-        .to_int_size()
-        .scale_by(scale)
-        .ok_or("Invalid SVG raster target")?;
-    if omni_core::media_transforms::exceeds_pixel_cap(size.width().into(), size.height().into()) {
+    let (width, height, scale) = match size {
+        SvgSize::Canvas(width, height) => {
+            let scale = (width as f32 / natural.width()).min(height as f32 / natural.height());
+            (width, height, scale)
+        }
+        SvgSize::AtLeast(_) | SvgSize::Scale(_) => {
+            let scale = match size {
+                SvgSize::Scale(factor) => factor as f32,
+                SvgSize::AtLeast(side) => {
+                    (side as f32 / natural.width().max(natural.height())).max(1.0)
+                }
+                SvgSize::Canvas(..) => 1.0,
+            };
+            let scaled = natural
+                .to_int_size()
+                .scale_by(scale)
+                .ok_or("Invalid SVG raster target")?;
+            (scaled.width(), scaled.height(), scale)
+        }
+    };
+    if omni_core::media_transforms::exceeds_pixel_cap(width.into(), height.into()) {
         return Err(omni_core::image_encode::TOO_LARGE.into());
     }
-    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| "Invalid SVG raster target".to_string())?;
+    // Centre the drawing when the canvas has another aspect ratio.
+    let offset = match size {
+        SvgSize::Canvas(..) => (
+            (width as f32 - natural.width() * scale) / 2.0,
+            (height as f32 - natural.height() * scale) / 2.0,
+        ),
+        _ => (0.0, 0.0),
+    };
     resvg::render(
         &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
+        tiny_skia::Transform::from_scale(scale, scale).post_translate(offset.0, offset.1),
         &mut pixmap.as_mut(),
     );
     Ok(unpremultiplied(pixmap))
+}
+
+/// The SVG file as a one-page vector PDF; one SVG unit is 1/96 inch.
+pub(crate) fn svg_to_pdf(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let tree = file_tree(path)?;
+    let page = svg2pdf::PageOptions { dpi: 96.0 };
+    svg2pdf::to_pdf(&tree, svg2pdf::ConversionOptions::default(), page)
+        .map_err(|err| format!("Unable to write the PDF: {err}"))
 }
 
 fn unpremultiplied(pixmap: tiny_skia::Pixmap) -> image::RgbaImage {
@@ -312,6 +354,71 @@ mod tests {
         );
         let err = err_of(rasterize_svg(&source));
         assert!(err.contains("4 MiB"), "got: {err}");
+    }
+
+    fn svg_file(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.svg");
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"20\">{body}</svg>"
+        );
+        std::fs::write(&path, svg).unwrap();
+        (dir, path)
+    }
+
+    #[::core::prelude::v1::test]
+    fn converter_rasters_at_each_requested_size() {
+        let (_dir, path) = svg_file("<rect width=\"10\" height=\"20\" fill=\"red\"/>");
+        for (size, expected) in [
+            (SvgSize::AtLeast(0), (10, 20)),
+            (SvgSize::AtLeast(40), (20, 40)),
+            (SvgSize::Scale(3.0), (30, 60)),
+            (SvgSize::Canvas(40, 40), (40, 40)),
+        ] {
+            let image = rasterize_rgba(&path, size).unwrap();
+            assert_eq!(image.dimensions(), expected, "{size:?}");
+        }
+        // Fitted and centred: the sides of a square canvas stay clear.
+        let boxed = rasterize_rgba(&path, SvgSize::Canvas(40, 40)).unwrap();
+        assert_eq!(boxed.get_pixel(0, 20)[3], 0);
+        assert_eq!(boxed.get_pixel(20, 20).0, [255, 0, 0, 255]);
+        assert!(rasterize_rgba(&path, SvgSize::Canvas(10_000, 10_000)).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn pdf_export_keeps_vector_paths_and_blocks_external_images() {
+        let (_dir, path) = svg_file(
+            "<rect width=\"5\" height=\"5\" fill=\"red\"/>\
+             <image width=\"5\" height=\"5\" href=\"/etc/hosts\"/>\
+             <image width=\"5\" height=\"5\" href=\"http://example.com/a.png\"/>",
+        );
+        let pdf = svg_to_pdf(&path).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        let doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let has_image = doc.objects.values().any(|object| {
+            object.as_stream().is_ok_and(|stream| {
+                stream
+                    .dict
+                    .get(b"Subtype")
+                    .is_ok_and(|v| v.as_name().is_ok_and(|name| name == b"Image"))
+            })
+        });
+        assert!(!has_image, "no raster or external image is embedded");
+        let content: Vec<u8> = doc
+            .objects
+            .values()
+            .filter_map(|object| object.as_stream().ok())
+            .flat_map(|stream| {
+                stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone())
+            })
+            .collect();
+        let content = String::from_utf8_lossy(&content);
+        assert!(
+            content.split_whitespace().any(|op| op == "f"),
+            "a fill operator: {content}"
+        );
     }
 
     #[::core::prelude::v1::test]

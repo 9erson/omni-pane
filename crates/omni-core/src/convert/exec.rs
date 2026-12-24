@@ -52,15 +52,37 @@ fn opt_matte(values: &OptionValues) -> [u8; 3] {
         .unwrap_or([255, 255, 255])
 }
 
-/// Renders an SVG file to straight-alpha pixels at its own size, scaled up so
-/// the longer side is at least the given length. The renderer lives in the app
+/// How large to draw an SVG.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SvgSize {
+    /// Its own size, scaled up until the longer side reaches this many pixels.
+    AtLeast(u32),
+    /// A multiple of its own size.
+    Scale(f64),
+    /// Exactly this canvas, the drawing fitted and centred.
+    Canvas(u32, u32),
+}
+
+/// Renders an SVG file to straight-alpha pixels. The renderer lives in the app
 /// crate, which registers it here.
-pub type SvgRasterizer = fn(&Path, u32) -> Result<RgbaImage, String>;
+pub type SvgRasterizer = fn(&Path, SvgSize) -> Result<RgbaImage, String>;
 
 static SVG_RASTERIZER: OnceLock<SvgRasterizer> = OnceLock::new();
 
 pub fn set_svg_rasterizer(rasterizer: SvgRasterizer) {
     let _ = SVG_RASTERIZER.set(rasterizer);
+}
+
+fn svg_size(values: &OptionValues) -> SvgSize {
+    match opt_choice(values, "svg_size_by", "natural") {
+        "scale" => SvgSize::Scale(opt_int(values, "svg_scale", 2).clamp(1, 4) as f64),
+        "dpi" => SvgSize::Scale(opt_int(values, "svg_dpi", 96).clamp(36, 1200) as f64 / 96.0),
+        "size" => match values.get("svg_box") {
+            Some(&OptionValue::Dimensions { width, height, .. }) => SvgSize::Canvas(width, height),
+            _ => SvgSize::AtLeast(0),
+        },
+        _ => SvgSize::AtLeast(0),
+    }
 }
 
 /// Targets the built-in Rust encoders cannot write at all.
@@ -90,9 +112,12 @@ fn encode_options(target: FormatId, values: &OptionValues) -> Option<EncodeOptio
         "deflate" => TiffCompression::Deflate,
         _ => TiffCompression::None,
     };
-    options.dpi = u32::try_from(opt_int(values, "dpi", 0))
-        .ok()
-        .filter(|&dpi| dpi > 0);
+    let mut dpi = opt_int(values, "dpi", 0);
+    // A drawing rendered for a print density is tagged with that density.
+    if dpi == 0 && opt_choice(values, "svg_size_by", "natural") == "dpi" {
+        dpi = opt_int(values, "svg_dpi", 0);
+    }
+    options.dpi = u32::try_from(dpi).ok().filter(|&dpi| dpi > 0);
     options.color_space = match opt_choice(values, "color_space", "srgb") {
         "p3" => ColorSpace::DisplayP3,
         "gray" => ColorSpace::Grayscale,
@@ -158,7 +183,11 @@ pub fn execute_image_with(
             .get()
             .ok_or("SVG rendering is unavailable in this process")?;
         let largest = icon_sizes.iter().flatten().copied().max();
-        rasterize(source, largest.unwrap_or(0))?
+        let size = match largest {
+            Some(side) => SvgSize::AtLeast(side),
+            None => svg_size(values),
+        };
+        rasterize(source, size)?
     } else if source_format_for(source).is_some_and(SourceImageFormat::is_native_decode_only) {
         decode_native_image(source, None)?.into_rgba8()
     } else {

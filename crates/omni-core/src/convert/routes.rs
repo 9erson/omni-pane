@@ -10,6 +10,7 @@ use crate::audio_edit::options::{GAIN_RANGE, LOUDNESS_RANGE};
 use crate::export::Export;
 use crate::raster_optimize::DEFAULT_PNG_LEVEL;
 use crate::tools::ToolId;
+use crate::vector_convert::VectorOp;
 
 const RASTER_BUILTIN_SOURCES: &[FormatId] = &[
     FormatId::Png,
@@ -73,6 +74,17 @@ const TEXT_ALL_SOURCES: &[FormatId] = &[
     FormatId::Python,
 ];
 const SVG_SOURCES: &[FormatId] = &[FormatId::Svg];
+
+const POSTSCRIPT_SOURCES: &[FormatId] = &[FormatId::Eps, FormatId::Ps, FormatId::Ai];
+const METAFILE_SOURCES: &[FormatId] = &[FormatId::Wmf, FormatId::Emf];
+const SVG_SIZE_MODES: &[(&str, &str)] = &[
+    ("natural", "Own Size"),
+    ("scale", "Scale"),
+    ("size", "Pixels"),
+    ("dpi", "DPI"),
+];
+const TRACE_MODES: &[(&str, &str)] = &[("color", "Color"), ("mono", "Monochrome")];
+const TRACE_DETAILS: &[(&str, &str)] = &[("medium", "Medium"), ("low", "Low"), ("high", "High")];
 
 const LINE_ENDINGS: &[(&str, &str)] = &[
     ("preserve", "Preserve"),
@@ -633,6 +645,218 @@ fn audio_schema(target: FormatId) -> OptionSchema {
     OptionSchema::new(fields)
 }
 
+/// How large to draw an SVG, on top of the raster options of `target`.
+fn svg_raster_schema(target: FormatId) -> OptionSchema {
+    let when = |value| VisibilityCondition::Equals {
+        key: "svg_size_by",
+        value,
+    };
+    let int = |key, label, description, min, max, unit, default, mode| OptionField {
+        key,
+        label,
+        description,
+        kind: OptionKind::IntRange {
+            min,
+            max,
+            step: 1,
+            unit,
+            default,
+        },
+        visible_when: when(mode),
+        required: true,
+    };
+    let mut fields = vec![
+        choice(
+            "svg_size_by",
+            "Draw At",
+            "How large the vector drawing is rendered.",
+            SVG_SIZE_MODES,
+        ),
+        int(
+            "svg_scale",
+            "Factor",
+            "Multiple of the drawing's own size.",
+            1,
+            4,
+            "×",
+            2,
+            "scale",
+        ),
+        OptionField {
+            key: "svg_box",
+            label: "Pixel Size",
+            description: "Canvas in pixels; the drawing is fitted and centred.",
+            kind: OptionKind::Dimensions {
+                min: 1,
+                max: 16_384,
+                default_width: 1024,
+                default_height: 1024,
+                default_lock_aspect: false,
+            },
+            visible_when: when("size"),
+            required: true,
+        },
+        int(
+            "svg_dpi",
+            "Render DPI",
+            "Pixels per inch, where one inch is 96 SVG units.",
+            36,
+            1200,
+            "",
+            192,
+            "dpi",
+        ),
+    ];
+    fields.extend(image_convert_schema(target, 85).fields);
+    OptionSchema::new(fields)
+}
+
+fn int_field(
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    (min, max, default): (i64, i64, i64),
+    visible_when: VisibilityCondition,
+) -> OptionField {
+    OptionField {
+        key,
+        label,
+        description,
+        kind: OptionKind::IntRange {
+            min,
+            max,
+            step: 1,
+            unit: "",
+            default,
+        },
+        visible_when,
+        required: true,
+    }
+}
+
+/// Optimize, trace, vector PDF and the optional PostScript / metafile
+/// engines (#630).
+fn vector_routes(routes: &mut Vec<ConversionRoute>) {
+    let mut push = |id, sources, operation, target, engine, op, schema: OptionSchema, summary| {
+        routes.push(ConversionRoute {
+            id,
+            sources,
+            operation,
+            target,
+            engine,
+            required_encoders: &[],
+            schema,
+            summary,
+            provider: RouteProvider::Vector { op, target },
+        });
+    };
+    push(
+        "vector.svg.pdf",
+        SVG_SOURCES,
+        OperationKind::Convert,
+        FormatId::Pdf,
+        EngineTier::BuiltIn,
+        VectorOp::SvgPdf,
+        OptionSchema::empty(),
+        "Vector PDF with crisp paths",
+    );
+    push(
+        "vector.svg.optimize",
+        SVG_SOURCES,
+        OperationKind::Optimize,
+        FormatId::Svg,
+        EngineTier::BuiltIn,
+        VectorOp::SvgOptimize,
+        OptionSchema::new(vec![
+            toggle(
+                "round",
+                "Round Coordinates",
+                "Drop extra decimal places.",
+                false,
+            ),
+            int_field(
+                "precision",
+                "Decimals",
+                "Decimal places kept.",
+                (0, 8, 3),
+                VisibilityCondition::Equals {
+                    key: "round",
+                    value: "true",
+                },
+            ),
+        ]),
+        "Remove comments, editor data and empty groups",
+    );
+    push(
+        "vector.trace",
+        RASTER_BUILTIN_SOURCES,
+        OperationKind::Convert,
+        FormatId::Svg,
+        EngineTier::BuiltIn,
+        VectorOp::Trace,
+        OptionSchema::new(vec![
+            choice(
+                "trace_mode",
+                "Colors",
+                "Color or black and white.",
+                TRACE_MODES,
+            ),
+            choice(
+                "trace_detail",
+                "Detail",
+                "Lower detail gives smoother, smaller drawings.",
+                TRACE_DETAILS,
+            ),
+        ]),
+        "Trace a logo or diagram into vector paths",
+    );
+
+    let dpi = |target| match target {
+        FormatId::Png => OptionSchema::new(vec![int_field(
+            "vector_dpi",
+            "DPI",
+            "Resolution of the raster output.",
+            (36, 600, 150),
+            VisibilityCondition::Always,
+        )]),
+        _ => OptionSchema::empty(),
+    };
+    let ghostscript = EngineTier::OptionalCli(ToolId::Ghostscript);
+    let inkscape = EngineTier::OptionalCli(ToolId::Inkscape);
+    for (id, target, engine) in [
+        ("vector.postscript.pdf", FormatId::Pdf, ghostscript),
+        ("vector.postscript.png", FormatId::Png, ghostscript),
+        ("vector.postscript.svg", FormatId::Svg, inkscape),
+    ] {
+        push(
+            id,
+            POSTSCRIPT_SOURCES,
+            OperationKind::Convert,
+            target,
+            engine,
+            VectorOp::PostScript,
+            dpi(target),
+            "Convert PostScript artwork with a local engine",
+        );
+    }
+    for (id, target) in [
+        ("vector.metafile.svg", FormatId::Svg),
+        ("vector.metafile.pdf", FormatId::Pdf),
+        ("vector.metafile.png", FormatId::Png),
+    ] {
+        push(
+            id,
+            METAFILE_SOURCES,
+            OperationKind::Convert,
+            target,
+            inkscape,
+            VectorOp::Metafile,
+            dpi(target),
+            "Convert a Windows metafile with Inkscape",
+        );
+    }
+}
+
 pub(super) fn all_routes() -> Vec<ConversionRoute> {
     let mut routes = Vec::new();
 
@@ -804,10 +1028,12 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
         });
     }
 
-    // --- Image: SVG raster at the drawing's own size (#628) ---
+    // --- Image: SVG raster at a chosen size (#628, #630) ---
     for (id, target) in [
         ("image.svg.png", FormatId::Png),
         ("image.svg.jpeg", FormatId::Jpeg),
+        ("image.svg.webp", FormatId::WebP),
+        ("image.svg.tiff", FormatId::Tiff),
     ] {
         routes.push(ConversionRoute {
             id,
@@ -816,7 +1042,7 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             target,
             engine: EngineTier::BuiltIn,
             required_encoders: &[],
-            schema: image_convert_schema(target, 85),
+            schema: svg_raster_schema(target),
             summary: "Rasterize the SVG locally",
             provider: RouteProvider::Image { target },
         });
@@ -909,31 +1135,7 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
         });
     }
 
-    // --- Vector: SVG optional CLI (Inkscape) ---
-    for (id, target, summary) in [
-        (
-            "vector.inkscape.png",
-            FormatId::Png,
-            "Rasterize SVG via Inkscape",
-        ),
-        (
-            "vector.inkscape.pdf",
-            FormatId::Pdf,
-            "Convert SVG to vector PDF via Inkscape",
-        ),
-    ] {
-        routes.push(ConversionRoute {
-            id,
-            sources: SVG_SOURCES,
-            operation: OperationKind::Convert,
-            target,
-            engine: EngineTier::OptionalCli(ToolId::Inkscape),
-            required_encoders: &[],
-            schema: OptionSchema::empty(),
-            summary,
-            provider: RouteProvider::PlannedOnly,
-        });
-    }
+    vector_routes(&mut routes);
 
     // --- Text / Config: Tier 1 Built-in via omni_core::export::Export ---
     let text_routes: &[(&str, &[FormatId], FormatId, Export, bool, &str)] = &[

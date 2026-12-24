@@ -1863,6 +1863,13 @@ impl ImageView {
         editor.update(cx, |state, cx| state.set_value(draft, window, cx));
     }
 
+    /// The SVG source as edited in the split, when it differs from disk.
+    pub(super) fn svg_draft(&self, cx: &App) -> Option<String> {
+        let editor = self.svg_editor.as_ref().filter(|_| self.svg_split)?;
+        let draft = editor.read(cx).value().to_string();
+        (Some(&draft) != self.svg_text.as_ref()).then_some(draft)
+    }
+
     fn has_unsaved_svg_draft(&self, cx: &App) -> bool {
         self.svg_editor.as_ref().is_some_and(|editor| {
             let draft = editor.read(cx).value().to_string();
@@ -4201,38 +4208,51 @@ impl Render for ImageView {
         // the same applicability truth as the palette: transform presets
         // only for sources they apply to, the SVG split only on SVG tabs,
         // plus the shared #326 tail.
-        let context_menu =
-            move |menu: PopupMenu, w: &mut Window, menu_cx: &mut Context<PopupMenu>| {
-                use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
-                let view = weak_menu.upgrade();
-                let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-                    // #459: the unified Print row rides the image tab's
-                    // context menu alongside the image verbs.
-                    if matches!(c, Command::Print) {
-                        return true;
+        let context_menu = move |menu: PopupMenu,
+                                 w: &mut Window,
+                                 menu_cx: &mut Context<PopupMenu>| {
+            use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+            let view = weak_menu.upgrade();
+            let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+                // #459: the unified Print row rides the image tab's
+                // context menu alongside the image verbs.
+                if matches!(c, Command::Print) {
+                    return true;
+                }
+                // #630: custom-size export and the named vector verbs.
+                if matches!(c, Command::Convert) {
+                    return is_svg_menu;
+                }
+                if matches!(
+                    c,
+                    Command::ExportSvgPdf | Command::OptimizeSvg | Command::TraceImage
+                ) {
+                    return omni_core::convert::SourceInfo::from_path_hint(&menu_path).is_some_and(
+                        |info| crate::convert_sheet::vector_command_offers(info.format, *c),
+                    );
+                }
+                let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
+                    return false;
+                };
+                if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
+                    return is_svg_menu;
+                }
+                if !view
+                    .as_ref()
+                    .is_some_and(|view| view.read(menu_cx).offers(*image_cmd, menu_cx))
+                {
+                    return false;
+                }
+                match image_cmd.preset() {
+                    Some(preset) => {
+                        omni_core::media_transforms::convert_preset_applies(&menu_path, preset)
                     }
-                    let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
-                        return false;
-                    };
-                    if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
-                        return is_svg_menu;
-                    }
-                    if !view
-                        .as_ref()
-                        .is_some_and(|view| view.read(menu_cx).offers(*image_cmd, menu_cx))
-                    {
-                        return false;
-                    }
-                    match image_cmd.preset() {
-                        Some(preset) => {
-                            omni_core::media_transforms::convert_preset_applies(&menu_path, preset)
-                        }
-                        None => true,
-                    }
-                })
-                .build();
-                crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
-            };
+                    None => true,
+                }
+            })
+            .build();
+            crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
+        };
 
         let content: gpui::AnyElement = if let Some(reason) = self.error.clone() {
             crate::viewer_shell::render_error_card(
