@@ -2,28 +2,40 @@
 
 # Omni Pane
 
-A macOS-first workspace written in Rust, built with [GPUI](https://github.com/zed-industries/zed). Start typing in a numbered scratch editor, then bring files, a shell, a web page, a PDF, a spreadsheet or an audio player alongside your work — in the same window, split any way you like.
+A macOS-first workspace written in Rust, built with [GPUI](https://github.com/zed-industries/zed). Start typing in a numbered scratch editor, then bring files, a shell, a web page, a PDF, a spreadsheet, an EPUB, a Word/ODT document, audio or video alongside your work — in the same window, split any way you like.
 
-Press <kbd>⌘K</kbd> to find any command.
+Press <kbd>⌘K</kbd> to find any command, or <kbd>⌘/</kbd> for the live Keyboard Shortcuts cheatsheet.
 
 > [!NOTE]
 > Development is in progress. The [product brief](docs/product.md) describes the intended experience, and the [roadmap](docs/roadmap.md) tracks acceptance checks — unchecked behavior there is unverified.
 
 ## Features
 
-- **Splits and tabs** — split any pane horizontally or vertically, drag dividers, and move tabs between panes. Each window owns its layout; multiple windows stay independent.
-- **File explorer and inspector** — browse multiple roots and favorites with native file icons. Single-click previews a file, double-click keeps it. The inspector follows the selection.
-- **Media viewers** — read-only viewers for images (zoom, pan, animated formats), PDFs (continuous scroll, text search), spreadsheets (sheet tabs, virtualized grid, selection copied as TSV) and audio (waveform seek bar, playback speed).
-- **Shared editing** — edits and undo history follow a document across splits. Clean files reload when they change on disk; conflicting changes are never silently overwritten.
-- **Terminal and browser** — a real PTY shell whose working directory follows your context, and an isolated web view that cannot reach app commands, the filesystem or the shell.
-- **Command palette** — fuzzy search commands from <kbd>⌘K</kbd>, with `@` for tabs, `/` for workspace files and `:` for line numbers. Shortcuts are editable in Settings.
-- **Local everything** — settings in TOML, sessions in SQLite, draft recovery included. No telemetry. Cloud sync, LSP, converters and plugins are deliberately deferred.
+- **Splits, tabs and Zen Mode** — split any pane horizontally or vertically, drag dividers, move tabs between panes, reopen closed tabs (including discarded drafts), and toggle Zen Mode to focus on the active pane. Tab strips support middle-click to close, double-click to promote previews, and Sublime-style hover close buttons. Each window owns its layout and compact single-line pane footers show context-aware details.
+- **File explorer and inspector** — browse multiple roots and favorites synchronized in real time across windows, with native macOS icons, git status dots, direct item-count badges, a unified in-place breadcrumb/path bar, multi-selection and marquee drag, inline rename (<kbd>↩</kbd> pre-selects the filename stem), undoable Trash, a shared Show Hidden Files toggle and a canonical native context menu (<kbd>Open With…</kbd>, <kbd>Show in Finder</kbd>, <kbd>Copy Path</kbd>, <kbd>Copy Name</kbd>, <kbd>Get Info</kbd>). The collapsible Inspector follows the selection with Preview, contextual Transforms and two-column Metadata sections.
+- **Shared editing and developer tools** — edits and undo history follow a document across splits; clean files reload on disk change and conflicts are never silently overwritten. Includes:
+  - **Markdown** — Preview, Edit and Split views synced to the same buffer, with YAML front matter hiding, task lists, pipe tables, Outline & tasks drawer and safe local image rendering.
+  - **JSON** — Format, Minify and Validate commands, plus a linked JSON Tree (and tabular Records view for uniform arrays) with RFC 6901 pointers.
+  - **Python** — heuristic auto-indent, local identifier completions and a **Run Python Script** command that launches a fresh terminal tab using the nearest `.venv`/`venv` (or `python3`).
+  - **Text transforms and search** — line sorting/deduplication/trimming, Base64, URL encoding/decoding, timestamp conversion, and background Find & Replace Across Roots (<kbd>⇧⌘F</kbd>).
+- **Media, document and data viewers** — local, read-only by default, with trackpad pinch-to-zoom and smart magnify on macOS:
+  - **Images & SVG** — zoom/pan viewer with animated GIF/WebP, EXIF orientation, in-process ImageIO decoding for HEIC/HEIF/AVIF, Camera RAW, JPEG XL, JPEG 2000, EXR/HDR and legacy/design formats (unsupported formats render an honest error card), safe static SVG rasterization with a live **Toggle SVG Source** split, and offline convert/resize/compress transforms.
+  - **PDF** — Continuous, Single Page, Two Pages and Contact Sheet layouts, dark appearance inversion, logical page labels, personal bookmarks, clickable hyperlinks with jump history, text search/selection, metrics inspector, and no-clobber exports (PDF copy with macOS Quartz Filters, PNG/JPEG, TXT, Markdown and local Vision OCR).
+  - **Word, ODT & EPUB** — reflowed DOCX and ODT Preview/Edit with save-honesty guards (plus DOCX review/export tools); dedicated EPUB reader with chapter picker, selectable text, focused reading mode, per-book font/appearance/position persistence, and PDF/Text/Markdown exports.
+  - **Spreadsheets & delimited data** — virtualized grid for XLSX/XLSM/XLS, CSV and TSV with sheet tabs, range selection and TSV copy.
+  - **Audio** — shared Play/Edit waveform and spectrogram canvas with A/B looping, markers, registered editing commands (Cut, Copy, Paste, Trim, Normalize, Fade, Undo/Redo), native WAV saves, and optional local FFmpeg/ffprobe support for compressed formats and exports.
+  - **Video** — native macOS AVKit playback for MP4, MOV and M4V (automatically pausing when hidden or deactivated), with bounded container metadata and honest unsupported-container cards for MKV and WebM.
+  - **Paged viewer** — 64 KiB text/hex viewing for large or binary files, archive browsing/extraction (ZIP, TAR, gzip, 7z, RAR), read-only SQLite table browsing and export, property lists (`.plist`/`.pset`), OFD packages and subtitles (`.srt`/`.vtt`).
+- **Terminal and browser** — a real PTY shell whose working directory follows your context, and an isolated web view that cannot reach app commands, the filesystem or the shell (with a one-shot Google search fallback on failed address-bar loads).
+- **Command palette and menus** — fuzzy search commands from <kbd>⌘K</kbd> with recency ranking, `@` for tabs, `/` for workspace files and `:` for line numbers. Shortcuts, palette actions, viewer context menus and the native macOS menu bar stay driven by the same command registry, with editable shortcuts in Settings.
+- **Local everything** — settings in TOML, sessions in SQLite, draft recovery, per-book EPUB preferences/position sidecars and local crash logs in JSONL. No telemetry. Cloud sync, LSP and third-party plugin/converter frameworks remain out of scope.
 
 ## Keyboard shortcuts
 
 | Shortcut | Action |
 | --- | --- |
 | <kbd>⌘K</kbd> | Search commands, or prefix a query with `@` for tabs, `/` for workspace files or `:` for a line number |
+| <kbd>⌘/</kbd> | Open the searchable Keyboard Shortcuts cheatsheet |
 | <kbd>⌘P</kbd> | Find a workspace file (recent opens listed first) |
 | <kbd>⇧⌘F</kbd> | Find & replace across all explorer roots |
 | <kbd>⇧⌥⌘→</kbd> / <kbd>⇧⌥⌘↓</kbd> / <kbd>⇧⌥⌘←</kbd> / <kbd>⇧⌥⌘↑</kbd> | Split right / down / left / up |
@@ -33,11 +45,18 @@ Press <kbd>⌘K</kbd> to find any command.
 | <kbd>⇧⌘T</kbd> | Reopen the most recently closed tab |
 | <kbd>⌥⌘Z</kbd> | Toggle Zen focus mode |
 | <kbd>⌘B</kbd> / <kbd>⌥⌘B</kbd> | Toggle explorer / inspector |
+| <kbd>⌘.</kbd> | Toggle hidden files across all explorer surfaces |
+| <kbd>⌘L</kbd> | Focus and edit the explorer or directory-tab path bar |
+| <kbd>⌥⌘R</kbd> | Show the active item in Finder |
+| <kbd>⌥⌘C</kbd> / <kbd>⇧⌥⌘C</kbd> | Copy path / Copy POSIX-quoted path |
 | <kbd>⌘J</kbd> / <kbd>⇧⌘B</kbd> | Open a terminal / browser |
 | <kbd>⌘T</kbd> / <kbd>⌘W</kbd> | Create / close a tab |
 | <kbd>⌘N</kbd> | Open a window |
 | <kbd>⌘O</kbd> / <kbd>⌘S</kbd> / <kbd>⇧⌘S</kbd> | Open / save / save as |
 | <kbd>⌘,</kbd> | Change editor settings |
+
+> [!TIP]
+> Viewer-specific bindings (such as PDF reading layouts <kbd>⌥⌘1</kbd>–<kbd>4</kbd>, PDF dark appearance <kbd>⌥⌘D</kbd>, audio transport/editing keys, and image/PDF zoom) are listed in <kbd>⌘/</kbd> and in the topic docs below.
 
 ## Getting started
 
@@ -65,9 +84,19 @@ Both profiles replace the same locally ad hoc signed bundle, which declares alte
 > [!TIP]
 > See [architecture](docs/architecture.md) for ownership boundaries between the two crates.
 
+## Documentation
+
+- [Product brief](docs/product.md) — intended UX and behavior
+- [Architecture](docs/architecture.md) — module boundaries, invariants and design seams
+- [Roadmap](docs/roadmap.md) — acceptance checks and known limits
+- [Audio](docs/audio.md) — listening, editing, export and FFmpeg support
+- [PDF](docs/pdf.md) — reading layouts, bookmarks, metrics, OCR and Quartz Filters
+- [Word & ODT](docs/word.md) — DOCX and OpenDocument reading, editing and exports
+- [Paged viewer](docs/paged-viewer.md) — bytes/hex, archives, SQLite, EPUB, video, bundles and subtitles
+
 ## Project structure
 
 The workspace stays small — two crates:
 
-- [`crates/omni-core`](crates/omni-core) — pure Rust models and transitions for layout, tabs, document identity, viewer state and sessions. No native handles or UI types.
-- [`crates/omni-pane`](crates/omni-pane) — the GPUI application: rendering, input, native dialogs, file access, viewers, terminal and persistence.
+- [`crates/omni-core`](crates/omni-core) — pure Rust models and transitions for layout, tabs, document identity, viewer state, editors, exporters and sessions. No native handles or UI types.
+- [`crates/omni-pane`](crates/omni-pane) — the GPUI application: rendering, input, native dialogs and menus, file access, viewers, terminal, browser and persistence.
