@@ -858,7 +858,9 @@ mod tests {
                 assert_eq!(badge, "PDF");
                 assert_eq!(subtitle, "12 · Annual Report");
             }
-            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+            InspectorPreview::Image { .. }
+            | InspectorPreview::RenderImage { .. }
+            | InspectorPreview::TextExcerpt { .. } => {
                 panic!("expected card preview")
             }
         }
@@ -878,7 +880,9 @@ mod tests {
                 assert_eq!(badge, "ODT");
                 assert_eq!(subtitle, "");
             }
-            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+            InspectorPreview::Image { .. }
+            | InspectorPreview::RenderImage { .. }
+            | InspectorPreview::TextExcerpt { .. } => {
                 panic!("expected card preview")
             }
         }
@@ -899,7 +903,9 @@ mod tests {
                 assert_eq!(badge, "Directory");
                 assert_eq!(subtitle, "project");
             }
-            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+            InspectorPreview::Image { .. }
+            | InspectorPreview::RenderImage { .. }
+            | InspectorPreview::TextExcerpt { .. } => {
                 panic!("expected card preview")
             }
         }
@@ -915,7 +921,9 @@ mod tests {
                 assert_eq!(badge, "Video");
                 assert!(subtitle.contains("MP4 · 1920×1080"));
             }
-            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+            InspectorPreview::Image { .. }
+            | InspectorPreview::RenderImage { .. }
+            | InspectorPreview::TextExcerpt { .. } => {
                 panic!("expected card preview")
             }
         }
@@ -926,7 +934,9 @@ mod tests {
         };
         match InspectorPreview::from_summary(None, &epub) {
             InspectorPreview::Card { badge, .. } => assert_eq!(badge, "EPUB"),
-            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+            InspectorPreview::Image { .. }
+            | InspectorPreview::RenderImage { .. }
+            | InspectorPreview::TextExcerpt { .. } => {
                 panic!("expected card preview")
             }
         }
@@ -950,7 +960,9 @@ mod tests {
             InspectorPreview::Image { subtitle, .. } => {
                 assert_eq!(subtitle, "320 × 240 px · 12 frames");
             }
-            InspectorPreview::Card { .. } | InspectorPreview::RenderImage { .. } => {
+            InspectorPreview::Card { .. }
+            | InspectorPreview::RenderImage { .. }
+            | InspectorPreview::TextExcerpt { .. } => {
                 panic!("expected image preview for GIF")
             }
         }
@@ -971,7 +983,9 @@ mod tests {
                 assert_eq!(badge, "HEIC");
                 assert_eq!(subtitle, "4032 × 3024 px");
             }
-            InspectorPreview::Image { .. } | InspectorPreview::RenderImage { .. } => {
+            InspectorPreview::Image { .. }
+            | InspectorPreview::RenderImage { .. }
+            | InspectorPreview::TextExcerpt { .. } => {
                 panic!("expected card preview for HEIC")
             }
         }
