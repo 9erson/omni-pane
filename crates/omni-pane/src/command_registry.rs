@@ -295,6 +295,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec("Undo", Command::Undo, CommandScope::Editor),
     spec("Redo", Command::Redo, CommandScope::Editor),
+    spec(
+        "Toggle Word Wrap",
+        Command::ToggleWordWrap,
+        CommandScope::Editor,
+    ),
     spec("Base64 Encode", Command::Base64Encode, CommandScope::Editor),
     spec("Base64 Decode", Command::Base64Decode, CommandScope::Editor),
     spec("URL Encode", Command::UrlEncode, CommandScope::Editor),
@@ -3169,6 +3174,16 @@ mod palette_parity_tests {
                     .any(|(k, c, _)| *k == key && *c == command)
             );
         }
+    }
+
+    /// #501: an unbound editor row.
+    #[test]
+    fn toggle_word_wrap_is_an_unbound_editor_row() {
+        let command = Command::ToggleWordWrap;
+        assert_eq!(palette_label(&command), Some("Toggle Word Wrap"));
+        assert!(!applies(&command, true.into()));
+        assert!(requires_loaded_view(&command));
+        assert!(GLOBAL_SHORTCUTS.iter().all(|(_, c, _)| *c != command));
     }
 
     /// #495: the selection verbs gate on an Explorer selection.

@@ -537,3 +537,34 @@ fn palette_undo_and_redo_reach_the_editor(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(glyphs, [Some("⌘Z".to_owned()), Some("⇧⌘Z".to_owned())]);
 }
+
+#[gpui::test]
+fn palette_toggle_word_wrap_writes_the_preference_first(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let settings_path = f.root.join("settings.toml");
+    crate::set_test_settings_file(settings_path.clone());
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, cx| {
+                ws.open_path(f.a.clone(), false, window, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(has_row(&palette_labels(&f, cx), "Toggle Word Wrap"));
+    let wrap = |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Preferences>().0.wrap);
+    let window_wrap = |cx: &mut TestAppContext| cx.update(|cx| f.workspace.read(cx).settings.wrap);
+    let before = wrap(cx);
+
+    run_from_palette(&f, Command::ToggleWordWrap, cx);
+    assert_eq!(wrap(cx), !before);
+    assert_eq!(window_wrap(cx), !before, "the observer syncs the window");
+    let saved = std::fs::read_to_string(&settings_path).expect("settings written");
+    assert!(saved.contains(&format!("wrap = {}", !before)));
+
+    // A failed write leaves the preference unchanged.
+    crate::set_test_settings_file(f.a.join("settings.toml"));
+    run_from_palette(&f, Command::ToggleWordWrap, cx);
+    assert_eq!(wrap(cx), !before);
+    crate::clear_test_settings_file();
+}

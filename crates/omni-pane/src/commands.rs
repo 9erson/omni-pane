@@ -89,6 +89,9 @@ pub(super) enum Command {
     /// and every directory tab across all open windows via the shared
     /// preferences observer. Bound globally to ⌘., always applicable.
     ToggleHiddenFiles,
+    /// Flips the saved editor `wrap` preference (#501), the same one the
+    /// Settings row writes. No default binding.
+    ToggleWordWrap,
     Explorer,
     /// Reveal (if hidden) and focus the Explorer sidebar without collapsing.
     /// Always applicable; no default keybinding.
@@ -1292,6 +1295,13 @@ impl Workspace {
                 // surface in every open window.
                 let mut settings = cx.global::<Preferences>().0.clone();
                 settings.show_hidden_files = !settings.show_hidden_files;
+                self.update_preferences(settings, cx);
+            }
+            Command::ToggleWordWrap => {
+                // Write-before-publish, as for Toggle Hidden Files: the
+                // preferences observers re-wrap editors in every window.
+                let mut settings = cx.global::<Preferences>().0.clone();
+                settings.wrap = !settings.wrap;
                 self.update_preferences(settings, cx);
             }
             Command::Explorer => {
