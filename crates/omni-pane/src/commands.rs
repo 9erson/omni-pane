@@ -20,7 +20,9 @@ use omni_core::{Direction, Id, Resource, Settings};
 use serde::Deserialize;
 
 use crate::command_registry::{
-    CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, command_applies, label_context, palette_iter, palette_label,
+    CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_EDITOR_FIND_INPUT, KEY_CTX_EDITOR_INPUT,
+    KEY_CTX_EDITOR_REPLACE_INPUT, UNBOUND_SHORTCUTS, command_applies, editor_keys, label_context,
+    palette_iter, palette_label, rebindable_shortcuts,
 };
 use crate::viewer_commands::{AudioCommand, EpubCommand, ViewerCommand};
 
@@ -154,6 +156,17 @@ pub(super) enum Command {
     /// Read-only Keyboard Shortcuts cheatsheet overlay (⌘/).
     Shortcuts,
     FindAcrossRoots,
+    /// #510: clone the active tab, or a tab menu's own target, beside it.
+    DuplicateTab,
+    DuplicateTabAt(Id),
+    /// #508: a File > Open Recent row; the path rides `RunExplicit`.
+    OpenRecent,
+    /// #505: editor font size zoom through the one persisted setting.
+    IncreaseEditorFontSize,
+    DecreaseEditorFontSize,
+    ResetEditorFontSize,
+    /// #502: the editor find bar's verbs.
+    EditorFind(crate::editor_find::FindVerb),
     OpenFile,
     OpenFolder,
     Save,
@@ -369,14 +382,34 @@ pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
 }
 
-pub(super) fn install(cx: &mut App) {
-    let shortcuts = &cx.global::<Preferences>().0.shortcuts;
+/// The override-sensitive bindings of the last install: `(key, context,
+/// command)`, with the overrides they were derived from.
+struct InstalledShortcuts {
+    bindings: Vec<InstalledBinding>,
+    overrides: std::collections::BTreeMap<String, String>,
+    /// What the keymap held before the first install: the component
+    /// defaults. Those on a masked key are bound again after its mask.
+    components: std::rc::Rc<Vec<KeyBinding>>,
+}
+impl gpui::Global for InstalledShortcuts {}
+
+type InstalledBinding = (String, Option<&'static str>, Command);
+
+/// Install every binding, defaults first and user overrides last so they
+/// win. The keymap only grows, so this is repeatable: a binding the previous
+/// install had and this one lacks is masked with a null action, then the
+/// component defaults on that key are bound again, which is what makes
+/// removing an override revert at once.
+fn bind_shortcuts(cx: &mut App) {
+    let shortcuts = cx.global::<Preferences>().0.shortcuts.clone();
+    let mut installed: Vec<InstalledBinding> = Vec::new();
     let mut new_defaults = Vec::new();
     let mut bindings = Vec::new();
     for &(default, command, low_precedence) in GLOBAL_SHORTCUTS {
         let name = format!("{command:?}");
         let custom = shortcuts.get(&name).filter(|key| valid_shortcut(key));
         let key = custom.map_or(default, String::as_str);
+        installed.push((key.to_owned(), None, command));
         let binding = KeyBinding::new(key, Run { command }, None);
         // GPUI prefers later bindings. Low-precedence defaults must not shadow existing overrides.
         if custom.is_none() && low_precedence {
@@ -389,18 +422,165 @@ pub(super) fn install(cx: &mut App) {
         .iter()
         .map(|&(key, command, ctx)| KeyBinding::new(key, Run { command }, Some(ctx)));
     let find_roots_bindings = crate::find_roots::FindRootsPanel::key_bindings();
+    // #502: the app find bar owns ⌘F in text editors. The null action
+    // disables the component's own search binding for editor inputs only.
+    // Default editor keys install before the global table, so a user's
+    // global override on one of them still wins; editor overrides go last.
+    let mut editor_defaults = vec![KeyBinding::new(
+        "cmd-f",
+        gpui::NoAction,
+        Some(KEY_CTX_EDITOR_INPUT),
+    )];
+    let mut editor_overrides = Vec::new();
+    for (key, command) in editor_keys(&shortcuts) {
+        if key.is_empty() {
+            continue;
+        }
+        let custom = shortcuts
+            .get(&format!("{command:?}"))
+            .is_some_and(|key| valid_shortcut(key));
+        let rows = if custom {
+            &mut editor_overrides
+        } else {
+            &mut editor_defaults
+        };
+        for ctx in [
+            KEY_CTX_EDITOR_INPUT,
+            KEY_CTX_EDITOR_FIND_INPUT,
+            KEY_CTX_EDITOR_REPLACE_INPUT,
+        ] {
+            installed.push((key.clone(), Some(ctx), command));
+            rows.push(KeyBinding::new(&key, Run { command }, Some(ctx)));
+        }
+    }
+    for &command in UNBOUND_SHORTCUTS {
+        let custom = shortcuts.get(&format!("{command:?}"));
+        if let Some(key) = custom.filter(|key| valid_shortcut(key)) {
+            installed.push((key.clone(), None, command));
+            bindings.push(KeyBinding::new(key, Run { command }, None));
+        }
+    }
+    // A key another command now holds needs no mask: the newer binding wins.
+    let masks: Vec<KeyBinding> = cx
+        .try_global::<InstalledShortcuts>()
+        .into_iter()
+        .flat_map(|previous| &previous.bindings)
+        .filter(|(key, ctx, _)| !installed.iter().any(|(k, c, _)| k == key && c == ctx))
+        .map(|(key, ctx, _)| KeyBinding::new(key, gpui::NoAction, *ctx))
+        .collect();
+    let components = match cx.try_global::<InstalledShortcuts>() {
+        Some(previous) => previous.components.clone(),
+        None => std::rc::Rc::new(cx.key_bindings().borrow().bindings().cloned().collect()),
+    };
+    let restored: Vec<KeyBinding> = components
+        .iter()
+        .filter(|binding| {
+            masks
+                .iter()
+                .any(|mask| mask.keystrokes() == binding.keystrokes())
+        })
+        .cloned()
+        .collect();
     cx.bind_keys(
-        new_defaults
+        masks
             .into_iter()
+            .chain(restored)
+            .chain(editor_defaults)
+            .chain(new_defaults)
             .chain(bindings)
             .chain(context_bindings)
-            .chain(find_roots_bindings),
+            .chain(find_roots_bindings)
+            .chain(editor_overrides),
     );
+    cx.set_global(InstalledShortcuts {
+        bindings: installed,
+        overrides: shortcuts,
+        components,
+    });
     // Install the native macOS menu bar immediately after the key bindings
     // register: GPUI resolves each item's right-aligned key equivalent from
-    // the keymap at this moment, so a re-install (Settings refresh) re-syncs
-    // the displayed shortcuts with the live overrides.
+    // the keymap at this moment, so a re-install re-syncs the displayed
+    // shortcuts with the live overrides.
     refresh_native_menus(cx);
+}
+
+/// The single publication path for settings, saved here or edited on disk.
+fn publish_preferences(settings: Settings, cx: &mut App) {
+    // The log level applies live through the global logger; the file and
+    // stderr sinks only re-open at next launch.
+    omni_core::observability::set_level(settings.log_level);
+    cx.set_global(Preferences(settings));
+}
+
+/// Debounced view of the settings file (#509).
+#[derive(Default)]
+pub(crate) struct SettingsWatch {
+    seen: String,
+    pending: Option<String>,
+}
+
+impl SettingsWatch {
+    pub(crate) fn new(content: String) -> Self {
+        Self {
+            seen: content,
+            pending: None,
+        }
+    }
+
+    /// Settings to publish once changed content has held for two polls.
+    /// Invalid files are skipped, and the app's own writes parse to what is
+    /// already published, so neither can loop.
+    pub(crate) fn poll(&mut self, content: String, current: &Settings) -> Option<Settings> {
+        if content == self.seen {
+            self.pending = None;
+            return None;
+        }
+        if self.pending.as_ref() != Some(&content) {
+            self.pending = Some(content);
+            return None;
+        }
+        self.seen = self.pending.take()?;
+        parse_settings(&self.seen)
+            .ok()
+            .filter(|settings| settings != current)
+    }
+}
+
+/// Apply a polled settings file when it changed. Returns false on no change.
+pub(crate) fn reload_settings(watch: &mut SettingsWatch, cx: &mut App) -> bool {
+    let Ok(content) = std::fs::read_to_string(settings_file()) else {
+        return false;
+    };
+    let Some(settings) = watch.poll(content, &cx.global::<Preferences>().0) else {
+        return false;
+    };
+    publish_preferences(settings, cx);
+    true
+}
+
+/// Poll the settings file for external edits.
+pub(super) fn watch_settings(cx: &mut App) {
+    let mut watch =
+        SettingsWatch::new(std::fs::read_to_string(settings_file()).unwrap_or_default());
+    cx.spawn(async move |cx| {
+        loop {
+            gpui::Timer::after(std::time::Duration::from_millis(500)).await;
+            if cx.update(|cx| reload_settings(&mut watch, cx)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+pub(super) fn install(cx: &mut App) {
+    bind_shortcuts(cx);
+    cx.observe_global::<Preferences>(|cx| {
+        if cx.global::<InstalledShortcuts>().overrides != cx.global::<Preferences>().0.shortcuts {
+            bind_shortcuts(cx);
+        }
+    })
+    .detach();
     // A hidden Explorer can leave focus on a node absent from the current frame.
     // GPUI then dispatches from the root and reaches only the global Run listener.
     cx.on_action(|action: &Run, cx| {
@@ -495,6 +675,21 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
                 items: render_menu_entries(items),
             }),
             MenuEntry::OpenWithMenu => open_with_menu_item(),
+            MenuEntry::OpenRecentMenu => MenuItem::submenu(Menu {
+                name: "Open Recent".into(),
+                items: crate::menu_refresh::recent_rows()
+                    .into_iter()
+                    .map(|(label, path)| {
+                        MenuItem::action(
+                            gpui::SharedString::from(label),
+                            RunExplicit {
+                                command: Command::OpenRecent,
+                                targets: vec![path],
+                            },
+                        )
+                    })
+                    .collect(),
+            }),
         })
         .collect()
 }
@@ -1493,6 +1688,34 @@ impl Workspace {
             Command::ToggleMarkdownOutline => self.toggle_markdown_outline(cx),
             Command::ToggleMarkdownFollow => self.toggle_markdown_follow(cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
+            Command::EditorFind(verb) => self.find_verb(verb, w, cx),
+            Command::DuplicateTab => self.duplicate_tab(self.state.current(), w, cx),
+            Command::DuplicateTabAt(id) => self.duplicate_tab(id, w, cx),
+            Command::OpenRecent => {
+                let Some(path) = explicit.and_then(|paths| paths.into_iter().next()) else {
+                    return;
+                };
+                if !path.is_file() {
+                    self.report_toast(format!("{} no longer exists", path.display()), cx);
+                    return;
+                }
+                self.state.record_recent(&path);
+                self.open_path(path, false, w, cx);
+            }
+            Command::IncreaseEditorFontSize
+            | Command::DecreaseEditorFontSize
+            | Command::ResetEditorFontSize => {
+                let mut settings = cx.global::<Preferences>().0.clone();
+                let size = match cmd {
+                    Command::IncreaseEditorFontSize => settings.zoomed_font_size(1),
+                    Command::DecreaseEditorFontSize => settings.zoomed_font_size(-1),
+                    _ => Settings::default().font_size,
+                };
+                if size != settings.font_size {
+                    settings.font_size = size;
+                    self.update_preferences(settings, cx);
+                }
+            }
             Command::Palette | Command::FindFile | Command::Settings | Command::Shortcuts => {
                 // Preserve which Explorer surface (sidebar or directory tab)
                 // holds focus when the palette opens: palette execution moves
@@ -1579,9 +1802,9 @@ impl Workspace {
                     let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search settings"));
                     cx.subscribe_in(&search, w, |_, _, _: &InputEvent, _, cx| cx.notify())
                         .detach();
-                    let bindings = GLOBAL_SHORTCUTS
-                        .iter()
-                        .map(|&(default, command, _)| {
+                    let bindings = rebindable_shortcuts()
+                        .into_iter()
+                        .map(|(default, command)| {
                             let value = self
                                 .settings
                                 .shortcuts
@@ -1754,6 +1977,40 @@ impl Workspace {
                 // tab's source path; every other viewer verb dispatches to
                 // its owning view. The command↔preset bijection lives in
                 // `ImageViewCommand::preset`.
+                if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command {
+                    use crate::viewer_commands::ImageViewCommand;
+                    use omni_core::image_view::FolderStep;
+                    match image_cmd {
+                        ImageViewCommand::NextImage => {
+                            return self.step_image(FolderStep::Next, w, cx);
+                        }
+                        ImageViewCommand::PreviousImage => {
+                            return self.step_image(FolderStep::Previous, w, cx);
+                        }
+                        ImageViewCommand::CopyImage => return self.copy_image(w, cx),
+                        ImageViewCommand::Export => return self.export_image(w, cx),
+                        ImageViewCommand::ApplyCrop {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } => {
+                            let rect = omni_core::media_transforms::CropRect {
+                                x,
+                                y,
+                                width,
+                                height,
+                            };
+                            return self.crop_image(rect, w, cx);
+                        }
+                        ImageViewCommand::ResizeTo {
+                            width,
+                            height,
+                            quality,
+                        } => return self.resize_image(width, height, quality, w, cx),
+                        _ => {}
+                    }
+                }
                 if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command
                     && let Some(preset) = image_cmd.preset()
                 {
@@ -1776,9 +2033,124 @@ impl Workspace {
                 if let Some(view) = self.views.get(&current) {
                     view.dispatch_viewer_command(viewer_command, w, cx);
                 }
+                if viewer_command
+                    == ViewerCommand::Image(
+                        crate::viewer_commands::ImageViewCommand::CycleSlideshowInterval,
+                    )
+                    && let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&current)
+                {
+                    let seconds = view.read(cx).slideshow_seconds();
+                    self.report_toast(format!("Slideshow interval: {seconds} s"), cx);
+                }
             }
         }
     }
+    /// Step the active image tab through its folder.
+    fn step_image(
+        &mut self,
+        step: omni_core::image_view::FolderStep,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.state.current();
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
+            return;
+        };
+        let view = view.clone();
+        let stepped = view.update(cx, |view, cx| {
+            // Taking over by hand ends a slideshow.
+            view.stop_slideshow(cx);
+            view.step_folder(step, w, cx)
+        });
+        if let Err(reason) = stepped {
+            self.report_toast(reason, cx);
+        }
+    }
+
+    /// Put the active image tab's pixels on the clipboard as PNG. A tab
+    /// that is still loading (or failed to) is a silent no-op.
+    fn copy_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&self.state.current())
+        else {
+            return;
+        };
+        let Some(job) = view.read(cx).pixel_job() else {
+            return;
+        };
+        let (width, height) = job.dimensions;
+        if omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height)) {
+            self.report_toast("Image exceeds the 50-megapixel limit; not copied", cx);
+            return;
+        }
+        let work = cx
+            .background_executor()
+            .spawn(async move { (job.decode)().and_then(omni_core::media_transforms::encode_png) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(png) => cx.write_to_clipboard(gpui::ClipboardItem::new_image(
+                    &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
+                )),
+                Err(error) => this.report_toast(format!("Copy failed: {error}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Save the shown image where the save panel says. The panel only picks
+    /// a name: an occupied destination is refused, and the source is read
+    /// only.
+    fn export_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let id = self.state.current();
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
+            return;
+        };
+        let Some(job) = view.read(cx).pixel_job() else {
+            return;
+        };
+        let (width, height) = job.dimensions;
+        if omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height)) {
+            self.report_toast("Image exceeds the 50-megapixel limit; not exported", cx);
+            return;
+        }
+        let Some(source) = self.path(id).cloned() else {
+            return;
+        };
+        let directory = source
+            .parent()
+            .unwrap_or(std::path::Path::new("/"))
+            .to_path_buf();
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        let suggested = format!("{stem}-export.png");
+        let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn_in(w, async move |this, cx| {
+            let Ok(Ok(Some(destination))) = answer.await else {
+                return;
+            };
+            let work = cx.background_executor().spawn(async move {
+                (job.decode)()
+                    .and_then(|rgba| omni_core::media_transforms::export_rgba(rgba, &destination))
+            });
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(message) => this.report_toast(message, cx),
+                Err(error) => this.report_toast(format!("Export failed: {error}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the active image tab offers `command` right now.
+    fn image_offers(&self, command: &Command, cx: &App) -> bool {
+        let Command::Viewer(ViewerCommand::Image(command)) = command else {
+            return true;
+        };
+        match self.views.get(&self.state.current()) {
+            Some(crate::tab_view::TabView::Image(view)) => view.read(cx).offers(*command, cx),
+            _ => true,
+        }
+    }
+
     /// Run an image transform preset end to end: gate on the source format,
     /// refuse over-cap sources with a clear pill, then decode/encode on the
     /// background executor and report the sibling output path. The source
@@ -1810,12 +2182,68 @@ impl Workspace {
         let Some(output) = omni_core::media_transforms::output_path(&path, preset) else {
             return;
         };
-        let op_label = preset.slug();
         let source = path.clone();
-        let output_path = output.clone();
-        let work = cx.background_executor().spawn(async move {
+        let written = output.clone();
+        self.spawn_transform(preset.slug(), written, w, cx, move || {
             omni_core::media_transforms::apply_preset(&source, &output, preset)
         });
+    }
+
+    /// Write the active image at a custom size beside it.
+    fn resize_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        quality: u8,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.path(self.state.current()).cloned() else {
+            return;
+        };
+        match omni_core::media_transforms::plan_resize(&path, width, height, quality) {
+            Ok(plan) => {
+                let op = format!("resize:{width}x{height}");
+                self.spawn_transform(op, plan.output.clone(), w, cx, move || {
+                    omni_core::media_transforms::apply_resize(&path, &plan)
+                });
+            }
+            Err(reason) => self.report_toast(reason, cx),
+        }
+    }
+
+    /// Write `rect` of the active image to a `-cropped` sibling.
+    fn crop_image(
+        &mut self,
+        rect: omni_core::media_transforms::CropRect,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.path(self.state.current()).cloned() else {
+            return;
+        };
+        match omni_core::media_transforms::plan_crop(&path) {
+            Ok(output) => {
+                let op = format!("crop:{}x{}", rect.width, rect.height);
+                self.spawn_transform(op, output.clone(), w, cx, move || {
+                    omni_core::media_transforms::crop_image(&path, &output, rect)
+                        .map(|()| format!("Wrote {}", output.display()))
+                });
+            }
+            Err(reason) => self.report_toast(reason, cx),
+        }
+    }
+
+    /// Run a sibling-writing job off the main thread and report it in a pill.
+    fn spawn_transform(
+        &mut self,
+        op_label: String,
+        output_path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        job: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        let work = cx.background_executor().spawn(async move { job() });
         cx.spawn_in(w, async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
@@ -1855,10 +2283,7 @@ impl Workspace {
             );
             return;
         }
-        // The log level applies live through the global logger; the file and
-        // stderr sinks only re-open at next launch.
-        omni_core::observability::set_level(settings.log_level);
-        cx.set_global(Preferences(settings));
+        publish_preferences(settings, cx);
         cx.notify();
     }
     pub(super) fn run_palette_command(
@@ -2028,6 +2453,7 @@ impl Workspace {
                     self.views.get(&self.state.current()),
                     Some(crate::tab_view::TabView::Doc(view)) if !view.read(cx).row_is_live(command)
                 )
+                && self.image_offers(command, cx)
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
                 && (!matches!(

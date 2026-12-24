@@ -12,11 +12,18 @@ mod docx;
 mod docx_edit;
 mod docx_patch;
 mod drag;
+#[cfg(test)]
+mod duplicate_tab_test;
 mod editor;
 #[cfg(test)]
 mod editor_apply_test;
+mod editor_find;
+#[cfg(test)]
+mod editor_find_test;
 #[cfg(test)]
 mod editor_token_test;
+#[cfg(test)]
+mod editor_view_test;
 #[cfg(test)]
 mod editor_watch_test;
 mod epub;
@@ -78,6 +85,8 @@ mod hidden_files_test;
 mod icons;
 #[cfg(test)]
 mod image_representations_test;
+#[cfg(test)]
+mod image_view_test;
 mod inspector;
 #[cfg(test)]
 mod inspector_dispatch_test;
@@ -98,6 +107,8 @@ mod pane_menu;
 mod pane_popover;
 mod pdf;
 mod reading;
+#[cfg(test)]
+mod reveal_activation_test;
 mod save_flow;
 mod settings_panel;
 #[cfg(test)]
@@ -236,6 +247,10 @@ struct Workspace {
     settings: Settings,
     pending: Option<Task<()>>,
     previews: HashMap<Id, live_preview::Preview>,
+    /// Open editor find bars by tab. Runtime-only.
+    find_bars: HashMap<Id, editor_find::FindBar>,
+    /// Skippable auto-inserted closers by editor tab (#507).
+    auto_pairs: HashMap<Id, omni_core::auto_pair::AutoPairs>,
     visible: Vec<Id>,
     drag_target: Option<(Id, Option<(bool, bool)>)>,
     drag_ui: std::cell::RefCell<drag::DragUiState>,
@@ -507,6 +522,7 @@ fn main() {
         })
         .detach();
         commands::install(cx);
+        commands::watch_settings(cx);
         let paths = std::env::args_os()
             .skip(1)
             .filter(|s| !s.to_string_lossy().starts_with("-psn_"))

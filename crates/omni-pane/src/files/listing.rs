@@ -1,6 +1,7 @@
 use super::{HashSet, Path, PathBuf, name};
 use objc2::rc::Retained;
 use objc2_foundation::NSString;
+use omni_core::directory_columns::{ColumnSort, SortFields, compare_rows};
 use omni_core::favorites::{RowSection, canonicalize};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -74,7 +75,6 @@ impl DirCanon {
 /// refreshes), then an exact case-sensitive filename tie-breaker. Stored
 /// paths keep the exact on-disk child entry casing — only the sort key is
 /// folded, never the row.
-#[cfg(test)]
 pub(super) fn compare_entries(
     a: &str,
     a_folder: bool,
@@ -87,6 +87,36 @@ pub(super) fn compare_entries(
         &EntrySortKey::new(b, b_folder),
         b,
     )
+}
+
+/// #503: order a directory tab's rows under its column sort. The rows of a
+/// directory tab are one flat sibling list, so a plain sort is enough.
+pub(super) fn sort_rows(rows: &mut [Row], sort: ColumnSort) {
+    let fields = |row: &Row| SortFields {
+        folder: row.folder,
+        size: row.bytes,
+        modified: row.modified,
+        kind: "",
+    };
+    rows.sort_by(|a, b| {
+        compare_rows(
+            sort,
+            SortFields {
+                kind: &a.kind,
+                ..fields(a)
+            },
+            SortFields {
+                kind: &b.kind,
+                ..fields(b)
+            },
+            |x, y| {
+                NSString::from_str(x)
+                    .localizedStandardCompare(&NSString::from_str(y))
+                    .into()
+            },
+            || compare_entries(&name(&a.path), a.folder, &name(&b.path), b.folder),
+        )
+    });
 }
 
 /// Sort key precomputed once per entry instead of per comparison: lowering
@@ -177,15 +207,19 @@ fn row_from_entry(
         missing: false,
         kind,
         size: String::new(),
+        bytes: None,
+        modified: None,
         date: String::new(),
         placeholder: false,
         item_count: None,
     };
     if details && let Ok(m) = entry.metadata() {
         if !folder {
-            row.size = size(m.len())
+            row.size = size(m.len());
+            row.bytes = Some(m.len());
         }
         let time = m.mtime();
+        row.modified = Some(time);
         // localtime_r initializes the caller-owned tm on success.
         let mut tm = std::mem::MaybeUninit::uninit();
         if !unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
@@ -261,6 +295,20 @@ fn read_entries(path: &Path, hidden: bool, details: bool) -> Result<Vec<(String,
         .into_iter()
         .map(|(_, label, row)| (label, row))
         .collect())
+}
+
+/// The files of `dir` in listing order, honoring the hidden-files preference.
+/// `keep` stays listed even when hidden, so a viewer showing a dotfile can
+/// still step away from it.
+pub(super) fn files_in_listing_order(dir: &Path, hidden: bool, keep: &Path) -> Vec<PathBuf> {
+    read_entries(dir, true, false)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(label, row)| {
+            !row.folder && (hidden || !label.starts_with('.') || row.path == keep)
+        })
+        .map(|(_, row)| row.path)
+        .collect()
 }
 
 /// Default OS filesystem implementation of [`DirSource`].
@@ -453,6 +501,9 @@ pub(super) struct Row {
     pub missing: bool,
     pub kind: String,
     pub size: String,
+    /// Raw sort keys (#503): byte size and modification time.
+    pub bytes: Option<u64>,
+    pub modified: Option<i64>,
     pub date: String,
     /// #265: a non-interactive `Empty` marker beneath an expanded folder
     /// with no visible children. Never selectable, never navigable.
@@ -477,6 +528,8 @@ impl Row {
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             placeholder: false,
             item_count: None,
@@ -497,6 +550,8 @@ impl Row {
             missing: false,
             kind: String::new(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             placeholder: true,
             item_count: None,
@@ -525,6 +580,8 @@ impl Row {
             missing: false,
             kind: String::new(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             placeholder: false,
             item_count: None,
@@ -942,6 +999,8 @@ mod case_sibling_tests {
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             placeholder: false,
             item_count: None,
@@ -1134,6 +1193,8 @@ fn directory_counts_derive_from_visible_rows_without_io() {
         missing,
         kind: String::new(),
         size: String::new(),
+        bytes: None,
+        modified: None,
         date: String::new(),
         placeholder: false,
         item_count: None,
@@ -1307,6 +1368,8 @@ mod cache_tests {
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             placeholder: false,
             item_count: None,
@@ -1448,6 +1511,8 @@ mod favorites_listing_tests {
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             placeholder: false,
             item_count: None,
@@ -1700,6 +1765,8 @@ fn selectable_paths_skips_non_entry_rows_in_tree_order() {
         missing: false,
         kind: String::new(),
         size: String::new(),
+        bytes: None,
+        modified: None,
         date: String::new(),
         placeholder: false,
         item_count: None,
@@ -1822,6 +1889,8 @@ mod item_count_tests {
             missing: false,
             kind: String::new(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             placeholder: false,
             item_count: None,
@@ -2018,6 +2087,8 @@ mod empty_placeholder_tests {
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             placeholder: false,
             item_count: None,

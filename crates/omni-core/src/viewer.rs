@@ -323,6 +323,8 @@ pub enum MediaState {
     Image {
         #[serde(default)]
         zoom: ZoomState,
+        #[serde(default)]
+        view: crate::image_view::ViewOrientation,
     },
     Pdf {
         #[serde(default)]
@@ -374,6 +376,7 @@ impl Default for MediaState {
     fn default() -> Self {
         Self::Image {
             zoom: ZoomState::default(),
+            view: Default::default(),
         }
     }
 }
@@ -432,6 +435,7 @@ impl MediaState {
         match kind {
             ViewerKind::Image => Self::Image {
                 zoom: ZoomState::default(),
+                view: Default::default(),
             },
             ViewerKind::Pdf => Self::Pdf {
                 zoom: ZoomState::default(),
@@ -475,7 +479,7 @@ impl MediaState {
             // Any sheet index is structurally valid; stale indices are clamped to
             // the workbook's sheet count when the viewer loads. Any audio position
             // is valid too; stale positions are clamped to the duration on load.
-            Self::Image { zoom }
+            Self::Image { zoom, .. }
             | Self::Pdf { zoom, .. }
             | Self::Sheet { zoom, .. }
             | Self::Doc { zoom, .. } => zoom.is_valid(),
@@ -1527,14 +1531,14 @@ pub fn file_route(path: &Path) -> FileRoute {
     };
     // Preview's document bundle types (#435) never dead-end in the editor:
     // PSET printer presets and OFD fixed-layout packages get structured
-    // read-only inspection in the pager, and Illustrator PostScript without
-    // an embedded PDF stream gets a read-only notice there instead of a
+    // read-only inspection in the pager, and Illustrator files without
+    // an embedded PDF stream get a read-only notice there instead of a
     // blank PDF page. PDF-compatible AI (.ai with `%PDF`) keeps the PDF
     // viewer via the classification above.
     if extension_is(path, "pset") || extension_is(path, "ofd") {
         return FileRoute::Paged;
     }
-    if extension_is(path, "ai") && head.as_deref().is_some_and(|b| b.starts_with(b"%!")) {
+    if extension_is(path, "ai") && head.as_deref().is_some_and(|b| !b.starts_with(b"%PDF")) {
         return FileRoute::Paged;
     }
     let kind = detect_kind_from_bytes(path, head.as_deref());

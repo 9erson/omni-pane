@@ -639,3 +639,138 @@ mod tests {
         }
     }
 }
+
+/// Sort order of one directory surface (#503). Runtime-only, like widths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnSort {
+    pub column: DirectoryColumn,
+    pub descending: bool,
+}
+
+impl Default for ColumnSort {
+    fn default() -> Self {
+        Self {
+            column: DirectoryColumn::Name,
+            descending: false,
+        }
+    }
+}
+
+impl ColumnSort {
+    /// A header click: the same column reverses, another starts ascending.
+    pub fn click(&mut self, column: DirectoryColumn) {
+        *self = Self {
+            column,
+            descending: self.column == column && !self.descending,
+        };
+    }
+}
+
+/// The raw values a directory row sorts by.
+#[derive(Debug, Clone, Copy)]
+pub struct SortFields<'a> {
+    pub folder: bool,
+    /// `None` when unknown; sorts below every known size.
+    pub size: Option<u64>,
+    /// Modification time in seconds since the epoch.
+    pub modified: Option<i64>,
+    pub kind: &'a str,
+}
+
+/// Compare two rows under `sort`. Folders always lead; column ties fall back
+/// to the Name order. `natural` is the platform's natural string order and
+/// `name` the full ascending Name comparison of the two entries.
+pub fn compare_rows(
+    sort: ColumnSort,
+    a: SortFields<'_>,
+    b: SortFields<'_>,
+    natural: impl Fn(&str, &str) -> std::cmp::Ordering,
+    name: impl Fn() -> std::cmp::Ordering,
+) -> std::cmp::Ordering {
+    let directed = |order: std::cmp::Ordering| {
+        if sort.descending {
+            order.reverse()
+        } else {
+            order
+        }
+    };
+    b.folder.cmp(&a.folder).then_with(|| match sort.column {
+        DirectoryColumn::Name => directed(name()),
+        DirectoryColumn::DateModified => directed(a.modified.cmp(&b.modified)).then_with(&name),
+        DirectoryColumn::Size => directed(a.size.cmp(&b.size)).then_with(&name),
+        DirectoryColumn::Kind => directed(natural(a.kind, b.kind)).then_with(&name),
+    })
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+
+    type Entry = (&'static str, bool, Option<u64>, Option<i64>, &'static str);
+
+    fn sorted(column: DirectoryColumn, descending: bool) -> Vec<&'static str> {
+        let mut rows: Vec<Entry> = vec![
+            ("c.txt", false, Some(10), Some(3), "TXT"),
+            ("b", true, None, Some(1), "Folder"),
+            ("a.md", false, Some(30), Some(2), "MD"),
+            ("d.md", false, Some(10), Some(2), "MD"),
+            ("z", true, None, Some(9), "Folder"),
+        ];
+        let sort = ColumnSort { column, descending };
+        rows.sort_by(|a, b| {
+            let fields = |e: &Entry| SortFields {
+                folder: e.1,
+                size: e.2,
+                modified: e.3,
+                kind: e.4,
+            };
+            compare_rows(sort, fields(a), fields(b), str::cmp, || a.0.cmp(b.0))
+        });
+        rows.into_iter().map(|e| e.0).collect()
+    }
+
+    #[test]
+    fn every_column_sorts_both_ways_with_folders_first_and_name_ties() {
+        use DirectoryColumn::*;
+        for (column, ascending, descending) in [
+            (
+                Name,
+                ["b", "z", "a.md", "c.txt", "d.md"],
+                ["z", "b", "d.md", "c.txt", "a.md"],
+            ),
+            (
+                DateModified,
+                ["b", "z", "a.md", "d.md", "c.txt"],
+                ["z", "b", "c.txt", "a.md", "d.md"],
+            ),
+            (
+                Size,
+                ["b", "z", "c.txt", "d.md", "a.md"],
+                ["b", "z", "a.md", "c.txt", "d.md"],
+            ),
+            (
+                Kind,
+                ["b", "z", "a.md", "d.md", "c.txt"],
+                ["b", "z", "c.txt", "a.md", "d.md"],
+            ),
+        ] {
+            assert_eq!(sorted(column, false), ascending, "{column:?} ascending");
+            assert_eq!(sorted(column, true), descending, "{column:?} descending");
+        }
+    }
+
+    #[test]
+    fn a_second_click_reverses_and_another_column_starts_ascending() {
+        let mut sort = ColumnSort::default();
+        assert_eq!(sort.column, DirectoryColumn::Name);
+        sort.click(DirectoryColumn::Size);
+        assert!(!sort.descending);
+        sort.click(DirectoryColumn::Size);
+        assert!(sort.descending);
+        sort.click(DirectoryColumn::Kind);
+        assert_eq!(
+            (sort.column, sort.descending),
+            (DirectoryColumn::Kind, false)
+        );
+    }
+}

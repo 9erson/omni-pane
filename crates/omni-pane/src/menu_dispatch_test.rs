@@ -159,3 +159,138 @@ fn explicit_show_in_finder_with_only_missing_targets_is_a_quiet_no_op(cx: &mut T
         );
     });
 }
+
+/// #508: an Open Recent row opens its file and ranks it newest, even when
+/// the file already has a tab.
+#[gpui::test]
+fn open_recent_rows_open_and_rerank(cx: &mut TestAppContext) {
+    let (window, workspace, missing) = setup(cx);
+    let dir = missing.parent().unwrap().canonicalize().unwrap();
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    for path in [&a, &b, &a] {
+        dispatch_menu(&window, Command::OpenRecent, vec![path.clone()], cx);
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.path(ws.state.current()), Some(path));
+            assert_eq!(ws.state.recents().first(), Some(path));
+        });
+    }
+    dispatch_menu(&window, Command::OpenRecent, vec![missing], cx);
+    workspace.read_with(cx, |ws, _| {
+        assert_eq!(ws.path(ws.state.current()), Some(&a))
+    });
+}
+
+/// #509: overrides apply at once, and removing one restores the default.
+#[gpui::test]
+fn shortcut_overrides_apply_and_revert_live(cx: &mut TestAppContext) {
+    let (window, workspace, missing) = setup(cx);
+    crate::set_test_settings_file(missing.with_file_name("settings.toml"));
+    let tabs = |cx: &mut TestAppContext| workspace.read_with(cx, |ws, _| ws.state.tabs().len());
+    let press = |key: &str, cx: &mut TestAppContext| {
+        cx.simulate_keystrokes(window.into(), key);
+        cx.run_until_parked();
+    };
+    let apply = |overrides: &[(&str, &str)], cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, _, cx| {
+                workspace.update(cx, |ws, cx| {
+                    let mut settings = ws.settings.clone();
+                    settings.shortcuts = overrides
+                        .iter()
+                        .map(|(name, key)| (name.to_string(), key.to_string()))
+                        .collect();
+                    ws.update_preferences(settings, cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let mut count = tabs(cx);
+    apply(&[("NewTab", "cmd-shift-y")], cx);
+    press("cmd-shift-y", cx);
+    count += 1;
+    assert_eq!(tabs(cx), count, "the new override applies");
+    press("cmd-t", cx);
+    assert_eq!(tabs(cx), count, "the replaced default is masked");
+    apply(&[], cx);
+    press("cmd-shift-y", cx);
+    assert_eq!(tabs(cx), count, "the removed override is masked");
+    press("cmd-t", cx);
+    assert_eq!(tabs(cx), count + 1, "the default is back");
+    crate::clear_test_settings_file();
+}
+
+/// #509: a removed override gives its key back to the component default, and
+/// a global command moved onto a default editor key wins inside editors.
+#[gpui::test]
+fn removed_overrides_restore_component_keys_and_beat_editor_defaults(cx: &mut TestAppContext) {
+    let (window, workspace, missing) = setup(cx);
+    crate::set_test_settings_file(missing.with_file_name("settings.toml"));
+    let tab = workspace.read_with(cx, |ws, _| ws.state.current());
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let (input, doc) = ws.editor_tab(tab).unwrap();
+                ws.rewrite_editor_buffer(doc, "one two".into(), w, cx);
+                input.update(cx, |input, cx| input.focus(w, cx));
+            })
+        })
+        .unwrap();
+    let apply = |overrides: &[(&str, &str)], cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, _, cx| {
+                workspace.update(cx, |ws, cx| {
+                    let mut settings = ws.settings.clone();
+                    settings.shortcuts = overrides
+                        .iter()
+                        .map(|(name, key)| (name.to_string(), key.to_string()))
+                        .collect();
+                    ws.update_preferences(settings, cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let press = |key: &str, cx: &mut TestAppContext| {
+        cx.simulate_keystrokes(window.into(), key);
+        cx.run_until_parked();
+    };
+    let state = |cx: &mut TestAppContext| {
+        workspace.read_with(cx, |ws, cx| {
+            let (input, _) = ws.editor_tab(tab).unwrap();
+            (ws.state.tabs().len(), input.read(cx).cursor())
+        })
+    };
+    let (tabs, _) = state(cx);
+    press("cmd-right", cx);
+    assert_eq!(state(cx), (tabs, 7), "component default: end of line");
+    press("cmd-left", cx);
+    assert_eq!(state(cx), (tabs, 0));
+    for command in ["DuplicateTab", "EditorFind(Next)"] {
+        apply(&[(command, "cmd-right")], cx);
+        apply(&[], cx);
+        press("cmd-right", cx);
+        assert_eq!(state(cx), (tabs, 7), "{command} released the key");
+        press("cmd-left", cx);
+    }
+    apply(&[("NewTab", "cmd-f")], cx);
+    press("cmd-f", cx);
+    assert_eq!(state(cx).0, tabs + 1, "the user's binding wins");
+    workspace.read_with(cx, |ws, _| assert!(ws.find_bars.is_empty()));
+    crate::clear_test_settings_file();
+}
+
+#[test]
+fn external_settings_edits_debounce_and_skip_invalid_or_unchanged_files() {
+    let current = omni_core::Settings::default();
+    let mut watch = crate::commands::SettingsWatch::new(String::new());
+    let mut poll = |text: &str| watch.poll(text.to_owned(), &current);
+    assert_eq!(poll("font_size = 20"), None, "first sighting waits");
+    assert_eq!(poll("font_size = 20").map(|s| s.font_size), Some(20));
+    assert_eq!(poll("font_size = 20"), None);
+    assert_eq!(poll("font_size = ???"), None);
+    assert_eq!(poll("font_size = ???"), None, "invalid files are skipped");
+    let own = toml::to_string_pretty(&current).unwrap();
+    assert_eq!(poll(&own), None);
+    assert_eq!(poll(&own), None, "the app's own write changes nothing");
+}

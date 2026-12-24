@@ -14,6 +14,47 @@ pub(crate) enum ImageViewCommand {
     PanDown,
     PanLeft,
     PanRight,
+    /// Step the tab to the next image in its folder, in place.
+    NextImage,
+    /// Step the tab to the previous image in its folder, in place.
+    PreviousImage,
+    /// Put the shown image's pixels on the clipboard as PNG.
+    CopyImage,
+    /// Animated GIF/WebP transport. Stepping pauses first.
+    PauseAnimation,
+    PlayAnimation,
+    NextFrame,
+    PreviousFrame,
+    /// Turn or mirror the displayed image; the file is never touched.
+    RotateViewCw,
+    RotateViewCcw,
+    FlipViewHorizontal,
+    FlipViewVertical,
+    /// Save a copy to a destination and format chosen in the save panel.
+    Export,
+    /// Advance through the folder on a timer until navigation or Esc.
+    StartSlideshow,
+    StopSlideshow,
+    CycleSlideshowInterval,
+    /// Enter in-canvas crop mode on a croppable source.
+    Crop,
+    /// Write the drawn rectangle (upright image pixels) to a sibling.
+    /// Dispatched by the crop overlay; no palette row.
+    ApplyCrop {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+    /// Open the Resize… dialog on a resizable source.
+    OpenResize,
+    /// Write a sibling at exactly these dimensions. Dispatched by the resize
+    /// dialog; no palette row.
+    ResizeTo {
+        width: u32,
+        height: u32,
+        quality: u8,
+    },
     /// One-click convert presets. Each is refused (clear pill, nothing
     /// written) when the source exceeds the 50-megapixel input cap, and a
     /// source already in the target format never offers the command.
@@ -75,6 +116,25 @@ impl ImageViewCommand {
             | Self::PanDown
             | Self::PanLeft
             | Self::PanRight
+            | Self::NextImage
+            | Self::PreviousImage
+            | Self::CopyImage
+            | Self::PauseAnimation
+            | Self::PlayAnimation
+            | Self::NextFrame
+            | Self::PreviousFrame
+            | Self::RotateViewCw
+            | Self::RotateViewCcw
+            | Self::FlipViewHorizontal
+            | Self::FlipViewVertical
+            | Self::Export
+            | Self::StartSlideshow
+            | Self::StopSlideshow
+            | Self::CycleSlideshowInterval
+            | Self::Crop
+            | Self::ApplyCrop { .. }
+            | Self::OpenResize
+            | Self::ResizeTo { .. }
             | Self::ToggleSvgSource
             | Self::SelectRepresentation(_) => None,
         }
@@ -516,6 +576,23 @@ mod tests {
             ImageViewCommand::PanDown,
             ImageViewCommand::PanLeft,
             ImageViewCommand::PanRight,
+            ImageViewCommand::NextImage,
+            ImageViewCommand::PreviousImage,
+            ImageViewCommand::CopyImage,
+            ImageViewCommand::PauseAnimation,
+            ImageViewCommand::PlayAnimation,
+            ImageViewCommand::NextFrame,
+            ImageViewCommand::PreviousFrame,
+            ImageViewCommand::RotateViewCw,
+            ImageViewCommand::RotateViewCcw,
+            ImageViewCommand::FlipViewHorizontal,
+            ImageViewCommand::FlipViewVertical,
+            ImageViewCommand::Export,
+            ImageViewCommand::StartSlideshow,
+            ImageViewCommand::StopSlideshow,
+            ImageViewCommand::CycleSlideshowInterval,
+            ImageViewCommand::Crop,
+            ImageViewCommand::OpenResize,
             ImageViewCommand::ToggleSvgSource,
             ImageViewCommand::SelectRepresentation(1),
         ];

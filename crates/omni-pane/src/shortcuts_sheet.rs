@@ -6,7 +6,7 @@
 
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_FILES, KEY_CTX_FILES_NON_INPUT,
-    UNBOUND_CHEATSHEET_COMMANDS, palette_label,
+    UNBOUND_CHEATSHEET_COMMANDS, UNBOUND_SHORTCUTS, editor_keys, palette_label,
 };
 use crate::commands::Command;
 use crate::files::{Command as FilesCommand, TableCommand};
@@ -380,6 +380,7 @@ pub(crate) const fn categorize(command: &Command) -> ShortcutCategory {
         | Command::JumpToTab(_)
         | Command::JumpToLastTab
         | Command::ReopenClosedTab
+        | Command::DuplicateTab
         | Command::SplitRight
         | Command::SplitDown
         | Command::SplitLeft
@@ -454,6 +455,9 @@ fn viewer_action_label(command: &Command) -> Option<String> {
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanDown)) => "Pan Image Down",
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanLeft)) => "Pan Image Left",
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanRight)) => "Pan Image Right",
+        Command::Viewer(ViewerCommand::Image(ImageViewCommand::NextImage)) => "Next Image",
+        Command::Viewer(ViewerCommand::Image(ImageViewCommand::PreviousImage)) => "Previous Image",
+        Command::Viewer(ViewerCommand::Image(ImageViewCommand::CopyImage)) => "Copy Image",
         Command::Viewer(ViewerCommand::Audio(AudioCommand::PlayPause)) => "Play/Pause Audio",
         Command::Viewer(ViewerCommand::Doc(DocCommand::CloseFind)) => "Close Document Find",
         _ => return None,
@@ -483,6 +487,44 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
             .map(str::to_owned)
             .unwrap_or_else(|| name.clone());
         push_entry(&mut sections, categorize(&command), action, key);
+    }
+    for &command in UNBOUND_SHORTCUTS {
+        let key = overrides
+            .get(&format!("{command:?}"))
+            .filter(|key| crate::commands::valid_shortcut(key));
+        let (Some(action), Some(section)) = (
+            palette_label(&command),
+            sections
+                .iter_mut()
+                .find(|section| section.category == categorize(&command)),
+        ) else {
+            continue;
+        };
+        section.entries.push(ShortcutEntry {
+            action: action.to_owned(),
+            shortcut: key.map(|key| format_key(key)).unwrap_or_default(),
+            raw_keys: key.cloned().into_iter().collect(),
+        });
+    }
+    for (command, keys) in grouped_editor_keys(overrides) {
+        let Some(action) = palette_label(&command) else {
+            continue;
+        };
+        if let Some(section) = sections
+            .iter_mut()
+            .find(|section| section.category == ShortcutCategory::EditorFind)
+        {
+            section.entries.push(ShortcutEntry {
+                action: action.to_owned(),
+                shortcut: keys
+                    .iter()
+                    .filter(|key| !key.is_empty())
+                    .map(|key| format_key(key))
+                    .collect::<Vec<_>>()
+                    .join(" or "),
+                raw_keys: keys.into_iter().filter(|key| !key.is_empty()).collect(),
+            });
+        }
     }
     // Explorer & Files: the declarative Explorer shortcut table (#300).
     // An entry whose (action, shortcut) row already appears in another
@@ -605,6 +647,18 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
         }
     }
     sections
+}
+
+/// Editor shortcuts with overrides applied, aliases merged per command.
+fn grouped_editor_keys(overrides: &BTreeMap<String, String>) -> Vec<(Command, Vec<String>)> {
+    let mut grouped: Vec<(Command, Vec<String>)> = Vec::new();
+    for (key, command) in editor_keys(overrides) {
+        match grouped.iter_mut().find(|(seen, _)| *seen == command) {
+            Some((_, keys)) => keys.push(key),
+            None => grouped.push((command, vec![key])),
+        }
+    }
+    grouped
 }
 
 fn push_entry(

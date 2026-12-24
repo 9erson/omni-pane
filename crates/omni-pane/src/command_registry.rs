@@ -4,6 +4,7 @@
 
 use crate::browser::BrowserCommand;
 use crate::commands::Command;
+use crate::editor_find::FindVerb;
 use crate::viewer_commands::{
     AudioCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand, PdfCommand,
     SheetCommand, VideoCommand, ViewerCommand,
@@ -39,6 +40,14 @@ pub(crate) const KEY_CTX_EPUB: &str = "EpubReader";
 pub(crate) const KEY_CTX_EPUB_NON_INPUT: &str = "EpubReader && !Input";
 pub(crate) const KEY_CTX_FIND_ROOTS: &str = "FindRoots";
 pub(crate) const KEY_CTX_FILES: &str = "Files";
+/// Wrapper of every text editor pane; editor shortcuts scope to its input.
+pub(crate) const KEY_CTX_EDITOR: &str = "TextEditor";
+pub(crate) const KEY_CTX_EDITOR_INPUT: &str = "TextEditor > Input";
+/// Wrapper of the editor find bar (#502).
+pub(crate) const KEY_CTX_EDITOR_FIND: &str = "EditorFind";
+pub(crate) const KEY_CTX_EDITOR_FIND_INPUT: &str = "EditorFind > Input";
+pub(crate) const KEY_CTX_EDITOR_REPLACE: &str = "EditorReplace";
+pub(crate) const KEY_CTX_EDITOR_REPLACE_INPUT: &str = "EditorReplace > Input";
 
 pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
 /// Inline HUD-pill edit inputs (zoom % / page jump) inside the PDF viewer.
@@ -152,6 +161,9 @@ const fn doc(c: DocCommand) -> Command {
 }
 const fn epub(c: EpubCommand) -> Command {
     Command::Viewer(ViewerCommand::Epub(c))
+}
+const fn find(v: FindVerb) -> Command {
+    Command::EditorFind(v)
 }
 const fn bnav(c: BrowserCommand) -> Command {
     Command::BrowserNav(c)
@@ -328,6 +340,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ConvertTimestamp,
         CommandScope::Editor,
     ),
+    spec("Duplicate Tab", Command::DuplicateTab, CommandScope::Always),
     spec("Close Tab", Command::Close, CommandScope::Always),
     spec("Pin Tab", Command::Pin, CommandScope::Always),
     spec(
@@ -434,6 +447,52 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec("Open Folder", Command::OpenFolder, CommandScope::Always),
     spec("Save", Command::Save, CommandScope::Editor),
     spec(
+        "Increase Editor Font Size",
+        Command::IncreaseEditorFontSize,
+        CommandScope::Editor,
+    ),
+    spec(
+        "Decrease Editor Font Size",
+        Command::DecreaseEditorFontSize,
+        CommandScope::Editor,
+    ),
+    spec(
+        "Reset Editor Font Size",
+        Command::ResetEditorFontSize,
+        CommandScope::Editor,
+    ),
+    spec("Find in Editor", find(FindVerb::Open), CommandScope::Editor),
+    spec(
+        "Find Next in Editor",
+        find(FindVerb::Next),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Find Previous in Editor",
+        find(FindVerb::Previous),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Toggle Find Case Sensitivity",
+        find(FindVerb::ToggleCase),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Replace Current Match",
+        find(FindVerb::Replace),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Replace All Matches",
+        find(FindVerb::ReplaceAll),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Close Editor Find",
+        find(FindVerb::Close),
+        CommandScope::Editor,
+    ),
+    spec(
         "Zoom In",
         img(ImageViewCommand::ZoomIn),
         CommandScope::Viewer(ViewerKind::Image),
@@ -474,6 +533,81 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Next Image",
+        img(ImageViewCommand::NextImage),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Previous Image",
+        img(ImageViewCommand::PreviousImage),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Start Slideshow",
+        img(ImageViewCommand::StartSlideshow),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Stop Slideshow",
+        img(ImageViewCommand::StopSlideshow),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Cycle Slideshow Interval",
+        img(ImageViewCommand::CycleSlideshowInterval),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Copy Image",
+        img(ImageViewCommand::CopyImage),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Pause Animation",
+        img(ImageViewCommand::PauseAnimation),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Play Animation",
+        img(ImageViewCommand::PlayAnimation),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Next Frame",
+        img(ImageViewCommand::NextFrame),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Previous Frame",
+        img(ImageViewCommand::PreviousFrame),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Export…",
+        img(ImageViewCommand::Export),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Rotate View CW",
+        img(ImageViewCommand::RotateViewCw),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Rotate View CCW",
+        img(ImageViewCommand::RotateViewCcw),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Flip View Horizontal",
+        img(ImageViewCommand::FlipViewHorizontal),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Flip View Vertical",
+        img(ImageViewCommand::FlipViewVertical),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Convert to PNG",
         img(ImageViewCommand::ConvertToPng),
         CommandScope::Viewer(ViewerKind::Image),
@@ -499,6 +633,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Resize…",
+        img(ImageViewCommand::OpenResize),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Rotate 90° CW",
         img(ImageViewCommand::Rotate90Cw),
         CommandScope::Viewer(ViewerKind::Image),
@@ -511,6 +650,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Rotate 180°",
         img(ImageViewCommand::Rotate180),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Crop",
+        img(ImageViewCommand::Crop),
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
@@ -1536,9 +1680,81 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("cmd-/", Command::Shortcuts, false),
 ];
 
+/// Global commands with no default binding that Settings can still bind.
+pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[Command::DuplicateTab];
+
+/// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like
+/// global shortcuts, but live only while an editor or its find bar holds
+/// focus. A command's first row is its rebindable default; later rows are
+/// aliases that an override replaces. An empty default is unbound.
+pub(crate) const EDITOR_SHORTCUTS: &[(&str, Command)] = &[
+    ("cmd-f", find(FindVerb::Open)),
+    ("cmd-=", Command::IncreaseEditorFontSize),
+    ("cmd-+", Command::IncreaseEditorFontSize),
+    ("cmd-shift-=", Command::IncreaseEditorFontSize),
+    ("cmd--", Command::DecreaseEditorFontSize),
+    ("cmd-0", Command::ResetEditorFontSize),
+    // No default binding: listed so Settings can bind them.
+    ("", find(FindVerb::Next)),
+    ("", find(FindVerb::Previous)),
+    ("", find(FindVerb::Replace)),
+    ("", find(FindVerb::ReplaceAll)),
+];
+
+/// The editor table with valid Settings overrides applied.
+pub(crate) fn editor_keys(
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, Command)> {
+    let mut keys: Vec<(String, Command)> = Vec::new();
+    for &(default, command) in EDITOR_SHORTCUTS {
+        let custom = overrides
+            .get(&format!("{command:?}"))
+            .filter(|key| crate::commands::valid_shortcut(key));
+        match custom {
+            Some(_) if keys.iter().any(|(_, seen)| *seen == command) => {}
+            Some(key) => keys.push((key.clone(), command)),
+            None => keys.push((default.to_owned(), command)),
+        }
+    }
+    keys
+}
+
+/// Every row the Settings shortcut editor offers: `(default_key, command)`.
+pub(crate) fn rebindable_shortcuts() -> Vec<(&'static str, Command)> {
+    let mut rows: Vec<(&'static str, Command)> = GLOBAL_SHORTCUTS
+        .iter()
+        .map(|&(key, command, _)| (key, command))
+        .collect();
+    rows.extend(UNBOUND_SHORTCUTS.iter().map(|&command| ("", command)));
+    for &(key, command) in EDITOR_SHORTCUTS {
+        if !rows.iter().any(|(_, seen)| *seen == command) {
+            rows.push((key, command));
+        }
+    }
+    rows
+}
+
 /// Viewer key-context bindings: `(key, command, context)`.
 pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
-    // Image viewer (10)
+    // Editor find field (#502)
+    ("enter", find(FindVerb::Next), KEY_CTX_EDITOR_FIND_INPUT),
+    (
+        "shift-enter",
+        find(FindVerb::Previous),
+        KEY_CTX_EDITOR_FIND_INPUT,
+    ),
+    ("escape", find(FindVerb::Close), KEY_CTX_EDITOR_FIND_INPUT),
+    (
+        "enter",
+        find(FindVerb::Replace),
+        KEY_CTX_EDITOR_REPLACE_INPUT,
+    ),
+    (
+        "escape",
+        find(FindVerb::Close),
+        KEY_CTX_EDITOR_REPLACE_INPUT,
+    ),
+    // Image viewer (13)
     ("shift-=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
     ("=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
     ("+", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
@@ -1547,8 +1763,11 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("cmd-1", img(ImageViewCommand::ZoomActual), KEY_CTX_IMAGE),
     ("up", img(ImageViewCommand::PanUp), KEY_CTX_IMAGE),
     ("down", img(ImageViewCommand::PanDown), KEY_CTX_IMAGE),
-    ("left", img(ImageViewCommand::PanLeft), KEY_CTX_IMAGE),
-    ("right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
+    ("alt-left", img(ImageViewCommand::PanLeft), KEY_CTX_IMAGE),
+    ("alt-right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
+    ("left", img(ImageViewCommand::PreviousImage), KEY_CTX_IMAGE),
+    ("right", img(ImageViewCommand::NextImage), KEY_CTX_IMAGE),
+    ("cmd-c", img(ImageViewCommand::CopyImage), KEY_CTX_IMAGE),
     // PDF viewer (26)
     // #436: ⌘[ / ⌘] mirror the browser's Go Back / Go Forward glyphs over the
     // PDF's internal jump history; the PDF key context keeps them from

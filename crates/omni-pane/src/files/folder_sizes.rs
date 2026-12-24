@@ -165,6 +165,10 @@ pub(super) fn apply_folder_size(rows: &mut [Row], folder: &Path, size: FolderSiz
     for row in rows {
         if row.folder && row.path == folder {
             row.size = formatted.clone();
+            row.bytes = match size {
+                FolderSize::Bytes(bytes) => Some(bytes),
+                FolderSize::OverBudget => None,
+            };
             updated = true;
         }
     }
@@ -357,6 +361,8 @@ mod tests {
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             item_count: None,
             placeholder: false,

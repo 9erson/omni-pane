@@ -8,7 +8,7 @@
 //! MRU, toasts and unsaved-content protection intact.
 //!
 //! Contents: Pin/Unpin Tab (dynamic), Rename (file-backed tabs only, which
-//! opens the existing inline rename editor), separator, Close Tab,
+//! opens the existing inline rename editor), Duplicate Tab, separator, Close Tab,
 //! Close Others, Close Tabs to the Right. No view-switch or file-utility
 //! entries.
 
@@ -108,6 +108,15 @@ pub(crate) fn build_tab_menu(
         );
         rename_item.activates_target = false;
         entries.push(MenuEntry::Item(rename_item));
+    }
+    if let Some(label) = crate::command_registry::palette_label(&Command::DuplicateTab) {
+        let mut item = MenuItem::pane(
+            label.to_owned(),
+            resolve_shortcut(&Command::DuplicateTab, label),
+            Command::DuplicateTabAt(target),
+        );
+        item.activates_target = tab_menu_activates(&item.command);
+        entries.push(MenuEntry::Item(item));
     }
     entries.push(MenuEntry::Separator);
     let closes: [(&str, Command); 3] = [
@@ -235,6 +244,7 @@ mod tests {
             labels,
             vec![
                 "Pin Tab",
+                "Duplicate Tab",
                 "Close Tab",
                 "Close Others",
                 "Close Tabs to the Right"
@@ -246,7 +256,7 @@ mod tests {
             .iter()
             .position(|e| matches!(e, MenuEntry::Separator))
             .expect("separator present");
-        assert_eq!(sep_ix, 1);
+        assert_eq!(sep_ix, 2);
     }
 
     #[test]
@@ -259,13 +269,14 @@ mod tests {
             vec![
                 "Pin Tab",
                 "Rename",
+                "Duplicate Tab",
                 "Close Tab",
                 "Close Others",
                 "Close Tabs to the Right"
             ]
         );
         // The separator separates Rename from the close group.
-        assert!(matches!(with_rename.entries[2], MenuEntry::Separator));
+        assert!(matches!(with_rename.entries[3], MenuEntry::Separator));
     }
 
     #[test]
@@ -278,7 +289,7 @@ mod tests {
         let labels: Vec<_> = pinned.items().map(|i| i.label.as_str()).collect();
         assert_eq!(labels[0], "Unpin Tab");
         assert!(!labels.iter().any(|l| *l == "Pin Tab"));
-        assert_eq!(labels.len(), 4);
+        assert_eq!(labels.len(), 5);
     }
 
     #[test]
@@ -295,13 +306,14 @@ mod tests {
             match item.command {
                 Command::PinTab(target)
                 | Command::RenameTab(target)
+                | Command::DuplicateTabAt(target)
                 | Command::CloseTab(target)
                 | Command::CloseOthers(target)
                 | Command::CloseTabsToRight(target) => assert_eq!(target, 5),
                 other => panic!("tab menu carries non-targeted command {other:?}"),
             }
         }
-        assert!(matches!(descriptor.entries[2], MenuEntry::Separator));
+        assert!(matches!(descriptor.entries[3], MenuEntry::Separator));
         // And the activation rule itself stays off for every payload command.
         assert!(!tab_menu_activates(&Command::PinTab(id(5))));
         assert!(!tab_menu_activates(&Command::CloseOthers(id(5))));

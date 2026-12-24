@@ -12,6 +12,8 @@ pub(crate) mod rename;
 #[cfg(test)]
 mod row_style_test;
 #[cfg(test)]
+mod sort_test;
+#[cfg(test)]
 mod tree_selection_test;
 mod view;
 use crate::icons;
@@ -50,12 +52,13 @@ use omni_core::creation_menu::{
 };
 use omni_core::dir_history::DirHistory;
 use omni_core::dir_history_menu::{back_menu, forward_menu};
-use omni_core::directory_columns::DirectoryColumnLayout;
+use omni_core::directory_columns::{ColumnSort, DirectoryColumn, DirectoryColumnLayout};
 use omni_core::explorer_state::{
     is_accessible_dir, load_explorer_state, record_visit, resolve_fallback_folder,
     resolve_initial_explorer_state, rewrite_moved_folder, save_explorer_state,
 };
 use omni_core::favorites::{Favorites, RowSection};
+use omni_core::image_view::{FolderStep, folder_neighbor};
 use omni_core::nav_gesture::{NavArrow, NavGestureAction, NavGestureState};
 use operations::{Operation, Undo, child};
 use std::{
@@ -203,6 +206,31 @@ fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 use crate::name;
+
+fn is_image_file(path: &Path) -> bool {
+    omni_core::viewer::detect_kind(path) == Some(omni_core::ViewerKind::Image)
+}
+
+/// The image one folder step away from `current`, in Explorer listing order.
+pub(crate) fn image_neighbor(current: &Path, hidden: bool, step: FolderStep) -> Option<PathBuf> {
+    let entries = listing::files_in_listing_order(current.parent()?, hidden, current);
+    folder_neighbor(current, &entries, step, is_image_file)
+}
+
+/// Whether `current`'s folder offers another visible image. Cheap enough for
+/// applicability checks: no sort, and it stops at the first hit.
+pub(crate) fn has_image_neighbor(current: &Path, hidden: bool) -> bool {
+    let Some(entries) = current.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        (hidden || !entry.file_name().as_encoded_bytes().starts_with(b"."))
+            && path.file_name() != current.file_name()
+            && path.is_file()
+            && is_image_file(&path)
+    })
+}
 /// Process-wide undo-entry id counter. Ids must be unique across every
 /// Files instance — explorer sidebar and all directory tabs receive each
 /// `FileEvent::Trashed` toast action, and only the owning surface's entry
@@ -413,6 +441,8 @@ pub struct Files {
     /// header-border drags and double-click reset, resolved per render and
     /// never persisted.
     column_layout: DirectoryColumnLayout,
+    /// #503: this surface's header sort. Runtime-only.
+    sort: ColumnSort,
     /// Control-click (#304): the row menu the library context menu cannot
     /// open (it only reacts to right-click), anchored at the press point.
     ctrl_menu: Option<(Point<Pixels>, Entity<PopupMenu>)>,
@@ -650,6 +680,7 @@ impl Files {
             folder_counts: Arc::new(std::sync::Mutex::new(FolderCounts::default())),
             active_drag: None,
             column_layout: DirectoryColumnLayout::default(),
+            sort: ColumnSort::default(),
             ctrl_menu: None,
             ctrl_menu_dismiss: None,
             nav_gesture: NavGestureState::new(),
@@ -1139,6 +1170,20 @@ impl Files {
     }
     /// Progressively populate directory-tab folder sizes on the background
     /// executor so listings render immediately while sizes arrive per row.
+    fn sort_directory_rows(&mut self) {
+        // Refreshed listings already arrive in the default Name order.
+        if self.sort != ColumnSort::default() {
+            listing::sort_rows(&mut self.rows, self.sort);
+        }
+    }
+
+    /// #503: a header click re-sorts in place, no filesystem read.
+    pub(crate) fn sort_by_column(&mut self, column: DirectoryColumn, cx: &mut Context<Self>) {
+        self.sort.click(column);
+        listing::sort_rows(&mut self.rows, self.sort);
+        cx.notify();
+    }
+
     fn fill_folder_sizes(&mut self, cx: &mut Context<Self>) {
         let folders: Vec<PathBuf> = self
             .rows
@@ -1161,6 +1206,9 @@ impl Files {
                     if this.history.current().is_some()
                         && apply_folder_size(&mut this.rows, &folder, size)
                     {
+                        if this.sort.column == DirectoryColumn::Size {
+                            this.sort_directory_rows();
+                        }
                         cx.notify();
                     }
                 });
@@ -1306,6 +1354,9 @@ impl Files {
                     this.error = list.error
                 }
                 this.rows = list.rows;
+                if this.history.current().is_some() {
+                    this.sort_directory_rows();
+                }
                 if this.history.current().is_some() {
                     this.fill_folder_sizes(cx);
                 }
@@ -1569,7 +1620,8 @@ impl Files {
         }
     }
     pub(super) fn navigate(&mut self, p: PathBuf, cx: &mut Context<Self>) {
-        if !p.is_dir() {
+        // An LPDF bundle with a PDF opens as a document, not a folder (#435).
+        if !p.is_dir() || omni_core::bundles::resolve_lpdf_bundle(&p).is_some() {
             cx.emit(FileEvent::Open(p, false));
             return;
         }

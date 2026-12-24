@@ -5,6 +5,7 @@ use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::Store;
 use omni_core::document_text::{Block, Document, ListKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::commands::Command;
 use crate::docx::DocxView;
@@ -47,9 +48,11 @@ fn write_document(path: &Path, paragraphs: &[&str]) {
 
 impl Fixture {
     fn open(cx: &mut TestAppContext, name: &str, write: impl FnOnce(&Path)) -> Self {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "omni-doc-edit-{}-{}",
+            "omni-doc-edit-{}-{}-{}",
             std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

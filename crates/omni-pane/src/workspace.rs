@@ -132,6 +132,8 @@ impl Workspace {
             settings: cx.global::<Preferences>().0.clone(),
             pending: None,
             previews: HashMap::new(),
+            find_bars: HashMap::new(),
+            auto_pairs: HashMap::new(),
             visible: vec![],
             drag_target: None,
             drag_ui: Default::default(),
@@ -315,6 +317,7 @@ impl Workspace {
     }
 
     pub(super) fn changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_find_bars(cx);
         if self.pending.is_none() {
             self.pending = Some(cx.spawn(async |weak, cx| {
                 Timer::after(Duration::from_millis(400)).await;
@@ -327,7 +330,7 @@ impl Workspace {
         cx.notify()
     }
 
-    fn persist(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn persist(&mut self, cx: &mut Context<Self>) {
         self.state.set_roots(self.explorer.read(cx).roots());
         let updates: Vec<(Id, Resource)> = self
             .views
@@ -688,6 +691,69 @@ impl Workspace {
         }
     }
 
+    /// #510: open a clone of `source` as a permanent tab right after it. An
+    /// editor clone is a new document carrying the source's draft, saved
+    /// baseline and position.
+    pub(super) fn duplicate_tab(&mut self, source: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.state.tab(source) else {
+            return;
+        };
+        let resource = match tab.resource {
+            Resource::Editor(doc) => self.duplicate_document(source, doc, cx),
+            // Every other kind reopens from what its view reports now: the
+            // folder, the shell's working directory, the URL, or the media
+            // path with its zoom, page, sheet and playback state.
+            ref stored => Some(
+                self.views
+                    .get(&source)
+                    .and_then(|view| view.live_resource(cx))
+                    .unwrap_or_else(|| stored.clone()),
+            ),
+        };
+        let Some(resource) = resource else {
+            return;
+        };
+        if self.state.duplicate_tab(source, resource).is_some() {
+            self.inspected = None;
+            self.inspected_multi = None;
+            self.focus_current(w, cx);
+        }
+    }
+
+    fn duplicate_document(&mut self, source: Id, doc: Id, cx: &App) -> Option<Resource> {
+        let document = self.state.doc(doc)?.clone();
+        // A never-materialized document has only what the session kept.
+        let draft = self
+            .buffers
+            .get(doc)
+            .map(|b| (b.text().to_owned(), b.saved().to_owned()))
+            .or(document.recovery);
+        let view = self
+            .views
+            .get(&source)
+            .and_then(TabView::as_editor)
+            .map(|input| crate::editor::view_of(input.read(cx)))
+            .or(document.view);
+        let new = match document.path {
+            Some(path) => {
+                let new = self.state.create_document(path);
+                self.state.set_doc_recovery(new, draft);
+                if let Some(view) = view {
+                    self.state.set_doc_view(new, view);
+                }
+                new
+            }
+            None => {
+                let new = self.state.alloc_scratch();
+                let text = draft.map(|(text, _)| text).unwrap_or_default();
+                self.state
+                    .set_doc_recovery(new, Some((text, String::new())));
+                new
+            }
+        };
+        Some(Resource::Editor(new))
+    }
+
     pub(super) fn scratch(&mut self) -> Resource {
         Resource::Editor(self.state.alloc_scratch())
     }
@@ -703,6 +769,7 @@ impl Workspace {
             self.readings.remove(&tab);
             self.views.remove(&tab);
             self.previews.remove(&tab);
+            self.auto_pairs.remove(&tab);
         }
         for doc in verdict.orphaned_docs {
             self.buffers.remove(doc);
@@ -1029,7 +1096,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         for path in paths {
-            if path.is_dir() {
+            if path.is_dir() && omni_core::bundles::resolve_lpdf_bundle(&path).is_none() {
                 self.state.set_explorer(true);
                 self.explorer.update(cx, |e, cx| {
                     e.add_root(path.canonicalize().unwrap_or_else(|_| path.clone()), cx)
@@ -1049,7 +1116,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let path = path.canonicalize().unwrap_or(path);
-        if !path.is_dir() {
+        if !path.is_dir() || omni_core::bundles::resolve_lpdf_bundle(&path).is_some() {
             self.open_path(path, false, w, cx);
             return;
         }
@@ -1178,9 +1245,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let path = path.canonicalize().unwrap_or(path);
+        // An LPDF bundle opens as its localized PDF (#435), so that file
+        // identifies an already-open bundle tab.
+        let bundle_pdf = omni_core::bundles::resolve_lpdf_bundle(&path);
         // Already open: activate instead of duplicating; a non-preview open
         // clears the existing tab's preview flag (model work).
-        if let Some(id) = self.state.tab_for_path(&path) {
+        if let Some(id) = self
+            .state
+            .tab_for_path(bundle_pdf.as_deref().unwrap_or(&path))
+        {
             if !preview {
                 self.state.clear_preview(id);
             }
@@ -1195,19 +1268,16 @@ impl Workspace {
             let doc = self.state.create_document(path);
             self.state.set_doc_recovery(doc, Some(recovery));
             Resource::Editor(doc)
-        } else if path.is_dir() {
+        } else if let Some(pdf) = bundle_pdf {
             // Apple Localized PDF bundles (#435) resolve their best-matching
             // localized PDF (system locale → English → first available) and
-            // open read-only in the PDF viewer; every other directory keeps
-            // the folder listing.
-            if let Some(pdf) = omni_core::bundles::resolve_lpdf_bundle(&path) {
-                Resource::Media {
-                    path: pdf,
-                    state: MediaState::for_kind(omni_core::viewer::ViewerKind::Pdf),
-                }
-            } else {
-                Resource::Directory(path)
+            // open read-only in the PDF viewer.
+            Resource::Media {
+                path: pdf,
+                state: MediaState::for_kind(omni_core::viewer::ViewerKind::Pdf),
             }
+        } else if path.is_dir() {
+            Resource::Directory(path)
         } else {
             use omni_core::viewer::{FileRoute, file_route};
             match file_route(&path) {
@@ -2075,6 +2145,7 @@ mod closed_entry_tests {
             path: PathBuf::from("/tmp/pic.png"),
             state: MediaState::Image {
                 zoom: ZoomState::default(),
+                view: Default::default(),
             },
         };
         let entry = Workspace::build_closed_entry(&media, None, None, true);
@@ -2083,7 +2154,8 @@ mod closed_entry_tests {
             ClosedTabDescriptor::Media {
                 path: PathBuf::from("/tmp/pic.png"),
                 state: MediaState::Image {
-                    zoom: ZoomState::default()
+                    zoom: ZoomState::default(),
+                    view: Default::default(),
                 }
             }
         );

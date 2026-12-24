@@ -389,6 +389,10 @@ impl Preview {
     }
 }
 
+/// Read-only notice for Illustrator files the PDF viewer cannot render.
+pub const AI_WITHOUT_PDF: &str =
+    "No PDF data in this Illustrator file · read-only; use Open With… to view it";
+
 pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Result<Preview> {
     ensure!(request.filter.len() <= 4096, "Filter exceeds 4096 bytes");
     ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
@@ -509,6 +513,17 @@ pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Resul
                     "Indexed through".into(),
                     format!("Line {first} · byte {offset}"),
                 ));
+            }
+            // Illustrator files reach byte paging only when they carry no
+            // PDF stream (#435).
+            if request.mode == Mode::Detect
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ai"))
+                && !head.starts_with(b"%PDF")
+            {
+                result.summary = format!("Illustrator without PDF data · {}", result.summary);
+                result.warning = Some(AI_WITHOUT_PDF.into());
             }
             if !request.filter.is_empty() {
                 ensure!(result.decoded, "Select a text encoding to filter");
