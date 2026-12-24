@@ -32,6 +32,8 @@ pub mod favorites;
 pub mod finder_metadata;
 pub mod html;
 pub mod image_adjust;
+pub mod image_color;
+pub mod image_colorsync;
 pub mod image_decoder;
 pub mod image_edit;
 pub mod image_metadata;

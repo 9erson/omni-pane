@@ -770,6 +770,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Assign ColorSync Profile…",
+        img(ImageViewCommand::AssignProfile),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Convert to Profile…",
+        img(ImageViewCommand::ConvertProfile),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Soft Proof with Profile…",
+        img(ImageViewCommand::SoftProofProfile),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Toggle Soft Proof",
+        img(ImageViewCommand::ToggleSoftProof),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Crop Aspect Lock",
         img(ImageViewCommand::CycleCropAspect),
         CommandScope::Viewer(ViewerKind::Image),

@@ -60,6 +60,7 @@ use std::{
 pub(crate) mod adjust;
 mod crop;
 mod orientation;
+pub(crate) mod profile;
 mod resize;
 mod selection;
 mod slideshow;
@@ -249,6 +250,10 @@ struct ProbeOutcome {
     /// Whether a static raster source carries alpha; animated containers
     /// answer through their own metadata.
     raster_alpha: bool,
+    /// The file's embedded ICC profile (#451): the parsed description name
+    /// and raw bytes, read on the probe thread for the PNG/JPEG containers
+    /// whose `image`-crate decode path needs the bytes extracted by hand.
+    embedded_profile: Option<(String, Vec<u8>)>,
     result: Result<ProbedImage, String>,
 }
 
@@ -385,6 +390,58 @@ fn inject_resolution(bytes: Vec<u8>, format: &str, dpi: u32) -> Result<Vec<u8>, 
         .ok_or_else(|| format!("Could not write a {dpi} dpi resolution into the {format} bytes"))
 }
 
+/// Embed the session's ColorSync profile into encoded image bytes (#451),
+/// for the formats that can carry one. The save's pixels were decoded
+/// through the sRGB working space, so the tagging rules are:
+/// - a session Assign/Convert tag wins — it is what the user chose and
+///   what the canvas previewed;
+/// - otherwise, when the file carried an embedded profile, the normalized
+///   pixels are tagged sRGB honestly (the original tag described values
+///   that no longer exist; re-embedding it would lie).
+#[cfg(test)]
+pub(crate) fn inject_color_profile_for_test(
+    bytes: Vec<u8>,
+    format: &str,
+    edits: &omni_core::image_edit::ImageEdits,
+    embedded: Option<&(String, Vec<u8>)>,
+) -> Vec<u8> {
+    inject_color_profile(bytes, format, edits, embedded)
+}
+
+fn inject_color_profile(
+    bytes: Vec<u8>,
+    format: &str,
+    edits: &omni_core::image_edit::ImageEdits,
+    embedded: Option<&(String, Vec<u8>)>,
+) -> Vec<u8> {
+    if omni_core::image_edit::profile_embeddable(format) {
+        if let Some((name, data)) = edits.session_profile() {
+            let tagged = match format {
+                "PNG" => omni_core::image_color::png_set_icc_profile(&bytes, name, data),
+                "JPEG" => omni_core::image_color::jpeg_set_icc_profile(&bytes, data),
+                _ => None,
+            };
+            if let Some(tagged) = tagged {
+                return tagged;
+            }
+            // The encoder's bytes should always accept a chunk injection;
+            // falling through keeps the save alive with an untagged file.
+        } else if embedded.is_some()
+            && let Some(srgb) = omni_core::image_colorsync::srgb_icc_data()
+        {
+            let tagged = match format {
+                "PNG" => omni_core::image_color::png_set_icc_profile(&bytes, "sRGB", &srgb),
+                "JPEG" => omni_core::image_color::jpeg_set_icc_profile(&bytes, &srgb),
+                _ => None,
+            };
+            if let Some(tagged) = tagged {
+                return tagged;
+            }
+        }
+    }
+    bytes
+}
+
 fn load_oriented_render_image(
     path: &Path,
     orientation: u8,
@@ -409,7 +466,11 @@ fn load_oriented_render_image(
         .map_err(|err| ImageCacheError::Io(Arc::new(err)))?
         .decode()?;
     let oriented = apply_exif_orientation(decoded, orientation);
-    Ok(rgba_to_render_image(oriented))
+    // #451: an embedded ICC profile color-matches the pixels into the sRGB
+    // working space before display, so wide-gamut sources render like
+    // macOS Preview instead of assuming sRGB.
+    let normalized = omni_core::image_color::normalize_bytes_to_srgb(&bytes, oriented);
+    Ok(rgba_to_render_image(normalized))
 }
 
 fn load_downscaled_render_image(
@@ -431,7 +492,13 @@ fn load_downscaled_render_image(
     };
     let scaled = decoded.thumbnail(tw, th);
     let oriented = apply_exif_orientation(scaled, orientation);
-    Ok(rgba_to_render_image(oriented))
+    // #451: color-managed display normalization, same as the standard
+    // path (oversized sources decode here).
+    let normalized = match fs::read(path) {
+        Ok(bytes) => omni_core::image_color::normalize_bytes_to_srgb(&bytes, oriented),
+        Err(_) => oriented,
+    };
+    Ok(rgba_to_render_image(normalized))
 }
 
 fn read_exif(path: &Path) -> ExifMetadata {
@@ -672,6 +739,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
         svg_info: None,
         svg_text: None,
         raster_alpha: false,
+        embedded_profile: None,
         result,
     };
     let meta = match fs::metadata(path) {
@@ -792,6 +860,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
             svg_info,
             svg_text,
             raster_alpha: false,
+            embedded_profile: None,
             result,
         };
     }
@@ -865,6 +934,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
             svg_info: None,
             svg_text: None,
             raster_alpha: native_alpha,
+            embedded_profile: None,
             result,
         };
     }
@@ -890,6 +960,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
                 svg_info: None,
                 svg_text: None,
                 raster_alpha,
+                embedded_profile: None,
                 result: Err(crate::file_watch::short_error(
                     &err.to_string(),
                     "Unable to decode image",
@@ -912,6 +983,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
                 svg_info: None,
                 svg_text: None,
                 raster_alpha,
+                embedded_profile: None,
                 result: Err(crate::file_watch::short_error(
                     &err.to_string(),
                     "Unable to decode image",
@@ -931,6 +1003,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
             svg_info: None,
             svg_text: None,
             raster_alpha,
+            embedded_profile: None,
             result: Err("Image has zero width or height".into()),
         };
     }
@@ -941,6 +1014,10 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
         (raw_w, raw_h)
     };
 
+    // #451: the `image`-crate decode ignores embedded ICC profiles, so the
+    // probe extracts the tag (name + bytes) itself for the Inspector and
+    // the save path's honest re-tagging.
+    let embedded_profile = embedded_icc_profile(path);
     if raw_w > LARGE_IMAGE_LIMIT || raw_h > LARGE_IMAGE_LIMIT {
         let result =
             load_downscaled_render_image(path, exif.orientation, target.0, target.1).map(|image| {
@@ -961,6 +1038,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
             svg_info: None,
             svg_text: None,
             raster_alpha,
+            embedded_profile,
             result,
         }
     } else {
@@ -975,11 +1053,29 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
             svg_info: None,
             svg_text: None,
             raster_alpha,
+            embedded_profile,
             result: Ok(ProbedImage::Standard {
                 dimensions: Some(dimensions),
             }),
         }
     }
+}
+
+/// The embedded ICC profile of a PNG or JPEG file (#451): the parsed
+/// description name plus the raw bytes, or `None` when the container
+/// carries no complete readable profile. PNG's `iCCP` chunk names the
+/// profile itself; a JPEG's APP2 segments have no name, so the profile's
+/// own `desc` tag provides it.
+fn embedded_icc_profile(path: &Path) -> Option<(String, Vec<u8>)> {
+    let bytes = fs::read(path).ok()?;
+    if let Some((name, profile)) = omni_core::image_color::png_extract_icc(&bytes) {
+        return Some((name, profile));
+    }
+    let profile = omni_core::image_color::jpeg_extract_icc(&bytes)?;
+    let name = omni_core::image_color::IccProfile::parse(&profile)
+        .and_then(|parsed| parsed.description)
+        .unwrap_or_else(|| "ICC Profile".to_owned());
+    Some((name, profile))
 }
 
 /// The shown image's pixels, ready to decode off the main thread.
@@ -1040,6 +1136,15 @@ pub struct ImageView {
     /// The Adjust Color panel (#450): draft sliders, live histogram and the
     /// non-destructive preview. `None` while closed.
     adjust: Option<adjust::AdjustPanel>,
+    /// The ColorSync profile picker (#451): open card + mode. `None` while
+    /// closed.
+    profile_picker: Option<profile::ProfilePicker>,
+    /// The Soft Proof output profile (#451) and its on/off state.
+    /// Display-only; never touches the file.
+    soft_proof: Option<profile::SoftProof>,
+    /// The file's embedded ICC profile (#451) from the probe: name + bytes,
+    /// consumed by the Inspector and the save path.
+    embedded_profile: Option<(String, Vec<u8>)>,
     crop: Option<crop::Crop>,
     /// The canvas selection session (#449): armed tool, committed
     /// selection, drag. Transient state, never part of the edit history.
@@ -1124,6 +1229,9 @@ impl ImageView {
             raster_alpha: false,
             resize_dialog: None,
             adjust: None,
+            profile_picker: None,
+            soft_proof: None,
+            embedded_profile: None,
             crop: None,
             selection: selection::SelectionSession::default(),
             selection_clipboard: None,
@@ -1199,6 +1307,14 @@ impl ImageView {
             ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
             ImageViewCommand::OpenResize => self.can_resize(),
             ImageViewCommand::OpenAdjustColor => self.can_adjust(),
+            // ColorSync profile verbs (#451): assign/convert need an
+            // honestly-saveable raster in a format that can carry the tag;
+            // proving is a preview, so any single-raster canvas is eligible.
+            ImageViewCommand::AssignProfile | ImageViewCommand::ConvertProfile => {
+                self.can_edit_pixels() && omni_core::image_edit::profile_embeddable(&self.format)
+            }
+            ImageViewCommand::SoftProofProfile => self.can_proof(),
+            ImageViewCommand::ToggleSoftProof => self.can_proof() && self.soft_proof.is_some(),
             // The panel verbs exist only while the panel is open (#450).
             // The commit itself is ungated: it dispatches after Apply closed
             // the panel, and its neutral draft is a session no-op anyway.
@@ -1708,8 +1824,18 @@ impl ImageView {
         if let Some(anim) = &self.animation {
             rows.extend(anim.inspector_rows());
         }
+        if let Some(profile_name) = self.effective_profile_name() {
+            // The session's tag wins over the embedded one (#451), which in
+            // turn wins over the native probe's report.
+            rows.push(("Color Profile".into(), profile_name));
+        }
         if let Some(native) = &self.native_info {
-            rows.extend(native.inspector_rows());
+            rows.extend(
+                native
+                    .inspector_rows()
+                    .into_iter()
+                    .filter(|(key, _)| key != "Color Profile"),
+            );
         }
         if let Some(svg) = &self.svg_info {
             rows.extend(svg.inspector_rows());
@@ -1873,6 +1999,31 @@ impl ImageView {
                 // recorded edit, so keeping it open would double-apply.
                 self.close_adjust_panel(window, cx);
                 self.apply_edit(ImageEditOp::AdjustColor(adjustments), window, cx)
+            }
+            ImageViewCommand::AssignProfile => {
+                self.stop_slideshow(cx);
+                self.open_profile_picker(
+                    crate::viewer_commands::ProfileMode::Assign,
+                    cx,
+                );
+            }
+            ImageViewCommand::ConvertProfile => {
+                self.stop_slideshow(cx);
+                self.open_profile_picker(
+                    crate::viewer_commands::ProfileMode::Convert,
+                    cx,
+                );
+            }
+            ImageViewCommand::SoftProofProfile => {
+                self.stop_slideshow(cx);
+                self.open_profile_picker(
+                    crate::viewer_commands::ProfileMode::SoftProof,
+                    cx,
+                );
+            }
+            ImageViewCommand::ToggleSoftProof => self.toggle_soft_proof(cx),
+            ImageViewCommand::CommitProfile { mode, index } => {
+                self.commit_profile(mode, index, window, cx)
             }
             ImageViewCommand::Crop => {
                 self.stop_slideshow(cx);
@@ -2161,6 +2312,7 @@ impl ImageView {
         let path = self.path.clone();
         let edits = self.edits.clone();
         let format = self.format.clone();
+        let embedded = self.embedded_profile.clone();
         let plan = crate::save_flow::SavePlan::new(
             "Saving image…".into(),
             "The image tab moved while saving".into(),
@@ -2176,16 +2328,22 @@ impl ImageView {
                     .map_err(crate::save_flow::SaveFailure::failed)?;
                 let edited = edits.apply_to_pixels(source, 1.0);
                 let bytes = encode_image_bytes(edited, &format)?;
-                match edits.dpi_override() {
+                let bytes = match edits.dpi_override() {
                     // A resolution-only edit rides along in the bytes when
                     // the format can carry it; otherwise the pixels already
                     // tell the whole story.
                     Some(dpi) if omni_core::image_edit::resolution_writable(&format) => {
                         inject_resolution(bytes, &format, dpi)
-                            .map_err(crate::save_flow::SaveFailure::failed)
+                            .map_err(crate::save_flow::SaveFailure::failed)?
                     }
-                    _ => Ok(bytes),
-                }
+                    _ => bytes,
+                };
+                Ok(inject_color_profile(
+                    bytes,
+                    &format,
+                    &edits,
+                    embedded.as_ref(),
+                ))
             },
             |this, cx, result| match result {
                 Ok(outcome) => {
@@ -2213,6 +2371,16 @@ impl ImageView {
     ) {
         self.file_size = outcome.stamp.len;
         let saved = self.dimensions.map(|dims| self.edits.display_size(dims));
+        // The written file carries the session's tag now (#451): it is the
+        // embedded profile a fresh probe would read out.
+        if let Some((name, data)) = self.edits.session_profile() {
+            self.embedded_profile = Some((name.to_owned(), data.to_vec()));
+        } else if self.embedded_profile.is_some() {
+            // A formerly tagged file was honestly re-tagged sRGB.
+            if let Some(srgb) = omni_core::image_colorsync::srgb_icc_data() {
+                self.embedded_profile = Some(("sRGB".into(), srgb));
+            }
+        }
         self.edits.mark_saved();
         self.crop = None;
         if let Some(saved) = saved {
@@ -2769,6 +2937,7 @@ impl ImageView {
         // draft no longer means what it showed (#450); closing is the safe
         // outcome (the draft was never committed).
         self.adjust = None;
+        self.profile_picker = None;
         self.crop = None;
         self.drop_turned(window, cx);
         self.probed = false;
@@ -2831,6 +3000,7 @@ impl ImageView {
                 this.animation = outcome.animation;
                 this.native_info = outcome.native_info;
                 this.raster_alpha = outcome.raster_alpha;
+                this.embedded_profile = outcome.embedded_profile;
                 this.representations = outcome.representations;
                 this.selected_rep = image_reps_model::resolve_representation(
                     &this.representations,
@@ -3613,6 +3783,7 @@ impl Render for ImageView {
             .children(self.selection_overlay(cx))
             .children(self.resize_card(cx))
             .children(self.adjust_card(cx))
+            .children(self.profile_card(cx))
             .children(self.edit_toolbar(cx))
             .context_menu(context_menu);
 

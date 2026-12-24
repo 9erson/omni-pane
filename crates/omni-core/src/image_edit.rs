@@ -40,6 +40,23 @@ pub enum ImageEditOp {
     /// applied as a destructive pixel pass, so undo replays exactly and a
     /// save bakes the adjusted pixels like every other session op.
     AdjustColor(crate::image_adjust::ColorAdjustments),
+    /// Assign a ColorSync profile to the image (#451): a tag, not a pixel
+    /// change. The assigned profile is what a save embeds and what the
+    /// Inspector reports. Profile identity is its parsed description name.
+    AssignProfile {
+        name: String,
+        data: Vec<u8>,
+    },
+    /// Convert the image into a ColorSync profile (#451): the pixels are
+    /// color-matched from the `from_*` space they carried (sRGB when
+    /// `from_data` is empty) into the target space, and the target becomes
+    /// the assigned tag a save embeds.
+    ConvertProfile {
+        name: String,
+        data: Vec<u8>,
+        from_name: String,
+        from_data: Vec<u8>,
+    },
 }
 
 impl ImageEditOp {
@@ -55,7 +72,9 @@ impl ImageEditOp {
             Self::Crop { .. }
             | Self::Resize { .. }
             | Self::ClearSelection(_)
-            | Self::AdjustColor(_) => view,
+            | Self::AdjustColor(_)
+            | Self::AssignProfile { .. }
+            | Self::ConvertProfile { .. } => view,
         }
     }
 
@@ -79,17 +98,19 @@ impl ImageEditOp {
                 }
             }
             Self::ClearSelection(_) | Self::AdjustColor(_) => size,
+            Self::AssignProfile { .. } | Self::ConvertProfile { .. } => size,
             _ => self.apply_to(ViewOrientation::default()).display_size(size),
         }
     }
 
     /// Whether recording this op would change nothing: a full-image crop,
-    /// a resample to the pixels it already has, or a resolution change to
-    /// the one already carried.
-    pub fn is_noop(self, size: (u32, u32), dpi: u32) -> bool {
+    /// a resample to the pixels it already has, a resolution change to the
+    /// one already carried, or a profile (re)assignment to the one already
+    /// carried.
+    pub fn is_noop(&self, size: (u32, u32), dpi: u32) -> bool {
         match self {
             Self::Crop { rect } => {
-                clamp_crop(rect, size)
+                clamp_crop(*rect, size)
                     == clamp_crop(
                         CropRect {
                             x: 0,
@@ -106,19 +127,34 @@ impl ImageEditOp {
                 resample,
                 dpi: new_dpi,
             } => {
-                if resample {
-                    (width.max(1), height.max(1)) == size
+                if *resample {
+                    ((*width).max(1), (*height).max(1)) == size
                 } else {
-                    new_dpi.max(1) == dpi.max(1)
+                    (*new_dpi).max(1) == dpi.max(1)
                 }
             }
             // A selection snapshot never covers less than one pixel, so
             // clearing always changes something (the emptiness guard runs
             // at delete time, where the pixels are available). A neutral
-            // adjustment changes nothing by definition.
+            // adjustment changes nothing by definition. Profile ops are
+            // never model-level no-ops either: re-assigning the carried
+            // profile is filtered by the session before recording, which
+            // alone knows the effective tag.
             Self::ClearSelection(_) => false,
             Self::AdjustColor(adjustments) => adjustments.is_neutral(),
+            Self::AssignProfile { .. } | Self::ConvertProfile { .. } => false,
             _ => false,
+        }
+    }
+
+    /// The profile name this op leaves the image tagged with, when it is a
+    /// profile op: the Assign/Convert target.
+    pub fn carried_profile_name(&self) -> Option<&str> {
+        match self {
+            Self::AssignProfile { name, .. } | Self::ConvertProfile { name, .. } => {
+                Some(name.as_str())
+            }
+            _ => None,
         }
     }
 
@@ -135,6 +171,8 @@ impl ImageEditOp {
             Self::ClearSelection(_) => "Delete Selection",
             Self::Resize { resample, .. } if *resample => "Adjust Size",
             Self::Resize { .. } => "Set Resolution",
+            Self::AssignProfile { .. } => "Assign ColorSync Profile",
+            Self::ConvertProfile { .. } => "Convert to Profile",
         }
     }
 }
@@ -290,9 +328,47 @@ impl ImageEdits {
                     selection.scaled(scale).clear_pixels(&pixels)
                 }
                 ImageEditOp::AdjustColor(adjustments) => adjustments.apply(pixels),
+                // Assign is a tag, not a pixel change. Convert's pixel
+                // transform replays through the macOS ColorSync seam from
+                // the `from` space the pixels carried into the target;
+                // when the host cannot apply it the pixels pass through
+                // honestly (the committing pane refuses the op first, so
+                // this arm only replays a transform that once succeeded).
+                ImageEditOp::AssignProfile { .. } => pixels,
+                ImageEditOp::ConvertProfile {
+                    data, from_data, ..
+                } => {
+                    // An empty `from_data` means the pixels were in the
+                    // sRGB working space (no tag to pass through).
+                    let source = (!from_data.is_empty()).then_some(from_data.as_slice());
+                    crate::image_colorsync::convert_pixels(&pixels, source, data).unwrap_or(pixels)
+                }
             };
         }
         pixels
+    }
+
+    /// The ColorSync profile the session tags the image with (#451), if
+    /// any: the most recent Assign/Convert op's target. A baked save
+    /// (mark_saved) clears it — the written file now carries the tag.
+    pub fn session_profile(&self) -> Option<(&str, &[u8])> {
+        self.done.iter().rev().find_map(|op| match op {
+            ImageEditOp::AssignProfile { name, data }
+            | ImageEditOp::ConvertProfile { name, data, .. } => {
+                Some((name.as_str(), data.as_slice()))
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether the session recorded a color-manipulating edit (an Adjust
+    /// Color commit): the on-disk pixels no longer describe the file's
+    /// original tagged values, so an embedded profile must not be
+    /// preserved into a save.
+    pub fn color_edits_recorded(&self) -> bool {
+        self.done
+            .iter()
+            .any(|op| matches!(op, ImageEditOp::AdjustColor(_)))
     }
 
     /// The resolution override the session records, if any: the dpi of the
@@ -959,6 +1035,14 @@ impl AdjustSize {
 /// bytes: only the formats whose encoders this build drives expose DPI
 /// metadata (PNG's pHYs chunk, JPEG's JFIF density).
 pub fn resolution_writable(format_label: &str) -> bool {
+    matches!(format_label, "PNG" | "JPEG")
+}
+
+/// Whether a saved file labeled `format_label` can carry an embedded ICC
+/// profile in bytes this build writes: PNG's `iCCP` chunk and JPEG's APP2
+/// `ICC_PROFILE` segments (#451). The pane only offers profile assignment
+/// on these, so an assigned profile is never silently dropped.
+pub fn profile_embeddable(format_label: &str) -> bool {
     matches!(format_label, "PNG" | "JPEG")
 }
 
@@ -1679,6 +1763,129 @@ mod tests {
         assert!(png_set_dpi(b"not a png", 72).is_none());
     }
 
+    // --- #451: ColorSync profile ops ---
+
+    #[test]
+    fn assigning_a_profile_tags_without_touching_pixels_and_is_undoable() {
+        let mut edits = ImageEdits::default();
+        let op = ImageEditOp::AssignProfile {
+            name: "Display P3".into(),
+            data: vec![1, 2, 3],
+        };
+        assert_eq!(op.label(), "Assign ColorSync Profile");
+        assert_eq!(
+            op.clone().apply_size((10, 8)),
+            (10, 8),
+            "a tag never resizes"
+        );
+        assert_eq!(
+            op.apply_to(ViewOrientation::default()),
+            ViewOrientation::default(),
+            "a tag never turns the view"
+        );
+        let op = ImageEditOp::AssignProfile {
+            name: "Display P3".into(),
+            data: vec![1, 2, 3],
+        };
+        edits.apply(op);
+        assert!(edits.is_dirty(), "an assignment is a recorded edit");
+        assert_eq!(
+            edits.session_profile(),
+            Some(("Display P3", [1u8, 2, 3].as_slice())),
+            "the session carries the tag"
+        );
+        let pixels = sample(4, 2);
+        assert_eq!(
+            edits.apply_to_pixels(pixels.clone(), 1.0),
+            pixels,
+            "assignment never changes pixel values"
+        );
+        edits.undo();
+        assert_eq!(edits.session_profile(), None, "undo drops the tag");
+    }
+
+    #[test]
+    fn reassigning_replaces_the_session_tag_and_a_baked_save_clears_it() {
+        let mut edits = ImageEdits::default();
+        edits.apply(ImageEditOp::AssignProfile {
+            name: "First".into(),
+            data: vec![1],
+        });
+        edits.apply(ImageEditOp::AssignProfile {
+            name: "Second".into(),
+            data: vec![2],
+        });
+        assert_eq!(
+            edits.session_profile().map(|(name, _)| name),
+            Some("Second")
+        );
+        edits.mark_saved();
+        assert_eq!(
+            edits.session_profile(),
+            None,
+            "the written file now carries the tag itself"
+        );
+    }
+
+    #[test]
+    fn a_color_adjustment_between_assignments_does_not_change_the_tag() {
+        let mut edits = ImageEdits::default();
+        edits.apply(ImageEditOp::AssignProfile {
+            name: "P3".into(),
+            data: vec![9],
+        });
+        edits.apply(ImageEditOp::AdjustColor(
+            crate::image_adjust::ColorAdjustments::default().with_exposure(0.5),
+        ));
+        assert_eq!(edits.session_profile().map(|(name, _)| name), Some("P3"));
+        assert!(
+            edits.color_edits_recorded(),
+            "the color edit disqualifies embedded-profile preservation"
+        );
+        edits.undo();
+        assert!(!edits.color_edits_recorded());
+    }
+
+    #[test]
+    fn converting_replays_the_pixel_transform_and_updates_the_tag() {
+        let mut edits = ImageEdits::default();
+        // The working pixels are sRGB (empty from_data). The commit pane
+        // refuses unusable profiles, so replay uses a profile the host can
+        // apply — synthesized from the host's named Display P3 space when
+        // available.
+        let Some(p3) = (cfg!(target_os = "macos")).then(|| {
+            crate::image_colorsync::named_space_icc_data("kCGColorSpaceDisplayP3").unwrap()
+        }) else {
+            return;
+        };
+        edits.apply(ImageEditOp::ConvertProfile {
+            name: "Display P3".into(),
+            data: p3.clone(),
+            from_name: String::new(),
+            from_data: Vec::new(),
+        });
+        assert_eq!(
+            edits.session_profile().map(|(name, _)| name),
+            Some("Display P3")
+        );
+        let mut original = sample(2, 1);
+        original.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        let converted = edits.apply_to_pixels(original.clone(), 1.0);
+        // sRGB red re-encoded as P3 values is no longer (255, 0, 0) — the
+        // transform moved the numbers while keeping the colorimetry.
+        assert_ne!(
+            converted.get_pixel(0, 0).0[..3],
+            original.get_pixel(0, 0).0[..3],
+            "the convert op color-matches the pixels"
+        );
+        edits.undo();
+        assert_eq!(
+            edits.apply_to_pixels(original.clone(), 1.0),
+            original,
+            "undo drops both the transform and the tag"
+        );
+    }
+
     #[test]
     fn jpeg_bytes_carry_the_jfif_density_after_injection() {
         use std::io::Cursor;
@@ -1696,5 +1903,7 @@ mod tests {
         assert!(jpeg_set_dpi(b"nope", 72).is_none());
         assert!(resolution_writable("PNG") && resolution_writable("JPEG"));
         assert!(!resolution_writable("WebP") && !resolution_writable("BMP"));
+        assert!(profile_embeddable("PNG") && profile_embeddable("JPEG"));
+        assert!(!profile_embeddable("TIFF") && !profile_embeddable("GIF"));
     }
 }

@@ -17,8 +17,43 @@ pub(crate) struct Turned {
     /// The Adjust Color panel's draft folded in as the live preview (#450);
     /// neutral while the panel is closed, so the key stays cheap to compare.
     preview: ColorAdjustments,
+    /// The active Soft Proof's name (#451), so toggling or re-choosing a
+    /// proof re-derives. The bytes ride with the work, not the key.
+    proof: Option<String>,
     /// `None` while the background derivation runs.
     pub(crate) image: Option<Arc<RenderImage>>,
+}
+
+/// The display rasters hold BGRA bytes (GPUI's metal layout), but the
+/// ColorSync matching passes (#451) need true RGBA channel order.
+fn swap_rb(pixels: &mut RgbaImage) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+}
+
+/// The #451 display passes over one derived frame: the session's profile
+/// tag first (an assignment previews the reinterpretation of the values in
+/// the assigned space, exactly like Preview's Assign Profile), then the
+/// Soft Proof simulation when it is on. Both run through omni-core's
+/// ColorSync seam and leave the file untouched.
+fn apply_color_display_passes(
+    mut pixels: RgbaImage,
+    edits: &ImageEdits,
+    proof: Option<&[u8]>,
+) -> RgbaImage {
+    let tag = edits.session_profile().map(|(_, data)| data);
+    if let Some(tag) = tag
+        && let Some(matched) = omni_core::image_colorsync::to_srgb(&pixels, Some(tag))
+    {
+        pixels = matched;
+    }
+    if let Some(proof) = proof
+        && let Some(proofed) = omni_core::image_colorsync::soft_proof(&pixels, proof)
+    {
+        pixels = proofed;
+    }
+    pixels
 }
 
 /// Every frame of `source` derived through `edits`, with the Adjust Color
@@ -30,6 +65,7 @@ fn derive_frames(
     edits: &ImageEdits,
     scale: f64,
     preview: &ColorAdjustments,
+    proof: Option<&[u8]>,
 ) -> Option<Arc<RenderImage>> {
     let mut frames = Vec::with_capacity(source.frame_count());
     for index in 0..source.frame_count() {
@@ -40,14 +76,27 @@ fn derive_frames(
             source.as_bytes(index)?.to_vec(),
         )?;
         let pixels = edits.apply_to_pixels(pixels, scale);
-        let pixels = if preview.is_neutral() {
+        let mut pixels = if preview.is_neutral() {
             pixels
         } else {
             preview.apply(pixels)
         };
+        if tag_or_proof_present(edits, proof) {
+            // The matching passes need true channel order; the raster is
+            // BGRA (see rgba_to_bgra_frame), so swap around each pass.
+            swap_rb(&mut pixels);
+            pixels = apply_color_display_passes(pixels, edits, proof);
+            swap_rb(&mut pixels);
+        }
         frames.push(Frame::from_parts(pixels, 0, 0, source.delay(index)));
     }
     Some(Arc::new(RenderImage::new(frames)))
+}
+
+/// Whether any ColorSync display pass has work to do (#451), so clean
+/// derivations never pay for a swap.
+fn tag_or_proof_present(edits: &ImageEdits, proof: Option<&[u8]>) -> bool {
+    edits.session_profile().is_some() || proof.is_some()
 }
 
 impl ImageView {
@@ -103,6 +152,9 @@ impl ImageView {
     ) -> Option<Arc<RenderImage>> {
         let edits = self.edits.clone();
         let preview = self.adjust_preview().unwrap_or_default();
+        let proof = self
+            .active_proof()
+            .map(|(name, data)| (name.to_owned(), data.to_vec()));
         // The display raster is the file's pixels thumbnailed: one uniform
         // scale maps full-resolution crop/resize geometry onto it.
         let scale = self
@@ -112,10 +164,13 @@ impl ImageView {
                 f64::from(source.size(0).width.0.max(1)) / base_w
             })
             .unwrap_or(1.0);
+        let proof_key = proof.as_ref().map(|(name, _)| name.clone());
+        let work_proof_key = proof_key.clone();
         if let Some(turned) = &self.turned
             && turned.source == source.id
             && turned.edits == edits
             && turned.preview == preview
+            && turned.proof == proof_key
         {
             return turned.image.clone();
         }
@@ -125,13 +180,21 @@ impl ImageView {
             source: id,
             edits: edits.clone(),
             preview,
+            proof: proof_key,
             image: None,
         });
         let work_edits = edits.clone();
         let work_preview = preview;
-        let work = cx
-            .background_executor()
-            .spawn(async move { derive_frames(&source, &work_edits, scale, &work_preview) });
+        let work_proof = proof.map(|(_, data)| data);
+        let work = cx.background_executor().spawn(async move {
+            derive_frames(
+                &source,
+                &work_edits,
+                scale,
+                &work_preview,
+                work_proof.as_deref(),
+            )
+        });
         cx.spawn(async move |this, cx| {
             let image = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -139,6 +202,7 @@ impl ImageView {
                     && turned.source == id
                     && turned.edits == edits
                     && turned.preview == preview
+                    && turned.proof == work_proof_key
                 {
                     turned.image = image;
                     // A fresh previewed raster is the histogram's source

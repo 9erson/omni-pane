@@ -109,6 +109,27 @@ pub(crate) enum ImageViewCommand {
         resample: bool,
         dpi: u32,
     },
+    /// Open the ColorSync profile picker (#451) in Assign mode: choosing a
+    /// local profile records one undoable tag the next save embeds.
+    AssignProfile,
+    /// Open the profile picker (#451) in Convert mode: choosing a local
+    /// profile color-matches the pixels into it as one undoable op.
+    ConvertProfile,
+    /// Open the profile picker (#451) in Soft Proof mode: choosing a local
+    /// output profile turns on the proof preview over the canvas.
+    SoftProofProfile,
+    /// Flip the Soft Proof preview on or off (#451). Offered only while a
+    /// proof profile is chosen; the file is never touched.
+    ToggleSoftProof,
+    /// Commit the picker's chosen local profile (#451) in its mode: an
+    /// undoable Assign tag, an undoable Convert color-match, or the Soft
+    /// Proof preview source. The index names the picker's profile list, so
+    /// the verb stays `Copy` — the bytes resolve at dispatch. No palette
+    /// row.
+    CommitProfile {
+        mode: ProfileMode,
+        index: usize,
+    },
     /// One-click convert presets. Each is refused (clear pill, nothing
     /// written) when the source exceeds the 50-megapixel input cap, and a
     /// source already in the target format never offers the command.
@@ -163,7 +184,7 @@ pub(crate) enum ImageViewCommand {
 
 impl ImageViewCommand {
     // These operations reopen the source as a single raster (page zero).
-    pub(crate) fn requires_single_raster(self) -> bool {
+    pub(crate) fn requires_single_raster(&self) -> bool {
         self.preset().is_some()
             || matches!(
                 self,
@@ -187,13 +208,18 @@ impl ImageViewCommand {
                     | Self::CommitAdjustColor(_)
                     | Self::ApplyCrop { .. }
                     | Self::ResizeTo { .. }
+                    | Self::AssignProfile
+                    | Self::ConvertProfile
+                    | Self::SoftProofProfile
+                    | Self::ToggleSoftProof
+                    | Self::CommitProfile { .. }
                     // Save Copy decodes upright pixels and writes one frame;
                     // a multi-page container would silently flatten.
                     | Self::SaveCopy
             )
     }
 
-    pub(crate) fn is_tiff_command(self) -> bool {
+    pub(crate) fn is_tiff_command(&self) -> bool {
         matches!(
             self,
             Self::NextPage
@@ -209,7 +235,7 @@ impl ImageViewCommand {
     /// command↔preset bijection: applicability, dispatch routing, the
     /// Inspector transforms list and execution all read it instead of
     /// re-listing the transform variants.
-    pub(crate) const fn preset(self) -> Option<omni_core::media_transforms::MediaPreset> {
+    pub(crate) const fn preset(&self) -> Option<omni_core::media_transforms::MediaPreset> {
         use omni_core::media_transforms::MediaPreset;
         match self {
             Self::ConvertToPng => Some(MediaPreset::ConvertToPng),
@@ -273,6 +299,11 @@ impl ImageViewCommand {
             | Self::ResetAdjustColor
             | Self::CommitAdjustColor(_)
             | Self::ResizeTo { .. }
+            | Self::AssignProfile
+            | Self::ConvertProfile
+            | Self::SoftProofProfile
+            | Self::ToggleSoftProof
+            | Self::CommitProfile { .. }
             | Self::ToggleSvgSource
             | Self::ToggleEdit
             | Self::Undo
@@ -284,6 +315,15 @@ impl ImageViewCommand {
             | Self::SelectRepresentation(_) => None,
         }
     }
+}
+
+/// What the ColorSync profile picker (#451) commits: the verb names the
+/// mode; the profile itself rides the picker's list by index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum ProfileMode {
+    Assign,
+    Convert,
+    SoftProof,
 }
 
 /// PDF viewer verbs.
@@ -832,7 +872,7 @@ impl ViewerCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::ImageViewCommand;
+    use super::{ImageViewCommand, ProfileMode};
     use omni_core::media_transforms::MediaPreset;
 
     #[test]
@@ -897,6 +937,14 @@ mod tests {
             ImageViewCommand::ResetAdjustColor,
             ImageViewCommand::ToggleSvgSource,
             ImageViewCommand::SelectRepresentation(1),
+            ImageViewCommand::AssignProfile,
+            ImageViewCommand::ConvertProfile,
+            ImageViewCommand::SoftProofProfile,
+            ImageViewCommand::ToggleSoftProof,
+            ImageViewCommand::CommitProfile {
+                mode: ProfileMode::Assign,
+                index: 0,
+            },
         ];
         for verb in verbs {
             assert_eq!(verb.preset(), None, "{verb:?}");

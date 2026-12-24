@@ -1605,3 +1605,218 @@ fn adjust_color_refuses_on_unwritable_sources(cx: &mut TestAppContext) {
         "an animated source has no honest in-place save"
     );
 }
+
+// --- #451: ColorSync profiles, assignment and soft proofing ---
+
+/// One real ICC profile (the host's sRGB), written into a fixture folder
+/// the picker seam can list.
+fn profile_dir(dir: &Path) -> PathBuf {
+    let profiles = dir.join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    let icc = omni_core::image_colorsync::srgb_icc_data().expect("host sRGB profile");
+    std::fs::write(profiles.join("sRGB.icc"), &icc).unwrap();
+    profiles
+}
+
+#[gpui::test]
+fn assign_profile_records_an_undoable_tag_and_reports_it(cx: &mut TestAppContext) {
+    let h = harness(cx, "assign-icc", "photo.png", |dir| {
+        png(&dir.join("photo.png"), 20, 16);
+        profile_dir(dir);
+    });
+    assert!(
+        h.palette(cx)
+            .iter()
+            .any(|l| l == "Assign ColorSync Profile…")
+    );
+
+    let view = h.view(cx);
+    cx.update(|cx| {
+        let profiles = h.dir.join("profiles");
+        view.update(cx, |image, cx| {
+            image.open_profile_picker_from(
+                crate::viewer_commands::ProfileMode::Assign,
+                &[profiles],
+                cx,
+            );
+        })
+    });
+    assert!(cx.update(|cx| view.read(cx).profile_picker_open()));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).profile_picker_mode()),
+        Some(crate::viewer_commands::ProfileMode::Assign)
+    );
+    assert_eq!(cx.update(|cx| view.read(cx).profile_picker_count()), 1);
+
+    h.run(
+        cx,
+        ImageViewCommand::CommitProfile {
+            mode: crate::viewer_commands::ProfileMode::Assign,
+            index: 0,
+        },
+    );
+    let view = h.view(cx);
+    assert!(!cx.update(|cx| view.read(cx).profile_picker_open()));
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    let name = cx
+        .update(|cx| view.read(cx).effective_profile_name())
+        .unwrap();
+    assert!(
+        name.contains("sRGB"),
+        "the assigned tag names the profile: {name}"
+    );
+    assert!(
+        cx.update(|cx| view.read(cx).metadata())
+            .iter()
+            .any(|(key, value)| key == "Color Profile" && *value == name),
+        "the Inspector reports the assigned profile"
+    );
+
+    // Undo drops both the tag and the dirty state.
+    h.run(cx, ImageViewCommand::Undo);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).effective_profile_name()),
+        None,
+        "an untagged fixture reports no profile"
+    );
+}
+
+#[gpui::test]
+fn assign_profile_is_refused_where_the_tag_cannot_be_embedded(cx: &mut TestAppContext) {
+    // TIFF can be saved in place but this build writes no ICC chunks into
+    // TIFF bytes, so the verb is honestly absent rather than silently
+    // dropped on save.
+    let h = harness(cx, "assign-tiff", "page.tiff", |dir| {
+        image::DynamicImage::new_rgba8(8, 8)
+            .save_with_format(&dir.join("page.tiff"), image::ImageFormat::Tiff)
+            .unwrap();
+        profile_dir(dir);
+    });
+    let palette = h.palette(cx);
+    assert!(!palette.iter().any(|l| l == "Assign ColorSync Profile…"));
+    assert!(
+        palette.iter().any(|l| l == "Soft Proof with Profile…"),
+        "proving is a preview, so decode-only-adjacent formats stay eligible"
+    );
+}
+
+#[gpui::test]
+fn soft_proof_toggles_without_dirtying_the_file(cx: &mut TestAppContext) {
+    let h = harness(cx, "soft-proof", "photo.png", |dir| {
+        png(&dir.join("photo.png"), 16, 16);
+        profile_dir(dir);
+    });
+    assert!(!h.palette(cx).iter().any(|l| l == "Toggle Soft Proof"));
+
+    let view = h.view(cx);
+    cx.update(|cx| {
+        let profiles = h.dir.join("profiles");
+        view.update(cx, |image, cx| {
+            image.open_profile_picker_from(
+                crate::viewer_commands::ProfileMode::SoftProof,
+                &[profiles],
+                cx,
+            );
+        })
+    });
+    h.run(
+        cx,
+        ImageViewCommand::CommitProfile {
+            mode: crate::viewer_commands::ProfileMode::SoftProof,
+            index: 0,
+        },
+    );
+    let view = h.view(cx);
+    let (proof_name, enabled) = cx
+        .update(|cx| view.read(cx).soft_proof_state())
+        .expect("choosing a proof turns the preview on");
+    assert!(enabled);
+    assert!(
+        proof_name.contains("sRGB"),
+        "the proof is the host sRGB: {proof_name}"
+    );
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    assert!(h.palette(cx).iter().any(|l| l == "Toggle Soft Proof"));
+
+    h.run(cx, ImageViewCommand::ToggleSoftProof);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).soft_proof_state())
+            .map(|(_, enabled)| enabled),
+        Some(false)
+    );
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+}
+
+#[gpui::test]
+fn convert_profile_color_matches_as_one_undoable_op(cx: &mut TestAppContext) {
+    let h = harness(cx, "convert-icc", "photo.png", |dir| {
+        png(&dir.join("photo.png"), 16, 16);
+        profile_dir(dir);
+    });
+    let view = h.view(cx);
+    cx.update(|cx| {
+        let profiles = h.dir.join("profiles");
+        view.update(cx, |image, cx| {
+            image.open_profile_picker_from(
+                crate::viewer_commands::ProfileMode::Convert,
+                &[profiles],
+                cx,
+            );
+        })
+    });
+    h.run(
+        cx,
+        ImageViewCommand::CommitProfile {
+            mode: crate::viewer_commands::ProfileMode::Convert,
+            index: 0,
+        },
+    );
+    let view = h.view(cx);
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    assert!(
+        cx.update(|cx| view.read(cx).effective_profile_name())
+            .is_some_and(|name| name.contains("sRGB"))
+    );
+    h.run(cx, ImageViewCommand::Undo);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).effective_profile_name()), None);
+}
+
+#[gpui::test]
+fn a_save_of_an_assigned_fixture_embeds_the_profile(cx: &mut TestAppContext) {
+    // The byte-level seam the explicit save uses: encode a fixture PNG,
+    // record an AssignProfile op, and the injected bytes carry exactly the
+    // assigned profile (acceptance: assignment embeds on save).
+    let icc = omni_core::image_colorsync::srgb_icc_data().unwrap();
+    let mut edits = omni_core::image_edit::ImageEdits::default();
+    edits.apply(omni_core::image_edit::ImageEditOp::AssignProfile {
+        name: "Display P3".into(),
+        data: icc.clone(),
+    });
+    let png = {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(4, 4))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    };
+    let tagged = crate::viewer::inject_color_profile_for_test(png.clone(), "PNG", &edits, None);
+    let (name, extracted) = omni_core::image_color::png_extract_icc(&tagged).unwrap();
+    assert_eq!(name, "Display P3");
+    assert_eq!(extracted, icc);
+
+    // The preservation rule: a formerly tagged file's pixels were
+    // normalized to the sRGB working space, so a save without an
+    // assignment re-tags sRGB rather than re-embedding a stale tag.
+    let edits = omni_core::image_edit::ImageEdits::default();
+    let p3 = omni_core::image_colorsync::named_space_icc_data("kCGColorSpaceDisplayP3").unwrap();
+    let retagged = crate::viewer::inject_color_profile_for_test(
+        png.clone(),
+        "PNG",
+        &edits,
+        Some(&("P3".to_owned(), p3)),
+    );
+    let (name, _) = omni_core::image_color::png_extract_icc(&retagged).unwrap();
+    assert_eq!(name, "sRGB");
+}

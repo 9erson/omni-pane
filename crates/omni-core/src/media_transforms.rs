@@ -1107,11 +1107,16 @@ pub fn decode_upright(source: &Path) -> Result<image::RgbaImage, String> {
     if crate::viewer::detect_image_format(source)
         .is_some_and(crate::viewer::is_imageio_decode_format)
     {
+        // The ImageIO seam draws into the sRGB working space, which
+        // color-matches the container's embedded profile (#451).
         return decode_native_image(source, None).map(image::DynamicImage::into_rgba8);
     }
-    Ok(oriented_rgba(
-        decode_raster(source)?,
-        exif_orientation(source),
+    // #451: `image`-crate decode ignores embedded ICC profiles, so pixels
+    // from a profile-carrying PNG/JPEG are color-matched to sRGB here —
+    // the same normalization the viewer's live display path applies.
+    Ok(crate::image_color::decode_color_managed(
+        source,
+        oriented_rgba(decode_raster(source)?, exif_orientation(source)),
     ))
 }
 

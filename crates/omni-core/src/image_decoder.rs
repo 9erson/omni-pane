@@ -96,6 +96,13 @@ pub struct ImageIODecoder;
 
 #[cfg(target_os = "macos")]
 mod imageio {
+    /// The sRGB working space the decode draws into (#451): Core Graphics
+    /// color-matches the source's embedded ICC profile into it.
+    fn srgb_working_space() -> Option<CFRetained<CGColorSpace>> {
+        let name = CFString::from_str("kCGColorSpaceSRGB");
+        CGColorSpace::with_name(Some(&name))
+    }
+
     use super::{ImageDecodeSeam, ImageIODecoder};
     use crate::image_reps::{ImageAuxKind, ImageRepresentation, auxiliary_grayscale};
     use crate::media_transforms::NativeImageInfo;
@@ -494,10 +501,15 @@ mod imageio {
             }
 
             // Redraw into a fixed RGBA8 layout so every source pixel format
-            // (float HDR, 16-bit, grayscale, BGRA) converts through Core
-            // Graphics into the buffer the viewer expects. ByteOrder32Big +
-            // PremultipliedLast yields memory-order R,G,B,A bytes.
-            let space = CGColorSpace::new_device_rgb();
+            // (float HDR, 16-bit, grayscale, CMYK, wide-gamut) converts
+            // through Core Graphics into the buffer the viewer expects.
+            // #451: the target is the sRGB *working space*, not device RGB,
+            // so Core Graphics color-matches the source's embedded profile
+            // (Display P3, Adobe RGB, CMYK printer spaces) the way
+            // ColorSync does — wide-gamut sources no longer render as if
+            // their values were sRGB. ByteOrder32Big + PremultipliedLast
+            // yields memory-order R,G,B,A bytes.
+            let space = srgb_working_space();
             let bitmap_info =
                 CGImageByteOrderInfo::Order32Big.0 | CGImageAlphaInfo::PremultipliedLast.0;
             let context = unsafe {
