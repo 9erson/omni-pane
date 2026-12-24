@@ -12,7 +12,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Sizable,
     button::Button,
-    menu::{ContextMenuExt, PopupMenu},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
 };
 use omni_core::document_draft::DocumentDraft;
 use omni_core::document_text::{self, Align, Document as SharedDocument, Source};
@@ -213,7 +213,61 @@ pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands:
     match cmd {
         DocCommand::Review(DocPanel::Outline) => true,
         DocCommand::Review(_) | DocCommand::Export(_) => format == DocFormat::Docx,
+        // #405: the title level only appears where a format can store it
+        // (the cycle hides it on ODT for the same reason).
+        DocCommand::SetHeading(0) => format != DocFormat::Odt,
         _ => true,
+    }
+}
+
+/// #405: the Edit-mode heading picker's rows — the registry's own labels
+/// and commands, with the title hidden where the format cannot store one.
+pub(crate) fn heading_picker_rows(format: DocFormat) -> Vec<(&'static str, DocCommand)> {
+    let mut rows: Vec<(&'static str, DocCommand)> = Vec::with_capacity(8);
+    if format != DocFormat::Odt {
+        rows.push(("Title", DocCommand::SetHeading(0)));
+    }
+    for level in 1..=6u8 {
+        rows.push((level_label(level), DocCommand::SetHeading(level)));
+    }
+    rows.push(("Body Text", DocCommand::ClearHeading));
+    rows
+}
+
+/// #405: the Edit-mode list-kind picker's rows — registry labels and
+/// commands, with the explicit none last.
+pub(crate) fn list_picker_rows() -> Vec<(&'static str, DocCommand)> {
+    use omni_core::document_text::ListKind;
+    vec![
+        (
+            level_list_label(ListKind::Bullet),
+            DocCommand::SetListKind(ListKind::Bullet),
+        ),
+        (
+            level_list_label(ListKind::Ordered),
+            DocCommand::SetListKind(ListKind::Ordered),
+        ),
+        ("No List", DocCommand::ClearList),
+    ]
+}
+
+/// Heading picker labels for levels 1..=6.
+fn level_label(level: u8) -> &'static str {
+    match level {
+        1 => "Heading 1",
+        2 => "Heading 2",
+        3 => "Heading 3",
+        4 => "Heading 4",
+        5 => "Heading 5",
+        _ => "Heading 6",
+    }
+}
+
+/// List picker labels per kind.
+fn level_list_label(kind: omni_core::document_text::ListKind) -> &'static str {
+    match kind {
+        omni_core::document_text::ListKind::Bullet => "Bulleted List",
+        omni_core::document_text::ListKind::Ordered => "Numbered List",
     }
 }
 
@@ -2435,6 +2489,10 @@ impl DocxView {
             ),
             DocCommand::CycleHeading => self.cycle_heading(window, cx),
             DocCommand::ToggleList => self.toggle_list(window, cx),
+            DocCommand::SetHeading(level) => self.set_heading_level(Some(level), window, cx),
+            DocCommand::ClearHeading => self.set_heading_level(None, window, cx),
+            DocCommand::SetListKind(kind) => self.set_list_kind(Some(kind), window, cx),
+            DocCommand::ClearList => self.set_list_kind(None, window, cx),
             DocCommand::AddParagraph => self.add_paragraph(window, cx),
             DocCommand::RemoveParagraph => self.remove_paragraph(window, cx),
             DocCommand::NextCell => self.step_cell(true, window, cx),
@@ -2640,6 +2698,86 @@ impl DocxView {
         self.status(message, cx);
     }
 
+    /// #405: the compact Edit-mode control row — bold, italic and the
+    /// heading/list pickers, every button dispatching a registry command
+    /// through the same funnel as the palette and context menu.
+    fn control_row(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::commands::Command;
+        use crate::viewer_commands::ViewerCommand;
+        let run = self.shell.workspace_run.clone();
+        let button = |id: &'static str, label: &'static str, command: DocCommand| {
+            let run = run.clone();
+            let command = Command::Viewer(ViewerCommand::Doc(command));
+            let name = crate::command_registry::palette_label(&command).unwrap_or(label);
+            Button::new(id)
+                .label(label)
+                .small()
+                .tooltip(crate::commands::tooltip_text(name, command, window))
+                .on_click(move |_, window, cx| {
+                    if let Some(run) = &run {
+                        run(command, window, cx);
+                    }
+                })
+        };
+        let picker =
+            |id: &'static str, label: &'static str, rows: Vec<(&'static str, DocCommand)>| {
+                let run = run.clone();
+                let commands: Vec<(String, Command)> = rows
+                    .into_iter()
+                    .map(|(label, command)| {
+                        (
+                            crate::command_registry::palette_label(&Command::Viewer(
+                                ViewerCommand::Doc(command),
+                            ))
+                            .unwrap_or(label)
+                            .to_owned(),
+                            Command::Viewer(ViewerCommand::Doc(command)),
+                        )
+                    })
+                    .collect();
+                Button::new(id)
+                    .label(label)
+                    .small()
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu;
+                        let run = run.clone();
+                        for (name, command) in commands.iter() {
+                            let run = run.clone();
+                            let command = *command;
+                            menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                                move |_, window, cx| {
+                                    if let Some(run) = &run {
+                                        run(command, window, cx);
+                                    }
+                                },
+                            ));
+                        }
+                        menu
+                    })
+            };
+        div()
+            .id("docx-controls")
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(button("doc-control-bold", "B", DocCommand::Bold))
+            .child(button("doc-control-italic", "I", DocCommand::Italic))
+            .child(picker(
+                "doc-control-heading",
+                "Heading",
+                heading_picker_rows(self.format),
+            ))
+            .child(picker("doc-control-list", "List", list_picker_rows()))
+            .into_any_element()
+    }
+
     fn find_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         use crate::commands::Command;
         use crate::viewer_commands::ViewerCommand;
@@ -2811,13 +2949,35 @@ impl DocxView {
         };
         // ODT has no title level to store; DOCX and RTF do.
         let title = self.format != DocFormat::Odt;
-        let mut level = None;
         let _ = self.draft.edit(range.clone(), |doc| {
-            level = document_text::cycle_heading(doc, range.clone(), title);
+            document_text::cycle_heading(doc, range.clone(), title);
             Ok(range.clone())
         });
+        self.report_heading(range.start, cx);
+    }
+
+    /// The explicit heading setter behind `SetHeading`/`ClearHeading`
+    /// (#405): same model op, same report as the cycle.
+    fn set_heading_level(
+        &mut self,
+        level: Option<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(range) = self.edit_target(window, cx) else {
+            return;
+        };
+        let _ = self.draft.edit(range.clone(), |doc| {
+            document_text::set_heading(doc, range.clone(), level);
+            Ok(range.clone())
+        });
+        self.report_heading(range.start, cx);
+    }
+
+    /// What landed on the first paragraph the caret touches.
+    fn report_heading(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.status(
-            match level {
+            match document_text::heading_at(self.draft.document(), offset) {
                 None => "Headings do not apply inside tables.".to_owned(),
                 Some(None) => "Paragraph is body text.".to_owned(),
                 Some(Some(0)) => "Paragraph is the title.".to_owned(),
@@ -2831,13 +2991,35 @@ impl DocxView {
         let Some(range) = self.edit_target(window, cx) else {
             return;
         };
-        let mut kind = None;
         let _ = self.draft.edit(range.clone(), |doc| {
-            kind = document_text::toggle_list(doc, range.clone());
+            document_text::toggle_list(doc, range.clone());
             Ok(range.clone())
         });
+        self.report_list(range.start, cx);
+    }
+
+    /// The explicit list-kind setter behind `SetListKind`/`ClearList`
+    /// (#405): same model op, same report as the toggle.
+    fn set_list_kind(
+        &mut self,
+        kind: Option<document_text::ListKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(range) = self.edit_target(window, cx) else {
+            return;
+        };
+        let _ = self.draft.edit(range.clone(), |doc| {
+            document_text::set_list(doc, range.clone(), kind);
+            Ok(range.clone())
+        });
+        self.report_list(range.start, cx);
+    }
+
+    /// What landed on the first paragraph the caret touches.
+    fn report_list(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.status(
-            match kind {
+            match document_text::list_at(self.draft.document(), offset) {
                 None => "Lists apply to body paragraphs only.",
                 Some(None) => "Paragraph is outside any list.",
                 Some(Some(document_text::ListKind::Bullet)) => "Paragraph is in a bulleted list.",
@@ -3969,6 +4151,9 @@ impl Render for DocxView {
                     .flex_col()
                     .when(self.find.open, |frame| {
                         frame.child(self.find_bar(window, cx))
+                    })
+                    .when(self.edit_loaded, |frame| {
+                        frame.child(self.control_row(window, cx))
                     })
                     .child(editor)
                     .into_any_element()

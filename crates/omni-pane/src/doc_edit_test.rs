@@ -251,6 +251,134 @@ fn formatting_applies_from_every_surface_and_survives_reopening(cx: &mut TestApp
     }
 }
 
+/// #405: the explicit heading and list setters dispatch identically on
+/// every editable format — same rows, same draft effect, same round trip.
+#[gpui::test]
+fn the_control_matrix_dispatches_identically_across_formats(cx: &mut TestAppContext) {
+    use crate::docx::{DocFormat, doc_menu_row_applies};
+    for format in FORMATS {
+        let f = Fixture::editing(cx, format, &["alpha beta", "gamma delta"]);
+        // Every new row is registered on every editable format (Title is
+        // gated off ODT, which cannot store one).
+        let mut expected = [
+            DocCommand::SetHeading(2),
+            DocCommand::SetHeading(6),
+            DocCommand::ClearHeading,
+            DocCommand::SetListKind(ListKind::Bullet),
+            DocCommand::SetListKind(ListKind::Ordered),
+            DocCommand::ClearList,
+        ];
+        expected.sort_by_key(|verb| format!("{verb:?}"));
+        let palette: Vec<Command> = f
+            .palette(cx)
+            .into_iter()
+            .filter(|row| matches!(row, Command::Viewer(ViewerCommand::Doc(_))))
+            .collect();
+        for verb in &expected {
+            assert!(palette.contains(&doc(*verb)), "{format} {verb:?}");
+            assert!(
+                doc_menu_row_applies(DocFormat::from_path(&f.path), &doc(*verb)),
+                "{format} {verb:?}"
+            );
+        }
+        let title_stored = format != "odt";
+        assert_eq!(
+            palette.contains(&doc(DocCommand::SetHeading(0))),
+            title_stored,
+            "{format}"
+        );
+        assert_eq!(
+            doc_menu_row_applies(
+                DocFormat::from_path(&f.path),
+                &doc(DocCommand::SetHeading(0))
+            ),
+            title_stored,
+            "{format}"
+        );
+        if title_stored {
+            for verb in [DocCommand::SetHeading(0)] {
+                assert!(palette.contains(&doc(verb)), "{format} {verb:?}");
+            }
+        }
+
+        let level = |doc: &Document, block: usize| match &doc.blocks[block] {
+            Block::Heading { level, .. } => Some(*level),
+            _ => None,
+        };
+        let kind = |doc: &Document, block: usize| match &doc.blocks[block] {
+            Block::Paragraph(paragraph) => paragraph.list.map(|mark| mark.kind),
+            _ => None,
+        };
+
+        // Run styles through the shared commands.
+        f.select(cx, 0..5);
+        f.run(cx, DocCommand::Bold);
+        f.run(cx, DocCommand::Italic);
+        let style = style_at(&f.draft(cx), 0);
+        assert!(style.bold && style.italic, "{format}");
+
+        // Heading levels, title (where storable), and the explicit none.
+        f.select(cx, 13..13);
+        f.run(cx, DocCommand::SetHeading(2));
+        assert_eq!(level(&f.draft(cx), 1), Some(2), "{format}");
+        assert!(f.status(cx).contains("heading 2"), "{format}");
+        if title_stored {
+            f.run(cx, DocCommand::SetHeading(0));
+            assert_eq!(level(&f.draft(cx), 1), Some(0), "{format}");
+            assert!(f.status(cx).contains("title"), "{format}");
+        }
+        f.run(cx, DocCommand::SetHeading(6));
+        assert_eq!(level(&f.draft(cx), 1), Some(6), "{format}");
+        f.run(cx, DocCommand::ClearHeading);
+        assert_eq!(level(&f.draft(cx), 1), None, "{format}");
+        assert!(f.status(cx).contains("body text"), "{format}");
+
+        // List kinds and the explicit none.
+        f.run(cx, DocCommand::SetListKind(ListKind::Bullet));
+        assert_eq!(kind(&f.draft(cx), 1), Some(ListKind::Bullet), "{format}");
+        assert!(f.status(cx).contains("bulleted"), "{format}");
+        f.run(cx, DocCommand::SetListKind(ListKind::Ordered));
+        assert_eq!(kind(&f.draft(cx), 1), Some(ListKind::Ordered), "{format}");
+        assert!(f.status(cx).contains("numbered"), "{format}");
+        f.run(cx, DocCommand::ClearList);
+        assert_eq!(kind(&f.draft(cx), 1), None, "{format}");
+        assert!(f.status(cx).contains("outside any list"), "{format}");
+
+        // The whole matrix survives the round trip.
+        let draft = f.draft(cx);
+        f.command(cx, Command::Save);
+        assert_eq!(f.status(cx), "Saved", "{format}");
+        assert!(!f.dirty(cx));
+        let saved = f.on_disk();
+        assert!(
+            omni_core::document_text::preserves(&draft, &saved),
+            "{format}"
+        );
+        assert!(style_at(&saved, 0).bold && style_at(&saved, 0).italic);
+        assert_eq!(level(&saved, 1), None);
+        assert_eq!(kind(&saved, 1), None);
+    }
+}
+
+/// The title command does not reach an ODT tab at all — the applicability
+/// gate drops it (ODT cannot store a title), so the draft stays savable
+/// and the file untouched. The save-time refusal for titles that arrive by
+/// other means is the classifier's own job (omni-core ODT tests).
+#[gpui::test]
+fn odt_tabs_never_receive_the_title_command(cx: &mut TestAppContext) {
+    let f = Fixture::editing(cx, "odt", &["alpha beta", "gamma delta"]);
+    f.select(cx, 13..13);
+    f.run(cx, DocCommand::SetHeading(0));
+    assert!(matches!(&f.draft(cx).blocks[1], Block::Paragraph(_)));
+    assert!(!f.dirty(cx));
+    f.command(cx, Command::Save);
+    assert_eq!(f.status(cx), "No unsaved changes.");
+    assert_eq!(
+        omni_core::document_text::plain_text(&f.on_disk()),
+        "alpha beta\n\ngamma delta"
+    );
+}
+
 #[gpui::test]
 fn typing_and_formatting_share_one_undo_history(cx: &mut TestAppContext) {
     let f = Fixture::editing(cx, "odt", &["one two"]);
@@ -361,6 +489,13 @@ fn toolbar_palette_and_menu_offer_the_same_edit_verbs(cx: &mut TestAppContext) {
         .collect();
     assert_eq!(live(cx), expected, "the menu offers every row");
     let rows = f.palette(cx);
+    // This fixture is an ODT tab: the Title row rides the #405
+    // `TitledDocument` scope and stays off it (the matrix test covers the
+    // formats that do store a title).
+    let expected: Vec<Command> = expected
+        .into_iter()
+        .filter(|verb| *verb != doc(DocCommand::SetHeading(0)))
+        .collect();
     assert!(expected.iter().all(|verb| rows.contains(verb)));
     let buttons = toolbar(cx);
     assert_eq!(buttons[0].0, Command::Save);
@@ -960,5 +1095,51 @@ fn table_cells_edit_and_save_in_both_formats(cx: &mut TestAppContext) {
         assert_eq!(f.text(cx), "x\n\na\tb");
         f.command(cx, Command::Save);
         assert_eq!(f.status(cx), "Saved");
+    }
+}
+
+/// #405: the Edit-mode control row's pickers carry exactly the registry
+/// rows, under the same labels and the same per-format applicability, and
+/// none of the setters takes a default keybinding away from anything.
+#[test]
+fn the_control_row_pickers_match_the_registry_rows() {
+    use crate::command_registry::{CONTEXT_BINDINGS, palette_label};
+    use crate::docx::{DocFormat, heading_picker_rows, list_picker_rows};
+    let rows = |format| {
+        heading_picker_rows(format)
+            .into_iter()
+            .chain(list_picker_rows())
+    };
+    for format in [DocFormat::Docx, DocFormat::Odt, DocFormat::Rtf] {
+        for (label, command) in rows(format) {
+            // One dispatch truth: every picker row is a registered palette
+            // row with the same label.
+            assert_eq!(palette_label(&doc(command)), Some(label), "{format:?}");
+            // And the same applicability as the context menu.
+            assert!(
+                crate::docx::doc_menu_row_applies(format, &doc(command)),
+                "{format:?} {label}"
+            );
+        }
+    }
+    // ODT cannot store a title: the heading picker hides it there only.
+    assert!(
+        heading_picker_rows(DocFormat::Docx)
+            .iter()
+            .any(|(label, _)| *label == "Title")
+    );
+    assert!(
+        !heading_picker_rows(DocFormat::Odt)
+            .iter()
+            .any(|(label, _)| *label == "Title")
+    );
+    // No default keybinding: formatting toggles stay palette-only.
+    for (_, command) in rows(DocFormat::Docx) {
+        assert!(
+            !CONTEXT_BINDINGS
+                .iter()
+                .any(|(_, bound, _)| bound == &doc(command)),
+            "{command:?} took a default keybinding"
+        );
     }
 }

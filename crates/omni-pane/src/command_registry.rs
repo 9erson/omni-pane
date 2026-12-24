@@ -119,6 +119,10 @@ pub(crate) enum CommandScope {
     /// carries the `.docx` extension, so review panels and Word exports stay
     /// off ODT tabs while shared doc rows remain.
     DocxDocument,
+    /// Title-capable doc verbs (#405): the active tab is a doc tab whose
+    /// format can store a title heading (DOCX and RTF; ODT refuses a title
+    /// at save), so the explicit Title row stays off ODT tabs.
+    TitledDocument,
     /// Edit and save verbs (#542): the active tab is a doc tab. Every doc
     /// format is editable (#402/#404); per-format refusals surface at save.
     EditableDocument,
@@ -1231,6 +1235,69 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         doc(DocCommand::ToggleList),
         CommandScope::EditableDocument,
     ),
+    // #405: explicit heading and list setters — the same controls the
+    // Edit-mode control row dispatches, with an explicit none each. No
+    // default keybindings. The title row rides the `TitledDocument` scope
+    // because ODT cannot store a title heading.
+    spec(
+        "Title",
+        doc(DocCommand::SetHeading(0)),
+        CommandScope::TitledDocument,
+    ),
+    spec(
+        "Heading 1",
+        doc(DocCommand::SetHeading(1)),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Heading 2",
+        doc(DocCommand::SetHeading(2)),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Heading 3",
+        doc(DocCommand::SetHeading(3)),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Heading 4",
+        doc(DocCommand::SetHeading(4)),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Heading 5",
+        doc(DocCommand::SetHeading(5)),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Heading 6",
+        doc(DocCommand::SetHeading(6)),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Body Text",
+        doc(DocCommand::ClearHeading),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Bulleted List",
+        doc(DocCommand::SetListKind(
+            omni_core::document_text::ListKind::Bullet,
+        )),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Numbered List",
+        doc(DocCommand::SetListKind(
+            omni_core::document_text::ListKind::Ordered,
+        )),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "No List",
+        doc(DocCommand::ClearList),
+        CommandScope::EditableDocument,
+    ),
     spec(
         "Add Paragraph",
         doc(DocCommand::AddParagraph),
@@ -1883,6 +1950,22 @@ pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
     doc(DocCommand::Strikethrough),
     doc(DocCommand::CycleHeading),
     doc(DocCommand::ToggleList),
+    // #405: the explicit heading and list setters ride unbound too.
+    doc(DocCommand::SetHeading(0)),
+    doc(DocCommand::SetHeading(1)),
+    doc(DocCommand::SetHeading(2)),
+    doc(DocCommand::SetHeading(3)),
+    doc(DocCommand::SetHeading(4)),
+    doc(DocCommand::SetHeading(5)),
+    doc(DocCommand::SetHeading(6)),
+    doc(DocCommand::ClearHeading),
+    doc(DocCommand::SetListKind(
+        omni_core::document_text::ListKind::Bullet,
+    )),
+    doc(DocCommand::SetListKind(
+        omni_core::document_text::ListKind::Ordered,
+    )),
+    doc(DocCommand::ClearList),
     doc(DocCommand::ToggleMatchCase),
     doc(DocCommand::ReplaceMatch),
     doc(DocCommand::ReplaceAll),
@@ -2625,6 +2708,14 @@ pub(crate) fn scope_applies(
                 && path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+        }),
+        // #405: same gate shape as `DocxDocument`, inverted for the one
+        // format that cannot store a title heading.
+        CommandScope::TitledDocument => viewer.is_some_and(|(kind, path)| {
+            kind == ViewerKind::Doc
+                && !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("odt"))
         }),
     }
 }

@@ -426,6 +426,15 @@ pub(crate) enum DocCommand {
     CycleHeading,
     /// Step the touched paragraphs through bulleted, numbered and no list.
     ToggleList,
+    /// Set the touched paragraphs to an explicit heading level: `0` is the
+    /// title, `1..=6` the heading levels (#405).
+    SetHeading(u8),
+    /// Revert the touched paragraphs to body text (#405).
+    ClearHeading,
+    /// Put the touched body paragraphs into an explicit list kind (#405).
+    SetListKind(omni_core::document_text::ListKind),
+    /// Take the touched paragraphs out of any list (#405).
+    ClearList,
     /// Open the find bar, seeded with the selection (#549).
     OpenFind,
     CloseFind,
@@ -470,6 +479,10 @@ impl DocCommand {
             | Self::Strikethrough
             | Self::CycleHeading
             | Self::ToggleList
+            | Self::SetHeading(_)
+            | Self::ClearHeading
+            | Self::SetListKind(_)
+            | Self::ClearList
             | Self::OpenFind
             | Self::CloseFind
             | Self::FindNext
