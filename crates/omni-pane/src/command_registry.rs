@@ -5,7 +5,8 @@
 use crate::browser::BrowserCommand;
 use crate::commands::{Command, EpubExportScope};
 use crate::viewer_commands::{
-    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, VideoCommand,
+    ViewerCommand,
 };
 use omni_core::{MediaState, Resource, Tab, ViewerKind};
 use std::path::Path;
@@ -19,7 +20,7 @@ pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
 pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
 pub(crate) const KEY_CTX_AUDIO: &str = "AudioViewer";
 pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
-/// #407: ready for later Video bindings and scope gating; no rows yet.
+/// #407: the video viewer surface; its palette rows carry no bindings.
 pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
 /// EPUB reading surface (#383): attached by the reader surface embedded in
 /// the paged view when the pager classifies the file as an EPUB.
@@ -126,6 +127,9 @@ const fn sheet(c: SheetCommand) -> Command {
 }
 const fn audio(c: AudioCommand) -> Command {
     Command::Viewer(ViewerCommand::Audio(c))
+}
+const fn video(c: VideoCommand) -> Command {
+    Command::Viewer(ViewerCommand::Video(c))
 }
 const fn doc(c: DocCommand) -> Command {
     Command::Viewer(ViewerCommand::Doc(c))
@@ -1023,6 +1027,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         "Cancel Audio Export",
         audio(AudioCommand::CancelExport),
         CommandScope::Viewer(ViewerKind::Audio),
+    ),
+    spec(
+        "Play/Pause Video",
+        video(VideoCommand::PlayPause),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Seek Backward",
+        video(VideoCommand::SeekBackward),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Seek Forward",
+        video(VideoCommand::SeekForward),
+        CommandScope::Viewer(ViewerKind::Video),
     ),
     spec(
         "Seek Audio Backward",
@@ -3093,6 +3112,37 @@ mod palette_parity_tests {
         assert!(palette_iter().all(|(_, command)| !matches!(
             command,
             Command::CloseOthers(_) | Command::CloseTabsToRight(_)
+        )));
+    }
+
+    /// #499: video verbs show only on a video tab, dispatch the AVKit verb
+    /// set, and take no binding anywhere; absolute seek stays out.
+    #[test]
+    fn video_rows_gate_on_a_video_tab_without_bindings() {
+        let video_tab = Tab {
+            resource: Resource::Media {
+                path: "/a.mp4".into(),
+                state: MediaState::Video {},
+            },
+            pinned: false,
+            preview: false,
+        };
+        for (label, verb) in [
+            ("Play/Pause Video", VideoCommand::PlayPause),
+            ("Seek Backward", VideoCommand::SeekBackward),
+            ("Seek Forward", VideoCommand::SeekForward),
+        ] {
+            let command = video(verb);
+            assert_eq!(palette_label(&command), Some(label));
+            let on = |tab| command_applies(tab, None, None, None, false, &[], &command, false);
+            assert!(on(Some(&video_tab)));
+            assert!(!on(None));
+            assert!(GLOBAL_SHORTCUTS.iter().all(|(_, c, _)| *c != command));
+            assert!(CONTEXT_BINDINGS.iter().all(|(_, c, _)| *c != command));
+        }
+        assert!(palette_iter().all(|(_, command)| !matches!(
+            command,
+            Command::Viewer(ViewerCommand::Video(VideoCommand::SeekTo(_)))
         )));
     }
 
