@@ -320,6 +320,27 @@ pub(crate) fn set_test_state_file(path: PathBuf) {
 pub(crate) fn clear_test_state_file() {
     TEST_STATE_FILE.with(|slot| *slot.borrow_mut() = None);
 }
+/// The home folder Locations are listed under.
+#[cfg(not(test))]
+fn locations_home() -> PathBuf {
+    home()
+}
+// Tests never list, let alone act on, the real user folders: without an
+// override the home-relative Locations point nowhere.
+#[cfg(test)]
+thread_local! {
+    static TEST_LOCATIONS_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_test_locations_home(path: PathBuf) {
+    TEST_LOCATIONS_HOME.with(|slot| *slot.borrow_mut() = Some(path));
+}
+#[cfg(test)]
+fn locations_home() -> PathBuf {
+    TEST_LOCATIONS_HOME
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| PathBuf::from("/nonexistent-omni-test-home"))
+}
 fn explorer_state_file() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_STATE_FILE.with(|slot| slot.borrow().clone()) {
@@ -469,6 +490,9 @@ pub struct Files {
     /// Which band the selection lives in, so a path that is both a favorite
     /// and a workspace root resolves to the row the user clicked (#269).
     selected_section: RowSection,
+    /// The sidebar section of the selected row; tells apart the copies of a
+    /// shared expanded folder.
+    selected_band: SidebarSection,
     /// Pure multi-selection state for directory tabs (#327): the selected
     /// set plus a fixed anchor and primary row. `selected` mirrors the
     /// primary so every single-path consumer keeps working.
@@ -731,6 +755,7 @@ impl Files {
             favorites,
             collapsed: HashSet::new(),
             selected_section: RowSection::Entry,
+            selected_band: SidebarSection::Workspace,
             selection: omni_core::selection_model::SelectionModel::default(),
             history: DirHistory::new(directory.clone()),
             // #354: every new surface — Explorer sidebar, new directory tab,
@@ -877,6 +902,9 @@ impl Files {
     /// Move `path` to the Trash through the shared async operation runner
     /// (busy guard, undo entry, `FileEvent::Changed`, refresh, selection clear).
     pub fn trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.is_fixed(&path) {
+            return;
+        }
         if let Some(op) = operations::resolve_trash(Some(&path)) {
             self.run(op, None, cx);
         }
@@ -886,6 +914,9 @@ impl Files {
     /// the duplicate when it lands, and pushes the Trash inverse so undo
     /// removes the duplicate.
     pub fn duplicate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.is_fixed(&path) {
+            return;
+        }
         match operations::duplicate(&path) {
             Ok(to) => self.run(Operation::Copy(path, to), None, cx),
             Err(e) => {
@@ -996,7 +1027,12 @@ impl Files {
     /// (#372), resolved through the same pure function render uses.
     #[cfg(test)]
     pub(crate) fn inline_rename_slot_for_test(&self) -> Option<usize> {
-        view::inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows)
+        view::inline_rename_slot(
+            self.edit.as_ref(),
+            self.selected_section,
+            self.selected_band,
+            &self.rows,
+        )
     }
     #[cfg(test)]
     pub(crate) fn inline_input_for_test(&self) -> Entity<InputState> {
@@ -1362,6 +1398,7 @@ impl Files {
         let roots = self.roots.clone();
         let sidebar = SidebarSpec {
             collapsed: self.collapsed.clone(),
+            locations: omni_core::sidebar::locations(&locations_home()),
         };
         // Favorites render in their own section even when the same path is
         // also a workspace root: both rows appear, each with its own identity.
@@ -1504,26 +1541,46 @@ impl Files {
         if self.selected.as_deref() != Some(primary) {
             self.selected = Some(primary.to_path_buf());
         }
-        if self
-            .rows
-            .iter()
-            .any(|r| &r.path == primary && r.section == self.selected_section)
-        {
-            return;
-        }
-        if let Some(row) = self.rows.iter().find(|r| &r.path == primary) {
-            self.selected_section = row.section;
+        let primary = primary.to_path_buf();
+        if let Some(i) = self.row_index(&primary) {
+            self.selected_section = self.rows[i].section;
+            self.selected_band = self.rows[i].band;
         }
     }
 
     fn index(&self) -> Option<usize> {
-        let p = self.selected.as_ref()?;
-        // Section-aware identity: prefer the row in the selected band, then
-        // any row with the same path.
-        self.rows
-            .iter()
-            .position(|r| &r.path == p && r.section == self.selected_section)
-            .or_else(|| self.rows.iter().position(|r| &r.path == p))
+        self.row_index(self.selected.as_ref()?)
+    }
+
+    /// The row `path` means: the one in the selected section and band, else
+    /// in the selected section, else the first one.
+    fn row_index(&self, path: &Path) -> Option<usize> {
+        let at = |exact: &dyn Fn(&Row) -> bool| {
+            self.rows.iter().position(|r| r.path == path && exact(r))
+        };
+        at(&|r| r.section == self.selected_section && r.band == self.selected_band)
+            .or_else(|| at(&|r| r.section == self.selected_section))
+            .or_else(|| at(&|_| true))
+    }
+
+    /// Whether renaming, trashing, moving or cutting `path` would hit a fixed
+    /// Location row (#571). A multi-selection carries only paths, so any
+    /// member that names a fixed row refuses the whole selection.
+    pub(crate) fn is_fixed(&self, path: &Path) -> bool {
+        if self.selection.len() > 1 && self.selection.contains(path) {
+            self.rows
+                .iter()
+                .any(|r| r.section.is_fixed() && self.selection.contains(&r.path))
+        } else {
+            self.row_index(path)
+                .is_some_and(|i| self.rows[i].section.is_fixed())
+        }
+    }
+
+    /// Point the single selection at the clicked `row`'s section.
+    fn mark_selected_row(&mut self, section: RowSection, band: SidebarSection) {
+        self.selected_section = section;
+        self.selected_band = band;
     }
 
     /// Row index of `path` in the current listing (top = 0), if visible.
@@ -2065,6 +2122,9 @@ impl Files {
     /// operation. A selected ancestor folder subsumes its selected
     /// descendants first; same-stem items get distinct copy names.
     pub fn duplicate_many(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.iter().any(|p| self.is_fixed(p)) {
+            return;
+        }
         // Workspace roots cannot be duplicated: skip them instead of
         // failing the whole batch.
         let paths: Vec<PathBuf> = paths
@@ -2129,6 +2189,9 @@ impl Files {
     /// stay blocked: a batch naming one surfaces the rejection without
     /// trashing anything.
     pub fn trash_many(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.iter().any(|p| self.is_fixed(p)) {
+            return;
+        }
         let protected: Vec<PathBuf> = paths
             .iter()
             .filter(|p| self.roots.contains(p) || **p == home())

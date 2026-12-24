@@ -1604,6 +1604,7 @@ impl Workspace {
                         .into_iter()
                         .next()
                         .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                        .filter(|p| !self.explorer.read(cx).is_fixed(p))
                     else {
                         return;
                     };
@@ -1637,6 +1638,10 @@ impl Workspace {
                 let Some(primary) = paths.first().cloned() else {
                     return;
                 };
+                // Fixed rows refuse before any confirmation is offered.
+                if paths.iter().any(|p| files.read(cx).is_fixed(p)) {
+                    return;
+                }
                 // Single-item policy: move to Trash immediately, no modal;
                 // the Files surface emits `Trashed` and the shell pushes the
                 // clickable Undo pill.

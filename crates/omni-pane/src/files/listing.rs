@@ -3,7 +3,7 @@ use objc2::rc::Retained;
 use objc2_foundation::NSString;
 use omni_core::directory_columns::{ColumnSort, SortFields, compare_rows};
 use omni_core::favorites::{RowSection, canonicalize};
-use omni_core::sidebar::SidebarSection;
+use omni_core::sidebar::{Location, SidebarSection};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 
@@ -204,6 +204,8 @@ fn row_from_entry(
         folder,
         depth: 0,
         favorite: false,
+        band: omni_core::sidebar::SidebarSection::Workspace,
+        label: None,
         section: RowSection::Entry,
         missing: false,
         kind,
@@ -330,6 +332,8 @@ impl DirSource for FsDirSource {
 pub(super) struct SidebarSpec {
     /// Sections whose header is collapsed: the header renders, its rows don't.
     pub collapsed: HashSet<SidebarSection>,
+    /// Fixed top-level places; the header is omitted when there are none.
+    pub locations: Vec<Location>,
 }
 
 /// Per-directory listing cache: stores direct children for currently expanded
@@ -392,6 +396,11 @@ impl ListingCache {
             // section changes no expansion set entry, so cached listings
             // survive untouched and collapse performs zero reads.
             self.entries.retain(|k, _| expanded.contains(k));
+            let band = |list: &mut Listing, from: usize, band: SidebarSection| {
+                for row in &mut list.rows[from..] {
+                    row.band = band;
+                }
+            };
             list.rows.push(Row::header(RowSection::FavoritesHeader));
             if !sidebar.collapsed.contains(&SidebarSection::Favorites) {
                 for p in pins {
@@ -412,6 +421,7 @@ impl ListingCache {
                     }
                 }
             }
+            band(&mut list, 0, SidebarSection::Favorites);
             if !roots.is_empty() {
                 list.rows.push(Row::header(RowSection::WorkspaceHeader));
                 let open = !sidebar.collapsed.contains(&SidebarSection::Workspace);
@@ -429,6 +439,34 @@ impl ListingCache {
                         }
                     }
                 }
+            }
+            if !sidebar.locations.is_empty() {
+                let from = list.rows.len();
+                list.rows.push(Row::header(RowSection::LocationsHeader));
+                let open = !sidebar.collapsed.contains(&SidebarSection::Locations);
+                for place in sidebar.locations.iter().filter(|_| open) {
+                    let p = &place.path;
+                    // A stat only: nothing is read until the row is expanded.
+                    let missing = !p.exists();
+                    let folder = p.is_dir();
+                    let favorite = favorites.matches(p, canonicalize(p).as_deref());
+                    list.rows.push(Row {
+                        section: RowSection::Location,
+                        label: Some(place.label.to_owned()),
+                        folder,
+                        missing,
+                        ..Row::folder(p.clone(), favorite)
+                    });
+                    if folder && expanded.contains(p) {
+                        let pushed = self.flatten_dir(
+                            p, 1, expanded, hidden, false, &favorites, source, &mut list,
+                        );
+                        if pushed == 0 && list.error.is_none() {
+                            list.rows.push(Row::placeholder(p, 1));
+                        }
+                    }
+                }
+                band(&mut list, from, SidebarSection::Locations);
             }
         }
         list
@@ -507,6 +545,11 @@ pub(super) struct Row {
     pub favorite: bool,
     /// Which sidebar band this row belongs to; headers are non-selectable.
     pub section: RowSection,
+    /// The sidebar section the row renders under, which tells apart the
+    /// copies of a shared expanded folder.
+    pub band: SidebarSection,
+    /// Display name when it isn't the file name.
+    pub label: Option<String>,
     /// Missing on disk: render dimmed and never expand.
     pub missing: bool,
     pub kind: String,
@@ -535,6 +578,8 @@ impl Row {
             } else {
                 RowSection::Entry
             },
+            band: SidebarSection::Workspace,
+            label: None,
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
@@ -557,6 +602,8 @@ impl Row {
             folder: false,
             favorite: false,
             section: RowSection::Entry,
+            band: SidebarSection::Workspace,
+            label: None,
             missing: false,
             kind: String::new(),
             size: String::new(),
@@ -587,6 +634,8 @@ impl Row {
             folder: false,
             favorite: false,
             section,
+            band: SidebarSection::Workspace,
+            label: None,
             missing: false,
             kind: String::new(),
             size: String::new(),
@@ -665,7 +714,10 @@ fn set_item_count(rows: &mut [Row], path: &Path, visible: usize) {
             continue;
         }
         if row.path == *path {
-            row.item_count = count;
+            // Fixed top-level rows never carry a badge.
+            if !row.section.is_fixed() {
+                row.item_count = count;
+            }
             return;
         }
     }
@@ -933,6 +985,8 @@ mod case_sibling_tests {
             folder: false,
             favorite: false,
             section: RowSection::Entry,
+            band: SidebarSection::Workspace,
+            label: None,
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
@@ -1127,6 +1181,8 @@ fn directory_counts_derive_from_visible_rows_without_io() {
         folder: false,
         favorite: false,
         section,
+        band: SidebarSection::Workspace,
+        label: None,
         missing,
         kind: String::new(),
         size: String::new(),
@@ -1302,6 +1358,8 @@ mod cache_tests {
             folder: true,
             favorite: false,
             section: omni_core::favorites::RowSection::Entry,
+            band: SidebarSection::Workspace,
+            label: None,
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
@@ -1423,6 +1481,7 @@ mod favorites_listing_tests {
     fn collapsed(sections: &[SidebarSection]) -> SidebarSpec {
         SidebarSpec {
             collapsed: sections.iter().copied().collect(),
+            ..SidebarSpec::default()
         }
     }
     use omni_core::favorites::{RowSection, same_target};
@@ -1451,6 +1510,8 @@ mod favorites_listing_tests {
             folder: true,
             favorite: false,
             section: RowSection::Entry,
+            band: SidebarSection::Workspace,
+            label: None,
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),
@@ -1719,6 +1780,79 @@ mod favorites_listing_tests {
     }
 
     #[test]
+    fn locations_follow_workspace_dim_when_missing_and_read_only_when_expanded() {
+        let home = std::env::temp_dir().join(format!("omni-loc-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("Desktop")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let src = CountingDirSource {
+            data: HashMap::from([(home.clone(), Ok(vec![folder_row(home.join("Desktop"))]))]),
+            calls: calls.clone(),
+        };
+        let spec = SidebarSpec {
+            locations: omni_core::sidebar::locations(&home),
+            ..SidebarSpec::default()
+        };
+        let root = PathBuf::from("/lroot");
+        let mut cache = ListingCache::default();
+        let mut load = |spec: &SidebarSpec, expanded: &HashSet<PathBuf>| {
+            cache
+                .load(
+                    std::slice::from_ref(&root),
+                    &[],
+                    None,
+                    expanded,
+                    spec,
+                    false,
+                    &src,
+                )
+                .rows
+        };
+
+        let rows = load(&spec, &HashSet::new());
+        assert!(calls.lock().unwrap().is_empty(), "listing reads nothing");
+        let places: Vec<_> = rows
+            .iter()
+            .skip_while(|r| r.section != RowSection::LocationsHeader)
+            .skip(1)
+            .map(|r| (r.label.clone().unwrap(), r.folder, r.missing))
+            .collect();
+        let row = |label: &str, folder, missing| (label.to_owned(), folder, missing);
+        assert_eq!(
+            places,
+            [
+                row("Home", true, false),
+                row("/", true, false),
+                row("Desktop", true, false),
+                row("Documents", false, true),
+                row("Downloads", false, true),
+            ]
+        );
+
+        // Expanding Desktop elsewhere (under Home) still badges no top-row.
+        let expanded = HashSet::from([home.clone(), home.join("Desktop")]);
+        let rows = load(&spec, &expanded);
+        assert!(
+            rows.iter()
+                .filter(|r| r.section == RowSection::Location)
+                .all(|r| r.item_count.is_none())
+        );
+        assert!(!calls.lock().unwrap().contains(&home.join("Documents")));
+        assert!(
+            rows.iter()
+                .any(|r| r.depth == 1 && r.band == SidebarSection::Locations)
+        );
+
+        let collapsed = SidebarSpec {
+            collapsed: HashSet::from([SidebarSection::Locations]),
+            ..spec
+        };
+        let rows = load(&collapsed, &expanded);
+        assert_eq!(rows.last().unwrap().section, RowSection::LocationsHeader);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn no_workspace_header_without_roots() {
         let list = Listing::load(
             vec![],
@@ -1767,6 +1901,8 @@ fn selectable_paths_skips_non_entry_rows_in_tree_order() {
         folder: false,
         favorite: section == RowSection::Favorite,
         section,
+        band: SidebarSection::Workspace,
+        label: None,
         missing: false,
         kind: String::new(),
         size: String::new(),
@@ -1891,6 +2027,8 @@ mod item_count_tests {
             folder,
             favorite: false,
             section: RowSection::Entry,
+            band: SidebarSection::Workspace,
+            label: None,
             missing: false,
             kind: String::new(),
             size: String::new(),
@@ -2089,6 +2227,8 @@ mod empty_placeholder_tests {
             folder: true,
             favorite: false,
             section: RowSection::Entry,
+            band: SidebarSection::Workspace,
+            label: None,
             missing: false,
             kind: "Folder".to_owned(),
             size: String::new(),

@@ -164,6 +164,10 @@ pub enum RowSection {
     WorkspaceHeader,
     /// A workspace root row or a child inside an expanded tree.
     Entry,
+    /// The Locations header.
+    LocationsHeader,
+    /// A fixed top-level Locations row. Its children are [`Self::Entry`].
+    Location,
 }
 
 impl RowSection {
@@ -176,8 +180,15 @@ impl RowSection {
         match self {
             Self::FavoritesHeader => Some(SidebarSection::Favorites),
             Self::WorkspaceHeader => Some(SidebarSection::Workspace),
-            Self::Favorite | Self::Entry => None,
+            Self::LocationsHeader => Some(SidebarSection::Locations),
+            Self::Favorite | Self::Entry | Self::Location => None,
         }
+    }
+
+    /// A fixed top-level row (#571): it can't be renamed, trashed, moved,
+    /// cut or dragged.
+    pub fn is_fixed(self) -> bool {
+        matches!(self, Self::Location)
     }
 
     /// Whether a row of this section can take part in favorites drag-to-reorder

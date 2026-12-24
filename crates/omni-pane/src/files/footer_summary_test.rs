@@ -191,6 +191,8 @@ fn constructed_row(
         depth: 0,
         folder,
         favorite: false,
+        band: omni_core::sidebar::SidebarSection::Workspace,
+        label: None,
         section: RowSection::Entry,
         missing: false,
         kind: kind.to_owned(),

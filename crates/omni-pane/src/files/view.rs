@@ -416,7 +416,12 @@ impl Files {
             // grapheme, not per byte or scalar — multi-scalar
             // graphemes (combining accents, ZWJ emoji, flags) move one
             // step each, matching gpui's shift-left granularity.
-            let slot = inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows);
+            let slot = inline_rename_slot(
+                self.edit.as_ref(),
+                self.selected_section,
+                self.selected_band,
+                &self.rows,
+            );
             let is_dir = slot.is_some_and(|i| self.rows[i].folder);
             let stem_graphemes = rename::rename_preselect(&rename_value, is_dir)
                 .map(|r| rename_value[..r.end].graphemes(true).count())
@@ -469,6 +474,11 @@ impl Files {
     ) {
         use crate::commands::Command as Verb;
         self.error = None;
+        if matches!(cmd, Verb::RenameFile | Verb::MoveToFolder | Verb::CutFiles)
+            && self.is_fixed(&p)
+        {
+            return;
+        }
         match cmd {
             Verb::NewFile => self.begin_edit(EditKind::NewFile, p, w, cx),
             Verb::NewFolder => self.begin_edit(EditKind::NewFolder, p, w, cx),
@@ -719,7 +729,7 @@ impl Files {
                 NavDecision::Unhandled => return,
                 NavDecision::Select { index, preview } => {
                     self.selected = Some(self.rows[index].path.clone());
-                    self.selected_section = self.rows[index].section;
+                    self.mark_selected_row(self.rows[index].section, self.rows[index].band);
                     // #327/#329: plain arrows collapse the selection back
                     // to one row on both surfaces.
                     let selectable = super::listing::selectable_paths(&self.rows);
@@ -738,7 +748,8 @@ impl Files {
                     self.scroll.scroll_to_item(index, strategy);
                     // #229: instant preview on file steps rides #228's
                     // non-focus-stealing seam; folder steps stay select-only.
-                    if let Some(p) = preview {
+                    let row = &self.rows[index];
+                    if let Some(p) = preview.filter(|_| !(row.missing && row.section.is_fixed())) {
                         cx.emit(FileEvent::SidebarPreview(p));
                     }
                     cx.notify();
@@ -1037,6 +1048,7 @@ fn inline_new_folder_slot(
 pub(crate) fn inline_rename_slot(
     edit: Option<&(EditKind, PathBuf)>,
     selected_section: RowSection,
+    selected_band: SidebarSection,
     rows: &[Row],
 ) -> Option<usize> {
     let (cmd, target) = edit?;
@@ -1044,7 +1056,11 @@ pub(crate) fn inline_rename_slot(
         return None;
     }
     rows.iter()
-        .position(|r| &r.path == target && r.section == selected_section)
+        .position(|r| &r.path == target && r.section == selected_section && r.band == selected_band)
+        .or_else(|| {
+            rows.iter()
+                .position(|r| &r.path == target && r.section == selected_section)
+        })
         .or_else(|| rows.iter().position(|r| &r.path == target))
 }
 
@@ -1080,8 +1096,16 @@ impl Files {
         // comparison could collide distinct non-UTF-8 paths — so the mirror
         // strings are only surfaced for the exactly-matching row. Multi-
         // selection membership already compares `PathBuf`s exactly.
-        let selected_str =
-            (self.selected.as_deref() == Some(row.path.as_path())).then_some(path_str.as_str());
+        // A shared expanded folder renders once per section; only the copy in
+        // the selected band lights up.
+        let other_copy = row.band != self.selected_band
+            && self.rows.iter().any(|r| {
+                r.path == row.path
+                    && r.section == self.selected_section
+                    && r.band == self.selected_band
+            });
+        let selected_str = (!other_copy && self.selected.as_deref() == Some(row.path.as_path()))
+            .then_some(path_str.as_str());
         let primary_str = self
             .selection
             .primary()
@@ -1194,6 +1218,7 @@ impl Files {
         let external = p.clone();
         let secondary_target = p.clone();
         let secondary_section = row.section;
+        let band = row.band;
         // #372: this row hosts the inline rename field when it matches the
         // active `Command::Rename` target. Section-aware disambiguation: a
         // favorited file renders in both the Favorites and Workspace bands,
@@ -1206,7 +1231,11 @@ impl Files {
                     .rows
                     .iter()
                     .any(|r| &r.path == t && r.section == self.selected_section);
-                inline_rename = row.section == self.selected_section || !section_match;
+                inline_rename = if section_match {
+                    self.row_index(t) == Some(i)
+                } else {
+                    true
+                };
             }
         }
         // #210: resolve the column layout once per row; directory-tab rows
@@ -1307,7 +1336,7 @@ impl Files {
                         == SecondaryClick::Yes
                     {
                         w.focus(&this.focus);
-                        this.secondary_select(&p, secondary_section, cx);
+                        this.secondary_select(&p, secondary_section, band, cx);
                         // #337: hold the menu for the mouse-up — see the
                         // right-click handler below.
                         this.pending_row_menu = Some((p.clone(), row.folder, e.position));
@@ -1325,6 +1354,9 @@ impl Files {
                             this.selected = this.selection.primary().map(Path::to_path_buf);
                             // #358: toggling down to one row re-syncs the mirror.
                             this.sync_collapse_section();
+                            if this.selected.as_deref() == Some(p.as_path()) {
+                                this.mark_selected_row(row.section, band);
+                            }
                             cx.emit(FileEvent::Selected);
                             cx.stop_propagation();
                             cx.notify();
@@ -1342,6 +1374,7 @@ impl Files {
                         }
                     }
                     this.select(&p.clone(), row.section, cx);
+                    this.mark_selected_row(row.section, band);
                     // #259: evaluate multi-click gestures on mouse-down so
                     // pointer movement, drag tracking or re-layout cannot
                     // swallow the second click. Folder navigation routes
@@ -1351,6 +1384,11 @@ impl Files {
                     } else {
                         RowSurface::DirectoryTab
                     };
+                    // A missing Location is unavailable, not a file (#571).
+                    if row.missing && row.section.is_fixed() {
+                        cx.notify();
+                        return;
+                    }
                     let kind = if row.folder {
                         RowKind::Folder
                     } else {
@@ -1401,6 +1439,7 @@ impl Files {
                 };
                 if classify_secondary_click(PointerButton::Left, pointer_mods)
                     == SecondaryClick::Yes
+                    || (row.missing && row.section.is_fixed())
                 {
                     return;
                 }
@@ -1454,7 +1493,7 @@ impl Files {
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
                     w.focus(&this.focus);
-                    this.secondary_select(&secondary_target, secondary_section, cx);
+                    this.secondary_select(&secondary_target, secondary_section, band, cx);
                     this.pending_row_menu =
                         Some((secondary_target.clone(), row.folder, e.position));
                     cx.stop_propagation();
@@ -1465,8 +1504,10 @@ impl Files {
                 cx.listener(move |this, _: &MouseUpEvent, w, cx| {
                     this.present_pending_row_menu(w, cx);
                 }),
-            )
-            .on_drag(
+            );
+        // Fixed Location rows are never a drag source (#571).
+        if !row.section.is_fixed() {
+            line = line.on_drag(
                 Drag {
                     paths: drag_payload(&row.path, &self.selected_paths()),
                     favorite_origin: row.section.is_favorite(),
@@ -1485,6 +1526,7 @@ impl Files {
                     }
                 },
             );
+        }
         // Drop targets: folders accept transfers (and favorite-to-favorite
         // reorders, #271); Favorites-section rows accept reorders even when
         // they are files, so a pin can drop onto any pin. Workspace rows
@@ -1559,7 +1601,7 @@ impl Files {
         // the tooltip carries the complete untruncated case-exact filename.
         // Header rows take another render path and `Empty` placeholders are
         // non-interactive, so only selectable rows get a tooltip.
-        let full_name = name(&row.path);
+        let full_name = row.label.clone().unwrap_or_else(|| name(&row.path));
         // #358: the primary label uses the theme-aware selected foreground
         // (brightened in Dark mode for AA contrast); unselected rows resolve
         // to the ambient foreground, so resting rows are unchanged.
@@ -1814,7 +1856,13 @@ impl Files {
     /// with zero filesystem side effects (#295).
     /// #304: apply the pure selection transition for a secondary click —
     /// replace the selection with the clicked row unless it already holds it.
-    fn secondary_select(&mut self, p: &Path, section: RowSection, cx: &mut Context<Self>) {
+    fn secondary_select(
+        &mut self,
+        p: &Path,
+        section: RowSection,
+        band: SidebarSection,
+        cx: &mut Context<Self>,
+    ) {
         // #332: a secondary click on any member of a multi-selection
         // preserves the whole selection — the primary-only comparison in
         // `selection_transition` would otherwise collapse it.
@@ -1829,9 +1877,14 @@ impl Files {
         if secondary_selection_transition(current.as_deref(), &clicked)
             == SelectionTransition::Preserve
         {
+            // Same path, maybe another section's row: the menu and its
+            // protection follow the row that was clicked.
+            self.mark_selected_row(section, band);
+            cx.notify();
             return;
         }
         self.select(p, section, cx);
+        self.mark_selected_row(section, band);
         cx.notify();
     }
 
@@ -1933,12 +1986,16 @@ impl Files {
         paths
             .iter()
             .map(|path| {
-                ExplorerTarget::for_path(
-                    path,
-                    path.is_dir(),
-                    self.roots.contains(path),
-                    self.favorites.contains(path),
-                )
+                let fixed_location = self.is_fixed(path);
+                ExplorerTarget {
+                    fixed_location,
+                    ..ExplorerTarget::for_path(
+                        path,
+                        path.is_dir(),
+                        !fixed_location && self.roots.contains(path),
+                        self.favorites.contains(path),
+                    )
+                }
             })
             .collect()
     }
@@ -1955,6 +2012,9 @@ impl Files {
             Verb::CopyFiles => ExplorerMenuAction::Copy,
             Verb::CutFiles => ExplorerMenuAction::Cut,
             Verb::TerminalHere => ExplorerMenuAction::TerminalHere,
+            Verb::DeleteFile | Verb::Duplicate => {
+                return !self.selected_paths().iter().any(|p| self.is_fixed(p));
+            }
             _ => return true,
         };
         build_explorer_menu_multi(
@@ -2393,6 +2453,10 @@ impl Files {
             return;
         }
         if !target_is_folder || sources.is_empty() {
+            return;
+        }
+        if !alt && sources.iter().any(|p| self.is_fixed(p)) {
+            cx.emit(FileEvent::Error("Can't move a sidebar location".to_owned()));
             return;
         }
         self.transfer_many(sources, dest, !alt, cx)
@@ -3058,8 +3122,13 @@ impl Render for Files {
         );
         // #372: an active Rename renders inline inside its row instead of
         // the top-bar input strip; every other command keeps the strip.
-        let rename_inline_active =
-            inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows).is_some();
+        let rename_inline_active = inline_rename_slot(
+            self.edit.as_ref(),
+            self.selected_section,
+            self.selected_band,
+            &self.rows,
+        )
+        .is_some();
         if inline_slot.is_none()
             && !rename_inline_active
             && let Some((cmd, _)) = &self.edit
@@ -3568,6 +3637,8 @@ mod tests {
             depth,
             favorite: false,
             section: omni_core::favorites::RowSection::Entry,
+            band: SidebarSection::Workspace,
+            label: None,
             missing: false,
             kind: String::new(),
             size: String::new(),
@@ -3694,25 +3765,48 @@ mod tests {
         let edit = (EditKind::Rename, PathBuf::from("/root/note.txt"));
         // The selected section wins over order.
         assert_eq!(
-            inline_rename_slot(Some(&edit), RowSection::Entry, &rows),
+            inline_rename_slot(
+                Some(&edit),
+                RowSection::Entry,
+                SidebarSection::Workspace,
+                &rows
+            ),
             Some(2)
         );
         assert_eq!(
-            inline_rename_slot(Some(&edit), RowSection::Favorite, &rows),
+            inline_rename_slot(
+                Some(&edit),
+                RowSection::Favorite,
+                SidebarSection::Workspace,
+                &rows
+            ),
             Some(1)
         );
         // No section-matching row: fall back to the first path match.
         assert_eq!(
-            inline_rename_slot(Some(&edit), RowSection::FavoritesHeader, &rows),
+            inline_rename_slot(
+                Some(&edit),
+                RowSection::FavoritesHeader,
+                SidebarSection::Workspace,
+                &rows
+            ),
             Some(1)
         );
         // Non-rename edits never host an inline rename field.
         let other = (EditKind::NewFile, PathBuf::from("/root/note.txt"));
         assert_eq!(
-            inline_rename_slot(Some(&other), RowSection::Entry, &rows),
+            inline_rename_slot(
+                Some(&other),
+                RowSection::Entry,
+                SidebarSection::Workspace,
+                &rows
+            ),
             None
         );
         // No edit at all.
-        assert_eq!(inline_rename_slot(None, RowSection::Entry, &rows), None);
+        assert_eq!(
+            inline_rename_slot(None, RowSection::Entry, SidebarSection::Workspace, &rows),
+            None
+        );
     }
 }

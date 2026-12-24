@@ -24,7 +24,9 @@ use gpui::{
 };
 use gpui_component::Root;
 
+use crate::commands::Command as Verb;
 use crate::files::{self, Command, FileEvent, Files};
+use omni_core::favorites::RowSection;
 
 /// root/{a.txt, clip.mp4, pic.png, sub/{deep.txt}}
 fn temp_tree(tag: &str) -> PathBuf {
@@ -174,7 +176,7 @@ fn step_until(
     panic!("never stepped onto {name}");
 }
 
-/// Jump to the fixture root (End) and expand it with Enter so its rows are
+/// Select the fixture root and expand it with Enter so its rows are
 /// visible; selection stays on the root.
 fn expand_root(
     window: &gpui::WindowHandle<Root>,
@@ -182,12 +184,11 @@ fn expand_root(
     files: &Entity<Files>,
     root: &Path,
 ) {
-    press(window, cx, "end");
-    assert_eq!(
-        selected(files, cx),
-        Some(root.to_path_buf()),
-        "End lands on the last selectable row, the fixture root"
-    );
+    window
+        .update(cx, |_, _, cx| {
+            files.update(cx, |f, _| f.select_paths_for_test(&[root.to_path_buf()]));
+        })
+        .unwrap();
     press(window, cx, "enter");
 }
 
@@ -421,5 +422,98 @@ fn modifier_bearing_arrows_pass_through(cx: &mut TestAppContext) {
         selected(&files, cx),
         before,
         "modifier-bearing arrows never move the selection"
+    );
+}
+
+#[gpui::test]
+fn location_rows_refuse_destructive_keyboard_actions(cx: &mut TestAppContext) {
+    let home = temp_tree("locations-home");
+    std::fs::create_dir_all(home.join("Desktop")).unwrap();
+    files::set_test_locations_home(home.clone());
+    let (window, files, _rec, root) = sidebar_window("locations", cx);
+    let desktop = home.join("Desktop");
+
+    // Arrows, Home and End never land on a header.
+    press(&window, cx, "home");
+    for _ in 0..12 {
+        press(&window, cx, "down");
+        assert!(selected(&files, cx).is_some_and(|p| !p.as_os_str().is_empty()));
+    }
+
+    let attempt = |paths: Vec<PathBuf>, cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, window, cx| {
+                files.update(cx, |f, cx| {
+                    f.select_paths_for_test(&paths);
+                    let target = paths.last().unwrap().clone();
+                    for verb in [Verb::RenameFile, Verb::MoveToFolder, Verb::CutFiles] {
+                        f.run_verb(verb, target.clone(), window, cx);
+                    }
+                    f.trash(target.clone(), cx);
+                    f.duplicate(target.clone(), cx);
+                    f.trash_many(paths.clone(), cx);
+                    f.duplicate_many(paths.clone(), cx);
+                    assert!(!f.selection_allows(&Verb::DeleteFile));
+                    assert!(!f.selection_allows(&Verb::RenameFile));
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let untouched = |cx: &TestAppContext| {
+        assert!(desktop.is_dir());
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 5, "no copies");
+        assert_eq!(cx.update(|cx| files.read(cx).inline_edit_for_test()), None);
+        assert_eq!(files::clipboard_for_test(), None);
+        assert!(
+            cx.update(|cx| files.read(cx).undo_ids_for_test())
+                .is_empty()
+        );
+    };
+
+    attempt(vec![desktop.clone()], cx);
+    untouched(cx);
+
+    // A multi-selection only knows paths, so one fixed member refuses all.
+    expand_root(&window, cx, &files, &root);
+    let a = at(&selectable(&files, cx), "a.txt");
+    attempt(vec![desktop.clone(), a.clone()], cx);
+    untouched(cx);
+    window
+        .update(cx, |_, window, cx| {
+            files.update(cx, |f, cx| {
+                f.drag_drop_for_test(
+                    vec![desktop.clone(), a.clone()],
+                    root.join("sub"),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(desktop.is_dir() && a.exists(), "no move");
+
+    // A favorite of the same folder is an ordinary row.
+    window
+        .update(cx, |_, window, cx| {
+            files.update(cx, |f, cx| {
+                f.toggle_favorite(&desktop, cx);
+            });
+            let _ = window;
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, window, cx| {
+            files.update(cx, |f, cx| {
+                f.select(&desktop, RowSection::Favorite, cx);
+                f.run_verb(Verb::RenameFile, desktop.clone(), window, cx);
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        cx.update(|cx| files.read(cx).inline_edit_for_test()),
+        Some((EditKind::Rename, desktop.clone()))
     );
 }

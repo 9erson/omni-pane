@@ -76,6 +76,8 @@ pub struct ExplorerTarget {
     pub workspace_root: bool,
     /// The filesystem root (`/`): never renames, never trashes.
     pub filesystem_root: bool,
+    /// A fixed top-level sidebar row (Locations): protected like a root.
+    pub fixed_location: bool,
     /// The target still exists on disk (missing rows keep their menu).
     pub exists: bool,
     /// The containing directory accepts writes (rename/duplicate/trash).
@@ -185,6 +187,7 @@ impl ExplorerTarget {
             folder,
             workspace_root,
             filesystem_root,
+            fixed_location: false,
             exists,
             parent_writable,
             pinned,
@@ -258,7 +261,7 @@ pub fn build_explorer_menu(
         return MenuDescriptor::new(entries);
     }
     let single = target.selection_count == 1;
-    let protected = target.workspace_root || target.filesystem_root;
+    let protected = target.workspace_root || target.filesystem_root || target.fixed_location;
     let mut entries: Vec<MenuEntry<ExplorerMenuAction>> = Vec::new();
     // The Open With submenu header's hint resolves before the `item`
     // closure takes its exclusive borrow of `resolve` (#324).
@@ -455,6 +458,7 @@ pub fn aggregate_selection(targets: &[ExplorerTarget]) -> ExplorerTarget {
         folder: false,
         workspace_root: false,
         filesystem_root: false,
+        fixed_location: false,
         exists: false,
         parent_writable: false,
         pinned: false,
@@ -467,6 +471,7 @@ pub fn aggregate_selection(targets: &[ExplorerTarget]) -> ExplorerTarget {
         folder: targets.iter().any(|t| t.folder),
         workspace_root: targets.iter().any(|t| t.workspace_root),
         filesystem_root: targets.iter().any(|t| t.filesystem_root),
+        fixed_location: targets.iter().any(|t| t.fixed_location),
         exists: targets.iter().all(|t| t.exists),
         parent_writable: targets.iter().all(|t| t.parent_writable),
         pinned: first.pinned,
@@ -516,6 +521,7 @@ mod tests {
             folder: false,
             workspace_root: false,
             filesystem_root: false,
+            fixed_location: false,
             exists: true,
             parent_writable: true,
             pinned: false,
@@ -952,6 +958,34 @@ mod tests {
                 !d.items().find(|i| i.command == action).unwrap().enabled,
                 "{action:?}"
             );
+        }
+    }
+
+    #[test]
+    fn fixed_locations_refuse_destructive_actions_alone_or_in_a_selection() {
+        let mut fixed = target();
+        fixed.folder = true;
+        fixed.fixed_location = true;
+        for members in [vec![fixed.clone()], vec![target(), fixed]] {
+            let d = build_explorer_menu_multi(
+                ExplorerSurface::Sidebar,
+                &members,
+                ExplorerMenuFlags::default(),
+                &[],
+                &mut |_, _| None,
+            );
+            for action in [
+                ExplorerMenuAction::Rename,
+                ExplorerMenuAction::MoveToTrash,
+                ExplorerMenuAction::MoveToFolder,
+                ExplorerMenuAction::Cut,
+            ] {
+                let item = d.items().find(|i| i.command == action).unwrap();
+                assert!(!item.enabled, "{action:?}");
+            }
+            let all: Vec<_> = d.items().map(|i| i.command).collect();
+            assert!(!all.contains(&ExplorerMenuAction::RemoveFromWorkspace));
+            assert!(all.contains(&ExplorerMenuAction::NewFolder));
         }
     }
 

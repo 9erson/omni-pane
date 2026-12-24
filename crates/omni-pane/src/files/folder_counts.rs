@@ -164,6 +164,7 @@ pub(super) fn apply_folder_count(rows: &mut [Row], folder: &Path, count: ItemCou
         if row.folder
             && !row.missing
             && !row.section.is_header()
+            && !row.section.is_fixed()
             && !row.placeholder
             && row.path == folder
         {
@@ -183,6 +184,8 @@ pub(super) fn folders_needing_counts(rows: &[Row]) -> Vec<PathBuf> {
             r.folder
                 && !r.missing
                 && !r.section.is_header()
+                // Counting reads the folder; fixed rows wait to be expanded.
+                && !r.section.is_fixed()
                 && !r.placeholder
                 && r.item_count.is_none()
         })
@@ -378,6 +381,8 @@ mod tests {
             depth: 0,
             folder,
             favorite: false,
+            band: omni_core::sidebar::SidebarSection::Workspace,
+            label: None,
             section,
             missing,
             kind: String::new(),

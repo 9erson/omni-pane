@@ -448,6 +448,8 @@ mod tests {
             depth: 0,
             folder: true,
             favorite: false,
+            band: omni_core::sidebar::SidebarSection::Workspace,
+            label: None,
             section: omni_core::favorites::RowSection::Entry,
             missing: false,
             kind: "Folder".to_owned(),
