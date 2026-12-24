@@ -313,6 +313,8 @@ pub enum MediaState {
     Image {
         #[serde(default)]
         zoom: ZoomState,
+        #[serde(default)]
+        view: crate::image_view::ViewOrientation,
     },
     Pdf {
         #[serde(default)]
@@ -364,6 +366,7 @@ impl Default for MediaState {
     fn default() -> Self {
         Self::Image {
             zoom: ZoomState::default(),
+            view: Default::default(),
         }
     }
 }
@@ -422,6 +425,7 @@ impl MediaState {
         match kind {
             ViewerKind::Image => Self::Image {
                 zoom: ZoomState::default(),
+                view: Default::default(),
             },
             ViewerKind::Pdf => Self::Pdf {
                 zoom: ZoomState::default(),
@@ -466,7 +470,7 @@ impl MediaState {
             // Any sheet index is structurally valid; stale indices are clamped to
             // the workbook's sheet count when the viewer loads. Any audio position
             // is valid too; stale positions are clamped to the duration on load.
-            Self::Image { zoom }
+            Self::Image { zoom, .. }
             | Self::Pdf { zoom, .. }
             | Self::Sheet { zoom, .. }
             | Self::Doc { zoom } => zoom.is_valid(),

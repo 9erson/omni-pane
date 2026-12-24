@@ -1,0 +1,720 @@
+//! Windowed dispatch tests for the image viewer's folder, view and file verbs
+//! (spec #470), driven through `Workspace::run`.
+
+use gpui::{AppContext, Entity, TestAppContext};
+use omni_core::{MediaState, Resource, Store};
+use std::path::{Path, PathBuf};
+
+use crate::commands::Command;
+use crate::tab_view::TabView;
+use crate::viewer::ImageView;
+use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+use crate::{Database, Preferences, Workspace};
+
+struct Harness {
+    window: gpui::WindowHandle<gpui_component::Root>,
+    workspace: Entity<Workspace>,
+    dir: PathBuf,
+}
+
+/// A temp folder filled by `setup`, with `open` as the active image tab.
+fn harness(cx: &mut TestAppContext, tag: &str, open: &str, setup: impl FnOnce(&Path)) -> Harness {
+    let dir = std::env::temp_dir().join(format!("omni-470-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    setup(&dir);
+    let dir = dir.canonicalize().unwrap();
+    let path = dir.join(open);
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        cx.set_global(Database(db));
+        crate::commands::install(cx);
+    });
+    let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+    let captured = slot.clone();
+    let window = cx.add_window(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, omni_core::Session::default(), vec![path], window, cx));
+        *captured.borrow_mut() = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = slot.borrow().clone().expect("workspace captured");
+    Harness {
+        window,
+        workspace,
+        dir,
+    }
+}
+
+fn png(path: &Path, width: u32, height: u32) {
+    image::RgbaImage::from_pixel(width, height, image::Rgba([200, 30, 30, 255]))
+        .save(path)
+        .unwrap();
+}
+
+impl Harness {
+    fn run(&self, cx: &mut TestAppContext, command: ImageViewCommand) {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.run(Command::Viewer(ViewerCommand::Image(command)), window, cx)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn view(&self, cx: &mut TestAppContext) -> Entity<ImageView> {
+        cx.update(|cx| {
+            let workspace = self.workspace.read(cx);
+            let Some(TabView::Image(view)) = workspace.views.get(&workspace.state.current()) else {
+                panic!("active tab is not an image");
+            };
+            view.clone()
+        })
+    }
+
+    /// The active tab's persisted path and whether its zoom is fit.
+    fn record(&self, cx: &mut TestAppContext) -> (PathBuf, bool) {
+        cx.update(|cx| {
+            let workspace = self.workspace.read(cx);
+            let current = workspace.state.current();
+            match &workspace.state.tabs()[&current].resource {
+                Resource::Media {
+                    path,
+                    state: MediaState::Image { zoom, .. },
+                } => (path.clone(), zoom.is_fit()),
+                other => panic!("unexpected resource {other:?}"),
+            }
+        })
+    }
+
+    fn toasts(&self, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|cx| {
+            let toasts = self.workspace.read(cx).toasts.toasts();
+            toasts.iter().map(|toast| toast.text.clone()).collect()
+        })
+    }
+
+    /// Palette labels offered for the active tab.
+    fn palette(&self, cx: &mut TestAppContext) -> Vec<String> {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.workspace
+                    .read(cx)
+                    .palette_matches(window, cx)
+                    .into_iter()
+                    .map(|(label, _)| label)
+                    .collect()
+            })
+            .unwrap()
+    }
+}
+
+fn folder(dir: &Path) {
+    png(&dir.join("a.png"), 40, 30);
+    std::fs::write(dir.join("b.txt"), "not an image").unwrap();
+    png(&dir.join(".c.png"), 10, 10);
+    png(&dir.join("d.png"), 20, 20);
+}
+
+#[gpui::test]
+fn arrows_step_through_the_folder_in_place(cx: &mut TestAppContext) {
+    let h = harness(cx, "step", "a.png", folder);
+    let tabs = cx.update(|cx| h.workspace.read(cx).state.tabs().len());
+    h.run(cx, ImageViewCommand::ZoomIn);
+
+    h.run(cx, ImageViewCommand::NextImage);
+    // The hidden file and the text file are skipped, and zoom is fit again.
+    assert_eq!(h.record(cx), (h.dir.join("d.png"), true));
+    assert_eq!(
+        cx.update(|cx| h.workspace.read(cx).state.tabs().len()),
+        tabs
+    );
+
+    h.run(cx, ImageViewCommand::NextImage);
+    assert_eq!(h.record(cx).0, h.dir.join("a.png"), "wraps to the start");
+    h.run(cx, ImageViewCommand::PreviousImage);
+    assert_eq!(h.record(cx).0, h.dir.join("d.png"), "wraps to the end");
+}
+
+#[gpui::test]
+fn navigation_rows_hide_without_another_image(cx: &mut TestAppContext) {
+    let h = harness(cx, "single", "a.png", |dir| {
+        png(&dir.join("a.png"), 4, 4);
+        std::fs::write(dir.join("b.txt"), "text").unwrap();
+    });
+    let labels = h.palette(cx);
+    assert!(labels.iter().any(|l| l == "Zoom In"));
+    assert!(
+        !labels
+            .iter()
+            .any(|l| l == "Next Image" || l == "Previous Image")
+    );
+    h.run(cx, ImageViewCommand::NextImage);
+    assert_eq!(h.record(cx).0, h.dir.join("a.png"));
+
+    png(&h.dir.join("z.png"), 4, 4);
+    let labels = h.palette(cx);
+    assert!(labels.iter().any(|l| l == "Next Image"));
+    assert!(labels.iter().any(|l| l == "Previous Image"));
+}
+
+#[test]
+fn arrows_navigate_and_option_arrows_pan() {
+    use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_IMAGE};
+    let bound = |key: &str| {
+        CONTEXT_BINDINGS
+            .iter()
+            .find(|(k, _, context)| *k == key && *context == KEY_CTX_IMAGE)
+            .map(|(_, command, _)| *command)
+    };
+    let image = |c| Some(Command::Viewer(ViewerCommand::Image(c)));
+    assert_eq!(bound("left"), image(ImageViewCommand::PreviousImage));
+    assert_eq!(bound("right"), image(ImageViewCommand::NextImage));
+    assert_eq!(bound("alt-left"), image(ImageViewCommand::PanLeft));
+    assert_eq!(bound("alt-right"), image(ImageViewCommand::PanRight));
+    assert_eq!(bound("up"), image(ImageViewCommand::PanUp));
+    assert_eq!(bound("down"), image(ImageViewCommand::PanDown));
+}
+
+#[gpui::test]
+fn checkerboard_follows_the_alpha_signal(cx: &mut TestAppContext) {
+    let h = harness(cx, "alpha", "a.png", |dir| {
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 80]))
+            .save(dir.join("a.png"))
+            .unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]))
+            .save(dir.join("b.jpg"))
+            .unwrap();
+    });
+    let view = h.view(cx);
+    assert!(cx.update(|cx| view.read(cx).shows_checkerboard()));
+
+    h.run(cx, ImageViewCommand::ZoomIn);
+    h.run(cx, ImageViewCommand::PanLeft);
+    assert!(cx.update(|cx| view.read(cx).shows_checkerboard()));
+    let zoom_is_fit = cx.update(|cx| {
+        matches!(
+            view.read(cx).resource(),
+            Resource::Media {
+                state: MediaState::Image { zoom, .. },
+                ..
+            } if zoom.is_fit()
+        )
+    });
+    assert!(!zoom_is_fit, "zoom state is the user's own");
+
+    h.run(cx, ImageViewCommand::NextImage);
+    assert!(!cx.update(|cx| view.read(cx).shows_checkerboard()));
+}
+
+/// The decoded dimensions of a PNG on the clipboard, if any.
+fn clipboard_png(cx: &mut TestAppContext) -> Option<(u32, u32)> {
+    let item = cx.read_from_clipboard()?;
+    item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::Image(image) => {
+            assert_eq!(image.format, gpui::ImageFormat::Png);
+            let decoded = image::load_from_memory(&image.bytes).unwrap();
+            Some((decoded.width(), decoded.height()))
+        }
+        _ => None,
+    })
+}
+
+#[gpui::test]
+fn copy_image_puts_native_pixels_on_the_clipboard(cx: &mut TestAppContext) {
+    let h = harness(cx, "copy", "a.png", folder);
+    h.run(cx, ImageViewCommand::CopyImage);
+    assert_eq!(clipboard_png(cx), Some((40, 30)));
+    assert!(h.palette(cx).iter().any(|l| l == "Copy Image"));
+}
+
+#[gpui::test]
+fn copy_image_is_silent_while_loading_and_capped(cx: &mut TestAppContext) {
+    let h = harness(cx, "copy-cap", "a.png", folder);
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.reload(window, cx));
+            h.workspace.update(cx, |workspace, cx| {
+                let copy = ViewerCommand::Image(ImageViewCommand::CopyImage);
+                workspace.run(Command::Viewer(copy), window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(clipboard_png(cx), None);
+    assert!(h.toasts(cx).is_empty());
+
+    cx.update(|cx| view.update(cx, |view, _| view.set_dimensions_for_test((10_000, 6_000))));
+    h.run(cx, ImageViewCommand::CopyImage);
+    assert_eq!(clipboard_png(cx), None);
+    assert!(h.toasts(cx).iter().any(|t| t.contains("50-megapixel")));
+}
+
+#[test]
+fn copy_image_is_bound_to_cmd_c() {
+    use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_IMAGE};
+    assert!(CONTEXT_BINDINGS.iter().any(|(key, command, context)| {
+        *key == "cmd-c"
+            && *context == KEY_CTX_IMAGE
+            && *command == Command::Viewer(ViewerCommand::Image(ImageViewCommand::CopyImage))
+    }));
+}
+
+/// A three-frame GIF (red, green, blue) with long delays.
+fn animated_gif(path: &Path) {
+    use image::{Delay, Frame, Rgba, RgbaImage};
+    let file = std::fs::File::create(path).unwrap();
+    let mut encoder = image::codecs::gif::GifEncoder::new(file);
+    let frames = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]].map(|color| {
+        Frame::from_parts(
+            RgbaImage::from_pixel(4, 4, Rgba(color)),
+            0,
+            0,
+            Delay::from_numer_denom_ms(60_000, 1),
+        )
+    });
+    encoder.encode_frames(frames).unwrap();
+}
+
+const TRANSPORT_ROWS: [&str; 3] = ["Pause Animation", "Next Frame", "Previous Frame"];
+
+#[gpui::test]
+fn transport_pauses_and_steps_an_animation_without_persisting(cx: &mut TestAppContext) {
+    let h = harness(cx, "gif", "a.gif", |dir| {
+        animated_gif(&dir.join("a.gif"));
+        png(&dir.join("b.png"), 4, 4);
+    });
+    let labels = h.palette(cx);
+    for row in TRANSPORT_ROWS {
+        assert!(labels.iter().any(|l| l == row), "{row}");
+    }
+    assert!(!labels.iter().any(|l| l == "Play Animation"));
+
+    h.run(cx, ImageViewCommand::PauseAnimation);
+    let view = h.view(cx);
+    let pinned = cx.update(|cx| view.read(cx).shown_frame()).expect("frames");
+    assert!(h.palette(cx).iter().any(|l| l == "Play Animation"));
+
+    h.run(cx, ImageViewCommand::NextFrame);
+    let next = cx.update(|cx| view.read(cx).shown_frame()).unwrap();
+    assert_ne!(next, pinned);
+    h.run(cx, ImageViewCommand::PreviousFrame);
+    assert_eq!(cx.update(|cx| view.read(cx).shown_frame()).unwrap(), pinned);
+    h.run(cx, ImageViewCommand::PreviousFrame);
+    assert_eq!(cx.update(|cx| view.read(cx).transport().frame), 2);
+
+    // Stepping away and back starts playing fresh, and nothing about the
+    // transport is in the session record.
+    h.run(cx, ImageViewCommand::NextImage);
+    let still = h.palette(cx);
+    for row in TRANSPORT_ROWS {
+        assert!(!still.iter().any(|l| l == row), "{row} on a still image");
+    }
+    h.run(cx, ImageViewCommand::PreviousImage);
+    let fresh = cx.update(|cx| view.read(cx).transport());
+    assert_eq!(fresh, omni_core::image_view::Transport::default());
+    let record = cx.update(|cx| serde_json::to_string(&view.read(cx).resource()).unwrap());
+    assert!(
+        !record.contains("playing") && !record.contains("frame"),
+        "{record}"
+    );
+}
+
+#[gpui::test]
+fn resize_dialog_prefills_and_applying_writes_a_sibling(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize", "a.png", folder);
+    assert!(h.palette(cx).iter().any(|l| l == "Resize…"));
+    h.run(cx, ImageViewCommand::OpenResize);
+    let view = h.view(cx);
+    let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
+    // PNG is lossless, so no quality field.
+    assert_eq!(fields, ("40".into(), "30".into(), None, true));
+
+    let source = std::fs::read(h.dir.join("a.png")).unwrap();
+    h.run(
+        cx,
+        ImageViewCommand::ResizeTo {
+            width: 12,
+            height: 9,
+            quality: 75,
+        },
+    );
+    let written = h.dir.join("a-resized-12x9.png");
+    assert_eq!(image::image_dimensions(&written).unwrap(), (12, 9));
+    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
+    assert!(
+        h.toasts(cx)
+            .iter()
+            .any(|t| t.contains("a-resized-12x9.png"))
+    );
+}
+
+#[gpui::test]
+fn resize_dialog_shows_quality_for_jpeg(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize-jpeg", "a.jpg", |dir| {
+        image::RgbImage::new(16, 8).save(dir.join("a.jpg")).unwrap();
+    });
+    h.run(cx, ImageViewCommand::OpenResize);
+    let view = h.view(cx);
+    let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
+    assert_eq!(fields.2.as_deref(), Some("75"));
+}
+
+#[gpui::test]
+fn inspector_reports_strippable_metadata_without_writing(cx: &mut TestAppContext) {
+    let h = harness(cx, "meta", "a.png", folder);
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(&h.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+    let view = h.view(cx);
+    let rows = cx.update(|cx| view.read(cx).metadata());
+    assert!(
+        rows.iter()
+            .any(|(k, v)| k == "Strip removes" && v == "No metadata found")
+    );
+    assert_eq!(listing(), before);
+}
+
+#[gpui::test]
+fn export_writes_a_chosen_copy_and_never_overwrites(cx: &mut TestAppContext) {
+    let h = harness(cx, "export", "a.png", folder);
+    assert!(h.palette(cx).iter().any(|l| l == "Export…"));
+    let source = std::fs::read(h.dir.join("a.png")).unwrap();
+
+    let target = h.dir.join("copy.jpg");
+    h.run(cx, ImageViewCommand::Export);
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    assert_eq!(image::image_dimensions(&target).unwrap(), (40, 30));
+
+    let occupied = h.dir.join("d.png");
+    let before = std::fs::read(&occupied).unwrap();
+    h.run(cx, ImageViewCommand::Export);
+    cx.simulate_new_path_selection(|_| Some(occupied.clone()));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&occupied).unwrap(), before);
+    assert!(
+        h.toasts(cx)
+            .iter()
+            .any(|t| t.contains("Refusing to overwrite"))
+    );
+    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
+}
+
+#[gpui::test]
+fn view_rotation_persists_per_tab_and_navigation_resets_it(cx: &mut TestAppContext) {
+    let h = harness(cx, "turn", "a.png", folder);
+    let labels = h.palette(cx);
+    for row in [
+        "Rotate View CW",
+        "Rotate View CCW",
+        "Flip View Horizontal",
+        "Flip View Vertical",
+    ] {
+        assert!(labels.iter().any(|l| l == row), "{row}");
+    }
+    let source = std::fs::read(h.dir.join("a.png")).unwrap();
+    let upright = omni_core::image_view::ViewOrientation::default();
+
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    let view = h.view(cx);
+    // The 40x30 image is displayed 30x40, from a turned copy of its pixels.
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((30, 40)));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let persisted = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let workspace = h.workspace.read(cx);
+            match &workspace.state.tabs()[&workspace.state.current()].resource {
+                Resource::Media {
+                    state: MediaState::Image { view, .. },
+                    ..
+                } => *view,
+                other => panic!("unexpected resource {other:?}"),
+            }
+        })
+    };
+    let live = cx.update(|cx| match view.read(cx).resource() {
+        Resource::Media {
+            state: MediaState::Image { view, .. },
+            ..
+        } => view,
+        other => panic!("unexpected resource {other:?}"),
+    });
+    assert_eq!(live, upright.rotated_cw());
+    h.workspace
+        .update(cx, |workspace, cx| workspace.persist(cx));
+    assert_eq!(persisted(cx), upright.rotated_cw());
+
+    h.run(cx, ImageViewCommand::NextImage);
+    assert_eq!(persisted(cx), upright);
+    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
+}
+
+impl Harness {
+    /// Drag across the canvas between two displayed image pixels.
+    fn drag(&self, cx: &mut TestAppContext, from: (f64, f64), to: (f64, f64)) {
+        let view = self.view(cx);
+        let (from, to) = cx.update(|cx| {
+            let view = view.read(cx);
+            (view.window_point(from), view.window_point(to))
+        });
+        let window = gpui::VisualTestContext::from_window(self.window.into(), cx);
+        let mut window = window;
+        window.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+        window.simulate_mouse_move(to, gpui::MouseButton::Left, Default::default());
+        window.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    }
+
+    fn keys(&self, cx: &mut TestAppContext, keys: &str) {
+        cx.simulate_keystrokes(self.window.into(), keys);
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn crop_drag_maps_through_zoom_and_view_and_applies(cx: &mut TestAppContext) {
+    let h = harness(cx, "crop", "a.png", folder);
+    let labels = h.palette(cx);
+    assert!(labels.iter().any(|l| l == "Crop"));
+    assert!(labels.iter().any(|l| l == "Crop Center Square"));
+
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    h.run(cx, ImageViewCommand::ZoomActual);
+    h.run(cx, ImageViewCommand::Crop);
+    let view = h.view(cx);
+    // Displayed 30x40: the top-left 10x20 of the turned view is a 20x10
+    // rectangle at the bottom-left of the 40x30 file.
+    h.drag(cx, (0.0, 0.0), (10.0, 20.0));
+    let rect = cx.update(|cx| view.read(cx).crop_selection()).unwrap();
+    assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 20, 20, 10));
+
+    h.keys(cx, "enter");
+    assert!(!cx.update(|cx| view.read(cx).cropping()));
+    let written = h.dir.join("a-cropped.png");
+    assert_eq!(image::image_dimensions(&written).unwrap(), (20, 10));
+    assert!(h.toasts(cx).iter().any(|t| t.contains("a-cropped.png")));
+}
+
+#[gpui::test]
+fn escape_cancels_crop_without_writing(cx: &mut TestAppContext) {
+    let h = harness(cx, "crop-esc", "a.png", folder);
+    let entries = || std::fs::read_dir(&h.dir).unwrap().count();
+    let before = entries();
+    h.run(cx, ImageViewCommand::Crop);
+    h.drag(cx, (0.0, 0.0), (10.0, 10.0));
+    h.keys(cx, "escape");
+    let view = h.view(cx);
+    assert!(!cx.update(|cx| view.read(cx).cropping()));
+    h.keys(cx, "enter");
+    assert_eq!(entries(), before);
+}
+
+#[gpui::test]
+fn crop_past_the_pixel_cap_is_refused(cx: &mut TestAppContext) {
+    let h = harness(cx, "crop-cap", "big.png", |dir| {
+        image::GrayImage::new(10_000, 5_001)
+            .save(dir.join("big.png"))
+            .unwrap();
+    });
+    h.run(
+        cx,
+        ImageViewCommand::ApplyCrop {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        },
+    );
+    assert!(h.toasts(cx).iter().any(|t| t.contains("50-megapixel")));
+    assert!(!h.dir.join("big-cropped.png").exists());
+}
+
+fn seconds(cx: &mut TestAppContext, seconds: u64) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(seconds));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn slideshow_advances_until_manual_navigation_or_escape(cx: &mut TestAppContext) {
+    let h = harness(cx, "show", "a.png", folder);
+    let shown = |cx: &mut TestAppContext| {
+        let view = h.view(cx);
+        cx.update(|cx| match view.read(cx).resource() {
+            Resource::Media { path, .. } => path,
+            other => panic!("unexpected resource {other:?}"),
+        })
+    };
+    let has = |cx: &mut TestAppContext, label: &str| h.palette(cx).iter().any(|l| l == label);
+    assert!(has(cx, "Start Slideshow"));
+    assert!(!has(cx, "Stop Slideshow"));
+
+    h.run(cx, ImageViewCommand::StartSlideshow);
+    assert!(has(cx, "Stop Slideshow"));
+    seconds(cx, 3);
+    assert_eq!(shown(cx), h.dir.join("d.png"));
+    seconds(cx, 1);
+    // The record follows, and carries nothing about the slideshow.
+    assert_eq!(h.record(cx).0, h.dir.join("d.png"));
+    let view = h.view(cx);
+    let record = cx.update(|cx| serde_json::to_string(&view.read(cx).resource()).unwrap());
+    assert!(
+        !record.contains("slideshow") && !record.contains("seconds"),
+        "{record}"
+    );
+
+    h.run(cx, ImageViewCommand::PreviousImage);
+    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+    seconds(cx, 10);
+    assert_eq!(shown(cx), h.dir.join("a.png"));
+
+    h.run(cx, ImageViewCommand::CycleSlideshowInterval);
+    assert!(h.toasts(cx).iter().any(|t| t.contains("5 s")));
+    h.run(cx, ImageViewCommand::StartSlideshow);
+    seconds(cx, 3);
+    assert_eq!(shown(cx), h.dir.join("a.png"), "the interval is now 5 s");
+    h.keys(cx, "escape");
+    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+    seconds(cx, 10);
+    assert_eq!(shown(cx), h.dir.join("a.png"));
+}
+
+#[gpui::test]
+fn slideshow_needs_a_second_image(cx: &mut TestAppContext) {
+    let h = harness(cx, "show-one", "a.png", |dir| png(&dir.join("a.png"), 4, 4));
+    assert!(!h.palette(cx).iter().any(|l| l.contains("Slideshow")));
+    h.run(cx, ImageViewCommand::StartSlideshow);
+    let view = h.view(cx);
+    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+}
+
+#[gpui::test]
+fn resize_dialog_and_crop_never_share_the_keyboard(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize-crop", "a.jpg", |dir| {
+        image::RgbImage::new(16, 8).save(dir.join("a.jpg")).unwrap();
+    });
+    let view = h.view(cx);
+    let open = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            (view.resize_fields(cx).is_some(), view.cropping())
+        })
+    };
+    h.run(cx, ImageViewCommand::Crop);
+    h.run(cx, ImageViewCommand::OpenResize);
+    assert_eq!(open(cx), (true, false));
+    h.run(cx, ImageViewCommand::Crop);
+    assert_eq!(open(cx), (false, true));
+    h.keys(cx, "escape");
+
+    // A reload drops the dialog but not the keyboard: Esc still reaches crop.
+    h.run(cx, ImageViewCommand::OpenResize);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.reload(window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(open(cx), (false, false));
+    assert!(
+        h.window
+            .update(cx, |_, window, cx| gpui::Focusable::focus_handle(
+                view.read(cx),
+                cx
+            )
+            .is_focused(window))
+            .unwrap()
+    );
+}
+
+#[gpui::test]
+fn svg_source_never_opens_with_the_previous_files_text(cx: &mut TestAppContext) {
+    let h = harness(cx, "svg-load", "a.svg", |dir| {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
+        std::fs::write(dir.join("a.svg"), svg).unwrap();
+        png(&dir.join("b.png"), 4, 4);
+    });
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |workspace, cx| {
+                for command in [
+                    ImageViewCommand::NextImage,
+                    ImageViewCommand::ToggleSvgSource,
+                ] {
+                    let command = Command::Viewer(ViewerCommand::Image(command));
+                    workspace.run(command, window, cx);
+                }
+            });
+            assert!(!view.read(cx).svg_split_open());
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(h.record(cx).0, h.dir.join("b.png"));
+}
+
+#[gpui::test]
+fn stepping_keeps_unsaved_svg_edits(cx: &mut TestAppContext) {
+    let h = harness(cx, "svg-draft", "a.svg", |dir| {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
+        std::fs::write(dir.join("a.svg"), svg).unwrap();
+        png(&dir.join("b.png"), 4, 4);
+    });
+    h.run(cx, ImageViewCommand::ToggleSvgSource);
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_svg_draft_for_test("<svg/>", window, cx)
+            })
+        })
+        .unwrap();
+    h.run(cx, ImageViewCommand::NextImage);
+    assert_eq!(h.record(cx).0, h.dir.join("a.svg"));
+    assert!(h.toasts(cx).iter().any(|t| t.contains("Unsaved SVG")));
+
+    // A slideshow stops rather than discarding the draft.
+    h.run(cx, ImageViewCommand::StartSlideshow);
+    seconds(cx, 4);
+    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+    assert_eq!(h.record(cx).0, h.dir.join("a.svg"));
+}
+
+#[gpui::test]
+fn resize_dialog_opened_from_the_palette_takes_typing(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize-keys", "a.png", folder);
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |workspace, cx| {
+                let resize = ViewerCommand::Image(ImageViewCommand::OpenResize);
+                workspace.run_palette_command(Command::Viewer(resize), window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.keys(cx, "cmd-a 2 0");
+    let view = h.view(cx);
+    let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
+    // The aspect lock follows the typed width.
+    assert_eq!((fields.0.as_str(), fields.1.as_str()), ("20", "15"));
+    h.keys(cx, "enter");
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a-resized-20x15.png")).unwrap(),
+        (20, 15)
+    );
+}

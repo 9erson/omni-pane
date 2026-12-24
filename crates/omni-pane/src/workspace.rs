@@ -330,7 +330,7 @@ impl Workspace {
         cx.notify()
     }
 
-    fn persist(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn persist(&mut self, cx: &mut Context<Self>) {
         self.state.set_roots(self.explorer.read(cx).roots());
         let updates: Vec<(Id, Resource)> = self
             .views
@@ -2145,6 +2145,7 @@ mod closed_entry_tests {
             path: PathBuf::from("/tmp/pic.png"),
             state: MediaState::Image {
                 zoom: ZoomState::default(),
+                view: Default::default(),
             },
         };
         let entry = Workspace::build_closed_entry(&media, None, None, true);
@@ -2153,7 +2154,8 @@ mod closed_entry_tests {
             ClosedTabDescriptor::Media {
                 path: PathBuf::from("/tmp/pic.png"),
                 state: MediaState::Image {
-                    zoom: ZoomState::default()
+                    zoom: ZoomState::default(),
+                    view: Default::default(),
                 }
             }
         );

@@ -27,7 +27,9 @@ pub mod external_open;
 pub mod favorites;
 pub mod html;
 pub mod image_decoder;
+pub mod image_metadata;
 pub mod image_reps;
+pub mod image_view;
 pub mod json;
 pub mod languages;
 mod layout;
@@ -1481,6 +1483,7 @@ mod tests {
             path: PathBuf::from("/a/pic.png"),
             state: MediaState::Image {
                 zoom: ZoomState::default(),
+                view: Default::default(),
             },
         }));
         a.push_closed(entry(ClosedTabDescriptor::Directory(PathBuf::from(
@@ -1886,6 +1889,7 @@ dark_theme = "one-dark-pro"
                             pan_x: -40.0,
                             pan_y: 18.0,
                         },
+                        view: Default::default(),
                     },
                 },
                 pinned: true,
@@ -1924,6 +1928,7 @@ dark_theme = "one-dark-pro"
                     pan_x: 0.0,
                     pan_y: 0.0,
                 },
+                view: Default::default(),
             },
         };
         assert!(session.validate().is_err());
