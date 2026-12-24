@@ -152,22 +152,42 @@ pub enum Block {
         rows: Vec<Vec<Cell>>,
         source: Source,
     },
+    /// An inline image, placed before the paragraph that anchors it. It
+    /// contributes no text, so text edits can neither move nor delete it.
+    Frame {
+        /// Package path or address of the image; `None` when the image is
+        /// embedded in the markup itself.
+        image: Option<String>,
+        title: Option<String>,
+        source: Source,
+    },
 }
 
 impl Block {
     pub fn source(&self) -> Source {
         match self {
-            Self::Heading { source, .. } | Self::Table { source, .. } => *source,
+            Self::Heading { source, .. }
+            | Self::Table { source, .. }
+            | Self::Frame { source, .. } => *source,
             Self::Paragraph(paragraph) => paragraph.source,
         }
     }
 
-    /// Runs of a paragraph-like block; `None` for tables.
+    /// How many flattened text entries the block contributes.
+    fn entry_count(&self) -> usize {
+        match self {
+            Self::Table { rows, .. } => rows.len(),
+            Self::Frame { .. } => 0,
+            _ => 1,
+        }
+    }
+
+    /// Runs of a paragraph-like block; `None` for tables and frames.
     pub fn runs(&self) -> Option<&[Run]> {
         match self {
             Self::Heading { runs, .. } => Some(runs),
             Self::Paragraph(paragraph) => Some(&paragraph.runs),
-            Self::Table { .. } => None,
+            Self::Table { .. } | Self::Frame { .. } => None,
         }
     }
 
@@ -175,7 +195,7 @@ impl Block {
         match self {
             Self::Heading { runs, .. } => Some(runs),
             Self::Paragraph(paragraph) => Some(&mut paragraph.runs),
-            Self::Table { .. } => None,
+            Self::Table { .. } | Self::Frame { .. } => None,
         }
     }
 }
@@ -221,6 +241,7 @@ fn text_entries(doc: &Document) -> Vec<String> {
                     entries.push(row_text(row));
                 }
             }
+            Block::Frame { .. } => {}
         }
     }
     entries
@@ -365,13 +386,9 @@ fn toggle_flag(
     let mut any_text = false;
     let mut span_index = 0usize;
     for block in &doc.blocks {
-        let runs: &[Run] = match block {
-            Block::Heading { runs, .. } => runs,
-            Block::Paragraph(paragraph) => &paragraph.runs,
-            Block::Table { rows, .. } => {
-                span_index += rows.len();
-                continue;
-            }
+        let Some(runs) = block.runs() else {
+            span_index += block.entry_count();
+            continue;
         };
         let (entry_start, entry_end) = spans[span_index];
         span_index += 1;
@@ -411,13 +428,10 @@ fn toggle_flag(
     // Apply.
     let mut span_index = 0usize;
     for block in &mut doc.blocks {
-        let runs: &mut Vec<Run> = match block {
-            Block::Heading { runs, .. } => runs,
-            Block::Paragraph(paragraph) => &mut paragraph.runs,
-            Block::Table { rows, .. } => {
-                span_index += rows.len();
-                continue;
-            }
+        let entries = block.entry_count();
+        let Some(runs) = block.runs_mut() else {
+            span_index += entries;
+            continue;
         };
         let (entry_start, entry_end) = spans[span_index];
         span_index += 1;
@@ -461,13 +475,13 @@ fn for_each_touched_block(
     let end = range.end.min(total).max(start);
     let mut span_index = 0usize;
     for block in &mut doc.blocks {
+        if block.runs().is_none() {
+            span_index += block.entry_count();
+            continue;
+        }
         let Some((entry_start, entry_end)) = spans.get(span_index).copied() else {
             break;
         };
-        if let Block::Table { rows, .. } = block {
-            span_index += rows.len();
-            continue;
-        }
         span_index += 1;
         let touched = if start == end {
             start >= entry_start && start <= entry_end
@@ -683,10 +697,7 @@ pub fn replace_range(
     let (start, _) = spans[entry];
     let mut index = 0;
     for block in &mut doc.blocks {
-        let entries = match block {
-            Block::Table { rows, .. } => rows.len(),
-            _ => 1,
-        };
+        let entries = block.entry_count();
         if (index..index + entries).contains(&entry) {
             let Some(runs) = block.runs_mut() else {
                 return Err(TABLE_REFUSAL.into());
@@ -809,6 +820,7 @@ fn preserves_block(draft: &Block, saved: &Block) -> bool {
                         })
                 })
         }
+        (Block::Frame { .. }, Block::Frame { .. }) => draft == saved,
         _ => false,
     }
 }

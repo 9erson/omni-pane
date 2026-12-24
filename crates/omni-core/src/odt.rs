@@ -32,6 +32,7 @@ pub(crate) const NS_STYLE: &str = "urn:oasis:names:tc:opendocument:xmlns:style:1
 pub(crate) const NS_FO: &str = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0";
 pub(crate) const NS_TABLE: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 pub(crate) const NS_DRAW: &str = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
+pub(crate) const NS_SVG: &str = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 pub(crate) const NS_XLINK: &str = "http://www.w3.org/1999/xlink";
 
 /// Deepest list nesting the model preserves; deeper input clamps here.
@@ -149,6 +150,14 @@ pub(crate) fn styles_of(xml: &str) -> Result<Styles> {
 }
 
 fn parse_content(xml: &str) -> Result<OdtDocument> {
+    Ok(parse_with_frames(xml)?.0)
+}
+
+/// Byte offset of every inline frame in its paragraph's text, by the
+/// frame's source index. A writer keeps frames in place with these.
+pub(crate) type FrameOffsets = std::collections::HashMap<usize, usize>;
+
+pub(crate) fn parse_with_frames(xml: &str) -> Result<(OdtDocument, FrameOffsets)> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|err| anyhow::anyhow!("content.xml is malformed: {err}"))?;
     let root = doc.root_element();
@@ -170,15 +179,20 @@ fn parse_content(xml: &str) -> Result<OdtDocument> {
         first_id: root.id().get_usize(),
         omissions: Vec::new(),
         blocks: Vec::new(),
+        frames: Vec::new(),
+        frame_offsets: FrameOffsets::new(),
         truncated: false,
     };
     parser.walk_body(&text);
-    Ok(OdtDocument {
-        model: Document {
-            blocks: parser.blocks,
+    Ok((
+        OdtDocument {
+            model: Document {
+                blocks: parser.blocks,
+            },
+            omissions: parser.omissions,
         },
-        omissions: parser.omissions,
-    })
+        parser.frame_offsets,
+    ))
 }
 
 /// An absolute font size in hundredths of a point.
@@ -302,6 +316,7 @@ fn tag_label(node: roxmltree::Node) -> String {
         Some(NS_TABLE) => "table",
         Some(NS_DRAW) => "draw",
         Some(NS_XLINK) => "xlink",
+        Some(NS_SVG) => "svg",
         Some(other) => return format!("unsupported markup (<{other}#{})>", tag.name()),
         None => return format!("unsupported markup (<{}>)", tag.name()),
     };
@@ -321,6 +336,9 @@ struct BodyParser<'a> {
     first_id: usize,
     omissions: Vec<String>,
     blocks: Vec<Block>,
+    /// Image frames met inside the paragraph being read.
+    frames: Vec<Block>,
+    frame_offsets: FrameOffsets,
     truncated: bool,
 }
 
@@ -349,6 +367,51 @@ impl<'a> BodyParser<'a> {
         Source::at(node.id().get_usize() - self.first_id)
     }
 
+    /// Reads a frame as an image. A frame holding anything a picture cannot
+    /// show, such as a text box or an embedded object, refuses instead.
+    fn frame_of(&mut self, node: &roxmltree::Node) -> Option<Block> {
+        let mut image = None;
+        let mut title = None;
+        for child in node.children().filter(|child| child.is_element()) {
+            if child.has_tag_name((NS_DRAW, "image")) {
+                let href = child.attribute((NS_XLINK, "href")).map(str::to_owned);
+                // Later images are fallbacks for the first.
+                image.get_or_insert(href);
+            } else if child.has_tag_name((NS_SVG, "title")) {
+                title = child.text().map(str::to_owned);
+            } else if child.has_tag_name((NS_DRAW, "text-box")) {
+                self.omits("frames with text boxes");
+                return None;
+            } else if child.has_tag_name((NS_DRAW, "object"))
+                || child.has_tag_name((NS_DRAW, "object-ole"))
+            {
+                self.omits("embedded objects");
+                return None;
+            } else if !child.has_tag_name((NS_SVG, "desc")) {
+                let label = tag_label(child);
+                self.omit(label);
+                return None;
+            }
+        }
+        let Some(image) = image else {
+            self.omits("frames without an image");
+            return None;
+        };
+        Some(Block::Frame {
+            image,
+            title,
+            source: self.source(node),
+        })
+    }
+
+    /// Emits the frames a paragraph anchors, then the paragraph itself.
+    fn push_anchored(&mut self, block: Block) {
+        for frame in std::mem::take(&mut self.frames) {
+            self.push_block(frame);
+        }
+        self.push_block(block);
+    }
+
     fn heading_of(&mut self, node: &roxmltree::Node) -> Block {
         let raw = node
             .attribute((NS_TEXT, "outline-level"))
@@ -371,10 +434,10 @@ impl<'a> BodyParser<'a> {
             }
             if node.has_tag_name((NS_TEXT, "h")) {
                 let heading = self.heading_of(&node);
-                self.push_block(heading);
+                self.push_anchored(heading);
             } else if node.has_tag_name((NS_TEXT, "p")) {
                 let paragraph = self.paragraph_of(&node, None);
-                self.push_block(Block::Paragraph(paragraph));
+                self.push_anchored(Block::Paragraph(paragraph));
             } else if node.has_tag_name((NS_TEXT, "list")) {
                 self.walk_list(&node, 1, None);
             } else if node.has_tag_name((NS_TABLE, "table")) {
@@ -382,7 +445,9 @@ impl<'a> BodyParser<'a> {
             } else if node.has_tag_name((NS_TEXT, "tracked-changes")) {
                 self.omits("tracked changes");
             } else if node.has_tag_name((NS_DRAW, "frame")) {
-                self.omits("frames");
+                if let Some(frame) = self.frame_of(&node) {
+                    self.push_block(frame);
+                }
             } else if node.has_tag_name((NS_OFFICE, "annotation"))
                 || node.has_tag_name((NS_OFFICE, "annotation-end"))
             {
@@ -414,10 +479,10 @@ impl<'a> BodyParser<'a> {
                         let kind = self.list_kind(style.as_deref(), level);
                         let depth = (level - 1).min(MAX_LIST_DEPTH);
                         let paragraph = self.paragraph_of(&item, Some(ListMark { kind, depth }));
-                        self.push_block(Block::Paragraph(paragraph));
+                        self.push_anchored(Block::Paragraph(paragraph));
                     } else if item.has_tag_name((NS_TEXT, "h")) {
                         let heading = self.heading_of(&item);
-                        self.push_block(heading);
+                        self.push_anchored(heading);
                     } else if !item.has_tag_name((NS_TEXT, "number")) {
                         let label = tag_label(item);
                         self.omit(label);
@@ -486,8 +551,12 @@ impl<'a> BodyParser<'a> {
                 for child in node.children().filter(|child| child.is_element()) {
                     if child.has_tag_name((NS_TEXT, "p")) {
                         paragraphs.push(self.paragraph_of(&child, None));
+                        if !self.frames.is_empty() {
+                            self.frames.clear();
+                            self.omits("images inside table cells");
+                        }
                     } else if child.has_tag_name((NS_DRAW, "frame")) {
-                        self.omits("frames");
+                        self.omits("images inside table cells");
                     } else if child.has_tag_name((NS_TABLE, "table")) {
                         self.omits("nested tables");
                     } else if child.has_tag_name((NS_OFFICE, "annotation"))
@@ -577,7 +646,13 @@ impl<'a> BodyParser<'a> {
             } else if child.has_tag_name((NS_TEXT, "soft-page-break")) {
                 // Presentational hint; no content.
             } else if child.has_tag_name((NS_DRAW, "frame")) {
-                self.omits("frames");
+                if let Some(frame) = self.frame_of(&child) {
+                    let offset = runs.iter().map(|run| run.as_text().len()).sum();
+                    if let Some(index) = frame.source().index() {
+                        self.frame_offsets.insert(index, offset);
+                    }
+                    self.frames.push(frame);
+                }
             } else if child.has_tag_name((NS_OFFICE, "annotation"))
                 || child.has_tag_name((NS_OFFICE, "annotation-end"))
             {
@@ -963,7 +1038,10 @@ mod tests {
         "#;
         let doc = read_odt(&fixture(body, &[])).expect("fixture parses");
         assert_eq!(doc.model.blocks, vec![para(vec![plain("kept")])]);
-        assert_eq!(doc.omissions, vec!["tracked changes", "frames"]);
+        assert_eq!(
+            doc.omissions,
+            vec!["tracked changes", "frames with text boxes"]
+        );
     }
 
     #[test]
@@ -1510,5 +1588,69 @@ mod tests {
         // Untouched content and styles keep their bytes.
         assert!(xml.contains(r#"<text:p>plain</text:p><text:p text:style-name="P1">new</text:p>"#));
         assert!(xml.contains(styles) && before.contains(styles));
+    }
+
+    const PICTURE: &str = r#"<draw:frame draw:style-name="fr1" svg:width="2cm" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"><draw:image xlink:href="Pictures/a.png"/><svg:title>A chart</svg:title></draw:frame>"#;
+
+    #[test]
+    fn image_frames_read_as_blocks_and_stay_in_place_through_edits() {
+        let body = format!(
+            r#"{PICTURE}<text:p>before <text:span>{PICTURE}</text:span>after</text:p><text:p>{PICTURE}</text:p>"#
+        );
+        let (before, xml, model) = edit_and_save("frames", &body, "", |model| {
+            let kinds: Vec<_> = model
+                .blocks
+                .iter()
+                .map(|block| matches!(block, Block::Frame { .. }))
+                .collect();
+            assert_eq!(kinds, [true, true, false, true, false]);
+            let Block::Frame { image, title, .. } = &model.blocks[0] else {
+                unreachable!();
+            };
+            assert_eq!(image.as_deref(), Some("Pictures/a.png"));
+            assert_eq!(title.as_deref(), Some("A chart"));
+            assert_eq!(plain_text(model), "before after\n\n");
+            // Edit on both sides of the inline image, then beside the last.
+            crate::document_text::replace_range(model, 0..6, "Before").unwrap();
+            crate::document_text::replace_range(model, 7..12, "it").unwrap();
+            toggle_bold(model, 0..9);
+            crate::document_text::replace_range(model, 11..11, "caption").unwrap();
+        });
+        assert_eq!(xml.matches(PICTURE).count(), 3, "{xml}");
+        assert_eq!(before.matches(PICTURE).count(), 3);
+        assert_eq!(plain_text(&model), "Before it\n\ncaption");
+        // The inline image sits between the two edited words, inside the bold
+        // span both now share.
+        assert!(xml.contains(&format!("Before {PICTURE}it")), "{xml}");
+    }
+
+    #[test]
+    fn only_plain_image_frames_stopped_refusing() {
+        let reason = |body: &str| match save_verdict(&read_odt(&fixture(body, &[])).unwrap()) {
+            SaveVerdict::Editable => String::new(),
+            SaveVerdict::CopyOnly { reason } => reason,
+        };
+        assert_eq!(reason(&format!("<text:p>{PICTURE}</text:p>")), "");
+        for (body, what) in [
+            (
+                "<text:p><draw:frame><draw:text-box><text:p>t</text:p></draw:text-box></draw:frame></text:p>".to_owned(),
+                "frames with text boxes",
+            ),
+            (
+                "<text:p><draw:frame><draw:object/><draw:image/></draw:frame></text:p>".to_owned(),
+                "embedded objects",
+            ),
+            ("<draw:frame/>".to_owned(), "frames without an image"),
+            (
+                format!("<table:table><table:table-row><table:table-cell><text:p>{PICTURE}</text:p></table:table-cell></table:table-row></table:table>"),
+                "images inside table cells",
+            ),
+            (format!("<text:p>{PICTURE}<office:annotation/></text:p>"), "comments"),
+            (format!("<text:tracked-changes/><text:p>{PICTURE}</text:p>"), "tracked changes"),
+            (format!(r#"<text:p>{PICTURE}</text:p><text:h text:outline-level="7">h</text:h>"#), "deep heading levels"),
+            (format!("<text:p>{PICTURE}<text:unknown/></text:p>"), "unsupported markup (<text:unknown>)"),
+        ] {
+            assert_eq!(reason(&body), format!("Saving would drop {what}."));
+        }
     }
 }

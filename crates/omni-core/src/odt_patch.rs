@@ -3,8 +3,13 @@
 //! attributes keep their exact bytes, and only changed paragraphs get new
 //! inline content, still wrapped in the spans and links they came from.
 
-use crate::document_text::{Block, Document, ListKind, ListMark, Run, RunStyle, color_hex};
-use crate::odt::{NS_FO, NS_OFFICE, NS_STYLE, NS_TEXT, NS_XLINK, Styles, styles_of};
+use crate::document_text::{
+    Block, Document, ListKind, ListMark, Run, RunStyle, color_hex, text_change,
+};
+use crate::odt::{
+    FrameOffsets, NS_DRAW, NS_FO, NS_OFFICE, NS_STYLE, NS_TEXT, NS_XLINK, Styles,
+    parse_with_frames, styles_of,
+};
 use crate::xml_tree::{NodeId, XmlTree, escape};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +28,7 @@ struct OpenList {
 struct Patch<'a> {
     tree: XmlTree,
     styles: Styles,
+    frame_offsets: FrameOffsets,
     named: &'a HashSet<String>,
     body: NodeId,
     /// Attribute text of each new character style, by its new name.
@@ -65,6 +71,7 @@ pub(crate) fn patch_content(
         .context("content.xml has no text body")?;
     let mut patch = Patch {
         styles: styles_of(xml)?,
+        frame_offsets: parse_with_frames(xml)?.1,
         tree,
         named,
         body,
@@ -120,6 +127,7 @@ impl Patch<'_> {
                 continue;
             }
             match block {
+                Block::Frame { .. } => bail!("Images cannot be edited"),
                 Block::Table { .. } => bail!("Table text cannot be edited in this version"),
                 _ => self.paragraph(node, before, block)?,
             }
@@ -132,7 +140,8 @@ impl Patch<'_> {
         if level_of(before) != level_of(block) {
             self.set_level(node, level_of(block))?;
         }
-        self.write_runs(node, block.runs().unwrap_or_default())?;
+        let frames = self.moved_frames(node, before, block);
+        self.write_runs(node, block.runs().unwrap_or_default(), frames)?;
         if list_of(before) != list_of(block) {
             self.lift_out_of_lists(node);
             if let Some(mark) = list_of(block) {
@@ -447,13 +456,49 @@ impl Patch<'_> {
         }
     }
 
+    /// The paragraph's image frames as raw markup, each with the offset it
+    /// belongs at in the new text.
+    fn moved_frames(&self, node: NodeId, before: &Block, block: &Block) -> Vec<(usize, String)> {
+        let text = |block: &Block| -> String {
+            block
+                .runs()
+                .unwrap_or_default()
+                .iter()
+                .map(Run::as_text)
+                .collect()
+        };
+        let (old, new) = (text(before), text(block));
+        let moved = OffsetMap::new(&old, &new);
+        let mut frames: Vec<_> = self
+            .tree
+            .descendants(node)
+            .into_iter()
+            .filter(|id| self.tree.is(*id, NS_DRAW, "frame"))
+            .map(|id| {
+                let at = self.frame_offsets.get(&id).copied().unwrap_or(old.len());
+                let at = moved.map(at);
+                (at, self.tree.outer(id))
+            })
+            .collect();
+        frames.sort_by_key(|(at, _)| *at);
+        frames
+    }
+
     /// Replaces a paragraph's inline content. Runs reopen the wrappers they
-    /// were read from, plus one new span for formatting changed since.
-    fn write_runs(&mut self, paragraph: NodeId, runs: &[Run]) -> Result<()> {
+    /// were read from, plus one new span for formatting changed since, and
+    /// `frames` go back in at their offsets.
+    fn write_runs(
+        &mut self,
+        paragraph: NodeId,
+        runs: &[Run],
+        frames: Vec<(usize, String)>,
+    ) -> Result<()> {
         let mut markup = String::new();
         // Raw end tags of the open wrappers, keyed by their open tags.
         let mut open: Vec<(String, String)> = Vec::new();
         let mut text = TextWriter::default();
+        let mut frames = frames.into_iter().peekable();
+        let mut offset = 0;
         for run in runs {
             let wanted = run.style();
             let mut wrappers = self.wrappers(wanted);
@@ -508,10 +553,24 @@ impl Patch<'_> {
                 markup.push_str(&tag.0);
                 open.push(tag);
             }
-            text.write(&mut markup, run.as_text());
+            let content = run.as_text();
+            let mut written = 0;
+            while let Some((at, frame)) = frames.next_if(|(at, _)| *at < offset + content.len()) {
+                let at = content
+                    .floor_char_boundary(at.saturating_sub(offset))
+                    .max(written);
+                text.write(&mut markup, &content[written..at]);
+                markup.push_str(&frame);
+                written = at;
+            }
+            text.write(&mut markup, &content[written..]);
+            offset += content.len();
         }
         for (_, end) in open.iter().rev() {
             markup.push_str(end);
+        }
+        for (_, frame) in frames {
+            markup.push_str(&frame);
         }
         let nodes = self.tree.fragment(&markup)?;
         self.tree.clear(paragraph);
@@ -563,6 +622,59 @@ impl Patch<'_> {
             self.tree.append(styles, node);
         }
         Ok(())
+    }
+}
+
+/// Follows positions through a paragraph's edits, however many there were.
+struct OffsetMap {
+    /// Byte ranges of unchanged text: old start, new start, length.
+    kept: Vec<(usize, usize, usize)>,
+    /// Old start of each changed stretch and where its replacement starts.
+    changed: Vec<(usize, usize)>,
+}
+
+impl OffsetMap {
+    fn new(old: &str, new: &str) -> Self {
+        let chars = |text: &str| -> (Vec<char>, Vec<usize>) {
+            let mut starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+            starts.push(text.len());
+            (text.chars().collect(), starts)
+        };
+        let ((old, old_at), (new, new_at)) = (chars(old), chars(new));
+        // Past the deadline the diff stays valid, only coarser.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let ops = similar::capture_diff_slices_deadline(
+            similar::Algorithm::Myers,
+            &old,
+            &new,
+            Some(deadline),
+        );
+        let mut out = Self {
+            kept: Vec::new(),
+            changed: Vec::new(),
+        };
+        for op in ops {
+            let (from, to) = (op.old_range(), op.new_range());
+            let (start, new_start) = (old_at[from.start], new_at[to.start]);
+            if op.tag() == similar::DiffTag::Equal {
+                out.kept.push((start, new_start, old_at[from.end] - start));
+            } else {
+                out.changed.push((start, new_start));
+            }
+        }
+        out
+    }
+
+    fn map(&self, at: usize) -> usize {
+        self.kept
+            .iter()
+            .find(|(start, _, len)| (*start..=start + len).contains(&at))
+            .map(|(start, new_start, _)| new_start + at - start)
+            .or_else(|| {
+                let before = self.changed.iter().rev().find(|(start, _)| *start <= at);
+                before.map(|(_, new_start)| *new_start)
+            })
+            .unwrap_or(0)
     }
 }
 

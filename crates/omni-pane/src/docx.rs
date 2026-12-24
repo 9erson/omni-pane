@@ -154,6 +154,9 @@ pub(crate) struct DocxDocument {
     /// The paragraph style this document uses for each heading level.
     pub(crate) heading_styles: docx_patch::HeadingStyles,
     review: Review,
+    /// Index into the images by package path (ODT), kept so a saved
+    /// document finds the images decoded when it was opened.
+    pictures: Pictures,
     /// Decoded inline images, in document order; moved into the view layer.
     pub images: Vec<image::RgbaImage>,
     pub title: Option<String>,
@@ -165,6 +168,8 @@ pub(crate) struct DocxDocument {
     /// Why the document cannot be saved in place, naming what would drop.
     pub(crate) save_refusal: Option<String>,
 }
+
+type Pictures = std::collections::BTreeMap<String, usize>;
 
 /// Which word-processor format a doc tab holds (#402). DOCX keeps its
 /// review panels and Word exports; ODT shares the reading/edit/save
@@ -780,6 +785,19 @@ pub(crate) fn read_part<R: std::io::Read + std::io::Seek>(
     (bytes.len() as u64 <= MAX_MEDIA_ENTRY_BYTES).then_some(bytes)
 }
 
+/// Decodes an inline image, downscaled to the retina box. Smaller images
+/// never scale up.
+fn decode_inline(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    Some(
+        if decoded.width() > MAX_INLINE_DIM || decoded.height() > MAX_INLINE_DIM {
+            decoded.thumbnail(MAX_INLINE_DIM, MAX_INLINE_DIM).to_rgba8()
+        } else {
+            decoded.to_rgba8()
+        },
+    )
+}
+
 struct ParaDraft {
     runs: Vec<Run>,
     style: Option<String>,
@@ -882,6 +900,7 @@ impl Parser {
                 raw: Default::default(),
                 heading_styles: Default::default(),
                 review: Review::default(),
+                pictures: Default::default(),
                 images: Vec::new(),
                 title: None,
                 creator: None,
@@ -1028,15 +1047,8 @@ impl Parser {
         let Some(bytes) = read_part(archive, &part) else {
             return;
         };
-        let Ok(decoded) = image::load_from_memory(&bytes) else {
+        let Some(rgba) = decode_inline(&bytes) else {
             return;
-        };
-        // Downscale oversized images to the retina box; never upscale smaller
-        // ones (thumbnail would grow them without a quality gain).
-        let rgba = if decoded.width() > MAX_INLINE_DIM || decoded.height() > MAX_INLINE_DIM {
-            decoded.thumbnail(MAX_INLINE_DIM, MAX_INLINE_DIM).to_rgba8()
-        } else {
-            decoded.to_rgba8()
         };
         self.doc.images.push(rgba);
         let image = self.doc.images.len() - 1;
@@ -1523,7 +1535,7 @@ fn load_rtf(path: &Path) -> Result<(DocxDocument, Revision), String> {
         .read_to_end(&mut bytes)
         .map_err(failed)?;
     let rtf = omni_core::rtf::read_rtf(&bytes).map_err(|err| err.to_string())?;
-    let mut doc = doc_document_from_model(DocFormat::Rtf, &rtf.model);
+    let mut doc = doc_document_from_model(DocFormat::Rtf, &rtf.model, &Pictures::new());
     doc.truncated = rtf.truncated;
     doc.review.omitted = rtf.omissions;
     revision.check(path)?;
@@ -1547,7 +1559,22 @@ fn load_odt(path: &Path) -> Result<(DocxDocument, Revision), String> {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
     let odt = omni_core::odt::read_odt(&bytes).map_err(|err| err.to_string())?;
-    let mut doc = doc_document_from_odt(odt);
+    let (images, pictures) = odt_pictures(&bytes, &odt.model);
+    let mut doc = doc_document_from_odt(odt, &pictures);
+    doc.images = images;
+    let frames = doc
+        .blocks
+        .iter()
+        .filter(|block| matches!(block, Block::Image { .. }))
+        .count();
+    if frames > doc.images_shown as usize {
+        doc.review
+            .omit(if pictures.len() >= MAX_INLINE_IMAGES as usize {
+                "Images beyond the first 50"
+            } else {
+                "Unavailable images"
+            });
+    }
     if doc.mode != EditMode::CopyOnly {
         doc.raw = omni_core::odt::raw_parts(&bytes);
     }
@@ -1555,9 +1582,41 @@ fn load_odt(path: &Path) -> Result<(DocxDocument, Revision), String> {
     Ok((doc, revision))
 }
 
+/// Decodes the package images a document's frames show, each once and up to
+/// the inline-image limit.
+fn odt_pictures(bytes: &[u8], model: &SharedDocument) -> (Vec<image::RgbaImage>, Pictures) {
+    let mut images = Vec::new();
+    let mut pictures = Pictures::new();
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return (images, pictures);
+    };
+    for block in &model.blocks {
+        let document_text::Block::Frame {
+            image: Some(name), ..
+        } = block
+        else {
+            continue;
+        };
+        if images.len() >= MAX_INLINE_IMAGES as usize {
+            break;
+        }
+        if pictures.contains_key(name) {
+            continue;
+        }
+        // An address outside the package has no member, so nothing loads.
+        if let Some(image) = read_part(&mut archive, name.trim_start_matches("./"))
+            .and_then(|bytes| decode_inline(&bytes))
+        {
+            pictures.insert(name.clone(), images.len());
+            images.push(image);
+        }
+    }
+    (images, pictures)
+}
+
 /// Maps an ODT document into the viewer, with its save verdict.
-fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
-    let mut doc = doc_document_from_model(DocFormat::Odt, &odt.model);
+fn doc_document_from_odt(odt: omni_core::odt::OdtDocument, pictures: &Pictures) -> DocxDocument {
+    let mut doc = doc_document_from_model(DocFormat::Odt, &odt.model, pictures);
     (doc.mode, doc.save_refusal) = match omni_core::odt::save_verdict(&odt) {
         omni_core::odt::SaveVerdict::Editable => (EditMode::Styled, None),
         omni_core::odt::SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
@@ -1569,10 +1628,15 @@ fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
 /// Headings, styled runs and list marks carry over directly; ordered-list
 /// numbers are assigned here (per depth, reset when nesting drops), and
 /// table cells keep one paragraph per cell line at colspan 1.
-fn doc_document_from_model(format: DocFormat, model: &SharedDocument) -> DocxDocument {
+fn doc_document_from_model(
+    format: DocFormat,
+    model: &SharedDocument,
+    pictures: &Pictures,
+) -> DocxDocument {
     let mut counters = ListCounters::default();
     let mut paragraphs = 0u32;
     let mut tables = 0u32;
+    let mut images_shown = 0u32;
     let blocks: Vec<Block> = model
         .blocks
         .iter()
@@ -1615,6 +1679,13 @@ fn doc_document_from_model(format: DocFormat, model: &SharedDocument) -> DocxDoc
                     source: paragraph.source,
                 })
             }
+            omni_core::document_text::Block::Frame { image, .. } => {
+                let shown = image.as_ref().and_then(|name| pictures.get(name));
+                images_shown += u32::from(shown.is_some());
+                Block::Image {
+                    image: shown.copied().unwrap_or(usize::MAX),
+                }
+            }
             omni_core::document_text::Block::Table { rows, source } => {
                 tables += 1;
                 Block::Table {
@@ -1653,16 +1724,19 @@ fn doc_document_from_model(format: DocFormat, model: &SharedDocument) -> DocxDoc
         raw: Default::default(),
         heading_styles: Default::default(),
         review: Review::default(),
+        pictures: pictures.clone(),
         images: Vec::new(),
         title: None,
         creator: None,
         paragraphs,
         tables,
-        images_shown: 0,
+        images_shown,
         truncated: false,
         save_refusal: None,
     };
     doc.collect_text();
+    // The viewer's blocks hold no image provenance; saves need it.
+    doc.model = model.clone();
     doc
 }
 
@@ -2624,15 +2698,17 @@ impl DocxView {
                 let result: Result<(DocxDocument, Revision), String> = match format {
                     DocFormat::Docx => docx_edit::save_docx_atomic(&path, expected, &basis, &draft)
                         .map_err(|err| err.to_string()),
-                    DocFormat::Odt => {
-                        crate::odt_edit::save_odt_atomic(&path, expected, &basis.raw, &draft)
-                            .map(|(saved, revision)| (doc_document_from_odt(saved), revision))
-                    }
+                    DocFormat::Odt => crate::odt_edit::save_odt_atomic(
+                        &path, expected, &basis.raw, &draft,
+                    )
+                    .map(|(saved, revision)| {
+                        (doc_document_from_odt(saved, &basis.pictures), revision)
+                    }),
                     DocFormat::Rtf => Err(RTF_READ_ONLY.to_owned()),
                 };
                 result
                     .map(|(mut doc, revision)| {
-                        // ODT saves carry no inline images; keep the drain uniform.
+                        // The view already holds the decoded images.
                         doc.images.clear();
                         ((doc, revision), revision.stamp)
                     })
@@ -3443,7 +3519,13 @@ impl Render for DocxView {
                                     )
                                     .into_any_element()
                             }
-                            None => div().into_any_element(),
+                            None => div()
+                                .w_full()
+                                .py(px(6.))
+                                .text_center()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Image not shown")
+                                .into_any_element(),
                         },
                     });
                 }
@@ -4621,6 +4703,59 @@ mod tests {
         fs::write(&path, b"plain text, not a package").unwrap();
         let err = load_doc(&path).err().expect("broken odt refuses");
         assert!(!err.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_odt_shows_package_images_and_names_the_ones_it_cannot() {
+        let dir = std::env::temp_dir().join(format!("omni-doc-odt-img-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pictures.odt");
+        let frame = |name: &str| {
+            format!(
+                r#"<draw:frame><draw:image xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="{name}"/></draw:frame>"#
+            )
+        };
+        build_odt(
+            &path,
+            &format!(
+                "<text:p>{}text</text:p><text:p>{}{}</text:p>",
+                frame("Pictures/dot.png"),
+                frame("Pictures/dot.png"),
+                frame("Pictures/missing.png")
+            ),
+            "",
+        );
+        let package = fs::read(&path).unwrap();
+        let mut zip = zip::ZipWriter::new_append(std::io::Cursor::new(package)).unwrap();
+        zip.start_file("Pictures/dot.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&png_bytes()).unwrap();
+        fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+
+        let (doc, revision) = load_doc(&path).unwrap();
+        assert_eq!(doc.mode, EditMode::Styled, "frames no longer refuse");
+        assert_eq!((doc.images.len(), doc.images_shown), (1, 2));
+        let shown: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Image { image } => Some(*image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, [0, 0, usize::MAX]);
+        assert!(doc.notice().contains("Unavailable images"));
+
+        // Saved with a text edit, the package keeps its picture and frames.
+        let mut draft = doc.model.clone();
+        document_text::replace_range(&mut draft, 0..4, "words").unwrap();
+        let (saved, _) =
+            crate::odt_edit::save_odt_atomic(&path, revision, &doc.raw, &draft).unwrap();
+        assert_eq!(doc_document_from_odt(saved, &doc.pictures).images_shown, 2);
+        let (reopened, _) = load_doc(&path).unwrap();
+        assert_eq!((reopened.images.len(), reopened.images_shown), (1, 2));
+        assert_eq!(reopened.text, "words\n\n");
         fs::remove_dir_all(dir).unwrap();
     }
 }
