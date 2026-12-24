@@ -3,7 +3,7 @@ use objc2::rc::Retained;
 use objc2_foundation::NSString;
 use omni_core::directory_columns::{ColumnSort, SortFields, compare_rows};
 use omni_core::favorites::{RowSection, canonicalize};
-use omni_core::sidebar::{Location, SidebarSection};
+use omni_core::sidebar::{Location, SidebarSection, Volume};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 
@@ -334,6 +334,8 @@ pub(super) struct SidebarSpec {
     pub collapsed: HashSet<SidebarSection>,
     /// Fixed top-level places; the header is omitted when there are none.
     pub locations: Vec<Location>,
+    /// Listed volumes, already ordered; same header rule as `locations`.
+    pub volumes: Vec<Volume>,
 }
 
 /// Per-directory listing cache: stores direct children for currently expanded
@@ -440,22 +442,46 @@ impl ListingCache {
                     }
                 }
             }
-            if !sidebar.locations.is_empty() {
+            let fixed = [
+                (
+                    SidebarSection::Locations,
+                    RowSection::LocationsHeader,
+                    RowSection::Location,
+                    sidebar
+                        .locations
+                        .iter()
+                        .map(|l| (l.path.as_path(), l.label))
+                        .collect::<Vec<_>>(),
+                ),
+                (
+                    SidebarSection::Volumes,
+                    RowSection::VolumesHeader,
+                    RowSection::Volume,
+                    sidebar
+                        .volumes
+                        .iter()
+                        .map(|v| (v.path.as_path(), v.name.as_str()))
+                        .collect(),
+                ),
+            ];
+            for (section, header, row_section, places) in fixed {
+                if places.is_empty() {
+                    continue;
+                }
                 let from = list.rows.len();
-                list.rows.push(Row::header(RowSection::LocationsHeader));
-                let open = !sidebar.collapsed.contains(&SidebarSection::Locations);
-                for place in sidebar.locations.iter().filter(|_| open) {
-                    let p = &place.path;
+                list.rows.push(Row::header(header));
+                let open = !sidebar.collapsed.contains(&section);
+                for (p, label) in places.into_iter().filter(|_| open) {
                     // A stat only: nothing is read until the row is expanded.
                     let missing = !p.exists();
                     let folder = p.is_dir();
                     let favorite = favorites.matches(p, canonicalize(p).as_deref());
                     list.rows.push(Row {
-                        section: RowSection::Location,
-                        label: Some(place.label.to_owned()),
+                        section: row_section,
+                        label: Some(label.to_owned()),
                         folder,
                         missing,
-                        ..Row::folder(p.clone(), favorite)
+                        ..Row::folder(p.to_owned(), favorite)
                     });
                     if folder && expanded.contains(p) {
                         let pushed = self.flatten_dir(
@@ -466,7 +492,7 @@ impl ListingCache {
                         }
                     }
                 }
-                band(&mut list, from, SidebarSection::Locations);
+                band(&mut list, from, section);
             }
         }
         list
@@ -1477,6 +1503,7 @@ mod cache_tests {
 #[cfg(test)]
 mod favorites_listing_tests {
     use super::*;
+    use crate::files::volumes::VolumeSource as _;
 
     fn collapsed(sections: &[SidebarSection]) -> SidebarSpec {
         SidebarSpec {
@@ -1850,6 +1877,72 @@ mod favorites_listing_tests {
         let rows = load(&collapsed, &expanded);
         assert_eq!(rows.last().unwrap().section, RowSection::LocationsHeader);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn volumes_come_last_on_both_load_paths_and_are_not_read() {
+        let root = PathBuf::from("/vroot");
+        let source = FakeVolumes(vec![("/", "Macintosh HD"), ("/Volumes/usb", "usb")]);
+        let home = PathBuf::from("/vhome");
+        let spec = SidebarSpec {
+            locations: omni_core::sidebar::locations(&home),
+            volumes: source.volumes(),
+            ..SidebarSpec::default()
+        };
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let src = CountingDirSource {
+            data: HashMap::new(),
+            calls: calls.clone(),
+        };
+        let cached = ListingCache::default().load(
+            std::slice::from_ref(&root),
+            &[],
+            None,
+            &HashSet::new(),
+            &spec,
+            false,
+            &src,
+        );
+        let fallback = Listing::load(
+            vec![root.clone()],
+            vec![],
+            None,
+            HashSet::new(),
+            &spec,
+            false,
+        );
+        for list in [&cached, &fallback] {
+            let headers: Vec<_> = list
+                .rows
+                .iter()
+                .filter_map(|r| r.section.header())
+                .collect();
+            use SidebarSection::*;
+            assert_eq!(headers, [Favorites, Workspace, Locations, Volumes]);
+            let volumes: Vec<_> = list
+                .rows
+                .iter()
+                .filter(|r| r.section == RowSection::Volume)
+                .map(|r| r.label.as_deref().unwrap())
+                .collect();
+            assert_eq!(volumes, ["Macintosh HD", "usb"]);
+        }
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    struct FakeVolumes(Vec<(&'static str, &'static str)>);
+
+    impl crate::files::volumes::VolumeSource for FakeVolumes {
+        fn volumes(&self) -> Vec<Volume> {
+            self.0
+                .iter()
+                .map(|(path, name)| Volume {
+                    path: path.into(),
+                    name: (*name).into(),
+                    hidden: false,
+                })
+                .collect()
+        }
     }
 
     #[test]

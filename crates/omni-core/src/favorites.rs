@@ -155,6 +155,10 @@ pub enum RowSection {
     LocationsHeader,
     /// A fixed top-level Locations row. Its children are [`Self::Entry`].
     Location,
+    /// The Mounted Volumes header.
+    VolumesHeader,
+    /// A fixed top-level volume row. Its children are [`Self::Entry`].
+    Volume,
 }
 
 impl RowSection {
@@ -168,14 +172,15 @@ impl RowSection {
             Self::FavoritesHeader => Some(SidebarSection::Favorites),
             Self::WorkspaceHeader => Some(SidebarSection::Workspace),
             Self::LocationsHeader => Some(SidebarSection::Locations),
-            Self::Favorite | Self::Entry | Self::Location => None,
+            Self::VolumesHeader => Some(SidebarSection::Volumes),
+            Self::Favorite | Self::Entry | Self::Location | Self::Volume => None,
         }
     }
 
     /// A fixed top-level row (#571): it can't be renamed, trashed, moved,
     /// cut or dragged.
     pub fn is_fixed(self) -> bool {
-        matches!(self, Self::Location)
+        matches!(self, Self::Location | Self::Volume)
     }
 
     /// Whether a row of this section can take part in favorites drag-to-reorder

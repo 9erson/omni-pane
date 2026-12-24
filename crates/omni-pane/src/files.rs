@@ -32,6 +32,7 @@ mod sort_test;
 #[cfg(test)]
 mod tree_selection_test;
 mod view;
+pub(crate) mod volumes;
 use crate::icons;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
@@ -341,6 +342,22 @@ fn locations_home() -> PathBuf {
         .with(|slot| slot.borrow().clone())
         .unwrap_or_else(|| PathBuf::from("/nonexistent-omni-test-home"))
 }
+#[cfg(not(test))]
+fn default_volume_source() -> Arc<dyn volumes::VolumeSource> {
+    Arc::new(volumes::SystemVolumes)
+}
+// Windowed tests see no volumes unless they install a fake source, so they
+// never depend on what the host has mounted.
+#[cfg(test)]
+fn default_volume_source() -> Arc<dyn volumes::VolumeSource> {
+    struct NoVolumes;
+    impl volumes::VolumeSource for NoVolumes {
+        fn volumes(&self) -> Vec<omni_core::sidebar::Volume> {
+            Vec::new()
+        }
+    }
+    Arc::new(NoVolumes)
+}
 fn explorer_state_file() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_STATE_FILE.with(|slot| slot.borrow().clone()) {
@@ -480,6 +497,10 @@ pub struct Files {
     /// Collapsed sidebar sections (#571): session state of this surface
     /// only. Toggling re-renders without any directory read.
     collapsed: HashSet<SidebarSection>,
+    /// Where Mounted Volumes come from; swapped for a fake in tests.
+    volume_source: Arc<dyn volumes::VolumeSource>,
+    /// The volumes the current listing shows.
+    volumes: Vec<omni_core::sidebar::Volume>,
     /// Unified navigation state for the directory tab (#278): the active
     /// directory plus the back/forward stacks every entry point shares.
     history: DirHistory,
@@ -754,6 +775,8 @@ impl Files {
             roots,
             favorites,
             collapsed: HashSet::new(),
+            volume_source: default_volume_source(),
+            volumes: vec![],
             selected_section: RowSection::Entry,
             selected_band: SidebarSection::Workspace,
             selection: omni_core::selection_model::SelectionModel::default(),
@@ -1399,7 +1422,9 @@ impl Files {
         let sidebar = SidebarSpec {
             collapsed: self.collapsed.clone(),
             locations: omni_core::sidebar::locations(&locations_home()),
+            volumes: Vec::new(),
         };
+        let volume_source = self.volume_source.clone();
         // Favorites render in their own section even when the same path is
         // also a workspace root: both rows appear, each with its own identity.
         let pins: Vec<PathBuf> = self.favorites.paths().to_vec();
@@ -1417,6 +1442,11 @@ impl Files {
             .collect();
         let cache = self.cache.clone();
         let load = cx.background_executor().spawn(async move {
+            let mut sidebar = sidebar;
+            // Directory tabs have no sidebar sections.
+            if dir.is_none() {
+                sidebar.volumes = omni_core::sidebar::listed_volumes(volume_source.volumes());
+            }
             let list = match cache.lock() {
                 Ok(mut c) => c.load(
                     &roots,
@@ -1432,11 +1462,11 @@ impl Files {
             // Index and HEAD changes (staging, commits, checkouts, branch
             // switches) re-token badges even when no browsed file moved.
             let git_watch = git_status::watch_paths_for_roots(&roots_for_git);
-            (list, git_watch)
+            (list, git_watch, sidebar.volumes)
         });
         let generation = self.scan_coord.begin(intent);
         self.scan = Some(cx.spawn(async move |weak, cx| {
-            let (list, git_watch) = load.await;
+            let (list, git_watch, volumes) = load.await;
             let _ = weak.update(cx, |this, cx| {
                 // #276: an out-of-order completion from an older generation
                 // is silently discarded — rows, selection and scroll stay.
@@ -1459,6 +1489,7 @@ impl Files {
                     }
                 }
                 this.watched = list.watched;
+                this.volumes = volumes;
                 if list.error.is_some() {
                     this.error = list.error
                 }

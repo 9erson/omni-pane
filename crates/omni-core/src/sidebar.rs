@@ -10,6 +10,7 @@ pub enum SidebarSection {
     #[default]
     Workspace,
     Locations,
+    Volumes,
 }
 
 impl SidebarSection {
@@ -19,6 +20,7 @@ impl SidebarSection {
             Self::Favorites => "Favorites",
             Self::Workspace => "Workspace",
             Self::Locations => "Locations",
+            Self::Volumes => "Mounted Volumes",
         }
     }
 }
@@ -43,9 +45,53 @@ pub fn locations(home: &Path) -> Vec<Location> {
     ]
 }
 
+/// A mounted volume as the system reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Volume {
+    pub path: PathBuf,
+    pub name: String,
+    /// Hidden or not browsable: a system volume the sidebar leaves out.
+    pub hidden: bool,
+}
+
+/// The volumes the sidebar lists: hidden ones dropped, the startup volume
+/// (`/`) first, then ordered by name.
+pub fn listed_volumes(mut volumes: Vec<Volume>) -> Vec<Volume> {
+    volumes.retain(|v| !v.hidden);
+    volumes.sort_by_cached_key(|v| {
+        (
+            v.path != Path::new("/"),
+            v.name.to_lowercase(),
+            v.name.clone(),
+            v.path.clone(),
+        )
+    });
+    volumes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volumes_list_startup_first_then_by_name_without_hidden_ones() {
+        let volume = |path: &str, name: &str, hidden| Volume {
+            path: path.into(),
+            name: name.into(),
+            hidden,
+        };
+        let listed: Vec<_> = listed_volumes(vec![
+            volume("/Volumes/zip", "zip", false),
+            volume("/System/Volumes/VM", "VM", true),
+            volume("/Volumes/Backup", "Backup", false),
+            volume("/", "Macintosh HD", false),
+            volume("/Volumes/archive", "archive", false),
+        ])
+        .into_iter()
+        .map(|v| v.name)
+        .collect();
+        assert_eq!(listed, ["Macintosh HD", "archive", "Backup", "zip"]);
+    }
 
     #[test]
     fn locations_are_the_five_fixed_places_in_order() {
