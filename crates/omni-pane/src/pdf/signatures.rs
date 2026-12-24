@@ -634,13 +634,18 @@ impl PdfView {
                 let contents = self.signature_contents_for(&next);
                 (*page as u32, tail, shapes, next, contents, redactions)
             }
-            PdfEditOp::AddRedaction { page, mark } => {
+            PdfEditOp::AddRedaction { page, marks } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let contents = self.signature_contents_for(&signatures);
                 let tail = shapes.len() + signatures.len() + self.redaction_list(*page).len();
                 let mut next = self.redaction_list(*page);
-                next.push(mark.clone());
+                // Mirrors the session: duplicates add no box.
+                for mark in marks {
+                    if !next.contains(mark) {
+                        next.push(*mark);
+                    }
+                }
                 (*page as u32, tail, shapes, signatures, contents, next)
             }
             PdfEditOp::DeleteRedaction { page, index } => {

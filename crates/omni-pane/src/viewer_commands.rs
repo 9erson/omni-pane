@@ -524,6 +524,9 @@ pub(crate) enum PdfCommand {
     /// Toggle the redact tool (#445): dragging a rectangle on the page
     /// marks a pending region for permanent redaction.
     RedactRegion,
+    /// Mark the selected text for permanent redaction (#445), one region
+    /// per selected line.
+    RedactSelection,
     /// Open the explicit redaction confirmation (#445), naming the
     /// pending regions and pages and what a confirmed save destroys.
     /// Nothing is scrubbed until one of its save buttons runs.

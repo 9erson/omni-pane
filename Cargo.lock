@@ -5591,6 +5591,7 @@ dependencies = [
  "kamadak-exif",
  "lb-wry",
  "libc",
+ "lopdf",
  "lsp-types",
  "notify 8.2.2",
  "objc2",

@@ -12,7 +12,7 @@
 //! pipeline.
 
 use crate::pdf_markup::markup_bounds_in_points;
-use lopdf::{Dictionary, Document, Object, ObjectId, content::Content};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, content::Content, dictionary};
 use std::collections::HashSet;
 
 /// One pending redaction mark (#445): a rectangular region of one page,
@@ -55,6 +55,24 @@ impl RedactionMark {
             return None;
         }
         Some(Self { rect: (x, y, w, h) })
+    }
+
+    /// A mark for one selected text line: the same checks as [`Self::new`],
+    /// but a line thinner than the minimum grows to it, because a selected
+    /// character must never be silently left out.
+    pub fn from_text_line(rect: (f64, f64, f64, f64)) -> Option<Self> {
+        let (x, y, w, h) = rect;
+        let min = MIN_REDACTION_EXTENT * 1.01;
+        let grow = |at: f64, len: f64| {
+            if len < min {
+                ((at - (min - len) / 2.).clamp(0., 1. - min), min)
+            } else {
+                (at, len)
+            }
+        };
+        let (x, w) = grow(x, w);
+        let (y, h) = grow(y, h);
+        Self::new((x, y, w, h))
     }
 
     /// The same region after the page turns `quarter_turns` clockwise.
@@ -131,19 +149,49 @@ pub fn confirmation_summary(marks_per_page: &[usize]) -> (usize, usize) {
     (regions, pages)
 }
 
-/// The byte-level half of the scrub (#445). Removing an object from a
-/// page's content does not remove its data while a resource dictionary
-/// still names it — and page trees commonly share one dictionary. Each page
-/// (and each form XObject) gets its own dictionary naming only the XObjects
-/// its content draws, page thumbnails and private app data are dropped, and
-/// everything left unreachable is deleted before the bytes are written.
-pub fn prune_unused_resources(bytes: &[u8]) -> Result<Vec<u8>, String> {
+/// A decoded image, row by row from the top: one gray byte per pixel, or
+/// three RGB bytes.
+#[derive(Clone, Debug)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub gray: bool,
+    pub pixels: Vec<u8>,
+}
+
+/// What the object pass leaves for one redacted page: the regions in PDF
+/// points, and the pixels of every partly covered image, in draw order.
+#[derive(Clone, Debug)]
+pub struct PageScrub {
+    pub page: u32,
+    pub rects: Vec<(f64, f64, f64, f64)>,
+    pub images: Vec<DecodedImage>,
+}
+
+const REFUSE_IMAGE: &str = "An image under a mark cannot be redacted safely · nothing was written";
+
+/// The byte-level half of the scrub (#445). Partly covered images are
+/// replaced by copies with the covered pixels blacked out, document-level
+/// text is stripped, and everything no longer used is deleted. Removing an
+/// object from a page's content does not remove its data while a resource
+/// dictionary still names it — page trees commonly share one — so each page
+/// and form gets its own dictionary naming only what it draws.
+pub fn finish_redaction(bytes: &[u8], pages: &[PageScrub]) -> Result<Vec<u8>, String> {
     let fail = |_| "Cannot clean the redacted PDF · nothing was written".to_owned();
     let mut doc = Document::load_mem(bytes).map_err(fail)?;
-    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    let ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    // Objects that must not survive into the written file.
+    let mut replaced = Vec::new();
+    for scrub in pages {
+        let id = *ids
+            .get(scrub.page as usize)
+            .ok_or_else(|| "Page index out of bounds".to_owned())?;
+        rewrite_images(&mut doc, id, scrub, &mut replaced)?;
+    }
+    strip_document_text(&mut doc)?;
     let mut visited = HashSet::new();
     let mut rebuilt = Vec::new();
-    for &id in &pages {
+    for &id in &ids {
         let resources = inherited_resources(&doc, id);
         let content = doc.get_page_content(id);
         let pruned = prune(&mut doc, &resources, &content, &mut visited)?;
@@ -152,8 +200,6 @@ pub fn prune_unused_resources(bytes: &[u8]) -> Result<Vec<u8>, String> {
     for (id, resources) in rebuilt {
         let page = doc.get_dictionary_mut(id).map_err(fail)?;
         page.set("Resources", resources);
-        page.remove(b"Thumb");
-        page.remove(b"PieceInfo");
     }
     // The shared dictionaries on the page tree nodes are now dead weight.
     for object in doc.objects.values_mut() {
@@ -164,10 +210,516 @@ pub fn prune_unused_resources(bytes: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     doc.prune_objects();
+    if replaced.iter().any(|id| doc.objects.contains_key(id)) {
+        return Err(
+            "An image under a mark is also used elsewhere in this document · nothing was written"
+                .to_owned(),
+        );
+    }
     let mut out = Vec::new();
     doc.save_to(&mut out)
         .map_err(|_| "Cannot write the redacted PDF".to_owned())?;
     Ok(out)
+}
+
+/// A PDF matrix `[a b c d e f]`.
+type Matrix = [f64; 6];
+
+const IDENTITY: Matrix = [1., 0., 0., 1., 0., 0.];
+
+/// `first` then `then`.
+fn concat(first: Matrix, then: Matrix) -> Matrix {
+    let [a, b, c, d, e, f] = first;
+    let [g, h, i, j, k, l] = then;
+    [
+        a * g + b * i,
+        a * h + b * j,
+        c * g + d * i,
+        c * h + d * j,
+        e * g + f * i + k,
+        e * h + f * j + l,
+    ]
+}
+
+fn apply(m: Matrix, x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+/// The bounding box of the four corners of `rect` under `m`.
+fn transformed(m: Matrix, rect: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let (l, b, r, t) = rect;
+    let corners = [(l, b), (l, t), (r, b), (r, t)].map(|(x, y)| apply(m, x, y));
+    corners.iter().fold(
+        (f64::MAX, f64::MAX, f64::MIN, f64::MIN),
+        |(l, b, r, t), &(x, y)| (l.min(x), b.min(y), r.max(x), t.max(y)),
+    )
+}
+
+fn invert(m: Matrix) -> Option<Matrix> {
+    let [a, b, c, d, e, f] = m;
+    let det = a * d - b * c;
+    (det.is_finite() && det.abs() > 1e-9).then(|| {
+        [
+            d / det,
+            -b / det,
+            -c / det,
+            a / det,
+            (c * f - d * e) / det,
+            (b * e - a * f) / det,
+        ]
+    })
+}
+
+/// The pixel columns and rows `(x0, y0, x1, y1)`, rounded outward, that
+/// `rect` covers of a `width` × `height` image placed by `ctm`. An image
+/// fills the unit square with its first row at the top.
+fn covered_pixels(
+    ctm: Matrix,
+    rect: (f64, f64, f64, f64),
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let (l, b, r, t) = transformed(invert(ctm)?, rect);
+    let (w, h) = (f64::from(width), f64::from(height));
+    // A hair of float noise must not add a whole column.
+    let down = |v: f64, size: f64| (v * size + 1e-6).floor().clamp(0., size) as u32;
+    let up = |v: f64, size: f64| (v * size - 1e-6).ceil().clamp(0., size) as u32;
+    Some((down(l, w), down(1. - t, h), up(r, w), up(1. - b, h)))
+}
+
+fn number(object: &Object) -> Option<f64> {
+    object.as_float().ok().map(f64::from)
+}
+
+fn matrix_of(operands: &[Object]) -> Option<Matrix> {
+    let mut m = IDENTITY;
+    if operands.len() != 6 {
+        return None;
+    }
+    for (slot, operand) in m.iter_mut().zip(operands) {
+        *slot = number(operand)?;
+    }
+    Some(m)
+}
+
+fn xobject(doc: &Document, resources: &Dictionary, name: &[u8]) -> Option<ObjectId> {
+    resolve_dict(doc, resources.get(b"XObject").ok()?)?
+        .get(name)
+        .ok()?
+        .as_reference()
+        .ok()
+}
+
+fn subtype<'a>(doc: &'a Document, id: ObjectId) -> Option<&'a [u8]> {
+    let stream = doc.get_object(id).ok()?.as_stream().ok()?;
+    stream.dict.get(b"Subtype").ok()?.as_name().ok()
+}
+
+/// Whether a form draws an image (directly or nested) inside `rects`.
+fn form_draws_image(
+    doc: &Document,
+    id: ObjectId,
+    outer: Matrix,
+    inherited: &Dictionary,
+    rects: &[(f64, f64, f64, f64)],
+    depth: u8,
+) -> Result<bool, String> {
+    let refuse = || REFUSE_IMAGE.to_owned();
+    if depth > 16 {
+        return Err(refuse());
+    }
+    let stream = doc
+        .get_object(id)
+        .and_then(Object::as_stream)
+        .map_err(|_| refuse())?;
+    let own = stream
+        .dict
+        .get(b"Resources")
+        .ok()
+        .and_then(|r| resolve_dict(doc, r))
+        .unwrap_or(inherited);
+    let placed = stream
+        .dict
+        .get(b"Matrix")
+        .ok()
+        .and_then(|m| matrix_of(m.as_array().ok()?))
+        .unwrap_or(IDENTITY);
+    let mut ctm = concat(placed, outer);
+    let mut stack = Vec::new();
+    let body = stream
+        .decompressed_content()
+        .unwrap_or_else(|_| stream.content.clone());
+    for op in Content::decode(&body).map_err(|_| refuse())?.operations {
+        match op.operator.as_str() {
+            "q" => stack.push(ctm),
+            "Q" => ctm = stack.pop().unwrap_or(ctm),
+            "cm" => ctm = concat(matrix_of(&op.operands).ok_or_else(refuse)?, ctm),
+            "BI" => {
+                if touches(transformed(ctm, (0., 0., 1., 1.)), rects) {
+                    return Ok(true);
+                }
+            }
+            "Do" => {
+                let name = op.operands.first().and_then(|o| o.as_name().ok());
+                let Some(child) = name.and_then(|n| xobject(doc, own, n)) else {
+                    continue;
+                };
+                match subtype(doc, child) {
+                    Some(b"Image") if touches(transformed(ctm, (0., 0., 1., 1.)), rects) => {
+                        return Ok(true);
+                    }
+                    Some(b"Form") if form_draws_image(doc, child, ctm, own, rects, depth + 1)? => {
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+fn touches(bbox: (f64, f64, f64, f64), rects: &[(f64, f64, f64, f64)]) -> bool {
+    object_intersects_redactions(bbox, rects, 0.)
+}
+
+/// Point every partly covered image draw on one page at a blacked-out copy.
+fn rewrite_images(
+    doc: &mut Document,
+    page: ObjectId,
+    scrub: &PageScrub,
+    replaced: &mut Vec<ObjectId>,
+) -> Result<(), String> {
+    let refuse = || REFUSE_IMAGE.to_owned();
+    let mut resources = inherited_resources(doc, page);
+    let mut names = resources
+        .get(b"XObject")
+        .ok()
+        .and_then(|x| resolve_dict(doc, x))
+        .cloned()
+        .unwrap_or_default();
+    let mut content = Content::decode(&doc.get_page_content(page)).map_err(|_| refuse())?;
+    let mut images = scrub.images.iter();
+    let mut ctm = IDENTITY;
+    let mut stack = Vec::new();
+    let mut changed = false;
+    for op in &mut content.operations {
+        match op.operator.as_str() {
+            "q" => stack.push(ctm),
+            "Q" => ctm = stack.pop().unwrap_or(ctm),
+            "cm" => ctm = concat(matrix_of(&op.operands).ok_or_else(refuse)?, ctm),
+            // Inline image data sits in the content stream itself.
+            "BI" if touches(transformed(ctm, (0., 0., 1., 1.)), &scrub.rects) => {
+                return Err(refuse());
+            }
+            "Do" => {
+                let name = op.operands.first().and_then(|o| o.as_name().ok());
+                let Some(id) = name.and_then(|n| xobject(doc, &resources, n)) else {
+                    continue;
+                };
+                if subtype(doc, id) == Some(b"Form") {
+                    if form_draws_image(doc, id, ctm, &resources, &scrub.rects, 0)? {
+                        return Err(refuse());
+                    }
+                    continue;
+                }
+                if !touches(transformed(ctm, (0., 0., 1., 1.)), &scrub.rects) {
+                    continue;
+                }
+                let image = images.next().ok_or_else(refuse)?;
+                let copy = blacked_copy(doc, id, image, ctm, &scrub.rects, replaced)?;
+                let mut fresh = format!("Rdx{}", copy.0).into_bytes();
+                while names.has(&fresh) {
+                    fresh.push(b'x');
+                }
+                names.set(fresh.clone(), copy);
+                op.operands = vec![Object::Name(fresh)];
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    // Every image the object pass saw must have been found here.
+    if images.next().is_some() {
+        return Err(refuse());
+    }
+    if !changed {
+        return Ok(());
+    }
+    resources.set("XObject", names);
+    let data = encode_content(&content)?;
+    let stream = doc.add_object(Stream::new(Dictionary::new(), data));
+    let dict = doc.get_dictionary_mut(page).map_err(|_| refuse())?;
+    dict.set("Contents", stream);
+    dict.set("Resources", resources);
+    Ok(())
+}
+
+/// Re-encoding would mangle inline image data, so a stream holding one is
+/// refused rather than rewritten.
+fn encode_content(content: &Content) -> Result<Vec<u8>, String> {
+    if content.operations.iter().any(|op| op.operator == "BI") {
+        return Err(REFUSE_IMAGE.to_owned());
+    }
+    content
+        .encode()
+        .map_err(|_| "Cannot rewrite the page content · nothing was written".to_owned())
+}
+
+fn flate(dictionary: Dictionary, data: &[u8]) -> Result<Stream, String> {
+    let mut stream = Stream::new(dictionary, data.to_vec());
+    stream.compress().map_err(|_| REFUSE_IMAGE.to_owned())?;
+    Ok(stream)
+}
+
+/// A new image object holding `image` with the covered pixels blacked out.
+/// The dictionary is built from scratch, so alternates, metadata and other
+/// side copies of the original are left behind.
+fn blacked_copy(
+    doc: &mut Document,
+    original: ObjectId,
+    image: &DecodedImage,
+    ctm: Matrix,
+    rects: &[(f64, f64, f64, f64)],
+    replaced: &mut Vec<ObjectId>,
+) -> Result<ObjectId, String> {
+    let refuse = || REFUSE_IMAGE.to_owned();
+    let dict = doc
+        .get_object(original)
+        .and_then(Object::as_stream)
+        .map_err(|_| refuse())?
+        .dict
+        .clone();
+    let size = |key: &[u8]| dict.get(key).and_then(Object::as_i64).ok();
+    // Stencils and separate masks do not describe plain pixels.
+    if size(b"Width") != Some(i64::from(image.width))
+        || size(b"Height") != Some(i64::from(image.height))
+        || dict
+            .get(b"ImageMask")
+            .and_then(Object::as_bool)
+            .unwrap_or(false)
+        || dict.has(b"Mask")
+        || size(b"SMaskInData").unwrap_or(0) != 0
+    {
+        return Err(refuse());
+    }
+    let channels = if image.gray { 1 } else { 3 };
+    let (w, h) = (image.width as usize, image.height as usize);
+    if image.pixels.len() != w * h * channels {
+        return Err(refuse());
+    }
+    let mut regions = Vec::new();
+    for &rect in rects {
+        regions.push(covered_pixels(ctm, rect, image.width, image.height).ok_or_else(refuse)?);
+    }
+    let mut pixels = image.pixels.clone();
+    for &(x0, y0, x1, y1) in &regions {
+        for y in y0..y1 {
+            let row = y as usize * w * channels;
+            pixels[row + x0 as usize * channels..row + x1 as usize * channels].fill(0);
+        }
+    }
+    let mut fresh = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => i64::from(image.width),
+        "Height" => i64::from(image.height),
+        "ColorSpace" => if image.gray { "DeviceGray" } else { "DeviceRGB" },
+        "BitsPerComponent" => 8,
+    };
+    if let Ok(interpolate) = dict.get(b"Interpolate") {
+        fresh.set("Interpolate", interpolate.clone());
+    }
+    if let Ok(mask) = dict.get(b"SMask") {
+        let id = mask.as_reference().map_err(|_| refuse())?;
+        let copy = opaque_mask(doc, id, ctm, rects)?;
+        fresh.set("SMask", copy);
+        replaced.push(id);
+    }
+    if let Ok(alternates) = dict.get(b"Alternates")
+        && let Ok(id) = alternates.as_reference()
+    {
+        replaced.push(id);
+    }
+    replaced.push(original);
+    Ok(doc.add_object(flate(fresh, &pixels)?))
+}
+
+/// The soft mask with the covered samples forced opaque, so its own shape
+/// cannot outline what was removed. Only plain 8-bit gray masks are read.
+fn opaque_mask(
+    doc: &mut Document,
+    id: ObjectId,
+    ctm: Matrix,
+    rects: &[(f64, f64, f64, f64)],
+) -> Result<ObjectId, String> {
+    let refuse = || REFUSE_IMAGE.to_owned();
+    let stream = doc
+        .get_object(id)
+        .and_then(Object::as_stream)
+        .map_err(|_| refuse())?;
+    let dict = &stream.dict;
+    let size = |key: &[u8]| dict.get(key).and_then(Object::as_i64).ok();
+    let (Some(width), Some(height)) = (size(b"Width"), size(b"Height")) else {
+        return Err(refuse());
+    };
+    let plain = size(b"BitsPerComponent") == Some(8)
+        && dict.get(b"ColorSpace").and_then(Object::as_name).ok() == Some(b"DeviceGray".as_slice())
+        && !dict.has(b"Matte")
+        && !dict.has(b"Decode")
+        && !dict.has(b"DecodeParms");
+    if !plain {
+        return Err(refuse());
+    }
+    let mut samples = if dict.has(b"Filter") {
+        stream.decompressed_content().map_err(|_| refuse())?
+    } else {
+        stream.content.clone()
+    };
+    let (width, height) = (
+        u32::try_from(width).map_err(|_| refuse())?,
+        u32::try_from(height).map_err(|_| refuse())?,
+    );
+    let w = width as usize;
+    if samples.len() != w * height as usize {
+        return Err(refuse());
+    }
+    for &rect in rects {
+        let (x0, y0, x1, y1) = covered_pixels(ctm, rect, width, height).ok_or_else(refuse)?;
+        for y in y0..y1 {
+            let row = y as usize * w;
+            samples[row + x0 as usize..row + x1 as usize].fill(255);
+        }
+    }
+    let fresh = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => i64::from(width),
+        "Height" => i64::from(height),
+        "ColorSpace" => "DeviceGray",
+        "BitsPerComponent" => 8,
+    };
+    Ok(doc.add_object(flate(fresh, &samples)?))
+}
+
+/// Keys that carry text about the page rather than on it.
+const DOCUMENT_TEXT_KEYS: [&[u8]; 7] = [
+    b"Metadata",
+    b"ActualText",
+    b"Alt",
+    b"PieceInfo",
+    b"Thumb",
+    b"StructParent",
+    b"StructParents",
+];
+
+fn strip_keys(object: &mut Object, depth: u8) {
+    if depth > 32 {
+        return;
+    }
+    let dict = match object {
+        Object::Dictionary(dict) => dict,
+        Object::Stream(stream) => &mut stream.dict,
+        Object::Array(items) => {
+            for item in items {
+                strip_keys(item, depth + 1);
+            }
+            return;
+        }
+        _ => return,
+    };
+    for key in DOCUMENT_TEXT_KEYS {
+        dict.remove(key);
+    }
+    for (_, value) in dict.iter_mut() {
+        strip_keys(value, depth + 1);
+    }
+}
+
+/// Drop every place a document repeats page text outside the page: the
+/// properties dictionary, XMP, bookmarks, the structure tree and the
+/// replacement or alternate text of marked content. Removed outright,
+/// because matching removed words against them would miss split glyphs.
+fn strip_document_text(doc: &mut Document) -> Result<(), String> {
+    let fail = || "Cannot clean the redacted PDF · nothing was written".to_owned();
+    doc.trailer.remove(b"Info");
+    let root = doc
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .map_err(|_| fail())?;
+    let catalog = doc.get_dictionary_mut(root).map_err(|_| fail())?;
+    for key in [
+        b"Outlines".as_slice(),
+        b"StructTreeRoot",
+        b"MarkInfo",
+        b"PageMode",
+    ] {
+        catalog.remove(key);
+    }
+    for object in doc.objects.values_mut() {
+        strip_keys(object, 0);
+    }
+    // Inline marked-content properties live inside content streams.
+    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    for page in pages {
+        if let Some(data) = stripped_content(&doc.get_page_content(page))? {
+            let stream = doc.add_object(Stream::new(Dictionary::new(), data));
+            doc.get_dictionary_mut(page)
+                .map_err(|_| fail())?
+                .set("Contents", stream);
+        }
+    }
+    let forms: Vec<ObjectId> = doc
+        .objects
+        .keys()
+        .copied()
+        .filter(|&id| subtype(doc, id) == Some(b"Form"))
+        .collect();
+    for id in forms {
+        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let body = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        if let Some(data) = stripped_content(&body)?
+            && let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut)
+        {
+            stream.set_plain_content(data);
+        }
+    }
+    Ok(())
+}
+
+/// The content without `ActualText`, `Alt` and `E` in its marked-content
+/// properties, or `None` when it had none.
+fn stripped_content(body: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let fail = || "Cannot read the page content · nothing was written".to_owned();
+    let mentions = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+    if !(mentions(b"BDC") || mentions(b"DP")) {
+        return Ok(None);
+    }
+    let mut content = Content::decode(body).map_err(|_| fail())?;
+    let mut changed = false;
+    for op in &mut content.operations {
+        if !matches!(op.operator.as_str(), "BDC" | "DP") {
+            continue;
+        }
+        for operand in &mut op.operands {
+            if let Object::Dictionary(dict) = operand {
+                for key in [b"ActualText".as_slice(), b"Alt", b"E"] {
+                    changed |= dict.remove(key).is_some();
+                }
+            }
+        }
+    }
+    if changed {
+        encode_content(&content).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 fn resolve_dict<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Dictionary> {
@@ -382,7 +934,6 @@ mod tests {
 
     #[test]
     fn pruning_drops_undrawn_xobjects_shared_across_the_page_tree() {
-        use lopdf::{Stream, dictionary};
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
         let form = |doc: &mut Document, body: &str| {
@@ -412,10 +963,36 @@ mod tests {
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
 
-        let pruned = prune_unused_resources(&bytes).unwrap();
+        let pruned = finish_redaction(&bytes, &[]).unwrap();
         let has = |needle: &str| pruned.windows(needle.len()).any(|w| w == needle.as_bytes());
         assert!(has("keptbody"));
         assert!(!has("removedbody"), "the undrawn form is gone");
         assert!(!has("thumbpixels"), "the thumbnail is gone");
+    }
+
+    /// The pixel window follows the image's placement matrix: scale,
+    /// quarter turns and flips, rounded outward.
+    #[test]
+    fn covered_pixels_follow_the_image_matrix() {
+        let rect = (0., 0., 25., 10.);
+        // Upright 100×100 placement of a 10×10 image: bottom-left corner
+        // is the last rows; 2.5 columns round out to 3.
+        let upright = [100., 0., 0., 100., 0., 0.];
+        assert_eq!(covered_pixels(upright, rect, 10, 10), Some((0, 9, 3, 10)));
+        // Flipped vertically: the same page corner is the first rows.
+        let flipped = [100., 0., 0., -100., 0., 100.];
+        assert_eq!(covered_pixels(flipped, rect, 10, 10), Some((0, 0, 3, 1)));
+        // Turned 90° counter-clockwise: image +x runs up the page.
+        let turned = [0., 100., -100., 0., 100., 0.];
+        assert_eq!(covered_pixels(turned, rect, 10, 10), Some((0, 0, 1, 3)));
+        assert_eq!(covered_pixels([0.; 6], rect, 10, 10), None);
+    }
+
+    #[test]
+    fn text_line_marks_grow_to_the_minimum_instead_of_vanishing() {
+        let mark = RedactionMark::from_text_line((0.5, 0.999, 0.001, 0.001)).expect("kept");
+        let (x, y, w, h) = mark.rect;
+        assert!(x <= 0.5 && x + w >= 0.501);
+        assert!(y <= 0.999 && y + h >= 0.999);
     }
 }

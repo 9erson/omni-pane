@@ -7,9 +7,9 @@
 //! an opaque box baked over intact text, removable like any other markup.
 //! Only the confirmed save runs [`apply_redaction_scrub`], which strips
 //! the covered text/image objects from a staged copy before the bytes
-//! reach disk, then re-verifies the scrub before anything swaps. Removal is
-//! whole-object: a text run, image or drawing that touches a region goes
-//! entirely. Text
+//! reach disk, then re-verifies the scrub before anything swaps. Text and
+//! drawings are removed whole; a partly covered image keeps the pixels
+//! outside the region; document-level text is stripped. Text
 //! extraction, search and byte inspection of the saved file therefore
 //! find nothing under a redacted region — there is nothing left to find,
 //! not a black rectangle hiding it.
@@ -22,13 +22,13 @@
 use super::*;
 use omni_core::pdf_edit::PdfEditOp;
 use omni_core::pdf_markup::{ShapeDraft, ShapeGeometry, ShapeKind};
-use omni_core::pdf_redact::RedactionMark;
+use omni_core::pdf_redact::{DecodedImage, PageScrub, RedactionMark};
 
-/// How far (in PDF points) a mark's kill zone grows past its dragged
-/// rectangle, so a glyph whose tight bounds sit a hair outside the region
-/// still dies. Text-object bounds end at the font baseline; descenders and
-/// glyph edges reach below and beside it.
-const SCRUB_PAD_POINTS: f64 = 3.0;
+/// How far (in PDF points) a mark's kill zone grows past its rectangle for
+/// text and drawings, so a glyph edge a hair outside still dies. Kept under
+/// the gap between lines at ordinary spacing, so redacting one line leaves
+/// its neighbors.
+const SCRUB_PAD_POINTS: f64 = 1.0;
 
 /// The fill every baked redaction box uses: flat opaque black.
 pub(super) fn redaction_fill() -> PdfColor {
@@ -47,11 +47,10 @@ fn object_bbox(quad: &PdfQuadPoints) -> (f64, f64, f64, f64) {
     )
 }
 
-/// The indices of the page objects (of every kind: text, image, vector
-/// path, shading, form XObject) intersecting any redaction region. The
-/// last `keep` objects are the marks' own boxes and are never candidates.
-/// An object whose bounds cannot be read fails the redaction: it could be
-/// covering anything.
+/// The indices of the page objects (of every kind) intersecting any
+/// redaction region. The last `keep` objects are the marks' own boxes and
+/// are never candidates. An object whose bounds cannot be read fails the
+/// redaction: it could be covering anything.
 fn intersecting_object_indices(
     page: &PdfPage<'_>,
     targets: &[(f64, f64, f64, f64)],
@@ -59,16 +58,90 @@ fn intersecting_object_indices(
     keep: usize,
 ) -> Result<Vec<usize>, String> {
     let count = usize::from(page.objects().len()).saturating_sub(keep);
-    let mut doomed = Vec::new();
+    let mut hits = Vec::new();
     for (index, object) in page.objects().iter().enumerate().take(count) {
         let quad = object
             .bounds()
             .map_err(|_| "Cannot inspect the page content · nothing was written".to_owned())?;
+        // Images are rewritten pixel by pixel, so the safety margin that
+        // catches stray glyph edges does not apply to them.
+        let pad = if object.object_type() == PdfPageObjectType::Image {
+            0.
+        } else {
+            pad
+        };
         if omni_core::pdf_redact::object_intersects_redactions(object_bbox(&quad), targets, pad) {
-            doomed.push(index);
+            hits.push(index);
         }
     }
-    Ok(doomed)
+    Ok(hits)
+}
+
+fn inside_a_target(bbox: (f64, f64, f64, f64), targets: &[(f64, f64, f64, f64)]) -> bool {
+    const SLACK: f64 = 0.01;
+    targets.iter().any(|&(l, b, r, t)| {
+        bbox.0 >= l - SLACK && bbox.1 >= b - SLACK && bbox.2 <= r + SLACK && bbox.3 <= t + SLACK
+    })
+}
+
+fn holds_an_image(object: &PdfPageObject<'_>, depth: u8) -> bool {
+    let Some(form) = object.as_x_object_form_object() else {
+        return object.object_type() == PdfPageObjectType::Image;
+    };
+    // Too deep or unreadable counts as holding one: refuse, don't guess.
+    depth > 16
+        || (0..form.len()).any(|i| {
+            form.get(i)
+                .map_or(true, |child| holds_an_image(&child, depth + 1))
+        })
+}
+
+/// The pixels of an image object, decoded by pdfium from whatever filters
+/// and color space it uses, without its mask or placement.
+fn decoded_image(object: &PdfPageObject<'_>) -> Result<DecodedImage, String> {
+    let fail =
+        || "An image under a mark cannot be redacted safely · nothing was written".to_owned();
+    let bitmap = object
+        .as_image_object()
+        .ok_or_else(fail)?
+        .get_raw_bitmap()
+        .map_err(|_| fail())?;
+    let (width, height) = (bitmap.width(), bitmap.height());
+    let format = bitmap.format().map_err(|_| fail())?;
+    let step = match format {
+        PdfBitmapFormat::Gray => 1,
+        PdfBitmapFormat::BGR => 3,
+        #[allow(deprecated)] // pdfium-render still reports the old spelling
+        PdfBitmapFormat::BGRx | PdfBitmapFormat::BRGx => 4,
+        _ => return Err(fail()),
+    };
+    let (width, height) = (
+        u32::try_from(width).map_err(|_| fail())?,
+        u32::try_from(height).map_err(|_| fail())?,
+    );
+    let raw = bitmap.as_raw_bytes();
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || raw.len() / h < w * step {
+        return Err(fail());
+    }
+    let stride = raw.len() / h;
+    let gray = step == 1;
+    let mut pixels = Vec::with_capacity(w * h * if gray { 1 } else { 3 });
+    for row in raw.chunks_exact(stride) {
+        for pixel in row[..w * step].chunks_exact(step) {
+            if gray {
+                pixels.push(pixel[0]);
+            } else {
+                pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+            }
+        }
+    }
+    Ok(DecodedImage {
+        width,
+        height,
+        gray,
+        pixels,
+    })
 }
 
 /// Delete every annotation touching a region: annotation text (a highlight
@@ -114,17 +187,15 @@ fn scrub_annotations(
 }
 
 /// The save-side scrub (#445), run only on a staged copy after the user
-/// confirmed: remove everything the page's marks touch, re-verify, and
-/// regenerate. The marks' boxes are already the page's last objects (every
-/// tail write puts them last), so they stay as the visible blackout.
+/// confirmed. Text, drawings and fully covered images go; partly covered
+/// images stay for [`omni_core::pdf_redact::finish_redaction`] to rewrite,
+/// with their decoded pixels returned here. The marks' boxes are already
+/// the page's last objects, so they stay as the visible blackout.
 pub(super) fn apply_redaction_scrub(
     doc: &mut PdfDocument<'_>,
     page_index: u32,
     marks: &[RedactionMark],
-) -> Result<(), String> {
-    if marks.is_empty() {
-        return Ok(());
-    }
+) -> Result<PageScrub, String> {
     let idx = u16::try_from(page_index).map_err(|_| "Page index out of bounds".to_owned())?;
     let mut page = doc
         .pages_mut()
@@ -140,7 +211,33 @@ pub(super) fn apply_redaction_scrub(
         })
         .collect::<Result<Vec<_>, _>>()?;
     page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
-    let doomed = intersecting_object_indices(&page, &targets, SCRUB_PAD_POINTS, marks.len())?;
+    let hits = intersecting_object_indices(&page, &targets, SCRUB_PAD_POINTS, marks.len())?;
+    let mut doomed = Vec::new();
+    let mut images = Vec::new();
+    for index in hits {
+        let object = page
+            .objects()
+            .get(index)
+            .map_err(|_| "Cannot inspect the page content".to_owned())?;
+        let covered = inside_a_target(
+            object_bbox(
+                &object
+                    .bounds()
+                    .map_err(|_| "Cannot inspect the page content")?,
+            ),
+            &targets,
+        );
+        match object.object_type() {
+            PdfPageObjectType::Image if !covered => images.push(decoded_image(&object)?),
+            PdfPageObjectType::XObjectForm if !covered && holds_an_image(&object, 0) => {
+                return Err(
+                    "A mark covers grouped content holding an image, which cannot be redacted yet · nothing was written"
+                        .to_owned(),
+                );
+            }
+            _ => doomed.push(index),
+        }
+    }
     for &index in doomed.iter().rev() {
         let object = page
             .objects_mut()
@@ -149,17 +246,30 @@ pub(super) fn apply_redaction_scrub(
         std::mem::forget(object);
     }
     scrub_annotations(&mut page, &targets)?;
-    if !intersecting_object_indices(&page, &targets, 0., marks.len())?.is_empty() {
+    let left = intersecting_object_indices(&page, &targets, 0., marks.len())?;
+    let only_images = left.iter().all(|&index| {
+        page.objects()
+            .get(index)
+            .is_ok_and(|o| o.object_type() == PdfPageObjectType::Image)
+    });
+    if !only_images || left.len() != images.len() {
         return Err(
             "The redaction could not remove all covered content · nothing was written".to_owned(),
         );
     }
     page.regenerate_content()
         .map_err(|_| "Cannot regenerate the page content".to_owned())?;
-    Ok(())
+    Ok(PageScrub {
+        page: page_index,
+        rects: targets,
+        images,
+    })
 }
 
 // --- Viewer side: the redact tool ---
+
+/// What the confirmation promises. Keep it no stronger than the scrub.
+const REDACTION_WARNING: &str = "Text and drawings touching or nearly touching a marked region are removed whole, and annotations touching it are deleted. In a partly covered image only the covered pixels are blacked out. The save is refused if that cannot be done safely. The saved file also loses its document properties, XMP metadata, bookmarks, accessibility tags and alternate text. Attached files, and the same words outside the regions, are not touched. This cannot be undone.";
 
 /// The explicit, in-view confirmation (#445): names how many regions
 /// across how many pages are pending and what confirming will destroy.
@@ -256,7 +366,7 @@ impl PdfView {
         self.apply_baked_markup_op(
             PdfEditOp::AddRedaction {
                 page: page as usize,
-                mark,
+                marks: vec![mark],
             },
             window,
             cx,
@@ -297,6 +407,61 @@ impl PdfView {
         self.active_match = None;
         self.markup.clear();
         self.note_editing = None;
+        // The saved file has no bookmarks or document properties left.
+        self.info.bookmarks.clear();
+        self.info.fields.retain(|(label, _)| {
+            ![
+                "Title", "Author", "Subject", "Keywords", "Creator", "Producer",
+            ]
+            .contains(&label.as_str())
+                && !label.contains("Date")
+                && !label.contains("Created")
+                && !label.contains("Modified")
+        });
+    }
+
+    /// Mark the selected text (#445): one region per selected line, from
+    /// the same rectangles a highlight anchors to, as one undoable step.
+    pub(super) fn redact_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reason) = self.markup_blocker() {
+            self.edit_status = Some(reason);
+            self.rail = Some(Rail::Notes);
+            cx.notify();
+            return;
+        }
+        let selected = self.selection_page.and_then(|page| {
+            let selection = self.selection_model.selection()?;
+            let layout = self.selection_layout(page)?;
+            let marks = omni_core::pdf_selection::selection_rects(layout, selection)
+                .into_iter()
+                .map(|line| {
+                    let r = line.rect;
+                    RedactionMark::from_text_line((
+                        f64::from(r.x),
+                        f64::from(r.y),
+                        f64::from(r.w),
+                        f64::from(r.h),
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (!marks.is_empty()).then_some((page, marks))
+        });
+        let Some((page, marks)) = selected else {
+            self.edit_status = Some("Select text before redacting it".to_owned());
+            self.rail = Some(Rail::Notes);
+            cx.notify();
+            return;
+        };
+        self.clear_selection();
+        self.rail = Some(Rail::Notes);
+        self.apply_baked_markup_op(
+            PdfEditOp::AddRedaction {
+                page: page as usize,
+                marks,
+            },
+            window,
+            cx,
+        );
     }
 
     /// Delete one pending redaction mark (#445) through the shared
@@ -383,7 +548,7 @@ impl PdfView {
             "{} redaction {} across {} {}.",
             confirm.regions, noun, confirm.pages, page_noun
         );
-        let warning = "Saving permanently removes all text, images and drawings touching the marked regions. A text block or image that is only partly covered is removed entirely. This cannot be undone.";
+        let warning = REDACTION_WARNING;
         div()
             .absolute()
             .inset_0()
@@ -394,7 +559,7 @@ impl PdfView {
             .child(
                 div()
                     .id("pdf-redaction-confirm")
-                    .w(px(420.))
+                    .w(px(460.))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -512,3 +677,7 @@ impl PdfView {
         Some(layer.into_any_element())
     }
 }
+
+#[cfg(test)]
+#[path = "redact_tests.rs"]
+mod tests;

@@ -303,7 +303,12 @@ pub enum PdfEditOp {
     /// travels as normalized `(x, y, w, h)` from the top left; the worker
     /// bakes an opaque box over it immediately while the underlying text
     /// survives until the confirmed save scrubs it.
-    AddRedaction { page: usize, mark: RedactionMark },
+    AddRedaction {
+        page: usize,
+        /// One region per drag, or one per selected text line; the set
+        /// undoes as one step.
+        marks: Vec<RedactionMark>,
+    },
     /// Remove the pending redaction mark at `index` within `page` (#445).
     /// Refused after nothing has been marked; before the confirmed save a
     /// removed mark leaves nothing behind in the file.
@@ -682,26 +687,30 @@ impl PdfEditSession {
             // Redaction marks (#445) share the baked-markup pipeline with
             // shapes and signatures: session-owned, undoable pre-save, one
             // markup epoch bump per change.
-            PdfEditOp::AddRedaction { page, mark } => {
+            PdfEditOp::AddRedaction { page, marks } => {
                 self.markup_page_bounds(*page)?;
-                let list = &mut self.state.pages[*page].redactions;
-                // The mark must survive a validation round trip: a
-                // hand-built mark off the page or below the minimum
-                // extent refuses here, exactly like the signature
-                // placement's round trip.
-                if RedactionMark::new(mark.rect) != Some(*mark) {
-                    return Err("The redaction region is too small or off the page".to_owned());
+                let mut next = self.state.pages[*page].redactions.clone();
+                for mark in marks {
+                    // The mark must survive a validation round trip: a
+                    // hand-built one off the page or below the minimum
+                    // extent refuses here.
+                    if RedactionMark::new(mark.rect) != Some(*mark) {
+                        return Err("The redaction region is too small or off the page".to_owned());
+                    }
+                    if !next.contains(mark) {
+                        next.push(*mark);
+                    }
                 }
-                if list.len() >= crate::pdf_redact::MAX_REDACTIONS_PER_PAGE {
+                if next.len() > crate::pdf_redact::MAX_REDACTIONS_PER_PAGE {
                     return Err("This page has too many redaction marks".to_owned());
                 }
-                if list.contains(&mark) {
+                if next.len() == self.state.pages[*page].redactions.len() {
                     return Ok(PdfEditOutcome {
                         changed: false,
                         affected_at: None,
                     });
                 }
-                list.push(*mark);
+                self.state.pages[*page].redactions = next;
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
                 PdfEditOutcome {
                     changed: true,
@@ -1742,7 +1751,7 @@ fn redaction_add_delete_undo_and_validation() {
     assert!(
         s.apply(&PdfEditOp::AddRedaction {
             page: 0,
-            mark: redaction_mark((0.1, 0.1, 0.4, 0.2)),
+            marks: vec![redaction_mark((0.1, 0.1, 0.4, 0.2))],
         })
         .unwrap()
         .changed
@@ -1759,7 +1768,7 @@ fn redaction_add_delete_undo_and_validation() {
     assert!(
         !s.apply(&PdfEditOp::AddRedaction {
             page: 0,
-            mark: redaction_mark((0.1, 0.1, 0.4, 0.2)),
+            marks: vec![redaction_mark((0.1, 0.1, 0.4, 0.2))],
         })
         .unwrap()
         .changed
@@ -1776,7 +1785,7 @@ fn redaction_add_delete_undo_and_validation() {
         assert!(
             s.apply(&PdfEditOp::AddRedaction {
                 page: 0,
-                mark: bogus,
+                marks: vec![bogus],
             })
             .is_err(),
             "{bad:?} must refuse"
@@ -1788,7 +1797,7 @@ fn redaction_add_delete_undo_and_validation() {
     assert!(
         s.apply(&PdfEditOp::AddRedaction {
             page: 5,
-            mark: redaction_mark((0.1, 0.1, 0.2, 0.2)),
+            marks: vec![redaction_mark((0.1, 0.1, 0.2, 0.2))],
         })
         .is_err()
     );
@@ -1821,7 +1830,12 @@ fn redactions_are_capped_per_page_like_the_other_markup() {
         let y = (i as f64 * 0.006).min(0.99);
         s.apply(&PdfEditOp::AddRedaction {
             page: 0,
-            mark: redaction_mark((0.1, y, 0.3, crate::pdf_redact::MIN_REDACTION_EXTENT)),
+            marks: vec![redaction_mark((
+                0.1,
+                y,
+                0.3,
+                crate::pdf_redact::MIN_REDACTION_EXTENT,
+            ))],
         })
         .unwrap_or_else(|e| panic!("mark {i} refused: {e}"));
     }
@@ -1831,7 +1845,7 @@ fn redactions_are_capped_per_page_like_the_other_markup() {
     );
     let refused = s.apply(&PdfEditOp::AddRedaction {
         page: 0,
-        mark: redaction_mark((0.1, 0.5, 0.3, 0.05)),
+        marks: vec![redaction_mark((0.1, 0.5, 0.3, 0.05))],
     });
     assert!(refused.is_err(), "the cap is honest");
     assert!(!s.can_redo(), "a refused op records nothing");
@@ -1842,7 +1856,7 @@ fn redaction_marks_ride_page_edits_and_die_with_their_page() {
     let mut s = PdfEditSession::original(3);
     s.apply(&PdfEditOp::AddRedaction {
         page: 1,
-        mark: redaction_mark((0.2, 0.2, 0.3, 0.3)),
+        marks: vec![redaction_mark((0.2, 0.2, 0.3, 0.3))],
     })
     .unwrap();
     s.apply(&PdfEditOp::MovePages {
@@ -2097,7 +2111,7 @@ fn redaction_marks_turn_with_their_page_and_block_cropping() {
     let mut s = PdfEditSession::original(1);
     s.apply(&PdfEditOp::AddRedaction {
         page: 0,
-        mark: redaction_mark((0.1, 0.2, 0.3, 0.4)),
+        marks: vec![redaction_mark((0.1, 0.2, 0.3, 0.4))],
     })
     .unwrap();
     s.apply(&PdfEditOp::RotatePages {

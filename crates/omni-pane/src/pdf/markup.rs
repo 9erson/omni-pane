@@ -74,6 +74,9 @@ pub(super) fn visible_box(page: &PdfPage<'_>) -> Result<(f64, f64, f64, f64), St
         .crop()
         .ok()
         .or_else(|| boundaries.media().ok())
+        // A box inherited from the page tree is only visible through the
+        // resolved bounding box.
+        .or_else(|| boundaries.bounding().ok())
         .ok_or("Cannot read the page boxes")?;
     Ok(box_points(&rect.bounds))
 }

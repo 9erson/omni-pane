@@ -695,13 +695,14 @@ fn redacted_bytes(
     let mut staged = pdfium
         .load_pdf_from_byte_vec(bytes, None)
         .map_err(|_| "Cannot prepare the redaction".to_owned())?;
-    for edit in redactions {
-        redact::apply_redaction_scrub(&mut staged, edit.page, &edit.marks)?;
-    }
+    let pages = redactions
+        .iter()
+        .map(|edit| redact::apply_redaction_scrub(&mut staged, edit.page, &edit.marks))
+        .collect::<Result<Vec<_>, _>>()?;
     let scrubbed = staged
         .save_to_bytes()
         .map_err(|_| "Cannot write the PDF".to_owned())?;
-    omni_core::pdf_redact::prune_unused_resources(&scrubbed)
+    omni_core::pdf_redact::finish_redaction(&scrubbed, &pages)
 }
 
 fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
@@ -4014,6 +4015,7 @@ impl PdfView {
             // the confirmation gates every destruction, and the confirmed
             // save makes it permanent — never a removable overlay.
             PdfCommand::RedactRegion => self.toggle_redact_tool(window, cx),
+            PdfCommand::RedactSelection => self.redact_selection(window, cx),
             PdfCommand::ApplyRedactions => self.begin_redaction_confirmation(cx),
             PdfCommand::SaveRedactedCopy => {
                 if self.session.is_dirty() && !self.pending_redactions().is_empty() {
@@ -7193,6 +7195,12 @@ impl Render for PdfView {
                 }
                 if matches!(
                     c,
+                    Command::Viewer(ViewerCommand::Pdf(PdfCommand::RedactSelection))
+                ) {
+                    return has_selection && page_editable;
+                }
+                if matches!(
+                    c,
                     Command::Viewer(ViewerCommand::Pdf(
                         PdfCommand::Undo
                             | PdfCommand::Redo
@@ -9298,6 +9306,57 @@ mod tests {
                     cx,
                 );
                 assert_eq!(this.selected_shape, None);
+            })
+            .unwrap();
+    }
+
+    /// Redact Selection marks one region per selected line as one undoable
+    /// step, and refuses like the other edits on a restricted document.
+    #[gpui::test]
+    fn redact_selection_marks_each_line_undoably(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        use omni_core::pdf_selection::{CharBox, PageTextLayout, SelectionRect};
+        let (_path, window, _) = edit_test_view(cx, "redact-selection");
+        window
+            .update(cx, |this, w, cx| {
+                let mut layout = PageTextLayout::default();
+                for (line, text) in ["aaaa", "bbbb"].into_iter().enumerate() {
+                    for (i, ch) in text.chars().enumerate() {
+                        layout.chars.push(CharBox {
+                            index: layout.text.len(),
+                            rect: SelectionRect::new(i as f32 * 0.1, line as f32 * 0.1, 0.1, 0.05),
+                            line,
+                        });
+                        layout.text.push(ch);
+                    }
+                }
+                this.text_cache.insert((0, 0), 8, 1, layout);
+                let select = |this: &mut PdfView| {
+                    this.selection_press(point(px(216.), px(24.)), false);
+                    this.selection_drag_to(point(px(308.), px(103.)), true);
+                    this.selection_release();
+                };
+
+                // Without a selection the command only explains itself.
+                this.apply_pdf_command(PdfCommand::RedactSelection, w, cx);
+                assert!(!this.is_dirty() && this.edit_status.is_some());
+
+                select(this);
+                this.info.protected = true;
+                this.apply_pdf_command(PdfCommand::RedactSelection, w, cx);
+                assert!(!this.is_dirty(), "restricted documents refuse");
+                this.info.protected = false;
+
+                select(this);
+                this.apply_pdf_command(PdfCommand::RedactSelection, w, cx);
+                assert_eq!(this.session.pages()[0].redactions.len(), 2);
+                assert!(this.selection_page.is_none());
+                this.page_mutation = false;
+                let _ = this.save_edits(cx);
+                assert_eq!(this.redaction_confirm.as_ref().map(|c| c.regions), Some(2));
+                this.cancel_redaction_confirmation(cx);
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+                assert!(!this.is_dirty(), "one undo removes both lines");
             })
             .unwrap();
     }
