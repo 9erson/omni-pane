@@ -2623,6 +2623,36 @@ impl TabCapabilities for gpui::Entity<DocxView> {
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         Some(self)
     }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(self.read(cx).resource())
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, path: std::path::PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.update(cx, |view, cx| view.set_path(path, window, cx));
+    }
+
+    fn toolbar_state(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        use omni_core::tab_toolbar::ToolbarViewKind;
+        let view = self.read(cx);
+        Some((ToolbarViewKind::Word, view.is_editing(), view.is_dirty(cx)))
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
 }
 
 impl ViewerVerbs for gpui::Entity<DocxView> {
@@ -2632,6 +2662,19 @@ impl ViewerVerbs for gpui::Entity<DocxView> {
             ZoomGesture::Magnify(factor) => DocCommand::ZoomBy(factor),
             ZoomGesture::SmartMagnify => DocCommand::ZoomActual,
         }))
+    }
+
+    fn dispatch(
+        &self,
+        command: crate::viewer_commands::ViewerCommand,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        let crate::viewer_commands::ViewerCommand::Doc(command) = command else {
+            return false;
+        };
+        self.update(cx, |view, cx| view.apply_doc_command(command, window, cx));
+        true
     }
 }
 

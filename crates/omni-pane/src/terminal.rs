@@ -485,6 +485,32 @@ impl TabCapabilities for gpui::Entity<Terminal> {
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         None
     }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(omni_core::Resource::Terminal(self.read(cx).cwd()))
+    }
+
+    fn live_title(&self, cx: &gpui::App) -> Option<String> {
+        Some(self.read(cx).title())
+    }
+
+    fn set_path(&self, _: std::path::PathBuf, _: &mut gpui::Window, _: &mut gpui::App) {}
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
 }
 
 impl Focusable for Terminal {

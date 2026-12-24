@@ -8,9 +8,11 @@
 
 use crate::tab_view::InspectorPreview;
 use crate::viewer_commands::ViewerCommand;
-use gpui::{App, Task};
+use gpui::{AnyElement, App, FocusHandle, Task, Window};
+use omni_core::Resource;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
-use std::path::Path;
+use omni_core::tab_toolbar::ToolbarViewKind;
+use std::path::{Path, PathBuf};
 
 /// What every tab view answers about itself.
 pub(crate) trait TabCapabilities {
@@ -50,6 +52,29 @@ pub(crate) trait TabCapabilities {
         info: &mut TabFooterInfo,
         cx: &App,
     ) -> Option<String>;
+
+    /// The view's current resource with its unflushed state (terminal cwd,
+    /// browser URL, viewer zoom, page or position); `None` when the tab's
+    /// stored resource is already the truth.
+    fn live_resource(&self, cx: &App) -> Option<Resource>;
+
+    /// A title only the live view knows; `None` uses the resource's name.
+    fn live_title(&self, cx: &App) -> Option<String>;
+
+    /// Follow a rename of the file or folder behind the view.
+    fn set_path(&self, path: PathBuf, window: &mut Window, cx: &mut App);
+
+    /// Contextual tab-toolbar inputs for a multi-view tab (#254):
+    /// `(kind, edit_mode, dirty)`. `None` renders no view toolbar. Markdown
+    /// source mode is an Editor tab, classified by the pane layer that owns
+    /// the tab path.
+    fn toolbar_state(&self, cx: &App) -> Option<(ToolbarViewKind, bool, bool)>;
+
+    /// Where keyboard focus lands when the tab takes it.
+    fn focus_target(&self, cx: &App) -> Option<FocusHandle>;
+
+    /// The view's content for its pane.
+    fn element(&self) -> AnyElement;
 }
 
 /// What a viewer with its own [`ViewerCommand`] family answers.
@@ -57,6 +82,8 @@ pub(crate) trait ViewerVerbs {
     /// The viewer's own zoom verb for a trackpad gesture, or `None` when it
     /// does not zoom and the gesture is a no-op.
     fn zoom_command(&self, gesture: ZoomGesture) -> Option<ViewerCommand>;
+    /// Run a verb of the viewer's own family; `false` for a foreign one.
+    fn dispatch(&self, command: ViewerCommand, window: &mut Window, cx: &mut App) -> bool;
 }
 
 /// A trackpad magnification event (#217).
