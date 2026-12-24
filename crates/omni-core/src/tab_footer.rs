@@ -78,6 +78,9 @@ pub enum TabSummary {
         format: String,
         dimensions: Option<(u32, u32)>,
         frame_count: Option<usize>,
+        /// Selected embedded representation's rail label (#434); `None` for
+        /// single-representation images so the footer stays quiet.
+        representation: Option<String>,
         zoom_label: String,
         file_size: u64,
         has_size: bool,
@@ -234,12 +237,16 @@ impl TabFooterInfo {
                 format,
                 dimensions,
                 frame_count,
+                representation,
                 zoom_label,
                 file_size,
                 has_size,
             } => {
                 if let Some((w, h)) = dimensions {
                     left_parts.push(format!("{w} × {h} px"));
+                }
+                if let Some(label) = representation {
+                    left_parts.push(label.clone());
                 }
                 if let Some(frames) = frame_count
                     && *frames > 1
@@ -597,6 +604,7 @@ mod tests {
             format: "JPEG".into(),
             dimensions: Some((1920, 1080)),
             frame_count: None,
+            representation: None,
             zoom_label: "50% (Fit)".into(),
             file_size: 2_516_582,
             has_size: true,
@@ -608,6 +616,7 @@ mod tests {
             format: "GIF".into(),
             dimensions: Some((320, 240)),
             frame_count: Some(24),
+            representation: None,
             zoom_label: "100% (1:1)".into(),
             file_size: 102_400,
             has_size: true,
@@ -620,11 +629,27 @@ mod tests {
             format: "GIF".into(),
             dimensions: Some((320, 240)),
             frame_count: Some(1),
+            representation: None,
             zoom_label: "100% (1:1)".into(),
             file_size: 4096,
             has_size: true,
         });
         assert_eq!(static_gif.left, "320 × 240 px · 100% (1:1)");
+
+        // #434: the selected representation's label rides the footer between
+        // the dimensions and the zoom, and single-representation images
+        // (representation: None) stay quiet.
+        let icon = TabFooterInfo::from_summary(&TabSummary::Image {
+            format: "ICNS".into(),
+            dimensions: Some((256, 256)),
+            frame_count: None,
+            representation: Some("256 × 256 · 32-bit".into()),
+            zoom_label: "100% (1:1)".into(),
+            file_size: 65_536,
+            has_size: true,
+        });
+        assert_eq!(icon.left, "256 × 256 px · 256 × 256 · 32-bit · 100% (1:1)");
+        assert_eq!(icon.right, "ICNS · 64.0 KB");
 
         let sheet = TabFooterInfo::from_summary(&TabSummary::Sheet {
             format: "CSV".into(),

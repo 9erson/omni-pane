@@ -38,6 +38,12 @@ pub(crate) enum ImageViewCommand {
     Compress,
     /// Toggle XML source + live safe preview split for SVG tabs.
     ToggleSvgSource,
+    /// Switch the image tab to the embedded representation at this position
+    /// in the viewer's representation list (#434): an ICNS/ICO pixel size or
+    /// a HEIC/AVIF auxiliary member (depth, mattes, gain maps). Out-of-range
+    /// positions clamp onto the list; the primary photo frame is position 0.
+    /// No palette row — the representation rail's buttons dispatch it.
+    SelectRepresentation(usize),
 }
 
 impl ImageViewCommand {
@@ -69,7 +75,8 @@ impl ImageViewCommand {
             | Self::PanDown
             | Self::PanLeft
             | Self::PanRight
-            | Self::ToggleSvgSource => None,
+            | Self::ToggleSvgSource
+            | Self::SelectRepresentation(_) => None,
         }
     }
 }
@@ -322,6 +329,7 @@ mod tests {
             ImageViewCommand::PanLeft,
             ImageViewCommand::PanRight,
             ImageViewCommand::ToggleSvgSource,
+            ImageViewCommand::SelectRepresentation(1),
         ];
         for verb in verbs {
             assert_eq!(verb.preset(), None, "{verb:?}");

@@ -438,6 +438,43 @@ pub fn decode_native_image(
     .decode(path, max_dim)
 }
 
+/// Enumerate a seam-format container's embedded representations (#434):
+/// ICNS/ICO icon sizes and HEIC/AVIF auxiliary members. Empty for
+/// single-representation containers, so callers stay quiet.
+pub fn frame_representations(
+    path: &Path,
+    format: &str,
+) -> Vec<crate::image_reps::ImageRepresentation> {
+    crate::image_decoder::image_decoder()
+        .map(|d| d.frame_representations(path, format))
+        .unwrap_or_default()
+}
+
+/// Decode one container frame by index (#434) through the image seam.
+pub fn decode_native_image_frame(
+    path: &Path,
+    index: usize,
+    max_dim: Option<u32>,
+) -> Result<image::DynamicImage, String> {
+    crate::image_decoder::image_decoder().ok_or_else(|| {
+        "In-process image decode (macOS ImageIO) is unavailable on this platform; use Open With… or Show in Finder".to_owned()
+    })?
+    .decode_frame(path, index, max_dim)
+}
+
+/// Decode one auxiliary photo member (#434: depth, disparity, mattes, gain
+/// maps) through the image seam, rendered as grayscale.
+pub fn decode_native_image_auxiliary(
+    path: &Path,
+    kind: crate::image_reps::ImageAuxKind,
+    max_dim: Option<u32>,
+) -> Result<image::DynamicImage, String> {
+    crate::image_decoder::image_decoder().ok_or_else(|| {
+        "In-process image decode (macOS ImageIO) is unavailable on this platform; use Open With… or Show in Finder".to_owned()
+    })?
+    .decode_auxiliary(path, kind, max_dim)
+}
+
 /// Cheap header-only `(width, height)` probe of a raster file, used for the
 /// pixel-cap refusal before any decode work is scheduled.
 pub fn source_dimensions(path: &Path) -> Option<(u32, u32)> {
