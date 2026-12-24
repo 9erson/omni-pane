@@ -1274,6 +1274,24 @@ pub fn convert_image(source: &Path, output: &Path, target: ImageFormat) -> Resul
     convert_image_ex(source, output, target, exif_orientation(source))
 }
 
+/// The never-overwriting `-edited` sibling the image edit session's Save
+/// Copy writes (#447): the source's own format extension, with the shared
+/// collision numbering when the name is taken.
+pub fn edited_copy_path(source: &Path) -> Option<PathBuf> {
+    let format = source_format_for(source)?;
+    let file_name = source.file_name()?.to_str()?;
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let name = format!("{stem}-edited.{}", format.extension());
+    Some(avoid_collision(
+        source.parent().unwrap_or(Path::new("")),
+        name,
+        source,
+    ))
+}
+
 fn existing_ext(file_name: &str) -> &str {
     Path::new(file_name)
         .extension()

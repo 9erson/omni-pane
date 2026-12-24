@@ -31,8 +31,11 @@ pub(crate) enum ImageViewCommand {
     ExportCurrentPage,
     ExportAllPages,
     /// Turn or mirror the displayed image; the file is never touched.
+    /// Each records an undoable edit in the tab's image edit session (#447)
+    /// on top of the plain view turn it has always been.
     RotateViewCw,
     RotateViewCcw,
+    RotateView180,
     FlipViewHorizontal,
     FlipViewVertical,
     /// Save a copy to a destination and format chosen in the save panel.
@@ -84,6 +87,26 @@ pub(crate) enum ImageViewCommand {
     Compress,
     /// Toggle XML source + live safe preview split for SVG tabs.
     ToggleSvgSource,
+    /// Toggle the compact contextual Edit toolbar (#447); an edit recorded
+    /// while it is hidden reveals it too.
+    ToggleEdit,
+    /// Undo one recorded image edit (⌘Z while the canvas owns focus).
+    Undo,
+    /// Redo one undone image edit (⌘⇧Z).
+    Redo,
+    /// Cycle the transparency backdrop: checkerboard → light → dark (#447
+    /// story 13). Offered on images with an alpha channel.
+    CycleImageBackground,
+    /// Explicit ⌘S-style save (#447): write the oriented pixels back to the
+    /// file atomically, conflict-checked against the on-disk stamp.
+    /// Decode-only and animated sources are refused with a pointer to Save
+    /// Copy. Routed to `Workspace::save`'s TabEdits path.
+    SaveEdits,
+    /// Write the oriented pixels to a never-overwriting `-edited` sibling
+    /// in the source's own format; the original and the dirty state stay.
+    SaveCopy,
+    /// Discard every unsaved image edit (confirmed) and reload from disk.
+    RevertToSaved,
     /// Switch the image tab to the embedded representation at this position
     /// in the viewer's representation list (#434): an ICNS/ICO pixel size or
     /// a HEIC/AVIF auxiliary member (depth, mattes, gain maps). Out-of-range
@@ -98,7 +121,13 @@ impl ImageViewCommand {
         self.preset().is_some()
             || matches!(
                 self,
-                Self::Crop | Self::OpenResize | Self::ApplyCrop { .. } | Self::ResizeTo { .. }
+                Self::Crop
+                    | Self::OpenResize
+                    | Self::ApplyCrop { .. }
+                    | Self::ResizeTo { .. }
+                    // Save Copy decodes upright pixels and writes one frame;
+                    // a multi-page container would silently flatten.
+                    | Self::SaveCopy
             )
     }
 
@@ -155,6 +184,7 @@ impl ImageViewCommand {
             | Self::ExportAllPages
             | Self::RotateViewCw
             | Self::RotateViewCcw
+            | Self::RotateView180
             | Self::FlipViewHorizontal
             | Self::FlipViewVertical
             | Self::Export
@@ -166,6 +196,13 @@ impl ImageViewCommand {
             | Self::OpenResize
             | Self::ResizeTo { .. }
             | Self::ToggleSvgSource
+            | Self::ToggleEdit
+            | Self::Undo
+            | Self::Redo
+            | Self::CycleImageBackground
+            | Self::SaveEdits
+            | Self::SaveCopy
+            | Self::RevertToSaved
             | Self::SelectRepresentation(_) => None,
         }
     }
@@ -629,8 +666,16 @@ mod tests {
             ImageViewCommand::PreviousFrame,
             ImageViewCommand::RotateViewCw,
             ImageViewCommand::RotateViewCcw,
+            ImageViewCommand::RotateView180,
             ImageViewCommand::FlipViewHorizontal,
             ImageViewCommand::FlipViewVertical,
+            ImageViewCommand::ToggleEdit,
+            ImageViewCommand::Undo,
+            ImageViewCommand::Redo,
+            ImageViewCommand::CycleImageBackground,
+            ImageViewCommand::SaveEdits,
+            ImageViewCommand::SaveCopy,
+            ImageViewCommand::RevertToSaved,
             ImageViewCommand::Export,
             ImageViewCommand::StartSlideshow,
             ImageViewCommand::StopSlideshow,

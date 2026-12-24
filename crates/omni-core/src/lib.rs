@@ -30,6 +30,7 @@ pub mod favorites;
 pub mod finder_metadata;
 pub mod html;
 pub mod image_decoder;
+pub mod image_edit;
 pub mod image_metadata;
 pub mod image_reps;
 pub mod image_view;

@@ -944,6 +944,36 @@ impl Workspace {
             .then_some(mapped)
     }
 
+    /// #447: map the global ⌘Z/⌘⇧Z onto the active image tab's edit
+    /// session, mirroring [`Self::pdf_edit_verb`]. Only while edit history
+    /// exists in the mapped direction and the image surface owns focus — a
+    /// focused resize or SVG input keeps its ordinary text-editing
+    /// dispatch, and an image without history falls through unchanged.
+    fn image_edit_verb(
+        &self,
+        cmd: Command,
+        w: &Window,
+        cx: &App,
+    ) -> Option<crate::viewer_commands::ImageViewCommand> {
+        use crate::viewer_commands::ImageViewCommand;
+        let view = match self.views.get(&self.state.current()) {
+            Some(crate::tab_view::TabView::Image(view)) => view,
+            _ => return None,
+        };
+        let image = view.read(cx);
+        let mapped = match cmd {
+            Command::Undo if image.can_undo() => ImageViewCommand::Undo,
+            Command::Redo if image.can_redo() => ImageViewCommand::Redo,
+            _ => return None,
+        };
+        if let Some(focused) = w.focused(cx)
+            && focused != gpui::Focusable::focus_handle(image, cx)
+        {
+            return None;
+        }
+        Some(mapped)
+    }
+
     pub(super) fn run(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
         self.run_with_targets(cmd, None, w, cx)
     }
@@ -1360,6 +1390,8 @@ impl Workspace {
                     self.run(Command::Viewer(ViewerCommand::Sheet(sheet_cmd)), w, cx);
                 } else if let Some(doc_cmd) = self.doc_edit_verb(cmd, w, cx) {
                     self.run(Command::Viewer(ViewerCommand::Doc(doc_cmd)), w, cx);
+                } else if let Some(image_cmd) = self.image_edit_verb(cmd, w, cx) {
+                    self.run(Command::Viewer(ViewerCommand::Image(image_cmd)), w, cx);
                 } else {
                     match cmd {
                         Command::Undo => {
@@ -2171,6 +2203,12 @@ impl Workspace {
                             height,
                             quality,
                         } => return self.resize_image(width, height, quality, w, cx),
+                        // The edit session's explicit save (#447) rides the
+                        // shared save funnel: TabView::save_edits → the
+                        // image session's conflict-checked in-place save.
+                        ImageViewCommand::SaveEdits => {
+                            return self.save(self.state.current(), false, false, w, cx);
+                        }
                         _ => {}
                     }
                 }

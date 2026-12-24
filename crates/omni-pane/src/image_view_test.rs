@@ -837,3 +837,178 @@ fn tiff_pages_follow_commands_reopen_and_reload(cx: &mut TestAppContext) {
     let palette = h.palette(cx);
     assert!(!palette.iter().any(|row| labels.contains(&row.as_str())));
 }
+
+// --- Image edit session (#447) ---
+
+/// A valid static PNG with the APNG `acTL` animation chunk spliced in after
+/// IHDR: decodes fine everywhere, but must never be overwritten in place.
+fn png_with_actl(path: &Path) {
+    let mut plain = Vec::new();
+    image::RgbaImage::from_pixel(6, 4, image::Rgba([10, 20, 30, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut plain),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let ihdr_end = 8 + 4 + 4 + 13 + 4; // signature + IHDR chunk
+    let mut chunk = 8u32.to_be_bytes().to_vec();
+    chunk.extend_from_slice(b"acTL");
+    chunk.extend_from_slice(&[0u8; 8]); // frame count + loop count
+    chunk.extend_from_slice(&[0, 0, 0, 0]); // CRC
+    let mut bytes = plain[..ihdr_end].to_vec();
+    bytes.extend_from_slice(&chunk);
+    bytes.extend_from_slice(&plain[ihdr_end..]);
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[gpui::test]
+fn rotate_flip_record_undoable_edits_and_dirty_the_tab(cx: &mut TestAppContext) {
+    let h = harness(cx, "edit-session", "a.png", folder);
+    let view = h.view(cx);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    // A clean tab offers no edit-session rows.
+    let labels = h.palette(cx);
+    assert!(!labels.iter().any(|l| l == "Save Image"));
+    assert!(!labels.iter().any(|l| l == "Undo Image Edit"));
+
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((30, 40)));
+    let labels = h.palette(cx);
+    for row in [
+        "Save Image",
+        "Save Image Copy",
+        "Undo Image Edit",
+        "Revert Image to Saved",
+    ] {
+        assert!(labels.iter().any(|l| l == row), "{row}");
+    }
+
+    h.run(cx, ImageViewCommand::Undo);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((40, 30)));
+
+    // A fresh edit after undo branches: redo replays the *last* undoable op.
+    h.run(cx, ImageViewCommand::FlipViewVertical);
+    h.run(cx, ImageViewCommand::Redo);
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    h.run(cx, ImageViewCommand::RotateView180);
+    assert!(cx.update(|cx| view.read(cx).shown_size()) == Some((40, 30)));
+}
+
+/// The global ⌘Z funnel maps onto the image session while the image surface
+/// owns focus and history exists in the mapped direction.
+#[gpui::test]
+fn global_undo_routes_to_the_image_session(cx: &mut TestAppContext) {
+    let h = harness(cx, "edit-undo", "a.png", folder);
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::RotateViewCcw);
+    h.window
+        .update(cx, |_, window, cx| {
+            let focus = gpui::Focusable::focus_handle(view.read(cx), cx);
+            window.focus(&focus);
+            h.workspace
+                .update(cx, |workspace, cx| workspace.run(Command::Undo, window, cx))
+        })
+        .unwrap();
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    // A clean session lets ⌘Z fall through to the ordinary editor verbs.
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace
+                .update(cx, |workspace, cx| workspace.run(Command::Undo, window, cx))
+        })
+        .unwrap();
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((40, 30)));
+}
+
+#[gpui::test]
+fn save_edits_writes_the_oriented_pixels_in_place(cx: &mut TestAppContext) {
+    let h = harness(cx, "edit-save", "a.png", |dir| {
+        png(&dir.join("a.png"), 40, 30)
+    });
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    h.run(cx, ImageViewCommand::SaveEdits);
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a.png")).unwrap(),
+        (30, 40),
+        "the file now carries the rotated pixels"
+    );
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    // The saved baseline is identity: the persisted view composes away.
+    cx.update(|cx| {
+        assert!(matches!(
+            view.read(cx).resource(),
+            Resource::Media {
+                state: MediaState::Image { view, .. },
+                ..
+            } if view.is_identity()
+        ));
+    });
+    // Saving again after a fresh edit composes over the baked pixels.
+    h.run(cx, ImageViewCommand::FlipViewHorizontal);
+    h.run(cx, ImageViewCommand::SaveEdits);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a.png")).unwrap(),
+        (30, 40)
+    );
+}
+
+#[gpui::test]
+fn animated_and_apng_sources_refuse_in_place_saves(cx: &mut TestAppContext) {
+    let h = harness(cx, "edit-refuse", "clip.gif", |dir| {
+        animated_gif(&dir.join("clip.gif"));
+    });
+    let original = std::fs::read(h.dir.join("clip.gif")).unwrap();
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    h.run(cx, ImageViewCommand::SaveEdits);
+    assert_eq!(std::fs::read(h.dir.join("clip.gif")).unwrap(), original);
+    assert!(
+        cx.update(|cx| view.read(cx).is_dirty()),
+        "the session stays dirty"
+    );
+
+    // An animated PNG decodes fine but is refused the same way: the GIF/WebP
+    // probe never sees it, so the save gate sniffs the `acTL` chunk itself.
+    png_with_actl(&h.dir.join("marked.png"));
+    h.run(cx, ImageViewCommand::NextImage);
+    assert_eq!(h.record(cx).0, h.dir.join("marked.png"));
+    let marked = h.view(cx);
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    h.run(cx, ImageViewCommand::SaveEdits);
+    assert!(
+        std::fs::read(h.dir.join("marked.png"))
+            .unwrap()
+            .windows(4)
+            .any(|w| w == b"acTL")
+    );
+    assert!(cx.update(|cx| marked.read(cx).is_dirty()));
+}
+
+#[gpui::test]
+fn save_copy_writes_a_sibling_and_keeps_the_session_dirty(cx: &mut TestAppContext) {
+    let h = harness(cx, "edit-copy", "a.png", |dir| {
+        png(&dir.join("a.png"), 40, 30)
+    });
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::RotateViewCcw);
+    h.run(cx, ImageViewCommand::SaveCopy);
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a-edited.png")).unwrap(),
+        (30, 40),
+        "the sibling carries the oriented pixels"
+    );
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a.png")).unwrap(),
+        (40, 30)
+    );
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    // A second copy never overwrites the first.
+    h.run(cx, ImageViewCommand::SaveCopy);
+    assert!(h.dir.join("a-edited-1.png").exists());
+}

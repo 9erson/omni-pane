@@ -661,6 +661,46 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Rotate View 180",
+        img(ImageViewCommand::RotateView180),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Edit Image",
+        img(ImageViewCommand::ToggleEdit),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Cycle Image Background",
+        img(ImageViewCommand::CycleImageBackground),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Undo Image Edit",
+        img(ImageViewCommand::Undo),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Redo Image Edit",
+        img(ImageViewCommand::Redo),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Save Image",
+        img(ImageViewCommand::SaveEdits),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Revert Image to Saved",
+        img(ImageViewCommand::RevertToSaved),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Save Image Copy",
+        img(ImageViewCommand::SaveCopy),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Convert to PNG",
         img(ImageViewCommand::ConvertToPng),
         CommandScope::Viewer(ViewerKind::Image),

@@ -399,7 +399,9 @@ impl TabView {
     ) -> Self {
         let on_command = command_callback(cx.weak_entity(), tab);
         let view = cx.new(|cx| {
-            ImageView::new(path, zoom, page, on_command, w, cx).with_orientation(orientation)
+            ImageView::new(path, zoom, page, on_command, w, cx)
+                .with_orientation(orientation)
+                .with_tab_id(tab)
         });
         observe_changed(&view, cx);
         // A step changes which file the tab is: record it at once, so title,

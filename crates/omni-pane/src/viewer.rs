@@ -26,7 +26,9 @@ use image::{
     codecs::webp::WebPDecoder, imageops,
 };
 use omni_core::{
-    MediaState, Resource, ZoomState, image_metadata,
+    Id, MediaState, Resource, ZoomState,
+    image_edit::{ImageBackdrop, ImageEditOp, ImageEdits, SavePlan, png_is_animated, save_plan},
+    image_metadata,
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
     },
@@ -315,6 +317,52 @@ pub(crate) fn rgba_to_bgra_frame(mut rgba: RgbaImage, delay: Option<image::Delay
 /// background executor before handing the result to `img()`).
 pub(crate) fn rgba_to_render_image(rgba: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([rgba_to_bgra_frame(rgba, None)]))
+}
+
+/// Encode oriented pixels back into the source's own format, for the image
+/// edit session's in-place save (#447). JPEG flattens alpha onto white and
+/// re-encodes at the shared [`omni_core::media_transforms::COMPRESS_QUALITY`]
+/// quality; the other writable formats carry alpha through as-is. The
+/// decode-only formats never reach here — [`omni_core::image_edit::save_plan`]
+/// refuses them first.
+fn encode_image_bytes(
+    rgba: RgbaImage,
+    format: &str,
+) -> Result<Vec<u8>, crate::save_flow::SaveFailure> {
+    let failed =
+        |error: image::ImageError| crate::save_flow::SaveFailure::failed(error.to_string());
+    let quality = omni_core::media_transforms::COMPRESS_QUALITY;
+    let mut out = Cursor::new(Vec::new());
+    match format {
+        "JPEG" => {
+            let (width, height) = rgba.dimensions();
+            let mut flat = image::RgbaImage::from_pixel(width, height, Rgba([255, 255, 255, 255]));
+            imageops::overlay(&mut flat, &rgba, 0, 0);
+            let rgb = image::DynamicImage::ImageRgba8(flat).to_rgb8();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+            encoder
+                .encode_image(&image::DynamicImage::ImageRgb8(rgb))
+                .map_err(failed)?;
+        }
+        "PNG" => image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .map_err(failed)?,
+        "WebP" => image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut out, image::ImageFormat::WebP)
+            .map_err(failed)?,
+        "BMP" => image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut out, image::ImageFormat::Bmp)
+            .map_err(failed)?,
+        "TIFF" => image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut out, image::ImageFormat::Tiff)
+            .map_err(failed)?,
+        other => {
+            return Err(crate::save_flow::SaveFailure::failed(format!(
+                "No in-place encoder for {other}"
+            )));
+        }
+    }
+    Ok(out.into_inner())
 }
 
 fn load_oriented_render_image(
@@ -937,6 +985,19 @@ struct NeighborAnswer {
 pub struct ImageView {
     path: PathBuf,
     zoom: ZoomState,
+    /// The owning tab's id, for the preview-tab promotion the first edit
+    /// triggers (#447); `None` only in tests that build a view bare.
+    tab_id: Option<Id>,
+    /// The edit session (#447): recorded rotate/flip ops with undo/redo,
+    /// composing into [`Self::orientation`]; empty means the view matches
+    /// the file's pixels.
+    edits: ImageEdits,
+    /// Whether the compact contextual Edit toolbar is revealed.
+    editing: bool,
+    /// The transparency backdrop choice behind images with alpha.
+    backdrop: ImageBackdrop,
+    /// The last session notice (saved, refusal reason); shown in the footer.
+    edit_notice: Option<String>,
     /// How the image is turned for display; persisted with the tab.
     orientation: ViewOrientation,
     turned: Option<orientation::Turned>,
@@ -1010,6 +1071,11 @@ impl ImageView {
         let mut this = Self {
             path,
             zoom,
+            tab_id: None,
+            edits: ImageEdits::default(),
+            editing: false,
+            backdrop: ImageBackdrop::default(),
+            edit_notice: None,
             orientation: ViewOrientation::default(),
             turned: None,
             shell,
@@ -1109,6 +1175,23 @@ impl ImageView {
             }
             ImageViewCommand::StopSlideshow => self.slideshow_running(),
             ImageViewCommand::CycleSlideshowInterval => self.has_folder_neighbor(cx),
+            // Edit session (#447): rows follow the session's own state, so
+            // palette, context menu and toolbar show one truth.
+            ImageViewCommand::ToggleEdit => self.probed && self.error.is_none(),
+            ImageViewCommand::Undo => self.edits.can_undo(),
+            ImageViewCommand::Redo => self.edits.can_redo(),
+            ImageViewCommand::CycleImageBackground => self.shows_checkerboard(),
+            ImageViewCommand::SaveEdits => self.edits.is_dirty() && self.error.is_none(),
+            ImageViewCommand::SaveCopy => {
+                self.probed
+                    && self.error.is_none()
+                    && self.format != "SVG"
+                    && matches!(
+                        save_plan(&self.format, self.is_animated()),
+                        SavePlan::InPlace
+                    )
+            }
+            ImageViewCommand::RevertToSaved => self.edits.is_dirty(),
             _ => true,
         }
     }
@@ -1260,7 +1343,7 @@ impl ImageView {
 
     /// The display-only checkerboard under the image's on-screen rectangle.
     fn checkerboard(&self, cx: &App) -> Option<gpui::AnyElement> {
-        if !self.shows_checkerboard() {
+        if !self.shows_checkerboard() || self.backdrop != ImageBackdrop::Checkerboard {
             return None;
         }
         let (iw, ih, vw, vh) = self.image_and_view_size();
@@ -1281,6 +1364,32 @@ impl ImageView {
             .w(px(dw as f32))
             .h(px(dh as f32))
             .into_any_element(),
+        )
+    }
+
+    /// The solid transparency matte (Show Image Background, #447 story 13):
+    /// light or dark, painted under the image's on-screen rectangle instead
+    /// of the checkerboard. Display-only; the file is never touched.
+    fn matte(&self, _: &App) -> Option<gpui::AnyElement> {
+        let fill = match self.backdrop {
+            ImageBackdrop::Checkerboard => return None,
+            ImageBackdrop::Light => gpui::rgb(0xf5f5f4),
+            ImageBackdrop::Dark => gpui::rgb(0x1c1917),
+        };
+        if !self.shows_checkerboard() {
+            return None;
+        }
+        let (iw, ih, vw, vh) = self.image_and_view_size();
+        let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
+        Some(
+            div()
+                .absolute()
+                .left(px(x as f32))
+                .top(px(y as f32))
+                .w(px(dw as f32))
+                .h(px(dh as f32))
+                .bg(fill)
+                .into_any_element(),
         )
     }
 
@@ -1658,13 +1767,39 @@ impl ImageView {
                 self.select_representation(index, window, cx);
                 return;
             }
-            ImageViewCommand::RotateViewCw => self.set_orientation(self.orientation.rotated_cw()),
-            ImageViewCommand::RotateViewCcw => self.set_orientation(self.orientation.rotated_ccw()),
+            // View turns are edit-session ops (#447): each records an
+            // undoable step, reveals the Edit toolbar and dirties the tab.
+            // The file itself is only touched by an explicit save.
+            ImageViewCommand::RotateViewCw => self.apply_edit(ImageEditOp::RotateCw, window, cx),
+            ImageViewCommand::RotateViewCcw => self.apply_edit(ImageEditOp::RotateCcw, window, cx),
+            ImageViewCommand::RotateView180 => self.apply_edit(ImageEditOp::Rotate180, window, cx),
             ImageViewCommand::FlipViewHorizontal => {
-                self.set_orientation(self.orientation.flipped_horizontal())
+                self.apply_edit(ImageEditOp::FlipHorizontal, window, cx)
             }
             ImageViewCommand::FlipViewVertical => {
-                self.set_orientation(self.orientation.flipped_vertical())
+                self.apply_edit(ImageEditOp::FlipVertical, window, cx)
+            }
+            ImageViewCommand::ToggleEdit => {
+                self.editing = !self.editing;
+            }
+            ImageViewCommand::Undo => {
+                if let Some(view) = self.edits.undo() {
+                    self.set_orientation(view);
+                }
+            }
+            ImageViewCommand::Redo => {
+                if let Some(view) = self.edits.redo() {
+                    self.set_orientation(view);
+                }
+            }
+            ImageViewCommand::CycleImageBackground => self.backdrop = self.backdrop.cycle(),
+            ImageViewCommand::SaveCopy => {
+                self.save_copy(cx).detach();
+                return;
+            }
+            ImageViewCommand::RevertToSaved => {
+                self.revert_to_saved(window, cx);
+                return;
             }
             ImageViewCommand::OpenResize => {
                 self.stop_slideshow(cx);
@@ -1692,7 +1827,10 @@ impl ImageView {
             | ImageViewCommand::ExportAllPages
             | ImageViewCommand::Export
             | ImageViewCommand::ResizeTo { .. }
-            | ImageViewCommand::ApplyCrop { .. } => return,
+            | ImageViewCommand::ApplyCrop { .. }
+            // Save Image rides `Workspace::save`'s TabEdits path; the shell
+            // intercepts it before this view surface ever sees it.
+            | ImageViewCommand::SaveEdits => return,
             // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng
@@ -1714,6 +1852,365 @@ impl ImageView {
             self.schedule_svg_rescale(window, cx);
         }
         cx.notify();
+    }
+
+    // --- Image edit session (#447) ---
+
+    /// Whether unsaved image edits exist; drives the tab-strip dot, close
+    /// prompts and preview replacement through [`TabEdits`].
+    pub fn is_dirty(&self) -> bool {
+        self.edits.is_dirty()
+    }
+
+    /// Whether edit history exists to undo (the global ⌘Z mapping gates on
+    /// this, so a viewer without edits keeps the ordinary editor dispatch).
+    pub fn can_undo(&self) -> bool {
+        self.edits.can_undo()
+    }
+
+    /// Whether undone edits exist to redo.
+    pub fn can_redo(&self) -> bool {
+        self.edits.can_redo()
+    }
+
+    /// Record one rotate/flip edit: reveal the Edit toolbar, update the
+    /// canvas in place, and promote a preview tab on the first edit so
+    /// opening another file never silently discards it.
+    fn apply_edit(&mut self, op: ImageEditOp, window: &mut Window, cx: &mut Context<Self>) {
+        let was_dirty = self.edits.is_dirty();
+        self.editing = true;
+        self.edit_notice = None;
+        let view = self.edits.apply(op);
+        self.set_orientation(view);
+        if !was_dirty
+            && let Some(id) = self.tab_id
+            && let Some(run) = self.shell.workspace_run.clone()
+        {
+            // The dispatch reaches back into the workspace, so it runs after
+            // this update returns.
+            window.defer(cx, move |window, cx| {
+                run(Command::PromoteTab(id), window, cx)
+            });
+        }
+    }
+
+    /// The honest refusal for an in-place save, or `None` when the source
+    /// may be rewritten: animated sources (including APNG, which the GIF/
+    /// WebP probe never sees) and decode-only formats must not be silently
+    /// flattened or re-encoded, and a multi-page TIFF would lose its pages.
+    fn save_blocker(&self) -> Option<String> {
+        if self.is_multipage_tiff() {
+            return Some(
+                "A multi-page TIFF can't be saved in place without flattening its pages — use Save Image Copy".into(),
+            );
+        }
+        let animated = self.is_animated() || self.animated_png();
+        match save_plan(&self.format, animated) {
+            SavePlan::InPlace => None,
+            SavePlan::CopyOnly { reason } => {
+                Some(format!("{reason} — use Save Image Copy or Export"))
+            }
+        }
+    }
+
+    /// Whether the file is an animated PNG: the animation probe covers GIF
+    /// and WebP only, so PNG bytes are checked for the `acTL` chunk
+    /// directly. A full read, so this runs only on explicit save paths.
+    fn animated_png(&self) -> bool {
+        self.format == "PNG"
+            && fs::read(&self.path)
+                .map(|bytes| png_is_animated(&bytes))
+                .unwrap_or(false)
+    }
+
+    /// Explicit save (⌘S / Save Image, #447): decode the file's current
+    /// pixels off the main thread, apply the session's orientation, and
+    /// publish the bytes through the shared save flow — conflict-checked
+    /// against the opened stamp, staged to a no-clobber temp, re-checked,
+    /// then renamed atomically, so an external change is never overwritten.
+    /// On success the saved view becomes the new on-disk baseline and the
+    /// session starts over clean.
+    pub fn save_edits(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        if !self.edits.is_dirty() {
+            return Task::ready(Ok(()));
+        }
+        if let Some(reason) = self.save_blocker() {
+            self.edit_notice = Some(reason.clone());
+            cx.notify();
+            return Task::ready(Err(reason));
+        }
+        let expected = self.shell.watch.observed();
+        let path = self.path.clone();
+        let orientation = self.orientation;
+        let format = self.format.clone();
+        let plan = crate::save_flow::SavePlan::new(
+            "Saving image…".into(),
+            "The image tab moved while saving".into(),
+            "The image tab closed while saving".into(),
+        );
+        self.shell.run_save(
+            cx,
+            |this| &mut this.shell,
+            expected,
+            plan,
+            move || {
+                let source = omni_core::media_transforms::decode_upright(&path)
+                    .map_err(crate::save_flow::SaveFailure::failed)?;
+                let oriented = orientation.apply(source);
+                encode_image_bytes(oriented, &format)
+            },
+            |this, cx, result| match result {
+                Ok(outcome) => {
+                    this.finish_in_place_save(outcome, cx);
+                    Ok(())
+                }
+                Err(failure) => {
+                    let message = failure.message();
+                    this.edit_notice = Some(message.clone());
+                    Err(message)
+                }
+            },
+        )
+    }
+
+    /// Adopt a completed in-place save: the written pixels are the new
+    /// baseline, so the orientation composes away, dimensions swap when the
+    /// turns did, and every stale decoded cache is dropped (the save runs
+    /// outside a window, so the drops carry no window either).
+    fn finish_in_place_save(
+        &mut self,
+        outcome: crate::save_flow::SaveOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_size = outcome.stamp.len;
+        self.edits.mark_saved();
+        self.orientation = ViewOrientation::default();
+        self.crop = None;
+        self.dimensions = self.dimensions.map(|(w, h)| (h, w));
+        self.edit_notice = Some("Saved".into());
+        self.cache.update(cx, |cache, cx| cache.clear(None, cx));
+        if let Some(old) = self.large_image.take() {
+            cx.drop_image(old, None);
+        }
+        if let Some(image) = self.turned.take().and_then(|turned| turned.image) {
+            cx.drop_image(image, None);
+        }
+        self.frames = None;
+        self.clamp_current_pan();
+    }
+
+    /// Save Copy (#447): the oriented pixels into a never-overwriting
+    /// `-edited` sibling in the source's own format. The original file and
+    /// the session's dirty state stay untouched.
+    pub fn save_copy(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let animated = self.is_animated();
+        let result = || -> Result<PathBuf, String> {
+            match save_plan(&self.format, animated) {
+                SavePlan::InPlace => {}
+                SavePlan::CopyOnly { reason } => return Err(reason.to_owned()),
+            }
+            omni_core::media_transforms::edited_copy_path(&self.path)
+                .ok_or_else(|| "This source has no writable sibling format".to_owned())
+        }();
+        let destination = match result {
+            Ok(destination) => destination,
+            Err(reason) => {
+                self.edit_notice = Some(format!("{reason} — use Export"));
+                cx.notify();
+                return Task::ready(Err(reason));
+            }
+        };
+        self.edit_notice = Some("Saving copy…".into());
+        cx.notify();
+        let path = self.path.clone();
+        let orientation = self.orientation;
+        let work = cx.background_executor().spawn(async move {
+            let source = omni_core::media_transforms::decode_upright(&path)?;
+            let oriented = orientation.apply(source);
+            omni_core::media_transforms::export_rgba(oriented, &destination)?;
+            Ok(destination)
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let outcome = result.as_ref().map(|_| ()).map_err(|e: &String| e.clone());
+            let _ = weak.update(cx, |this, cx| {
+                this.edit_notice = Some(match &result {
+                    Ok(destination) => format!("Saved copy · {}", name(destination)),
+                    Err(reason) => format!("Copy failed · {reason}"),
+                });
+                cx.notify();
+            });
+            outcome
+        })
+    }
+
+    /// Revert to Saved (#447): confirmed when dirty, then the session's
+    /// unsaved edits are discarded and the tab re-decodes the file from
+    /// disk — the file itself never changed during the session.
+    fn revert_to_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.edits.is_dirty() {
+            return;
+        }
+        let response = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Revert to Saved?",
+            Some("Discard all unsaved image edits and reload the image from disk."),
+            &["Revert", "Cancel"],
+            cx,
+        );
+        let generation = self.shell.watch.generation();
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(0) = response.await {
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    if this.shell.watch.fresh(generation) {
+                        this.edits.revert();
+                        let view = this.edits.view();
+                        this.set_orientation(view);
+                        this.edit_notice = None;
+                        this.reload(w, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The compact contextual Edit toolbar (#447): revealed by Edit Image
+    /// or any recorded edit, hidden by Done. Every button dispatches the
+    /// same registry command the palette and shortcuts use.
+    fn edit_toolbar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.editing || !self.probed || self.error.is_some() || self.svg_split {
+            return None;
+        }
+        let button = |id: &'static str,
+                      label: &'static str,
+                      command: crate::viewer_commands::ImageViewCommand,
+                      cx: &mut Context<Self>| {
+            Button::new(id).xsmall().label(label).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    // The dispatch reaches back into this view, so it runs
+                    // after this update returns — the palette's exact path.
+                    if let Some(run) = this.shell.workspace_run.clone() {
+                        let command =
+                            Command::Viewer(crate::viewer_commands::ViewerCommand::Image(command));
+                        window.defer(cx, move |window, cx| run(command, window, cx));
+                    }
+                },
+            ))
+        };
+        let toolbar = div()
+            .id("image-edit-toolbar")
+            .occlude()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .text_size(px(12.))
+            .child(button(
+                "image-edit-undo",
+                "Undo",
+                ImageViewCommand::Undo,
+                cx,
+            ))
+            .child(button(
+                "image-edit-redo",
+                "Redo",
+                ImageViewCommand::Redo,
+                cx,
+            ))
+            .child(div().w(px(6.)))
+            .child(button(
+                "image-edit-ccw",
+                "⟲ 90°",
+                ImageViewCommand::RotateViewCcw,
+                cx,
+            ))
+            .child(button(
+                "image-edit-cw",
+                "⟳ 90°",
+                ImageViewCommand::RotateViewCw,
+                cx,
+            ))
+            .child(button(
+                "image-edit-180",
+                "180°",
+                ImageViewCommand::RotateView180,
+                cx,
+            ))
+            .child(button(
+                "image-edit-flip-h",
+                "Flip H",
+                ImageViewCommand::FlipViewHorizontal,
+                cx,
+            ))
+            .child(button(
+                "image-edit-flip-v",
+                "Flip V",
+                ImageViewCommand::FlipViewVertical,
+                cx,
+            ))
+            .child(div().w(px(6.)))
+            .child(button(
+                "image-edit-backdrop",
+                "Background",
+                ImageViewCommand::CycleImageBackground,
+                cx,
+            ))
+            .child(div().w(px(6.)))
+            .child(button(
+                "image-edit-save",
+                "Save",
+                ImageViewCommand::SaveEdits,
+                cx,
+            ))
+            .child(button(
+                "image-edit-copy",
+                "Save Copy",
+                ImageViewCommand::SaveCopy,
+                cx,
+            ))
+            .child(button(
+                "image-edit-revert",
+                "Revert",
+                ImageViewCommand::RevertToSaved,
+                cx,
+            ))
+            .child(button(
+                "image-edit-done",
+                "Done",
+                ImageViewCommand::ToggleEdit,
+                cx,
+            ));
+        let dirty_dot = self.edits.is_dirty().then(|| {
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(cx.theme().warning)
+                .mr_1()
+        });
+        Some(
+            div()
+                .absolute()
+                .top_2()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .children(dirty_dot)
+                        .child(toolbar),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Switch to the embedded representation at `index` (#434): re-decode
@@ -2485,7 +2982,10 @@ impl ImageView {
 
 impl TabCapabilities for gpui::Entity<ImageView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
-        None
+        // The image edit session (#447): a dirty session drives the
+        // tab-strip dot, the close prompts and preview replacement, and ⌘S
+        // lands in the session's conflict-checked in-place save.
+        Some(self)
     }
 
     fn activity(&self, _: &gpui::App) -> Activity {
@@ -2520,6 +3020,9 @@ impl TabCapabilities for gpui::Entity<ImageView> {
     ) -> Option<String> {
         let image = self.read(cx);
         if let Some(notice) = image.footer_notice() {
+            info.prepend(notice);
+        }
+        if let Some(notice) = image.edit_notice.as_deref() {
             info.prepend(notice);
         }
         if image.slideshow_running() {
@@ -2574,6 +3077,16 @@ impl TabCapabilities for gpui::Entity<ImageView> {
     fn element(&self) -> gpui::AnyElement {
         use gpui::IntoElement as _;
         self.clone().into_any_element()
+    }
+}
+
+impl TabEdits for gpui::Entity<ImageView> {
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.read(cx).is_dirty()
+    }
+
+    fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {
+        self.update(cx, |view, cx| view.save_edits(cx))
     }
 }
 
@@ -2798,6 +3311,7 @@ impl Render for ImageView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(bounds_probe)
             .children(self.checkerboard(cx))
+            .children(self.matte(cx))
             .child(
                 image_cache(TabImageCacheProvider(self.cache.clone()))
                     .size_full()
@@ -2807,6 +3321,7 @@ impl Render for ImageView {
             .on_key_down(cx.listener(Self::on_key_down))
             .children(self.crop_overlay(cx))
             .children(self.resize_card(cx))
+            .children(self.edit_toolbar(cx))
             .context_menu(context_menu);
 
         let body = if self.svg_split

@@ -45,7 +45,11 @@ Settings and sessions stay local. Open Settings with `⌘,` to configure local p
 
 Plain ←/→ step the image tab to the previous or next image in its folder, in place, wrapping at both ends. The order is the Explorer listing order and the Show Hidden Files preference applies. Zoom returns to fit, the session records the shown file, and the commands disappear when the folder holds no other image. ⌥←/⌥→ and ↑/↓ pan. Stepping is refused while an SVG source split holds unsaved edits.
 
-Rotate View and Flip View turn the displayed image without touching the file. The orientation is remembered per tab and resets when stepping to another image; the Rotate 90° commands still write rotated copies.
+Rotate View and Flip View turn the displayed image; the orientation is remembered per tab and resets when stepping to another image, and the Rotate 90° commands still write rotated copies. Every recorded turn — Rotate 90° CW/CCW/180, Flip Horizontal, Flip Vertical — now joins an undoable edit session: the first edit reveals a compact Edit toolbar over the canvas (Undo, Redo, the turns, the backdrop cycle, Save, Save Copy, Revert, Done) and promotes a preview tab so opening another file never discards it. ⌘Z and ⌘⇧Z step the session while the image owns focus, a dirty tab shows the tab-strip dot and asks Save/Cancel/Discard on close, and Edit Image toggles the toolbar by hand.
+
+Save Image (⌘S) writes the oriented pixels back to the file itself, atomically and conflict-checked against what the tab opened: if the file changed underneath, the save refuses and nothing is overwritten. Sources that cannot honestly be rewritten — animated GIF and WebP, animated PNG, decode-only formats like HEIC or RAW, multi-page TIFF — keep the file untouched and say so, pointing at Save Image Copy or Export. Save Copy writes the oriented pixels to a never-overwriting `-edited` sibling in the source's own format and leaves the original and the session alone. Revert to Saved (confirmed) discards the session's unsaved edits and reloads the file from disk.
+
+Show Image Background cycles the transparency backdrop behind images with alpha: checkerboard, a light matte for dark icons, or a dark matte for white icons. It is display-only; the file is never touched.
 
 Crop enters an in-canvas selection: drag a rectangle of any aspect, read its pixel size live, then press Return or Crop to write a `-cropped` sibling. Esc cancels without writing. The rectangle applies to the file's own upright pixels, so a rotated view does not rotate the output. Crop Center Square is unchanged.
 

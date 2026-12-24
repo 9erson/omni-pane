@@ -134,7 +134,7 @@ fn every_kind_answers_the_capability_queries(cx: &mut TestAppContext) {
                 let views = every_kind(&dir, w, cx);
                 assert_eq!(
                     kinds_where(&views, |v| v.capabilities().edits().is_some()),
-                    ["pdf", "sheet", "audio", "doc"],
+                    ["image", "pdf", "sheet", "audio", "doc"],
                     "kinds that own savable edits"
                 );
                 assert!(

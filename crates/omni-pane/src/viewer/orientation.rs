@@ -39,6 +39,16 @@ fn turn_frames(source: &RenderImage, orientation: ViewOrientation) -> Option<Arc
 impl ImageView {
     pub(crate) fn with_orientation(mut self, orientation: ViewOrientation) -> Self {
         self.orientation = orientation;
+        // The restored view is the session's on-disk baseline: display state
+        // from a previous visit, never an unsaved edit of this one.
+        self.edits = omni_core::image_edit::ImageEdits::new(orientation);
+        self
+    }
+
+    /// Record the owning tab's id, so the first edit can promote a preview
+    /// tab exactly like an edited PDF or text tab (#447).
+    pub(crate) fn with_tab_id(mut self, tab: omni_core::Id) -> Self {
+        self.tab_id = Some(tab);
         self
     }
 
