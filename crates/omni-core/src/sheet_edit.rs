@@ -19,13 +19,33 @@ struct UndoEntry {
     revision: u64,
 }
 
+/// One history step: a single-cell edit, or a folded batch of edits that
+/// undoes and redoes as one entry (#527).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UndoStep {
+    Single(UndoEntry),
+    Batch(Vec<UndoEntry>),
+}
+
+impl UndoStep {
+    fn revision(&self) -> u64 {
+        match self {
+            UndoStep::Single(entry) => entry.revision,
+            UndoStep::Batch(entries) => entries.first().map(|e| e.revision).unwrap_or_default(),
+        }
+    }
+}
+
 /// Editable overlays stored on top of an immutable baseline sheet snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SheetEdits {
     baselines: BTreeMap<(usize, CellCoord), String>,
     overrides: BTreeMap<(usize, CellCoord), String>,
-    undo: Vec<UndoEntry>,
-    redo: Vec<UndoEntry>,
+    undo: Vec<UndoStep>,
+    redo: Vec<UndoStep>,
+    /// The in-flight batch staging (#527): `set_cell` entries between
+    /// `begin_batch` and `commit_batch` fold into one history step.
+    batch: Option<Vec<UndoEntry>>,
     revision: u64,
     saved: u64,
     next_revision: u64,
@@ -76,6 +96,7 @@ impl SheetEdits {
         self.overrides.clear();
         self.undo.clear();
         self.redo.clear();
+        self.batch = None;
         self.advance_revision();
         self.clear_dirty();
     }
@@ -112,13 +133,18 @@ impl SheetEdits {
         self.baselines
             .entry(key)
             .or_insert_with(|| baseline.to_owned());
-        self.undo.push(UndoEntry {
+        let entry = UndoEntry {
             sheet,
             coord,
             previous: current,
             revision: self.revision,
-        });
-        self.redo.clear();
+        };
+        if let Some(batch) = &mut self.batch {
+            batch.push(entry);
+        } else {
+            self.undo.push(UndoStep::Single(entry));
+            self.redo.clear();
+        }
         if new_value == baseline {
             self.overrides.remove(&key);
         } else {
@@ -155,34 +181,116 @@ impl SheetEdits {
         current
     }
 
-    /// Undo the most recent cell edit. Returns the reverted coordinate if any.
-    pub fn undo(&mut self) -> Option<(usize, CellCoord, String)> {
-        let entry = self.undo.pop()?;
-        let key = (entry.sheet, entry.coord);
-        let current = self.apply_value(key, entry.previous.clone());
-        self.redo.push(UndoEntry {
-            sheet: entry.sheet,
-            coord: entry.coord,
-            previous: current,
-            revision: self.revision,
-        });
-        self.revision = entry.revision;
-        Some((entry.sheet, entry.coord, entry.previous))
+    /// Begin a batch (#527): every `set_cell` until
+    /// [`SheetEdits::commit_batch`] folds into one undo and redo entry, so
+    /// pasting a large block undoes as a single step. An already-open
+    /// batch is extended, not restarted.
+    pub fn begin_batch(&mut self) {
+        if self.batch.is_none() {
+            self.batch = Some(Vec::new());
+            self.redo.clear();
+        }
     }
 
-    /// Redo the most recently undone cell edit. Returns the re-applied coordinate if any.
+    /// Close the batch: a non-empty batch becomes exactly one history
+    /// step; an empty batch pushes nothing. Everyday single-cell edits
+    /// outside a batch keep undoing one step each.
+    pub fn commit_batch(&mut self) {
+        if let Some(entries) = self.batch.take()
+            && !entries.is_empty()
+        {
+            self.undo.push(UndoStep::Batch(entries));
+        }
+    }
+
+    /// Discard the open batch without pushing anything (the aborted
+    /// paste-confirm path); values already written stay as ordinary edits.
+    pub fn cancel_batch(&mut self) {
+        self.batch = None;
+    }
+
+    /// How many history steps exist (a folded batch counts once, #527).
+    pub fn undo_step_count(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Undo the most recent history step — one cell edit or one whole
+    /// batch (#527). Returns the coordinate of the final entry reverted,
+    /// if any.
+    pub fn undo(&mut self) -> Option<(usize, CellCoord, String)> {
+        let step = self.undo.pop()?;
+        let restored = match &step {
+            UndoStep::Single(entry) => {
+                let key = (entry.sheet, entry.coord);
+                let current = self.apply_value(key, entry.previous.clone());
+                self.redo.push(UndoStep::Single(UndoEntry {
+                    sheet: entry.sheet,
+                    coord: entry.coord,
+                    previous: current,
+                    revision: self.revision,
+                }));
+                Some((entry.sheet, entry.coord, entry.previous.clone()))
+            }
+            UndoStep::Batch(entries) => {
+                let mut redo_entries = Vec::with_capacity(entries.len());
+                let mut last = None;
+                for entry in entries.iter().rev() {
+                    let key = (entry.sheet, entry.coord);
+                    let current = self.apply_value(key, entry.previous.clone());
+                    redo_entries.push(UndoEntry {
+                        sheet: entry.sheet,
+                        coord: entry.coord,
+                        previous: current,
+                        revision: self.revision,
+                    });
+                    last = Some((entry.sheet, entry.coord, entry.previous.clone()));
+                }
+                redo_entries.reverse();
+                self.redo.push(UndoStep::Batch(redo_entries));
+                last
+            }
+        };
+        self.revision = step.revision();
+        restored
+    }
+
+    /// Redo the most recently undone history step with matching
+    /// granularity (#527). Returns the coordinate of the final entry
+    /// re-applied, if any.
     pub fn redo(&mut self) -> Option<(usize, CellCoord, String)> {
-        let entry = self.redo.pop()?;
-        let key = (entry.sheet, entry.coord);
-        let current = self.apply_value(key, entry.previous.clone());
-        self.undo.push(UndoEntry {
-            sheet: entry.sheet,
-            coord: entry.coord,
-            previous: current,
-            revision: self.revision,
-        });
-        self.revision = entry.revision;
-        Some((entry.sheet, entry.coord, entry.previous))
+        let step = self.redo.pop()?;
+        let reapplied = match &step {
+            UndoStep::Single(entry) => {
+                let key = (entry.sheet, entry.coord);
+                let current = self.apply_value(key, entry.previous.clone());
+                self.undo.push(UndoStep::Single(UndoEntry {
+                    sheet: entry.sheet,
+                    coord: entry.coord,
+                    previous: current,
+                    revision: self.revision,
+                }));
+                Some((entry.sheet, entry.coord, entry.previous.clone()))
+            }
+            UndoStep::Batch(entries) => {
+                let mut undo_entries = Vec::with_capacity(entries.len());
+                let mut last = None;
+                for entry in entries {
+                    let key = (entry.sheet, entry.coord);
+                    let current = self.apply_value(key, entry.previous.clone());
+                    undo_entries.push(UndoEntry {
+                        sheet: entry.sheet,
+                        coord: entry.coord,
+                        previous: current,
+                        revision: self.revision,
+                    });
+                    last = Some((entry.sheet, entry.coord, entry.previous.clone()));
+                }
+                self.undo.push(UndoStep::Batch(undo_entries));
+                last
+            }
+        };
+        self.revision = step.revision();
+        reapplied
     }
 
     pub fn override_count(&self) -> usize {
@@ -1029,6 +1137,105 @@ mod tests {
             dedup.predicates()[0].chip_label(|c| grid[0][c].to_owned()),
             "item = widget"
         );
+    }
+
+    #[test]
+    fn multi_cell_batch_undoes_and_redoes_as_one_entry() {
+        let mut edits = SheetEdits::new();
+        edits.begin_batch();
+        for r in 0..5 {
+            for c in 0..5 {
+                assert!(edits.set_cell(0, r, c, "old", format!("v{r}{c}")));
+            }
+        }
+        assert_eq!(edits.undo_step_count(), 0, "a batch commits as one step");
+        edits.commit_batch();
+        assert_eq!(
+            edits.undo_step_count(),
+            1,
+            "a 25-cell batch is exactly one undo entry"
+        );
+        assert!(edits.is_dirty());
+
+        // One ⌘Z restores the entire pre-paste state.
+        edits.undo();
+        assert_eq!(edits.cell_value(0, 4, 4, "old"), "old");
+        assert_eq!(edits.cell_value(0, 0, 0, "old"), "old");
+        assert!(edits.can_redo(), "redo holds the whole batch");
+
+        // Redo re-applies the whole batch.
+        edits.redo();
+        assert_eq!(edits.cell_value(0, 4, 4, "old"), "v44");
+        assert_eq!(edits.cell_value(0, 2, 3, "old"), "v23");
+
+        // A second batch after a single edit stays independently undoable.
+        assert!(edits.set_cell(0, 0, 0, "old", "solo".into()));
+        edits.begin_batch();
+        assert!(edits.set_cell(0, 1, 0, "old", "b10".into()));
+        assert!(edits.set_cell(0, 2, 0, "old", "b20".into()));
+        edits.commit_batch();
+        assert_eq!(
+            edits.undo_step_count(),
+            3,
+            "single edits and batches each count as one step"
+        );
+        edits.undo();
+        assert_eq!(
+            edits.cell_value(0, 1, 0, "old"),
+            "v10",
+            "the batch undo restores its own pre-batch values"
+        );
+        assert_eq!(edits.cell_value(0, 2, 0, "old"), "v20");
+        assert_eq!(
+            edits.cell_value(0, 0, 0, "old"),
+            "solo",
+            "the solo edit survives"
+        );
+        edits.undo();
+        assert_eq!(
+            edits.cell_value(0, 0, 0, "old"),
+            "v00",
+            "the solo edit reverts"
+        );
+        edits.undo();
+        assert_eq!(edits.cell_value(0, 0, 0, "old"), "old", "fully reverted");
+        assert!(!edits.is_dirty());
+    }
+
+    #[test]
+    fn empty_batch_pushes_nothing_and_cancel_drops_staging() {
+        let mut edits = SheetEdits::new();
+        edits.begin_batch();
+        edits.commit_batch();
+        assert_eq!(edits.undo_step_count(), 0, "an empty batch pushes nothing");
+        assert!(!edits.can_undo());
+
+        // Cancel drops the staging without pushing.
+        edits.begin_batch();
+        assert!(edits.set_cell(0, 0, 0, "a", "b".into()));
+        edits.cancel_batch();
+        assert_eq!(edits.undo_step_count(), 0);
+        assert_eq!(edits.cell_value(0, 0, 0, "a"), "b", "the write stays");
+        assert!(edits.is_dirty(), "the written value keeps dirty tracking");
+        // Undo still reaches the orphaned write as an ordinary step? No:
+        // it has no entry, so undo is empty.
+        assert!(!edits.can_undo());
+    }
+
+    #[test]
+    fn single_cell_edits_keep_one_entry_per_edit() {
+        let mut edits = SheetEdits::new();
+        assert!(edits.set_cell(0, 0, 0, "a", "b".into()));
+        assert!(edits.set_cell(0, 1, 1, "x", "y".into()));
+        assert_eq!(
+            edits.undo_step_count(),
+            2,
+            "everyday edits stay one entry each"
+        );
+        edits.undo();
+        assert_eq!(edits.cell_value(0, 1, 1, "x"), "x");
+        edits.undo();
+        assert_eq!(edits.cell_value(0, 0, 0, "a"), "a");
     }
 
     #[test]

@@ -2663,6 +2663,9 @@ impl SheetView {
                 {
                     self.save_status = Some("Paste would extend outside the visible grid".into());
                 } else {
+                    // The whole block folds into one undo entry (#527): a
+                    // single ⌘Z restores the pre-paste state.
+                    self.edits.begin_batch();
                     for (i, row) in std::mem::take(&mut self.paste).into_iter().enumerate() {
                         let r = self.order[start + i];
                         for (j, text) in row.into_iter().enumerate() {
@@ -2674,6 +2677,10 @@ impl SheetView {
                                 text,
                             );
                         }
+                    }
+                    self.edits.commit_batch();
+                    if !self.filters.is_empty() {
+                        self.recompute_order();
                     }
                     self.close_editor();
                     self.save_status = None;
@@ -3258,6 +3265,22 @@ impl SheetView {
     pub(crate) fn remove_filter_for_test(&mut self, index: usize) {
         self.filters.remove(index);
         self.refresh_order();
+    }
+
+    /// The paste-confirm flow exactly as the `Paste TSV…` and `Apply`
+    /// buttons run it (#527), for driving a large block paste.
+    pub(crate) fn run_paste_flow_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_action(SheetAction::Paste, window, cx);
+        self.run_action(SheetAction::ConfirmPaste, window, cx);
+    }
+
+    /// How many history steps the edit session holds (a batch is one).
+    pub(crate) fn undo_step_count_for_test(&self) -> usize {
+        self.edits.undo_step_count()
+    }
+
+    pub(crate) fn undo_for_test(&mut self) {
+        self.edits.undo();
     }
 
     /// The window point at the center of column `col`'s header cell (the

@@ -96,6 +96,8 @@ mod pdf;
 mod reading;
 mod settings_panel;
 #[cfg(test)]
+mod sheet_batch_paste_test;
+#[cfg(test)]
 mod sheet_cell_edit_test;
 #[cfg(test)]
 mod sheet_filter_chips_test;
