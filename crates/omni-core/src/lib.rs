@@ -3,6 +3,7 @@ pub mod add_folder;
 pub mod address_bar;
 pub mod archive_extract;
 pub mod audio_edit;
+pub mod auto_pair;
 pub mod browser_visibility;
 pub mod buffers;
 pub mod bundles;
@@ -148,6 +149,49 @@ pub struct Document {
     pub number: Id,
     // Only modified documents and scratches need their content stored.
     pub recovery: Option<(String, String)>,
+    /// #504: where the editor was left. Path-backed documents only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_view"
+    )]
+    pub view: Option<EditorView>,
+}
+
+/// A saved cursor byte offset and scroll offset (pixels, zero or negative).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct EditorView {
+    pub cursor: u64,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+}
+
+impl EditorView {
+    /// Clamp against the file as it is now: the cursor to a char boundary
+    /// inside `text`, unusable scroll values to the top. The view clamps the
+    /// scroll to its own scrollable range at layout.
+    pub fn clamped(self, text: &str) -> Self {
+        let cursor = usize::try_from(self.cursor).unwrap_or(usize::MAX);
+        let offset = |value: f32| {
+            if value.is_finite() {
+                value.min(0.0)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            cursor: text.floor_char_boundary(cursor.min(text.len())) as u64,
+            scroll_x: offset(self.scroll_x),
+            scroll_y: offset(self.scroll_y),
+        }
+    }
+}
+
+/// An unreadable position degrades to document start instead of failing the
+/// whole session.
+fn lenient_view<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<EditorView>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -255,6 +299,7 @@ impl Default for Session {
                     path: None,
                     number: 1,
                     recovery: None,
+                    view: None,
                 },
             )]),
             roots: Vec::new(),
@@ -462,6 +507,15 @@ impl Session {
     pub fn set_doc_recovery(&mut self, doc: Id, recovery: Option<(String, String)>) {
         if let Some(document) = self.docs.get_mut(&doc) {
             document.recovery = recovery;
+        }
+    }
+
+    /// #504: remember an editor position. Scratch documents keep none.
+    pub fn set_doc_view(&mut self, doc: Id, view: EditorView) {
+        if let Some(document) = self.docs.get_mut(&doc)
+            && document.path.is_some()
+        {
+            document.view = Some(view);
         }
     }
 
@@ -685,6 +739,7 @@ impl Session {
                 path: None,
                 number: self.scratch,
                 recovery: None,
+                view: None,
             },
         );
         id
@@ -702,6 +757,7 @@ impl Session {
                 path: None,
                 number,
                 recovery,
+                view: None,
             },
         );
         self.scratch = self.scratch.max(number);
@@ -911,6 +967,7 @@ impl Session {
                 path: Some(path),
                 number: 0,
                 recovery: None,
+                view: None,
             },
         );
         doc
@@ -965,6 +1022,26 @@ impl Session {
             self.last_active_dir_tab = Some(new);
         }
         verdict
+    }
+
+    /// #510: insert `resource` as a permanent tab right after `source` in
+    /// its pane, pinned like it, and activate it. Records nothing in the
+    /// recents list or the closed-tab stack.
+    pub fn duplicate_tab(&mut self, source: Id, resource: Resource) -> Option<Id> {
+        let pinned = self.tabs.get(&source)?.pinned;
+        let pane = self
+            .layout
+            .panes()
+            .into_iter()
+            .find(|p| p.tabs.contains(&source))
+            .map(|p| p.id)?;
+        let new = self.insert_tab(resource, false);
+        self.tabs.get_mut(&new)?.pinned = pinned;
+        let tabs = &mut self.layout.pane_mut(pane).tabs;
+        let at = tabs.iter().position(|t| *t == source)? + 1;
+        tabs.insert(at, new);
+        self.activate(pane, new);
+        Some(new)
     }
 
     /// Move a tab to another pane's end and activate it there.
@@ -1961,6 +2038,7 @@ mod close_tab_tests {
                     path: None,
                     number: 1,
                     recovery: None,
+                    view: None,
                 },
             ),
             (
@@ -1969,6 +2047,7 @@ mod close_tab_tests {
                     path: None,
                     number: 2,
                     recovery: None,
+                    view: None,
                 },
             ),
             (
@@ -1977,6 +2056,7 @@ mod close_tab_tests {
                     path: None,
                     number: 3,
                     recovery: None,
+                    view: None,
                 },
             ),
         ]);
@@ -2589,5 +2669,46 @@ mod pin_promote_tests {
                 "{kind:?} should not steal focus on implicit open"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod editor_view_tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_view_clamps_to_the_current_text() {
+        let view = EditorView {
+            cursor: 99,
+            scroll_x: f32::NAN,
+            scroll_y: 12.0,
+        };
+        assert_eq!(
+            view.clamped("héllo"),
+            EditorView {
+                cursor: 6,
+                scroll_x: 0.0,
+                scroll_y: 0.0
+            }
+        );
+        let inside_a_char = EditorView { cursor: 2, ..view };
+        assert_eq!(inside_a_char.clamped("héllo").cursor, 1);
+    }
+
+    #[test]
+    fn missing_or_invalid_views_load_and_scratches_keep_none() {
+        for json in [
+            r#"{"path":"/a","number":1,"recovery":null}"#,
+            r#"{"path":"/a","number":1,"recovery":null,"view":{"cursor":-4}}"#,
+            r#"{"path":"/a","number":1,"recovery":null,"view":"junk"}"#,
+        ] {
+            let document: Document = serde_json::from_str(json).unwrap();
+            assert_eq!(document.view, None);
+            assert!(!serde_json::to_string(&document).unwrap().contains("view"));
+        }
+        let mut session = Session::default();
+        let scratch = *session.docs().keys().next().unwrap();
+        session.set_doc_view(scratch, EditorView::default());
+        assert_eq!(session.docs()[&scratch].view, None);
     }
 }

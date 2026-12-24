@@ -50,6 +50,9 @@ pub(crate) enum MenuEntry {
     /// the cached discovery rows (and renders a direct picker item on
     /// non-macOS). Empty rows leave the OS to gray the submenu out.
     OpenWithMenu,
+    /// Dynamic `Open Recent` submenu (#508), expanded from the cached
+    /// recents rows. No rows leave the OS to gray it out.
+    OpenRecentMenu,
 }
 
 /// One top-level menu of the bar.
@@ -99,6 +102,7 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             SEP,
             cmd("Open File…", Command::OpenFile),
             cmd("Open Folder…", Command::OpenFolder),
+            MenuEntry::OpenRecentMenu,
             SEP,
             cmd("Save", Command::Save),
             cmd("Save As…", Command::SaveAs),

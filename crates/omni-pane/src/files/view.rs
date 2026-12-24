@@ -1717,6 +1717,27 @@ impl Files {
         }
         line
     }
+    /// #503: the column label, marked with the direction when it sorts.
+    fn header_label(&self, column: DirectoryColumn) -> String {
+        let label = column.label();
+        match self.sort {
+            sort if sort.column != column => label.to_owned(),
+            sort if sort.descending => format!("{label} ▾"),
+            _ => format!("{label} ▴"),
+        }
+    }
+
+    fn sort_header(
+        &self,
+        column: DirectoryColumn,
+        cell: Div,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        cell.id(column.label())
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.sort_by_column(column, cx)))
+    }
+
     /// #226: one interior/trailing border handle in the directory header.
     /// 6px hit target centered on the boundary with a -3px margin so the
     /// zero-width handle never shifts header-to-row alignment; a 1px
@@ -3081,7 +3102,15 @@ impl Render for Files {
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .text_color(cx.theme().muted_foreground)
-                .child(div().flex_1().child("Name"));
+                .child(
+                    self.sort_header(
+                        DirectoryColumn::Name,
+                        div()
+                            .flex_1()
+                            .child(self.header_label(DirectoryColumn::Name)),
+                        cx,
+                    ),
+                );
             for (i, col) in resolved.visible.iter().enumerate() {
                 let border = if i == 0 {
                     ColumnBorder::Interior(DirectoryColumn::Name)
@@ -3095,11 +3124,12 @@ impl Render for Files {
                 };
                 header =
                     header.child(self.border_handle(id, border, snapshot.clone(), &start_x, cx));
-                header = header.child(directory_cell(
+                let cell = directory_cell(
                     col,
-                    col.column.label().to_string(),
+                    self.header_label(col.column),
                     cx.theme().muted_foreground,
-                ));
+                );
+                header = header.child(self.sort_header(col.column, cell, cx));
             }
             if !resolved.visible.is_empty() {
                 header = header.child(self.border_handle(
@@ -3528,6 +3558,8 @@ mod tests {
             missing: false,
             kind: String::new(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             item_count: None,
             placeholder: false,

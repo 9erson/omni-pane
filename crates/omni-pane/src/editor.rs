@@ -3,11 +3,11 @@ mod watch;
 use super::{TabView, Workspace, home};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use crate::tab_view::ErrorTab;
-use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window};
+use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window, point, px};
 use gpui_component::input::{InputEvent, InputState, TabSize};
 use omni_core::buffers::Buffer;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
-use omni_core::{Id, Resource, Tab};
+use omni_core::{EditorView, Id, Resource, Tab};
 use std::path::{Path, PathBuf};
 
 /// Single path-derived language accessor in `omni-pane`, wrapping
@@ -165,7 +165,8 @@ impl Workspace {
             // apply_language below.
             let mut input = InputState::new(w, cx)
                 .code_editor(language.clone())
-                .searchable(true)
+                // #502: the app find bar replaces the component's panel.
+                .searchable(false)
                 .line_number(settings.line_numbers)
                 .soft_wrap(settings.wrap);
             if python {
@@ -183,8 +184,27 @@ impl Workspace {
         // The one apply function makes the fresh view consistent with the
         // language, exactly as Save As will later.
         apply_language(&input, &language, cx);
+        if let Some(view) = self.state.doc(doc).and_then(|d| d.view) {
+            input.update(cx, |input, cx| {
+                restore_view(input, view.clamped(&input.value()), cx);
+            });
+        }
         // Cursor and selection changes do not emit InputEvent::Change.
-        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&input, move |this, input, cx| {
+            // #504: a moved caret or scroll joins the debounced session save.
+            let position = view_of(input.read(cx));
+            let stale = this
+                .state
+                .doc(doc)
+                .is_some_and(|d| d.path.is_some() && d.view.unwrap_or_default() != position);
+            if stale {
+                this.state.set_doc_view(doc, position);
+                this.changed(cx);
+            } else {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe_in(&input, w, move |this, source, event: &InputEvent, w, cx| {
             // Re-derive Python-ness from the document's current path so Save
             // As refreshes gating on live views without rebuilding them.
@@ -425,6 +445,84 @@ impl Workspace {
         }
         cx.notify();
     }
+}
+
+impl Workspace {
+    /// #507: give a typed bracket or quote its pair before the input sees
+    /// the key. The pair is one replacement, so one change and one undo
+    /// entry. Returns true when the keystroke was consumed.
+    pub(super) fn auto_pair(
+        &mut self,
+        tab: Id,
+        key: &gpui::Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key.modifiers.platform || key.modifiers.control || self.has_overlay() {
+            return false;
+        }
+        let Some(typed) = key.key_char.as_deref().and_then(|s| {
+            let mut chars = s.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        }) else {
+            return false;
+        };
+        // Everything else skips the whole-text read below.
+        if !omni_core::auto_pair::is_pair_char(typed) {
+            return false;
+        }
+        let Some((input, _)) = self.editor_tab(tab) else {
+            return false;
+        };
+        // The find fields share the editor wrapper; only the text pairs.
+        if !gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(w) {
+            return false;
+        }
+        let pairs = self.auto_pairs.entry(tab).or_default();
+        input.update(cx, |input, cx| {
+            if input.marked_text_range(w, cx).is_some() {
+                return false;
+            }
+            let Some(selected) = input.selected_text_range(true, w, cx) else {
+                return false;
+            };
+            let text = input.value();
+            let byte = |utf16: usize| {
+                let mut units = 0;
+                text.char_indices()
+                    .find(|(_, c)| {
+                        let found = units >= utf16;
+                        units += c.len_utf16();
+                        found
+                    })
+                    .map_or(text.len(), |(at, _)| at)
+            };
+            let selection = byte(selected.range.start)..byte(selected.range.end);
+            let Some(edit) = pairs.type_char(&text, selection, typed) else {
+                return false;
+            };
+            if !edit.insert.is_empty() {
+                input.replace_text_in_range(Some(selected.range), &edit.insert, w, cx);
+            }
+            input.restore_selection(edit.select, cx);
+            true
+        })
+    }
+}
+
+/// The position an editor view would be restored to.
+pub(super) fn view_of(input: &InputState) -> EditorView {
+    let scroll = input.scroll_offset();
+    EditorView {
+        cursor: input.cursor() as u64,
+        scroll_x: scroll.x.into(),
+        scroll_y: scroll.y.into(),
+    }
+}
+
+pub(super) fn restore_view(input: &mut InputState, view: EditorView, cx: &mut Context<InputState>) {
+    input.restore_cursor(view.cursor as usize, cx);
+    input.restore_scroll_offset(point(px(view.scroll_x), px(view.scroll_y)), cx);
 }
 
 /// Python-aware Enter: the component already inserted `\n` plus the previous

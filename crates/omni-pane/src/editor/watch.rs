@@ -97,6 +97,13 @@ impl Workspace {
                         }
                     };
                     let reload = this.reload_context(doc, &path, buffer, &baseline, &local);
+                    if reload.is_consistent() && disk != baseline && disk == local {
+                        // Another tab on this path (a Duplicate Tab clone)
+                        // saved the same text: only the baseline moved.
+                        this.buffers.mark_saved(doc);
+                        this.changed(cx);
+                        return None;
+                    }
                     match reload.decide(disk != baseline) {
                         ReloadDecision::Ignore => Some(None),
                         ReloadDecision::SilentReload => {
