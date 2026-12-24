@@ -192,6 +192,8 @@ pub(super) enum Command {
     CloseReading,
     ExtractArchive,
     ExtractHere,
+    ExtractSelected,
+    ExtractSelectedHere,
     Export(omni_core::export::Export),
     FormatJson,
     MinifyJson,
@@ -834,6 +836,28 @@ impl Workspace {
     ) {
         self.run_with_targets(action.command, Some(action.targets.clone()), w, cx);
     }
+    /// #414: ⌘A onto the active archive listing's multi-selection, mirroring
+    /// [`Self::audio_edit_verb`]. True when the listing consumed the verb;
+    /// a focused element elsewhere keeps its ordinary select-all dispatch,
+    /// and non-listing tabs fall through to the editor verbs.
+    fn archive_select_all_verb(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.archive_listing_active(cx) else {
+            return false;
+        };
+        // The listing surface itself owns ⌘A — it renders no inputs, so
+        // only a stale focus on one of the view's own text inputs falls
+        // back to the ordinary select-all dispatch.
+        let inputs = view.read(cx).archive_input_focuses(cx);
+        if w.focused(cx)
+            .is_some_and(|focused| inputs.contains(&focused))
+        {
+            return false;
+        }
+        view.update(cx, |listing, _| listing.archive_select_all());
+        cx.notify();
+        true
+    }
+
     /// #371: map a standard Edit verb onto the focused audio viewer's edit
     /// buffer. Some audio command when the active tab is an `AudioView` in
     /// Edit mode and focus does not live elsewhere — an inline tag input or
@@ -1111,6 +1135,9 @@ impl Workspace {
             Command::ExtractArchive | Command::ExtractHere => {
                 self.extract_archive(cmd == Command::ExtractHere, w, cx);
             }
+            Command::ExtractSelected | Command::ExtractSelectedHere => {
+                self.extract_selected_archive(cmd == Command::ExtractSelectedHere, w, cx);
+            }
             Command::CloseReading => {
                 self.readings.remove(&self.state.current());
                 cx.notify();
@@ -1382,7 +1409,9 @@ impl Workspace {
             | Command::Copy
             | Command::Paste
             | Command::SelectAll => {
-                if let Some(audio_cmd) = self.audio_edit_verb(cmd, w, cx) {
+                if cmd == Command::SelectAll && self.archive_select_all_verb(w, cx) {
+                    // #414: an archive listing's multi-selection owns ⌘A.
+                } else if let Some(audio_cmd) = self.audio_edit_verb(cmd, w, cx) {
                     self.run(Command::Viewer(ViewerCommand::Audio(audio_cmd)), w, cx);
                 } else if let Some(pdf_cmd) = self.pdf_edit_verb(cmd, w, cx) {
                     self.run(Command::Viewer(ViewerCommand::Pdf(pdf_cmd)), w, cx);

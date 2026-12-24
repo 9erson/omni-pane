@@ -388,6 +388,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ExtractHere,
         CommandScope::ArchiveListing,
     ),
+    spec(
+        "Extract Selected…",
+        Command::ExtractSelected,
+        CommandScope::ArchiveListing,
+    ),
+    spec(
+        "Extract Selected Here",
+        Command::ExtractSelectedHere,
+        CommandScope::ArchiveListing,
+    ),
     spec("New File…", Command::NewFile, CommandScope::FilesSurface),
     spec(
         "New Folder…",

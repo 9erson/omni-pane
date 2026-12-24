@@ -40,6 +40,11 @@ pub struct LargeFile {
     notice: Option<String>,
     cancel: Arc<AtomicBool>,
     extraction: Option<archive::Progress>,
+    /// Multi-selection over the archive listing's member names (#414),
+    /// Explorer semantics: plain click single-selects, ⌘ toggles, ⇧
+    /// extends, ⌘A selects all. Keys are member names, so the set spans
+    /// listing pages.
+    selection: omni_core::selection_model::SelectionModel,
     pub(crate) workspace_run: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
 }
 
@@ -78,6 +83,7 @@ impl LargeFile {
             notice: None,
             cancel: Arc::default(),
             extraction: None,
+            selection: omni_core::selection_model::SelectionModel::default(),
             workspace_run: Some(on_command),
         };
         result.load(Request::default(), window, cx);
@@ -126,6 +132,7 @@ impl LargeFile {
     pub(super) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.watch.set_path(path);
         self.initial_size = None;
+        self.selection.clear();
         self.load(self.request.clone(), window, cx);
     }
 
@@ -720,33 +727,49 @@ impl Render for LargeFile {
                 for (i, (label, key)) in view.choices.iter().enumerate() {
                     let key = key.clone();
                     let sqlite = matches!(view.mode, Mode::Sqlite(_));
+                    let selected =
+                        !sqlite && !key.is_empty() && self.selection.contains(&PathBuf::from(&key));
                     list = list.child(
                         div()
                             .id(("entry", i))
                             .truncate()
                             .px_2()
                             .py_1()
+                            .when(selected, |row| row.bg(cx.theme().secondary))
                             .child(label.clone())
                             .when(!key.is_empty(), |row| {
                                 row.cursor_pointer()
                                     .hover(|s| s.bg(cx.theme().muted))
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        let mode = if sqlite {
-                                            Mode::Sqlite(Some(key.clone()))
-                                        } else {
-                                            Mode::Archive(Some(key.clone()))
-                                        };
-                                        this.query
-                                            .update(cx, |state, cx| state.set_value("", w, cx));
-                                        this.load(
-                                            Request {
-                                                mode,
-                                                ..Request::default()
-                                            },
-                                            w,
-                                            cx,
-                                        );
-                                    }))
+                                    .on_click(cx.listener(
+                                        move |this, event: &gpui::ClickEvent, w, cx| {
+                                            if sqlite {
+                                                this.query.update(cx, |state, cx| {
+                                                    state.set_value("", w, cx)
+                                                });
+                                                this.load(
+                                                    Request {
+                                                        mode: Mode::Sqlite(Some(key.clone())),
+                                                        ..Request::default()
+                                                    },
+                                                    w,
+                                                    cx,
+                                                );
+                                            } else {
+                                                // #414: Explorer semantics on
+                                                // the archive listing — ⌘
+                                                // toggles, ⇧ extends, plain
+                                                // opens.
+                                                let modifiers = event.modifiers();
+                                                this.archive_row_clicked(
+                                                    &key,
+                                                    modifiers.platform,
+                                                    modifiers.shift,
+                                                    w,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ))
                             })
                             .when(label.is_empty(), |row| row.child("Unnamed")),
                     );

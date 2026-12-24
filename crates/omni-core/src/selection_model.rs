@@ -203,6 +203,16 @@ impl SelectionModel {
             .cloned()
             .collect()
     }
+
+    /// The whole selected set, sorted for determinism. Consumers that act
+    /// on the selection beyond the visible listing — archive extraction
+    /// over paginated listings (#414) — need the raw set, which
+    /// [`Self::ordered_selected`] would filter down to the current rows.
+    pub fn all_selected(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+        paths.sort();
+        paths
+    }
 }
 
 #[cfg(test)]
@@ -382,5 +392,26 @@ mod tests {
         m.select_single(&s[2], &s);
         m.toggle(&s[0], &s);
         assert_eq!(m.ordered_selected(&s), vec![s[0].clone(), s[2].clone()]);
+    }
+
+    #[test]
+    fn all_selected_survives_rows_outside_the_visible_listing() {
+        // #414: archive listings paginate, so a selection built across
+        // pages spans names the current page does not show; the raw set
+        // (sorted for determinism) must survive where ordered_selected
+        // would filter it away.
+        let page1 = paths(["/d/a", "/d/b"]);
+        let page2 = paths(["/d/off-page", "/d/other"]);
+        let mut m = SelectionModel::default();
+        m.select_single(&page1[0], &page1);
+        // The user moved to the next page and ⌘-clicked there.
+        m.toggle(&page2[0], &page2);
+        assert_eq!(m.ordered_selected(&page2), vec![page2[0].clone()]);
+        assert_eq!(
+            m.all_selected(),
+            vec![PathBuf::from("/d/a"), PathBuf::from("/d/off-page")]
+        );
+        m.clear();
+        assert!(m.all_selected().is_empty());
     }
 }

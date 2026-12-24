@@ -592,6 +592,31 @@ pub fn extract_whole(
     )
 }
 
+/// Selected-entries command (#414): write only the listing's selected
+/// member names under the same numbered-sibling policy and progress
+/// plumbing as [`extract_whole`] — collisions publish `name-1` siblings
+/// and existing files are never replaced (the conflict sheet is #415).
+/// Names absent from the archive surface as per-entry failures.
+pub fn extract_selected(
+    archive: &Path,
+    destination: &Path,
+    selection: &[String],
+    cancelled: &AtomicBool,
+    progress: &mut dyn FnMut(usize),
+) -> Result<Extraction> {
+    run(
+        archive,
+        destination,
+        selection,
+        ConflictPolicy::Numbered,
+        None,
+        Budget::default(),
+        cancelled,
+        &mut |_| ConflictChoice::Skip,
+        progress,
+    )
+}
+
 fn run(
     archive: &Path,
     destination: &Path,
@@ -826,6 +851,115 @@ mod tests {
         let run = extract_whole(&archive, &dest, &AtomicBool::new(false), &mut |_| {})?;
         assert_eq!(run.skipped(), 1);
         assert!(!dir.path().join("escaped").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn selected_extraction_preserves_structure_and_accounts_partial_failures() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("bundle.zip");
+        zip_fixture(
+            &archive,
+            &[
+                ("notes.txt", b"hello".to_vec()),
+                ("docs/deep/file.md", b"md".to_vec()),
+            ],
+        );
+        let destination = dir.path().join("out");
+
+        let run = extract_selected(
+            &archive,
+            &destination,
+            &[
+                "notes.txt".into(),
+                "docs/deep/file.md".into(),
+                "gone.txt".into(),
+            ],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )?;
+
+        // Internal directory structure is preserved under the destination.
+        assert_eq!(fs::read(destination.join("notes.txt"))?, b"hello");
+        assert_eq!(fs::read(destination.join("docs/deep/file.md"))?, b"md");
+        // A selected name the archive never had is a per-entry failure, and
+        // the summary accounts for it alongside the writes.
+        assert_eq!(summary(&run), "Extracted 2 files · 1 failed");
+        assert!(run.outcomes.contains(&Outcome::Failed {
+            name: "gone.txt".into(),
+            message: "Not present in archive".into(),
+        }));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_extraction_never_follows_links_or_selected_hostile_paths() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("bundle.zip");
+        let dest = dir.path().join("out");
+        fs::create_dir(&dest)?;
+        // An existing directory symlink inside the destination must not
+        // give a selected member an escape route.
+        std::os::unix::fs::symlink(dir.path(), dest.join("link"))?;
+        zip_fixture(
+            &archive,
+            &[
+                ("link/escaped", vec![1]),
+                ("../evil.txt", b"x".to_vec()),
+                ("safe.txt", b"ok".to_vec()),
+            ],
+        );
+
+        let run = extract_selected(
+            &archive,
+            &dest,
+            &[
+                "link/escaped".into(),
+                "../evil.txt".into(),
+                "safe.txt".into(),
+            ],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )?;
+
+        assert!(!dir.path().join("escaped").exists());
+        assert!(!dir.path().join("evil.txt").exists());
+        assert_eq!(fs::read(dest.join("safe.txt"))?, b"ok");
+        assert_eq!(run.extracted(), 1);
+        assert_eq!(run.skipped(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn selected_extraction_numbers_collisions_and_cancels_like_the_whole_run() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("bundle.zip");
+        zip_fixture(&archive, &two_files());
+        fs::write(dir.path().join("notes.txt"), "keep")?;
+        let flag = AtomicBool::new(false);
+
+        let run = extract_selected(
+            &archive,
+            dir.path(),
+            &two_files()
+                .into_iter()
+                .map(|(n, _)| n.into())
+                .collect::<Vec<_>>(),
+            &flag,
+            &mut |done| {
+                if done == 1 {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            },
+        )?;
+
+        // Numbered-sibling policy on collision, shared cancellation flag,
+        // and what was already written stays.
+        assert!(run.cancelled);
+        assert_eq!(fs::read(dir.path().join("notes.txt"))?, b"keep");
+        assert_eq!(fs::read(dir.path().join("notes-1.txt"))?, b"hello");
+        assert!(!dir.path().join("fresh.txt").exists());
         Ok(())
     }
 
