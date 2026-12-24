@@ -1785,11 +1785,19 @@ impl Workspace {
                 if let Some(view) = self.views.get(&current) {
                     view.dispatch_viewer_command(viewer_command, w, cx);
                 }
+                if viewer_command
+                    == ViewerCommand::Image(
+                        crate::viewer_commands::ImageViewCommand::CycleSlideshowInterval,
+                    )
+                    && let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&current)
+                {
+                    let seconds = view.read(cx).slideshow_seconds();
+                    self.report_toast(format!("Slideshow interval: {seconds} s"), cx);
+                }
             }
         }
     }
-    /// Step the active image tab through its folder and record the shown
-    /// path at once, so restore and Reopen Closed Tab follow it.
+    /// Step the active image tab through its folder.
     fn step_image(
         &mut self,
         step: omni_core::image_view::FolderStep,
@@ -1801,15 +1809,13 @@ impl Workspace {
             return;
         };
         let view = view.clone();
-        match view.update(cx, |view, cx| view.step_folder(step, w, cx)) {
-            Ok(true) => {
-                let resource = view.read(cx).resource();
-                self.state.set_tab_resource(id, resource);
-                self.changed(cx);
-                cx.notify();
-            }
-            Ok(false) => {}
-            Err(reason) => self.report_toast(reason, cx),
+        let stepped = view.update(cx, |view, cx| {
+            // Taking over by hand ends a slideshow.
+            view.stop_slideshow(cx);
+            view.step_folder(step, w, cx)
+        });
+        if let Err(reason) = stepped {
+            self.report_toast(reason, cx);
         }
     }
 

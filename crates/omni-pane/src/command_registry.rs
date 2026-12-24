@@ -473,6 +473,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Start Slideshow",
+        img(ImageViewCommand::StartSlideshow),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Stop Slideshow",
+        img(ImageViewCommand::StopSlideshow),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Cycle Slideshow Interval",
+        img(ImageViewCommand::CycleSlideshowInterval),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Copy Image",
         img(ImageViewCommand::CopyImage),
         CommandScope::Viewer(ViewerKind::Image),

@@ -50,6 +50,15 @@ pub fn drag_rect(a: (f64, f64), b: (f64, f64), shown: (u32, u32)) -> Option<Crop
     })
 }
 
+/// Seconds between slides, in the order the interval command cycles them.
+pub const SLIDESHOW_INTERVALS: [u64; 4] = [3, 5, 10, 1];
+
+/// The interval preset after `seconds`.
+pub fn next_slideshow_interval(seconds: u64) -> u64 {
+    let at = SLIDESHOW_INTERVALS.iter().position(|&s| s == seconds);
+    SLIDESHOW_INTERVALS[at.map_or(0, |at| (at + 1) % SLIDESHOW_INTERVALS.len())]
+}
+
 /// Runtime-only transport of an animated image. It is never persisted: a
 /// reopened animation plays from the start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,6 +342,15 @@ mod tests {
                 view: Default::default(),
             }
         );
+    }
+
+    #[test]
+    fn slideshow_intervals_cycle_through_the_presets() {
+        let mut seconds = SLIDESHOW_INTERVALS[0];
+        for expected in [5, 10, 1, 3] {
+            seconds = next_slideshow_interval(seconds);
+            assert_eq!(seconds, expected);
+        }
     }
 
     #[test]

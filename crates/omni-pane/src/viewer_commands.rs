@@ -32,6 +32,10 @@ pub(crate) enum ImageViewCommand {
     FlipViewVertical,
     /// Save a copy to a destination and format chosen in the save panel.
     Export,
+    /// Advance through the folder on a timer until navigation or Esc.
+    StartSlideshow,
+    StopSlideshow,
+    CycleSlideshowInterval,
     /// Enter in-canvas crop mode on a croppable source.
     Crop,
     /// Write the drawn rectangle (upright image pixels) to a sibling.
@@ -124,6 +128,9 @@ impl ImageViewCommand {
             | Self::FlipViewHorizontal
             | Self::FlipViewVertical
             | Self::Export
+            | Self::StartSlideshow
+            | Self::StopSlideshow
+            | Self::CycleSlideshowInterval
             | Self::Crop
             | Self::ApplyCrop { .. }
             | Self::OpenResize
@@ -501,6 +508,9 @@ mod tests {
             ImageViewCommand::FlipViewHorizontal,
             ImageViewCommand::FlipViewVertical,
             ImageViewCommand::Export,
+            ImageViewCommand::StartSlideshow,
+            ImageViewCommand::StopSlideshow,
+            ImageViewCommand::CycleSlideshowInterval,
             ImageViewCommand::Crop,
             ImageViewCommand::OpenResize,
             ImageViewCommand::ToggleSvgSource,

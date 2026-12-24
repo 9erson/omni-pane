@@ -1,9 +1,21 @@
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::{
-    Workspace, audio::AudioView, browser::Browser, commands::Command, docx::DocxView,
-    epub::EpubView, files::Files, json_tree::JsonTreeView, large_file::LargeFile,
-    markdown::MarkdownView, pdf::PdfView, terminal::Terminal, video::VideoView, viewer::ImageView,
-    viewer_commands::ViewerCommand, xlsx::SheetView,
+    Workspace,
+    audio::AudioView,
+    browser::Browser,
+    commands::Command,
+    docx::DocxView,
+    epub::EpubView,
+    files::Files,
+    json_tree::JsonTreeView,
+    large_file::LargeFile,
+    markdown::MarkdownView,
+    pdf::PdfView,
+    terminal::Terminal,
+    video::VideoView,
+    viewer::{ImageView, Stepped},
+    viewer_commands::ViewerCommand,
+    xlsx::SheetView,
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, IntoElement, Window, div, prelude::*,
@@ -374,6 +386,14 @@ impl TabView {
         let view = cx
             .new(|cx| ImageView::new(path, zoom, on_command, w, cx).with_orientation(orientation));
         observe_changed(&view, cx);
+        // A step changes which file the tab is: record it at once, so title,
+        // restore and Reopen Closed Tab never lag behind the canvas.
+        cx.subscribe(&view, move |this, view, _: &Stepped, cx| {
+            let resource = view.read(cx).resource();
+            this.state.set_tab_resource(tab, resource);
+            this.changed(cx);
+        })
+        .detach();
         Self::Image(view)
     }
 

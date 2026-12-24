@@ -540,3 +540,62 @@ fn crop_past_the_pixel_cap_is_refused(cx: &mut TestAppContext) {
     assert!(h.toasts(cx).iter().any(|t| t.contains("50-megapixel")));
     assert!(!h.dir.join("big-cropped.png").exists());
 }
+
+fn seconds(cx: &mut TestAppContext, seconds: u64) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(seconds));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn slideshow_advances_until_manual_navigation_or_escape(cx: &mut TestAppContext) {
+    let h = harness(cx, "show", "a.png", folder);
+    let shown = |cx: &mut TestAppContext| {
+        let view = h.view(cx);
+        cx.update(|cx| match view.read(cx).resource() {
+            Resource::Media { path, .. } => path,
+            other => panic!("unexpected resource {other:?}"),
+        })
+    };
+    let has = |cx: &mut TestAppContext, label: &str| h.palette(cx).iter().any(|l| l == label);
+    assert!(has(cx, "Start Slideshow"));
+    assert!(!has(cx, "Stop Slideshow"));
+
+    h.run(cx, ImageViewCommand::StartSlideshow);
+    assert!(has(cx, "Stop Slideshow"));
+    seconds(cx, 3);
+    assert_eq!(shown(cx), h.dir.join("d.png"));
+    seconds(cx, 1);
+    // The record follows, and carries nothing about the slideshow.
+    assert_eq!(h.record(cx).0, h.dir.join("d.png"));
+    let view = h.view(cx);
+    let record = cx.update(|cx| serde_json::to_string(&view.read(cx).resource()).unwrap());
+    assert!(
+        !record.contains("slideshow") && !record.contains("seconds"),
+        "{record}"
+    );
+
+    h.run(cx, ImageViewCommand::PreviousImage);
+    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+    seconds(cx, 10);
+    assert_eq!(shown(cx), h.dir.join("a.png"));
+
+    h.run(cx, ImageViewCommand::CycleSlideshowInterval);
+    assert!(h.toasts(cx).iter().any(|t| t.contains("5 s")));
+    h.run(cx, ImageViewCommand::StartSlideshow);
+    seconds(cx, 3);
+    assert_eq!(shown(cx), h.dir.join("a.png"), "the interval is now 5 s");
+    h.keys(cx, "escape");
+    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+    seconds(cx, 10);
+    assert_eq!(shown(cx), h.dir.join("a.png"));
+}
+
+#[gpui::test]
+fn slideshow_needs_a_second_image(cx: &mut TestAppContext) {
+    let h = harness(cx, "show-one", "a.png", |dir| png(&dir.join("a.png"), 4, 4));
+    assert!(!h.palette(cx).iter().any(|l| l.contains("Slideshow")));
+    h.run(cx, ImageViewCommand::StartSlideshow);
+    let view = h.view(cx);
+    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+}

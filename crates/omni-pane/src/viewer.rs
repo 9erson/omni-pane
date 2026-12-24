@@ -54,6 +54,7 @@ use std::{
 mod crop;
 mod orientation;
 mod resize;
+mod slideshow;
 
 const CHECKER_PX: f32 = 10.0;
 
@@ -889,6 +890,11 @@ pub(crate) struct PixelJob {
     pub(crate) decode: Box<dyn FnOnce() -> Result<RgbaImage, String> + Send>,
 }
 
+/// The tab now shows another file of its folder, by hand or by slideshow.
+pub(crate) struct Stepped;
+
+impl gpui::EventEmitter<Stepped> for ImageView {}
+
 pub struct ImageView {
     path: PathBuf,
     zoom: ZoomState,
@@ -914,6 +920,7 @@ pub struct ImageView {
     raster_alpha: bool,
     resize_dialog: Option<resize::ResizeDialog>,
     crop: Option<crop::Crop>,
+    slideshow: slideshow::Slideshow,
     /// Embedded sub-representations (#434): non-empty only for multi-image
     /// icon containers and photos carrying auxiliary ImageIO data.
     representations: Vec<ImageRepresentation>,
@@ -978,6 +985,7 @@ impl ImageView {
             raster_alpha: false,
             resize_dialog: None,
             crop: None,
+            slideshow: Default::default(),
             representations: Vec::new(),
             selected_rep: 0,
             svg_info: None,
@@ -1043,6 +1051,11 @@ impl ImageView {
             ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
             ImageViewCommand::OpenResize => self.can_resize(),
             ImageViewCommand::Crop => self.can_crop(),
+            ImageViewCommand::StartSlideshow => {
+                !self.slideshow_running() && self.has_folder_neighbor(cx)
+            }
+            ImageViewCommand::StopSlideshow => self.slideshow_running(),
+            ImageViewCommand::CycleSlideshowInterval => self.has_folder_neighbor(cx),
             _ => true,
         }
     }
@@ -1244,6 +1257,7 @@ impl ImageView {
         self.orientation = ViewOrientation::default();
         self.drag_last = None;
         self.set_path(next, window, cx);
+        cx.emit(Stepped);
         Ok(true)
     }
 
@@ -1510,8 +1524,19 @@ impl ImageView {
             ImageViewCommand::FlipViewVertical => {
                 self.set_orientation(self.orientation.flipped_vertical())
             }
-            ImageViewCommand::OpenResize => self.open_resize_dialog(window, cx),
-            ImageViewCommand::Crop => self.start_crop(window, cx),
+            ImageViewCommand::OpenResize => {
+                self.stop_slideshow(cx);
+                self.open_resize_dialog(window, cx)
+            }
+            ImageViewCommand::Crop => {
+                self.stop_slideshow(cx);
+                self.start_crop(window, cx)
+            }
+            ImageViewCommand::StartSlideshow => self.start_slideshow(window, cx),
+            ImageViewCommand::StopSlideshow => {
+                self.stop_slideshow(cx);
+            }
+            ImageViewCommand::CycleSlideshowInterval => self.cycle_slideshow_interval(window, cx),
             ImageViewCommand::PauseAnimation => self.transport.playing = false,
             ImageViewCommand::PlayAnimation => self.transport.playing = true,
             ImageViewCommand::NextFrame => self.step_frame(1),
@@ -2132,9 +2157,17 @@ impl ImageView {
         cx.notify();
     }
 
-    /// Esc and Return drive crop mode; otherwise keys pass through.
+    /// Esc leaves a slideshow; Esc and Return drive crop mode; otherwise
+    /// keys pass through.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.crop.is_none() || event.keystroke.modifiers.modified() {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        if event.keystroke.key == "escape" && self.stop_slideshow(cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.crop.is_none() {
             return;
         }
         match event.keystroke.key.as_str() {
@@ -2301,6 +2334,9 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         let image = self.read(cx);
         if let Some(notice) = image.footer_notice() {
             info.prepend(notice);
+        }
+        if image.slideshow_running() {
+            info.prepend(&format!("Slideshow {} s", image.slideshow_seconds()));
         }
         if let Some(frames) = image.frames.as_ref()
             && image.is_animated()
