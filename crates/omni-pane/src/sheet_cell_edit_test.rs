@@ -493,3 +493,50 @@ async fn consecutive_saves_of_one_sheet_all_publish(cx: &mut TestAppContext) {
     assert_eq!(edit_and_save(cx, &window, &workspace, "b").await, Ok(()));
     assert_eq!(std::fs::read(&path).unwrap(), b"Name,a\nWidget,b\n");
 }
+
+/// A same-size edit between the stamp's head and tail windows with the
+/// mtime preserved is invisible to the stamp; only comparing the bytes
+/// keeps the save from overwriting it.
+#[gpui::test]
+async fn interior_external_edit_with_preserved_mtime_is_never_overwritten(cx: &mut TestAppContext) {
+    let mut contents = b"Name,Qty\n".to_vec();
+    for _ in 0..4000 {
+        contents.extend_from_slice(b"Widget,4\n");
+    }
+    let (window, path, workspace) = workspace_window(cx, "interior.csv", &contents);
+    run(
+        cx,
+        &window,
+        &workspace,
+        Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit)),
+    );
+    focus_and_select(cx, &window, &workspace, 0, 1);
+
+    let mut external = contents.clone();
+    let middle = external.len() / 2;
+    external[middle..middle + 9].copy_from_slice(b"EXTERNAL!");
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let before = crate::file_watch::Stamp::read(&path);
+    std::fs::write(&path, &external).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(
+        !crate::file_watch::Stamp::read(&path).changed_from(&before),
+        "the stamp alone cannot see this edit"
+    );
+
+    assert_eq!(
+        edit_and_save(cx, &window, &workspace, "a").await,
+        Err("Save failed: File changed on disk · export a copy instead".into())
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), external);
+    let sheet = sheet_view(cx, &workspace);
+    assert!(
+        cx.update(|cx| sheet.read(cx).is_dirty()),
+        "the draft is kept"
+    );
+}
