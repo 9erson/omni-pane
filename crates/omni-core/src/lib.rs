@@ -38,6 +38,7 @@ pub mod odt;
 pub mod pager;
 pub mod pane_menu;
 pub mod path_bar;
+pub mod pdf_edit;
 pub mod pdf_export;
 pub mod pdf_links;
 pub mod pdf_reading;

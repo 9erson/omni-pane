@@ -151,6 +151,39 @@ pub(crate) enum PdfCommand {
     /// (issue #350). Silent no-op with no selection; mirrors the spreadsheet's
     /// copy path.
     CopySelection,
+    /// Undo the most recent page edit (#438): restores exact page order,
+    /// count and rotation from the worker's document snapshot. Bound to the
+    /// global ⌘Z routing, which maps here only while page history exists.
+    Undo,
+    /// Redo the most recently undone page edit (#438).
+    Redo,
+    /// Delete the Thumbnail-rail selection (or the current page when nothing
+    /// is selected). Refused on permission-restricted documents.
+    DeletePages,
+    /// Rotate the selection (or the current page) 90° counter-clockwise.
+    RotatePagesLeft,
+    /// Rotate the selection (or the current page) 90° clockwise.
+    RotatePagesRight,
+    /// Insert a blank page after the selection's primary page (or after the
+    /// current page).
+    InsertBlankPage,
+    /// Pick another PDF file and insert its pages after the selection's
+    /// primary page (or after the current page).
+    InsertPagesFromFile,
+    /// Select every page in the Thumbnail rail. No-op while the rail is
+    /// closed.
+    SelectAllPages,
+    /// Atomic in-place save of the edited document (⌘S): the worker
+    /// serializes the edited document and replaces the file only after
+    /// re-verifying the on-disk stamp captured at open.
+    SaveDocument,
+    /// Discard every unsaved edit by reloading the document from disk.
+    /// Confirmed with a prompt when the session is dirty.
+    RevertToSaved,
+    /// Serialize the current (edited) document into a never-overwrite
+    /// sibling copy; the original file and the session's dirty state stay
+    /// untouched.
+    SaveCopy,
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.

@@ -773,6 +773,36 @@ impl Workspace {
         }
     }
 
+    /// #438: map the global ⌘Z/⌘⇧Z onto the active PDF viewer's page-edit
+    /// session, mirroring [`Self::audio_edit_verb`]. Only while page
+    /// history exists in the mapped direction and the PDF surface owns
+    /// focus — a focused HUD or find input keeps its ordinary text-editing
+    /// dispatch, and a PDF without history falls through unchanged.
+    fn pdf_edit_verb(
+        &self,
+        cmd: Command,
+        w: &Window,
+        cx: &App,
+    ) -> Option<crate::viewer_commands::PdfCommand> {
+        use crate::viewer_commands::PdfCommand;
+        let view = match self.views.get(&self.state.current()) {
+            Some(crate::tab_view::TabView::Pdf(pdf)) => pdf,
+            _ => return None,
+        };
+        let pdf = view.read(cx);
+        let mapped = match cmd {
+            Command::Undo if pdf.can_undo() => Some(PdfCommand::Undo),
+            Command::Redo if pdf.can_redo() => Some(PdfCommand::Redo),
+            _ => None,
+        }?;
+        if let Some(focused) = w.focused(cx)
+            && focused != gpui::Focusable::focus_handle(pdf, cx)
+        {
+            return None;
+        }
+        Some(mapped)
+    }
+
     pub(super) fn run(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
         self.run_with_targets(cmd, None, w, cx)
     }
@@ -1178,6 +1208,8 @@ impl Workspace {
             | Command::SelectAll => {
                 if let Some(audio_cmd) = self.audio_edit_verb(cmd, w, cx) {
                     self.run(Command::Viewer(ViewerCommand::Audio(audio_cmd)), w, cx);
+                } else if let Some(pdf_cmd) = self.pdf_edit_verb(cmd, w, cx) {
+                    self.run(Command::Viewer(ViewerCommand::Pdf(pdf_cmd)), w, cx);
                 } else {
                     match cmd {
                         Command::Undo => {

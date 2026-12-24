@@ -596,6 +596,64 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         pdf(PdfCommand::CopySelection),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
+    // #438: the page-edit session. Same rows for palette, shortcuts sheet
+    // and the generated context menu; destructive rows refuse cleanly on
+    // permission-restricted documents.
+    spec(
+        "Undo PDF Page Edit",
+        pdf(PdfCommand::Undo),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Redo PDF Page Edit",
+        pdf(PdfCommand::Redo),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Delete Pages",
+        pdf(PdfCommand::DeletePages),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Rotate Pages Left",
+        pdf(PdfCommand::RotatePagesLeft),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Rotate Pages Right",
+        pdf(PdfCommand::RotatePagesRight),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Insert Blank Page",
+        pdf(PdfCommand::InsertBlankPage),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Insert Pages from File…",
+        pdf(PdfCommand::InsertPagesFromFile),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Select All Pages",
+        pdf(PdfCommand::SelectAllPages),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Save PDF",
+        pdf(PdfCommand::SaveDocument),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Revert to Saved",
+        pdf(PdfCommand::RevertToSaved),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Save PDF Copy",
+        pdf(PdfCommand::SaveCopy),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
     spec(
         "Copy Selection",
         sheet(SheetCommand::CopySelection),
@@ -1282,6 +1340,31 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ),
     ("cmd-shift-g", pdf(PdfCommand::FindPrevious), KEY_CTX_PDF),
     ("escape", pdf(PdfCommand::CloseFind), KEY_CTX_PDF),
+    // #438 page-edit session: Delete/Backspace delete the rail selection
+    // (or the current page), ⌘A selects all thumbnails, ⌘⇧R/⌘⇧L rotate.
+    // Undo/Redo stay global (⌘Z/⌘⇧Z) and map through the same pdf_edit_verb
+    // routing the audio viewer uses.
+    (
+        "backspace",
+        pdf(PdfCommand::DeletePages),
+        KEY_CTX_PDF_NON_INPUT,
+    ),
+    (
+        "delete",
+        pdf(PdfCommand::DeletePages),
+        KEY_CTX_PDF_NON_INPUT,
+    ),
+    (
+        "cmd-a",
+        pdf(PdfCommand::SelectAllPages),
+        KEY_CTX_PDF_NON_INPUT,
+    ),
+    (
+        "cmd-shift-r",
+        pdf(PdfCommand::RotatePagesRight),
+        KEY_CTX_PDF,
+    ),
+    ("cmd-shift-l", pdf(PdfCommand::RotatePagesLeft), KEY_CTX_PDF),
     ("enter", pdf(PdfCommand::FindNext), KEY_CTX_PDF_SEARCH_INPUT),
     (
         "shift-enter",

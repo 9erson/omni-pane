@@ -1,0 +1,940 @@
+//! Pure, GPUI-free PDF page-edit session (#438): the in-memory logical page
+//! list shared by the Thumbnail rail, the undo/redo stack and the save
+//! paths, plus the index-keyed multi-selection state machine that mirrors
+//! the Explorer's selection semantics.
+//!
+//! The session is the UI-side source of truth for page order, count and
+//! rotation *offsets* (deltas from each page's intrinsic `/Rotate`). The
+//! pdfium worker holds the actual document plus whole-document byte
+//! snapshots for undo; the two evolve in lockstep because every session op
+//! has a matching worker op and every worker failure rolls the session back
+//! through [`PdfEditSession::rollback`]. Page content never changes here —
+//! later tickets (#439 crop) extend the entry, not the shape of the stack.
+
+use std::path::PathBuf;
+
+/// Undo/redo entries are full page-list snapshots; evict the oldest past
+/// this bound, mirroring [`crate::audio_edit::MAX_HISTORY`].
+pub const MAX_HISTORY: usize = 64;
+
+/// The honest explanation carried by every destructive page command on a
+/// permission-restricted document (#438 acceptance 5).
+pub const PROTECTED_EDIT_BLOCKER: &str =
+    "Locked PDF · page edits are disabled for permission-restricted documents";
+
+/// Why a page edit is currently impossible. `None` means editable.
+pub fn page_edit_blocker(protected: bool, has_document: bool) -> Option<&'static str> {
+    if !has_document {
+        Some("Open a readable PDF before editing pages")
+    } else if protected {
+        Some(PROTECTED_EDIT_BLOCKER)
+    } else {
+        None
+    }
+}
+
+/// A page's rotation as quarter-turns clockwise, offset from the page's own
+/// intrinsic `/Rotate` value. `0..=3`; the actual rendered orientation is
+/// intrinsic + offset, which pdfium applies when rastering and measuring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rotation(u8);
+
+impl Rotation {
+    /// A rotation offset from raw quarter-turns; out-of-range values wrap.
+    pub fn from_quarters(quarters: i32) -> Self {
+        Self(quarters.rem_euclid(4) as u8)
+    }
+
+    /// The offset in quarter-turns clockwise (`0..=3`).
+    pub fn quarters(self) -> u8 {
+        self.0
+    }
+
+    /// Apply a clockwise delta in quarter-turns (negative = counter-
+    /// clockwise).
+    pub fn apply_delta(self, delta: i32) -> Self {
+        Self::from_quarters(self.0 as i32 + delta)
+    }
+}
+
+/// Where a logical page's content came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PdfPageSource {
+    /// An original page of the document as first opened, indexed by its
+    /// position at open time. Identity survives reorder, rotate and save.
+    Original(u32),
+    /// A blank page minted by this session.
+    Blank,
+    /// Pages copied from another PDF file by this session; one identity per
+    /// insert batch.
+    Imported { path: PathBuf },
+}
+
+/// One logical page in the session's page list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfPageEntry {
+    pub source: PdfPageSource,
+    pub rotation: Rotation,
+}
+
+/// What an applied operation did, so the rail can follow the pages it
+/// moved and skip work for no-ops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfEditOutcome {
+    /// False when the operation was a no-op: no undo entry, no dirty flag.
+    pub changed: bool,
+    /// Post-operation positions of the affected pages, in the same order as
+    /// the operation's input indices. `None` for insertions.
+    pub affected_at: Option<Vec<usize>>,
+}
+
+/// One page-list operation. All indices refer to the page list *before* the
+/// operation; indices are normalized (sorted, deduplicated) on apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PdfEditOp {
+    /// Remove the given pages. Deleting every page is refused: a PDF must
+    /// keep at least one page.
+    DeletePages { indices: Vec<usize> },
+    /// Move the given pages so the block starts at `to` ("insert before
+    /// original page `to`", `0..=len`). A reorder that reproduces the
+    /// current order is a no-op.
+    MovePages { indices: Vec<usize>, to: usize },
+    /// Rotate the given pages by `quarter_turns` clockwise quarter-turns
+    /// (negative = counter-clockwise). A zero-mod-4 delta is a no-op.
+    RotatePages {
+        indices: Vec<usize>,
+        quarter_turns: i32,
+    },
+    /// Insert a blank page at `at` (`0..=len`).
+    InsertBlankPage { at: usize },
+    /// Insert `count` pages copied from another PDF file at `at`.
+    InsertPagesFromFile {
+        at: usize,
+        count: usize,
+        path: PathBuf,
+    },
+}
+
+/// The in-memory edit session: the logical page list, the saved baseline and
+/// the undo/redo stacks. GPUI-free; the viewer drives it and the worker's
+/// byte snapshots carry the heavy state.
+#[derive(Clone, Debug, Default)]
+pub struct PdfEditSession {
+    pages: Vec<PdfPageEntry>,
+    baseline: Vec<PdfPageEntry>,
+    undo_stack: Vec<Vec<PdfPageEntry>>,
+    redo_stack: Vec<Vec<PdfPageEntry>>,
+}
+
+impl PdfEditSession {
+    /// A fresh session over `entries` (as loaded or as restored from disk).
+    pub fn new(entries: Vec<PdfPageEntry>) -> Self {
+        Self {
+            baseline: entries.clone(),
+            pages: entries,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    /// A fresh session of `count` unrotated original pages.
+    pub fn original(count: usize) -> Self {
+        Self::new(
+            (0..count)
+                .map(|i| PdfPageEntry {
+                    source: PdfPageSource::Original(i as u32),
+                    rotation: Rotation::default(),
+                })
+                .collect(),
+        )
+    }
+
+    /// The logical page list, in document order.
+    pub fn pages(&self) -> &[PdfPageEntry] {
+        &self.pages
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Whether the page list differs from the saved baseline.
+    pub fn is_dirty(&self) -> bool {
+        self.pages != self.baseline
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Validate and apply `op`, recording an undo entry. Returns the
+    /// outcome; a no-op leaves history and the dirty flag untouched.
+    pub fn apply(&mut self, op: &PdfEditOp) -> Result<PdfEditOutcome, String> {
+        let snapshot = self.pages.clone();
+        let outcome = match op {
+            PdfEditOp::DeletePages { indices } => {
+                let indices = normalized(indices, self.pages.len())?;
+                if indices.len() == self.pages.len() {
+                    return Err("A PDF must keep at least one page".to_owned());
+                }
+                let removed: std::collections::HashSet<usize> = indices.iter().copied().collect();
+                self.pages = self
+                    .pages
+                    .drain(..)
+                    .enumerate()
+                    .filter(|(i, _)| !removed.contains(i))
+                    .map(|(_, entry)| entry)
+                    .collect();
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::MovePages { indices, to } => {
+                let indices = normalized(indices, self.pages.len())?;
+                if *to > self.pages.len() {
+                    return Err(format!("Insertion position {} is out of range", to));
+                }
+                let selected: std::collections::HashSet<usize> = indices.iter().copied().collect();
+                // The block lands before original page `to`; in the reduced
+                // sequence (selected pages removed) that is `to` minus the
+                // selected pages ahead of it.
+                let ahead = indices.iter().filter(|&&i| i < *to).count();
+                let insert_at = to - ahead;
+                let mut moved = Vec::with_capacity(indices.len());
+                let mut rest = Vec::with_capacity(self.pages.len() - indices.len());
+                for (i, entry) in self.pages.drain(..).enumerate() {
+                    if selected.contains(&i) {
+                        moved.push(entry);
+                    } else {
+                        rest.push(entry);
+                    }
+                }
+                rest.splice(insert_at..insert_at, moved.iter().cloned());
+                self.pages = rest;
+                let affected_at = (insert_at..insert_at + moved.len()).collect::<Vec<_>>();
+                let changed = self.pages != snapshot;
+                PdfEditOutcome {
+                    changed,
+                    affected_at: changed.then_some(affected_at),
+                }
+            }
+            PdfEditOp::RotatePages {
+                indices,
+                quarter_turns,
+            } => {
+                let indices = normalized(indices, self.pages.len())?;
+                if quarter_turns.rem_euclid(4) == 0 {
+                    return Ok(PdfEditOutcome {
+                        changed: false,
+                        affected_at: None,
+                    });
+                }
+                for &i in &indices {
+                    let entry = &mut self.pages[i];
+                    entry.rotation = entry.rotation.apply_delta(*quarter_turns);
+                }
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: Some(indices),
+                }
+            }
+            PdfEditOp::InsertBlankPage { at } => {
+                if *at > self.pages.len() {
+                    return Err(format!("Insertion position {} is out of range", at));
+                }
+                self.pages.insert(
+                    *at,
+                    PdfPageEntry {
+                        source: PdfPageSource::Blank,
+                        rotation: Rotation::default(),
+                    },
+                );
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::InsertPagesFromFile { at, count, .. } => {
+                if *at > self.pages.len() {
+                    return Err(format!("Insertion position {} is out of range", at));
+                }
+                if *count == 0 {
+                    return Err("The chosen PDF has no pages".to_owned());
+                }
+                let entries = (0..*count)
+                    .map(|_| PdfPageEntry {
+                        source: PdfPageSource::Imported {
+                            path: match op {
+                                PdfEditOp::InsertPagesFromFile { path, .. } => path.clone(),
+                                _ => unreachable!("matched arm"),
+                            },
+                        },
+                        rotation: Rotation::default(),
+                    })
+                    .collect::<Vec<_>>();
+                self.pages.splice(*at..*at, entries);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+        };
+        if !outcome.changed {
+            return Ok(outcome);
+        }
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > MAX_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        Ok(outcome)
+    }
+
+    /// Undo the most recent operation, restoring the exact page order,
+    /// count and rotation it replaced. Returns false with nothing applied
+    /// when the stack is empty.
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.pages, previous);
+        self.redo_stack.push(current);
+        true
+    }
+
+    /// Redo the most recently undone operation. Returns false with nothing
+    /// applied when the redo stack is empty.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.pages, next);
+        self.undo_stack.push(current);
+        true
+    }
+
+    /// Failure recovery for an optimistic mutation whose worker operation
+    /// never completed: restore the whole session — page list, baseline and
+    /// both stacks — to `snapshot`, which the caller cloned before applying.
+    /// Cloning is a few dozen bytes per page; correctness matters more than
+    /// the copy.
+    pub fn restore_snapshot(&mut self, snapshot: &PdfEditSession) {
+        *self = snapshot.clone();
+    }
+
+    /// Re-baseline after a successful save: the current page list becomes
+    /// the saved state. Undo history survives, so undoing past a save
+    /// re-dirties the document.
+    pub fn commit_saved(&mut self) {
+        self.baseline = self.pages.clone();
+    }
+
+    /// Replace the whole session (reload, revert to saved): the given page
+    /// list becomes both current and baseline and all history clears.
+    pub fn reset(&mut self, entries: Vec<PdfPageEntry>) {
+        *self = Self::new(entries);
+    }
+}
+
+/// Sort, deduplicate and bounds-check operation indices.
+fn normalized(indices: &[usize], len: usize) -> Result<Vec<usize>, String> {
+    if indices.is_empty() {
+        return Err("No pages selected".to_owned());
+    }
+    let mut sorted = indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if let Some(&last) = sorted.last()
+        && last >= len
+    {
+        return Err(format!("Page {} is out of range", last + 1));
+    }
+    Ok(sorted)
+}
+
+/// The Thumbnail rail's multi-selection: Explorer semantics over page
+/// indices — plain click replaces and re-anchors, ⌘-click toggles with a
+/// fixed anchor, ⇧-click extends the anchored range, ⌘A selects all.
+#[derive(Clone, Debug, Default)]
+pub struct PageSelection {
+    selected: std::collections::BTreeSet<usize>,
+    /// Fixed start of shift-extended ranges; set by plain and ⌘ presses,
+    /// never moved by extend transitions.
+    anchor: Option<usize>,
+    /// The row keyboard movement and insert-after positions act on.
+    primary: Option<usize>,
+}
+
+impl PageSelection {
+    /// Replace the selection with the single page `index`, re-anchoring.
+    pub fn select_single(&mut self, index: usize, len: usize) {
+        if index >= len {
+            return;
+        }
+        self.selected = std::collections::BTreeSet::from([index]);
+        self.anchor = Some(index);
+        self.primary = Some(index);
+    }
+
+    /// ⌘-press: flip `index` without navigating. The anchor stays fixed;
+    /// the primary moves to the pressed page when it becomes selected.
+    pub fn toggle(&mut self, index: usize, len: usize) {
+        if index >= len {
+            return;
+        }
+        if !self.selected.remove(&index) {
+            self.selected.insert(index);
+            self.primary = Some(index);
+            if self.anchor.is_none() {
+                self.anchor = Some(index);
+            }
+            return;
+        }
+        if self.primary == Some(index) {
+            self.primary = self.selected.last().copied().or(self.anchor);
+        }
+        if self.selected.is_empty() {
+            self.anchor = None;
+        }
+    }
+
+    /// ⇧-press: select the inclusive range from the fixed anchor through
+    /// `index`, recomputing from the original anchor on shrinking or
+    /// reversing presses. With no anchor yet, falls back to a single select.
+    pub fn extend_to(&mut self, index: usize, len: usize) {
+        let Some(anchor) = self.anchor else {
+            self.select_single(index, len);
+            return;
+        };
+        if anchor >= len || index >= len {
+            return;
+        }
+        let (lo, hi) = if anchor <= index {
+            (anchor, index)
+        } else {
+            (index, anchor)
+        };
+        self.selected = (lo..=hi).collect();
+        self.primary = Some(index);
+    }
+
+    /// ⇧-arrow: move the primary `delta` rows and extend the anchored range
+    /// to it, clamped at both edges.
+    pub fn extend_step(&mut self, delta: isize, len: usize) {
+        let Some(primary) = self.primary else {
+            if len > 0 {
+                self.select_single(0, len);
+            }
+            return;
+        };
+        let next = (primary as isize + delta).clamp(0, len as isize - 1) as usize;
+        self.extend_to(next, len);
+    }
+
+    /// ⌘A: select every page, keeping the primary when it survives.
+    pub fn select_all(&mut self, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.selected = (0..len).collect();
+        self.anchor = Some(0);
+        self.primary = self.primary.filter(|&p| p < len).or(Some(0));
+    }
+
+    /// Clear everything (document reload).
+    pub fn clear(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.primary = None;
+    }
+
+    /// Prune out-of-range pages after a structural edit, repairing the
+    /// primary to the last surviving row and the anchor to the primary.
+    pub fn retain_len(&mut self, len: usize) {
+        self.selected.retain(|&i| i < len);
+        if self.primary.is_some_and(|p| p >= len) {
+            self.primary = self.selected.last().copied();
+        }
+        if self.anchor.is_some_and(|a| a >= len) {
+            self.anchor = self.primary;
+        }
+    }
+
+    /// Remap every selected, anchor and primary index through `map` after
+    /// the pages they point at moved (drag reorder keeps the selection on
+    /// the moved pages). Indices whose mapping vanished drop out of the
+    /// selection.
+    pub fn remap(&mut self, map: &dyn Fn(usize) -> Option<usize>) {
+        let remapped: std::collections::BTreeSet<usize> =
+            self.selected.iter().filter_map(|&i| map(i)).collect();
+        self.selected = remapped;
+        let remap = |p: &mut Option<usize>| {
+            *p = p.and_then(|i| map(i));
+        };
+        remap(&mut self.primary);
+        remap(&mut self.anchor);
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        self.selected.contains(&index)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.selected.len()
+    }
+
+    /// The page keyboard movement and inserts act on.
+    pub fn primary(&self) -> Option<usize> {
+        self.primary
+    }
+
+    /// The selection in ascending page order.
+    pub fn selected(&self) -> Vec<usize> {
+        self.selected.iter().copied().collect()
+    }
+}
+
+/// Which pages a page command acts on: the rail selection when non-empty,
+/// otherwise the page being viewed.
+pub fn targets_or_current(selection: &[usize], current: usize) -> Vec<usize> {
+    if selection.is_empty() {
+        vec![current]
+    } else {
+        selection.to_vec()
+    }
+}
+
+/// The drop boundary for a rail drag: the pointer at `content_y` over rows
+/// of `row_height` inserts before the rounded row, clamped to `0..=len`
+/// (`len` = drop after the last row).
+pub fn drop_index(content_y: f64, row_height: f64, len: usize) -> usize {
+    if row_height <= 0.0 {
+        return 0;
+    }
+    ((content_y / row_height).round() as isize).clamp(0, len as isize) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(count: usize) -> PdfEditSession {
+        PdfEditSession::original(count)
+    }
+
+    fn rotations(s: &PdfEditSession) -> Vec<u8> {
+        s.pages().iter().map(|p| p.rotation.quarters()).collect()
+    }
+
+    fn sources(s: &PdfEditSession) -> Vec<u32> {
+        s.pages()
+            .iter()
+            .map(|p| match p.source {
+                PdfPageSource::Original(i) => i,
+                _ => panic!("expected original page"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn delete_removes_pages_and_redirties_until_saved() {
+        let mut s = session(4);
+        let outcome = s
+            .apply(&PdfEditOp::DeletePages {
+                indices: vec![1, 3],
+            })
+            .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(sources(&s), vec![0, 2]);
+        assert!(s.is_dirty());
+        assert!(s.can_undo());
+        assert!(!s.can_redo());
+
+        s.commit_saved();
+        assert!(!s.is_dirty(), "save re-baselines");
+        // Undo past the save re-dirties.
+        assert!(s.undo());
+        assert_eq!(sources(&s), vec![0, 1, 2, 3]);
+        assert!(s.is_dirty());
+    }
+
+    #[test]
+    fn deleting_every_page_is_refused_and_leaves_the_session_untouched() {
+        let mut s = session(2);
+        assert_eq!(
+            s.apply(&PdfEditOp::DeletePages {
+                indices: vec![0, 1]
+            }),
+            Err("A PDF must keep at least one page".to_owned())
+        );
+        assert_eq!(s.page_count(), 2);
+        assert!(!s.is_dirty());
+        assert!(!s.can_undo());
+    }
+
+    #[test]
+    fn undo_and_redo_restore_exact_order_count_and_rotation() {
+        let mut s = session(5);
+        s.apply(&PdfEditOp::RotatePages {
+            indices: vec![1],
+            quarter_turns: 1,
+        })
+        .unwrap();
+        // Move original page 0 before original page 4.
+        s.apply(&PdfEditOp::MovePages {
+            indices: vec![0],
+            to: 4,
+        })
+        .unwrap();
+        assert_eq!(sources(&s), vec![1, 2, 3, 0, 4]);
+        s.apply(&PdfEditOp::DeletePages { indices: vec![2] })
+            .unwrap();
+        assert_eq!(sources(&s), vec![1, 2, 0, 4]);
+        assert_eq!(rotations(&s), vec![1, 0, 0, 0]);
+
+        assert!(s.undo());
+        assert_eq!(sources(&s), vec![1, 2, 3, 0, 4]);
+        assert_eq!(rotations(&s), vec![1, 0, 0, 0, 0]);
+        assert!(s.can_redo());
+
+        assert!(s.undo());
+        assert_eq!(sources(&s), vec![0, 1, 2, 3, 4]);
+        assert_eq!(rotations(&s), vec![0, 1, 0, 0, 0]);
+        assert!(s.undo());
+        assert_eq!(rotations(&s), vec![0, 0, 0, 0, 0]);
+        assert_eq!(sources(&s), vec![0, 1, 2, 3, 4]);
+        assert!(!s.can_undo());
+        assert!(!s.is_dirty());
+
+        assert!(s.redo());
+        assert_eq!(rotations(&s), vec![0, 1, 0, 0, 0]);
+        assert!(s.redo());
+        assert_eq!(sources(&s), vec![1, 2, 3, 0, 4]);
+        assert!(s.redo());
+        assert_eq!(sources(&s), vec![1, 2, 0, 4]);
+        assert!(!s.can_redo());
+    }
+
+    #[test]
+    fn move_pages_supports_forward_backward_and_noop_detection() {
+        let mut s = session(5);
+        // Move page 0 after page 3.
+        let outcome = s
+            .apply(&PdfEditOp::MovePages {
+                indices: vec![0],
+                to: 4,
+            })
+            .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.affected_at, Some(vec![3]));
+        assert_eq!(sources(&s), vec![1, 2, 3, 0, 4]);
+
+        // Move a block backward: 0 and 4 back to the front.
+        let mut s = session(5);
+        s.apply(&PdfEditOp::MovePages {
+            indices: vec![0, 4],
+            to: 0,
+        })
+        .unwrap();
+        assert_eq!(sources(&s), vec![0, 4, 1, 2, 3]);
+
+        // A reorder that reproduces the current order is a no-op.
+        let mut s = session(4);
+        let outcome = s
+            .apply(&PdfEditOp::MovePages {
+                indices: vec![2],
+                to: 2,
+            })
+            .unwrap();
+        assert!(!outcome.changed);
+        assert_eq!(outcome.affected_at, None);
+        assert!(!s.can_undo(), "no undo entry for a no-op");
+        assert!(!s.is_dirty());
+    }
+
+    #[test]
+    fn move_pages_into_the_moved_block_is_honest_about_the_result() {
+        // Dropping "before page 2" where page 2 is inside the dragged block
+        // lands the block at the nearest legal boundary.
+        let mut s = session(4);
+        s.apply(&PdfEditOp::MovePages {
+            indices: vec![1, 2],
+            to: 2,
+        })
+        .unwrap();
+        assert_eq!(sources(&s), vec![0, 1, 2, 3], "block stays put");
+    }
+
+    #[test]
+    fn rotate_wraps_in_quarter_turns_both_directions() {
+        let mut s = session(3);
+        s.apply(&PdfEditOp::RotatePages {
+            indices: vec![1],
+            quarter_turns: 1,
+        })
+        .unwrap();
+        assert_eq!(rotations(&s), vec![0, 1, 0]);
+        s.apply(&PdfEditOp::RotatePages {
+            indices: vec![1],
+            quarter_turns: 1,
+        })
+        .unwrap();
+        s.apply(&PdfEditOp::RotatePages {
+            indices: vec![1],
+            quarter_turns: -1,
+        })
+        .unwrap();
+        assert_eq!(rotations(&s), vec![0, 1, 0]);
+        // Three more right turns wrap past 4.
+        for _ in 0..3 {
+            s.apply(&PdfEditOp::RotatePages {
+                indices: vec![1],
+                quarter_turns: 1,
+            })
+            .unwrap();
+        }
+        assert_eq!(rotations(&s), vec![0, 0, 0]);
+        assert!(
+            !s.is_dirty(),
+            "wrapping back to the intrinsic rotation is clean"
+        );
+        // A zero-mod-4 delta is a no-op.
+        let outcome = s
+            .apply(&PdfEditOp::RotatePages {
+                indices: vec![0],
+                quarter_turns: 4,
+            })
+            .unwrap();
+        assert!(!outcome.changed);
+    }
+
+    #[test]
+    fn insert_blank_and_insert_from_file_extend_and_undo_exactly() {
+        let mut s = session(2);
+        s.apply(&PdfEditOp::InsertBlankPage { at: 1 }).unwrap();
+        assert_eq!(s.page_count(), 3);
+        assert!(matches!(
+            s.pages()[1].source,
+            PdfPageSource::Blank | PdfPageSource::Original(_)
+        ));
+        let blank_at = 1;
+        assert!(
+            matches!(s.pages()[blank_at].source, PdfPageSource::Blank),
+            "the inserted page is blank"
+        );
+        s.apply(&PdfEditOp::InsertPagesFromFile {
+            at: s.page_count(),
+            count: 2,
+            path: PathBuf::from("/tmp/other.pdf"),
+        })
+        .unwrap();
+        assert_eq!(s.page_count(), 5);
+        assert!(matches!(
+            s.pages()[3].source,
+            PdfPageSource::Imported { .. }
+        ));
+        assert!(matches!(
+            s.pages()[4].source,
+            PdfPageSource::Imported { .. }
+        ));
+
+        assert!(s.undo());
+        assert_eq!(s.page_count(), 3);
+        assert!(s.undo());
+        assert_eq!(s.page_count(), 2);
+        assert!(!s.is_dirty());
+    }
+
+    #[test]
+    fn restoring_a_snapshot_recovers_a_failed_operation_wholesale() {
+        let mut s = session(3);
+        s.apply(&PdfEditOp::RotatePages {
+            indices: vec![0],
+            quarter_turns: 1,
+        })
+        .unwrap();
+        s.undo();
+        let before = s.clone();
+        // Simulate a mutation the worker rejected after the session applied
+        // it optimistically.
+        s.apply(&PdfEditOp::DeletePages { indices: vec![1] })
+            .unwrap();
+        s.restore_snapshot(&before);
+        assert_eq!(sources(&s), vec![0, 1, 2]);
+        assert!(!s.is_dirty(), "the failed op leaves no trace");
+        assert!(s.can_redo(), "the pending undo survives the failure");
+        assert!(!s.can_undo());
+    }
+
+    #[test]
+    fn history_is_bounded_and_undo_reaches_across_the_cap() {
+        let mut s = session(10);
+        for i in 0..(MAX_HISTORY + 4) {
+            s.apply(&PdfEditOp::RotatePages {
+                indices: vec![i % 10],
+                quarter_turns: 1,
+            })
+            .unwrap();
+        }
+        assert!(s.undo_stack.len() <= MAX_HISTORY);
+        // The oldest entries were evicted; undo still works and lands on a
+        // real snapshot, not the pre-session state.
+        assert!(s.undo());
+        assert_eq!(s.undo_stack.len(), MAX_HISTORY - 1);
+    }
+
+    #[test]
+    fn normalized_indices_reject_empty_and_out_of_range() {
+        let mut s = session(3);
+        assert_eq!(
+            s.apply(&PdfEditOp::DeletePages { indices: vec![] }),
+            Err("No pages selected".to_owned())
+        );
+        assert_eq!(
+            s.apply(&PdfEditOp::RotatePages {
+                indices: vec![3],
+                quarter_turns: 1,
+            }),
+            Err("Page 4 is out of range".to_owned())
+        );
+        // Duplicates collapse: deleting [1, 1, 2] deletes pages 1 and 2.
+        s.apply(&PdfEditOp::DeletePages {
+            indices: vec![1, 1, 2],
+        })
+        .unwrap();
+        assert_eq!(s.page_count(), 1);
+    }
+
+    #[test]
+    fn reset_replaces_everything_and_clears_history() {
+        let mut s = session(3);
+        s.apply(&PdfEditOp::DeletePages { indices: vec![0] })
+            .unwrap();
+        s.reset(PdfEditSession::original(5).pages().to_vec());
+        assert_eq!(s.page_count(), 5);
+        assert!(!s.is_dirty());
+        assert!(!s.can_undo() && !s.can_redo());
+    }
+
+    // --- PageSelection: Explorer semantics over indices ---
+
+    #[test]
+    fn selection_single_toggle_and_extend_mirror_the_explorer_model() {
+        let len = 5;
+        let mut sel = PageSelection::default();
+        sel.select_single(1, len);
+        assert_eq!(sel.selected(), vec![1]);
+        assert_eq!(sel.primary(), Some(1));
+
+        sel.toggle(3, len);
+        assert_eq!(sel.selected(), vec![1, 3]);
+        assert_eq!(sel.primary(), Some(3));
+        // Toggle off moves the primary to the last remaining row.
+        sel.toggle(3, len);
+        assert_eq!(sel.selected(), vec![1]);
+        assert_eq!(sel.primary(), Some(1));
+
+        // Extend covers forward and recomputes on reverse.
+        sel.extend_to(4, len);
+        assert_eq!(sel.selected(), vec![1, 2, 3, 4]);
+        sel.extend_to(0, len);
+        assert_eq!(sel.selected(), vec![0, 1]);
+
+        // Off-list presses are never selected.
+        sel.select_single(9, len);
+        assert_eq!(sel.selected(), vec![0, 1]);
+        sel.toggle(9, len);
+        assert_eq!(sel.selected(), vec![0, 1]);
+    }
+
+    #[test]
+    fn selection_extend_step_and_select_all() {
+        let mut sel = PageSelection::default();
+        sel.select_single(0, 3);
+        sel.extend_step(1, 3);
+        assert_eq!(sel.selected(), vec![0, 1]);
+        sel.extend_step(5, 3);
+        assert_eq!(sel.selected(), vec![0, 1, 2]);
+        sel.extend_step(-9, 3);
+        assert_eq!(sel.selected(), vec![0]);
+        // No primary starts at the first row.
+        let mut sel = PageSelection::default();
+        sel.extend_step(1, 3);
+        assert_eq!(sel.selected(), vec![0]);
+        // ⌘A keeps the primary, otherwise anchors at 0.
+        let mut sel = PageSelection::default();
+        sel.select_single(2, 3);
+        sel.select_all(3);
+        assert_eq!(sel.selected(), vec![0, 1, 2]);
+        assert_eq!(sel.primary(), Some(2));
+    }
+
+    #[test]
+    fn selection_retain_and_remap_follow_structural_edits() {
+        let mut sel = PageSelection::default();
+        sel.select_single(1, 5);
+        sel.extend_to(4, 5);
+        sel.retain_len(3);
+        assert_eq!(sel.selected(), vec![1, 2]);
+        assert_eq!(sel.primary(), Some(2), "primary falls to the last survivor");
+        // The anchor row itself survived, so it stays put.
+        assert_eq!(sel.anchor, Some(1));
+
+        // Remap follows moved pages; dropped mappings prune.
+        let mut sel = PageSelection::default();
+        sel.select_single(1, 4);
+        sel.toggle(3, 4);
+        sel.remap(&|i| match i {
+            1 => Some(2),
+            3 => Some(0),
+            _ => None,
+        });
+        assert_eq!(sel.selected(), vec![0, 2]);
+        assert_eq!(
+            sel.primary(),
+            Some(0),
+            "the primary follows its own mapping"
+        );
+    }
+
+    #[test]
+    fn targets_fall_back_to_the_current_page() {
+        assert_eq!(targets_or_current(&[], 2), vec![2]);
+        assert_eq!(targets_or_current(&[1, 3], 2), vec![1, 3]);
+    }
+
+    #[test]
+    fn drop_index_rounds_between_rows_and_clamps() {
+        let row_h = 140.0;
+        assert_eq!(drop_index(0.0, row_h, 5), 0);
+        assert_eq!(drop_index(100.0, row_h, 5), 1, "bottom half of row 0");
+        assert_eq!(drop_index(60.0, row_h, 5), 0, "top half of row 0");
+        assert_eq!(drop_index(1000.0, row_h, 5), 5, "past the end");
+        assert_eq!(drop_index(-50.0, row_h, 5), 0);
+        assert_eq!(drop_index(10.0, 0.0, 5), 0, "degenerate row height");
+    }
+
+    #[test]
+    fn page_edit_blocker_explains_each_refusal() {
+        assert_eq!(page_edit_blocker(false, true), None);
+        assert_eq!(page_edit_blocker(true, true), Some(PROTECTED_EDIT_BLOCKER));
+        assert!(page_edit_blocker(false, false).is_some());
+    }
+
+    #[test]
+    fn rotation_offsets_wrap_and_order() {
+        assert_eq!(Rotation::from_quarters(-1), Rotation(3));
+        assert_eq!(Rotation::from_quarters(5).quarters(), 1);
+        assert_eq!(Rotation::default().apply_delta(2), Rotation(2));
+        assert_eq!(Rotation(3).apply_delta(1), Rotation(0));
+    }
+}
