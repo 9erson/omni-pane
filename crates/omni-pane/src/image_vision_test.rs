@@ -370,6 +370,13 @@ fn export_carries_the_unsaved_cutout(cx: &mut TestAppContext) {
     mask_fixture(Ok(Some(left_half())));
     h.run(cx, ImageViewCommand::RemoveBackground);
     h.run(cx, ImageViewCommand::Export);
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.confirm_export(window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
     let out = h.dir.join("out.png");
     let chosen = out.clone();
     cx.simulate_new_path_selection(move |_| Some(chosen));

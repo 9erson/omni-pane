@@ -16,7 +16,7 @@ use gpui_component::{
     input::{InputEvent, InputState},
     kbd::Kbd,
 };
-use omni_core::{Direction, Id, Resource, Settings};
+use omni_core::{Direction, Id, Resource, Settings, image_export::ExportSettings};
 use serde::Deserialize;
 
 use crate::command_registry::{
@@ -643,6 +643,7 @@ pub(super) fn watch_settings(cx: &mut App) {
 
 pub(super) fn install(cx: &mut App) {
     bind_shortcuts(cx);
+    crate::viewer::export::bind_keys(cx);
     cx.observe_global::<Preferences>(|cx| {
         if cx.global::<InstalledShortcuts>().overrides != cx.global::<Preferences>().0.shortcuts {
             bind_shortcuts(cx);
@@ -2342,7 +2343,9 @@ impl Workspace {
                             return self.step_image(FolderStep::Previous, w, cx);
                         }
                         ImageViewCommand::CopyImage => return self.copy_image(w, cx),
-                        ImageViewCommand::Export => return self.export_image(w, cx),
+                        ImageViewCommand::ExportWith(settings) => {
+                            return self.export_image(settings, w, cx);
+                        }
                         ImageViewCommand::RemoveBackground => {
                             return self.run_image_vision(
                                 crate::viewer::vision::VisionJob::RemoveBackground,
@@ -2613,44 +2616,87 @@ impl Workspace {
         .detach();
     }
 
-    /// Save the shown image where the save panel says. The panel only picks
-    /// a name: an occupied destination is refused, and the source is read
-    /// only.
-    fn export_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let id = self.state.current();
-        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
-            return;
+    /// The export encode for the active image tab, as `format` asks: the
+    /// destination must name the format, and the pixels stay under the
+    /// transform cap.
+    fn active_image_job(
+        &self,
+        cx: &App,
+        settings: ExportSettings,
+        destination: &std::path::Path,
+    ) -> Result<crate::viewer::export::ExportJob, String> {
+        let format = settings.format;
+        if omni_core::image_export::format_for_extension(destination).is_none() {
+            omni_core::image_export::require_extension(destination, format)?;
+        }
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&self.state.current())
+        else {
+            return Err("The image tab is gone".into());
         };
-        let Some(job) = view.read(cx).pixel_job() else {
-            return;
+        let view = view.read(cx);
+        let Some(job) = view.pixel_job() else {
+            return Err("The image is still loading".into());
         };
         let (width, height) = job.dimensions;
         if omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height)) {
-            self.report_toast("Image exceeds the 50-megapixel limit; not exported", cx);
-            return;
+            return Err("Image exceeds the 50-megapixel limit; not exported".into());
         }
-        // Export writes what the canvas shows: unsaved edits included.
-        let edits = view.read(cx).session_edits();
+        view.export_job(settings)
+            .ok_or_else(|| "The image is still loading".into())
+    }
+
+    /// Write the shown image, as the Export sheet chose, where the save
+    /// panel says. The panel only picks a name: an occupied destination is
+    /// refused, the write is staged and published in one step, and the
+    /// source is read only.
+    fn export_image(
+        &mut self,
+        settings: omni_core::image_export::ExportSettings,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::image_export;
+        let id = self.state.current();
         let Some(source) = self.path(id).cloned() else {
             return;
         };
+        let suggested = image_export::default_destination(&source, settings.format);
         let directory = source
             .parent()
             .unwrap_or(std::path::Path::new("/"))
             .to_path_buf();
-        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-        let suggested = format!("{stem}-export.png");
-        let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
+        let name = suggested.file_name().unwrap_or_default().to_string_lossy();
+        let answer = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn_in(w, async move |this, cx| {
             let Ok(Ok(Some(destination))) = answer.await else {
                 return;
             };
-            let work = cx.background_executor().spawn(async move {
-                (job.decode)().and_then(|rgba| {
-                    let rgba = edits.apply_to_pixels(rgba, 1.0);
-                    omni_core::media_transforms::export_rgba(rgba, &destination)
-                })
-            });
+            // A name ending in another offered format overrides the sheet's
+            // choice, the way the plain save flow always did.
+            let chosen =
+                image_export::format_for_extension(&destination).unwrap_or(settings.format);
+            let settings = ExportSettings {
+                format: chosen,
+                ..settings
+            };
+            let Ok(work) = this.update(cx, |this, cx| {
+                let job = match this.active_image_job(cx, settings, &destination) {
+                    Ok(job) => job,
+                    Err(reason) => {
+                        this.report_toast(format!("Export failed: {reason}"), cx);
+                        return None;
+                    }
+                };
+                Some(cx.background_executor().spawn(async move {
+                    image_export::publish(&job()?, &destination)?;
+                    Ok::<_, String>(format!("Wrote {}", destination.display()))
+                }))
+            }) else {
+                return;
+            };
+            let Some(work) = work else {
+                return;
+            };
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(message) => this.report_toast(message, cx),

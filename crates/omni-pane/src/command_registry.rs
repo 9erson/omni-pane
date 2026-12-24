@@ -678,6 +678,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Export as PDF…",
+        img(ImageViewCommand::ExportAsPdf),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Rotate View CW",
         img(ImageViewCommand::RotateViewCw),
         CommandScope::Viewer(ViewerKind::Image),

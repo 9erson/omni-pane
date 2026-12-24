@@ -714,6 +714,17 @@ fn export_writes_a_chosen_copy_and_never_overwrites(cx: &mut TestAppContext) {
 
     let target = h.dir.join("copy.jpg");
     h.run(cx, ImageViewCommand::Export);
+    let view = h.view(cx);
+    let confirm = |cx: &mut TestAppContext| {
+        let view = view.clone();
+        h.window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.confirm_export(window, cx))
+            })
+            .unwrap();
+    };
+    confirm(cx);
+    cx.run_until_parked();
     cx.simulate_new_path_selection(|_| Some(target.clone()));
     cx.run_until_parked();
     assert_eq!(image::image_dimensions(&target).unwrap(), (40, 30));
@@ -721,6 +732,8 @@ fn export_writes_a_chosen_copy_and_never_overwrites(cx: &mut TestAppContext) {
     let occupied = h.dir.join("d.png");
     let before = std::fs::read(&occupied).unwrap();
     h.run(cx, ImageViewCommand::Export);
+    confirm(cx);
+    cx.run_until_parked();
     cx.simulate_new_path_selection(|_| Some(occupied.clone()));
     cx.run_until_parked();
     assert_eq!(std::fs::read(&occupied).unwrap(), before);

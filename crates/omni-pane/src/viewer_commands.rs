@@ -123,6 +123,11 @@ pub(crate) enum ImageViewCommand {
         resample: bool,
         dpi: u32,
     },
+    /// Image to PDF: the save panel for one image, the Export sheet when
+    /// there are frames or pages to choose between (#453).
+    ExportAsPdf,
+    /// The Export sheet's commit: ask where, then encode as chosen.
+    ExportWith(omni_core::image_export::ExportSettings),
     /// Open the ColorSync profile picker (#451) in Assign mode: choosing a
     /// local profile records one undoable tag the next save embeds.
     AssignProfile,
@@ -312,6 +317,8 @@ impl ImageViewCommand {
             | Self::FlipViewHorizontal
             | Self::FlipViewVertical
             | Self::Export
+            | Self::ExportAsPdf
+            | Self::ExportWith(_)
             | Self::StartSlideshow
             | Self::StopSlideshow
             | Self::CycleSlideshowInterval

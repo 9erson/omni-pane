@@ -39,6 +39,7 @@ pub mod image_colorsync;
 mod image_container;
 pub mod image_decoder;
 pub mod image_edit;
+pub mod image_export;
 pub mod image_keywords;
 pub mod image_location;
 pub mod image_metadata;

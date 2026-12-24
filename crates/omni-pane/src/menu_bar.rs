@@ -11,6 +11,7 @@
 //! bar's structure is testable without GPUI.
 
 use crate::commands::Command;
+use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 
 /// OS-integrated edit role for an item: AppKit routes Cut/Copy/Paste/
 /// SelectAll to the standard `cut:`/`copy:`/`paste:`/`selectAll:` selectors
@@ -125,6 +126,17 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             SEP,
             cmd("Save", Command::Save),
             cmd("Save As…", Command::SaveAs),
+            SEP,
+            // #453: image delivery, the same registry rows the palette and
+            // the image context menu run.
+            cmd(
+                "Export…",
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Export)),
+            ),
+            cmd(
+                "Export as PDF…",
+                Command::Viewer(ViewerCommand::Image(ImageViewCommand::ExportAsPdf)),
+            ),
             SEP,
             // #459: the unified Print — native macOS printing for Image,
             // PDF and Browser tabs.
@@ -277,6 +289,8 @@ mod tests {
                 "Open Folder…",
                 "Save",
                 "Save As…",
+                "Export…",
+                "Export as PDF…",
                 "Print…",
                 "Show in Finder",
                 "Open in Default Browser",
@@ -294,7 +308,7 @@ mod tests {
                 .iter()
                 .filter(|e| matches!(e, MenuEntry::Separator))
                 .count(),
-            5
+            6
         );
     }
 

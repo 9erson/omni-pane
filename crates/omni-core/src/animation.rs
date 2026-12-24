@@ -242,6 +242,41 @@ pub fn decode_animation_frame(path: &Path, index: usize) -> Result<RgbaImage, St
     }
 }
 
+/// Hand every frame to `visit` at full size, in order, with its own delay;
+/// the flag says the pixels are premultiplied. Unlike playback this refuses
+/// rather than truncating.
+pub(crate) fn for_each_full_frame(
+    path: &Path,
+    mut visit: impl FnMut(RgbaImage, u32, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let too_long = || format!("Animation exceeds the {MAX_ANIMATION_FRAMES}-frame limit");
+    match open(path)? {
+        Source::Stream(frames, _) => {
+            let finish = Finish::new(path);
+            for (index, frame) in frames.enumerate() {
+                if index == MAX_ANIMATION_FRAMES {
+                    return Err(too_long());
+                }
+                let frame = frame.map_err(|e| e.to_string())?;
+                let (numerator, denominator) = frame.delay().numer_denom_ms();
+                let delay = numerator.checked_div(denominator).unwrap_or(0);
+                visit(finish.apply(frame.into_buffer()), delay, false)?;
+            }
+        }
+        Source::Sequence(delays, _) => {
+            if delays.len() > MAX_ANIMATION_FRAMES {
+                return Err(too_long());
+            }
+            let decoder = image_decoder().ok_or("Animation decoding is unavailable")?;
+            for (index, delay) in delays.into_iter().enumerate() {
+                let pixels = decoder.decode_frame(path, index, None)?.into_rgba8();
+                visit(pixels, delay, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Write frame `index`, as shown through the view's `edits`, to a new
 /// `-frame-N.png` sibling; the source and any existing file are left
 /// untouched.

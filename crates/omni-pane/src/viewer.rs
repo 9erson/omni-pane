@@ -30,6 +30,7 @@ use omni_core::{
         DEFAULT_IMAGE_DPI, ImageBackdrop, ImageEditOp, ImageEdits, SavePlan, png_is_animated,
         save_plan,
     },
+    image_export::{ExportFormat, ExportSettings},
     image_metadata,
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
@@ -58,6 +59,7 @@ use std::{
 
 pub(crate) mod adjust;
 mod crop;
+pub(crate) mod export;
 mod metadata;
 mod orientation;
 pub(crate) mod profile;
@@ -1202,6 +1204,7 @@ pub struct ImageView {
     native_info: Option<NativeImageInfo>,
     raster_alpha: bool,
     resize_dialog: Option<resize::ResizeDialog>,
+    export_dialog: Option<export::ExportDialog>,
     /// The Adjust Color panel (#450): draft sliders, live histogram and the
     /// non-destructive preview. `None` while closed.
     adjust: Option<adjust::AdjustPanel>,
@@ -1305,6 +1308,7 @@ impl ImageView {
             native_info: None,
             raster_alpha: false,
             resize_dialog: None,
+            export_dialog: None,
             adjust: None,
             profile_picker: None,
             soft_proof: None,
@@ -1611,7 +1615,10 @@ impl ImageView {
 
     /// The display-only checkerboard under the image's on-screen rectangle.
     fn checkerboard(&self, cx: &App) -> Option<gpui::AnyElement> {
-        if !self.shows_checkerboard() || self.backdrop != ImageBackdrop::Checkerboard {
+        if !self.shows_checkerboard()
+            || self.backdrop != ImageBackdrop::Checkerboard
+            || self.export_matte().is_some()
+        {
             return None;
         }
         let (iw, ih, vw, vh) = self.image_and_view_size();
@@ -1638,15 +1645,18 @@ impl ImageView {
     /// The solid transparency matte (Show Image Background, #447 story 13):
     /// light or dark, painted under the image's on-screen rectangle instead
     /// of the checkerboard. Display-only; the file is never touched.
+    /// An open Export sheet whose target flattens previews its matte here
+    /// instead (#453).
     fn matte(&self, _: &App) -> Option<gpui::AnyElement> {
-        let fill = match self.backdrop {
-            ImageBackdrop::Checkerboard => return None,
-            ImageBackdrop::Light => gpui::rgb(0xf5f5f4),
-            ImageBackdrop::Dark => gpui::rgb(0x1c1917),
+        let fill = match (self.export_matte(), self.backdrop) {
+            (Some([r, g, b]), _) => {
+                gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
+            }
+            (None, _) if !self.shows_checkerboard() => return None,
+            (None, ImageBackdrop::Checkerboard) => return None,
+            (None, ImageBackdrop::Light) => gpui::rgb(0xf5f5f4),
+            (None, ImageBackdrop::Dark) => gpui::rgb(0x1c1917),
         };
-        if !self.shows_checkerboard() {
-            return None;
-        }
         let (iw, ih, vw, vh) = self.image_and_view_size();
         let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
         Some(
@@ -2104,6 +2114,15 @@ impl ImageView {
                 self.revert_to_saved(window, cx);
                 return;
             }
+            ImageViewCommand::Export => {
+                self.stop_slideshow(cx);
+                let png = ExportSettings::for_format(ExportFormat::Png);
+                self.open_export_dialog(png, window, cx)
+            }
+            ImageViewCommand::ExportAsPdf => {
+                self.stop_slideshow(cx);
+                self.export_as_pdf(window, cx)
+            }
             ImageViewCommand::OpenResize => {
                 self.stop_slideshow(cx);
                 self.open_resize_dialog(window, cx)
@@ -2251,7 +2270,7 @@ impl ImageView {
             | ImageViewCommand::ExportCurrentPage
             | ImageViewCommand::ExportAllPages
             | ImageViewCommand::ExportCurrentFrame
-            | ImageViewCommand::Export
+            | ImageViewCommand::ExportWith(_)
             // Save Image rides `Workspace::save`'s TabEdits path; the shell
             // intercepts it before this view surface ever sees it.
             | ImageViewCommand::SaveEdits
@@ -3114,6 +3133,7 @@ impl ImageView {
             window.focus(&self.shell.focus);
         }
         self.resize_dialog = None;
+        self.close_export_dialog(window, cx);
         // A reload replaces the pixels the panel previews over, so the
         // draft no longer means what it showed (#450); closing is the safe
         // outcome (the draft was never committed).
@@ -3482,6 +3502,11 @@ impl ImageView {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key == "escape" && self.export_dialog.is_some() {
+            self.close_export_dialog(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape" && self.adjust.is_some() {
             self.close_adjust_panel(window, cx);
             cx.stop_propagation();
@@ -3741,6 +3766,7 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         let view = self.read(cx);
         Some(
             view.resize_focus(cx)
+                .or_else(|| view.export_focus())
                 .unwrap_or_else(|| view.shell.focus.clone()),
         )
     }
@@ -3998,6 +4024,7 @@ impl Render for ImageView {
             .children(self.selection_overlay(cx))
             .children(self.live_text_overlay(cx))
             .children(self.resize_card(cx))
+            .children(self.export_card(cx))
             .children(self.adjust_card(cx))
             .children(self.profile_card(cx))
             .children(self.edit_toolbar(cx))
