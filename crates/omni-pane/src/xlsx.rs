@@ -1,5 +1,6 @@
 use super::{Command, name};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
@@ -2871,6 +2872,37 @@ impl TabCapabilities for gpui::Entity<SheetView> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let sheet = self.read(cx);
+        if let Some(delimiter) = sheet.delimiter_label() {
+            info.prepend(delimiter);
+        }
+        if let TabSummary::Sheet {
+            rows: Some(rows), ..
+        } = summary
+            && sheet.visible_rows() != *rows as usize
+        {
+            info.prepend(&format!("{} visible", sheet.visible_rows()));
+        }
+        if let Some(address) = sheet.selection_label() {
+            info.prepend(&address);
+        }
+        sheet.footer_error().map(str::to_owned)
     }
 }
 

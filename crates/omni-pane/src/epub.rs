@@ -22,6 +22,7 @@ use gpui_component::{
 };
 use omni_core::epub_selection::{ChapterLineMap, ChapterSelectionModel};
 use omni_core::pager::{self, EpubTextFormat, Preview, Request};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{MediaState, Resource};
 use std::{
     path::{Path, PathBuf},
@@ -1164,6 +1165,34 @@ impl TabCapabilities for gpui::Entity<EpubView> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary(cx)
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata(cx)
+    }
+
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        if let TabSummary::LargeFile {
+            file_type,
+            file_size,
+        } = summary
+        {
+            info.left = file_type.clone();
+            info.right = format!(
+                "Read-only · {}",
+                omni_core::tab_footer::format_bytes(*file_size)
+            );
+        }
+        None
     }
 }
 

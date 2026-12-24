@@ -6,7 +6,10 @@
 //! viewer kind that forgets one fails to compile instead of silently reading
 //! as clean, idle or not applicable.
 
+use crate::tab_view::InspectorPreview;
 use gpui::{App, Task};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
+use std::path::Path;
 
 /// What every tab view answers about itself.
 pub(crate) trait TabCapabilities {
@@ -21,6 +24,28 @@ pub(crate) trait TabCapabilities {
     /// True for the read-only paged fallback that stands in when a file has
     /// no richer view or is too large for one.
     fn is_oversized(&self) -> bool;
+
+    /// The typed descriptor the footer and Inspector card render from.
+    /// `path` is the tab's document path, for views that do not own one.
+    fn summary(&self, path: Option<&Path>, cx: &App) -> TabSummary;
+
+    /// Inspector metadata rows the view adds to the file-level ones.
+    fn inspector_metadata(&self, cx: &App) -> Vec<(String, String)>;
+
+    /// The Inspector preview: a card derived from the view's own summary
+    /// unless the view already holds a safe decoded image to hand over.
+    fn inspector_preview(&self, path: Option<&Path>, cx: &App) -> InspectorPreview {
+        InspectorPreview::from_summary(path, &self.summary(path, cx))
+    }
+
+    /// Refine the summary-derived footer with live state (page, playback
+    /// position, selection). A returned error replaces the left side.
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &App,
+    ) -> Option<String>;
 }
 
 /// A view's live activity.

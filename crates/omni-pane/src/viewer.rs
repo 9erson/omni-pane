@@ -1,5 +1,6 @@
 use super::{Command, name};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
 use crate::tab_view::InspectorPreview;
 
@@ -1882,6 +1883,35 @@ impl TabCapabilities for gpui::Entity<ImageView> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn inspector_preview(
+        &self,
+        path: Option<&std::path::Path>,
+        cx: &gpui::App,
+    ) -> InspectorPreview {
+        self.read(cx).inspector_preview(path)
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let image = self.read(cx);
+        if let Some(notice) = image.footer_notice() {
+            info.prepend(notice);
+        }
+        image.footer_error().map(str::to_owned)
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -307,6 +308,23 @@ impl TabCapabilities for gpui::Entity<VideoView> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        _: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        None
     }
 }
 

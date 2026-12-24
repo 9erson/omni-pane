@@ -14,6 +14,7 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::document_text::{self, Document as SharedDocument};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{MediaState, Resource, viewer::doc_format_from_extension};
 use quick_xml::{
     Decoder, Reader,
@@ -2598,6 +2599,25 @@ impl TabCapabilities for gpui::Entity<DocxView> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let doc = self.read(cx);
+        info.prepend(if doc.is_editing() { "Edit" } else { "View" });
+        doc.footer_error().map(str::to_owned)
     }
 }
 

@@ -20,6 +20,7 @@ use gpui_component::{
 };
 use image::{Frame, RgbaImage};
 use omni_core::pdf_export::{batch_range, page_indices, publish_copy};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{Id, MediaState, Resource, ZoomState};
 use pdfium_render::prelude::*;
 use std::cell::Cell;
@@ -5427,6 +5428,37 @@ impl TabCapabilities for gpui::Entity<PdfView> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let pdf = self.read(cx);
+        if let (
+            Some(page),
+            TabSummary::Pdf {
+                pages: Some(total),
+                zoom_label,
+                ..
+            },
+        ) = (pdf.footer_page(), summary)
+        {
+            // #437: the page slot carries the logical label (e.g. `iv`)
+            // when the document defines /PageLabels.
+            info.left = format!("Page {page}/{total} · {zoom_label}");
+        }
+        pdf.footer_error().map(str::to_owned)
     }
 }
 

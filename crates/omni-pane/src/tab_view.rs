@@ -13,6 +13,7 @@ use gpui_component::{
     IconName,
     input::{Input, InputState},
 };
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{Id, MediaState, Resource, ZoomState};
 use std::{path::PathBuf, sync::Arc};
 
@@ -248,6 +249,23 @@ impl TabCapabilities for ErrorTab {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, _: &gpui::App) -> TabSummary {
+        TabSummary::Error
+    }
+
+    fn inspector_metadata(&self, _: &gpui::App) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        _: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        Some(self.0.clone())
     }
 }
 
@@ -523,6 +541,22 @@ impl TabView {
         self.capabilities().is_oversized()
     }
 
+    pub(super) fn inspector_metadata(&self, cx: &App) -> Vec<(String, String)> {
+        self.capabilities().inspector_metadata(cx)
+    }
+
+    pub(super) fn summary(&self, path: Option<&std::path::Path>, cx: &App) -> TabSummary {
+        self.capabilities().summary(path, cx)
+    }
+
+    pub(super) fn inspector_preview(
+        &self,
+        path: Option<&std::path::Path>,
+        cx: &App,
+    ) -> InspectorPreview {
+        self.capabilities().inspector_preview(path, cx)
+    }
+
     // --- Exhaustive operations across all variants ---
 
     /// Project the live view's current resource (unflushed terminal cwd,
@@ -656,93 +690,6 @@ impl TabView {
         self.is_large().then_some(IconName::Frame)
     }
 
-    pub(super) fn inspector_metadata(&self, cx: &App) -> Vec<(String, String)> {
-        match self {
-            Self::Browser(view) => view.read(cx).metadata(),
-            Self::Terminal(view) => view.read(cx).metadata(),
-            Self::Image(view) => view.read(cx).metadata(),
-            Self::Pdf(view) => view.read(cx).metadata(),
-            Self::Sheet(view) => view.read(cx).metadata(),
-            Self::Audio(view) => view.read(cx).metadata(),
-            Self::Doc(view) => view.read(cx).metadata(),
-            Self::Markdown(view) => view.read(cx).metadata(),
-            Self::JsonTree(view) => view.read(cx).metadata(),
-            Self::Video(view) => view.read(cx).metadata(),
-            Self::Large(view) => view.read(cx).metadata(),
-            Self::Epub(view) => view.read(cx).metadata(cx),
-            Self::Editor(_) | Self::Directory(_) | Self::Error(_) => Vec::new(),
-        }
-    }
-
-    pub(super) fn summary(
-        &self,
-        path: Option<&std::path::Path>,
-        cx: &App,
-    ) -> omni_core::tab_footer::TabSummary {
-        use omni_core::tab_footer::{TabSummary, TextMetrics};
-        match self {
-            Self::Editor(input) => {
-                let text = input.read(cx).value();
-                TabSummary::Editor {
-                    language: crate::editor::language_for_path(path).into_owned(),
-                    metrics: TextMetrics::from_text(text.as_ref()),
-                }
-            }
-            Self::Image(view) => view.read(cx).summary(),
-            Self::Pdf(view) => view.read(cx).summary(),
-            Self::Sheet(view) => view.read(cx).summary(),
-            Self::Audio(view) => view.read(cx).summary(),
-            Self::Doc(view) => view.read(cx).summary(),
-            Self::Markdown(view) => view.read(cx).summary(),
-            Self::JsonTree(view) => view.read(cx).summary(),
-            Self::Video(view) => view.read(cx).summary(),
-            Self::Large(view) => view.read(cx).summary(),
-            Self::Epub(view) => view.read(cx).summary(cx),
-            Self::Directory(view) => {
-                let files = view.read(cx);
-                let dir = files.directory();
-                let name = path
-                    .or(dir.as_deref())
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let (items, hidden) = files.directory_counts();
-                let selected = files.selected_paths();
-                let (selected_count, selected_item) = files.selection_footer(&selected);
-                TabSummary::Directory {
-                    path: dir.map(|p| p.display().to_string()),
-                    name,
-                    items,
-                    hidden,
-                    show_hidden: files.shows_hidden(),
-                    selected_count,
-                    selected_item,
-                }
-            }
-            Self::Terminal(view) => TabSummary::Terminal {
-                cwd: view.read(cx).cwd().display().to_string(),
-            },
-            Self::Browser(view) => TabSummary::Browser {
-                url: view.read(cx).url(),
-            },
-            Self::Error(_) => TabSummary::Error,
-        }
-    }
-
-    pub(super) fn inspector_preview(
-        &self,
-        path: Option<&std::path::Path>,
-        cx: &App,
-    ) -> InspectorPreview {
-        // Image tabs own the safe-vs-unguarded preview decision: a loaded SVG
-        // passes its rasterized image through, anything else falls back to the
-        // path thumbnail or a Card (#378).
-        if let Self::Image(view) = self {
-            return view.read(cx).inspector_preview(path);
-        }
-        InspectorPreview::from_summary(path, &self.summary(path, cx))
-    }
-
     pub(super) fn footer_info(
         &self,
         path: Option<&std::path::Path>,
@@ -751,7 +698,6 @@ impl TabView {
         cx: &mut App,
     ) -> omni_core::tab_footer::TabFooterInfo {
         use gpui::EntityInputHandler;
-        use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
         if let (Self::Editor(input), Some(buffer)) = (self, buffer) {
             let (position, selected) = input.update(cx, |input, cx| {
@@ -786,119 +732,7 @@ impl TabView {
 
         let summary = self.summary(path, cx);
         let mut info = TabFooterInfo::from_summary(&summary);
-        let error = match self {
-            Self::Pdf(view) => {
-                let pdf = view.read(cx);
-                if let (
-                    Some(page),
-                    TabSummary::Pdf {
-                        pages: Some(total),
-                        zoom_label,
-                        ..
-                    },
-                ) = (pdf.footer_page(), &summary)
-                {
-                    // #437: the page slot carries the logical label (e.g.
-                    // `iv`) when the document defines /PageLabels.
-                    info.left = format!("Page {page}/{total} · {zoom_label}");
-                }
-                pdf.footer_error()
-            }
-            Self::Sheet(view) => {
-                let sheet = view.read(cx);
-                if let Some(delimiter) = sheet.delimiter_label() {
-                    info.prepend(delimiter);
-                }
-                if let TabSummary::Sheet {
-                    rows: Some(rows), ..
-                } = &summary
-                    && sheet.visible_rows() != *rows as usize
-                {
-                    info.prepend(&format!("{} visible", sheet.visible_rows()));
-                }
-                if let Some(address) = sheet.selection_label() {
-                    info.prepend(&address);
-                }
-                sheet.footer_error()
-            }
-            Self::Audio(view) => {
-                let audio = view.read(cx);
-                if let Some(range) = audio.footer_edit_range() {
-                    info.left = range;
-                } else if let TabSummary::Audio {
-                    duration,
-                    speed_label,
-                    ..
-                } = &summary
-                {
-                    let time = audio.footer_time();
-                    info.left = match duration {
-                        Some(total) => format!("{time} / {total} · {speed_label}"),
-                        None => format!("{time} · {speed_label}"),
-                    };
-                }
-                audio.footer_error()
-            }
-            Self::Large(_) | Self::Epub(_) => {
-                if let TabSummary::LargeFile {
-                    file_type,
-                    file_size,
-                } = &summary
-                {
-                    info.left = file_type.clone();
-                    info.right = format!(
-                        "Read-only · {}",
-                        omni_core::tab_footer::format_bytes(*file_size)
-                    );
-                }
-                None
-            }
-            Self::JsonTree(view) => {
-                let tree = view.read(cx);
-                if let Some(label) = tree.footer_selection(cx) {
-                    info.left = if matches!(
-                        summary,
-                        TabSummary::JsonTree {
-                            truncated: Some(true),
-                            ..
-                        }
-                    ) {
-                        format!("Truncated · {label}")
-                    } else {
-                        label
-                    };
-                }
-                tree.footer_error()
-            }
-            Self::Doc(view) => {
-                let doc = view.read(cx);
-                info.prepend(if doc.is_editing() { "Edit" } else { "View" });
-                doc.footer_error()
-            }
-            Self::Image(view) => {
-                let image = view.read(cx);
-                if let Some(notice) = image.footer_notice() {
-                    info.prepend(notice);
-                }
-                image.footer_error()
-            }
-            Self::Terminal(view) => {
-                if let Some(status) = view.read(cx).footer_status() {
-                    info.prepend(status);
-                }
-                None
-            }
-            Self::Browser(_) => {
-                if let Ok(url) = url::Url::parse(&info.left)
-                    && let Some(host) = url.host_str()
-                {
-                    info.left = host.to_owned();
-                }
-                None
-            }
-            Self::Error(error) => Some(error.0.as_str()),
-            Self::Markdown(_) | Self::Editor(_) | Self::Directory(_) | Self::Video(_) => None,
-        };
+        let error = self.capabilities().footer_detail(&summary, &mut info, cx);
         if let Some(message) = error {
             info.left = message.lines().next().unwrap_or("Unavailable").to_owned();
         }

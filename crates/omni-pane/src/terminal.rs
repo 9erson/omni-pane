@@ -3,6 +3,7 @@ mod paint;
 mod session;
 
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::{env, path::PathBuf, time::Duration};
 
 use alacritty_terminal::{
@@ -457,6 +458,28 @@ impl TabCapabilities for gpui::Entity<Terminal> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        TabSummary::Terminal {
+            cwd: self.read(cx).cwd().display().to_string(),
+        }
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        if let Some(status) = self.read(cx).footer_status() {
+            info.prepend(status);
+        }
+        None
     }
 }
 

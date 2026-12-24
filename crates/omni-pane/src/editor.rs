@@ -6,6 +6,7 @@ use crate::tab_view::ErrorTab;
 use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window};
 use gpui_component::input::{InputEvent, InputState, TabSize};
 use omni_core::buffers::Buffer;
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{Id, Resource, Tab};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +27,26 @@ impl TabCapabilities for gpui::Entity<InputState> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, path: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        TabSummary::Editor {
+            language: language_for_path(path).into_owned(),
+            metrics: omni_core::tab_footer::TextMetrics::from_text(self.read(cx).value().as_ref()),
+        }
+    }
+
+    fn inspector_metadata(&self, _: &gpui::App) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        _: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        None
     }
 }
 

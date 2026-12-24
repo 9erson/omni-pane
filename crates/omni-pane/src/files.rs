@@ -16,6 +16,7 @@ mod tree_selection_test;
 mod view;
 use crate::icons;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
 /// #355: the path-bar dotfiles eye's tooltip — the next action's label plus
 /// the shortcut resolved live from the window keymap (Settings overrides
@@ -112,6 +113,41 @@ impl TabCapabilities for gpui::Entity<Files> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, path: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        let files = self.read(cx);
+        let dir = files.directory();
+        let name = path
+            .or(dir.as_deref())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (items, hidden) = files.directory_counts();
+        let selected = files.selected_paths();
+        let (selected_count, selected_item) = files.selection_footer(&selected);
+        TabSummary::Directory {
+            path: dir.map(|p| p.display().to_string()),
+            name,
+            items,
+            hidden,
+            show_hidden: files.shows_hidden(),
+            selected_count,
+            selected_item,
+        }
+    }
+
+    fn inspector_metadata(&self, _: &gpui::App) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        _: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        None
     }
 }
 

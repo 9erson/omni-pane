@@ -9,6 +9,7 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     tree::{TreeItem, TreeState, tree},
 };
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{MediaState, Resource, json::JsonTree};
 #[cfg(test)]
 use std::fs;
@@ -269,6 +270,37 @@ impl TabCapabilities for gpui::Entity<JsonTreeView> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let tree = self.read(cx);
+        if let Some(label) = tree.footer_selection(cx) {
+            info.left = if matches!(
+                summary,
+                TabSummary::JsonTree {
+                    truncated: Some(true),
+                    ..
+                }
+            ) {
+                format!("Truncated · {label}")
+            } else {
+                label
+            };
+        }
+        tree.footer_error().map(str::to_owned)
     }
 }
 

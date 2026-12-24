@@ -10,6 +10,7 @@ use gpui_component::{
     webview::WebView,
 };
 use omni_core::active_search::{BrowserTabNav, NavigationFailureOutcome, PageLoadOutcome};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 pub struct NewTab(pub String);
@@ -380,6 +381,30 @@ impl TabCapabilities for gpui::Entity<Browser> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        TabSummary::Browser {
+            url: self.read(cx).url(),
+        }
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        info: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        if let Ok(url) = url::Url::parse(&info.left)
+            && let Some(host) = url.host_str()
+        {
+            info.left = host.to_owned();
+        }
+        None
     }
 }
 

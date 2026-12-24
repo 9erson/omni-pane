@@ -23,6 +23,7 @@ use omni_core::audio_edit::{
     },
     selection::CLICK_SLOP_PX,
 };
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{
     MediaState, Resource,
     viewer::{
@@ -3410,6 +3411,38 @@ impl TabCapabilities for gpui::Entity<AudioView> {
 
     fn is_oversized(&self) -> bool {
         false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let audio = self.read(cx);
+        if let Some(range) = audio.footer_edit_range() {
+            info.left = range;
+        } else if let TabSummary::Audio {
+            duration,
+            speed_label,
+            ..
+        } = summary
+        {
+            let time = audio.footer_time();
+            info.left = match duration {
+                Some(total) => format!("{time} / {total} · {speed_label}"),
+                None => format!("{time} · {speed_label}"),
+            };
+        }
+        audio.footer_error().map(str::to_owned)
     }
 }
 

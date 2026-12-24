@@ -76,7 +76,13 @@ fn every_kind(
     .enumerate()
     {
         let path = dir.join(file);
-        std::fs::write(&path, "{}").unwrap();
+        match name {
+            "image" => image::RgbaImage::new(4, 3).save(&path).unwrap(),
+            "sheet" => std::fs::write(&path, "a,b\n1,2\n").unwrap(),
+            "audio" => write_tone(&path, 4000),
+            // Everything else exercises its load-failure or text path.
+            _ => std::fs::write(&path, "{}").unwrap(),
+        }
         let tab = 900 + ix as omni_core::Id;
         let view = TabView::media(path, MediaState::for_kind(kind), tab, w, cx);
         views.push((name, view));
@@ -275,5 +281,58 @@ fn playback_makes_the_audio_tab_playing_but_not_busy(cx: &mut TestAppContext) {
             assert!(!view.is_busy(cx), "playback never prompts on close");
         });
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Footers and Inspector rows come from each view's own summary, metadata
+/// and live detail.
+#[gpui::test]
+fn every_kind_describes_itself_in_the_footer_and_inspector(cx: &mut TestAppContext) {
+    let dir = scratch_dir("describe");
+    let (window, workspace) = workspace_window(cx, vec![]);
+    let views = window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |_, cx| every_kind(&dir, w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let shown = dir.display().to_string();
+    window
+        .update(cx, |_, w, cx| {
+            // The PDF's left side depends on whether the engine is bundled.
+            for (name, left, right) in [
+                ("image", "4 × 3 px · 25% (Fit)", "PNG · 119 B"),
+                ("sheet", "Comma · a · 2 rows · 2 cols", "CSV · 8 B"),
+                ("audio", "0:00 / 0:00 · 1×", "WAV · 8.0 kHz"),
+                ("doc", "Not a valid DOCX archive", "DOCX"),
+                ("markdown", "1 blocks", "Markdown · 2 B"),
+                ("json", "Root", "JSON Tree · 2 B"),
+                ("video", "MP4", "Video · 2 B"),
+                (
+                    "epub",
+                    "0–2 · 100% · UTF-8 page · Paused",
+                    "Read-only · 2 B",
+                ),
+                (
+                    "large",
+                    "0x0 · 3 bytes · Hex · 100% · Paused",
+                    "Read-only · 3 B",
+                ),
+                ("editor", "1 line · 0 words", "text · 0 B"),
+                ("directory", "10 items", shown.as_str()),
+                ("terminal", shown.as_str(), "Terminal"),
+                ("error", "Cannot open", "Unavailable"),
+            ] {
+                let view = &views.iter().find(|(kind, _)| *kind == name).unwrap().1;
+                let info = view.footer_info(None, None, w, cx);
+                assert_eq!((info.left.as_str(), info.right.as_str()), (left, right));
+            }
+            assert_eq!(
+                kinds_where(&views, |v| v.inspector_metadata(cx).is_empty()),
+                ["editor", "directory", "error"],
+                "kinds whose Inspector rows come only from the shell"
+            );
+        })
+        .unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
