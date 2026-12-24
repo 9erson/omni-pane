@@ -169,7 +169,7 @@ fn star_in_sidebar_propagates_to_directory_tabs_same_window(cx: &mut TestAppCont
     );
 
     // The store holds the starred list, written by the mutator alone.
-    assert_eq!(Favorites::load(&f.store, &f.dir).paths(), expected);
+    assert_eq!(Favorites::load(&f.store).paths(), expected);
 }
 
 #[gpui::test]
@@ -206,7 +206,7 @@ fn favorites_flow_across_windows_and_back(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(favorites(&f.a, cx), vec![f.seed.clone()]);
     assert_eq!(
-        Favorites::load(&f.store, &f.dir).paths(),
+        Favorites::load(&f.store).paths(),
         vec![f.seed.clone()],
         "the store must match after the last mutation"
     );

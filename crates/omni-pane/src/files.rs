@@ -670,7 +670,7 @@ impl Files {
             },
         )
         .detach();
-        let favorites = Favorites::load(&pins_file(), &home());
+        let favorites = Favorites::load(&pins_file());
         let persisted = load_explorer_state(&explorer_state_file());
         let (tx, rx) = smol::channel::unbounded::<Vec<PathBuf>>();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {

@@ -159,7 +159,7 @@ fn at(rows: &[PathBuf], name: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("row {name} not visible"))
 }
 
-/// Step Down until `name` is selected (the favorites' height varies, so
+/// Step Down until `name` is selected (row counts vary, so
 /// absolute step counts are fragile).
 fn step_until(
     window: &gpui::WindowHandle<Root>,
@@ -196,8 +196,8 @@ fn expand_root(
 fn arrow_steps_preview_files_and_keep_focus(cx: &mut TestAppContext) {
     let (window, files, rec, root) = sidebar_window("step-preview", cx);
 
-    // Down from empty selection lands on the first visible row (a seeded
-    // favorite): select-only, no preview.
+    // Down from empty selection lands on the first visible row, the
+    // fixture root: select-only, no preview.
     press(&window, cx, "down");
     assert_eq!(
         selected(&files, cx),

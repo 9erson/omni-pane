@@ -1,10 +1,9 @@
 //! GPUI-free Favorites state and local JSON persistence (#269).
 //!
 //! The store file keeps its historical bare-array-of-paths JSON format so
-//! favorites saved by earlier builds load unchanged. Loading degrades
-//! backward-compatibly: an absent or malformed file seeds the default
-//! locations (Desktop, Documents, Downloads) while an explicitly saved empty
-//! list stays empty. Saves are atomic (temp file + rename in the same
+//! favorites saved by earlier builds load unchanged. An absent or malformed
+//! file yields an empty list: Favorites holds only what the user put there
+//! (#571). Saves are atomic (temp file + rename in the same
 //! directory) inside the existing Application Support favorites store.
 //!
 //! The module also carries the sidebar section model shared with the
@@ -13,15 +12,6 @@
 
 use crate::sidebar::SidebarSection;
 use std::path::{Path, PathBuf};
-
-/// First-launch seed locations, resolved under the user's home directory.
-pub const DEFAULT_LOCATION_NAMES: [&str; 3] = ["Desktop", "Documents", "Downloads"];
-
-pub fn default_paths(home_dir: &Path) -> Vec<PathBuf> {
-    DEFAULT_LOCATION_NAMES
-        .map(|name| home_dir.join(name))
-        .to_vec()
-}
 
 /// Injectable canonicalization for path-identity matching: two paths match
 /// when they are literally equal (stored-path fallback) or their
@@ -57,17 +47,14 @@ impl Favorites {
 
     /// Parse persisted favorites: `None` (absent file) or malformed JSON
     /// seed the default locations; an explicit empty list stays empty.
-    pub fn parse(bytes: Option<&[u8]>, home_dir: &Path) -> Self {
-        match bytes {
-            Some(bytes) => {
-                serde_json::from_slice(bytes).unwrap_or_else(|_| Self(default_paths(home_dir)))
-            }
-            None => Self(default_paths(home_dir)),
-        }
+    pub fn parse(bytes: Option<&[u8]>) -> Self {
+        bytes
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .unwrap_or_default()
     }
 
-    pub fn load(path: &Path, home_dir: &Path) -> Self {
-        Self::parse(std::fs::read(path).ok().as_deref(), home_dir)
+    pub fn load(path: &Path) -> Self {
+        Self::parse(std::fs::read(path).ok().as_deref())
     }
 
     pub fn to_json(&self) -> serde_json::Result<Vec<u8>> {
@@ -253,43 +240,52 @@ mod tests {
     // --- Loading semantics ---
 
     #[test]
-    fn absent_file_seeds_desktop_documents_downloads() {
-        let home = temp_dir("seed-home");
-        let favorites = Favorites::load(&home.join("nope/favorites.json"), &home);
-        assert_eq!(favorites.paths(), default_paths(&home));
+    fn absent_file_yields_an_empty_list() {
+        let home = temp_dir("absent-home");
+        let favorites = Favorites::load(&home.join("nope/favorites.json"));
+        assert!(favorites.paths().is_empty());
+    }
+
+    #[test]
+    fn saved_system_folders_load_unchanged() {
+        let file = temp_dir("saved-store").join("favorites.json");
+        let saved = br#"["/Users/me/Desktop","/Users/me/Documents","/Users/me/Downloads"]"#;
+        fs::write(&file, saved).unwrap();
+        let favorites = Favorites::load(&file);
         assert_eq!(
             favorites.paths(),
             paths(&[
-                &home.join("Desktop").display().to_string(),
-                &home.join("Documents").display().to_string(),
-                &home.join("Downloads").display().to_string(),
+                "/Users/me/Desktop",
+                "/Users/me/Documents",
+                "/Users/me/Downloads"
             ])
         );
+        assert_eq!(favorites.to_json().unwrap(), saved);
     }
 
     #[test]
     fn explicit_empty_list_stays_empty_and_valid_lists_reload_in_order() {
-        let home = temp_dir("empty-home");
         let file = temp_dir("store").join("favorites.json");
         Favorites::from_paths(vec![]).save(&file).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"[]".to_vec());
-        assert!(Favorites::load(&file, &home).paths().is_empty());
+        assert!(Favorites::load(&file).paths().is_empty());
 
         Favorites::from_paths(paths(&["/a/z", "/a/m", "/b"]))
             .save(&file)
             .unwrap();
         assert_eq!(
-            Favorites::load(&file, &home).paths(),
+            Favorites::load(&file).paths(),
             paths(&["/a/z", "/a/m", "/b"])
         );
     }
 
     #[test]
-    fn malformed_json_degrades_to_defaults() {
-        let home = temp_dir("bad-home");
+    fn malformed_json_yields_an_empty_list() {
         for broken in ["not json at all", "{\"paths\": \"~/Doc", "[1, 2, true]"] {
-            let favorites = Favorites::parse(Some(broken.as_bytes()), &home);
-            assert_eq!(favorites, Favorites::from_paths(default_paths(&home)));
+            assert_eq!(
+                Favorites::parse(Some(broken.as_bytes())),
+                Favorites::default()
+            );
         }
     }
 
@@ -302,10 +298,7 @@ mod tests {
         Favorites::from_paths(paths(&["/one", "/two"]))
             .save(&file)
             .unwrap();
-        assert_eq!(
-            Favorites::load(&file, &dir).paths(),
-            paths(&["/one", "/two"])
-        );
+        assert_eq!(Favorites::load(&file).paths(), paths(&["/one", "/two"]));
     }
 
     // --- Canonicalized matching with stored-path fallback ---
@@ -433,7 +426,7 @@ mod tests {
         let mut favorites = Favorites::from_paths(paths(&["/dir-favorite", "/file.txt"]));
         favorites.toggle(Path::new("/extra"));
         favorites.save(&file).unwrap();
-        let reloaded = Favorites::load(&file, &dir);
+        let reloaded = Favorites::load(&file);
         assert_eq!(reloaded, favorites);
     }
 
