@@ -347,6 +347,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec("Open Folder", Command::OpenFolder, CommandScope::Always),
     spec("Save", Command::Save, CommandScope::Editor),
+    spec(
+        "Increase Editor Font Size",
+        Command::IncreaseEditorFontSize,
+        CommandScope::Editor,
+    ),
+    spec(
+        "Decrease Editor Font Size",
+        Command::DecreaseEditorFontSize,
+        CommandScope::Editor,
+    ),
+    spec(
+        "Reset Editor Font Size",
+        Command::ResetEditorFontSize,
+        CommandScope::Editor,
+    ),
     spec("Find in Editor", find(FindVerb::Open), CommandScope::Editor),
     spec(
         "Find Next in Editor",
@@ -1364,6 +1379,11 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
 /// aliases that an override replaces. An empty default is unbound.
 pub(crate) const EDITOR_SHORTCUTS: &[(&str, Command)] = &[
     ("cmd-f", find(FindVerb::Open)),
+    ("cmd-=", Command::IncreaseEditorFontSize),
+    ("cmd-+", Command::IncreaseEditorFontSize),
+    ("cmd-shift-=", Command::IncreaseEditorFontSize),
+    ("cmd--", Command::DecreaseEditorFontSize),
+    ("cmd-0", Command::ResetEditorFontSize),
     // No default binding: listed so Settings can bind them.
     ("", find(FindVerb::Next)),
     ("", find(FindVerb::Previous)),

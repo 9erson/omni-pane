@@ -729,7 +729,7 @@ pub(crate) fn render_overlay_settings(
                             .child("−")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut settings = this.settings().clone();
-                                settings.font_size = settings.font_size.saturating_sub(1).max(9);
+                                settings.font_size = settings.zoomed_font_size(-1);
                                 this.update_preferences(settings, cx);
                             }))
                             .tooltip(|window, cx| {
@@ -750,7 +750,7 @@ pub(crate) fn render_overlay_settings(
                             .child("+")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut settings = this.settings().clone();
-                                settings.font_size = settings.font_size.saturating_add(1).min(36);
+                                settings.font_size = settings.zoomed_font_size(1);
                                 this.update_preferences(settings, cx);
                             }))
                             .tooltip(|window, cx| {

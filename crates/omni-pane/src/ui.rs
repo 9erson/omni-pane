@@ -444,14 +444,26 @@ impl Workspace {
             .views
             .get(&pane.active)
             .map(|view| {
-                let source = if view.as_editor().is_some() {
+                let source = if let Some(input) = view.as_editor() {
+                    // The component's own text size would override the
+                    // saved editor font size, so it is set on the input.
+                    let size = f32::from(self.settings.font_size);
                     div()
                         .size_full()
                         .flex()
                         .flex_col()
                         .key_context(crate::command_registry::KEY_CTX_EDITOR)
                         .children(self.find_bar(pane.active, cx))
-                        .child(div().flex_1().min_h_0().child(view.render()))
+                        .child(
+                            div().flex_1().min_h_0().child(
+                                gpui_component::input::Input::new(input)
+                                    .h_full()
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .text_size(px(size))
+                                    .line_height(px((size * 1.5).round())),
+                            ),
+                        )
                         .into_any_element()
                 } else {
                     view.render()

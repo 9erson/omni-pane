@@ -191,3 +191,50 @@ fn find_rows_are_editor_scoped_listed_and_rebindable() {
         .expect("cheatsheet row");
     assert_eq!(row.raw_keys, ["cmd-shift-h"]);
 }
+
+#[gpui::test]
+fn zoom_keys_persist_the_size_and_a_failed_write_changes_nothing(cx: &mut TestAppContext) {
+    let (window, _, _, path) = setup("zoom\n", cx);
+    let file = path.with_file_name("settings.toml");
+    crate::set_test_settings_file(file.clone());
+    let size = |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Preferences>().0.font_size);
+    keys(&window, "cmd-= cmd-+", cx);
+    assert_eq!(size(cx), 15);
+    keys(&window, "cmd--", cx);
+    assert_eq!(size(cx), 14);
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("font_size = 14")
+    );
+    keys(&window, "cmd-0", cx);
+    assert_eq!(size(cx), 13);
+    // A file where the settings directory should be makes the write fail.
+    crate::set_test_settings_file(path.join("settings.toml"));
+    keys(&window, "cmd-=", cx);
+    assert_eq!(size(cx), 13);
+    crate::clear_test_settings_file();
+}
+
+#[test]
+fn zoom_rows_are_editor_scoped_and_on_the_cheatsheet() {
+    use crate::command_registry::{CommandScope, PALETTE_COMMANDS};
+    let sheet = crate::shortcuts_sheet::build_cheatsheet(&Default::default());
+    for command in [
+        Command::IncreaseEditorFontSize,
+        Command::DecreaseEditorFontSize,
+        Command::ResetEditorFontSize,
+    ] {
+        let spec = PALETTE_COMMANDS
+            .iter()
+            .find(|spec| spec.command == command)
+            .expect("palette row");
+        assert_eq!(spec.scope, CommandScope::Editor);
+        assert!(
+            sheet
+                .iter()
+                .flat_map(|section| &section.entries)
+                .any(|entry| entry.action == spec.label && !entry.shortcut.is_empty())
+        );
+    }
+}

@@ -135,6 +135,10 @@ pub(super) enum Command {
     /// Read-only Keyboard Shortcuts cheatsheet overlay (⌘/).
     Shortcuts,
     FindAcrossRoots,
+    /// #505: editor font size zoom through the one persisted setting.
+    IncreaseEditorFontSize,
+    DecreaseEditorFontSize,
+    ResetEditorFontSize,
     /// #502: the editor find bar's verbs.
     EditorFind(crate::editor_find::FindVerb),
     OpenFile,
@@ -1399,6 +1403,20 @@ impl Workspace {
             Command::ToggleMarkdownFollow => self.toggle_markdown_follow(cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
             Command::EditorFind(verb) => self.find_verb(verb, w, cx),
+            Command::IncreaseEditorFontSize
+            | Command::DecreaseEditorFontSize
+            | Command::ResetEditorFontSize => {
+                let mut settings = cx.global::<Preferences>().0.clone();
+                let size = match cmd {
+                    Command::IncreaseEditorFontSize => settings.zoomed_font_size(1),
+                    Command::DecreaseEditorFontSize => settings.zoomed_font_size(-1),
+                    _ => Settings::default().font_size,
+                };
+                if size != settings.font_size {
+                    settings.font_size = size;
+                    self.update_preferences(settings, cx);
+                }
+            }
             Command::Palette | Command::FindFile | Command::Settings | Command::Shortcuts => {
                 // Preserve which Explorer surface (sidebar or directory tab)
                 // holds focus when the palette opens: palette execution moves
