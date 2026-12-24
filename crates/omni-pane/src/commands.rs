@@ -165,6 +165,12 @@ pub(super) enum Command {
     ExportSvgPdf,
     OptimizeSvg,
     TraceImage,
+    /// DXF to SVG, PDF or PNG (#646).
+    ExportDrawingSvg,
+    ExportDrawingPdf,
+    ExportDrawingPng,
+    /// 3D mesh transcoding (#646).
+    ExportMesh,
     /// Convert or optimize a multi-file selection (#624).
     BatchConvert,
     MergeAudio,
@@ -1638,7 +1644,13 @@ impl Workspace {
             Command::Optimize => {
                 self.open_convert_sheet(omni_core::convert::OperationKind::Optimize, w, cx);
             }
-            Command::ExportSvgPdf | Command::OptimizeSvg | Command::TraceImage => {
+            Command::ExportSvgPdf
+            | Command::OptimizeSvg
+            | Command::TraceImage
+            | Command::ExportDrawingSvg
+            | Command::ExportDrawingPdf
+            | Command::ExportDrawingPng
+            | Command::ExportMesh => {
                 self.open_vector_sheet(cmd, w, cx);
             }
             Command::BatchConvert | Command::BatchOptimize => {
@@ -3245,6 +3257,7 @@ impl Workspace {
                     crate::viewer_commands::Model3dCommand::ExportSnapshotPng,
                 )),
             ) => view.read(cx).snapshot_frame().is_some(),
+            (Some(TabView::Model3d(view)), Command::ExportMesh) => view.read(cx).exportable_mesh(),
             _ => true,
         }
     }
@@ -3758,7 +3771,13 @@ impl CommandGate<'_> {
                     .convert_source
                     .as_ref()
                     .is_some_and(omni_core::convert::supports_optimize),
-                Command::ExportSvgPdf | Command::OptimizeSvg | Command::TraceImage => {
+                Command::ExportSvgPdf
+            | Command::OptimizeSvg
+            | Command::TraceImage
+            | Command::ExportDrawingSvg
+            | Command::ExportDrawingPdf
+            | Command::ExportDrawingPng
+            | Command::ExportMesh => {
                     self.convert_source.as_ref().is_some_and(|info| {
                         crate::convert_sheet::vector_command_offers(info.format, *command)
                     })

@@ -111,7 +111,7 @@ impl ImageView {
             .get(self.selected_rep)
             .map(|rep| rep.slot);
         // The vector source has no file pixels: rasterize what is shown.
-        let svg = (self.format == "SVG").then_some(shown.decode);
+        let svg = self.is_vector().then_some(shown.decode);
         let request = match frames {
             SourceFrames::Animation(_) if settings.all_frames => FrameRequest::Animation,
             SourceFrames::Animation(_) => FrameRequest::Frame(self.transport.frame),

@@ -205,6 +205,8 @@ pub(crate) enum ImageViewCommand {
     /// positions clamp onto the list; the primary photo frame is position 0.
     /// No palette row — the representation rail's buttons dispatch it.
     SelectRepresentation(usize),
+    /// Show or hide one DXF layer (#646).
+    ToggleDrawingLayer(usize),
     // Image markup (#454). Tools arm canvas drawing (drag to place), the
     // item verbs act on the selected item, and all placement edits ride
     // the shared image edit session as undoable ops — the same markup
@@ -424,6 +426,7 @@ impl ImageViewCommand {
             | Self::ShowLocationInMaps
             | Self::RemoveLocationInfo
             | Self::SelectRepresentation(_)
+            | Self::ToggleDrawingLayer(_)
             | Self::MarkupSelect
             | Self::MarkupRectangle
             | Self::MarkupOval

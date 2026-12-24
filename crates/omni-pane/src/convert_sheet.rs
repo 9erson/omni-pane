@@ -150,6 +150,12 @@ pub(crate) fn vector_command_offers(format: FormatId, command: Command) -> bool 
             format,
             FormatId::Png | FormatId::Jpeg | FormatId::WebP | FormatId::Bmp | FormatId::Tiff
         ),
+        Command::ExportDrawingSvg | Command::ExportDrawingPdf | Command::ExportDrawingPng => {
+            format == FormatId::Dxf
+        }
+        Command::ExportMesh => {
+            format == FormatId::Usdz || omni_core::mesh_convert::SOURCES.contains(&format)
+        }
         _ => false,
     }
 }
@@ -599,7 +605,9 @@ impl Workspace {
                     prefill.insert("trim".into(), OptionValue::TimeRange { start_ms, end_ms });
                 }
                 let draft = match self.views.get(&self.state.current()) {
-                    Some(crate::tab_view::TabView::Image(view)) => view.read(_cx).svg_draft(_cx),
+                    Some(crate::tab_view::TabView::Image(view)) => {
+                        view.read(_cx).convert_draft(_cx)
+                    }
                     _ => None,
                 };
                 Some(ConvertSource {
@@ -613,7 +621,11 @@ impl Workspace {
             }
             omni_core::Resource::File(path) => Some(ConvertSource {
                 info: SourceInfo::from_path(path)
-                    .filter(|info| info.format.category() == FormatCategory::Archive)?,
+                    // Archives, and DWG drawings, which no viewer opens (#646).
+                    .filter(|info| {
+                        info.format.category() == FormatCategory::Archive
+                            || info.format == FormatId::Dwg
+                    })?,
                 display_name: crate::name(path),
                 base_path: path.clone(),
                 editor_snapshot: None,
@@ -736,6 +748,14 @@ impl Workspace {
         let (operation, target) = match command {
             Command::OptimizeSvg => (OperationKind::Optimize, FormatId::Svg),
             Command::ExportSvgPdf => (OperationKind::Convert, FormatId::Pdf),
+            Command::ExportDrawingSvg => (OperationKind::Convert, FormatId::Svg),
+            Command::ExportDrawingPdf => (OperationKind::Convert, FormatId::Pdf),
+            Command::ExportDrawingPng => (OperationKind::Convert, FormatId::Png),
+            // Any mesh target will do; the sheet picks its first.
+            Command::ExportMesh => {
+                self.open_convert_sheet(OperationKind::Convert, window, cx);
+                return;
+            }
             _ => (OperationKind::Convert, FormatId::Svg),
         };
         self.open_convert_sheet(operation, window, cx);
@@ -1443,9 +1463,9 @@ impl Workspace {
             self.submit_convert_job(job, window, cx);
             return;
         }
-        let draft = editor_snapshot
-            .clone()
-            .filter(|_| sheet_format.category() == FormatCategory::Vector);
+        let draft = editor_snapshot.clone().filter(|_| {
+            sheet_format.category() == FormatCategory::Vector || sheet_format == FormatId::Dxf
+        });
 
         let job = match opt.provider {
             RouteProvider::Image { target } => Job::new(

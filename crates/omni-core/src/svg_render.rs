@@ -53,14 +53,26 @@ fn file_tree(path: &std::path::Path) -> Result<usvg::Tree, String> {
         return Err("SVG file is too large to rasterize".into());
     }
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    usvg::Tree::from_str(&prepare_source(&text)?, &svg_usvg_options())
+    text_tree(&text)
+}
+
+fn text_tree(text: &str) -> Result<usvg::Tree, String> {
+    usvg::Tree::from_str(&prepare_source(text)?, &svg_usvg_options())
         .map_err(|err| format!("Unable to parse SVG: {err}"))
 }
 
 /// Straight-alpha pixels of the SVG file at `path` for conversion to a raster
 /// file (#628), at its own size or the requested one (#630).
 pub fn rasterize_rgba(path: &std::path::Path, size: SvgSize) -> Result<image::RgbaImage, String> {
-    let tree = file_tree(path)?;
+    rasterize_tree(file_tree(path)?, size)
+}
+
+/// [`rasterize_rgba`] for SVG text this app generated (#646).
+pub fn rasterize_text(text: &str, size: SvgSize) -> Result<image::RgbaImage, String> {
+    rasterize_tree(text_tree(text)?, size)
+}
+
+fn rasterize_tree(tree: usvg::Tree, size: SvgSize) -> Result<image::RgbaImage, String> {
     let natural = tree.size();
     let (width, height, scale) = match size {
         SvgSize::Canvas(width, height) => {
@@ -105,7 +117,15 @@ pub fn rasterize_rgba(path: &std::path::Path, size: SvgSize) -> Result<image::Rg
 
 /// The SVG file as a one-page vector PDF; one SVG unit is 1/96 inch.
 pub fn svg_to_pdf(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    let tree = file_tree(path)?;
+    tree_to_pdf(file_tree(path)?)
+}
+
+/// [`svg_to_pdf`] for SVG text this app generated (#646).
+pub fn text_to_pdf(text: &str) -> Result<Vec<u8>, String> {
+    tree_to_pdf(text_tree(text)?)
+}
+
+fn tree_to_pdf(tree: usvg::Tree) -> Result<Vec<u8>, String> {
     let page = svg2pdf::PageOptions { dpi: 96.0 };
     svg2pdf::to_pdf(&tree, svg2pdf::ConversionOptions::default(), page)
         .map_err(|err| format!("Unable to write the PDF: {err}"))

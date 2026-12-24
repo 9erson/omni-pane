@@ -1,7 +1,9 @@
 use super::{Command, name};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::ImageViewCommand;
+use omni_core::cad::Drawing;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
+use std::collections::BTreeSet;
 
 use crate::tab_view::InspectorPreview;
 
@@ -291,6 +293,8 @@ enum ProbedImage {
         target: (u32, u32),
         capped: bool,
         image: Arc<RenderImage>,
+        /// The parsed DXF behind a drawing tab (#646).
+        drawing: Option<(Arc<Drawing>, String)>,
     },
 }
 
@@ -838,6 +842,21 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
         exif.insight = omni_core::metadata_groups::inspect_file(path);
         exif
     };
+    if format == "DXF" {
+        // Parsed, projected and rasterized on this background thread (#646).
+        let projected = omni_core::cad::read(path).and_then(|drawing| {
+            let svg = drawing.svg(&drawing.off_layers());
+            let raster = crate::svg_raster::rasterize_svg(&svg)?;
+            Ok(ProbedImage::Svg {
+                dimensions: raster.logical,
+                target: raster.target,
+                capped: raster.capped,
+                image: raster.image,
+                drawing: Some((Arc::new(drawing), svg)),
+            })
+        });
+        return empty_outcome(stamp, file_size, format, exif, projected);
+    }
     if format == "SVG" {
         // Inspect, normalize, and rasterize on this background thread (#377).
         // Oversized SVGs never read past the cap; errors land in the standard
@@ -876,6 +895,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
                 target: raster.target,
                 capped: raster.capped,
                 image: raster.image,
+                drawing: None,
             }),
             None => Err("SVG file is not valid UTF-8".into()),
         };
@@ -1297,6 +1317,10 @@ pub struct ImageView {
     rail: rail::Rail,
     svg_info: Option<SvgInfo>,
     svg_text: Option<String>,
+    /// DXF tabs (#646): `svg_text` holds the projection of this drawing.
+    drawing: Option<Arc<Drawing>>,
+    /// Layers shown differently from how the file has them.
+    layer_flips: BTreeSet<String>,
     probed: bool,
     is_large: bool,
     is_native_decoded: bool,
@@ -1382,6 +1406,8 @@ impl ImageView {
             rail: Default::default(),
             svg_info: None,
             svg_text: None,
+            drawing: None,
+            layer_flips: BTreeSet::new(),
             probed: false,
             is_large: false,
             is_native_decoded: false,
@@ -1533,7 +1559,7 @@ impl ImageView {
             ImageViewCommand::SaveCopy => {
                 self.probed
                     && self.error.is_none()
-                    && self.format != "SVG"
+                    && !self.is_vector()
                     && matches!(
                         save_plan(&self.format, self.animated_source()),
                         SavePlan::InPlace
@@ -1647,8 +1673,7 @@ impl ImageView {
         }
         let dimensions = self.dimensions?;
         let path = self.path.clone();
-        let decode: Box<dyn FnOnce() -> Result<RgbaImage, String> + Send> = if self.format == "SVG"
-        {
+        let decode: Box<dyn FnOnce() -> Result<RgbaImage, String> + Send> = if self.is_vector() {
             let text = self.svg_text.clone()?;
             Box::new(move || {
                 let raster = crate::svg_raster::rasterize_svg_for_target(&text, dimensions, false)?;
@@ -1870,6 +1895,137 @@ impl ImageView {
         editor.update(cx, |state, cx| state.set_value(draft, window, cx));
     }
 
+    /// SVG and DXF tabs draw from `svg_text` at any zoom.
+    fn is_vector(&self) -> bool {
+        matches!(self.format.as_str(), "SVG" | "DXF")
+    }
+
+    pub(crate) fn hidden_layers(&self) -> BTreeSet<String> {
+        let off = self.drawing.as_ref().map(|d| d.off_layers());
+        off.unwrap_or_default()
+            .symmetric_difference(&self.layer_flips)
+            .cloned()
+            .collect()
+    }
+
+    fn toggle_layer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(layer) = self.drawing.as_ref().and_then(|d| d.layers.get(index)) else {
+            return;
+        };
+        if !self.layer_flips.remove(&layer.name) {
+            self.layer_flips.insert(layer.name.clone());
+        }
+        self.redraw_layers(window, cx);
+    }
+
+    /// Re-project the drawing with the current layers and rasterize it off the
+    /// main thread. A newer toggle or zoom replaces the pending task.
+    fn redraw_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drawing) = &self.drawing else {
+            return;
+        };
+        let svg = drawing.svg(&self.hidden_layers());
+        self.svg_text = Some(svg.clone());
+        let generation = self.shell.watch.generation();
+        self.svg_zoom_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::svg_raster::rasterize_svg(&svg) })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if !this.shell.watch.fresh(generation) {
+                    return;
+                }
+                match result {
+                    Ok(raster) => {
+                        this.downscale_target = raster.target;
+                        this.is_large = raster.capped;
+                        if let Some(old) = this.large_image.replace(raster.image) {
+                            cx.drop_image(old, Some(window));
+                        }
+                    }
+                    Err(reason) => this.error = Some(reason),
+                }
+                this.svg_zoom_debounce = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Unsaved text a conversion should read instead of the file: the SVG
+    /// split's draft, or a drawing with its layer choices applied.
+    pub(super) fn convert_draft(&self, cx: &App) -> Option<String> {
+        if self.drawing.is_some() {
+            return (!self.layer_flips.is_empty())
+                .then(|| self.svg_text.clone())
+                .flatten();
+        }
+        self.svg_draft(cx)
+    }
+
+    /// Layer visibility chips for a drawing.
+    fn layer_rail(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let drawing = self.drawing.as_ref()?;
+        let hidden = self.hidden_layers();
+        let run = self.shell.workspace_run.clone();
+        let entries = drawing.layers.iter().enumerate().map(|(index, layer)| {
+            let shown = !hidden.contains(&layer.name);
+            let command = Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                crate::viewer_commands::ImageViewCommand::ToggleDrawingLayer(index),
+            ));
+            let run = run.clone();
+            let name = if layer.name.is_empty() {
+                "(unnamed)"
+            } else {
+                &layer.name
+            };
+            div()
+                .id(("drawing-layer", index))
+                .debug_selector(move || format!("drawing-layer-{index}"))
+                .px_2()
+                .py_0p5()
+                .text_size(px(12.))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .cursor_pointer()
+                .rounded_sm()
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(format!("{} {name}", if shown { "✓" } else { "○" }))
+                .when(shown, |d| d.bg(cx.theme().background))
+                .when(!shown, |d| d.text_color(cx.theme().muted_foreground))
+                .on_click(move |_, window, cx| {
+                    if let Some(run) = &run {
+                        run(command, window, cx);
+                    }
+                })
+        });
+        Some(
+            div()
+                .flex_shrink_0()
+                .h(px(28.))
+                .px_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted)
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id("drawing-layer-rail")
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children(entries),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The SVG source as edited in the split, when it differs from disk.
     pub(super) fn svg_draft(&self, cx: &App) -> Option<String> {
         let editor = self.svg_editor.as_ref().filter(|_| self.svg_split)?;
@@ -2013,7 +2169,7 @@ impl ImageView {
     /// error state (including after a reload into an invalid file) it falls
     /// back to the standard `Card` preview.
     pub fn inspector_preview(&self, path: Option<&Path>) -> InspectorPreview {
-        if self.format == "SVG" || self.is_multipage_tiff() {
+        if self.is_vector() || self.is_multipage_tiff() {
             let subtitle = self
                 .dimensions
                 .map(|(w, h)| format!("{w} × {h} px"))
@@ -2104,6 +2260,9 @@ impl ImageView {
         }
         if let Some(svg) = &self.svg_info {
             rows.extend(svg.inspector_rows());
+        }
+        if let Some(drawing) = &self.drawing {
+            rows.extend(drawing.rows(&self.hidden_layers()));
         }
         rows.extend(self.exif.rows.iter().cloned());
         rows.extend(self.exif.report.iter().cloned());
@@ -2226,6 +2385,9 @@ impl ImageView {
             ImageViewCommand::RotateViewCw => self.apply_edit(ImageEditOp::RotateCw, window, cx),
             ImageViewCommand::RotateViewCcw => self.apply_edit(ImageEditOp::RotateCcw, window, cx),
             ImageViewCommand::RotateView180 => self.apply_edit(ImageEditOp::Rotate180, window, cx),
+            ImageViewCommand::ToggleDrawingLayer(index) => {
+                self.toggle_layer(index, window, cx)
+            }
             ImageViewCommand::FlipViewHorizontal => {
                 self.apply_edit(ImageEditOp::FlipHorizontal, window, cx)
             }
@@ -3513,6 +3675,7 @@ impl ImageView {
                 }
                 this.svg_info = outcome.svg_info;
                 this.svg_text = outcome.svg_text;
+                this.drawing = None;
                 this.cache
                     .update(cx, |cache, _| cache.set_orientation(orientation));
                 this.probed = true;
@@ -3578,7 +3741,13 @@ impl ImageView {
                         target,
                         capped,
                         image,
+                        drawing,
                     }) => {
+                        let redraw = drawing.is_some() && !this.layer_flips.is_empty();
+                        if let Some((drawing, svg)) = drawing {
+                            this.drawing = Some(drawing);
+                            this.svg_text = Some(svg);
+                        }
                         // Rendered off the main thread; the SVG draws through
                         // its own Arc<RenderImage> (no GPUI asset load).
                         this.is_large = capped;
@@ -3590,6 +3759,10 @@ impl ImageView {
                             cx.drop_image(old, Some(window));
                         }
                         this.error = None;
+                        if redraw {
+                            // Layer choices outlive a reload.
+                            this.redraw_layers(window, cx);
+                        }
                     }
                     Err(reason) => {
                         this.is_large = false;
@@ -3670,7 +3843,7 @@ impl ImageView {
     /// watch generation guard discards results across reloads or tab closes,
     /// and the `Downsampled` notice reflects the new plan's capping verdict.
     fn schedule_svg_rescale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.format != "SVG"
+        if !self.is_vector()
             || !self.probed
             || self.error.is_some()
             || self.svg_split
@@ -3704,7 +3877,7 @@ impl ImageView {
                     })
                     .await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.shell.watch.fresh(generation) || this.format != "SVG" {
+                if !this.shell.watch.fresh(generation) || !this.is_vector() {
                     if let Ok(raster) = result {
                         cx.drop_image(raster.image, Some(window));
                     }
@@ -4152,7 +4325,7 @@ impl Render for ImageView {
         self.sync_cache_result(cx);
         // #462: the 100% unit follows the live scale definition and the
         // screen's own metrics; SVG has no image pixels to scale.
-        self.display_unit = if self.format == "SVG" {
+        self.display_unit = if self.is_vector() {
             1.0
         } else {
             omni_core::presentation::image_points_per_pixel(
@@ -4212,6 +4385,7 @@ impl Render for ImageView {
         let menu_path = self.path.clone();
         let weak_menu = cx.weak_entity();
         let is_svg_menu = self.format == "SVG";
+        let is_drawing_menu = self.format == "DXF";
         // The context menu is generated once per open from the registry
         // rows the palette and shortcuts already show (ViewerShell), with
         // the same applicability truth as the palette: transform presets
@@ -4230,7 +4404,7 @@ impl Render for ImageView {
                 }
                 // #630: custom-size export and the named vector verbs.
                 if matches!(c, Command::Convert) {
-                    return is_svg_menu;
+                    return is_svg_menu || is_drawing_menu;
                 }
                 if matches!(c, Command::GenerateThumbnail | Command::CreateContactSheet) {
                     return omni_core::thumbnail::MediaKind::of(&menu_path).is_some();
@@ -4241,7 +4415,12 @@ impl Render for ImageView {
                 }
                 if matches!(
                     c,
-                    Command::ExportSvgPdf | Command::OptimizeSvg | Command::TraceImage
+                    Command::ExportSvgPdf
+                        | Command::OptimizeSvg
+                        | Command::TraceImage
+                        | Command::ExportDrawingSvg
+                        | Command::ExportDrawingPdf
+                        | Command::ExportDrawingPng
                 ) {
                     return omni_core::convert::SourceInfo::from_path_hint(&menu_path).is_some_and(
                         |info| crate::convert_sheet::vector_command_offers(info.format, *c),
@@ -4510,7 +4689,7 @@ impl Render for ImageView {
                 .when(self.shows_frame_strip(), |d| d.child(self.frame_strip(cx)))
                 .child(div().flex_1().h_full().min_w_0().child(preview_surface))
                 .into_any_element()
-        } else if let Some(rail) = self.representation_rail(cx) {
+        } else if let Some(rail) = self.layer_rail(cx).or_else(|| self.representation_rail(cx)) {
             // Multi-representation containers (#434): a slim rail above the
             // canvas switches the rendered size/auxiliary member. Everything
             // dispatches through the shared viewer command path.

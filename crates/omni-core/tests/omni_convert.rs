@@ -98,7 +98,7 @@ fn lists_formats_engines_and_presets() {
     assert!(formats.iter().any(|f| f["key"] == "alac"));
 
     let engines = fx.json(0, &["list-engines"]);
-    assert_eq!(engines["engines"].as_array().unwrap().len(), 10);
+    assert_eq!(engines["engines"].as_array().unwrap().len(), 11);
 
     let presets = fx.json(0, &["list-presets"]);
     let names: Vec<&str> = presets["presets"]

@@ -112,6 +112,8 @@ const SVG_SIZE_MODES: &[(&str, &str)] = &[
 const TRACE_MODES: &[(&str, &str)] = &[("color", "Color"), ("mono", "Monochrome")];
 const TRACE_DETAILS: &[(&str, &str)] = &[("medium", "Medium"), ("low", "Low"), ("high", "High")];
 
+const MESH_ENCODINGS: &[(&str, &str)] = &[("binary", "Binary"), ("ascii", "ASCII")];
+
 const LINE_ENDINGS: &[(&str, &str)] = &[
     ("preserve", "Preserve"),
     ("lf", "LF (\\n)"),
@@ -1042,8 +1044,132 @@ fn vector_routes(routes: &mut Vec<ConversionRoute>) {
     }
 }
 
+/// DXF / DWG exports and 3D mesh transcoding (#646).
+fn cad_routes(routes: &mut Vec<ConversionRoute>) {
+    let mut push = |id, sources, target, engine, op, schema: OptionSchema, summary| {
+        routes.push(ConversionRoute {
+            id,
+            sources,
+            operation: OperationKind::Convert,
+            target,
+            engine,
+            required_encoders: &[],
+            schema,
+            summary,
+            provider: RouteProvider::Vector { op, target },
+        });
+    };
+    let size = |target| match target {
+        FormatId::Png | FormatId::Jpeg => OptionSchema::new(vec![int_field(
+            "cad_size",
+            "Longest Side",
+            "Pixels along the longer side.",
+            (256, 8192, 2048),
+            VisibilityCondition::Always,
+        )]),
+        _ => OptionSchema::empty(),
+    };
+    let dwg = EngineTier::OptionalCli(ToolId::LibreDwg);
+    for (dxf_id, dwg_id, target) in [
+        ("cad.dxf.svg", "cad.dwg.svg", FormatId::Svg),
+        ("cad.dxf.pdf", "cad.dwg.pdf", FormatId::Pdf),
+        ("cad.dxf.png", "cad.dwg.png", FormatId::Png),
+        ("cad.dxf.jpeg", "cad.dwg.jpeg", FormatId::Jpeg),
+    ] {
+        push(
+            dxf_id,
+            &[FormatId::Dxf],
+            target,
+            EngineTier::BuiltIn,
+            VectorOp::Cad,
+            size(target),
+            "Export the 2D drawing",
+        );
+        push(
+            dwg_id,
+            &[FormatId::Dwg],
+            target,
+            dwg,
+            VectorOp::Cad,
+            size(target),
+            "Read DWG with LibreDWG, then export",
+        );
+    }
+    push(
+        "cad.dwg.dxf",
+        &[FormatId::Dwg],
+        FormatId::Dxf,
+        dwg,
+        VectorOp::Cad,
+        OptionSchema::empty(),
+        "Convert DWG to DXF with LibreDWG",
+    );
+
+    use crate::mesh_convert::SOURCES;
+    let encoding = || {
+        OptionSchema::new(vec![choice(
+            "encoding",
+            "Encoding",
+            "Binary files are smaller; text files are readable.",
+            MESH_ENCODINGS,
+        )])
+    };
+    // A same-format route would only re-encode, so each list skips itself.
+    for (id, target, skip) in [
+        ("mesh.obj", FormatId::Obj, FormatId::Obj),
+        ("mesh.stl", FormatId::Stl, FormatId::Stl),
+        ("mesh.ply", FormatId::Ply, FormatId::Ply),
+        ("mesh.glb", FormatId::Glb, FormatId::Glb),
+        ("mesh.gltf", FormatId::Gltf, FormatId::Gltf),
+    ] {
+        let sources: Vec<_> = SOURCES.iter().copied().filter(|&f| f != skip).collect();
+        let schema = match target {
+            FormatId::Stl | FormatId::Ply => encoding(),
+            _ => OptionSchema::empty(),
+        };
+        push(
+            id,
+            sources.leak(),
+            target,
+            EngineTier::BuiltIn,
+            VectorOp::Mesh,
+            schema,
+            "Convert the mesh geometry",
+        );
+    }
+    push(
+        "mesh.usdz",
+        SOURCES,
+        FormatId::Usdz,
+        EngineTier::NativeMacOS,
+        VectorOp::Mesh,
+        OptionSchema::empty(),
+        "Package as USDZ with macOS ModelIO",
+    );
+    for (id, target) in [
+        ("mesh.usdz.obj", FormatId::Obj),
+        ("mesh.usdz.stl", FormatId::Stl),
+        ("mesh.usdz.ply", FormatId::Ply),
+        ("mesh.usdz.glb", FormatId::Glb),
+    ] {
+        push(
+            id,
+            &[FormatId::Usdz],
+            target,
+            EngineTier::NativeMacOS,
+            VectorOp::Mesh,
+            match target {
+                FormatId::Stl | FormatId::Ply => encoding(),
+                _ => OptionSchema::empty(),
+            },
+            "Read USDZ with macOS ModelIO",
+        );
+    }
+}
+
 pub(super) fn all_routes() -> Vec<ConversionRoute> {
     let mut routes = Vec::new();
+    cad_routes(&mut routes);
 
     // --- Image: Tier 1 Built-in Rust (Convert) ---
     for target in [

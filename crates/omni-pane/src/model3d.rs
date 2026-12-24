@@ -1459,6 +1459,12 @@ impl ModelView {
     // --- #457 accessors for the shell-level verbs --------------------------
 
     /// The pixels of the frame currently on screen, for Export Snapshot.
+    /// Whether Export Mesh As… has geometry to read (#646). USDZ has no
+    /// viewport mesh here; ModelIO reads it.
+    pub(super) fn exportable_mesh(&self) -> bool {
+        self.mesh.is_some() || self.metadata.format == "USDZ"
+    }
+
     pub(super) fn snapshot_frame(&self) -> Option<Arc<image::RgbaImage>> {
         self.snapshot_rgba.clone()
     }
@@ -1570,6 +1576,7 @@ impl Render for ModelView {
         let rows = menu_rows(
             self.shell.load.probed && model3d::source_split_format(format),
             model3d::vision_handoff_available(macos_major_version()),
+            omni_core::convert::SourceInfo::from_path_hint(self.watch_path()).is_some(),
         );
         let run = self.shell.workspace_run.clone();
         surface
@@ -1581,6 +1588,7 @@ impl Render for ModelView {
 fn menu_rows(
     source_split: bool,
     vision_handoff: bool,
+    mesh_export: bool,
 ) -> Vec<crate::viewer_shell::ViewerMenuEntry> {
     ViewerMenuBuilder::registry(|cmd| match cmd {
         Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ToggleSourceSplit)) => source_split,
@@ -1588,6 +1596,7 @@ fn menu_rows(
             vision_handoff
         }
         Command::Viewer(v) => v.kind() == ViewerKind::Model3d,
+        Command::ExportMesh => mesh_export,
         _ => false,
     })
     .build()
@@ -1825,12 +1834,12 @@ mod tests {
             rows.iter()
                 .any(|e| matches!(e, ViewerMenuEntry::Row(row) if row.command == target))
         };
-        let hidden = menu_rows(false, false);
+        let hidden = menu_rows(false, false, false);
         assert!(!has(&hidden, Model3dCommand::ToggleSourceSplit));
         assert!(!has(&hidden, Model3dCommand::PreviewOnVisionPro));
         assert!(has(&hidden, Model3dCommand::ExportSnapshotPng));
 
-        let shown = menu_rows(true, true);
+        let shown = menu_rows(true, true, true);
         assert!(has(&shown, Model3dCommand::ToggleSourceSplit));
         assert!(has(&shown, Model3dCommand::PreviewOnVisionPro));
     }

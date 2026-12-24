@@ -696,6 +696,9 @@ fn format_from_extension(path: &Path) -> Option<&'static str> {
         Some("TIFF")
     } else if ext.eq_ignore_ascii_case("svg") {
         Some("SVG")
+    } else if ext.eq_ignore_ascii_case("dxf") {
+        // Drawings share the vector surface (#646).
+        Some("DXF")
     } else if ext.eq_ignore_ascii_case("heic") {
         Some("HEIC")
     } else if ext.eq_ignore_ascii_case("heif") || ext.eq_ignore_ascii_case("hif") {

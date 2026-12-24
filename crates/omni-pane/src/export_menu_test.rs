@@ -564,7 +564,7 @@ fn directory_terminal_and_model_rows_follow_their_state(cx: &mut TestAppContext)
     assert!(export_labels(&window, &workspace, cx).is_empty());
     open(&window, &workspace, dir.join("tri.obj"), cx);
     wait_for(cx, "the model frame", |cx| {
-        export_labels(&window, &workspace, cx) == ["Export Snapshot as PNG"]
+        export_labels(&window, &workspace, cx) == ["Export Mesh As…", "Export Snapshot as PNG"]
     });
 
     window

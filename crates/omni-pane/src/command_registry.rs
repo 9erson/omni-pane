@@ -1176,6 +1176,22 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     export(
+        "Export Drawing as SVG…",
+        Command::ExportDrawingSvg,
+        CommandScope::Always,
+    ),
+    export(
+        "Export Drawing as PDF…",
+        Command::ExportDrawingPdf,
+        CommandScope::Always,
+    ),
+    export(
+        "Export Drawing as PNG…",
+        Command::ExportDrawingPng,
+        CommandScope::Always,
+    ),
+    export("Export Mesh As…", Command::ExportMesh, CommandScope::Always),
+    export(
         "Export SVG as Vector PDF…",
         Command::ExportSvgPdf,
         CommandScope::Always,
@@ -2866,6 +2882,10 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ExportSvgPdf,
     Command::OptimizeSvg,
     Command::TraceImage,
+    Command::ExportDrawingSvg,
+    Command::ExportDrawingPdf,
+    Command::ExportDrawingPng,
+    Command::ExportMesh,
     Command::BatchConvert,
     Command::BatchOptimize,
     Command::WatermarkImage,
@@ -3982,7 +4002,13 @@ pub(crate) fn command_applies_with_facts(
     // #630: the named vector verbs follow the tab's own file.
     if matches!(
         command,
-        Command::ExportSvgPdf | Command::OptimizeSvg | Command::TraceImage
+        Command::ExportSvgPdf
+            | Command::OptimizeSvg
+            | Command::TraceImage
+            | Command::ExportDrawingSvg
+            | Command::ExportDrawingPdf
+            | Command::ExportDrawingPng
+            | Command::ExportMesh
     ) {
         let path = match tab.map(|t| &t.resource) {
             Some(Resource::Media { path, .. }) => Some(path.as_path()),

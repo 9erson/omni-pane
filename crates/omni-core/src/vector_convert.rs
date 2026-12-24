@@ -11,6 +11,7 @@ mod trace;
 pub use optimize::{MAX_SVG_BYTES, optimize_svg};
 pub use trace::{MAX_TRACE_PIXELS, TraceDetail, TraceMode, trace_image};
 
+use crate::convert::exec::SvgSize;
 use crate::convert::{FormatId, OptionValue, OptionValues};
 use crate::jobs::{Collision, JobContext, JobStage};
 use crate::tools::{ToolId, ToolLimits, ToolRegistry};
@@ -28,6 +29,10 @@ pub enum VectorOp {
     PostScript,
     /// WMF and EMF.
     Metafile,
+    /// DXF, and DWG through LibreDWG (#646).
+    Cad,
+    /// 3D mesh transcoding (#646).
+    Mesh,
 }
 
 /// Turns an SVG file into PDF bytes. The renderer lives in the app crate,
@@ -102,6 +107,13 @@ pub fn execute(
             }
             write(&out, traced.svg.as_bytes())?;
         }
+        VectorOp::Cad => {
+            note = cad(target, source, stage, &out, values, tools, cancelled)?;
+        }
+        VectorOp::Mesh => {
+            let ascii = values.get("encoding").and_then(OptionValue::as_choice) == Some("ascii");
+            note = Some(crate::mesh_convert::convert(source, &out, target, ascii)?.message());
+        }
         VectorOp::PostScript | VectorOp::Metafile => {
             return engines(op, target, source, stage, values, tools, cancelled);
         }
@@ -110,6 +122,65 @@ pub fn execute(
         files: vec![out],
         note,
     })
+}
+
+/// DXF (or DWG, or an already projected SVG draft) to `target`.
+fn cad(
+    target: FormatId,
+    source: &Path,
+    stage: &JobStage,
+    out: &Path,
+    values: &OptionValues,
+    tools: &ToolRegistry,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<String>, String> {
+    let extension = source.extension().unwrap_or_default().to_ascii_lowercase();
+    let mut dxf = source.to_path_buf();
+    if extension == "dwg" {
+        let folder = stage.file("dwg");
+        std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+        dxf = folder.join("drawing.dxf");
+        tools
+            .command(ToolId::LibreDwg)
+            .map_err(|e| e.to_string())?
+            .args([OsString::from("-o"), dxf.clone().into(), source.into()])
+            .output(&folder)
+            .run(&LIMITS, cancelled)
+            .map_err(|e| e.to_string())?;
+        if target == FormatId::Dxf {
+            std::fs::rename(&dxf, out).map_err(|e| e.to_string())?;
+            return Ok(None);
+        }
+    }
+    let mut note = None;
+    // A viewer draft already has its hidden layers left out.
+    let svg = if extension == "svg" {
+        std::fs::read_to_string(source).map_err(|e| e.to_string())?
+    } else {
+        let drawing = crate::cad::read(&dxf)?;
+        if drawing.skipped > 0 {
+            note = Some(format!("{} entities were not drawn", drawing.skipped));
+        }
+        drawing.svg(&drawing.off_layers())
+    };
+    match target {
+        FormatId::Svg => write(out, svg.as_bytes())?,
+        FormatId::Pdf => write(out, &crate::svg_render::text_to_pdf(&svg)?)?,
+        FormatId::Png | FormatId::Jpeg => {
+            let side = int(values, "cad_size", 2048).clamp(256, 8192) as u32;
+            let pixels = crate::svg_render::rasterize_text(&svg, SvgSize::AtLeast(side))?;
+            // The sheet is opaque, so JPEG loses no transparency.
+            let pixels = image::DynamicImage::ImageRgba8(pixels);
+            match target {
+                FormatId::Png => pixels.save_with_format(out, image::ImageFormat::Png),
+                _ => image::DynamicImage::ImageRgb8(pixels.into_rgb8())
+                    .save_with_format(out, image::ImageFormat::Jpeg),
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        other => return Err(format!("{} is not a drawing export", other.label())),
+    }
+    Ok(note)
 }
 
 /// Publishes the staged files: the first as `wanted`, later pages beside it.

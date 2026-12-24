@@ -169,7 +169,11 @@ impl ToolCommand {
                 "--nolockcheck",
                 "--nofirststartwizard",
             ],
-            ToolId::Inkscape | ToolId::Calibre | ToolId::FontForge | ToolId::PyFtSubset => &[],
+            ToolId::Inkscape
+            | ToolId::Calibre
+            | ToolId::FontForge
+            | ToolId::PyFtSubset
+            | ToolId::LibreDwg => &[],
         };
         let profile = (self.tool == ToolId::LibreOffice)
             .then(|| url::Url::from_directory_path(scratch.join("profile")).ok())

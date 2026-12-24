@@ -867,3 +867,139 @@ fn animated_gif_tabs_export_every_frame_and_convert_to_animated_webp(cx: &mut Te
     assert_eq!(animation.frames.len(), 2);
     assert_eq!(std::fs::read(h.dir.path().join("clip.gif")).unwrap(), gif);
 }
+
+/// Two layers, `walls` and `notes`, each holding one line (#646).
+fn dxf_bytes() -> Vec<u8> {
+    let mut out = String::from("0\nSECTION\n2\nENTITIES\n");
+    for (layer, y) in [("walls", 0), ("notes", 40)] {
+        out.push_str(&format!(
+            "0\nLINE\n8\n{layer}\n10\n0\n20\n{y}\n11\n100\n21\n{y}\n"
+        ));
+    }
+    out.push_str("0\nENDSEC\n0\nEOF\n");
+    out.into_bytes()
+}
+
+fn image_rows(h: &Harness, cx: &mut TestAppContext) -> Vec<(String, String)> {
+    cx.update(|cx| {
+        let ws = h.workspace.read(cx);
+        match ws.views.get(&ws.state.current()) {
+            Some(crate::tab_view::TabView::Image(view)) => view.read(cx).metadata(),
+            _ => panic!("drawing must open in the image viewer"),
+        }
+    })
+}
+
+#[gpui::test]
+fn dxf_opens_with_layers_and_exports_what_is_shown(cx: &mut TestAppContext) {
+    use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+    let original = dxf_bytes();
+    let h = harness(
+        cx,
+        &[("plan.dxf", original.clone())],
+        ToolCapabilities::default(),
+    );
+    let layers = |rows: Vec<(String, String)>| {
+        rows.into_iter()
+            .find(|(k, _)| k == "Layers")
+            .map(|(_, v)| v)
+    };
+    assert_eq!(layers(image_rows(&h, cx)).as_deref(), Some("2 of 2 shown"));
+    for label in [
+        "Export Drawing as SVG…",
+        "Export Drawing as PDF…",
+        "Export Drawing as PNG…",
+    ] {
+        assert!(h.offers(cx, label), "{label}");
+    }
+    assert!(!h.offers(cx, "Export SVG as Vector PDF…"));
+    assert!(!h.offers(cx, "Export Mesh As…"));
+
+    // `notes` sorts first.
+    h.run(
+        cx,
+        Command::Viewer(ViewerCommand::Image(ImageViewCommand::ToggleDrawingLayer(
+            0,
+        ))),
+    );
+    assert_eq!(layers(image_rows(&h, cx)).as_deref(), Some("1 of 2 shown"));
+
+    // The viewer's own Export… draws the projection, not the file's bytes.
+    let job = cx.update(|cx| match h.workspace.read(cx).views.values().next() {
+        Some(crate::tab_view::TabView::Image(view)) => {
+            view.read(cx)
+                .export_job(omni_core::image_export::ExportSettings::for_format(
+                    omni_core::image_export::ExportFormat::Png,
+                ))
+        }
+        _ => None,
+    });
+    assert!(job.expect("export job")().is_ok());
+
+    h.run(cx, Command::ExportDrawingSvg);
+    h.confirm(cx);
+    let svg = std::fs::read_to_string(h.dir.path().join("plan.svg")).unwrap();
+    assert!(svg.contains("data-layer=\"walls\""));
+    assert!(!svg.contains("data-layer=\"notes\""));
+    h.run(cx, Command::ExportDrawingPdf);
+    h.confirm(cx);
+    assert!(
+        std::fs::read(h.dir.path().join("plan.pdf"))
+            .unwrap()
+            .starts_with(b"%PDF-")
+    );
+    h.run(cx, Command::ExportDrawingPng);
+    h.confirm(cx);
+    let png = image::open(h.dir.path().join("plan.png")).unwrap();
+    assert_eq!(png.width(), 2048);
+    assert_eq!(
+        std::fs::read(h.dir.path().join("plan.dxf")).unwrap(),
+        original
+    );
+}
+
+#[gpui::test]
+fn mesh_tabs_export_through_the_sheet(cx: &mut TestAppContext) {
+    let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    let h = harness(cx, &[("part.obj", obj.into())], ToolCapabilities::default());
+    assert!(h.offers(cx, "Export Mesh As…"));
+    assert!(!h.offers(cx, "Export Drawing as SVG…"));
+    h.run(cx, Command::ExportMesh);
+    h.window
+        .update(cx, |_, window, cx| {
+            workspace_select_target(&h.workspace, FormatId::Stl, window, cx)
+        })
+        .unwrap();
+    h.confirm(cx);
+    assert_eq!(
+        std::fs::read(h.dir.path().join("part.stl")).unwrap().len(),
+        84 + 50
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.dir.path().join("part.obj")).unwrap(),
+        obj
+    );
+}
+
+#[gpui::test]
+fn dwg_files_say_which_tool_is_missing(cx: &mut TestAppContext) {
+    let h = harness(
+        cx,
+        &[("plan.dwg", b"AC1032 not a real drawing".to_vec())],
+        ToolCapabilities::default(),
+    );
+    h.run(cx, Command::Convert);
+    cx.update(|cx| {
+        let Some(Overlay::Convert(sheet)) = h.workspace.read(cx).overlay() else {
+            panic!("ConvertSheet did not open");
+        };
+        assert!(sheet.targets.iter().all(|t| !t.availability.is_available()));
+        assert!(
+            sheet.targets[0]
+                .availability
+                .reason()
+                .unwrap()
+                .contains("LibreDWG")
+        );
+    });
+}

@@ -86,6 +86,15 @@ pub enum FormatId {
     Ai,
     Wmf,
     Emf,
+    // 2D CAD and 3D meshes (#646)
+    Dxf,
+    Dwg,
+    Obj,
+    Stl,
+    Ply,
+    Glb,
+    Gltf,
+    Usdz,
     // Audio
     Wav,
     Flac,
@@ -169,6 +178,14 @@ impl FormatId {
         Self::Ai,
         Self::Wmf,
         Self::Emf,
+        Self::Dxf,
+        Self::Dwg,
+        Self::Obj,
+        Self::Stl,
+        Self::Ply,
+        Self::Glb,
+        Self::Gltf,
+        Self::Usdz,
         Self::Wav,
         Self::Flac,
         Self::Mp3,
@@ -244,6 +261,14 @@ impl FormatId {
             Self::Svg | Self::Eps | Self::Ps | Self::Ai | Self::Wmf | Self::Emf => {
                 FormatCategory::Vector
             }
+            Self::Dxf
+            | Self::Dwg
+            | Self::Obj
+            | Self::Stl
+            | Self::Ply
+            | Self::Glb
+            | Self::Gltf
+            | Self::Usdz => FormatCategory::Cad3d,
             Self::Wav
             | Self::Flac
             | Self::Mp3
@@ -320,6 +345,14 @@ impl FormatId {
             Self::Ai => "Illustrator",
             Self::Wmf => "WMF",
             Self::Emf => "EMF",
+            Self::Dxf => "DXF",
+            Self::Dwg => "DWG",
+            Self::Obj => "OBJ",
+            Self::Stl => "STL",
+            Self::Ply => "PLY",
+            Self::Glb => "GLB",
+            Self::Gltf => "glTF",
+            Self::Usdz => "USDZ",
             Self::Wav => "WAV",
             Self::Flac => "FLAC",
             Self::Mp3 => "MP3",
@@ -403,6 +436,14 @@ impl FormatId {
             Self::Ai => &["ai"],
             Self::Wmf => &["wmf"],
             Self::Emf => &["emf"],
+            Self::Dxf => &["dxf"],
+            Self::Dwg => &["dwg"],
+            Self::Obj => &["obj"],
+            Self::Stl => &["stl"],
+            Self::Ply => &["ply"],
+            Self::Glb => &["glb"],
+            Self::Gltf => &["gltf"],
+            Self::Usdz => &["usdz"],
             Self::Wav => &["wav"],
             Self::Flac => &["flac"],
             Self::Mp3 => &["mp3"],
@@ -492,6 +533,7 @@ impl FormatId {
                 "ICNS" => Some(Self::Icns),
                 "JP2" => Some(Self::Jpeg2000),
                 "SVG" => Some(Self::Svg),
+                "DXF" => Some(Self::Dxf),
                 _ => None,
             };
         }
@@ -899,6 +941,9 @@ impl ConversionRoute {
                         reason: match self.provider {
                             RouteProvider::Video { .. } => crate::video_convert::UNAVAILABLE,
                             RouteProvider::WebPdf => crate::web_pdf::UNAVAILABLE,
+                            RouteProvider::Vector {
+                                op: VectorOp::Mesh, ..
+                            } => crate::mesh_convert::USDZ_UNAVAILABLE,
                             _ => "Requires macOS ImageIO (unavailable on this platform)",
                         }
                         .into(),
@@ -1316,6 +1361,21 @@ pub fn fidelity_notes(
             detail: detail.into(),
         };
         match op {
+            VectorOp::Cad => notes.push(info(
+                "Flat 2D projection",
+                "Geometry and text are drawn on white, grouped by layer. Line types, hatches, \
+                 dimensions and fonts are not reproduced.",
+            )),
+            VectorOp::Mesh => notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Geometry only".into(),
+                detail: match target {
+                    FormatId::Stl => "STL omits colors, UVs, textures and materials.".into(),
+                    _ => "Materials, textures, UVs, colors, normals and the node hierarchy are \
+                          not carried over."
+                        .into(),
+                },
+            }),
             VectorOp::Trace => notes.push(FidelityNote {
                 severity: FidelitySeverity::Warning,
                 title: "Tracing approximates".into(),

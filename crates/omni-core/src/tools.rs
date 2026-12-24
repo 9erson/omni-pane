@@ -29,10 +29,11 @@ pub enum ToolId {
     Calibre,
     FontForge,
     PyFtSubset,
+    LibreDwg,
 }
 
 impl ToolId {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Ffmpeg,
         Self::Ffprobe,
         Self::Ghostscript,
@@ -43,6 +44,7 @@ impl ToolId {
         Self::Calibre,
         Self::FontForge,
         Self::PyFtSubset,
+        Self::LibreDwg,
     ];
 
     /// The name to show, such as in "Install Ghostscript to…".
@@ -58,6 +60,7 @@ impl ToolId {
             Self::Calibre => "Calibre",
             Self::FontForge => "FontForge",
             Self::PyFtSubset => "fontTools",
+            Self::LibreDwg => "LibreDWG",
         }
     }
 
@@ -73,6 +76,7 @@ impl ToolId {
             Self::Calibre => "ebook-convert",
             Self::FontForge => "fontforge",
             Self::PyFtSubset => "pyftsubset",
+            Self::LibreDwg => "dwg2dxf",
         }
     }
 
@@ -89,6 +93,7 @@ impl ToolId {
             Self::Calibre => "Ebooks",
             Self::FontForge => "Font conversion",
             Self::PyFtSubset => "Font subsetting, WOFF2",
+            Self::LibreDwg => "DWG drawings",
         }
     }
 
@@ -101,7 +106,8 @@ impl ToolId {
             | Self::LibreOffice
             | Self::Pandoc
             | Self::Inkscape
-            | Self::Calibre => Some(&["--version"]),
+            | Self::Calibre
+            | Self::LibreDwg => Some(&["--version"]),
             Self::PyFtSubset => None,
         }
     }

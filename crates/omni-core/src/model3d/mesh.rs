@@ -18,13 +18,27 @@ pub struct Mesh {
 
 impl Mesh {
     pub fn load(format: &str, bytes: &[u8]) -> Result<Self, &'static str> {
+        Self::read(format, bytes, false)
+    }
+
+    /// Like [`Mesh::load`], with glTF node transforms and instances applied,
+    /// for conversion (#646).
+    pub(crate) fn load_placed(format: &str, bytes: &[u8]) -> Result<Self, &'static str> {
+        Self::read(format, bytes, true)
+    }
+
+    pub(crate) fn triangles(&self) -> &[[Point; 3]] {
+        &self.triangles
+    }
+
+    fn read(format: &str, bytes: &[u8], placed: bool) -> Result<Self, &'static str> {
         if bytes.len() as u64 > MESH_LIMIT {
             return Err("Viewport limit is 16 MiB.");
         }
         let mut mesh = Self::default();
         match format {
             "OBJ" => mesh.obj(bytes),
-            "glTF" | "GLB" => mesh.gltf(bytes, format == "GLB"),
+            "glTF" | "GLB" => mesh.gltf(bytes, format == "GLB", placed),
             "STL (binary)" => mesh.binary_stl(bytes),
             "STL (ASCII)" => mesh.ascii_stl(bytes),
             "PLY (ASCII)" | "PLY (binary)" => mesh.ply(bytes),
@@ -321,7 +335,7 @@ impl<'a> Accessor<'a> {
 }
 
 impl Mesh {
-    fn gltf(&mut self, bytes: &[u8], binary: bool) -> Option<()> {
+    fn gltf(&mut self, bytes: &[u8], binary: bool, placed: bool) -> Option<()> {
         let (json, chunk) = if binary {
             let end = 20usize.checked_add(super::le32(bytes, 12)? as usize)?;
             if bytes.get(end + 4..end + 8)? != b"BIN\0" {
@@ -364,7 +378,16 @@ impl Mesh {
             None => Cow::Borrowed(chunk?),
         };
         let bin = bin.get(..number(&buffer["byteLength"])?)?;
-        for mesh in doc["meshes"].as_array()? {
+        let meshes = doc["meshes"].as_array()?;
+        let instances = if placed {
+            instances(&doc, meshes.len())?
+        } else {
+            (0..meshes.len()).map(|i| (i, IDENTITY)).collect()
+        };
+        for (mesh, matrix) in instances {
+            let mesh = meshes.get(mesh)?;
+            // A mirroring transform reverses the winding.
+            let flipped = determinant(&matrix) < 0.0;
             for prim in mesh["primitives"].as_array()? {
                 if prim.get("mode").is_some_and(|v| v != 4) {
                     return None;
@@ -379,18 +402,124 @@ impl Mesh {
                     return None;
                 }
                 let vertex = |i| {
-                    float3(positions.get(match &indices {
+                    let p = float3(positions.get(match &indices {
                         Some(a) => a.index(i)?,
                         None => i,
-                    })?)
+                    })?)?;
+                    Some(transform(&matrix, p))
                 };
                 for i in (0..count).step_by(3) {
-                    self.push([vertex(i)?, vertex(i + 1)?, vertex(i + 2)?])?;
+                    let (b, c) = if flipped {
+                        (i + 2, i + 1)
+                    } else {
+                        (i + 1, i + 2)
+                    };
+                    self.push([vertex(i)?, vertex(b)?, vertex(c)?])?;
                 }
             }
         }
         Some(())
     }
+}
+
+/// Column-major, as glTF stores it.
+type Matrix = [f64; 16];
+
+const IDENTITY: Matrix = [
+    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+];
+const MAX_INSTANCES: usize = 4096;
+
+fn numbers<const N: usize>(value: &Value, or: [f64; N]) -> Option<[f64; N]> {
+    let Some(value) = value.as_array() else {
+        return Some(or);
+    };
+    let values: Vec<f64> = value.iter().map(Value::as_f64).collect::<Option<_>>()?;
+    values.try_into().ok()
+}
+
+fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
+    std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[i / 4 * 4 + k]).sum())
+}
+
+fn local(node: &Value) -> Option<Matrix> {
+    if node.get("matrix").is_some() {
+        return numbers(&node["matrix"], IDENTITY);
+    }
+    let [tx, ty, tz] = numbers(&node["translation"], [0.; 3])?;
+    let [x, y, z, w] = numbers(&node["rotation"], [0., 0., 0., 1.])?;
+    let [sx, sy, sz] = numbers(&node["scale"], [1.; 3])?;
+    Some([
+        (1. - 2. * (y * y + z * z)) * sx,
+        2. * (x * y + z * w) * sx,
+        2. * (x * z - y * w) * sx,
+        0.,
+        2. * (x * y - z * w) * sy,
+        (1. - 2. * (x * x + z * z)) * sy,
+        2. * (y * z + x * w) * sy,
+        0.,
+        2. * (x * z + y * w) * sz,
+        2. * (y * z - x * w) * sz,
+        (1. - 2. * (x * x + y * y)) * sz,
+        0.,
+        tx,
+        ty,
+        tz,
+        1.,
+    ])
+}
+
+/// Every mesh the default scene places, with its world transform. A document
+/// without nodes places each mesh once, untransformed.
+fn instances(doc: &Value, meshes: usize) -> Option<Vec<(usize, Matrix)>> {
+    let Some(nodes) = doc["nodes"].as_array().filter(|n| !n.is_empty()) else {
+        return Some((0..meshes).map(|i| (i, IDENTITY)).collect());
+    };
+    let scene = doc.get("scene").map_or(Some(0), number)?;
+    let roots: Vec<usize> = match doc["scenes"][scene]["nodes"].as_array() {
+        Some(roots) => roots.iter().map(number).collect::<Option<_>>()?,
+        None => {
+            let children: std::collections::HashSet<usize> = nodes
+                .iter()
+                .filter_map(|n| n["children"].as_array())
+                .flatten()
+                .filter_map(number)
+                .collect();
+            (0..nodes.len()).filter(|i| !children.contains(i)).collect()
+        }
+    };
+    let mut stack: Vec<_> = roots.into_iter().map(|i| (i, IDENTITY)).collect();
+    let mut out = Vec::new();
+    let mut visited = 0;
+    while let Some((index, parent)) = stack.pop() {
+        // Also stops cycles.
+        visited += 1;
+        if visited > MAX_INSTANCES {
+            return None;
+        }
+        let node = nodes.get(index)?;
+        let world = multiply(&parent, &local(node)?);
+        if let Some(mesh) = node.get("mesh") {
+            out.push((number(mesh)?, world));
+        }
+        for child in node["children"].as_array().into_iter().flatten() {
+            if stack.len() >= MAX_INSTANCES {
+                return None;
+            }
+            stack.push((number(child)?, world));
+        }
+    }
+    Some(out)
+}
+
+fn determinant(m: &Matrix) -> f64 {
+    m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2])
+        + m[8] * (m[1] * m[6] - m[5] * m[2])
+}
+
+fn transform(m: &Matrix, p: Point) -> Point {
+    let [x, y, z] = p.map(f64::from);
+    std::array::from_fn(|i| (m[i] * x + m[4 + i] * y + m[8 + i] * z + m[12 + i]) as f32)
 }
 
 #[cfg(test)]
