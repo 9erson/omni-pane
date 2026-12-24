@@ -1,4 +1,4 @@
-# Word and OpenDocument documents
+# Word, OpenDocument and RTF documents
 
 DOCX and ODT files open in the same document viewer (#402): a reflowed Preview to read the body, the tab toolbar's Preview | Edit segments, and shared footer and Inspector summaries shaped like any other document tab. The Inspector lists document properties, editing mode, paragraphs, tables and known limits; the shared rows in the palette and context menu — zoom, Edit / Preview Document, Save Document — carry format-neutral labels. The DOCX-only verbs (Word outline, comments, revisions, embedded media, draft compare, and the Word exports) stay scoped to `.docx` tabs and never appear on ODT tabs.
 
@@ -11,6 +11,10 @@ Preview includes insertions and move destinations and hides deletions and move s
 ## ODT specifics
 
 Open an ODT in Preview to read the body mapped through the shared document-text model: headings, styled runs, nested lists, bounded tables and hyperlinks. Frames, tracked changes and any other markup outside the bounded model surface as omission notices in the notices area and the Inspector's Preview limits row — they never render as silently dropped content. The archive pager's raw `content.xml` preview is retired for `.odt` files; routing uses the `.odt` extension plus the package's zip `mimetype` member, so content wins over misnamed extensions.
+
+## RTF specifics
+
+RTF files open read-only in the same Preview: headings, inline formatting, lists, web links and simple tables, with Unicode escapes and Windows, Mac and East Asian code pages decoded. There is no Edit mode, save or export for RTF. The notice area names anything not shown, such as images, footnotes, headers, comments and hidden text. Reading stops at 32 MiB of source, 16 MiB of text or 20,000 blocks, and says the preview is truncated.
 
 ## Edit and Save
 

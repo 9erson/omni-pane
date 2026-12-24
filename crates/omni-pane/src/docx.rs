@@ -173,18 +173,21 @@ pub(crate) struct DocxDocument {
 pub(crate) enum DocFormat {
     Docx,
     Odt,
+    /// Open-only (#542): no Edit mode and no save path.
+    Rtf,
 }
 
 impl DocFormat {
     pub(crate) fn from_path(path: &Path) -> Self {
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("odt"))
-        {
-            Self::Odt
-        } else {
-            Self::Docx
+        match doc_format_from_extension(path) {
+            Some("ODT") => Self::Odt,
+            Some("RTF") => Self::Rtf,
+            _ => Self::Docx,
         }
+    }
+
+    pub(crate) fn is_editable(self) -> bool {
+        self != Self::Rtf
     }
 
     /// Label used in viewer status messages ("Word document"/"ODT document").
@@ -192,6 +195,7 @@ impl DocFormat {
         match self {
             Self::Docx => "Word document",
             Self::Odt => "ODT document",
+            Self::Rtf => "RTF document",
         }
     }
 }
@@ -206,6 +210,8 @@ pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands:
     };
     match cmd {
         DocCommand::Review(_) | DocCommand::Export(_) => format == DocFormat::Docx,
+        DocCommand::ToggleEdit | DocCommand::SaveEdits => format.is_editable(),
+        command if command.needs_edit_mode() => format.is_editable(),
         _ => true,
     }
 }
@@ -686,6 +692,15 @@ impl DocxDocument {
 
     fn notice(&self) -> String {
         let mut notes = Vec::new();
+        if self.format == DocFormat::Rtf {
+            if self.truncated {
+                notes.push("Preview truncated. The rest of this file is not shown.".to_owned());
+            }
+            if !self.review.omitted.is_empty() {
+                notes.push(format!("Not shown: {}.", self.review.omitted.join(", ")));
+            }
+            return notes.join(" ");
+        }
         if self.truncated {
             notes
                 .push("Preview truncated. Text editing and body exports are disabled.".to_string());
@@ -1487,8 +1502,32 @@ fn package_refusal(doc: &DocxDocument, protected: bool) -> Option<String> {
 pub(crate) fn load_doc(path: &Path) -> Result<(DocxDocument, Revision), String> {
     match DocFormat::from_path(path) {
         DocFormat::Odt => load_odt(path),
+        DocFormat::Rtf => load_rtf(path),
         DocFormat::Docx => load_docx(path),
     }
+}
+
+/// Loads the bounded prefix of an `.rtf` file into the viewer's blocks.
+fn load_rtf(path: &Path) -> Result<(DocxDocument, Revision), String> {
+    let failed = |err: std::io::Error| {
+        crate::file_watch::short_error(&err.to_string(), "Unable to open document")
+    };
+    if !fs::metadata(path).map_err(failed)?.is_file() {
+        return Err("Not a regular file".into());
+    }
+    let revision = Revision::read(path);
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(failed)?
+        .take(omni_core::rtf::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    let rtf = omni_core::rtf::read_rtf(&bytes).map_err(|err| err.to_string())?;
+    let mut doc = doc_document_from_model(DocFormat::Rtf, &rtf.model);
+    doc.truncated = rtf.truncated;
+    doc.review.omitted = rtf.omissions;
+    revision.check(path)?;
+    Ok((doc, revision))
 }
 
 /// Loads an `.odt` package through `omni_core::odt` and maps the shared
@@ -1516,16 +1555,25 @@ fn load_odt(path: &Path) -> Result<(DocxDocument, Revision), String> {
     Ok((doc, revision))
 }
 
-/// Maps an omni-core ODT document into the viewer's local block types.
+/// Maps an ODT document into the viewer, with its save verdict.
+fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
+    let mut doc = doc_document_from_model(DocFormat::Odt, &odt.model);
+    (doc.mode, doc.save_refusal) = match omni_core::odt::save_verdict(&odt) {
+        omni_core::odt::SaveVerdict::Editable => (EditMode::Styled, None),
+        omni_core::odt::SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
+    };
+    doc
+}
+
+/// Maps a shared-model document into the viewer's local block types.
 /// Headings, styled runs and list marks carry over directly; ordered-list
 /// numbers are assigned here (per depth, reset when nesting drops), and
 /// table cells keep one paragraph per cell line at colspan 1.
-fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
+fn doc_document_from_model(format: DocFormat, model: &SharedDocument) -> DocxDocument {
     let mut counters = ListCounters::default();
     let mut paragraphs = 0u32;
     let mut tables = 0u32;
-    let blocks: Vec<Block> = odt
-        .model
+    let blocks: Vec<Block> = model
         .blocks
         .iter()
         .map(|block| match block {
@@ -1595,17 +1643,13 @@ fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
             }
         })
         .collect();
-    let (mode, save_refusal) = match omni_core::odt::save_verdict(&odt) {
-        omni_core::odt::SaveVerdict::Editable => (EditMode::Styled, None),
-        omni_core::odt::SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
-    };
     let mut doc = DocxDocument {
-        format: DocFormat::Odt,
+        format,
         blocks,
         words: 0,
         text: String::new(),
         model: SharedDocument::default(),
-        mode,
+        mode: EditMode::CopyOnly,
         raw: Default::default(),
         heading_styles: Default::default(),
         review: Review::default(),
@@ -1616,7 +1660,7 @@ fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
         tables,
         images_shown: 0,
         truncated: false,
-        save_refusal,
+        save_refusal: None,
     };
     doc.collect_text();
     doc
@@ -1653,6 +1697,8 @@ const BODY_LINE_HEIGHT: f32 = 1.55;
 const IMAGE_MAX_HEIGHT: f32 = 480.;
 const LIST_LEVEL_INDENT: f32 = 20.;
 const LIST_MARKER_WIDTH: f32 = 26.;
+
+const RTF_READ_ONLY: &str = "RTF files are read-only.";
 
 /// The authored size the reading size stands for: Word's default body size.
 const BODY_POINTS: f32 = 11.;
@@ -2468,6 +2514,10 @@ impl DocxView {
     }
 
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.format.is_editable() {
+            self.status(RTF_READ_ONLY, cx);
+            return;
+        }
         self.panel = None;
         if !self.editing && !self.edit_loaded {
             let Some(doc) = self.doc.clone() else {
@@ -2518,12 +2568,14 @@ impl DocxView {
                     docx_edit::COPY_GUIDANCE
                 )
             }
-            DocFormat::Odt => doc
+            DocFormat::Odt | DocFormat::Rtf => doc
                 .save_refusal
                 .clone()
-                .unwrap_or_else(|| "Cannot save this ODT document.".into()),
+                .unwrap_or_else(|| format!("Cannot save this {}.", format.label())),
         };
-        let failure = if self.shell.flow.is_saving() {
+        let failure = if !self.format.is_editable() {
+            Some(RTF_READ_ONLY.to_owned())
+        } else if self.shell.flow.is_saving() {
             Some("A save is already in progress.".to_owned())
         } else if !self.edit_loaded || self.basis.is_none() || self.loaded.is_none() {
             Some("Load the document in Edit before saving.".to_owned())
@@ -2576,6 +2628,7 @@ impl DocxView {
                         crate::odt_edit::save_odt_atomic(&path, expected, &basis.raw, &draft)
                             .map(|(saved, revision)| (doc_document_from_odt(saved), revision))
                     }
+                    DocFormat::Rtf => Err(RTF_READ_ONLY.to_owned()),
                 };
                 result
                     .map(|(mut doc, revision)| {
@@ -2678,6 +2731,7 @@ impl DocxView {
             rows.push((
                 "Editing".into(),
                 match (self.format, doc.mode) {
+                    (DocFormat::Rtf, _) => "Read-only".into(),
                     (DocFormat::Odt, EditMode::CopyOnly) => "Save refused".into(),
                     _ => doc.mode.label().into(),
                 },
@@ -3273,6 +3327,9 @@ impl TabCapabilities for gpui::Entity<DocxView> {
     ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
         use omni_core::tab_toolbar::ToolbarViewKind;
         let view = self.read(cx);
+        if !view.format.is_editable() {
+            return None;
+        }
         Some((ToolbarViewKind::Word, view.is_editing(), view.is_dirty(cx)))
     }
 

@@ -99,6 +99,9 @@ pub(crate) enum CommandScope {
     /// carries the `.docx` extension, so review panels and Word exports stay
     /// off ODT tabs while shared doc rows remain.
     DocxDocument,
+    /// Edit and save verbs (#542): a doc tab in a format that can be
+    /// written. RTF is read-only and never offers them.
+    EditableDocument,
 }
 
 /// What the Files surfaces offer the applicability gate.
@@ -869,53 +872,53 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Edit / Preview Document",
         doc(DocCommand::ToggleEdit),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     spec(
         "Save Document",
         doc(DocCommand::SaveEdits),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     // #534: draft verbs, live in Edit mode only.
     spec(
         "Undo Document Edit",
         doc(DocCommand::Undo),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     spec(
         "Redo Document Edit",
         doc(DocCommand::Redo),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     spec(
         "Bold",
         doc(DocCommand::Bold),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     spec(
         "Italic",
         doc(DocCommand::Italic),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     spec(
         "Underline",
         doc(DocCommand::Underline),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     spec(
         "Strikethrough",
         doc(DocCommand::Strikethrough),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     spec(
         "Cycle Heading Level",
         doc(DocCommand::CycleHeading),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     spec(
         "Toggle List",
         doc(DocCommand::ToggleList),
-        CommandScope::Viewer(ViewerKind::Doc),
+        CommandScope::EditableDocument,
     ),
     // #402: the review panels and Word exports are DOCX-only verbs; the
     // `DocxDocument` scope keeps them off ODT tabs while the shared rows
@@ -1860,6 +1863,7 @@ pub(crate) fn requires_loaded_view(command: &Command) -> bool {
                     | CommandScope::MarkdownSource
                     | CommandScope::Markdown
                     | CommandScope::Viewer(_)
+                    | CommandScope::EditableDocument
             )
     })
 }
@@ -1956,6 +1960,9 @@ pub(crate) fn scope_applies(
             })
         ),
         CommandScope::Viewer(kind) => viewer.is_some_and(|(owner, _)| owner == kind),
+        CommandScope::EditableDocument => viewer.is_some_and(|(kind, path)| {
+            kind == ViewerKind::Doc && crate::docx::DocFormat::from_path(path).is_editable()
+        }),
         // #402: a doc tab whose file is a `.docx`. Gate on the tab's own
         // extension — the format the viewer loaded — not on the active path.
         CommandScope::DocxDocument => viewer.is_some_and(|(kind, path)| {

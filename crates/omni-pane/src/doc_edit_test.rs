@@ -419,3 +419,80 @@ fn reading_position_survives_reopening_and_restart(cx: &mut TestAppContext) {
         assert!(position(&f, cx).block <= 2);
     }
 }
+
+#[gpui::test]
+fn rtf_opens_read_only_without_any_edit_or_save_verb(cx: &mut TestAppContext) {
+    use crate::docx::{DocFormat, doc_menu_row_applies};
+    let f = Fixture::open(cx, "letter.rtf", |path| {
+        std::fs::write(
+            path,
+            br"{\rtf1\ansi {\b Caf\'e9} \u26085?{\footnote n}\par two}",
+        )
+        .unwrap();
+    });
+    let bytes = std::fs::read(&f.path).unwrap();
+    let view = f.view(cx);
+    let notice = cx.update(|cx| view.read(cx).metadata());
+    assert!(notice.contains(&("Preview limits".into(), "Not shown: footnotes.".into())));
+    assert!(notice.contains(&("Editing".into(), "Read-only".into())));
+    assert_eq!(
+        omni_core::document_text::plain_text(&f.on_disk()),
+        "Café 日\n\ntwo"
+    );
+
+    // No Edit toolbar, and only zoom rows in the palette and menu.
+    let toolbar = cx.update(|cx| {
+        let workspace = f.workspace.read(cx);
+        workspace.tab_toolbar_descriptor(workspace.state.current(), cx)
+    });
+    assert!(toolbar.is_none());
+    let rows: Vec<Command> = f
+        .palette(cx)
+        .into_iter()
+        .filter(|row| matches!(row, Command::Viewer(ViewerCommand::Doc(_))))
+        .collect();
+    assert!(rows.contains(&doc(DocCommand::ZoomIn)));
+    for row in &rows {
+        assert!(doc_menu_row_applies(DocFormat::Rtf, row), "{row:?}");
+    }
+    for verb in [
+        DocCommand::ToggleEdit,
+        DocCommand::SaveEdits,
+        DocCommand::Bold,
+        DocCommand::Export(crate::docx::DocExport::Text),
+    ] {
+        assert!(!rows.contains(&doc(verb)), "{verb:?}");
+        assert!(!doc_menu_row_applies(DocFormat::Rtf, &doc(verb)));
+        f.run(cx, verb);
+    }
+    // Even called directly, neither path does anything.
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_doc_command(DocCommand::ToggleEdit, window, cx);
+                assert!(!view.is_editing());
+                view.apply_doc_command(DocCommand::SaveEdits, window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(f.status(cx), "RTF files are read-only.");
+    f.command(cx, Command::Save);
+    assert_eq!(std::fs::read(&f.path).unwrap(), bytes);
+}
+
+#[test]
+fn truncated_and_foreign_rtf_say_so() {
+    let dir = std::env::temp_dir().join(format!("omni-rtf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cut.rtf");
+    std::fs::write(&path, br"{\rtf1 kept {\b tail").unwrap();
+    let (doc, _) = crate::docx::load_doc(&path).unwrap();
+    assert!(doc.truncated && doc.text == "kept tail");
+    std::fs::write(&path, b"just text").unwrap();
+    assert_eq!(
+        crate::docx::load_doc(&path).err().unwrap(),
+        "Not an RTF document"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

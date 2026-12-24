@@ -1195,6 +1195,8 @@ pub fn doc_format_from_extension(path: &Path) -> Option<&'static str> {
         Some("DOCX")
     } else if ext.eq_ignore_ascii_case("odt") {
         Some("ODT")
+    } else if ext.eq_ignore_ascii_case("rtf") {
+        Some("RTF")
     } else {
         None
     }
@@ -1372,6 +1374,14 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
         }
         Some(ty) if is_audio_mime(ty.mime_type()) => Some(ViewerKind::Audio),
         Some(ty) if is_doc_mime(ty.mime_type()) => Some(ViewerKind::Doc),
+        // RTF routes by extension (#542); RTF text under another name keeps
+        // that name's route.
+        Some(ty)
+            if ty.mime_type() == "application/rtf"
+                && doc_format_from_extension(path) == Some("RTF") =>
+        {
+            Some(ViewerKind::Doc)
+        }
         Some(ty)
             if image_format_from_mime(ty.mime_type(), format_from_extension(path)).is_some() =>
         {
@@ -2950,6 +2960,16 @@ mod tests {
         assert_eq!(doc_format_from_extension(Path::new("a.odt")), Some("ODT"));
         assert_eq!(doc_format_from_extension(Path::new("a.ODT")), Some("ODT"));
         assert_eq!(doc_format_from_extension(Path::new("a.docx")), Some("DOCX"));
+        assert_eq!(doc_format_from_extension(Path::new("a.RTF")), Some("RTF"));
+        let rtf = Some(&br"{\rtf1 text}"[..]);
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("a.rtf"), rtf),
+            Some(ViewerKind::Doc)
+        );
+        assert_ne!(
+            detect_kind_from_bytes(Path::new("a.txt"), rtf),
+            Some(ViewerKind::Doc)
+        );
         assert_eq!(doc_format_from_extension(Path::new("a.doc")), None);
     }
 
