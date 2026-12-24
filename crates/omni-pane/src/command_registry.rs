@@ -2033,37 +2033,37 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         audio(AudioCommand::EditWavCopy),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Export Audio to WAV",
         audio(AudioCommand::ExportWav),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Export Audio to FLAC",
         audio(AudioCommand::ExportFlac),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Export Audio to AAC in M4A",
         audio(AudioCommand::ExportAac),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Export Audio to MP3",
         audio(AudioCommand::ExportMp3),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Export Audio to Opus",
         audio(AudioCommand::ExportOpus),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Extract AAC Stream",
         audio(AudioCommand::ExtractAac),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Remux AAC to M4A",
         audio(AudioCommand::RemuxM4a),
         CommandScope::Viewer(ViewerKind::Audio),
@@ -2073,17 +2073,17 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         audio(AudioCommand::EditTags),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Export Tagged FLAC Copy",
         audio(AudioCommand::ExportTaggedFlac),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Export Audio Tags as JSON",
         audio(AudioCommand::ExportTags),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Export Cover as PNG",
         audio(AudioCommand::ExportArtwork),
         CommandScope::Viewer(ViewerKind::Audio),

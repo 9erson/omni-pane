@@ -3073,13 +3073,15 @@ impl Workspace {
         }
     }
 
-    /// PDF exports need a loaded document to have pages to write.
-    fn pdf_offers(&self, command: &Command, cx: &App) -> bool {
-        match self.views.get(&self.state.current()) {
-            Some(crate::tab_view::TabView::Pdf(view))
-                if crate::command_registry::is_export(command) =>
-            {
+    /// Exports that depend on the loaded content of a PDF or audio tab.
+    fn export_offered(&self, command: &Command, cx: &App) -> bool {
+        use crate::tab_view::TabView;
+        match (self.views.get(&self.state.current()), command) {
+            (Some(TabView::Pdf(view)), _) if crate::command_registry::is_export(command) => {
                 view.read(cx).is_loaded()
+            }
+            (Some(TabView::Audio(view)), Command::Viewer(ViewerCommand::Audio(command))) => {
+                view.read(cx).offers(*command)
             }
             _ => true,
         }
@@ -3556,7 +3558,7 @@ impl CommandGate<'_> {
                 Some(crate::tab_view::TabView::Doc(view)) if !view.read(self.cx).row_is_live(command)
             )
             && self.workspace.image_offers(command, self.cx)
-            && self.workspace.pdf_offers(command, self.cx)
+            && self.workspace.export_offered(command, self.cx)
             // #462: slideshow and Zoom All rows only exist when they
             // can act — the show for its own verbs, media tabs for
             // Zoom All.

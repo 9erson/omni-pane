@@ -1636,6 +1636,19 @@ impl AudioView {
 
     /// The audio player's own command surface, matched exhaustively over
     /// its sub-enum — no wildcard fallthrough over foreign viewer verbs.
+    /// Whether the probed source can serve `command`: stream copies need AAC
+    /// in the matching container and cover export needs a cover.
+    pub(crate) fn offers(&self, command: crate::viewer_commands::AudioCommand) -> bool {
+        use crate::viewer_commands::AudioCommand;
+        let aac_in = |format| self.meta.codec.as_deref() == Some("AAC") && self.format == format;
+        match command {
+            AudioCommand::ExtractAac => aac_in("M4A"),
+            AudioCommand::RemuxM4a => aac_in("AAC"),
+            AudioCommand::ExportArtwork => self.meta.artwork,
+            _ => true,
+        }
+    }
+
     pub fn apply_audio_command(
         &mut self,
         cmd: crate::viewer_commands::AudioCommand,

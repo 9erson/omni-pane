@@ -791,11 +791,6 @@ pub(crate) fn inspector_transforms(
                         | crate::viewer_commands::PdfCommand::RecognizeText
                 )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
                     crate::viewer_commands::AudioCommand::EditWavCopy
-                        | crate::viewer_commands::AudioCommand::ExportWav
-                        | crate::viewer_commands::AudioCommand::ExportFlac
-                        | crate::viewer_commands::AudioCommand::ExportAac
-                        | crate::viewer_commands::AudioCommand::ExportMp3
-                        | crate::viewer_commands::AudioCommand::ExportTags
                         | crate::viewer_commands::AudioCommand::CopyDetails
                 ))
             )

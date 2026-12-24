@@ -311,3 +311,60 @@ fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
     cx.simulate_new_path_selection(move |_| Some(chosen));
     wait_for(cx, "the book PDF", |_| out.exists());
 }
+
+/// One second of silent 8 kHz mono PCM.
+fn wav_bytes() -> Vec<u8> {
+    let data = vec![0u8; 16_000];
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend([16, 0, 0, 0, 1, 0, 1, 0]);
+    wav.extend(8_000u32.to_le_bytes());
+    wav.extend(16_000u32.to_le_bytes());
+    wav.extend([2, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+    wav
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn audio_rows_are_limited_to_what_the_source_supports(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, dir) = setup(cx);
+    std::fs::write(dir.join("tone.wav"), wav_bytes()).unwrap();
+    for (name, container) in [("tone.m4a", "m4af"), ("tone.aac", "adts")] {
+        let status = std::process::Command::new("/usr/bin/afconvert")
+            .args(["-f", container, "-d", "aac"])
+            .arg(dir.join("tone.wav"))
+            .arg(dir.join(name))
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+    }
+    let common = [
+        "Export Audio to WAV",
+        "Export Audio to FLAC",
+        "Export Audio to AAC in M4A",
+        "Export Audio to MP3",
+        "Export Audio to Opus",
+    ];
+    let tagged = ["Export Tagged FLAC Copy", "Export Audio Tags as JSON"];
+    for (name, extra) in [
+        ("tone.wav", None),
+        ("tone.m4a", Some("Extract AAC Stream")),
+        ("tone.aac", Some("Remux AAC to M4A")),
+    ] {
+        let expected: Vec<_> = common.into_iter().chain(extra).chain(tagged).collect();
+        open(&window, &workspace, dir.join(name), cx);
+        wait_for(cx, name, |cx| {
+            export_labels(&window, &workspace, cx) == expected
+        });
+        let inspector = inspector_labels(&workspace, cx);
+        assert_eq!(
+            inspector,
+            ["Edit a WAV Copy", "Copy Audio Technical Details"]
+        );
+    }
+}
