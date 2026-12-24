@@ -4,7 +4,7 @@
 //!   non-focus-stealing seam while keyboard focus stays in the Explorer.
 //! - Stepping onto a folder selects it without previewing, navigating or
 //!   altering expansion.
-//! - Enter on a file starts the in-row rename (`Command::Rename`, #373);
+//! - Enter on a file starts the in-row rename (`EditKind::Rename`, #373);
 //!   Enter on a folder toggles expansion without navigation.
 //! - Enter on a multi-selection batch-opens it instead of renaming (#335).
 //! - ⌘Down on a folder still opens it in a directory tab (`Navigate`);
@@ -13,6 +13,7 @@
 //! - Pure selection moves perform zero refreshes (`Changed` never fires
 //!   during stepping).
 
+use crate::files::EditKind;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -287,7 +288,7 @@ fn enter_and_command_down_routes(cx: &mut TestAppContext) {
     assert!(rec.borrow().opens.is_empty(), "Enter on a file never opens");
     assert_eq!(
         cx.update(|cx| files.read(cx).inline_edit_for_test()),
-        Some((Command::Rename, a.clone())),
+        Some((EditKind::Rename, a.clone())),
         "Enter on a single selected file starts the in-row rename"
     );
 }
@@ -397,7 +398,7 @@ fn directory_tab_enter_renames_files_and_drills_folders(cx: &mut TestAppContext)
     press(&window, cx, "enter");
     assert_eq!(
         cx.update(|cx| files.read(cx).inline_edit_for_test()),
-        Some((Command::Rename, deep)),
+        Some((EditKind::Rename, deep)),
         "Enter on a directory-tab file starts the in-row rename"
     );
 }

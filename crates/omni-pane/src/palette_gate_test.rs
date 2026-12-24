@@ -239,3 +239,405 @@ fn no_selection_anywhere_hides_the_rows(cx: &mut TestAppContext) {
         "no selection on any surface must hide the rows: {labels:?}"
     );
 }
+
+/// Run a command the way ⌘K does: open the palette (focus moves to its
+/// input), then execute the row (#494).
+fn run_from_palette(f: &Fixture, command: Command, cx: &mut TestAppContext) {
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace
+                .update(cx, |ws, cx| ws.run(Command::Palette, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace
+                .update(cx, |ws, cx| ws.run_palette_command(command, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// Put keyboard focus on the directory tab, sidebar hidden.
+fn focus_directory(f: &Fixture, cx: &mut TestAppContext) -> Entity<files::Files> {
+    let dir = cx.update(|cx| dir_files(f, cx));
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, _| ws.state.set_explorer(false));
+            let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
+            window.focus(&handle);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    dir
+}
+
+#[gpui::test]
+fn files_surface_rows_need_no_selection(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    focus_directory(&f, cx);
+    let labels = palette_labels(&f, cx);
+    for label in ["New File…", "New Folder…", "Paste"] {
+        assert!(has_row(&labels, label), "{label} missing: {labels:?}");
+    }
+    assert!(!has_row(&labels, "Delete File"));
+}
+
+#[gpui::test]
+fn palette_new_file_opens_a_focused_inline_edit_in_the_directory(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = focus_directory(&f, cx);
+    for (command, kind) in [
+        (Command::NewFile, files::EditKind::NewFile),
+        (Command::NewFolder, files::EditKind::NewFolder),
+    ] {
+        run_from_palette(&f, command, cx);
+        let edit = cx.update(|cx| dir.read(cx).inline_edit_for_test());
+        assert_eq!(edit, Some((kind, f.root.clone())));
+        let focused = f
+            .window
+            .update(cx, |_, w, cx| dir.read(cx).inline_edit_focused(w, cx))
+            .unwrap();
+        assert!(focused, "dispatch must not pull focus off the input");
+        focus_directory(&f, cx);
+    }
+}
+
+#[gpui::test]
+fn palette_paste_transfers_into_the_focused_directory(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = focus_directory(&f, cx);
+    let sub = f.root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let source = sub.join("c.txt");
+    std::fs::write(&source, b"c").unwrap();
+    f.window
+        .update(cx, |_, window, cx| {
+            dir.update(cx, |files, cx| {
+                files.run_verb(Command::CopyFiles, source.clone(), window, cx)
+            });
+        })
+        .unwrap();
+    run_from_palette(&f, Command::PasteFiles, cx);
+    assert!(
+        f.root.join("c.txt").exists(),
+        "pasted into the tab's folder"
+    );
+    assert!(source.exists());
+}
+
+fn select(f: &Fixture, files: &Entity<files::Files>, paths: &[PathBuf], cx: &mut TestAppContext) {
+    let paths = paths.to_vec();
+    f.window
+        .update(cx, |_, _, cx| {
+            files.update(cx, |files, _| files.select_paths_for_test(&paths))
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn palette_selection_verbs_act_on_the_directory_selection(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = focus_directory(&f, cx);
+    select(&f, &dir, std::slice::from_ref(&f.b), cx);
+
+    run_from_palette(&f, Command::QuickLook, cx);
+    let previewed = files::QUICK_LOOKED.with_borrow(Clone::clone);
+    assert_eq!(previewed, vec![f.b.clone()]);
+
+    focus_directory(&f, cx);
+    run_from_palette(&f, Command::CopyName, cx);
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("b.txt"));
+
+    for (command, kind) in [
+        (Command::RenameFile, files::EditKind::Rename),
+        (Command::MoveToFolder, files::EditKind::Move),
+    ] {
+        focus_directory(&f, cx);
+        select(&f, &dir, std::slice::from_ref(&f.b), cx);
+        run_from_palette(&f, command, cx);
+        let edit = cx.update(|cx| dir.read(cx).inline_edit_for_test());
+        assert_eq!(edit, Some((kind, f.b.clone())));
+    }
+}
+
+#[gpui::test]
+fn rows_follow_the_context_menus_enablement(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = focus_directory(&f, cx);
+    select(&f, &dir, &[f.a.clone(), f.b.clone()], cx);
+    let labels = palette_labels(&f, cx);
+    assert!(has_row(&labels, "Move to Folder…") && has_row(&labels, "Copy Name"));
+    assert!(
+        !has_row(&labels, "Rename…") && !has_row(&labels, "Quick Look"),
+        "single-item verbs hide on a multi-selection: {labels:?}"
+    );
+}
+
+#[gpui::test]
+fn palette_copy_cut_and_terminal_here_use_the_selection(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = focus_directory(&f, cx);
+    for (command, cut) in [(Command::CopyFiles, false), (Command::CutFiles, true)] {
+        focus_directory(&f, cx);
+        select(&f, &dir, &[f.a.clone(), f.b.clone()], cx);
+        run_from_palette(&f, command, cx);
+        assert_eq!(
+            files::clipboard_for_test(),
+            Some((vec![f.a.clone(), f.b.clone()], cut))
+        );
+    }
+
+    focus_directory(&f, cx);
+    select(&f, &dir, std::slice::from_ref(&f.a), cx);
+    run_from_palette(&f, Command::TerminalHere, cx);
+    cx.update(|cx| {
+        let ws = f.workspace.read(cx);
+        assert!(
+            matches!(
+                &ws.state.tabs()[&ws.state.current()].resource,
+                omni_core::Resource::Terminal(folder) if *folder == f.root
+            ),
+            "a terminal rooted at the selection's folder is active"
+        );
+    });
+}
+
+#[gpui::test]
+fn palette_directory_navigation_steps_the_tab_history(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    // Step down first: the fixture's parent is the crowded system temp dir.
+    let sub = f.root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace
+                .update(cx, |ws, cx| ws.open_path(sub.clone(), false, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let dir = focus_directory(&f, cx);
+    let current = |cx: &mut TestAppContext| cx.update(|cx| dir.read(cx).directory().unwrap());
+    let labels = palette_labels(&f, cx);
+    assert!(has_row(&labels, "Open Enclosing Folder"));
+    assert!(
+        !has_row(&labels, "Go Back") && !has_row(&labels, "Go Forward"),
+        "no history yet: {labels:?}"
+    );
+
+    run_from_palette(&f, Command::DirectoryUp, cx);
+    assert_eq!(current(cx), f.root);
+    run_from_palette(&f, Command::DirectoryBack, cx);
+    assert_eq!(current(cx), sub);
+    run_from_palette(&f, Command::DirectoryForward, cx);
+    assert_eq!(current(cx), f.root);
+
+    let glyph = f
+        .window
+        .update(cx, |_, w, _| {
+            crate::commands::resolved_shortcut(Command::DirectoryBack, w)
+        })
+        .unwrap();
+    assert_eq!(glyph.as_deref(), Some("⌘["));
+}
+
+#[gpui::test]
+fn palette_batch_close_protects_unsaved_tabs(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let open = |path: &PathBuf, cx: &mut TestAppContext| {
+        let path = path.clone();
+        f.window
+            .update(cx, |_, window, cx| {
+                f.workspace.update(cx, |ws, cx| {
+                    ws.open_path(path, false, window, cx);
+                    ws.state.current()
+                })
+            })
+            .unwrap()
+    };
+    let first = open(&f.a, cx);
+    let second = open(&f.b, cx);
+    cx.run_until_parked();
+    let activate = |id, cx: &mut TestAppContext| {
+        f.window
+            .update(cx, |_, window, cx| {
+                f.workspace
+                    .update(cx, |ws, cx| ws.run(Command::Activate(id), window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let alive =
+        |id, cx: &mut TestAppContext| cx.update(|cx| f.workspace.read(cx).state.tab(id).is_some());
+
+    activate(first, cx);
+    run_from_palette(&f, Command::CloseTabsRight, cx);
+    assert!(alive(first, cx) && !alive(second, cx));
+    assert!(!cx.has_pending_prompt(), "clean tabs close silently");
+
+    // A dirty tab must prompt instead of closing.
+    let second = open(&f.b, cx);
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, window, cx| {
+            let input = f.workspace.read(cx).views[&second]
+                .as_editor()
+                .expect("editor view")
+                .clone();
+            input.update(cx, |input, cx| input.set_value("unsaved", window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    activate(first, cx);
+    run_from_palette(&f, Command::CloseOtherTabs, cx);
+    assert!(cx.has_pending_prompt(), "dirty target prompts");
+    assert!(alive(second, cx) && alive(first, cx));
+}
+
+#[gpui::test]
+fn palette_undo_and_redo_reach_the_editor(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let input = f
+        .window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, cx| {
+                ws.open_path(f.a.clone(), false, window, cx);
+                let id = ws.state.current();
+                ws.views[&id].as_editor().expect("editor view").clone()
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let value = |cx: &mut TestAppContext| cx.update(|cx| input.read(cx).value().to_string());
+    f.window
+        .update(cx, |_, window, cx| {
+            input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.insert("x", window, cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let edited = value(cx);
+    assert_ne!(edited, "a");
+
+    run_from_palette(&f, Command::Undo, cx);
+    assert_eq!(value(cx), "a");
+    run_from_palette(&f, Command::Redo, cx);
+    assert_eq!(value(cx), edited);
+
+    let glyphs = f
+        .window
+        .update(cx, |_, w, _| {
+            [Command::Undo, Command::Redo]
+                .map(|command| crate::commands::resolved_shortcut(command, w))
+        })
+        .unwrap();
+    assert_eq!(glyphs, [Some("⌘Z".to_owned()), Some("⇧⌘Z".to_owned())]);
+}
+
+#[gpui::test]
+fn palette_toggle_word_wrap_writes_the_preference_first(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let settings_path = f.root.join("settings.toml");
+    crate::set_test_settings_file(settings_path.clone());
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, cx| {
+                ws.open_path(f.a.clone(), false, window, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(has_row(&palette_labels(&f, cx), "Toggle Word Wrap"));
+    let wrap = |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Preferences>().0.wrap);
+    let window_wrap = |cx: &mut TestAppContext| cx.update(|cx| f.workspace.read(cx).settings.wrap);
+    let before = wrap(cx);
+
+    run_from_palette(&f, Command::ToggleWordWrap, cx);
+    assert_eq!(wrap(cx), !before);
+    assert_eq!(window_wrap(cx), !before, "the observer syncs the window");
+    let saved = std::fs::read_to_string(&settings_path).expect("settings written");
+    assert!(saved.contains(&format!("wrap = {}", !before)));
+
+    // A failed write leaves the preference unchanged.
+    crate::set_test_settings_file(f.a.join("settings.toml"));
+    run_from_palette(&f, Command::ToggleWordWrap, cx);
+    assert_eq!(wrap(cx), !before);
+    crate::clear_test_settings_file();
+}
+
+/// Select `a` in the visible sidebar and `b` in the directory tab, with
+/// keyboard focus on the directory tab.
+fn select_both_surfaces(f: &Fixture, cx: &mut TestAppContext) -> Entity<files::Files> {
+    let dir = focus_directory(f, cx);
+    let sidebar = f
+        .window
+        .update(cx, |_, _, cx| {
+            f.workspace.update(cx, |ws, _| {
+                ws.state.set_explorer(true);
+                ws.sidebar().clone()
+            })
+        })
+        .unwrap();
+    select(f, &sidebar, std::slice::from_ref(&f.a), cx);
+    select(f, &dir, std::slice::from_ref(&f.b), cx);
+    dir
+}
+
+fn run(f: &Fixture, command: Command, cx: &mut TestAppContext) {
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace.update(cx, |ws, cx| ws.run(command, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn focus_sidebar(f: &Fixture, cx: &mut TestAppContext) {
+    f.window
+        .update(cx, |_, window, cx| {
+            let handle = f.workspace.read(cx).explorer_focus(cx);
+            window.focus(&handle);
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// The surface remembered for the palette must not outlive the overlay: a
+/// later sidebar command would otherwise act on the directory tab.
+#[gpui::test]
+fn closing_find_across_roots_forgets_the_palette_surface(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    select_both_surfaces(&f, cx);
+    run_from_palette(&f, Command::FindAcrossRoots, cx);
+    run(&f, Command::CloseFindRoots, cx);
+
+    focus_sidebar(&f, cx);
+    run(&f, Command::Duplicate, cx);
+    assert!(f.root.join("a copy.txt").exists(), "sidebar selection");
+    assert!(!f.root.join("b copy.txt").exists(), "directory untouched");
+}
+
+/// Pressing ⌘K again keeps the surface focused before the first press.
+#[gpui::test]
+fn reopening_the_palette_keeps_the_focused_surface(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    select_both_surfaces(&f, cx);
+    run(&f, Command::Palette, cx);
+    run_from_palette(&f, Command::Duplicate, cx);
+    assert!(f.root.join("b copy.txt").exists(), "directory selection");
+    assert!(!f.root.join("a copy.txt").exists(), "sidebar untouched");
+}
+
+#[gpui::test]
+fn palette_opened_from_the_sidebar_acts_on_the_sidebar(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    select_both_surfaces(&f, cx);
+    focus_sidebar(&f, cx);
+    run_from_palette(&f, Command::Duplicate, cx);
+    assert!(f.root.join("a copy.txt").exists(), "sidebar selection");
+    assert!(!f.root.join("b copy.txt").exists(), "directory untouched");
+}

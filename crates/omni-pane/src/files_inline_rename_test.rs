@@ -18,7 +18,7 @@ use gpui::{
 };
 use gpui_component::Root;
 
-use crate::files::{self, Command, FileEvent};
+use crate::files::{self, Command, EditKind, FileEvent};
 use omni_core::favorites::RowSection;
 
 fn temp_tree(tag: &str, extra_files: usize) -> PathBuf {
@@ -118,7 +118,10 @@ fn focused(
         .unwrap()
 }
 
-fn edit(files: &Entity<files::Files>, cx: &mut TestAppContext) -> Option<(Command, PathBuf)> {
+fn edit(
+    files: &Entity<files::Files>,
+    cx: &mut TestAppContext,
+) -> Option<(files::EditKind, PathBuf)> {
     cx.update(|cx| files.read(cx).inline_edit_for_test())
 }
 
@@ -196,7 +199,12 @@ fn start_rename(
     window
         .update(cx, |_, window, cx| {
             files.update(cx, |f, cx| {
-                f.command_for_test(Command::Rename, target.to_path_buf(), window, cx)
+                f.run_verb(
+                    crate::commands::Command::RenameFile,
+                    target.to_path_buf(),
+                    window,
+                    cx,
+                )
             });
         })
         .unwrap();
@@ -214,7 +222,7 @@ fn tree_rename_renders_inline_prefills_selects_and_enter_commits(cx: &mut TestAp
 
     // In-row hosting: the edit targets the file itself, the strip's shared
     // input is pre-filled with the filename and focused.
-    assert_eq!(edit(&files, cx), Some((Command::Rename, file.clone())));
+    assert_eq!(edit(&files, cx), Some((EditKind::Rename, file.clone())));
     assert_eq!(draft(&files, cx), "note.txt");
     let (input_focused, explorer_focused) = focused(&files, &window, cx);
     assert!(input_focused, "the inline rename field takes focus");
@@ -266,7 +274,7 @@ fn directory_tab_rename_renders_inline_and_commits(cx: &mut TestAppContext) {
 
     start_rename(&files, &window, cx, &file);
 
-    assert_eq!(edit(&files, cx), Some((Command::Rename, file.clone())));
+    assert_eq!(edit(&files, cx), Some((EditKind::Rename, file.clone())));
     assert_eq!(draft(&files, cx), "note.txt");
     let (input_focused, _) = focused(&files, &window, cx);
     assert!(input_focused);
@@ -384,7 +392,7 @@ fn clicks_inside_the_inline_field_stay_isolated_from_the_row(cx: &mut TestAppCon
     assert!(r.errors.is_empty());
     assert_eq!(
         edit(&files, cx),
-        Some((Command::Rename, file.clone())),
+        Some((EditKind::Rename, file.clone())),
         "the editor stays open"
     );
     assert_eq!(
