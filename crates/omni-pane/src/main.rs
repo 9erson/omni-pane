@@ -140,6 +140,8 @@ mod sheet_formula_bar_test;
 #[cfg(test)]
 mod sheet_go_to_test;
 #[cfg(test)]
+mod sheet_save_close_test;
+#[cfg(test)]
 mod sheet_sort_click_test;
 #[cfg(test)]
 mod sheet_structure_test;

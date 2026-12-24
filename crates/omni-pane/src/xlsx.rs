@@ -4032,6 +4032,19 @@ impl SheetView {
         self.cell_edit.as_ref().map(|session| session.host())
     }
 
+    /// The current status-pill message, so the #421 save/close matrix can
+    /// observe what the viewer reports.
+    pub(crate) fn save_status_for_test(&self) -> Option<String> {
+        self.save_status.clone()
+    }
+
+    /// The pure refusal verdict for this sheet as it stands (the same
+    /// evaluation `save_edits` runs before any byte exists), so tests can
+    /// compare the dispatched message against the pure one.
+    pub(crate) fn refusal_reason_for_test(&self) -> Option<String> {
+        self.loaded.as_ref().and_then(|l| l.refusal(&self.path))
+    }
+
     pub(crate) fn editor_focus_for_test(&self, cx: &App) -> gpui::FocusHandle {
         self.edit_input.read(cx).focus_handle(cx)
     }
@@ -4924,6 +4937,43 @@ mod tests {
         // Formulas replace with cached results — checked last.
         let formulas = save_refusal(1, Path::new("a.xlsx"), WorkbookContainer::Xlsx, true).unwrap();
         assert!(formulas.contains("formulas"), "{formulas}");
+    }
+
+    /// #421: the refusal priority order is pinned with all reasons present
+    /// at once. Every entry point evaluates one path, so the order is the
+    /// message: multi-sheet drop, then the .xls/.xlsm format rewrite, then
+    /// the legacy/binary/OpenDocument container replacement, then formula
+    /// loss, then the delimited destination check, then the styles/merges/
+    /// objects fallback.
+    #[::core::prelude::v1::test]
+    fn save_refusal_priority_order_holds_with_every_reason_present() {
+        // Multi-sheet drop outranks format rewrite, container replacement
+        // and formula loss together.
+        let all = save_refusal(2, Path::new("a.xlsm"), WorkbookContainer::Ods, true).unwrap();
+        assert!(all.contains("other 1 sheet"), "{all}");
+        // Format rewrite outranks container replacement and formula loss.
+        let ext = save_refusal(1, Path::new("a.xls"), WorkbookContainer::Xlsb, true).unwrap();
+        assert!(ext.contains(".xls") && !ext.contains("legacy"), "{ext}");
+        // Container replacement outranks formula loss (no extension to
+        // trigger the rewrite guard).
+        let container = save_refusal(1, Path::new("book"), WorkbookContainer::Ods, true).unwrap();
+        assert!(container.contains("OpenDocument"), "{container}");
+        let container = save_refusal(1, Path::new("book"), WorkbookContainer::Xls, true).unwrap();
+        assert!(container.contains("legacy .xls"), "{container}");
+        // Formula loss outranks the delimited destination check: a
+        // non-CSV/TSV destination carrying formulas reports the formulas.
+        let formulas_first =
+            save_refusal(1, Path::new("a.txt"), WorkbookContainer::Delimited, true).unwrap();
+        assert!(formulas_first.contains("formulas"), "{formulas_first}");
+        // The destination check is what a delimited save hits without a
+        // formula conflict.
+        let delimited =
+            save_refusal(1, Path::new("a.txt"), WorkbookContainer::Delimited, false).unwrap();
+        assert!(delimited.contains("CSV or TSV"), "{delimited}");
+        // And the styles/merges/objects fallback is what remains for an
+        // editable xlsx container.
+        let styles = save_refusal(1, Path::new("a.xlsx"), WorkbookContainer::Xlsx, false).unwrap();
+        assert!(styles.contains("styles, merges or objects"), "{styles}");
     }
 
     #[::core::prelude::v1::test]
