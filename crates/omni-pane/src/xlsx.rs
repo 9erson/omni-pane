@@ -1,6 +1,7 @@
 use super::{Command, name};
 
 use crate::file_watch::Stamp;
+use crate::save_flow::{SaveFailure, SavePlan};
 use calamine::{Data, Reader, open_workbook_auto};
 use chrono::{Datelike, Timelike};
 use gpui::{
@@ -200,8 +201,8 @@ impl LoadError {
 
 struct LoadOutcome {
     stamp: Stamp,
-    file_size: u64,
     result: Result<(u32, Arc<LoadedSheet>), LoadError>,
+    file_size: u64,
 }
 
 use crate::viewer::px_f64;
@@ -884,7 +885,7 @@ impl SheetView {
         let generation = self.shell.watch.generation();
         let stamp = self.loaded_stamp;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.exporting = Some(cancel.clone());
+        self.shell.load.exporting = Some(cancel.clone());
         self.save_status = Some("Exporting values…".into());
         let work = cx.background_executor().spawn(async move {
             let mut written = Vec::new();
@@ -966,7 +967,7 @@ impl SheetView {
         cx.spawn(async move |weak, cx| {
             let (revision, msg) = work.await;
             let _ = weak.update(cx, |this, cx| {
-                this.exporting = None;
+                this.shell.load.exporting = None;
                 if this.shell.watch.fresh(generation) {
                     this.exported_revision = revision;
                     this.save_status = Some(msg);
@@ -980,7 +981,6 @@ impl SheetView {
 
 pub struct SheetView {
     loaded_stamp: Option<crate::file_watch::Stamp>,
-    exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
     exported_revision: Option<u64>,
     path: PathBuf,
     sheet: u32,
@@ -990,9 +990,6 @@ pub struct SheetView {
     viewport_bounds: Bounds<Pixels>,
     scroll_offset: Point<Pixels>,
     loaded: Option<Arc<LoadedSheet>>,
-    probed: bool,
-    error: Option<String>,
-    file_size: u64,
     /// Selection in visual order, offset by the used-range origin. Always
     /// resolve through `order` before reading or writing the source grid.
     selection: Option<(CellRef, CellRef)>,
@@ -1001,8 +998,6 @@ pub struct SheetView {
     edits: omni_core::sheet_edit::SheetEdits,
     edit_input: gpui::Entity<gpui_component::input::InputState>,
     save_status: Option<String>,
-    disk_source: Option<Arc<str>>,
-    saving: bool,
     edit_target: Option<(usize, usize)>,
     edit_subscription: Option<gpui::Subscription>,
     /// The in-flight inline cell edit (#417). `Some` exactly while the
@@ -1072,9 +1067,6 @@ impl SheetView {
             viewport_bounds: Bounds::default(),
             scroll_offset: Point::default(),
             loaded: None,
-            probed: false,
-            error: None,
-            file_size: 0,
             selection: None,
             drag_last: None,
             editing: false,
@@ -1082,10 +1074,7 @@ impl SheetView {
             edit_input,
             save_status: None,
             loaded_stamp: None,
-            exporting: None,
             exported_revision: None,
-            disk_source: None,
-            saving: false,
             edit_target: None,
             edit_subscription: None,
             cell_edit: None,
@@ -1120,7 +1109,7 @@ impl SheetView {
             |this| &this.shell.watch,
             |this| &mut this.shell.watch,
             |this, w, cx| {
-                if this.edits.is_dirty() || this.saving {
+                if this.shell.skip_reload(this.edits.is_dirty()) {
                     this.save_status =
                         Some("File changed on disk · export a copy to retain edits".into());
                     cx.notify();
@@ -1168,7 +1157,7 @@ impl SheetView {
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.shell.load.error.as_deref()
     }
 
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
@@ -1189,9 +1178,11 @@ impl SheetView {
             active_sheet,
             rows,
             cols,
-            file_size: self.file_size,
-            has_size: (self.loaded.is_some() || !self.probed || self.error.is_some())
-                && (self.file_size > 0 || self.error.is_none()),
+            file_size: self.shell.load.file_size,
+            has_size: (self.loaded.is_some()
+                || !self.shell.load.probed
+                || self.shell.load.error.is_some())
+                && (self.shell.load.file_size > 0 || self.shell.load.error.is_none()),
         }
     }
 
@@ -1357,13 +1348,13 @@ impl SheetView {
                     ));
                 }
             }
-        } else if self.probed && self.error.is_none() {
+        } else if self.shell.load.probed && self.shell.load.error.is_none() {
             return rows;
         }
-        if self.file_size > 0 || self.error.is_none() {
+        if self.shell.load.file_size > 0 || self.shell.load.error.is_none() {
             rows.push((
                 "Size".into(),
-                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+                omni_core::tab_footer::format_bytes_verbose(self.shell.load.file_size),
             ));
         }
         rows
@@ -1895,7 +1886,7 @@ impl SheetView {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.saving || self.edits.is_dirty()
+        self.shell.flow.is_saving() || self.edits.is_dirty()
     }
 
     /// True while the spreadsheet shows its editable grid (View|Edit toolbar
@@ -1917,70 +1908,75 @@ impl SheetView {
                 cx,
             );
         };
-        if let Some(reason) = loaded.refusal(&self.path) {
-            return refuse(self, reason, cx);
-        }
-        if self.saving {
+        if self.shell.flow.is_saving() {
             return refuse(self, "Save already in progress".into(), cx);
         }
         if !self.edits.is_dirty() {
             return gpui::Task::ready(Ok(()));
         }
-        let Some(expected) = self.disk_source.clone() else {
+        let Some(expected) = self.loaded_stamp else {
             return refuse(self, "Original file unavailable".into(), cx);
         };
-        let path = self.path.clone();
         let snapshot = self.edits.snapshot();
         let revision = snapshot.revision();
         let sheet = self.sheet;
-        let generation = self.shell.watch.generation();
-        self.saving = true;
-        let work = cx.background_executor().spawn(async move {
-            let bytes = save_checked(&path, &loaded, &snapshot, sheet, &expected)?;
-            Ok::<_, SaveFailure>((bytes, crate::file_watch::Stamp::read(&path)))
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = work.await;
-            weak.update(cx, |this, cx| {
-                this.saving = false;
-                cx.notify();
+        let path = self.path.clone();
+        let plan = SavePlan::new(
+            "Save already in progress".into(),
+            "Sheet changed while saving".into(),
+            "Spreadsheet closed while saving".into(),
+        );
+        self.shell.run_save(
+            cx,
+            |this| &mut this.shell,
+            Some(expected),
+            plan,
+            move || serialize_save(&path, &loaded, &snapshot, sheet),
+            move |this, _cx, result| {
                 let status = match result {
-                    Ok((bytes, stamp)) if this.shell.watch.fresh(generation) => {
-                        this.shell.watch.observe(stamp);
-                        this.file_size = bytes.len() as u64;
-                        this.disk_source = Some(bytes);
+                    Ok(outcome) => {
+                        this.shell.load.file_size = outcome.bytes.len() as u64;
                         if this.edits.mark_saved(revision) {
                             Ok(())
                         } else {
                             Err("Earlier revision saved · newer changes remain".to_owned())
                         }
                     }
-                    Ok(_) => Err("Sheet changed while saving".into()),
                     Err(failure) => Err(failure.message()),
                 };
                 this.save_status = Some(status.clone().err().unwrap_or_else(|| "Saved".into()));
                 status
-            })
-            .unwrap_or_else(|_| Err("Spreadsheet closed while saving".into()))
-        })
+            },
+        )
     }
 }
 
-/// Why a save could not complete. Refusals keep the file byte-identical and
-/// report the same reason to both the view and the close prompt.
-#[derive(Debug)]
-enum SaveFailure {
-    Refused(String),
-    Io(anyhow::Error),
-}
-
-impl SaveFailure {
-    fn message(&self) -> String {
-        match self {
-            Self::Refused(reason) => reason.clone(),
-            Self::Io(err) => format!("Save failed: {err}"),
-        }
+/// The spreadsheet's serializer for the shared save flow: the per-format
+/// lossless-only refusal rules run here — before any byte or temp file
+/// exists — then the delimited text is rebuilt with the edited values.
+/// Everything after the bytes (conflict guard, temp publish, rename, watch
+/// re-observation) is the flow's job.
+fn serialize_save(
+    path: &Path,
+    loaded: &LoadedSheet,
+    edits: &omni_core::sheet_edit::SheetEdits,
+    sheet: u32,
+) -> Result<Vec<u8>, SaveFailure> {
+    if let Some(reason) = loaded.refusal(path) {
+        return Err(SaveFailure::refused(reason));
     }
+    let data = loaded
+        .delimited
+        .as_ref()
+        .filter(|_| sheet == 0)
+        .ok_or_else(|| SaveFailure::refused("Missing source for this sheet"))?;
+    let output = data.layout.serialize(
+        &data.source,
+        data.delimiter,
+        loaded.cols as usize,
+        |r, c| (&loaded.grid[r][c].text, loaded.value(edits, sheet, r, c)),
+    );
+    Ok(output.into_bytes())
 }
 
 /// One pill-worthy reason a save must be refused, in priority order. A
@@ -2029,6 +2025,9 @@ fn save_refusal(
     }
 }
 
+/// Test driver over the shared save flow: serialize, then publish through
+/// the same atomic sequence production dispatches (`SheetView::save_edits`
+/// via the viewer shell).
 #[cfg(test)]
 fn perform_save(
     path: &Path,
@@ -2036,50 +2035,8 @@ fn perform_save(
     edits: &SheetEdits,
     sheet: u32,
 ) -> Result<(), SaveFailure> {
-    let expected = loaded.delimited.as_ref().map_or("", |d| d.source.as_ref());
-    save_checked(path, loaded, edits, sheet, expected).map(|_| ())
-}
-
-fn save_checked(
-    path: &Path,
-    loaded: &LoadedSheet,
-    edits: &SheetEdits,
-    sheet: u32,
-    expected: &str,
-) -> Result<Arc<str>, SaveFailure> {
-    if let Some(reason) = loaded.refusal(path) {
-        return Err(SaveFailure::Refused(reason));
-    }
-    let data = loaded
-        .delimited
-        .as_ref()
-        .filter(|_| sheet == 0)
-        .ok_or_else(|| SaveFailure::Refused("Missing source for this sheet".into()))?;
-    let output = data.layout.serialize(
-        &data.source,
-        data.delimiter,
-        loaded.cols as usize,
-        |r, c| (&loaded.grid[r][c].text, loaded.value(edits, sheet, r, c)),
-    );
-    // The watcher can advance while a dirty sheet declines reload. Compare
-    // every byte against the accepted revision just before replacement.
-    let tmp = write_sibling(path, output.as_bytes()).map_err(SaveFailure::Io)?;
-    let result = (|| -> anyhow::Result<()> {
-        let meta = fs::symlink_metadata(path)?;
-        anyhow::ensure!(meta.is_file(), "Cannot replace a link or non-regular file");
-        fs::set_permissions(&tmp, meta.permissions())?;
-        anyhow::ensure!(
-            fs::read(path)? == expected.as_bytes(),
-            "File changed on disk · export a copy instead"
-        );
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(err) = result {
-        let _ = fs::remove_file(tmp);
-        return Err(SaveFailure::Io(err));
-    }
-    Ok(output.into())
+    let bytes = serialize_save(path, loaded, edits, sheet)?;
+    crate::save_flow::publish_bytes(path, bytes, Some(Stamp::read(path)), None).map(|_| ())
 }
 
 /// Unique per-invocation temp name beside the target (pid + serial, like
@@ -2176,7 +2133,6 @@ impl SheetView {
         }
         self.edits.reset();
         self.close_editor();
-        self.disk_source = None;
         self.filters = omni_core::sheet_edit::SheetFilters::new();
         self.sort = None;
         self.order = Arc::default();
@@ -2185,8 +2141,8 @@ impl SheetView {
         self.save_status = None;
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
-        self.probed = false;
-        self.error = None;
+        self.shell.load.probed = false;
+        self.shell.load.error = None;
         self.selection = None;
         self.drag_last = None;
         self.loaded = None;
@@ -2212,12 +2168,11 @@ impl SheetView {
                 let observed = outcome.stamp;
                 this.loaded_stamp = Some(observed);
                 this.shell.watch.observe(observed);
-                this.file_size = outcome.file_size;
-                this.probed = true;
+                this.shell.load.file_size = outcome.file_size;
+                this.shell.load.probed = true;
                 match outcome.result {
                     Ok((active_sheet, sheet_data)) => {
                         this.sheet = active_sheet;
-                        this.disk_source = sheet_data.delimited.as_ref().map(|d| d.source.clone());
                         // Widths reset to defaults on every reopen (#528).
                         let cols = sheet_data.cols as usize;
                         this.col_widths = omni_core::sheet_edit::ColumnWidths::new(cols, COL_WIDTH);
@@ -2225,11 +2180,11 @@ impl SheetView {
                         this.struct_snapshots.clear();
                         this.loaded = Some(sheet_data);
                         this.refresh_order();
-                        this.error = None;
+                        this.shell.load.error = None;
                     }
                     Err(err) => {
                         this.loaded = None;
-                        this.error = Some(err.reason());
+                        this.shell.load.error = Some(err.reason());
                     }
                 }
                 cx.notify();
@@ -2239,7 +2194,7 @@ impl SheetView {
     }
 
     fn select_sheet(&mut self, index: u32, window: &mut Window, cx: &mut Context<Self>) {
-        if index == self.sheet || self.error.is_some() {
+        if index == self.sheet || self.shell.load.error.is_some() {
             return;
         }
         if self.is_dirty() {
@@ -2428,7 +2383,7 @@ impl SheetView {
 
     fn cell_at(&self, position: Point<Pixels>) -> Option<CellRef> {
         let sheet = self.loaded.as_ref()?;
-        if sheet.is_empty() || self.error.is_some() {
+        if sheet.is_empty() || self.shell.load.error.is_some() {
             return None;
         }
         let x = px_f64(position.x - self.viewport_bounds.origin.x);
@@ -3064,7 +3019,7 @@ impl SheetView {
             A::Keys => self.export.letters = !self.export.letters,
             A::Types => self.export.all_text = !self.export.all_text,
             A::Export => {
-                if let Some(cancel) = &self.exporting {
+                if let Some(cancel) = &self.shell.load.exporting {
                     cancel.store(true, Ordering::Relaxed);
                 } else {
                     self.export_copy(cx);
@@ -3433,7 +3388,7 @@ impl SheetView {
                     ))
                     .child(button(
                         "sheet-export-run",
-                        if self.exporting.is_some() {
+                        if self.shell.load.exporting.is_some() {
                             "Cancel"
                         } else {
                             "Write copy"
@@ -4020,7 +3975,7 @@ impl Render for SheetView {
             crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
         };
 
-        let content: AnyElement = if let Some(reason) = self.error.clone() {
+        let content: AnyElement = if let Some(reason) = self.shell.load.error.clone() {
             crate::viewer_shell::render_error_card(
                 &name(&self.path),
                 &[format!(
@@ -4034,7 +3989,7 @@ impl Render for SheetView {
                 &self.shell,
                 cx,
             )
-        } else if !self.probed {
+        } else if !self.shell.load.probed {
             div().size_full().into_any_element()
         } else {
             let row_count = self.order.len();
@@ -4714,16 +4669,15 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("raced.csv");
         fs::write(&path, "v1").unwrap();
-        // Pre-create exactly the temp name the next save would mint: the
-        // save must advance past it, never truncate it, and still succeed.
+        // Pre-create exactly the temp name the next export would mint: the
+        // publish must advance past it, never truncate it, and still succeed.
         let preempted = save_temp_sibling(&path);
         fs::write(&preempted, b"sentinel-content").unwrap();
 
-        let (_, loaded) = load_workbook_sheet(&path, 0).result.expect("load");
-        perform_save(&path, &loaded, &omni_core::sheet_edit::SheetEdits::new(), 0)
-            .expect("save succeeds past a preempted temp name");
+        let target = publish_export(&path, 0, Format::Csv, b"v1")
+            .expect("export succeeds past a preempted temp name");
 
-        assert_eq!(fs::read_to_string(&path).unwrap(), "v1");
+        assert_eq!(fs::read(&target).unwrap(), b"v1");
         assert_eq!(
             fs::read(&preempted).unwrap(),
             b"sentinel-content",
@@ -4772,13 +4726,21 @@ mod tests {
         let copy =
             |edits: &SheetEdits| selection_tsv(&[1], 0..2, |r, c| sheet.value(edits, 0, r, c));
         assert_eq!(copy(&edits), "00123\t\"x\ty\nz\"");
-        let saved = save_checked(&path, &sheet, &edits, 0, original).unwrap();
-        assert_eq!(&*saved, "\u{feff}Id;Text;Tag\r\n00123;\"x\ty\nz\"\r\nend");
+        let saved = serialize_save(&path, &sheet, &edits, 0).unwrap();
+        assert_eq!(
+            String::from_utf8(saved.clone()).unwrap(),
+            "\u{feff}Id;Text;Tag\r\n00123;\"x\ty\nz\"\r\nend"
+        );
+        crate::save_flow::publish_bytes(&path, saved.clone(), Some(Stamp::read(&path)), None)
+            .unwrap();
         edits.clear_dirty();
         assert_eq!(copy(&edits), "00123\t\"x\ty\nz\"");
         edits.undo();
+        let before_external = Stamp::read(&path);
         fs::write(&path, b"external").unwrap();
-        assert!(save_checked(&path, &sheet, &edits, 0, &saved).is_err());
+        assert!(
+            crate::save_flow::publish_bytes(&path, saved, Some(before_external), None).is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), b"external");
         assert!(edits.is_dirty());
         fs::remove_dir_all(dir).unwrap();

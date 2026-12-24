@@ -1,5 +1,6 @@
 use super::{Command, name};
 use crate::file_watch::Stamp;
+use crate::save_flow::{SaveFailure, SavePlan};
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, FocusHandle, Focusable, MouseButton,
@@ -33,7 +34,7 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::{
     cell::Cell,
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -1147,10 +1148,7 @@ pub struct AudioView {
     path: PathBuf,
     format: String,
     shell: crate::viewer_shell::ViewerShell,
-    file_size: u64,
     meta: AudioMeta,
-    probed: bool,
-    error: Option<String>,
 
     player: Option<Arc<Player>>,
     position_ms: u64,
@@ -1168,9 +1166,8 @@ pub struct AudioView {
     selection: AudioSelection,
     markers: Vec<u64>,
     spectrum: bool,
-    exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
-    saving: bool,
     refresh_after_save: bool,
+
     edit_baseline: Option<(Stamp, u64)>,
     edit_peaks: Vec<f32>,
     edit_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -1223,10 +1220,7 @@ impl AudioView {
             path,
             format,
             shell,
-            file_size: 0,
             meta: AudioMeta::default(),
-            probed: false,
-            error: None,
             player: None,
             position_ms,
             speed: clamp_audio_speed(speed),
@@ -1241,8 +1235,6 @@ impl AudioView {
             selection: AudioSelection::new(),
             markers: vec![],
             spectrum: false,
-            exporting: None,
-            saving: false,
             refresh_after_save: false,
             edit_baseline: None,
             edit_peaks: vec![],
@@ -1265,7 +1257,7 @@ impl AudioView {
         };
         cx.on_release(|this, _| {
             this.bump_peaks_generation();
-            if let Some(cancel) = this.exporting.take() {
+            if let Some(cancel) = this.shell.load.exporting.take() {
                 cancel.store(true, Ordering::Relaxed);
             }
             // Dropping the Player stops its source on the audio thread.
@@ -1280,7 +1272,7 @@ impl AudioView {
             |this| &this.shell.watch,
             |this| &mut this.shell.watch,
             |this, w, cx| {
-                if this.is_dirty() {
+                if this.shell.skip_reload(this.is_dirty()) {
                     this.edit_status = Some(
                         "File changed on disk · export a WAV copy to keep both versions".into(),
                     );
@@ -1344,13 +1336,15 @@ impl AudioView {
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.shell.load.error.as_deref()
     }
 
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
-        let duration = (self.probed && self.error.is_none() && self.meta.duration_ms > 0)
+        let duration = (self.shell.load.probed
+            && self.shell.load.error.is_none()
+            && self.meta.duration_ms > 0)
             .then(|| format_audio_time(self.meta.duration_ms));
-        let sample_rate = (self.probed && self.error.is_none())
+        let sample_rate = (self.shell.load.probed && self.shell.load.error.is_none())
             .then(|| sample_rate_label(self.meta.sample_rate))
             .flatten();
         omni_core::tab_footer::TabSummary::Audio {
@@ -1366,8 +1360,8 @@ impl AudioView {
             ("Name".into(), name(&self.path)),
             ("Format".into(), self.format.clone()),
         ];
-        if self.probed {
-            if let Some(reason) = &self.error {
+        if self.shell.load.probed {
+            if let Some(reason) = &self.shell.load.error {
                 rows.push(("Playback".into(), reason.clone()));
             }
             rows.push((
@@ -1424,10 +1418,10 @@ impl AudioView {
                 rows.push(("Bitrate".into(), bitrate));
             }
         }
-        if self.file_size > 0 || self.error.is_none() {
+        if self.shell.load.file_size > 0 || self.shell.load.error.is_none() {
             rows.push((
                 "Size".into(),
-                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+                omni_core::tab_footer::format_bytes_verbose(self.shell.load.file_size),
             ));
         }
         rows
@@ -1452,7 +1446,7 @@ impl AudioView {
     }
 
     fn export(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exporting.is_some() {
+        if self.shell.load.exporting.is_some() {
             self.edit_status = Some("An export is already running".into());
             cx.notify();
             return;
@@ -1523,7 +1517,7 @@ impl AudioView {
             },
         };
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.exporting = Some(cancel.clone());
+        self.shell.load.exporting = Some(cancel.clone());
         self.edit_status = Some("Exporting a sibling copy…".into());
         cx.notify();
         let work = cx.background_executor().spawn(async move {
@@ -1569,7 +1563,7 @@ impl AudioView {
         cx.spawn_in(window, async move |weak, cx| {
             let result = work.await;
             let opened = weak.update(cx, |this, cx| {
-                this.exporting = None;
+                this.shell.load.exporting = None;
                 this.edit_status = Some(match &result {
                     Ok(path) => format!("Created {}", name(path)),
                     Err(e) => format!("Export failed · {e}"),
@@ -1641,7 +1635,7 @@ impl AudioView {
             ExtractAac => self.export(Target::ExtractAac, window, cx),
             RemuxM4a => self.export(Target::RemuxM4a, window, cx),
             CancelExport => {
-                if let Some(cancel) = &self.exporting {
+                if let Some(cancel) = &self.shell.load.exporting {
                     cancel.store(true, Ordering::Relaxed);
                 }
             }
@@ -1779,7 +1773,7 @@ impl AudioView {
     /// saving gate, fixed-timeline gating, status readout and #369 analysis
     /// sync behave identically everywhere.
     fn edit_verb(&mut self, cmd: AudioCommand, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.shell.flow.is_saving() {
             return;
         }
         let (label, fade_in) = match cmd {
@@ -1848,7 +1842,7 @@ impl AudioView {
     }
 
     fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.shell.flow.is_saving() {
             return;
         }
         if self.editing {
@@ -1993,7 +1987,7 @@ impl AudioView {
                 self.player = Some(player);
             }
             Err(reason) => {
-                self.error = Some(reason);
+                self.shell.load.error = Some(reason);
                 self.playing = false;
             }
         }
@@ -2019,7 +2013,7 @@ impl AudioView {
             writable,
             self.meta.streams,
             self.edit_buffer.as_ref().map_or(0, |b| b.samples().len()),
-            self.file_size,
+            self.shell.load.file_size,
             &encoders,
         )
     }
@@ -2088,7 +2082,7 @@ impl AudioView {
             cx.notify();
             return Task::ready(Err(reason));
         };
-        if self.saving {
+        if self.shell.flow.is_saving() {
             return Task::ready(Err("WAV save already in progress".into()));
         }
         if !buf.is_dirty() {
@@ -2110,51 +2104,67 @@ impl AudioView {
             }
             _ => (),
         }
-        self.saving = true;
+        // The byte-exact in-place save rides the shared save flow (spec
+        // #473): the flow owns the conflict guard, the unique no-clobber
+        // temp publish, the completion-time generation re-check and the
+        // watch-stamp observation. The baseline's full-content fingerprint
+        // re-verification rides the flow's pre-rename hook, so an interior
+        // rewrite with a stable mtime is still refused.
         let snapshot = buf.snapshot();
         let path = self.path.clone();
-        let destination = path.clone();
-        let work = cx.background_executor().spawn(async move {
-            let bytes = snapshot.encode_wav_pcm16().map_err(|e| e.to_string())?;
-            save_via_unique_temp(&destination, "wav", &bytes, Some(expected))
-                .map_err(|err| err.to_string())?;
-            Ok::<_, String>((Stamp::read(&destination), fingerprint(&bytes)))
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = work.await;
-            weak.update(cx, |this, cx| {
-                this.saving = false;
-                cx.notify();
-                match result {
-                    Ok(revision) if this.path == path && this.edit_baseline == Some(expected) => {
-                        this.shell.watch.observe(revision.0);
-                        this.file_size = revision.0.len;
-                        this.edit_baseline = Some(revision);
-                        if let Some(buf) = this.edit_buffer.as_mut() {
-                            buf.clear_dirty();
-                        }
-                        this.refresh_after_save = !this.editing;
-                        this.edit_status = Some("Saved WAV".into());
-                        Ok(())
-                    }
-                    other => {
-                        let reason = other
-                            .err()
-                            .unwrap_or_else(|| "Audio changed during save".into());
-                        this.edit_status = Some(format!("Save failed · {reason}"));
-                        Err(reason)
-                    }
+        let verify = baseline_reverify(
+            &path,
+            expected,
+            "WAV changed on disk. Export a copy to keep both versions.",
+        );
+        let plan = SavePlan::new(
+            "WAV save already in progress".into(),
+            "Audio changed during save".into(),
+            "Audio viewer closed during save".into(),
+        )
+        .with_reverify(verify);
+        self.shell.run_save(
+            cx,
+            |this| &mut this.shell,
+            Some(expected.0),
+            plan,
+            move || {
+                let bytes = snapshot
+                    .encode_wav_pcm16()
+                    .map_err(|e| SaveFailure::failed(e.to_string()))?;
+                if bytes.len() as u64 > MAX_EDIT_BYTES {
+                    return Err(SaveFailure::failed("Edited WAV exceeds the 128 MiB limit"));
                 }
-            })
-            .map_err(|e| e.to_string())?
-        })
+                Ok(bytes)
+            },
+            |this, _cx, result| match result {
+                Ok(outcome) => {
+                    this.shell.load.file_size = outcome.stamp.len;
+                    this.edit_baseline = Some((outcome.stamp, fingerprint(&outcome.bytes)));
+                    if let Some(buf) = this.edit_buffer.as_mut() {
+                        buf.clear_dirty();
+                    }
+                    this.refresh_after_save = !this.editing;
+                    this.edit_status = Some("Saved WAV".into());
+                    Ok(())
+                }
+                Err(failure) => {
+                    let reason = failure.message();
+                    this.edit_status = Some(format!("Save failed · {reason}"));
+                    Err(reason)
+                }
+            },
+        )
     }
 
     /// Conflict-checked atomic in-place save for `InPlaceFfmpeg` formats
-    /// (#370): the edited samples re-encode through the local FFmpeg into the
-    /// same container, and the disk `Stamp` plus full-content fingerprint are
-    /// re-verified before the unique-temp rename so concurrent external edits
-    /// are never overwritten.
+    /// (#370), expressed as the shared save flow's serializer (spec #473)
+    /// rather than a second skeleton: the double stamp-and-fingerprint
+    /// verification runs once before the encode inside the serializer and
+    /// again immediately before the rename via the flow's re-verification
+    /// hook, and the flow owns the conflict guard, the unique no-clobber
+    /// publish, the completion-time generation re-check and the
+    /// watch-stamp observation.
     fn save_edits_ffmpeg(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
         let Some(buf) = self.edit_buffer.as_ref() else {
             let reason = "Open the file in Edit before saving".to_owned();
@@ -2166,47 +2176,53 @@ impl AudioView {
             cx.notify();
             return Task::ready(Err(reason));
         };
-        if self.saving {
+        if self.shell.flow.is_saving() {
             return Task::ready(Err("Save already in progress".into()));
         }
-        self.saving = true;
         let snapshot = buf.snapshot();
         let format = self.format.clone();
         let path = self.path.clone();
-        let work_format = format.clone();
-        let work_path = path.clone();
-        let work = cx.background_executor().spawn(async move {
-            let edited_wav = snapshot.encode_wav_pcm16().map_err(|e| e.to_string())?;
-            ffmpeg_inplace_save(&work_path, &work_format, &edited_wav, expected)
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = work.await;
-            weak.update(cx, |this, cx| {
-                this.saving = false;
-                cx.notify();
-                match result {
-                    Ok(revision) if this.path == path && this.edit_baseline == Some(expected) => {
-                        this.shell.watch.observe(revision.0);
-                        this.file_size = revision.0.len;
-                        this.edit_baseline = Some(revision);
-                        if let Some(buf) = this.edit_buffer.as_mut() {
-                            buf.clear_dirty();
-                        }
-                        this.refresh_after_save = !this.editing;
-                        this.edit_status = Some(format!("Saved {format} in place"));
-                        Ok(())
+        let saved_format = format.clone();
+        let verify = baseline_reverify(
+            &path,
+            expected,
+            "File changed on disk. Export a copy to keep both versions.",
+        );
+        let plan = SavePlan::new(
+            "Save already in progress".into(),
+            "Audio changed during save".into(),
+            "Audio viewer closed during save".into(),
+        )
+        .with_reverify(verify.clone());
+        self.shell.run_save(
+            cx,
+            |this| &mut this.shell,
+            Some(expected.0),
+            plan,
+            move || {
+                let edited_wav = snapshot
+                    .encode_wav_pcm16()
+                    .map_err(|e| SaveFailure::failed(e.to_string()))?;
+                ffmpeg_transcode(&format, &edited_wav, verify.as_ref())
+            },
+            move |this, _cx, result| match result {
+                Ok(outcome) => {
+                    this.shell.load.file_size = outcome.stamp.len;
+                    this.edit_baseline = Some((outcome.stamp, fingerprint(&outcome.bytes)));
+                    if let Some(buf) = this.edit_buffer.as_mut() {
+                        buf.clear_dirty();
                     }
-                    other => {
-                        let reason = other
-                            .err()
-                            .unwrap_or_else(|| "Audio changed during save".into());
-                        this.edit_status = Some(format!("Save failed · {reason}"));
-                        Err(reason)
-                    }
+                    this.refresh_after_save = !this.editing;
+                    this.edit_status = Some(format!("Saved {saved_format} in place"));
+                    Ok(())
                 }
-            })
-            .map_err(|e| e.to_string())?
-        })
+                Err(failure) => {
+                    let reason = failure.message();
+                    this.edit_status = Some(format!("Save failed · {reason}"));
+                    Err(reason)
+                }
+            },
+        )
     }
 
     fn command_button(&self, id: &'static str, label: &'static str, cmd: AudioCommand) -> Button {
@@ -2231,7 +2247,7 @@ impl AudioView {
             .multi_stream(self.meta.streams > 1)
             .multi_channel(self.meta.channels.unwrap_or_default() > 1)
             .artwork(self.meta.artwork)
-            .exporting(self.exporting.is_some())
+            .exporting(self.shell.load.exporting.is_some())
             .spectrum(self.spectrum)
             .show_tags(self.show_tags)
     }
@@ -2451,7 +2467,7 @@ impl AudioView {
                         this.attach_buffer_player(player, source, resume, autoplay, cx)
                     }
                     Err(reason) => {
-                        this.error = Some(reason);
+                        this.shell.load.error = Some(reason);
                         this.playing = false;
                         cx.notify();
                     }
@@ -2499,7 +2515,7 @@ impl AudioView {
                         this.playing = autoplay && !player.empty();
                     }
                     Err(reason) => {
-                        this.error = Some(reason);
+                        this.shell.load.error = Some(reason);
                         this.playing = false;
                     }
                 }
@@ -2575,7 +2591,7 @@ impl AudioView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_dirty() && !self.saving {
+        if !self.is_dirty() && !self.shell.flow.is_saving() {
             self.edit_buffer = None;
             self.tag_fields = None;
             self.show_tags = false;
@@ -2596,8 +2612,8 @@ impl AudioView {
     fn refresh_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
-        self.probed = false;
-        self.error = None;
+        self.shell.load.probed = false;
+        self.shell.load.error = None;
         self.player = None;
         self.playing = false;
         self.peaks = None;
@@ -2625,15 +2641,15 @@ impl AudioView {
                     return;
                 }
                 this.shell.watch.observe(outcome.stamp);
-                this.file_size = outcome.stamp.len;
-                this.probed = true;
+                this.shell.load.file_size = outcome.stamp.len;
+                this.shell.load.probed = true;
                 this.meta = outcome.meta;
                 this.play_path = outcome.play_path;
                 this.stage = outcome.stage;
                 this.position_ms = clamp_audio_position(this.position_ms, this.duration_ms());
                 match outcome.player {
                     Ok(player) => this.player = Some(player),
-                    Err(reason) => this.error = Some(reason),
+                    Err(reason) => this.shell.load.error = Some(reason),
                 }
                 // #369: whenever an edit buffer is loaded, playback and exports
                 // are driven from it in both modes.
@@ -2714,7 +2730,7 @@ impl AudioView {
     }
 
     fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing && self.probed && self.error.is_none() {
+        if !self.editing && self.shell.load.probed && self.shell.load.error.is_none() {
             self.reveal_hud(window, cx);
         }
     }
@@ -3172,7 +3188,7 @@ impl AudioView {
 
     fn render_transport(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         // #367: the transport is always accessible — Play and Edit share it.
-        if self.error.is_some() || !self.probed || self.player.is_none() {
+        if self.shell.load.error.is_some() || !self.shell.load.probed || self.player.is_none() {
             return div().into_any_element();
         }
         // Deliberate exception to the 2s fade: while playing the transport
@@ -3393,7 +3409,7 @@ impl Render for AudioView {
 
         let content: AnyElement = if self.editing {
             self.render_edit_mode(cx)
-        } else if let Some(reason) = self.error.clone() {
+        } else if let Some(reason) = self.shell.load.error.clone() {
             crate::viewer_shell::render_error_card(
                 &name(&self.path),
                 &[format!("Format: {}", self.format)],
@@ -3404,7 +3420,7 @@ impl Render for AudioView {
                 &self.shell,
                 cx,
             )
-        } else if !self.probed {
+        } else if !self.shell.load.probed {
             div().size_full().into_any_element()
         } else {
             self.render_summary(cx)
@@ -3598,29 +3614,24 @@ fn build_buffer_player(
     Ok((Arc::new(player), output))
 }
 
-/// Background body of an `InPlaceFfmpeg` save (#370): verify the load-time
-/// `Stamp` and full-content fingerprint, transcode the *edited* samples
-/// (serialized as `edited_wav`) through the local FFmpeg into the same
-/// container, re-verify immediately before the rename, then publish atomically
-/// over `path`. Returns the new baseline.
-fn ffmpeg_inplace_save(
-    path: &Path,
+/// Background body of an `InPlaceFfmpeg` save (#370), now the shared save
+/// flow's serializer (spec #473): the caller runs the load-baseline
+/// stamp-and-fingerprint verification *before* the encode and hands the
+/// same hook to the flow, which re-runs it immediately before the rename;
+/// the transcode itself stages the edited samples as a private WAV,
+/// transcodes through the whitelisted local FFmpeg into the same container,
+/// and returns the encoded bytes for the flow's atomic publish.
+fn ffmpeg_transcode(
     format: &str,
     edited_wav: &[u8],
-    expected: (Stamp, u64),
-) -> Result<(Stamp, u64), String> {
-    let verify = || -> Result<(), String> {
-        crate::file_watch::check_save_conflict(path, Some(expected.0))?;
-        if fingerprint(&read_edit_bytes(path).map_err(|e| e.to_string())?) != expected.1 {
-            return Err("File changed on disk. Export a copy to keep both versions.".into());
-        }
-        Ok(())
-    };
+    verify: &(impl Fn() -> Result<(), SaveFailure> + ?Sized),
+) -> Result<Vec<u8>, SaveFailure> {
     verify()?;
-    let stage = Stage::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let stage =
+        Stage::new(&std::env::temp_dir()).map_err(|e| SaveFailure::failed(e.to_string()))?;
     let input = stage
         .write("edited.wav", edited_wav)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| SaveFailure::failed(e.to_string()))?;
     let job = Conversion {
         target: ffmpeg_target(format),
         stream: 0,
@@ -3630,16 +3641,15 @@ fn ffmpeg_inplace_save(
     };
     let staged = job
         .execute(&input, &stage, &|| false)
-        .map_err(|e| e.to_string())?;
-    let bytes = fs::read(&staged).map_err(|e| e.to_string())?;
+        .map_err(|e| SaveFailure::failed(e.to_string()))?;
+    let bytes = fs::read(&staged).map_err(|e| SaveFailure::failed(e.to_string()))?;
     drop(stage);
     if bytes.len() as u64 > MAX_EDIT_BYTES {
-        return Err("Encoded output exceeds the 128 MiB limit".into());
+        return Err(SaveFailure::failed(
+            "Encoded output exceeds the 128 MiB limit",
+        ));
     }
-    // Re-verify after the encode and immediately before the rename.
-    verify()?;
-    save_bytes_atomic(path, &bytes).map_err(|err| err.to_string())?;
-    Ok((Stamp::read(path), fingerprint(&bytes)))
+    Ok(bytes)
 }
 
 /// The FFmpeg container each in-place format saves into (#370). Only formats
@@ -3657,83 +3667,28 @@ fn ffmpeg_target(format: &str) -> Target {
     }
 }
 
-/// Write `bytes` over `path` via a unique no-clobber temp file and rename.
-/// Conflict verification is the caller's job and happens before this runs.
-fn save_bytes_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let tmp = unique_temp_path(path, "ffmpeg");
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// Unique temp path beside `path` for an atomic save: pid plus an invocation
-/// counter, mirroring `omni_core::store::save_text`, so overlapping saves
-/// never share (and truncate) one deterministic temp file.
-fn unique_temp_path(path: &Path, label: &str) -> PathBuf {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    path.with_extension(format!(
-        "{label}-{}-{}.omni-tmp",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
-/// Write `bytes` to `path` atomically: create a unique temp file exclusively
-/// (no-clobber), write, then rename over `path`. The temp is removed if any
-/// step fails.
-fn save_via_unique_temp(
+/// The load-baseline re-verification both in-place save paths ride the
+/// flow's pre-rename hook (spec #473): the target must still be editable,
+/// the load-time `Stamp` must hold, and the full-content fingerprint must
+/// match — so an interior rewrite with a stable mtime and size is still
+/// refused. Returns the hook the `SavePlan` carries.
+fn baseline_reverify(
     path: &Path,
-    label: &str,
-    bytes: &[u8],
-    expected: Option<(Stamp, u64)>,
-) -> anyhow::Result<()> {
-    let tmp = unique_temp_path(path, label);
-    let mut options = fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.write(true).create_new(true).open(&tmp)?;
-    let result = (|| {
-        anyhow::ensure!(
-            bytes.len() as u64 <= MAX_EDIT_BYTES,
-            "Edited WAV exceeds the 128 MiB limit"
-        );
-        file.write_all(bytes)?;
-        if expected.is_some() {
-            file.set_permissions(fs::metadata(path)?.permissions())?;
+    expected: (Stamp, u64),
+    mismatch: &'static str,
+) -> std::sync::Arc<dyn Fn() -> Result<(), SaveFailure> + Send + Sync> {
+    let path = path.to_path_buf();
+    std::sync::Arc::new(move || {
+        editable_info(&path).map_err(|e| SaveFailure::failed(e.to_string()))?;
+        crate::file_watch::check_save_conflict(&path, Some(expected.0))
+            .map_err(SaveFailure::Conflict)?;
+        if fingerprint(&read_edit_bytes(&path).map_err(|e| SaveFailure::failed(e.to_string()))?)
+            != expected.1
+        {
+            return Err(SaveFailure::Conflict(mismatch.into()));
         }
-        file.sync_all()?;
-        if let Some((stamp, hash)) = expected {
-            editable_info(path)?;
-            crate::file_watch::check_save_conflict(path, Some(stamp))
-                .map_err(anyhow::Error::msg)?;
-            anyhow::ensure!(
-                fingerprint(&read_edit_bytes(path)?) == hash,
-                "WAV changed on disk. Export a copy to keep both versions."
-            );
-            crate::file_watch::check_save_conflict(path, Some(stamp))
-                .map_err(anyhow::Error::msg)?;
-        }
-        fs::rename(&tmp, path)?;
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    })
 }
 
 #[cfg(test)]
@@ -3741,19 +3696,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wav_save_temp_names_are_unique_and_leave_no_debris() {
+    fn wav_saves_publish_through_the_shared_flow_and_leave_no_debris() {
         let dir = std::env::temp_dir().join(format!("omni-audio-tmp-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clip.wav");
-        // Per-invocation names never collide, so overlapping saves cannot
-        // truncate each other's temp file.
-        assert_ne!(
-            unique_temp_path(&path, "wav"),
-            unique_temp_path(&path, "wav")
+        let baseline = (Stamp::read(&path), fingerprint(b""));
+        let verify = baseline_reverify(
+            &path,
+            baseline,
+            "WAV changed on disk. Export a copy to keep both versions.",
         );
-        save_via_unique_temp(&path, "wav", b"first", None).unwrap();
-        save_via_unique_temp(&path, "wav", b"second", None).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"second");
+        // Baseline (0, empty) vs a missing file: the stamp guard refuses
+        // before any temp file exists.
+        assert!(
+            crate::save_flow::publish_bytes(
+                &path,
+                b"first".to_vec(),
+                Some(baseline.0),
+                Some(&*verify)
+            )
+            .is_err()
+        );
+        assert!(!path.exists());
+        assert!(
+            !dir.read_dir().unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp")),
+            "a refused save must not leave temp debris"
+        );
+        fs::write(&path, &rising_sine_wav_bytes()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let baseline = (Stamp::read(&path), fingerprint(&original));
+        let verify = baseline_reverify(
+            &path,
+            baseline,
+            "WAV changed on disk. Export a copy to keep both versions.",
+        );
+        // A real WAV publishes byte-exactly through the flow.
+        crate::save_flow::publish_bytes(&path, original.clone(), Some(baseline.0), Some(&*verify))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
         let leftovers = fs::read_dir(&dir).unwrap().count();
         assert_eq!(leftovers, 1, "temp files must not outlive the save");
         fs::remove_dir_all(dir).unwrap();
@@ -3775,21 +3759,8 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_byte_saves_are_atomic_and_leave_no_debris() {
-        let dir =
-            std::env::temp_dir().join(format!("omni-audio-ffmpeg-save-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("song.flac");
-        save_bytes_atomic(&path, b"first").unwrap();
-        save_bytes_atomic(&path, b"second").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"second");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp debris");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     #[ignore = "requires FFmpeg with the FLAC encoder"]
-    fn ffmpeg_inplace_save_round_trips_edits_and_rejects_external_changes() {
+    fn ffmpeg_transcode_serializer_round_trips_edits_and_rejects_external_changes() {
         let dir = Stage::new(&std::env::temp_dir()).unwrap();
         let wav = dir.write("tone.wav", &rising_sine_wav_bytes()).unwrap();
         let flac = dir.write("tone.flac", &[]).unwrap();
@@ -3808,26 +3779,43 @@ mod tests {
             buf.encode_wav_pcm16().unwrap()
         };
 
-        // A concurrent external change after load is rejected, never overwritten.
+        // A concurrent external change after load is rejected by the
+        // serializer's pre-encode verification, never overwritten.
         fs::write(&flac, b"external edit").unwrap();
-        let err = ffmpeg_inplace_save(&flac, "FLAC", &edited_wav, baseline).unwrap_err();
-        assert!(err.contains("changed on disk"), "{err}");
+        let verify = baseline_reverify(
+            &flac,
+            baseline,
+            "File changed on disk. Export a copy to keep both versions.",
+        );
+        let err = ffmpeg_transcode("FLAC", &edited_wav, verify.as_ref()).unwrap_err();
+        let message = err.message();
+        assert!(message.contains("changed on disk"), "{message}");
         assert_eq!(fs::read(&flac).unwrap(), b"external edit");
         fs::write(&flac, &original).unwrap();
         // Restoring the bytes still moves the Stamp's mtime; the view would
         // have reloaded a fresh baseline in this situation.
         let restored = (Stamp::read(&flac), fingerprint(&original));
+        let verify = baseline_reverify(
+            &flac,
+            restored,
+            "File changed on disk. Export a copy to keep both versions.",
+        );
 
-        // A clean save publishes the edited, FLAC-encoded samples atomically.
-        let saved = ffmpeg_inplace_save(&flac, "FLAC", &edited_wav, restored).unwrap();
+        // A clean save publishes the edited, FLAC-encoded samples atomically
+        // through the flow: the serializer transcodes, the flow re-runs the
+        // verification immediately before the rename.
+        let bytes = ffmpeg_transcode("FLAC", &edited_wav, verify.as_ref()).unwrap();
+        let (stamp, published) =
+            crate::save_flow::publish_bytes(&flac, bytes, Some(restored.0), Some(&*verify))
+                .unwrap();
         let written = fs::read(&flac).unwrap();
         assert_ne!(written, original, "the edited samples were saved");
         assert!(
             written.starts_with(b"fLaC"),
             "output stays in the container"
         );
-        assert_eq!(saved.1, fingerprint(&written));
-        assert_eq!(saved.0.len, written.len() as u64);
+        assert_eq!(&*published, &written[..]);
+        assert_eq!(stamp.len, written.len() as u64);
         drop(dir);
     }
 
@@ -3922,10 +3910,31 @@ mod tests {
         let mut watch = crate::file_watch::FileWatch::for_path(path.clone());
         watch.observe(Stamp::read(&path));
         let encoded = buffer.encode_wav_pcm16().unwrap();
-        assert!(save_via_unique_temp(&path, "wav", &encoded, Some(baseline)).is_err());
+        let verify = baseline_reverify(
+            &path,
+            baseline,
+            "WAV changed on disk. Export a copy to keep both versions.",
+        );
+        assert!(
+            crate::save_flow::publish_bytes(
+                &path,
+                encoded.clone(),
+                Some(baseline.0),
+                Some(&*verify)
+            )
+            .is_err()
+        );
         // Even a matching mtime and head/tail fingerprint cannot hide an interior change.
         let same_metadata = (Stamp::read(&path), baseline.1);
-        assert!(save_via_unique_temp(&path, "wav", &encoded, Some(same_metadata)).is_err());
+        let verify = baseline_reverify(
+            &path,
+            same_metadata,
+            "WAV changed on disk. Export a copy to keep both versions.",
+        );
+        assert!(
+            crate::save_flow::publish_bytes(&path, encoded, Some(same_metadata.0), Some(&*verify))
+                .is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), original);
         assert!(buffer.is_dirty());
     }

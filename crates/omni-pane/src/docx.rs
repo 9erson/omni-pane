@@ -1,6 +1,7 @@
 use super::name;
 use crate::docx_edit::{self, EditMode};
 use crate::file_watch::Stamp;
+use crate::save_flow::{SaveFailure, SavePlan};
 use crate::viewer_commands::DocCommand;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render,
@@ -1758,14 +1759,10 @@ pub struct DocxView {
     pub(crate) shell: crate::viewer_shell::ViewerShell,
     doc: Option<Arc<DocxDocument>>,
     images: Vec<Arc<gpui::RenderImage>>,
-    probed: bool,
-    error: Option<String>,
-    file_size: u64,
     editing: bool,
     editor: gpui::Entity<gpui_component::input::InputState>,
     edit_loaded: bool,
     loaded_stamp: Option<Stamp>,
-    saving: bool,
     panel: Option<DocPanel>,
     _editor_sub: gpui::Subscription,
     save_status: Option<String>,
@@ -1811,14 +1808,10 @@ impl DocxView {
             shell,
             doc: None,
             images: Vec::new(),
-            probed: false,
-            error: None,
-            file_size: 0,
             editing: false,
             editor,
             edit_loaded: false,
             loaded_stamp: None,
-            saving: false,
             panel: None,
             _editor_sub,
             save_status: None,
@@ -1838,7 +1831,7 @@ impl DocxView {
             |this| &this.shell.watch,
             |this| &mut this.shell.watch,
             |this, w, cx| {
-                if this.is_dirty(cx) {
+                if this.shell.skip_reload(this.is_dirty(cx)) {
                     this.save_status = Some(
                         "Disk change detected. Your draft is kept. Export it before reloading."
                             .into(),
@@ -1927,7 +1920,7 @@ impl DocxView {
     }
 
     pub fn is_dirty(&self, cx: &App) -> bool {
-        self.saving
+        self.shell.flow.is_saving()
             || (self.edit_loaded
                 && self
                     .doc
@@ -1989,7 +1982,7 @@ impl DocxView {
                 .clone()
                 .unwrap_or_else(|| "Cannot save this ODT document.".into()),
         };
-        let failure = if self.saving {
+        let failure = if self.shell.flow.is_saving() {
             Some("A save is already in progress.".to_owned())
         } else if !self.edit_loaded || self.doc.is_none() || self.loaded_stamp.is_none() {
             Some("Load the document in Edit before saving.".to_owned())
@@ -2011,49 +2004,61 @@ impl DocxView {
             return gpui::Task::ready(Err(message));
         }
         let path = self.path.clone();
-        let generation = self.shell.watch.generation();
         let expected = self.loaded_stamp.unwrap();
         let doc = self.doc.clone().unwrap();
         let format = self.format;
         let text = self.editor.read(cx).value().to_string();
-        self.saving = true;
         self.status("Saving…", cx);
-        let work = cx.background_executor().spawn(async move {
-            let result = match format {
-                DocFormat::Docx => docx_edit::save_docx_atomic(&path, expected, &doc.text, &text)
-                    .map_err(|err| format!("Save failed: {err}")),
-                DocFormat::Odt => {
-                    crate::odt_edit::save_odt_atomic(&path, expected, &doc.model, &text)
-                        .map(|(saved, stamp)| (doc_document_from_odt(saved), stamp))
-                        .map_err(|err| format!("Save failed: {err}"))
-                }
-            };
-            result.map(|(mut doc, stamp)| {
-                // ODT saves carry no inline images; keep the drain uniform.
-                doc.images.clear();
-                (doc, stamp)
-            })
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = work.await;
-            weak.update(cx, |this, cx| {
-                this.saving = false;
-                let result = result.and_then(|(doc, stamp)| {
-                    if !this.shell.watch.fresh(generation) {
-                        return Err(
-                            "Document path changed during save. Check the original and draft."
-                                .into(),
-                        );
+        // Both document save paths ride the shared save flow's custom-writer
+        // entry (spec #473): each writer stages and renames itself (the ODT
+        // package's staged temp file, verify-by-reparse and atomic rename,
+        // the DOCX raw-copy rewrite), while the flow owns the saving flag,
+        // the background dispatch, the completion-time generation re-check
+        // and the watch-stamp observation. The ODT save-honesty refusal
+        // surfaces as a typed failure the shared status path renders.
+        let plan = SavePlan::new(
+            "A save is already in progress.".into(),
+            "Document path changed during save. Check the original and draft.".into(),
+            "Document viewer closed during save".into(),
+        );
+        self.shell.run_save_with(
+            cx,
+            |this| &mut this.shell,
+            plan,
+            move || {
+                let result: Result<(DocxDocument, Stamp), String> = match format {
+                    DocFormat::Docx => {
+                        docx_edit::save_docx_atomic(&path, expected, &doc.text, &text)
+                            .map_err(|err| err.to_string())
                     }
-                    this.shell.watch.observe(stamp);
-                    this.loaded_stamp = Some(stamp);
-                    this.file_size = stamp.len;
-                    this.doc = Some(Arc::new(doc));
-                    if this.is_dirty(cx) {
-                        return Err("Earlier edits saved. Newer changes are still unsaved.".into());
+                    DocFormat::Odt => {
+                        crate::odt_edit::save_odt_atomic(&path, expected, &doc.model, &text)
+                            .map(|(saved, stamp)| (doc_document_from_odt(saved), stamp))
                     }
-                    Ok(())
-                });
+                };
+                result
+                    .map(|(mut doc, stamp)| {
+                        // ODT saves carry no inline images; keep the drain uniform.
+                        doc.images.clear();
+                        (doc, stamp)
+                    })
+                    .map_err(|err| SaveFailure::failed(format!("Save failed: {err}")))
+            },
+            |this, cx, result| {
+                let result = result
+                    .and_then(|(doc, stamp)| {
+                        this.loaded_stamp = Some(stamp);
+                        this.shell.load.file_size = stamp.len;
+                        this.doc = Some(Arc::new(doc));
+                        if this.is_dirty(cx) {
+                            Err(SaveFailure::Failed(
+                                "Earlier edits saved. Newer changes are still unsaved.".into(),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .map_err(|failure| failure.message());
                 this.status(
                     result
                         .as_ref()
@@ -2063,13 +2068,12 @@ impl DocxView {
                     cx,
                 );
                 result
-            })
-            .unwrap_or_else(|_| Err("Document viewer closed during save".into()))
-        })
+            },
+        )
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.shell.load.error.as_deref()
     }
 
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
@@ -2089,9 +2093,11 @@ impl DocxView {
             format: doc_format_from_extension(&self.path)
                 .unwrap_or("Doc")
                 .to_owned(),
-            file_size: self.file_size,
-            has_size: (self.doc.is_some() || !self.probed || self.error.is_some())
-                && (self.file_size > 0 || self.error.is_none()),
+            file_size: self.shell.load.file_size,
+            has_size: (self.doc.is_some()
+                || !self.shell.load.probed
+                || self.shell.load.error.is_some())
+                && (self.shell.load.file_size > 0 || self.shell.load.error.is_none()),
         }
     }
 
@@ -2159,13 +2165,13 @@ impl DocxView {
             if self.format == DocFormat::Docx || doc.images_shown > 0 {
                 rows.push(("Images".into(), doc.images_shown.to_string()));
             }
-        } else if self.probed && self.error.is_none() {
+        } else if self.shell.load.probed && self.shell.load.error.is_none() {
             return rows;
         }
-        if self.file_size > 0 || self.error.is_none() {
+        if self.shell.load.file_size > 0 || self.shell.load.error.is_none() {
             rows.push((
                 "Size".into(),
-                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+                omni_core::tab_footer::format_bytes_verbose(self.shell.load.file_size),
             ));
         }
         rows
@@ -2189,10 +2195,10 @@ impl DocxView {
         self.panel = None;
         self.loaded_stamp = None;
         self.save_status = None;
-        self.file_size = 0;
+        self.shell.load.file_size = 0;
         let generation = self.shell.watch.generation();
-        self.probed = false;
-        self.error = None;
+        self.shell.load.probed = false;
+        self.shell.load.error = None;
         self.doc = None;
         // Drop decoded textures from all windows before replacing them.
         for image in std::mem::take(&mut self.images) {
@@ -2227,19 +2233,19 @@ impl DocxView {
                 if let Ok((_, _, stamp)) = &outcome {
                     this.shell.watch.observe(*stamp);
                     this.loaded_stamp = Some(*stamp);
-                    this.file_size = stamp.len;
+                    this.shell.load.file_size = stamp.len;
                 }
                 match outcome {
                     Ok((doc, images, _)) => {
                         this.doc = Some(Arc::new(doc));
                         this.images = images;
-                        this.error = None;
+                        this.shell.load.error = None;
                     }
                     Err(reason) => {
-                        this.error = Some(reason);
+                        this.shell.load.error = Some(reason);
                     }
                 }
-                this.probed = true;
+                this.shell.load.probed = true;
                 cx.notify();
             });
         })
@@ -2597,7 +2603,7 @@ impl Render for DocxView {
                     .appearance(false)
                     .bordered(false)
                     .into_any_element()
-            } else if let Some(reason) = self.error.clone() {
+            } else if let Some(reason) = self.shell.load.error.clone() {
                 crate::viewer_shell::render_error_card(
                     &name(&self.path),
                     &[format!(
@@ -2611,7 +2617,7 @@ impl Render for DocxView {
                     &self.shell,
                     cx,
                 )
-            } else if !self.probed {
+            } else if !self.shell.load.probed {
                 div().size_full().into_any_element()
             } else {
                 let doc = self.doc.clone().expect("probed without a parsed document");

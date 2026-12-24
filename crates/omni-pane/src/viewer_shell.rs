@@ -26,6 +26,24 @@ use gpui_component::{
 use crate::commands::Command;
 use crate::file_watch::FileWatch;
 
+/// The load-side state every editable viewer used to re-declare (spec
+/// #473): the probe-completed flag, the load error, the file size and the
+/// export-in-flight cancel flag — declared once on the shell and consumed
+/// by the viewers.
+#[derive(Default)]
+pub(crate) struct LoadState {
+    /// `true` once the first background probe for the current file finished
+    /// (successfully or not); viewers render a blank surface until then.
+    pub(crate) probed: bool,
+    /// The load failure reason, when the current file could not load.
+    pub(crate) error: Option<String>,
+    /// The loaded file's byte size, reported by the tab footer.
+    pub(crate) file_size: u64,
+    /// The in-flight export's cancel flag, so closing the tab stops the
+    /// background work.
+    pub(crate) exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
 /// The embedded per-viewer frame state. Viewers keep their own content
 /// and behavior; everything shared across viewer surfaces lives here.
 pub(crate) struct ViewerShell {
@@ -36,6 +54,12 @@ pub(crate) struct ViewerShell {
     /// The owning tab's dispatch path: activation-before-dispatch on this
     /// tab, so surface menus act on their own tab in background panes.
     pub(crate) workspace_run: Option<Arc<dyn Fn(Command, &mut Window, &mut App)>>,
+    /// The shared save flow (spec #473): the saving flag every editable
+    /// viewer used to keep as a private bool, plus the dispatch entries in
+    /// [`ViewerShell::run_save`] / [`ViewerShell::run_save_with`].
+    pub(crate) flow: crate::save_flow::SaveFlow,
+    /// The load-side fields every viewer used to re-declare (spec #473).
+    pub(crate) load: LoadState,
 }
 
 impl ViewerShell {
@@ -48,7 +72,18 @@ impl ViewerShell {
             focus: cx.focus_handle(),
             watch: FileWatch::for_path(path.to_path_buf()),
             workspace_run: Some(on_command),
+            flow: Default::default(),
+            load: Default::default(),
         }
+    }
+
+    /// The shell-owned watch-reload predicate (spec #473): auto-reload is
+    /// skipped while the viewer is dirty or saving, so unsaved edits
+    /// survive external changes and a save is never raced by a reload.
+    /// The per-viewer change-detected step consults this instead of an
+    /// inline dirty/saving closure.
+    pub(crate) fn skip_reload(&self, dirty: bool) -> bool {
+        dirty || self.flow.is_saving()
     }
 
     /// The owning tab's dispatch callback, for windowed tests that
@@ -347,6 +382,94 @@ impl ViewerShell {
             run(command, window, cx);
         }
     }
+
+    /// The bytes entry of the shared save flow (spec #473): serialize →
+    /// flow publish → completion judgment → the viewer's completion hook.
+    /// `expected` is the viewer's load/save-time stamp — the conflict
+    /// guard's baseline; the flow owns everything else. The plan carries
+    /// the viewer's busy/stale/closed wording plus any serializer-owned
+    /// re-verification re-run immediately before the rename.
+    pub(crate) fn run_save<V: 'static>(
+        &mut self,
+        cx: &mut Context<V>,
+        shell_mut: impl Fn(&mut V) -> &mut ViewerShell + Copy + 'static,
+        expected: Option<crate::file_watch::Stamp>,
+        plan: crate::save_flow::SavePlan,
+        serialize: impl FnOnce() -> Result<Vec<u8>, crate::save_flow::SaveFailure> + Send + 'static,
+        complete: impl FnOnce(
+            &mut V,
+            &mut Context<V>,
+            Result<crate::save_flow::SaveOutcome, crate::save_flow::SaveFailure>,
+        ) -> Result<(), String>
+        + 'static,
+    ) -> gpui::Task<Result<(), String>> {
+        let path = self.watch.path().to_path_buf();
+        let reverify = plan.reverify.clone();
+        self.run_save_with(
+            cx,
+            shell_mut,
+            plan,
+            move || {
+                let bytes = serialize()?;
+                let reverify = reverify
+                    .as_ref()
+                    .map(|f| f.as_ref() as &dyn Fn() -> Result<(), crate::save_flow::SaveFailure>);
+                let (stamp, bytes) =
+                    crate::save_flow::publish_bytes(&path, bytes, expected, reverify)?;
+                Ok((crate::save_flow::SaveOutcome { stamp, bytes }, stamp))
+            },
+            |this, cx, result| complete(this, cx, result.map(|(outcome, _)| outcome)),
+        )
+    }
+
+    /// The custom-writer entry for formats whose writer stages and renames
+    /// itself inside the serializer (the ODT package's verify-by-reparse,
+    /// the DOCX raw-copy rewrite). The flow still owns the saving flag,
+    /// the background dispatch, the completion-time generation re-check
+    /// and the watch-stamp observation; the viewer's `work` closure owns
+    /// only its format's bytes.
+    pub(crate) fn run_save_with<V: 'static, T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<V>,
+        shell_mut: impl Fn(&mut V) -> &mut ViewerShell + Copy + 'static,
+        plan: crate::save_flow::SavePlan,
+        work: impl FnOnce() -> Result<(T, crate::file_watch::Stamp), crate::save_flow::SaveFailure>
+        + Send
+        + 'static,
+        complete: impl FnOnce(
+            &mut V,
+            &mut Context<V>,
+            Result<(T, crate::file_watch::Stamp), crate::save_flow::SaveFailure>,
+        ) -> Result<(), String>
+        + 'static,
+    ) -> gpui::Task<Result<(), String>> {
+        if let Err(message) = self.flow.try_begin(&plan.busy) {
+            return gpui::Task::ready(Err(message));
+        }
+        cx.notify();
+        let generation = self.watch.generation();
+        let background = cx.background_executor().spawn(async move { work() });
+        let stale = plan.stale.clone();
+        let closed = plan.closed.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = background.await;
+            weak.update(cx, |this, cx| {
+                let judged = {
+                    let shell = shell_mut(this);
+                    crate::save_flow::judge_completion(
+                        &mut shell.flow,
+                        &mut shell.watch,
+                        generation,
+                        &stale,
+                        result,
+                    )
+                };
+                cx.notify();
+                complete(this, cx, judged)
+            })
+            .unwrap_or_else(|_| Err(closed))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -417,5 +540,31 @@ mod tests {
                 crate::viewer_commands::PdfCommand::NextPage
             )
         )));
+    }
+
+    /// Spec #473: the shell-owned watch-reload predicate skips auto-reload
+    /// while the viewer is dirty or saving, and the shell-hosted load
+    /// state starts clean.
+    #[gpui::test]
+    fn skip_reload_predicate_and_load_state_live_on_the_shell(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut shell = ViewerShell {
+                focus: cx.focus_handle(),
+                watch: FileWatch::for_path("watched".into()),
+                workspace_run: None,
+                flow: Default::default(),
+                load: Default::default(),
+            };
+            assert!(!shell.skip_reload(false));
+            assert!(shell.skip_reload(true), "a dirty viewer declines reload");
+            shell.flow.try_begin("busy").unwrap();
+            assert!(shell.skip_reload(false), "a saving viewer declines reload");
+            shell.flow.finish();
+            assert!(!shell.skip_reload(false));
+            assert!(!shell.load.probed);
+            assert!(shell.load.error.is_none());
+            assert_eq!(shell.load.file_size, 0);
+            assert!(shell.load.exporting.is_none());
+        });
     }
 }
