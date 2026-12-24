@@ -223,6 +223,10 @@ pub(crate) enum SheetCommand {
     InsertColumn,
     /// Delete the selection head's column and shift the rest left (#529).
     DeleteColumn,
+    /// Step to the next find match, wrapping at the end (#530).
+    FindNext,
+    /// Step to the previous find match, wrapping at the start (#530).
+    FindPrevious,
 }
 
 /// Word document viewer verbs. `ZoomBy` carries a continuous pinch factor

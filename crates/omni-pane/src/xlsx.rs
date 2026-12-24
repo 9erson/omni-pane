@@ -1020,6 +1020,9 @@ pub struct SheetView {
     /// delete restores the whole sheet wholesale. `Arc` clones, so they
     /// cost nothing until a delete actually happens.
     struct_snapshots: Vec<Arc<LoadedSheet>>,
+    /// Cached find matches over the visible order (#530), invalidated by
+    /// query, order or edit revision changes.
+    find_cache: std::cell::RefCell<Option<(FindCacheKey, Arc<FindCache>)>>,
     /// Ordered per-column predicates (#526); viewer runtime state, never
     /// persisted.
     filters: omni_core::sheet_edit::SheetFilters,
@@ -1049,6 +1052,15 @@ impl SheetView {
     ) -> Self {
         let edit_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx));
         let shell = crate::viewer_shell::ViewerShell::new(&path, on_command, cx);
+        let query =
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder("Find"));
+        // Typing repaints so the count and highlights track the field (#530).
+        cx.subscribe(&query, |_, _, event, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let mut this = Self {
             path,
             sheet,
@@ -1079,14 +1091,14 @@ impl SheetView {
             col_widths: omni_core::sheet_edit::ColumnWidths::new(0, COL_WIDTH),
             resize_drag: None,
             struct_snapshots: Vec::new(),
+            find_cache: Default::default(),
             filters: omni_core::sheet_edit::SheetFilters::new(),
             filter_op: omni_core::sheet_edit::FilterOp::Gt,
             sort: None,
             header: false,
             formulas: false,
             delimiter: None,
-            query: cx
-                .new(|cx| gpui_component::input::InputState::new(window, cx).placeholder("Find")),
+            query,
             filter_input: cx.new(|cx| {
                 gpui_component::input::InputState::new(window, cx)
                     .placeholder("Operand · 100 or 2024-01-01")
@@ -1436,6 +1448,8 @@ impl SheetView {
             SheetCommand::DeleteRow => self.structural_from_selection(true, false, cx),
             SheetCommand::InsertColumn => self.structural_from_selection(false, true, cx),
             SheetCommand::DeleteColumn => self.structural_from_selection(false, false, cx),
+            SheetCommand::FindNext => self.step_find(true, cx),
+            SheetCommand::FindPrevious => self.step_find(false, cx),
         }
     }
 
@@ -1645,6 +1659,7 @@ impl SheetView {
             }
         }
         self.selection_cache.take();
+        self.find_cache.take();
     }
 
     fn refresh_order(&mut self) {
@@ -1662,6 +1677,85 @@ impl SheetView {
 
     pub fn visible_rows(&self) -> usize {
         self.order.len()
+    }
+
+    /// The cached match list over the visible order's effective values
+    /// (#530), recomputed only when the query, order or revision changed.
+    fn matches(&self, sheet: &LoadedSheet, cx: &App) -> Arc<FindCache> {
+        let query = self.query.read(cx).value().to_string();
+        let key = FindCacheKey {
+            query: query.clone(),
+            revision: self.edits.revision(),
+            formulas: self.formulas,
+        };
+        if let Some((cached, cache)) = &*self.find_cache.borrow()
+            && *cached == key
+        {
+            return cache.clone();
+        }
+        let cols = sheet.cols as usize;
+        let matches = omni_core::sheet_edit::find_matches(&self.order, cols, &query, |r, c| {
+            self.display_value(sheet, r, c)
+        });
+        let cache = Arc::new(FindCache {
+            set: matches.iter().copied().collect(),
+            matches,
+        });
+        *self.find_cache.borrow_mut() = Some((key, cache.clone()));
+        cache
+    }
+
+    /// Step to the next or previous find match with wrap-around in both
+    /// directions (#530). Reports the position in the match count.
+    fn step_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(sheet) = self.loaded.clone() else {
+            return;
+        };
+        let cols = sheet.cols as usize;
+        self.panel = Panel::Tools;
+        let cache = self.matches(&sheet, cx);
+        if cache.matches.is_empty() {
+            self.save_status = Some("No match in visible rows".into());
+            cx.notify();
+            return;
+        }
+        let current = self
+            .selection
+            .map(|(_, h)| (h.0 - sheet.start.0) as usize * cols + (h.1 - sheet.start.1) as usize);
+        let Some(flat) = omni_core::sheet_edit::step_match(&cache.matches, current, forward) else {
+            self.save_status = Some("No match in visible rows".into());
+            cx.notify();
+            return;
+        };
+        let cell = (
+            sheet.start.0 + (flat / cols) as u32,
+            sheet.start.1 + (flat % cols) as u32,
+        );
+        self.selection = Some((cell, cell));
+        self.reveal_cell(cell);
+        self.save_status = None;
+        cx.notify();
+    }
+
+    /// `3 of 7` while the selection sits on a hit, the bare total
+    /// otherwise; `None` without a query (#530).
+    fn find_count_label(&self, cx: &App) -> Option<String> {
+        let sheet = self.loaded.as_ref()?;
+        if self.query.read(cx).value().trim().is_empty() {
+            return None;
+        }
+        let cache = self.matches(sheet, cx);
+        let position = self.selection.and_then(|(_, head)| {
+            let visual = (head.0 - sheet.start.0) as usize;
+            let flat = visual * sheet.cols as usize + (head.1 - sheet.start.1) as usize;
+            cache.matches.binary_search(&flat).ok()
+        });
+        Some(match (position, cache.matches.len()) {
+            (_, 0) => "No matches".into(),
+            (Some(i), total) => format!("{} of {total}", i + 1),
+            (None, 1) => "1 match".into(),
+            (None, total) => format!("{total} matches"),
+        })
     }
 
     pub fn delimiter_label(&self) -> Option<&'static str> {
@@ -2345,6 +2439,14 @@ impl SheetView {
             if cell.numeric {
                 cell_el = cell_el.justify_end();
             }
+            // Every hit highlights while the find field is showing (#530).
+            if self.panel == Panel::Tools
+                && self.find_cache.borrow().as_ref().is_some_and(|(_, cache)| {
+                    cache.set.contains(&(rel_row * sheet.cols as usize + j))
+                })
+            {
+                cell_el = cell_el.bg(cx.theme().accent.opacity(0.22));
+            }
             if !value.is_empty() {
                 cell_el = cell_el.child(value.to_owned());
             }
@@ -2549,6 +2651,21 @@ impl Focusable for SheetView {
     }
 }
 
+/// Cache key for the find-match list (#530). Order rebuilds drop the
+/// cache outright, so only the value inputs are keyed here.
+#[derive(Clone, PartialEq, Eq)]
+struct FindCacheKey {
+    query: String,
+    revision: u64,
+    formulas: bool,
+}
+
+/// The flat match indices plus a set for highlight rendering (#530).
+struct FindCache {
+    matches: Vec<usize>,
+    set: std::collections::HashSet<usize>,
+}
+
 #[derive(Clone, Copy)]
 enum SheetAction {
     Panel(Panel),
@@ -2560,6 +2677,7 @@ enum SheetAction {
     RemoveFilter(usize),
     Reset,
     Find,
+    FindPrev,
     Sort(bool),
     Header,
     Profile,
@@ -2592,7 +2710,6 @@ impl SheetView {
             return;
         };
         let (_, col) = self.selected_source().unwrap_or_default();
-        let query = self.query.read(cx).value().to_string();
         match action {
             A::Panel(p) => self.panel = if self.panel == p { Panel::None } else { p },
             A::Header | A::Reset | A::Sort(_) => {
@@ -2636,30 +2753,8 @@ impl SheetView {
                 self.filters.remove(index);
                 self.refresh_order();
             }
-            A::Find => {
-                let needle = query.to_lowercase();
-                let cols = sheet.cols as usize;
-                let n = self.order.len() * cols;
-                let start = self.selection.map_or(0, |(_, h)| {
-                    (h.0 - sheet.start.0) as usize * cols + (h.1 - sheet.start.1) as usize + 1
-                });
-                let hit = (0..n).map(|i| (start + i) % n).find(|&i| {
-                    self.display_value(&sheet, self.order[i / cols], i % cols)
-                        .to_lowercase()
-                        .contains(&needle)
-                });
-                if let Some(i) = hit.filter(|_| !needle.is_empty()) {
-                    let cell = (
-                        sheet.start.0 + (i / cols) as u32,
-                        sheet.start.1 + (i % cols) as u32,
-                    );
-                    self.selection = Some((cell, cell));
-                    self.reveal_cell(cell);
-                    self.save_status = None;
-                } else {
-                    self.save_status = Some("No match in visible rows".into());
-                }
-            }
+            A::Find => self.step_find(true, cx),
+            A::FindPrev => self.step_find(false, cx),
             A::Profile => {
                 let mut empty = 0;
                 let mut numeric = 0;
@@ -3034,9 +3129,12 @@ impl SheetView {
                         div()
                             .w(px(146.))
                             .flex_shrink_0()
+                            .key_context(crate::command_registry::KEY_CTX_SHEET_FIND)
                             .child(gpui_component::input::Input::new(&self.query).small()),
                     )
+                    .child(button("sheet-find-prev", "Prev".into(), A::FindPrev))
                     .child(button("sheet-find-next", "Next".into(), A::Find))
+                    .children(self.find_count_label(cx))
                     .child(button("sheet-reset", "Reset".into(), A::Reset))
                     .child(button(
                         "sheet-header",
@@ -3335,6 +3433,27 @@ impl SheetView {
             + (visual_row as f64 + 0.5) * (ROW_HEIGHT * z)
             - scroll_top;
         Some(point(px(x as f32), px(y as f32)))
+    }
+
+    /// Open the Tools panel and focus the find field with `query` typed
+    /// into it (#530).
+    pub(crate) fn open_find_for_test(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panel = Panel::Tools;
+        let query = query.to_owned();
+        self.query.update(cx, |input, cx| {
+            input.set_value(query, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn find_count_for_test(&self, cx: &App) -> Option<String> {
+        self.find_count_label(cx)
     }
 
     /// The grid's `(rows, cols)` used-range shape, for structural tests.

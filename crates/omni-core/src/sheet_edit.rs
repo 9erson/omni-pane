@@ -960,6 +960,68 @@ pub fn visible_order<'a>(
     order
 }
 
+/// The flat visual indices of every visible cell matching `query`
+/// (case-insensitive substring over the closure's effective values,
+/// #530). Order is reading order so stepping moves naturally.
+pub fn find_matches<'a>(
+    order: &[usize],
+    cols: usize,
+    query: &str,
+    value: impl Fn(usize, usize) -> &'a str,
+) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (visual, &row) in order.iter().enumerate() {
+        for col in 0..cols {
+            if value(row, col).to_lowercase().contains(&needle) {
+                out.push(visual * cols + col);
+            }
+        }
+    }
+    out
+}
+
+/// Step the current match flat index forward or backward, wrapping at
+/// both ends so the search never dead-ends (#530). `current` is the
+/// selection's flat index; a non-match selection lands on the nearest
+/// match after (or before) it.
+pub fn step_match(matches: &[usize], current: Option<usize>, forward: bool) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    let Some(current) = current else {
+        return Some(matches[0]);
+    };
+    let idx = match matches.binary_search(&current) {
+        Ok(i) => i,
+        Err(i) => i,
+    };
+    Some(if forward {
+        // First match strictly after `current`, wrapping to the first hit.
+        if idx < matches.len() && matches[idx] == current {
+            if idx + 1 < matches.len() {
+                matches[idx + 1]
+            } else {
+                matches[0]
+            }
+        } else if idx < matches.len() {
+            matches[idx]
+        } else {
+            matches[0]
+        }
+    } else {
+        // Last match strictly before `current`, wrapping to the last hit.
+        if idx > 0 && matches[idx.saturating_sub(1)] < current {
+            matches[idx - 1]
+        } else {
+            matches[matches.len() - 1]
+        }
+    })
+}
+
 /// One in-flight inline cell edit (#417). The GPUI host owns the focused
 /// input; this session owns the decision: what the keystroke seeded, what
 /// commit writes back through `SheetEdits::set_cell` (the only write path),
@@ -1724,6 +1786,56 @@ mod tests {
         assert!(edits.is_dirty(), "undoing away from the saved node dirties");
         edits.redo();
         assert!(!edits.is_dirty(), "redoing back to the saved node cleans");
+    }
+
+    #[test]
+    fn find_matches_counts_over_effective_values_in_reading_order() {
+        let grid = [["alpha", "beta"], ["gamma", "alpha"], ["nothing", "here"]];
+        let order = [0, 1, 2];
+        assert_eq!(
+            find_matches(&order, 2, "alpha", |r, c| grid[r][c]),
+            [0, 3],
+            "reading order: row 0 col 0 then row 1 col 1"
+        );
+        assert!(find_matches(&order, 2, "", |r, c| grid[r][c]).is_empty());
+        // Effective values: an edit changes the match set.
+        let edited = |r: usize, c: usize| {
+            if (r, c) == (2, 0) {
+                "alpha"
+            } else {
+                grid[r][c]
+            }
+        };
+        assert_eq!(find_matches(&order, 2, "alpha", edited), [0, 3, 4]);
+    }
+
+    #[test]
+    fn step_match_wraps_in_both_directions() {
+        let matches = [2usize, 7, 11];
+        // Forward steps wrap at the end.
+        assert_eq!(
+            step_match(&matches, None, true),
+            Some(2),
+            "no selection starts at the first"
+        );
+        assert_eq!(step_match(&matches, Some(2), true), Some(7));
+        assert_eq!(step_match(&matches, Some(7), true), Some(11));
+        assert_eq!(
+            step_match(&matches, Some(11), true),
+            Some(2),
+            "forward wraps"
+        );
+        // Backward steps wrap at the start.
+        assert_eq!(step_match(&matches, Some(11), false), Some(7));
+        assert_eq!(
+            step_match(&matches, Some(2), false),
+            Some(11),
+            "backward wraps"
+        );
+        // A selection that is not itself a match lands on the nearest.
+        assert_eq!(step_match(&matches, Some(5), true), Some(7));
+        assert_eq!(step_match(&matches, Some(9), false), Some(7));
+        assert!(step_match(&[], Some(3), true).is_none());
     }
 
     #[test]

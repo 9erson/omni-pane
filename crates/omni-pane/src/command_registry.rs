@@ -35,6 +35,10 @@ pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
 pub(crate) const KEY_CTX_PDF_EDIT_INPUT: &str = "PdfHudEdit";
 pub(crate) const KEY_CTX_PDF_SEARCH_INPUT: &str = "PdfSearch > Input";
 pub(crate) const KEY_CTX_SHEET_NON_INPUT: &str = "SheetViewer && !Input";
+/// Wrapper context of the sheet find field (#530); its binding rows use
+/// [`KEY_CTX_SHEET_FIND_INPUT`] to outrank the input's own Enter.
+pub(crate) const KEY_CTX_SHEET_FIND: &str = "SheetFind";
+pub(crate) const KEY_CTX_SHEET_FIND_INPUT: &str = "SheetFind > Input";
 /// The inline cell-edit input wrapper inside the sheet viewer (#417). The
 /// descendant form matches at the input node's depth, equal to the input's
 /// own bindings, so the later-registered commit/cancel rows win the
@@ -690,6 +694,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Delete Column",
         sheet(SheetCommand::DeleteColumn),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Find Next Match",
+        sheet(SheetCommand::FindNext),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Find Previous Match",
+        sheet(SheetCommand::FindPrevious),
         CommandScope::Viewer(ViewerKind::Sheet),
     ),
     spec(
@@ -1455,6 +1469,26 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         "escape",
         sheet(SheetCommand::ClearSelection),
         KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "shift-enter",
+        sheet(SheetCommand::FindPrevious),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "cmd-shift-g",
+        sheet(SheetCommand::FindPrevious),
+        KEY_CTX_SHEET,
+    ),
+    (
+        "enter",
+        sheet(SheetCommand::FindNext),
+        KEY_CTX_SHEET_FIND_INPUT,
+    ),
+    (
+        "shift-enter",
+        sheet(SheetCommand::FindPrevious),
+        KEY_CTX_SHEET_FIND_INPUT,
     ),
     ("cmd-shift-=", sheet(SheetCommand::ZoomIn), KEY_CTX_SHEET),
     ("cmd-=", sheet(SheetCommand::ZoomIn), KEY_CTX_SHEET),
