@@ -650,6 +650,30 @@ impl Workspace {
         Some(mapped)
     }
 
+    /// Map the global ⌘Z/⌘⇧Z onto the active sheet's edit history (#527,
+    /// #529) while the grid owns focus; the cell editor and the find,
+    /// filter and go-to fields keep their own text undo.
+    fn sheet_edit_verb(
+        &self,
+        cmd: Command,
+        w: &Window,
+        cx: &App,
+    ) -> Option<crate::viewer_commands::SheetCommand> {
+        use crate::viewer_commands::SheetCommand;
+        let sheet = self.views.get(&self.state.current())?.as_sheet()?.read(cx);
+        let mapped = match cmd {
+            Command::Undo if sheet.can_undo() => SheetCommand::Undo,
+            Command::Redo if sheet.can_redo() => SheetCommand::Redo,
+            _ => return None,
+        };
+        if let Some(focused) = w.focused(cx)
+            && focused != gpui::Focusable::focus_handle(sheet, cx)
+        {
+            return None;
+        }
+        Some(mapped)
+    }
+
     pub(super) fn run(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
         self.run_with_targets(cmd, None, w, cx)
     }
@@ -1055,6 +1079,8 @@ impl Workspace {
                     self.run(Command::Viewer(ViewerCommand::Audio(audio_cmd)), w, cx);
                 } else if let Some(pdf_cmd) = self.pdf_edit_verb(cmd, w, cx) {
                     self.run(Command::Viewer(ViewerCommand::Pdf(pdf_cmd)), w, cx);
+                } else if let Some(sheet_cmd) = self.sheet_edit_verb(cmd, w, cx) {
+                    self.run(Command::Viewer(ViewerCommand::Sheet(sheet_cmd)), w, cx);
                 } else {
                     match cmd {
                         Command::Undo => {

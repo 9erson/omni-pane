@@ -89,15 +89,18 @@ enum WorkbookContainer {
     Delimited,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Delimited {
     source: Arc<str>,
     delimiter: char,
-    layout: omni_core::csv::CsvLayout,
+    layout: Arc<omni_core::csv::CsvLayout>,
+    /// Maps the live grid back to source records through row and column
+    /// inserts and deletes (#529).
+    shape: omni_core::csv::CsvShape,
     ragged: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Inventory {
     formulas: BTreeMap<CellRef, String>,
     hidden: Vec<String>,
@@ -112,8 +115,9 @@ fn address((row, col): CellRef) -> String {
 }
 
 /// Parsed workbook state for the active sheet, held per open tab until the next
-/// parse replaces it.
-#[derive(Debug)]
+/// parse replaces it. Cloned (then modified) by structural row/column
+/// operations (#529); the `Arc<LoadedSheet>` snapshots stay immutable.
+#[derive(Clone, Debug)]
 pub(crate) struct LoadedSheet {
     pub sheet_names: Vec<String>,
     /// Absolute `(row, col)` of the used range's first cell so the grid keeps
@@ -143,6 +147,60 @@ impl LoadedSheet {
             .formulas
             .get(&(self.start.0 + r as u32, self.start.1 + c as u32))
             .map(String::as_str)
+    }
+
+    /// The sheet after a structural op (#529): cells, formula addresses and
+    /// the delimited source mapping all shift together.
+    fn restructured(&self, op: omni_core::sheet_edit::StructureOp) -> Self {
+        use omni_core::sheet_edit::{CellCoord, StructureOp as Op};
+        let mut sheet = self.clone();
+        let blank = SheetCell::blank;
+        let grid = &mut sheet.grid;
+        match op {
+            Op::InsertRows { at, count } => {
+                let cols = sheet.cols as usize;
+                let at = at.min(grid.len());
+                grid.splice(at..at, (0..count).map(|_| vec![blank(); cols]));
+            }
+            Op::DeleteRows { at, count } => {
+                grid.drain(at.min(grid.len())..(at + count).min(grid.len()));
+            }
+            Op::InsertCols { at, count } => {
+                for row in grid.iter_mut() {
+                    let at = at.min(row.len());
+                    row.splice(at..at, (0..count).map(|_| blank()));
+                }
+                sheet.cols += count as u32;
+            }
+            Op::DeleteCols { at, count } => {
+                for row in grid.iter_mut() {
+                    row.drain(at.min(row.len())..(at + count).min(row.len()));
+                }
+                sheet.cols = sheet.cols.saturating_sub(count as u32);
+            }
+        }
+        sheet.rows = sheet.grid.len() as u32;
+        sheet.used_cells = sheet
+            .grid
+            .iter()
+            .flatten()
+            .filter(|cell| !cell.text.is_empty())
+            .count() as u64;
+        let (r0, c0) = sheet.start;
+        sheet.inventory.formulas = std::mem::take(&mut sheet.inventory.formulas)
+            .into_iter()
+            .filter_map(|((r, c), formula)| {
+                let to = op.map(CellCoord {
+                    row: (r - r0) as usize,
+                    col: (c - c0) as usize,
+                })?;
+                Some(((r0 + to.row as u32, c0 + to.col as u32), formula))
+            })
+            .collect();
+        if let Some(data) = &mut sheet.delimited {
+            data.shape.apply(op);
+        }
+        sheet
     }
 
     fn refusal(&self, path: &Path) -> Option<String> {
@@ -549,7 +607,8 @@ fn load_delimited_sheet(
                                 .iter()
                                 .filter(|f| f.len() != cols as usize)
                                 .count(),
-                            layout: table.layout,
+                            layout: table.layout.into(),
+                            shape: omni_core::csv::CsvShape::new(rows as usize, cols as usize),
                         }),
                     }),
                 )),
@@ -980,6 +1039,9 @@ impl SheetView {
 
 pub struct SheetView {
     loaded_stamp: Option<crate::file_watch::Stamp>,
+    /// The delimited file's bytes as last loaded or saved. The stamp only
+    /// samples content, so saves compare these before replacing the file.
+    disk_source: Option<Arc<[u8]>>,
     exported_revision: Option<u64>,
     path: PathBuf,
     sheet: u32,
@@ -1004,12 +1066,37 @@ pub struct SheetView {
     /// from the pure `CellEditSession` in omni-core.
     cell_edit: Option<omni_core::sheet_edit::CellEditSession>,
     order: Arc<Vec<usize>>,
-    filter: String,
+    /// Per-column logical widths (#528): drag-resized, autofit on
+    /// double-click, reset on every reopen, never persisted.
+    col_widths: omni_core::sheet_edit::ColumnWidths,
+    /// The in-flight header-border drag: `(col, start pointer x, start
+    /// width)`; a double-click on the border autofits instead.
+    resize_drag: Option<(usize, f64, f64)>,
+    /// Pre-op grid snapshots for structural deletes (#529): undoing a
+    /// delete restores the whole sheet wholesale. `Arc` clones, so they
+    /// cost nothing until a delete actually happens.
+    struct_snapshots: Vec<Arc<LoadedSheet>>,
+    /// The sheet as loaded, for discarding structural edits wholesale.
+    pristine: Option<Arc<LoadedSheet>>,
+    /// Cached find matches over the visible order (#530), invalidated by
+    /// query, order or edit revision changes.
+    find_cache: std::cell::RefCell<Option<(FindCacheKey, Arc<FindCache>)>>,
+    /// Ordered per-column predicates (#526); viewer runtime state, never
+    /// persisted.
+    filters: omni_core::sheet_edit::SheetFilters,
+    /// The operator the Tools panel's filter composer offers next.
+    filter_op: omni_core::sheet_edit::FilterOp,
+    /// The predicate the composer is editing, if any.
+    filter_edit: Option<usize>,
     sort: Option<(usize, bool)>,
     header: bool,
     formulas: bool,
     delimiter: Option<char>,
+    /// The go-to-address draft (#531); runtime-only.
+    go_to_input: gpui::Entity<gpui_component::input::InputState>,
     query: gpui::Entity<gpui_component::input::InputState>,
+    /// The filter composer's operand input (Tools panel, #526).
+    filter_input: gpui::Entity<gpui_component::input::InputState>,
     panel: Panel,
     export: Export,
     paste: Vec<Vec<String>>,
@@ -1027,6 +1114,15 @@ impl SheetView {
     ) -> Self {
         let edit_input = cx.new(|cx| gpui_component::input::InputState::new(window, cx));
         let shell = crate::viewer_shell::ViewerShell::new(&path, on_command, cx);
+        let query =
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder("Find"));
+        // Typing repaints so the count and highlights track the field (#530).
+        cx.subscribe(&query, |_, _, event, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let mut this = Self {
             path,
             sheet,
@@ -1043,18 +1139,31 @@ impl SheetView {
             edit_input,
             save_status: None,
             loaded_stamp: None,
+            disk_source: None,
             exported_revision: None,
             edit_target: None,
             edit_subscription: None,
             cell_edit: None,
             order: Arc::default(),
-            filter: String::new(),
+            col_widths: omni_core::sheet_edit::ColumnWidths::new(0, COL_WIDTH),
+            resize_drag: None,
+            struct_snapshots: Vec::new(),
+            pristine: None,
+            find_cache: Default::default(),
+            filters: omni_core::sheet_edit::SheetFilters::new(),
+            filter_op: omni_core::sheet_edit::FilterOp::Gt,
+            filter_edit: None,
             sort: None,
             header: false,
             formulas: false,
             delimiter: None,
-            query: cx.new(|cx| {
-                gpui_component::input::InputState::new(window, cx).placeholder("Find or filter")
+            query,
+            go_to_input: cx.new(|cx| {
+                gpui_component::input::InputState::new(window, cx).placeholder("Go to · B412")
+            }),
+            filter_input: cx.new(|cx| {
+                gpui_component::input::InputState::new(window, cx)
+                    .placeholder("Operand · 100 or 2024-01-01")
             }),
             panel: Panel::None,
             export: Export::default(),
@@ -1399,7 +1508,93 @@ impl SheetView {
                 self.commit_cell_edit(Some(omni_core::sheet_edit::CommitMove::Right), window, cx)
             }
             SheetCommand::CancelCellEdit => self.cancel_cell_edit(window, cx),
+            SheetCommand::InsertRow => self.structural_from_selection(true, true, window, cx),
+            SheetCommand::DeleteRow => self.structural_from_selection(true, false, window, cx),
+            SheetCommand::InsertColumn => self.structural_from_selection(false, true, window, cx),
+            SheetCommand::DeleteColumn => self.structural_from_selection(false, false, window, cx),
+            SheetCommand::Undo => self.run_action(SheetAction::Undo, window, cx),
+            SheetCommand::Redo => self.run_action(SheetAction::Redo, window, cx),
+            SheetCommand::FindNext => self.step_find(true, cx),
+            SheetCommand::FindPrevious => self.step_find(false, cx),
+            SheetCommand::JumpEdge(dr, dc) => self.jump_edge(dr, dc, cx),
+            SheetCommand::GoToCell => self.open_go_to(window, cx),
+            SheetCommand::CommitGoTo => self.commit_go_to(window, cx),
         }
+    }
+
+    /// Home/End and ⌘+arrows (#531) over the visible grid.
+    fn jump_edge(&mut self, dr: i32, dc: i32, cx: &mut Context<Self>) {
+        let head = self
+            .selection
+            .map(|(_, head)| head)
+            .or_else(|| self.first_cell());
+        // A step far past either end clamps onto the edge.
+        let far = |d: i32| d.signum() * i32::MAX;
+        let Some(next) = self.step_cell(head, far(dr), far(dc)) else {
+            return;
+        };
+        self.selection = Some((next, next));
+        self.reveal_cell(next);
+        cx.notify();
+    }
+
+    fn open_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loaded.is_none() {
+            return;
+        }
+        if self.cell_edit.is_some() {
+            self.commit_cell_edit(None, window, cx);
+        }
+        self.panel = Panel::Tools;
+        self.go_to_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        // Deferred: the palette refocuses the tab after running a command,
+        // and the field must win that.
+        cx.defer_in(window, |this, window, cx| {
+            this.go_to_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.notify();
+    }
+
+    fn commit_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.loaded.clone() else {
+            return;
+        };
+        let text = self.go_to_input.read(cx).value().to_string();
+        let Some(target) = omni_core::sheet_edit::parse_cell_address(&text) else {
+            self.save_status = Some("Type a cell address such as B412".into());
+            cx.notify();
+            return;
+        };
+        let Some((row, col)) = omni_core::sheet_edit::go_to_target(
+            &self.order,
+            sheet.start,
+            sheet.rows as usize,
+            sheet.cols as usize,
+            target,
+        ) else {
+            self.save_status = Some("No visible cells".into());
+            cx.notify();
+            return;
+        };
+        let cell = (sheet.start.0 + row as u32, sheet.start.1 + col as u32);
+        self.selection = Some((cell, cell));
+        self.reveal_cell(cell);
+        self.save_status = None;
+        window.focus(&self.shell.focus);
+        cx.notify();
+    }
+
+    /// Address and full effective value of the selection head (#532).
+    fn active_cell_detail(&self) -> Option<(String, String)> {
+        let sheet = self.loaded.as_ref()?;
+        self.selection?;
+        let (r, c) = self.selected_source()?;
+        Some((
+            address((sheet.start.0 + r as u32, sheet.start.1 + c as u32)),
+            self.display_value(sheet, r, c).to_owned(),
+        ))
     }
 
     fn selected_source(&self) -> Option<(usize, usize)> {
@@ -1543,7 +1738,14 @@ impl SheetView {
                 .set_cell(self.sheet as usize, r, c, &sheet.grid[r][c].text, value)
         {
             self.save_status = Some("Unsaved changes".into());
+            // Predicates run over effective values: an edit can move the
+            // cell in or out of the visible set (#526).
+            if !self.filters.is_empty() {
+                self.recompute_order();
+            }
         }
+        // An edit that filtered its own row out already left the selection
+        // on the row that took its place.
         if let Some(direction) = direction
             && let Some(sheet) = &self.loaded
             && let Some((visual_row, _source_row, col)) = omni_core::sheet_edit::commit_move(
@@ -1579,18 +1781,43 @@ impl SheetView {
         cx.notify();
     }
 
-    fn refresh_order(&mut self) {
-        let Some(sheet) = &self.loaded else {
+    /// Recompute the visual order from the live predicates and sort. The
+    /// selection is stored in visual rows, so it follows its source rows to
+    /// their new places; when the head's row is gone the selection falls to
+    /// the row now in that slot.
+    fn recompute_order(&mut self) {
+        let Some(sheet) = self.loaded.clone() else {
             return;
         };
-        self.order = Arc::new(omni_core::sheet_edit::visible_order(
+        let order = Arc::new(omni_core::sheet_edit::visible_order(
             sheet.rows as usize,
             sheet.cols as usize,
             self.header,
-            &self.filter,
+            &self.filters,
             self.sort,
             |r, c| sheet.value(&self.edits, self.sheet, r, c),
         ));
+        let old = std::mem::replace(&mut self.order, order);
+        if let Some((anchor, head)) = self.selection {
+            let follow = |cell: CellRef| {
+                let source = old.get((cell.0 - sheet.start.0) as usize)?;
+                let visual = self.order.iter().position(|r| r == source)?;
+                Some((sheet.start.0 + visual as u32, cell.1))
+            };
+            self.selection = match (follow(anchor), follow(head)) {
+                (Some(anchor), Some(head)) => Some((anchor, head)),
+                (_, moved) => moved
+                    .or_else(|| self.clamp_cell(head))
+                    .map(|cell| (cell, cell)),
+            };
+            self.drag_last = None;
+        }
+        self.selection_cache.take();
+        self.find_cache.take();
+    }
+
+    fn refresh_order(&mut self) {
+        self.recompute_order();
         self.selection = None;
         self.selection_cache.take();
         self.drag_last = None;
@@ -1604,6 +1831,85 @@ impl SheetView {
 
     pub fn visible_rows(&self) -> usize {
         self.order.len()
+    }
+
+    /// The cached match list over the visible order's effective values
+    /// (#530), recomputed only when the query, order or revision changed.
+    fn matches(&self, sheet: &LoadedSheet, cx: &App) -> Arc<FindCache> {
+        let query = self.query.read(cx).value().to_string();
+        let key = FindCacheKey {
+            query: query.clone(),
+            revision: self.edits.revision(),
+            formulas: self.formulas,
+        };
+        if let Some((cached, cache)) = &*self.find_cache.borrow()
+            && *cached == key
+        {
+            return cache.clone();
+        }
+        let cols = sheet.cols as usize;
+        let matches = omni_core::sheet_edit::find_matches(&self.order, cols, &query, |r, c| {
+            self.display_value(sheet, r, c)
+        });
+        let cache = Arc::new(FindCache {
+            set: matches.iter().copied().collect(),
+            matches,
+        });
+        *self.find_cache.borrow_mut() = Some((key, cache.clone()));
+        cache
+    }
+
+    /// Step to the next or previous find match with wrap-around in both
+    /// directions (#530). Reports the position in the match count.
+    fn step_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(sheet) = self.loaded.clone() else {
+            return;
+        };
+        let cols = sheet.cols as usize;
+        self.panel = Panel::Tools;
+        let cache = self.matches(&sheet, cx);
+        if cache.matches.is_empty() {
+            self.save_status = Some("No match in visible rows".into());
+            cx.notify();
+            return;
+        }
+        let current = self
+            .selection
+            .map(|(_, h)| (h.0 - sheet.start.0) as usize * cols + (h.1 - sheet.start.1) as usize);
+        let Some(flat) = omni_core::sheet_edit::step_match(&cache.matches, current, forward) else {
+            self.save_status = Some("No match in visible rows".into());
+            cx.notify();
+            return;
+        };
+        let cell = (
+            sheet.start.0 + (flat / cols) as u32,
+            sheet.start.1 + (flat % cols) as u32,
+        );
+        self.selection = Some((cell, cell));
+        self.reveal_cell(cell);
+        self.save_status = None;
+        cx.notify();
+    }
+
+    /// `3 of 7` while the selection sits on a hit, the bare total
+    /// otherwise; `None` without a query (#530).
+    fn find_count_label(&self, cx: &App) -> Option<String> {
+        let sheet = self.loaded.as_ref()?;
+        if self.query.read(cx).value().trim().is_empty() {
+            return None;
+        }
+        let cache = self.matches(sheet, cx);
+        let position = self.selection.and_then(|(_, head)| {
+            let visual = (head.0 - sheet.start.0) as usize;
+            let flat = visual * sheet.cols as usize + (head.1 - sheet.start.1) as usize;
+            cache.matches.binary_search(&flat).ok()
+        });
+        Some(match (position, cache.matches.len()) {
+            (_, 0) => "No matches".into(),
+            (Some(i), total) => format!("{} of {total}", i + 1),
+            (None, 1) => "1 match".into(),
+            (None, total) => format!("{total} matches"),
+        })
     }
 
     pub fn delimiter_label(&self) -> Option<&'static str> {
@@ -1632,7 +1938,7 @@ impl SheetView {
         };
         let mut label = at(r0, c0);
         if r0 != r1 || c0 != c1 {
-            if r0 != r1 && (self.sort.is_some() || !self.filter.is_empty()) {
+            if r0 != r1 && (self.sort.is_some() || !self.filters.is_empty()) {
                 label.push_str(&format!(" … {} ({} rows)", at(r1, c1), r1 - r0 + 1));
             } else {
                 label.push_str(&format!(":{}", at(r1, c1)));
@@ -1657,6 +1963,14 @@ impl SheetView {
         self.selection_cache
             .replace(Some((selection, revision, label.clone())));
         Some(label)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.edits.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.edits.can_redo()
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -1691,6 +2005,8 @@ impl SheetView {
         let Some(expected) = self.loaded_stamp else {
             return refuse(self, "Original file unavailable".into(), cx);
         };
+        let source = self.disk_source.clone();
+        let verify_path = self.path.clone();
         let snapshot = self.edits.snapshot();
         let revision = snapshot.revision();
         let sheet = self.sheet;
@@ -1699,7 +2015,10 @@ impl SheetView {
             "Save already in progress".into(),
             "Sheet changed while saving".into(),
             "Spreadsheet closed while saving".into(),
-        );
+        )
+        .with_reverify(Arc::new(move || {
+            source_reverify(&verify_path, source.as_deref())
+        }));
         self.shell.run_save(
             cx,
             |this| &mut this.shell,
@@ -1709,6 +2028,9 @@ impl SheetView {
             move |this, _cx, result| {
                 let status = match result {
                     Ok(outcome) => {
+                        // This save is the baseline for the next one.
+                        this.loaded_stamp = Some(outcome.stamp);
+                        this.disk_source = Some(outcome.bytes.clone());
                         this.shell.load.file_size = outcome.bytes.len() as u64;
                         if this.edits.mark_saved(revision) {
                             Ok(())
@@ -1716,12 +2038,26 @@ impl SheetView {
                             Err("Earlier revision saved · newer changes remain".to_owned())
                         }
                     }
+                    Err(SaveFailure::Conflict(_)) => Err(DISK_CONFLICT.to_owned()),
                     Err(failure) => Err(failure.message()),
                 };
                 this.save_status = Some(status.clone().err().unwrap_or_else(|| "Saved".into()));
                 status
             },
         )
+    }
+}
+
+const DISK_CONFLICT: &str = "Save failed: File changed on disk · export a copy instead";
+
+/// The sheet's pre-rename check: every byte on disk must still match the
+/// accepted revision, so an interior same-size edit with a preserved mtime
+/// (invisible to the stamp) is refused too.
+fn source_reverify(path: &Path, source: Option<&[u8]>) -> Result<(), SaveFailure> {
+    if source == Some(fs::read(path).map_err(SaveFailure::io)?.as_slice()) {
+        Ok(())
+    } else {
+        Err(SaveFailure::Conflict(DISK_CONFLICT.into()))
     }
 }
 
@@ -1744,12 +2080,11 @@ fn serialize_save(
         .as_ref()
         .filter(|_| sheet == 0)
         .ok_or_else(|| SaveFailure::refused("Missing source for this sheet"))?;
-    let output = data.layout.serialize(
-        &data.source,
-        data.delimiter,
-        loaded.cols as usize,
-        |r, c| (&loaded.grid[r][c].text, loaded.value(edits, sheet, r, c)),
-    );
+    let output = data
+        .layout
+        .serialize(&data.source, data.delimiter, &data.shape, |r, c| {
+            (&loaded.grid[r][c].text, loaded.value(edits, sheet, r, c))
+        });
     Ok(output.into_bytes())
 }
 
@@ -1907,8 +2242,11 @@ impl SheetView {
         }
         self.edits.reset();
         self.close_editor();
-        self.filter.clear();
+        self.filters = omni_core::sheet_edit::SheetFilters::new();
+        self.filter_edit = None;
+        self.disk_source = None;
         self.sort = None;
+        self.pristine = None;
         self.order = Arc::default();
         self.selection_cache.take();
         self.panel = Panel::None;
@@ -1947,6 +2285,16 @@ impl SheetView {
                 match outcome.result {
                     Ok((active_sheet, sheet_data)) => {
                         this.sheet = active_sheet;
+                        // Widths reset to defaults on every reopen (#528).
+                        let cols = sheet_data.cols as usize;
+                        this.col_widths = omni_core::sheet_edit::ColumnWidths::new(cols, COL_WIDTH);
+                        this.resize_drag = None;
+                        this.struct_snapshots.clear();
+                        this.pristine = Some(sheet_data.clone());
+                        this.disk_source = sheet_data
+                            .delimited
+                            .as_ref()
+                            .map(|d| d.source.clone().into());
                         this.loaded = Some(sheet_data);
                         this.refresh_order();
                         this.shell.load.error = None;
@@ -1987,7 +2335,9 @@ impl SheetView {
         _cx: &mut Context<Self>,
     ) {
         let x_moved = (px_f64(self.scroll_offset.x) - px_f64(scroll_offset.x)).abs() > 0.5;
-        self.viewport_bounds = bounds;
+        // The list reports its bounds shifted by the scroll offset; keep the
+        // on-screen viewport so hit-testing counts the scroll only once.
+        self.viewport_bounds = Bounds::new(bounds.origin - scroll_offset, bounds.size);
         self.scroll_offset = scroll_offset;
         // Rows re-render from the fresh offset on every list layout; the sticky
         // header lives outside the list and needs one follow-up frame.
@@ -2003,12 +2353,78 @@ impl SheetView {
         let sheet = self.loaded.as_ref();
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
         let content_w = (GUTTER_WIDTH * self.zoom_scale())
-            + sheet.map_or(0.0, |s| s.cols as f64 * (COL_WIDTH * self.zoom_scale()));
+            + sheet.map_or(0.0, |s| {
+                self.col_widths.total(s.cols as usize) * self.zoom_scale()
+            });
         let max_scroll = (content_w - vw).max(0.0);
         (-px_f64(self.scroll_offset.x)).max(0.0).min(max_scroll)
     }
 
-    /// Visible column range in used-range indices, padded with a small margin.
+    /// The scaled width of column `j` (#528).
+    fn col_w(&self, j: usize) -> f64 {
+        self.col_widths.width(j) * self.zoom_scale()
+    }
+
+    /// The scaled content x where column `j` starts (after the gutter).
+    fn col_x(&self, j: usize) -> f64 {
+        (GUTTER_WIDTH + self.col_widths.x_before(j)) * self.zoom_scale()
+    }
+
+    /// The scaled width of the pinned leading column (#533), zero when
+    /// nothing is pinned: a single-column sheet has nothing to pan past,
+    /// and a column wider than 60% of the viewport would starve the rest.
+    fn pinned_w(&self) -> f64 {
+        let Some(sheet) = &self.loaded else {
+            return 0.0;
+        };
+        let vw = px_f64(self.viewport_bounds.size.width);
+        let lead = GUTTER_WIDTH * self.zoom_scale() + self.col_w(0);
+        if sheet.cols > 1 && (vw <= 1.0 || lead <= vw * 0.6) {
+            self.col_w(0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Where column `j` starts on screen, relative to the viewport's left.
+    fn screen_x(&self, j: usize) -> f64 {
+        if j == 0 && self.pinned_w() > 0.0 {
+            self.col_x(0)
+        } else {
+            self.col_x(j) - self.scroll_left()
+        }
+    }
+
+    /// The columns to draw, in paint order: the scrolled window first, then
+    /// the pinned leading column on top of it (#533).
+    fn painted_columns(&self) -> Vec<usize> {
+        let pinned = self.pinned_w() > 0.0;
+        let mut columns: Vec<usize> = self
+            .column_window()
+            .filter(|&j| !(pinned && j == 0))
+            .collect();
+        if pinned {
+            columns.push(0);
+        }
+        columns
+    }
+
+    /// Autofit column `j` to its longest value (#528), bounded by the
+    /// shared minimum and maximum widths.
+    fn autofit_column(&mut self, j: usize, cx: &mut Context<Self>) {
+        let Some(sheet) = &self.loaded else {
+            return;
+        };
+        let longest = (0..sheet.rows as usize)
+            .map(|r| self.display_value(sheet, r, j).chars().count())
+            .max()
+            .unwrap_or(0);
+        self.col_widths.autofit(j, longest as f64 * 7.2 + 14.0);
+        cx.notify();
+    }
+
+    /// Visible column range in used-range indices, padded with a small
+    /// margin. Per-column widths drive the window (#528).
     fn column_window(&self) -> Range<usize> {
         let Some(sheet) = self.loaded.as_ref() else {
             return 0..0;
@@ -2018,18 +2434,15 @@ impl SheetView {
         if vw <= 1.0 {
             return 0..cols.min(32);
         }
-        let scroll_left = self.scroll_left();
-        let first = (((scroll_left - (GUTTER_WIDTH * self.zoom_scale()))
-            / (COL_WIDTH * self.zoom_scale()))
-        .floor()
-        .max(0.0) as usize)
-            .saturating_sub(COL_WINDOW_MARGIN);
-        let last = (((scroll_left - (GUTTER_WIDTH * self.zoom_scale()) + vw)
-            / (COL_WIDTH * self.zoom_scale()))
-        .ceil() as usize)
-            .saturating_add(COL_WINDOW_MARGIN)
-            .min(cols);
-        first.min(last)..last
+        let z = self.zoom_scale();
+        let left = (self.scroll_left() / z - GUTTER_WIDTH).max(0.0);
+        let right = (self.scroll_left() + vw) / z - GUTTER_WIDTH;
+        let first = self.col_widths.col_at(left, cols).unwrap_or(cols);
+        let last = self.col_widths.col_at(right, cols).map_or(cols, |c| c + 1);
+        if first >= last {
+            return 0..0;
+        }
+        first.saturating_sub(COL_WINDOW_MARGIN)..(last + COL_WINDOW_MARGIN).min(cols)
     }
 
     fn reveal_cell(&mut self, cell: CellRef) {
@@ -2041,20 +2454,23 @@ impl SheetView {
 
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
         let j = cell.1.saturating_sub(sheet.start.1) as usize;
-        let left = j as f64 * COL_WIDTH * self.zoom_scale();
-        let right = left + (GUTTER_WIDTH + COL_WIDTH) * self.zoom_scale();
+        let left = self.col_x(j);
+        let right = left + self.col_w(j);
         let scroll = self.scroll_left();
-        if left < scroll || right > scroll + vw {
-            let target = if left < scroll {
-                left
+        // The gutter and the pinned column cover the viewport's left edge.
+        let pinned = self.pinned_w();
+        let lead = GUTTER_WIDTH * self.zoom_scale() + pinned;
+        if j == 0 && pinned > 0.0 {
+            return;
+        }
+        if left < scroll + lead || right > scroll + vw {
+            let target = if left < scroll + lead {
+                (left - lead).max(0.0)
             } else {
-                ((GUTTER_WIDTH * self.zoom_scale())
-                    + (j + 1) as f64 * (COL_WIDTH * self.zoom_scale())
-                    - vw)
-                    .max(0.0)
+                (right - vw).max(0.0)
             };
             let content_w = (GUTTER_WIDTH * self.zoom_scale())
-                + sheet.cols as f64 * (COL_WIDTH * self.zoom_scale());
+                + self.col_widths.total(sheet.cols as usize) * self.zoom_scale();
             let max_scroll = (content_w - vw).max(0.0);
             let y = self.scroll.0.borrow().base_handle.offset().y;
             self.scroll
@@ -2085,15 +2501,17 @@ impl SheetView {
             return None;
         }
         // Content x minus the leading gutter offset; clicks on the sticky
-        // gutter itself select nothing.
-        let gx = x + self.scroll_left() - (GUTTER_WIDTH * self.zoom_scale());
-        if gx < 0.0 {
+        // gutter itself select nothing. The pinned column does not scroll.
+        let gutter = GUTTER_WIDTH * self.zoom_scale();
+        let scroll = if x < gutter + self.pinned_w() {
+            0.0
+        } else {
+            self.scroll_left()
+        };
+        let gx = x + scroll - gutter;
+        let Some(col) = self.col_widths.col_at(gx, sheet.cols as usize) else {
             return None;
-        }
-        let col = (gx / (COL_WIDTH * self.zoom_scale())).floor();
-        if col >= sheet.cols as f64 {
-            return None;
-        }
+        };
         Some((sheet.start.0 + row as u32, sheet.start.1 + col as u32))
     }
 
@@ -2103,14 +2521,21 @@ impl SheetView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(cell) = self.cell_at(event.position) else {
+        let Some(mut cell) = self.cell_at(event.position) else {
             return;
         };
         // A click on another cell while an edit is open commits it instead
         // of discarding the text: commit-then-select, never refocus while
         // the edit is still open (#417).
         if self.cell_edit.is_some() {
+            let base = self.loaded.as_ref().map_or(0, |s| s.start.0);
+            let clicked = self.order.get((cell.0 - base) as usize).copied();
             self.commit_cell_edit(None, window, cx);
+            // Under filters the commit can move the clicked row.
+            let Some(visual) = self.order.iter().position(|&r| Some(r) == clicked) else {
+                return;
+            };
+            cell.0 = base + visual as u32;
         }
         window.focus(&self.shell.focus);
         if event.modifiers.shift
@@ -2125,6 +2550,14 @@ impl SheetView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // An active header-border drag resizes that column (#528).
+        if let Some((col, start_x, start_w)) = self.resize_drag {
+            let dx = px_f64(event.position.x) - start_x;
+            let width = start_w + dx / self.zoom_scale();
+            self.col_widths.resize(col, width);
+            cx.notify();
+            return;
+        }
         let Some(drag_start) = self.drag_last else {
             return;
         };
@@ -2145,8 +2578,11 @@ impl SheetView {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.drag_last = None;
+        if self.resize_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn selection_bounds(&self) -> Option<(usize, usize, usize, usize)> {
@@ -2165,10 +2601,9 @@ impl SheetView {
         let sheet = self.loaded.as_ref().expect("rows render only when loaded");
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
         let content_w = (GUTTER_WIDTH * self.zoom_scale())
-            + sheet.cols as f64 * (COL_WIDTH * self.zoom_scale());
+            + self.col_widths.total(sheet.cols as usize) * self.zoom_scale();
         let row_w = vw.max(content_w);
         let scroll_left = self.scroll_left();
-        let col_window = self.column_window();
         let border = cx.theme().border;
 
         let mut row = div()
@@ -2178,17 +2613,16 @@ impl SheetView {
             .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
             .flex_shrink_0();
 
-        for j in col_window.clone() {
+        let pinned = self.pinned_w() > 0.0;
+        for j in self.painted_columns() {
             let source_row = self.order[rel_row];
             let cell = &sheet.grid[source_row][j];
             let value = self.display_value(sheet, source_row, j);
             let mut cell_el = div()
                 .absolute()
-                .left(px(((GUTTER_WIDTH * self.zoom_scale())
-                    + j as f64 * (COL_WIDTH * self.zoom_scale()))
-                    as f32))
+                .left(px((scroll_left + self.screen_x(j)) as f32))
                 .top_0()
-                .w(px((COL_WIDTH * self.zoom_scale()) as f32))
+                .w(px(self.col_w(j) as f32))
                 .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
                 .flex()
                 .items_center()
@@ -2200,35 +2634,34 @@ impl SheetView {
             if cell.numeric {
                 cell_el = cell_el.justify_end();
             }
+            // Every hit highlights while the find field is showing (#530).
+            let hit = self.panel == Panel::Tools
+                && self.find_cache.borrow().as_ref().is_some_and(|(_, cache)| {
+                    cache.set.contains(&(rel_row * sheet.cols as usize + j))
+                });
+            let tint = cx.theme().accent.opacity(0.22);
+            if pinned && j == 0 {
+                // Opaque, so scrolled cells pass underneath.
+                let base = cx.theme().background;
+                cell_el = cell_el.bg(if hit { base.blend(tint) } else { base });
+            } else if hit {
+                cell_el = cell_el.bg(tint);
+            }
             if !value.is_empty() {
                 cell_el = cell_el.child(value.to_owned());
             }
-            row = row.child(cell_el);
+            // The selection outline paints with its own layer: scrolled
+            // cells sit under the pinned column, so does their outline.
+            if pinned && j == 0 {
+                row = row.children(self.selection_outline(rel_row, 1, usize::MAX, cx));
+                row = row.child(cell_el);
+                row = row.children(self.selection_outline(rel_row, 0, 0, cx));
+            } else {
+                row = row.child(cell_el);
+            }
         }
-
-        // Selection segment: 1px accent border around the selected rectangle,
-        // drawn per visible row between the cells and the sticky gutter.
-        if let Some((r0, r1, c0, c1)) = self.selection_bounds()
-            && rel_row >= r0
-            && rel_row <= r1
-            && c1 >= col_window.start
-            && c0 <= col_window.end.saturating_sub(1)
-        {
-            let x =
-                (GUTTER_WIDTH * self.zoom_scale()) + c0 as f64 * (COL_WIDTH * self.zoom_scale());
-            let w = (c1 - c0 + 1) as f64 * (COL_WIDTH * self.zoom_scale());
-            row = row.child(
-                div()
-                    .absolute()
-                    .left(px(x as f32))
-                    .top_0()
-                    .w(px(w as f32))
-                    .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
-                    .border_1()
-                    .border_color(cx.theme().accent)
-                    .when(rel_row == r0, |el| el.border_t_1())
-                    .when(rel_row == r1, |el| el.border_b_1()),
-            );
+        if !pinned {
+            row = row.children(self.selection_outline(rel_row, 0, usize::MAX, cx));
         }
 
         // Sticky row-number gutter pinned to the viewport's left edge.
@@ -2256,9 +2689,35 @@ impl SheetView {
         row.into_any_element()
     }
 
+    /// Selection segment: 1px accent border around the selected rectangle,
+    /// drawn per visible row, limited to columns `from..=to`.
+    fn selection_outline(
+        &self,
+        rel_row: usize,
+        from: usize,
+        to: usize,
+        cx: &App,
+    ) -> Option<gpui::Div> {
+        let (r0, r1, c0, c1) = self.selection_bounds()?;
+        let (c0, c1) = (c0.max(from), c1.min(to));
+        if rel_row < r0 || rel_row > r1 || c0 > c1 {
+            return None;
+        }
+        let w = self.col_widths.span(c0..=c1) * self.zoom_scale();
+        Some(
+            div()
+                .absolute()
+                .left(px((self.scroll_left() + self.screen_x(c0)) as f32))
+                .top_0()
+                .w(px(w as f32))
+                .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
+                .border_1()
+                .border_color(cx.theme().accent),
+        )
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
-        let scroll_left = self.scroll_left();
         let mut header = div()
             .flex_shrink_0()
             .relative()
@@ -2266,7 +2725,7 @@ impl SheetView {
             .w_full()
             .overflow_hidden()
             .bg(cx.theme().muted);
-        for j in self.column_window() {
+        for j in self.painted_columns() {
             let Some(sheet) = self.loaded.as_ref() else {
                 break;
             };
@@ -2275,26 +2734,67 @@ impl SheetView {
                 label.push_str(" · ");
                 label.extend(sheet.value(&self.edits, self.sheet, 0, j).chars().take(48));
             }
+            // Header-click sort (#525): the direction decision is the pure
+            // `header_sort_toggle` — new column ascending, same column
+            // reversed — applied to the live sort selection.
+            let sorted = self.sort.is_some_and(|(c, _)| c == j);
             header = header.child(
                 div()
+                    .id(("sheet-header-cell", j))
                     .absolute()
-                    .left(px(((GUTTER_WIDTH * self.zoom_scale())
-                        + j as f64 * (COL_WIDTH * self.zoom_scale())
-                        - scroll_left) as f32))
+                    .left(px(self.screen_x(j) as f32))
+                    .bg(cx.theme().muted)
                     .top_0()
-                    .w(px((COL_WIDTH * self.zoom_scale()) as f32))
+                    .w(px(self.col_w(j) as f32))
                     .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11. * self.zoom_scale() as f32))
-                    .text_color(cx.theme().muted_foreground)
+                    .text_size(px((11. * self.zoom_scale()) as f32))
+                    .when(sorted, |el| {
+                        el.text_color(cx.theme().accent)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .when(!sorted, |el| el.text_color(cx.theme().muted_foreground))
                     .border_r_1()
                     .border_b_1()
                     .border_color(border)
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(label),
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sort = omni_core::sheet_edit::header_sort_toggle(this.sort, j);
+                        this.refresh_order();
+                        cx.notify();
+                    }))
+                    // The border drag handle (#528): press starts a drag
+                    // resize, double-press autofits. Stopping propagation
+                    // keeps the header's sort click quiet.
+                    .child(
+                        div()
+                            .id(("sheet-col-resize", j))
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .h_full()
+                            .w(px(6.))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    if event.click_count >= 2 {
+                                        this.resize_drag = None;
+                                        this.autofit_column(j, cx);
+                                    } else {
+                                        this.resize_drag = Some((
+                                            j,
+                                            px_f64(event.position.x),
+                                            this.col_widths.width(j),
+                                        ));
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    ),
             );
         }
         // Sticky corner over the scrolling labels.
@@ -2365,12 +2865,35 @@ impl Focusable for SheetView {
     }
 }
 
+/// Cache key for the find-match list (#530). Order rebuilds drop the
+/// cache outright, so only the value inputs are keyed here.
+#[derive(Clone, PartialEq, Eq)]
+struct FindCacheKey {
+    query: String,
+    revision: u64,
+    formulas: bool,
+}
+
+/// The flat match indices plus a set for highlight rendering (#530).
+struct FindCache {
+    matches: Vec<usize>,
+    set: std::collections::HashSet<usize>,
+}
+
 #[derive(Clone, Copy)]
 enum SheetAction {
     Panel(Panel),
-    Filter,
+    /// Cycle the filter composer's comparison operator (#526).
+    FilterOp,
+    /// Add a predicate on the selected column from the operand input (#526).
+    AddFilter,
+    /// Load the chip's predicate into the composer (#526).
+    EditFilter(usize),
+    /// Remove the chip's predicate (#526).
+    RemoveFilter(usize),
     Reset,
     Find,
+    FindPrev,
     Sort(bool),
     Header,
     Profile,
@@ -2403,48 +2926,70 @@ impl SheetView {
             return;
         };
         let (_, col) = self.selected_source().unwrap_or_default();
-        let query = self.query.read(cx).value().to_string();
         match action {
             A::Panel(p) => self.panel = if self.panel == p { Panel::None } else { p },
-            A::Header | A::Filter | A::Reset | A::Sort(_) => {
+            A::Header | A::Reset | A::Sort(_) => {
                 match action {
                     A::Header => self.header = !self.header,
-                    A::Filter => self.filter = query,
                     A::Reset => {
-                        self.filter.clear();
+                        self.filters = omni_core::sheet_edit::SheetFilters::new();
+                        self.filter_edit = None;
                         self.sort = None;
                     }
                     A::Sort(desc) => self.sort = Some((col, desc)),
                     _ => unreachable!(),
                 }
-                if !matches!(action, A::Header) || self.sort.is_some() || !self.filter.is_empty() {
+                if !matches!(action, A::Header) || self.sort.is_some() || !self.filters.is_empty() {
                     self.refresh_order();
                 }
             }
-            A::Find => {
-                let needle = query.to_lowercase();
-                let cols = sheet.cols as usize;
-                let n = self.order.len() * cols;
-                let start = self.selection.map_or(0, |(_, h)| {
-                    (h.0 - sheet.start.0) as usize * cols + (h.1 - sheet.start.1) as usize + 1
-                });
-                let hit = (0..n).map(|i| (start + i) % n).find(|&i| {
-                    self.display_value(&sheet, self.order[i / cols], i % cols)
-                        .to_lowercase()
-                        .contains(&needle)
-                });
-                if let Some(i) = hit.filter(|_| !needle.is_empty()) {
-                    let cell = (
-                        sheet.start.0 + (i / cols) as u32,
-                        sheet.start.1 + (i % cols) as u32,
-                    );
-                    self.selection = Some((cell, cell));
-                    self.reveal_cell(cell);
-                    self.save_status = None;
+            A::FilterOp => {
+                use omni_core::sheet_edit::FilterOp as F;
+                self.filter_op = match self.filter_op {
+                    F::Gt => F::Ge,
+                    F::Ge => F::Lt,
+                    F::Lt => F::Le,
+                    F::Le => F::Eq,
+                    F::Eq => F::Gt,
+                };
+            }
+            A::AddFilter => {
+                let operand = self.filter_input.read(cx).value().trim().to_owned();
+                if operand.is_empty() {
+                    self.save_status = Some("Type a filter operand first".into());
                 } else {
-                    self.save_status = Some("No match in visible rows".into());
+                    let editing = self.filter_edit.take();
+                    let col = editing
+                        .and_then(|i| self.filters.predicates().get(i))
+                        .map_or(col, |f| f.col);
+                    let filter = omni_core::sheet_edit::SheetFilter {
+                        col,
+                        op: self.filter_op,
+                        operand,
+                    };
+                    match editing {
+                        Some(index) => self.filters.replace(index, filter),
+                        None => self.filters.add(filter),
+                    }
+                    self.refresh_order();
                 }
             }
+            A::EditFilter(index) => {
+                if let Some(filter) = self.filters.predicates().get(index).cloned() {
+                    self.panel = Panel::Tools;
+                    self.filter_op = filter.op;
+                    self.filter_edit = Some(index);
+                    self.filter_input
+                        .update(cx, |input, cx| input.set_value(filter.operand, window, cx));
+                }
+            }
+            A::RemoveFilter(index) => {
+                self.filters.remove(index);
+                self.filter_edit = None;
+                self.refresh_order();
+            }
+            A::Find => self.step_find(true, cx),
+            A::FindPrev => self.step_find(false, cx),
             A::Profile => {
                 let mut empty = 0;
                 let mut numeric = 0;
@@ -2495,6 +3040,21 @@ impl SheetView {
                     && sheet.refusal(&self.path).is_some()
                 {
                     self.edits.reset();
+                    self.struct_snapshots.clear();
+                    if let Some(pristine) = self.pristine.clone()
+                        && !Arc::ptr_eq(&pristine, &sheet)
+                    {
+                        // Column-bound view state followed the discarded
+                        // structure; start it over with the original one.
+                        self.col_widths = omni_core::sheet_edit::ColumnWidths::new(
+                            pristine.cols as usize,
+                            COL_WIDTH,
+                        );
+                        self.filters = omni_core::sheet_edit::SheetFilters::new();
+                        self.filter_edit = None;
+                        self.sort = None;
+                        self.loaded = Some(pristine);
+                    }
                     self.close_editor();
                     self.editing = false;
                     self.refresh_order();
@@ -2502,10 +3062,21 @@ impl SheetView {
                 }
             }
             A::Undo | A::Redo => {
-                if matches!(action, A::Undo) {
-                    self.edits.undo();
+                let undo = matches!(action, A::Undo);
+                let outcome = if undo {
+                    self.edits.undo()
                 } else {
-                    self.edits.redo();
+                    self.edits.redo()
+                };
+                // A structural step asks the host to mirror the change on
+                // its grid (#529): undo applies the inverse, redo the op
+                // forward.
+                match outcome {
+                    Some(omni_core::sheet_edit::EditOutcome::Structure { op, .. }) => {
+                        self.mirror_structure(op, undo);
+                    }
+                    Some(_) if !self.filters.is_empty() => self.recompute_order(),
+                    _ => {}
                 }
                 self.close_editor();
                 self.paste.clear();
@@ -2542,6 +3113,9 @@ impl SheetView {
                 {
                     self.save_status = Some("Paste would extend outside the visible grid".into());
                 } else {
+                    // The whole block folds into one undo entry (#527): a
+                    // single ⌘Z restores the pre-paste state.
+                    self.edits.begin_batch();
                     for (i, row) in std::mem::take(&mut self.paste).into_iter().enumerate() {
                         let r = self.order[start + i];
                         for (j, text) in row.into_iter().enumerate() {
@@ -2553,6 +3127,10 @@ impl SheetView {
                                 text,
                             );
                         }
+                    }
+                    self.edits.commit_batch();
+                    if !self.filters.is_empty() {
+                        self.recompute_order();
                     }
                     self.close_editor();
                     self.save_status = None;
@@ -2669,7 +3247,7 @@ impl SheetView {
                 A::DiscardCopy,
             ));
         }
-        if self.sort.is_some() || !self.filter.is_empty() {
+        if self.sort.is_some() || !self.filters.is_empty() {
             main = main.child(button(
                 "sheet-reset-order",
                 format!("Reset · {} / {} rows", self.order.len(), sheet.rows),
@@ -2677,6 +3255,36 @@ impl SheetView {
             ));
         }
         surface = surface.child(main);
+        // Filter chips (#526): every active predicate is a removable chip
+        // so the filtering columns stay visible at a glance.
+        if !self.filters.is_empty() {
+            let label = |col: usize| column_label(sheet.start.1 + col as u32);
+            let mut chips = bar("sheet-filter-chips");
+            for (i, f) in self.filters.predicates().iter().enumerate() {
+                chips = chips.child(
+                    div()
+                        .id(("sheet-filter-chip", i))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(cx.theme().muted)
+                        .text_size(px(11.))
+                        .child(button(
+                            "sheet-filter-chip-edit",
+                            f.chip_label(label),
+                            A::EditFilter(i),
+                        ))
+                        .child(button(
+                            "sheet-filter-chip-remove",
+                            "×".into(),
+                            A::RemoveFilter(i),
+                        )),
+                );
+            }
+            surface = surface.child(chips);
+        }
         if self.editing && self.edit_target.is_none() {
             surface = surface.child(
                 bar("sheet-no-selection")
@@ -2766,15 +3374,26 @@ impl SheetView {
         match self.panel {
             Panel::None => {}
             Panel::Tools => {
+                // Find stays find-only (#526): the query input no longer
+                // filters, it only steps matches.
                 let mut tools = bar("sheet-query")
                     .child(
                         div()
                             .w(px(146.))
                             .flex_shrink_0()
+                            .key_context(crate::command_registry::KEY_CTX_SHEET_FIND)
                             .child(gpui_component::input::Input::new(&self.query).small()),
                     )
+                    .child(button("sheet-find-prev", "Prev".into(), A::FindPrev))
                     .child(button("sheet-find-next", "Next".into(), A::Find))
-                    .child(button("sheet-apply-filter", "Filter".into(), A::Filter))
+                    .children(self.find_count_label(cx))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_shrink_0()
+                            .key_context(crate::command_registry::KEY_CTX_SHEET_GOTO)
+                            .child(gpui_component::input::Input::new(&self.go_to_input).small()),
+                    )
                     .child(button("sheet-reset", "Reset".into(), A::Reset))
                     .child(button(
                         "sheet-header",
@@ -2804,6 +3423,60 @@ impl SheetView {
                     ));
                 }
                 surface = surface.child(tools);
+                // The filter composer (#526): predicates are managed from
+                // the Tools panel against the selected column.
+                let edited = self
+                    .filter_edit
+                    .and_then(|i| self.filters.predicates().get(i))
+                    .map(|f| f.col);
+                let filter_col = edited.or_else(|| self.selected_source().map(|(_, c)| c));
+                let mut compose = bar("sheet-filter-composer")
+                    .child("Filter".to_string())
+                    .child(
+                        div()
+                            .w(px(130.))
+                            .flex_shrink_0()
+                            .child(gpui_component::input::Input::new(&self.filter_input).small()),
+                    )
+                    .child(button(
+                        "sheet-filter-op",
+                        self.filter_op.glyph().to_string().into(),
+                        A::FilterOp,
+                    ));
+                if let Some(col) = filter_col {
+                    let verb = if edited.is_some() { "Update" } else { "Add on" };
+                    compose = compose.child(button(
+                        "sheet-filter-add",
+                        format!("{verb} {}", column_label(sheet.start.1 + col as u32)),
+                        A::AddFilter,
+                    ));
+                }
+                surface = surface.child(compose);
+                // The active cell's full content, wrapped (#532). The grid's
+                // rows stay fixed-height; this strip is where multiline
+                // values are read.
+                if let Some((at, value)) = self.active_cell_detail() {
+                    surface = surface.child(
+                        div()
+                            .id("sheet-cell-detail")
+                            .flex()
+                            .gap_2()
+                            .px_1()
+                            .py_1()
+                            .w_full()
+                            .flex_shrink_0()
+                            .max_h(px(96.))
+                            .overflow_y_scroll()
+                            .text_size(px(12.))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(at),
+                            )
+                            .child(div().flex_1().min_w_0().child(value)),
+                    );
+                }
             }
             Panel::Record | Panel::Source => {
                 if let Some((r, _)) = self.selected_source() {
@@ -2812,18 +3485,13 @@ impl SheetView {
                         .as_ref()
                         .filter(|_| self.panel == Panel::Source)
                     {
-                        data.layout.record(
-                            &data.source,
-                            r,
-                            data.delimiter,
-                            sheet.cols as usize,
-                            |c| {
+                        data.layout
+                            .record(&data.source, r, data.delimiter, &data.shape, |c| {
                                 (
                                     &sheet.grid[r][c].text,
                                     sheet.value(&self.edits, self.sheet, r, c),
                                 )
-                            },
-                        )
+                            })
                     } else {
                         (0..sheet.cols as usize)
                             .map(|c| {
@@ -3040,14 +3708,284 @@ impl SheetView {
         }
         let z = self.zoom_scale();
         let scroll_top = (-px_f64(self.scroll_offset.y)).max(0.0);
-        let x = px_f64(self.viewport_bounds.origin.x)
-            + GUTTER_WIDTH * z
-            + (col as f64 + 0.5) * (COL_WIDTH * z)
-            - self.scroll_left();
+        let x = px_f64(self.viewport_bounds.origin.x) + self.screen_x(col) + self.col_w(col) / 2.0;
         let y = px_f64(self.viewport_bounds.origin.y)
             + (visual_row as f64 + 0.5) * (ROW_HEIGHT * z)
             - scroll_top;
         Some(point(px(x as f32), px(y as f32)))
+    }
+
+    /// Open the Tools panel and focus the find field with `query` typed
+    /// into it (#530).
+    pub(crate) fn open_find_for_test(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panel = Panel::Tools;
+        let query = query.to_owned();
+        self.query.update(cx, |input, cx| {
+            input.set_value(query, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn active_cell_detail_for_test(&self) -> Option<(String, String)> {
+        self.active_cell_detail()
+    }
+
+    pub(crate) fn screen_x_for_test(&self, col: usize) -> f64 {
+        self.screen_x(col)
+    }
+
+    pub(crate) fn find_count_for_test(&self, cx: &App) -> Option<String> {
+        self.find_count_label(cx)
+    }
+
+    /// The grid's `(rows, cols)` used-range shape, for structural tests.
+    pub(crate) fn grid_shape_for_test(&self) -> (u32, u32) {
+        self.loaded
+            .as_ref()
+            .map(|s| (s.rows, s.cols))
+            .unwrap_or((0, 0))
+    }
+
+    /// The current visual (sorted) row order, for asserting rendered order.
+    pub(crate) fn visual_order_for_test(&self) -> Vec<usize> {
+        self.order.as_ref().clone()
+    }
+
+    /// The chip labels of the active predicates (#526).
+    pub(crate) fn filter_chips_for_test(&self) -> Vec<String> {
+        self.filters
+            .predicates()
+            .iter()
+            .map(|f| f.chip_label(|col| column_label(col as u32)))
+            .collect()
+    }
+
+    /// Add a predicate exactly as the Tools panel's Add button does (#526).
+    pub(crate) fn add_filter_for_test(
+        &mut self,
+        col: usize,
+        op: omni_core::sheet_edit::FilterOp,
+        operand: &str,
+    ) {
+        self.filters.add(omni_core::sheet_edit::SheetFilter {
+            col,
+            op,
+            operand: operand.to_owned(),
+        });
+        self.refresh_order();
+    }
+
+    /// Remove a chip exactly as its `×` button does (#526).
+    pub(crate) fn remove_filter_for_test(&mut self, index: usize) {
+        self.filters.remove(index);
+        self.refresh_order();
+    }
+
+    /// The paste-confirm flow exactly as the `Paste TSV…` and `Apply`
+    /// buttons run it (#527), for driving a large block paste.
+    pub(crate) fn run_paste_flow_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_action(SheetAction::Paste, window, cx);
+        self.run_action(SheetAction::ConfirmPaste, window, cx);
+    }
+
+    /// How many history steps the edit session holds (a batch is one).
+    pub(crate) fn undo_step_count_for_test(&self) -> usize {
+        self.edits.undo_step_count()
+    }
+
+    /// The toolbar Undo exactly as the Undo button runs it (structural
+    /// outcomes mirror onto the grid, #529).
+    pub(crate) fn run_undo_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_action(SheetAction::Undo, window, cx);
+    }
+
+    /// The chip's edit click, then the composer's Update with `operand`.
+    pub(crate) fn edit_filter_for_test(
+        &mut self,
+        index: usize,
+        operand: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_action(SheetAction::EditFilter(index), window, cx);
+        let operand = operand.to_owned();
+        self.filter_input
+            .update(cx, |input, cx| input.set_value(operand, window, cx));
+        self.run_action(SheetAction::AddFilter, window, cx);
+    }
+
+    /// Discard edits as the toolbar button does once they were exported.
+    pub(crate) fn discard_exported_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.exported_revision = Some(self.edits.revision());
+        self.run_action(SheetAction::DiscardCopy, window, cx);
+    }
+
+    pub(crate) fn toggle_source_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_action(SheetAction::Panel(Panel::Source), window, cx);
+    }
+
+    /// The window point at the center of column `col`'s header cell (the
+    /// header sits directly above the list viewport), for synthesized
+    /// header-click sorts (#525).
+    pub(crate) fn header_point_for_test(&self, col: usize) -> Option<gpui::Point<gpui::Pixels>> {
+        let sheet = self.loaded.as_ref()?;
+        if col >= sheet.cols as usize {
+            return None;
+        }
+        let z = self.zoom_scale();
+        let x = px_f64(self.viewport_bounds.origin.x) + self.screen_x(col) + self.col_w(col) / 2.0;
+        let y = px_f64(self.viewport_bounds.origin.y) - (HEADER_HEIGHT * z) / 2.0;
+        Some(point(px(x as f32), px(y as f32)))
+    }
+
+    /// The logical width of column `col`, for asserting resize state (#528).
+    pub(crate) fn col_width_for_test(&self, col: usize) -> f64 {
+        self.col_widths.width(col)
+    }
+
+    /// The window point on column `col`'s header resize handle (its right
+    /// border), for synthesized drag-resize gestures (#528).
+    pub(crate) fn header_border_point_for_test(
+        &self,
+        col: usize,
+    ) -> Option<gpui::Point<gpui::Pixels>> {
+        let sheet = self.loaded.as_ref()?;
+        if col >= sheet.cols as usize {
+            return None;
+        }
+        let z = self.zoom_scale();
+        let x = px_f64(self.viewport_bounds.origin.x) + self.screen_x(col) + self.col_w(col) - 3.0;
+        let y = px_f64(self.viewport_bounds.origin.y) - (HEADER_HEIGHT * z) / 2.0;
+        Some(point(px(x as f32), px(y as f32)))
+    }
+
+    pub(crate) fn resize_column_for_test(&mut self, col: usize, width: f64) {
+        self.col_widths.resize(col, width);
+    }
+}
+
+impl SheetView {
+    /// Mirror a structural step `SheetEdits` just recorded, undid or redid
+    /// onto the grid (#529). Undoing a delete restores its snapshot; every
+    /// other step shifts the live grid.
+    fn mirror_structure(&mut self, op: omni_core::sheet_edit::StructureOp, undo: bool) {
+        use omni_core::sheet_edit::StructureOp as Op;
+        let Some(current) = self.loaded.clone() else {
+            return;
+        };
+        let step = if undo { op.inverse() } else { op };
+        let next = if undo && op.is_deletion() {
+            self.struct_snapshots.pop()
+        } else {
+            None
+        }
+        .unwrap_or_else(|| Arc::new(current.restructured(step)));
+        if !undo && op.is_deletion() {
+            self.struct_snapshots.push(current);
+        }
+        self.loaded = Some(next);
+        // Column-bound view state follows its columns.
+        match step {
+            Op::InsertCols { at, count } => {
+                self.filters.insert_columns(at, count);
+                self.col_widths.insert_columns(at, count);
+                self.sort = self
+                    .sort
+                    .map(|(c, desc)| (if c >= at { c + count } else { c }, desc));
+            }
+            Op::DeleteCols { at, count } => {
+                self.filters.remove_columns(at, count);
+                self.col_widths.remove_columns(at, count);
+                self.sort = self
+                    .sort
+                    .filter(|(c, _)| !(at..at + count).contains(c))
+                    .map(|(c, desc)| (if c >= at + count { c - count } else { c }, desc));
+            }
+            Op::InsertRows { .. } | Op::DeleteRows { .. } => {}
+        }
+        self.filter_edit = None;
+        self.resize_drag = None;
+        self.drag_last = None;
+        self.close_editor();
+        self.paste.clear();
+        // Source rows moved, so the selection keeps its place on screen
+        // instead of following them.
+        let head = self.selection.take().map(|(_, head)| head);
+        self.recompute_order();
+        self.selection = head
+            .and_then(|head| self.clamp_cell(head))
+            .map(|cell| (cell, cell));
+    }
+
+    /// The structural verb bodies (#529): the op anchors at the selection
+    /// head's used-range coordinates.
+    fn structural_from_selection(
+        &mut self,
+        vertical: bool,
+        insert: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::sheet_edit::StructureOp as Op;
+        // An open cell edit lands first, never dropped.
+        if self.cell_edit.is_some() {
+            self.commit_cell_edit(None, window, cx);
+        }
+        let Some(sheet) = self.loaded.clone().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let refusal = if !insert && self.selection.is_none() {
+            Some("Select a cell first")
+        } else if !insert && (if vertical { sheet.rows } else { sheet.cols }) == 1 {
+            Some("A sheet keeps at least one row and column")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            self.save_status = Some(reason.into());
+            cx.notify();
+            return;
+        }
+        let Some((r, c)) = self.selected_source() else {
+            return;
+        };
+        let op = match (vertical, insert) {
+            (true, true) => Op::InsertRows { at: r, count: 1 },
+            (true, false) => Op::DeleteRows { at: r, count: 1 },
+            (false, true) => Op::InsertCols { at: c, count: 1 },
+            (false, false) => Op::DeleteCols { at: c, count: 1 },
+        };
+        let head = self.selection.map(|(_, head)| head).or(self.first_cell());
+        self.edits.apply_structure(self.sheet as usize, op);
+        self.mirror_structure(op, false);
+        // Undo and Save live in Edit mode.
+        self.editing = true;
+        self.formulas = false;
+        self.save_status = Some("Unsaved changes".into());
+        self.selection = head
+            .and_then(|head| self.clamp_cell(head))
+            .map(|cell| (cell, cell));
+        if vertical && insert {
+            // A sort can place the blank row elsewhere, a filter can hide it.
+            match self.order.iter().position(|&row| row == r) {
+                Some(visual) => {
+                    let cell = (sheet.start.0 + visual as u32, sheet.start.1 + c as u32);
+                    self.selection = Some((cell, cell));
+                }
+                None => self.save_status = Some("Inserted row is hidden by the filters".into()),
+            }
+        }
+        cx.notify();
     }
 }
 
@@ -3182,6 +4120,30 @@ impl Render for SheetView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn restructured_shifts_cells_and_formula_addresses() {
+        use omni_core::sheet_edit::StructureOp as Op;
+        let mut sheet = manual_loaded(WorkbookContainer::Xlsx);
+        sheet.start = (4, 1);
+        sheet.grid = grid_from(&[&["a", "b"], &["c", "d"], &["e", "f"]]);
+        (sheet.rows, sheet.cols) = (3, 2);
+        sheet.inventory.formulas.insert((5, 2), "=X".into());
+
+        let out = sheet.restructured(Op::InsertRows { at: 1, count: 2 });
+        assert_eq!((out.rows, out.cols, out.used_cells), (5, 2, 6));
+        assert_eq!(out.grid[1][0].text, "");
+        assert_eq!(out.grid[3][1].text, "d");
+        assert_eq!(out.formula(3, 1), Some("=X"));
+        let out = sheet.restructured(Op::DeleteRows { at: 1, count: 1 });
+        assert_eq!((out.rows, &*out.grid[1][0].text), (2, "e"));
+        assert!(out.inventory.formulas.is_empty());
+        let out = sheet.restructured(Op::InsertCols { at: 1, count: 1 });
+        assert_eq!((out.cols, &*out.grid[0][2].text), (3, "b"));
+        assert_eq!(out.formula(1, 2), Some("=X"));
+        let out = sheet.restructured(Op::DeleteCols { at: 0, count: 1 });
+        assert_eq!((out.cols, &*out.grid[2][0].text), (1, "f"));
+    }
 
     #[::core::prelude::v1::test]
     fn column_labels_follow_spreadsheet_ordering() {

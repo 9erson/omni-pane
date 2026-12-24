@@ -214,6 +214,30 @@ pub(crate) enum SheetCommand {
     /// refocus the grid (#417). Bound to Escape while the cell-edit input
     /// is focused.
     CancelCellEdit,
+    /// Undo one cell edit, paste or structural change (⌘Z on the grid).
+    Undo,
+    /// Redo it (⌘⇧Z on the grid).
+    Redo,
+    /// Insert a row above the selection head's row (#529). No default
+    /// keybinding.
+    InsertRow,
+    /// Delete the selection head's row and shift the rest up (#529).
+    DeleteRow,
+    /// Insert a column left of the selection head's column (#529).
+    InsertColumn,
+    /// Delete the selection head's column and shift the rest left (#529).
+    DeleteColumn,
+    /// Step to the next find match, wrapping at the end (#530).
+    FindNext,
+    /// Step to the previous find match, wrapping at the start (#530).
+    FindPrevious,
+    /// Jump toward a used-range edge (#531): `(-1|0|1, -1|0|1)` moves to
+    /// the first or last visible row or column, keeping the other axis.
+    JumpEdge(i32, i32),
+    /// Open the Tools panel with the go-to-address field focused (#531).
+    GoToCell,
+    /// Jump to the address typed into the go-to field (#531).
+    CommitGoTo,
 }
 
 /// Word document viewer verbs. `ZoomBy` carries a continuous pinch factor

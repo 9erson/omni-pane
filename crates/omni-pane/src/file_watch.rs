@@ -160,6 +160,8 @@ pub struct FileWatch {
     // Poll notifications must never advance the revision used for Save.
     loaded: Option<Stamp>,
     generation: u64,
+    /// Moves only when the watch is pointed elsewhere, never on `bump`.
+    target: u64,
 }
 
 impl FileWatch {
@@ -170,6 +172,7 @@ impl FileWatch {
             observed: None,
             loaded: None,
             generation: 0,
+            target: 0,
         }
     }
 
@@ -182,6 +185,7 @@ impl FileWatch {
             self.observed = None;
             self.loaded = None;
             self.generation += 1;
+            self.target += 1;
         }
     }
 
@@ -199,6 +203,7 @@ impl FileWatch {
         self.observed = None;
         self.loaded = None;
         self.generation += 1;
+        self.target += 1;
     }
 
     pub fn path(&self) -> &Path {
@@ -222,6 +227,13 @@ impl FileWatch {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Identifies the file the watch points at. A save compares this rather
+    /// than the generation: a same-file reload supersedes older reads, but
+    /// not bytes already published to that file.
+    pub fn target(&self) -> u64 {
+        self.target
     }
 
     /// Whether work tagged with `tagged` is still current. A superseded
