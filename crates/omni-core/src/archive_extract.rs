@@ -123,6 +123,19 @@ impl Extraction {
 /// success count always, plus skip/failure counts and budget-truncation or
 /// cancellation notes when they apply. Mirrors the EPUB export summary.
 pub fn summary(run: &Extraction) -> String {
+    let mut out = counts_prefix(run);
+    if run.truncated {
+        out.push_str(" · stopped at the extraction budget");
+    }
+    if run.cancelled {
+        out.push_str(" · cancelled, kept what was written");
+    }
+    out
+}
+
+/// The "Extracted N files · X skipped · Y failed" counts prefix shared by
+/// [`summary`] and [`completion_message`].
+fn counts_prefix(run: &Extraction) -> String {
     let mut out = format!(
         "Extracted {} file{}",
         run.extracted(),
@@ -134,24 +147,39 @@ pub fn summary(run: &Extraction) -> String {
     if run.failed() > 0 {
         out.push_str(&format!(" · {} failed", run.failed()));
     }
-    if run.truncated {
-        out.push_str(" · stopped at the extraction budget");
-    }
-    if run.cancelled {
-        out.push_str(" · cancelled, kept what was written");
-    }
     out
 }
 
 /// Add one actionable diagnostic to the counts, prioritizing read errors
-/// over skips (which often just describe directory entries).
+/// over skips (which often just describe directory entries). Skips the
+/// conflict sheet answered (`Collision`) are accounted by name count, so
+/// the completion toast says exactly how many existing files were kept,
+/// before the run-level truncation and cancellation notes.
 pub fn completion_message(run: &Extraction) -> String {
-    let mut text = summary(run);
+    let collisions = run
+        .outcomes
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                Outcome::Skipped {
+                    reason: SkipReason::Collision,
+                    ..
+                }
+            )
+        })
+        .count();
     let failure = run.outcomes.iter().find_map(|entry| match entry {
         Outcome::Failed { name, message } => Some(format!("{name}: {message}")),
         _ => None,
     });
-    let detail = failure.or_else(|| {
+    let collision_note = (collisions > 0).then(|| {
+        format!(
+            "{collisions} name{} already existed",
+            if collisions == 1 { "" } else { "s" }
+        )
+    });
+    let detail = failure.or(collision_note).or_else(|| {
         run.outcomes.iter().find_map(|entry| match entry {
             Outcome::Skipped { reason, .. } if *reason != SkipReason::NotRegular => {
                 Some(reason.label().to_owned())
@@ -159,10 +187,173 @@ pub fn completion_message(run: &Extraction) -> String {
             _ => None,
         })
     });
+    let mut text = counts_prefix(run);
     if let Some(detail) = detail {
         text.push_str(&format!(" · {detail}"));
     }
+    if run.truncated {
+        text.push_str(" · stopped at the extraction budget");
+    }
+    if run.cancelled {
+        text.push_str(" · cancelled, kept what was written");
+    }
     text
+}
+
+/// The shell's collision-sheet answers for one run (#415): a Replace /
+/// Skip answer per scanned collision, plus an optional apply-to-all
+/// answer that overrides every per-entry decision.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictDecisions {
+    /// `true` replaces the existing file; `false` skips and keeps it.
+    pub per_entry: std::collections::BTreeMap<String, bool>,
+    /// `Some(true)` replaces every collision, `Some(false)` skips every
+    /// collision, `None` consults [`Self::per_entry`].
+    pub apply_all: Option<bool>,
+}
+
+impl ConflictDecisions {
+    /// The run policy the sheet's answers select: apply-to-all collapses
+    /// to [`ConflictPolicy::ReplaceAll`] / [`ConflictPolicy::SkipAll`];
+    /// per-entry answers run under [`ConflictPolicy::Ask`] with
+    /// [`Self::resolve`] as the consult hook.
+    pub fn policy(&self) -> ConflictPolicy {
+        match self.apply_all {
+            Some(true) => ConflictPolicy::ReplaceAll,
+            Some(false) => ConflictPolicy::SkipAll,
+            None => ConflictPolicy::Ask,
+        }
+    }
+
+    /// The answer for one colliding name. A name the scan missed — the
+    /// destination changed between sheet and run — defaults to Skip, so
+    /// an unlisted collision can never invent a replacement.
+    pub fn resolve(&self, name: &str) -> ConflictChoice {
+        match self.apply_all {
+            Some(true) => ConflictChoice::ReplaceAll,
+            Some(false) => ConflictChoice::SkipAll,
+            None => match self.per_entry.get(name) {
+                Some(true) => ConflictChoice::Replace,
+                _ => ConflictChoice::Skip,
+            },
+        }
+    }
+}
+
+/// The names among `selection` (empty: every regular, safe, unencrypted
+/// member) that already exist under `destination` (#415). A header-only
+/// scan: nothing is written and the destination is never created.
+/// Encrypted members are not listed — these flows never carry a password,
+/// so they can never be written anyway.
+pub fn collisions(archive: &Path, destination: &Path, selection: &[String]) -> Result<Vec<String>> {
+    let mut source = fs::File::open(archive)?;
+    let packed = source.metadata()?.len();
+    ensure!(packed <= listing::PACKED, "Archive exceeds 128 MiB on disk");
+    source.rewind()?;
+    let mut head = vec![0u8; 512];
+    let read = source.read(&mut head)?;
+    head.truncate(read);
+    ensure!(listing::recognized(&head), "Not a supported archive");
+    source.rewind()?;
+
+    let selected = if selection.is_empty() {
+        None
+    } else {
+        Some(selection.iter().map(String::as_str).collect::<HashSet<_>>())
+    };
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut consider = |name: &str, regular: bool, encrypted: bool| {
+        if !regular || encrypted || !listing::safe(name) {
+            return;
+        }
+        if selected.as_ref().is_some_and(|set| !set.contains(name)) {
+            return;
+        }
+        if seen.insert(name.to_owned())
+            && target_path(destination, name).is_some_and(|target| target.exists())
+        {
+            found.push(name.to_owned());
+        }
+    };
+
+    if listing::is_zip(&head) {
+        let count = listing::zip_count(&mut source)?;
+        let mut zip = zip::ZipArchive::new(source)?;
+        ensure!(zip.len() == count, "Duplicate or inconsistent ZIP entries");
+        for index in 0..count {
+            let entry = zip.by_index_raw(index)?;
+            consider(entry.name(), zip_entry_regular(&entry), entry.encrypted());
+        }
+    } else if listing::is_sevenz(&head) {
+        use sevenz_rust2::{ArchiveReader, Password};
+        let mut reader =
+            ArchiveReader::new_with_memory_limit(source, Password::empty(), 128 * 1024)
+                .map_err(listing::sevenz_error)?;
+        reader.set_thread_count(1);
+        let archive = reader.archive();
+        ensure!(
+            archive.files.len() <= DEFAULT_ENTRIES,
+            "Too many 7z entries"
+        );
+        for (index, entry) in archive.files.iter().enumerate() {
+            consider(
+                entry.name(),
+                !entry.is_directory() && !entry.is_anti_item(),
+                archive.is_file_encrypted(index),
+            );
+        }
+    } else if listing::is_rar(&head) {
+        ensure!(
+            !listing::rar_split(&head),
+            "Split or multi-volume RAR archives are not supported"
+        );
+        let mut headers = unrar::Archive::new(archive).open_for_listing()?;
+        for entry in &mut headers {
+            let entry = entry?;
+            let name = entry.filename.to_string_lossy().into_owned();
+            consider(&name, !entry.is_directory(), entry.is_encrypted());
+        }
+    } else if listing::is_tar(&head) {
+        scan_tar(tar::Archive::new(source), &mut consider)?;
+    } else {
+        ensure!(head.starts_with(&[0x1f, 0x8b]), "Archive type changed");
+        // The run's own recognition order: a gzip that hides a TAR (TGZ)
+        // scans its member names; plain gzip scans its one synthetic
+        // stem member. The stream is bounded by the run's expanded budget.
+        let mut decoder = flate2::read::MultiGzDecoder::new(source);
+        let mut inner = Vec::new();
+        std::io::Read::by_ref(&mut decoder)
+            .take(512)
+            .read_to_end(&mut inner)?;
+        if listing::is_tar(&inner) {
+            let bounded = std::io::Cursor::new(inner).chain(decoder.take(DEFAULT_EXPANDED));
+            scan_tar(tar::Archive::new(bounded), &mut consider)?;
+        } else {
+            let name = archive
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("payload")
+                .to_owned();
+            consider(&name, true, false);
+        }
+    }
+    Ok(found)
+}
+
+// Header-only TAR walk for [`collisions`]: over a seekable source entries
+// seek past member data; over the bounded TGZ decoder it reads through.
+fn scan_tar<R: Read>(
+    mut tar: tar::Archive<R>,
+    consider: &mut dyn FnMut(&str, bool, bool),
+) -> Result<()> {
+    for entry in tar.entries()? {
+        let entry = entry?;
+        let path_bytes = entry.path_bytes();
+        let name = std::str::from_utf8(&path_bytes)?;
+        consider(name, entry.header().entry_type().is_file(), false);
+    }
+    Ok(())
 }
 
 /// Compose the destination path for one member from the listing's own
@@ -395,6 +586,15 @@ fn read_member(
     Ok(bytes)
 }
 
+// A ZIP entry is written only when it is a file bit-wise and, when the
+// mode is present, a regular file — matching the listing's own rule.
+fn zip_entry_regular<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> bool {
+    entry.is_file()
+        && entry
+            .unix_mode()
+            .is_none_or(|mode| matches!(mode & 0o170000, 0 | 0o100000))
+}
+
 // TAR and TGZ share this loop: per-entry gate, a read bounded and verified
 // against the declared size, then the same atomic place() as ZIP.
 fn extract_tar<R: Read>(archive: &mut tar::Archive<R>, runner: &mut Runner<'_>) -> Result<()> {
@@ -559,7 +759,7 @@ pub fn extract(
     cancelled: &AtomicBool,
     on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
 ) -> Result<Extraction> {
-    run(
+    extract_with_progress(
         archive,
         destination,
         selection,
@@ -569,6 +769,33 @@ pub fn extract(
         cancelled,
         on_conflict,
         &mut |_| {},
+    )
+}
+
+/// Shell entry (#415): [`extract`] with the run's live progress plumbing
+/// (#413), so long extractions surface completed entries as they land.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_with_progress(
+    archive: &Path,
+    destination: &Path,
+    selection: &[String],
+    policy: ConflictPolicy,
+    password: Option<&str>,
+    budget: Budget,
+    cancelled: &AtomicBool,
+    on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
+    progress: &mut dyn FnMut(usize),
+) -> Result<Extraction> {
+    run(
+        archive,
+        destination,
+        selection,
+        policy,
+        password,
+        budget,
+        cancelled,
+        on_conflict,
+        progress,
     )
 }
 
@@ -672,10 +899,7 @@ fn run(
                 (
                     entry.name().to_owned(),
                     entry.size(),
-                    entry.is_file()
-                        && entry
-                            .unix_mode()
-                            .is_none_or(|mode| matches!(mode & 0o170000, 0 | 0o100000)),
+                    zip_entry_regular(&entry),
                     entry.encrypted(),
                 )
             };
@@ -770,7 +994,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io::Write, sync::Arc};
+    use std::{collections::BTreeMap, fs, io::Write, sync::Arc};
 
     use tempfile::tempdir;
 
@@ -1570,6 +1794,209 @@ mod tests {
             }]
         );
         Ok(())
+    }
+
+    // #415: the pre-write collision scan and the sheet's decisions.
+
+    #[test]
+    fn collision_scan_lists_existing_selected_regular_safe_names_only() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("bundle.zip");
+        zip_fixture(
+            &archive,
+            &[
+                ("notes.txt", b"hello".to_vec()),
+                ("docs/deep/file.md", b"md".to_vec()),
+                ("fresh.txt", b"new".to_vec()),
+                ("../evil.txt", b"x".to_vec()),
+            ],
+        );
+        let destination = dir.path().join("out");
+        // The parent of a member exists but the member itself does not:
+        // no collision for docs/deep/file.md.
+        fs::create_dir_all(destination.join("docs/deep"))?;
+        fs::write(destination.join("notes.txt"), "old")?;
+        fs::write(destination.join("fresh.txt"), "old")?;
+        fs::write(destination.join("unrelated.zip"), b"z")?;
+
+        let found = collisions(&archive, &destination, &[])?;
+        assert_eq!(found, ["notes.txt", "fresh.txt"]);
+
+        // The sheet's scan honors the selection exactly like the run.
+        let selected = collisions(&archive, &destination, &["fresh.txt".into()])?;
+        assert_eq!(selected, ["fresh.txt"]);
+
+        // A missing destination is scanned, never created.
+        let never = dir.path().join("never");
+        assert!(collisions(&archive, &never, &[])?.is_empty());
+        assert!(!never.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn collision_scan_covers_tar_members_and_the_gzip_stem() -> Result<()> {
+        let dir = tempdir()?;
+        let tar_path = dir.path().join("bundle.tar");
+        tar_fixture(
+            &tar_path,
+            &[
+                ("notes.txt", Some(b"hello".to_vec())),
+                ("docs/", None),
+                ("../evil.txt", Some(b"x".to_vec())),
+            ],
+        );
+        let destination = dir.path().join("out");
+        fs::create_dir_all(destination.join("docs"))?;
+        fs::write(destination.join("notes.txt"), "old")?;
+
+        // Folder members are never written, so "docs" existing is no
+        // collision; only the regular name is listed.
+        assert_eq!(collisions(&tar_path, &destination, &[])?, ["notes.txt"]);
+
+        // TGZ: same member names behind gzip.
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_cksum();
+        tar.append_data(&mut header, "inner.txt", b"hello".as_slice())?;
+        let tgz_path = dir.path().join("bundle.tar.gz");
+        fs::write(&tgz_path, gzip_bytes(&tar.into_inner()?))?;
+        fs::write(destination.join("inner.txt"), "old")?;
+        assert_eq!(collisions(&tgz_path, &destination, &[])?, ["inner.txt"]);
+
+        // Plain gzip: the synthetic stem name the run will write.
+        let gz_path = dir.path().join("notes.txt.gz");
+        fs::write(&gz_path, gzip_bytes(b"hello"))?;
+        assert_eq!(collisions(&gz_path, &destination, &[])?, ["notes.txt"]);
+        Ok(())
+    }
+
+    #[test]
+    fn sheet_decisions_replace_and_skip_per_entry_and_default_to_skip() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("bundle.zip");
+        zip_fixture(&archive, &two_files());
+        let destination = dir.path().join("out");
+        fs::create_dir_all(&destination)?;
+        fs::write(destination.join("notes.txt"), b"old")?;
+        fs::write(destination.join("fresh.txt"), b"old")?;
+
+        let decisions = ConflictDecisions {
+            per_entry: BTreeMap::from([("notes.txt".into(), true)]),
+            ..ConflictDecisions::default()
+        };
+        assert_eq!(decisions.policy(), ConflictPolicy::Ask);
+        // A collision the scan missed defaults to keeping the existing file.
+        assert_eq!(decisions.resolve("unlisted.txt"), ConflictChoice::Skip);
+        assert_eq!(decisions.resolve("notes.txt"), ConflictChoice::Replace);
+
+        let run = extract(
+            &archive,
+            &destination,
+            &[],
+            decisions.policy(),
+            None,
+            Budget::default(),
+            &AtomicBool::new(false),
+            &mut |name: &str| decisions.resolve(name),
+        )?;
+
+        assert_eq!(fs::read(destination.join("notes.txt"))?, b"hello");
+        assert_eq!(fs::read(destination.join("fresh.txt"))?, b"old");
+        assert_eq!(summary(&run), "Extracted 1 file · 1 skipped");
+        Ok(())
+    }
+
+    #[test]
+    fn apply_to_all_sheet_decisions_drive_the_whole_run() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("bundle.zip");
+        zip_fixture(&archive, &two_files());
+
+        let replace = ConflictDecisions {
+            apply_all: Some(true),
+            ..ConflictDecisions::default()
+        };
+        assert_eq!(replace.policy(), ConflictPolicy::ReplaceAll);
+        let destination = dir.path().join("replace");
+        fs::create_dir_all(&destination)?;
+        fs::write(destination.join("notes.txt"), b"old")?;
+        let run = extract(
+            &archive,
+            &destination,
+            &[],
+            replace.policy(),
+            None,
+            Budget::default(),
+            &AtomicBool::new(false),
+            &mut |name: &str| replace.resolve(name),
+        )?;
+        assert_eq!(fs::read(destination.join("notes.txt"))?, b"hello");
+        assert_eq!(fs::read(destination.join("fresh.txt"))?, b"new");
+        assert_eq!(summary(&run), "Extracted 2 files");
+
+        let skip = ConflictDecisions {
+            apply_all: Some(false),
+            ..ConflictDecisions::default()
+        };
+        assert_eq!(skip.policy(), ConflictPolicy::SkipAll);
+        let destination = dir.path().join("skip");
+        fs::create_dir_all(&destination)?;
+        fs::write(destination.join("notes.txt"), b"old")?;
+        let run = extract(
+            &archive,
+            &destination,
+            &[],
+            skip.policy(),
+            None,
+            Budget::default(),
+            &AtomicBool::new(false),
+            &mut |name: &str| skip.resolve(name),
+        )?;
+        assert_eq!(fs::read(destination.join("notes.txt"))?, b"old");
+        assert_eq!(fs::read(destination.join("fresh.txt"))?, b"new");
+        assert_eq!(summary(&run), "Extracted 1 file · 1 skipped");
+        Ok(())
+    }
+
+    #[test]
+    fn completion_message_accounts_collision_skips_and_cancellation() {
+        let mut run = Extraction {
+            outcomes: vec![
+                Outcome::Written {
+                    name: "a.txt".into(),
+                    bytes: 3,
+                },
+                Outcome::Skipped {
+                    name: "notes.txt".into(),
+                    reason: SkipReason::Collision,
+                },
+                Outcome::Skipped {
+                    name: "fresh.txt".into(),
+                    reason: SkipReason::Collision,
+                },
+            ],
+            ..Extraction::default()
+        };
+        assert!(completion_message(&run).contains(" · 2 names already existed"));
+
+        run.outcomes[1] = Outcome::Skipped {
+            name: "notes.txt".into(),
+            reason: SkipReason::Collision,
+        };
+        run.outcomes[2] = Outcome::Skipped {
+            name: "docs/".into(),
+            reason: SkipReason::NotRegular,
+        };
+        assert!(completion_message(&run).contains(" · 1 name already existed"));
+
+        // A sheet Cancel mid-run keeps the written files and says so.
+        run.cancelled = true;
+        assert_eq!(
+            completion_message(&run),
+            "Extracted 1 file · 2 skipped · 1 name already existed · \
+             cancelled, kept what was written"
+        );
     }
 
     #[test]

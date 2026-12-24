@@ -391,6 +391,9 @@ pub(super) enum Overlay {
         filter: Entity<InputState>,
     },
     FindRoots(crate::find_roots::FindRootsPanel),
+    /// #415: the extraction collision-resolution sheet, opened before any
+    /// write when the destination scan finds colliding names.
+    Conflict(crate::conflict_sheet::ConflictSheet),
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
@@ -2643,6 +2646,7 @@ impl Workspace {
             Overlay::Settings { .. } => "Settings",
             Overlay::Shortcuts { .. } => "Keyboard Shortcuts",
             Overlay::FindRoots { .. } => "Find & Replace Across Roots",
+            Overlay::Conflict { .. } => "Extraction Collisions",
         };
         div()
             .absolute()
@@ -2682,6 +2686,11 @@ impl Workspace {
                             self, overlay, w, cx,
                         ))
                     })
+                    .when(matches!(overlay, Overlay::Conflict { .. }), |el| {
+                        el.child(crate::conflict_sheet::render_overlay_conflict(
+                            self, overlay, w, cx,
+                        ))
+                    })
                     .when_some(
                         match overlay {
                             Overlay::Palette { .. } => Some(()),
@@ -2696,8 +2705,14 @@ impl Workspace {
                             .id("dismiss-overlay")
                             .child("Close")
                             .on_click(cx.listener(|this, _, w, cx| {
-                                this.dismiss_overlay();
-                                this.focus_current(w, cx);
+                                // #415: closing the conflict sheet is a
+                                // cancellation, so it reports like one.
+                                if matches!(this.overlay, Some(Overlay::Conflict { .. })) {
+                                    this.conflict_cancelled(w, cx);
+                                } else {
+                                    this.dismiss_overlay();
+                                    this.focus_current(w, cx);
+                                }
                             })),
                     ),
             )

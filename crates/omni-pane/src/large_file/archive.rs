@@ -3,7 +3,7 @@ use crate::{Workspace, files::OperationGuard, tab_view::TabView};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{App, Context, Entity, PathPromptOptions, Window};
 use omni_core::{
-    archive_extract,
+    archive_extract::{self, Budget, ConflictDecisions, ConflictPolicy},
     pager::{Mode, Request},
 };
 use std::{
@@ -22,6 +22,13 @@ impl LargeFile {
             .as_ref()
             .is_some_and(|view| view.mode == Mode::Archive(None))
             && !self.shows_book_overview()
+    }
+
+    /// Still the live listing of exactly `path` — the re-check the
+    /// collision sheet's proceed path makes after the user pauses on it
+    /// (#415).
+    pub(crate) fn is_archive_listing_at(&self, path: &std::path::Path) -> bool {
+        self.archive_listing() && self.watch.path() == path
     }
 
     /// The enabled member names of the visible listing, in listing order —
@@ -153,7 +160,8 @@ impl Workspace {
         let path = view.read(cx).watch.path().to_owned();
         if here {
             if let Some(parent) = path.parent() {
-                self.start_extraction(view, parent.to_owned(), guard, selection, cx);
+                // #415: the here flow scans and sheets like the picker flow.
+                self.plan_extraction(view, parent.to_owned(), guard, path, selection, cx);
             }
             return;
         }
@@ -180,6 +188,55 @@ impl Workspace {
                     && view.read(cx).archive_listing()
                     && view.read(cx).watch.path() == path
                 {
+                    // #415: scan the destination before anything writes.
+                    // Collisions open the sheet; a clean or unscannable
+                    // destination keeps the Numbered default.
+                    this.plan_extraction(view, destination, guard, path, selection, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Scan the destination for colliding names (#415) before anything
+    /// writes, then either open the sheet or start the Numbered run.
+    /// A scan that fails keeps the pre-#415 behavior: numbered siblings,
+    /// no overwrites — with a toast saying so.
+    fn plan_extraction(
+        &mut self,
+        view: Entity<LargeFile>,
+        destination: PathBuf,
+        guard: OperationGuard,
+        archive: PathBuf,
+        selection: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let scan = cx.background_executor().spawn({
+            let archive = archive.clone();
+            let scanned_destination = destination.clone();
+            let selection = selection.clone();
+            async move { archive_extract::collisions(&archive, &scanned_destination, &selection) }
+        });
+        cx.spawn(async move |weak, cx| {
+            let scanned = scan.await;
+            let _ = weak.update(cx, |this, cx| match scanned {
+                Ok(collisions) if !collisions.is_empty() => {
+                    this.offer_conflict_sheet(
+                        view,
+                        destination,
+                        archive,
+                        selection,
+                        guard,
+                        collisions,
+                        cx,
+                    );
+                }
+                Ok(_) => this.start_extraction(view, destination, guard, selection, cx),
+                Err(_) => {
+                    this.report_toast(
+                        "Couldn't scan for collisions · existing files kept as numbered copies",
+                        cx,
+                    );
                     this.start_extraction(view, destination, guard, selection, cx);
                 }
             });
@@ -193,6 +250,31 @@ impl Workspace {
         destination: PathBuf,
         guard: OperationGuard,
         selection: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // No sheet shown: the Numbered sibling policy stays the default.
+        self.start_extraction_with(
+            view,
+            destination,
+            guard,
+            selection,
+            ConflictPolicy::Numbered,
+            ConflictDecisions::default(),
+            cx,
+        );
+    }
+
+    /// The one extraction seam (#415): `policy` + `decisions` carry the
+    /// collision sheet's answers (or the Numbered default) into the same
+    /// background run, progress plumbing and completion toast.
+    pub(crate) fn start_extraction_with(
+        &mut self,
+        view: Entity<LargeFile>,
+        destination: PathBuf,
+        guard: OperationGuard,
+        selection: Vec<String>,
+        policy: ConflictPolicy,
+        decisions: ConflictDecisions,
         cx: &mut Context<Self>,
     ) {
         let path = view.read(cx).watch.path().to_owned();
@@ -209,22 +291,20 @@ impl Workspace {
         let (mut tx, mut rx) = mpsc::channel(1);
         let work = cx.background_executor().spawn(async move {
             // Empty selection: the whole-listing run; otherwise only the
-            // selected members, under the same numbered-sibling policy.
-            let result = if selection.is_empty() {
-                archive_extract::extract_whole(&path, &destination, &cancelled, &mut |done| {
+            // selected members, under the sheet's policy or Numbered.
+            let result = archive_extract::extract_with_progress(
+                &path,
+                &destination,
+                &selection,
+                policy,
+                None,
+                Budget::default(),
+                &cancelled,
+                &mut |name| decisions.resolve(name),
+                &mut |done| {
                     let _ = tx.try_send(done);
-                })
-            } else {
-                archive_extract::extract_selected(
-                    &path,
-                    &destination,
-                    &selection,
-                    &cancelled,
-                    &mut |done| {
-                        let _ = tx.try_send(done);
-                    },
-                )
-            };
+                },
+            );
             (result, guard)
         });
         cx.spawn(async move |weak, cx| {

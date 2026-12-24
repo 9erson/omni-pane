@@ -253,6 +253,11 @@ impl LargeFile {
         })
     }
 
+    /// The file the watch (and any pending extraction) is aimed at.
+    pub(crate) fn watched_path(&self) -> &std::path::Path {
+        self.watch.path()
+    }
+
     /// Re-read the current request, as the Refresh button does.
     #[cfg(test)]
     pub(crate) fn refresh_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {

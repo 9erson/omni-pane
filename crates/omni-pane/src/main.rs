@@ -9,6 +9,7 @@ mod browser;
 mod command_registry;
 mod commands;
 mod completions;
+mod conflict_sheet;
 mod copy_target;
 #[cfg(test)]
 mod doc_edit_test;
