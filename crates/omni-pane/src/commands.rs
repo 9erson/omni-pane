@@ -2841,15 +2841,17 @@ impl Workspace {
         };
         let mut resource = tab.resource.clone();
         if let Resource::Media { state, .. } = &mut resource {
-            let zoom = match state {
+            let (zoom, has_actual_size) = match state {
                 omni_core::MediaState::Image { zoom, .. }
-                | omni_core::MediaState::Pdf { zoom, .. }
-                | omni_core::MediaState::Sheet { zoom, .. }
-                | omni_core::MediaState::Doc { zoom, .. } => zoom,
+                | omni_core::MediaState::Pdf { zoom, .. } => (zoom, true),
+                omni_core::MediaState::Sheet { zoom, .. }
+                | omni_core::MediaState::Doc { zoom, .. } => (zoom, false),
                 _ => return false,
             };
             match kind {
-                ZoomAll::Fit | ZoomAll::Actual => zoom.reset_fit(),
+                ZoomAll::Fit => zoom.reset_fit(),
+                ZoomAll::Actual if has_actual_size => zoom.set_actual_size(),
+                ZoomAll::Actual => zoom.reset_fit(),
                 ZoomAll::In => crate::viewer::step_doc_zoom(zoom, true),
                 ZoomAll::Out => crate::viewer::step_doc_zoom(zoom, false),
             }

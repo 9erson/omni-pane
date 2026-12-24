@@ -223,11 +223,56 @@ pub fn inspect(bytes: &[u8]) -> ImageInsight {
 }
 
 pub fn inspect_file(path: &std::path::Path) -> ImageInsight {
-    let small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= INSPECT_BYTES);
-    if !small {
+    inspect_file_with_limit(path, INSPECT_BYTES)
+}
+
+fn inspect_file_with_limit(path: &std::path::Path, limit: u64) -> ImageInsight {
+    let Ok(meta) = std::fs::metadata(path) else {
         return ImageInsight::default();
+    };
+    if !meta.is_file() {
+        return ImageInsight::default();
+    }
+    if meta.len() > limit {
+        let mib = limit / (1024 * 1024);
+        let notice = if mib > 0 {
+            format!("Not inspected (image exceeds {mib} MiB)")
+        } else {
+            format!("Not inspected (image exceeds {limit} bytes)")
+        };
+        return ImageInsight {
+            rows: vec![("GPS".into(), String::new()), ("Status".into(), notice)],
+            ..ImageInsight::default()
+        };
     }
     std::fs::read(path)
         .map(|bytes| inspect(&bytes))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_image_reports_explicit_gps_not_inspected_notice() {
+        let path = std::env::temp_dir().join(format!("omni-meta-limit-{}", std::process::id()));
+        std::fs::write(&path, vec![0u8; 32]).unwrap();
+        let insight = inspect_file_with_limit(&path, 16);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            insight.rows.iter().any(|(k, v)| k == "GPS" && v.is_empty()),
+            "includes GPS group header"
+        );
+        assert!(
+            insight
+                .rows
+                .iter()
+                .any(|(_, v)| v.contains("Not inspected")),
+            "explains GPS metadata was not inspected: {:?}",
+            insight.rows
+        );
+        assert!(!insight.has_location);
+        assert!(insight.position.is_none());
+    }
 }

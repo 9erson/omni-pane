@@ -404,3 +404,63 @@ fn slideshow_stops_cleanly_when_only_slide_is_corrupt(cx: &mut TestAppContext) {
         "slideshow stops cleanly instead of retrying a corrupt image forever"
     );
 }
+
+#[gpui::test]
+fn actual_size_on_all_sets_actual_size_on_unloaded_image_and_pdf_tabs(cx: &mut TestAppContext) {
+    let h = harness(cx, "zoom-all-unloaded", |dir| {
+        png(&dir.join("a.png"), 40, 20);
+        vec![dir.join("a.png")]
+    });
+    let image_tab = cx.update(|cx| {
+        h.workspace.update(cx, |ws, _| {
+            ws.state.insert_tab(
+                Resource::Media {
+                    path: h.dir.join("unloaded.png"),
+                    state: omni_core::MediaState::Image {
+                        zoom: ZoomState::default(),
+                        view: Default::default(),
+                        page: 0,
+                        frame: None,
+                    },
+                },
+                false,
+            )
+        })
+    });
+    let pdf_tab = cx.update(|cx| {
+        h.workspace.update(cx, |ws, _| {
+            ws.state.insert_tab(
+                Resource::Media {
+                    path: h.dir.join("unloaded.pdf"),
+                    state: omni_core::MediaState::Pdf {
+                        zoom: ZoomState::default(),
+                        page: 0,
+                        layout: Default::default(),
+                        dark_appearance: false,
+                        logical_pages: true,
+                        bookmarks: Vec::new(),
+                    },
+                },
+                false,
+            )
+        })
+    });
+    h.run(cx, Command::ZoomAll(ZoomAll::Actual));
+    cx.update(|cx| {
+        let ws = h.workspace.read(cx);
+        for (label, id) in [("image", image_tab), ("pdf", pdf_tab)] {
+            let tab = ws.state.tab(id).expect("tab exists");
+            match &tab.resource {
+                Resource::Media {
+                    state:
+                        omni_core::MediaState::Image { zoom, .. }
+                        | omni_core::MediaState::Pdf { zoom, .. },
+                    ..
+                } => {
+                    assert_eq!(zoom.scale, Some(1.0), "{label} tab uses Actual Size");
+                }
+                other => panic!("unexpected resource for {label}: {other:?}"),
+            }
+        }
+    });
+}
