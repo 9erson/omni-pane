@@ -906,6 +906,7 @@ pub(crate) fn render_overlay_settings(
             )
         })
         .children(crate::engines::render_section(&query, cx))
+        .children(crate::presets_ui::render_section(this, &query, cx))
         .child("Shortcuts")
         .children(
             crate::command_registry::rebindable_shortcuts()

@@ -22,6 +22,8 @@ use omni_core::convert::{
 use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
 use omni_core::tools::ToolCapabilities;
 
+mod presets;
+
 use crate::Workspace;
 use crate::commands::{Command, Overlay};
 use crate::jobs::JobManager;
@@ -71,6 +73,7 @@ impl BatchState {
         operation: OperationKind,
         target: Option<FormatId>,
         values: &OptionValues,
+        suffix: Option<&str>,
     ) {
         let request = BatchRequest {
             operation,
@@ -79,6 +82,9 @@ impl BatchState {
             output: self.output.clone(),
         };
         self.plan = convert::plan_batch(&self.sources, &request, &self.caps);
+        if let Some(suffix) = suffix {
+            self.plan.apply_suffix(suffix);
+        }
         self.previews = self
             .plan
             .preview_outputs(BATCH_LINES)
@@ -121,6 +127,10 @@ pub(crate) struct ConvertSheet {
     pub(crate) errors: Vec<ValidationError>,
     pub(crate) preview_name: Option<String>,
     pub(crate) batch: Option<BatchState>,
+    /// Output stem suffix from the loaded preset.
+    pub(crate) suffix: Option<String>,
+    /// Name field while saving the form as a preset.
+    pub(crate) save_name: Option<Entity<InputState>>,
 }
 
 impl ConvertSheet {
@@ -167,7 +177,12 @@ impl ConvertSheet {
 
     fn replan(&mut self) {
         if let Some(batch) = &mut self.batch {
-            batch.replan(self.operation, self.selected_target, &self.values);
+            batch.replan(
+                self.operation,
+                self.selected_target,
+                &self.values,
+                self.suffix.as_deref(),
+            );
         }
     }
 
@@ -176,7 +191,12 @@ impl ConvertSheet {
             return;
         }
         self.preview_name = self.selected_option().map(|opt| {
-            convert::preview_output_name(&self.source.base_path, self.operation, opt.target)
+            convert::preview_suffixed_name(
+                &self.source.base_path,
+                self.operation,
+                opt.target,
+                self.suffix.as_deref(),
+            )
         });
     }
 
@@ -211,7 +231,12 @@ impl ConvertSheet {
         self.selected_target = Some(target);
         self.schema = opt.schema;
         if let Some(batch) = &mut self.batch {
-            batch.replan(self.operation, Some(target), &OptionValues::new());
+            batch.replan(
+                self.operation,
+                Some(target),
+                &OptionValues::new(),
+                self.suffix.as_deref(),
+            );
             self.schema = batch.plan.schema.clone();
         }
         self.values = self.schema.defaults(&self.source.info);
@@ -289,6 +314,25 @@ fn build_field_inputs(
                 let primary = make_input(text, "", window, cx, move |ws, text, cx| {
                     ws.convert_set_float_text(key, text, cx);
                 });
+                map.insert(
+                    key,
+                    FieldInputs {
+                        primary,
+                        secondary: None,
+                    },
+                );
+            }
+            OptionKind::Secret => {
+                let primary = make_input(
+                    String::new(),
+                    "Password",
+                    window,
+                    cx,
+                    move |ws, text, cx| {
+                        ws.convert_set_value(key, OptionValue::Secret(text.as_str().into()), cx);
+                    },
+                );
+                primary.update(cx, |input, cx| input.set_masked(true, window, cx));
                 map.insert(
                     key,
                     FieldInputs {
@@ -679,6 +723,8 @@ impl Workspace {
             errors: Vec::new(),
             preview_name: None,
             batch,
+            suffix: None,
+            save_name: None,
         };
         if let Some(target) = initial_target {
             sheet.select_target(target, window, cx);
@@ -1022,7 +1068,10 @@ impl Workspace {
         let editor_snapshot = sheet.source.editor_snapshot.clone();
         let values = sheet.values.clone();
         let title = format!("{} to {}", operation.label(), opt.target.label());
-        let wanted = convert::wanted_output_path(&base_path, operation, opt.target);
+        let mut wanted = convert::wanted_output_path(&base_path, operation, opt.target);
+        if let Some(suffix) = &sheet.suffix {
+            wanted = convert::suffixed_path(&wanted, suffix);
+        }
 
         let job = match opt.provider {
             RouteProvider::Image { target } => Job::new(
@@ -1274,7 +1323,7 @@ pub(crate) fn render_overlay_convert(
                     this.convert_sheet_cancel(w, cx);
                     cx.stop_propagation();
                 }
-                "enter" => {
+                "enter" if !presets::naming(this.overlay.as_ref(), w, cx) => {
                     this.convert_sheet_run(w, cx);
                     cx.stop_propagation();
                 }
@@ -1326,6 +1375,7 @@ pub(crate) fn render_overlay_convert(
                     .child(opt.summary),
             )
         })
+        .child(presets::render_row(sheet, cx))
         .child(
             // Long forms (FFmpeg video) scroll; the Run button stays put.
             div()
@@ -1624,7 +1674,7 @@ fn render_option_field(
                 )
                 .into_any_element()
         }
-        OptionKind::Text { .. } | OptionKind::PageRange { .. } => {
+        OptionKind::Text { .. } | OptionKind::PageRange { .. } | OptionKind::Secret => {
             let Some(inputs) = inputs else {
                 return div().into_any_element();
             };

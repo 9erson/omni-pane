@@ -152,6 +152,9 @@ mod password_sheet_test;
 mod pdf;
 #[cfg(test)]
 mod presentation_test;
+#[cfg(test)]
+mod presets_test;
+mod presets_ui;
 mod print;
 #[cfg(test)]
 mod print_dispatch_test;
@@ -317,6 +320,7 @@ struct Workspace {
     /// Per-window, in-memory most-recent-first record of executed palette
     /// rows feeding the palette's ranking. Never persisted.
     command_mru: palette::CommandMru,
+    preset_manager: presets_ui::PresetManager,
     /// Per-window memoization cache for [`Workspace::command_gate`] (#655):
     /// path-sniffed viewer facts keyed on metadata stamp and untitled-buffer
     /// JSON sniff keyed on `(doc, revision)`. Never persisted.
@@ -596,6 +600,7 @@ fn main() {
         .detach();
         commands::install(cx);
         commands::watch_settings(cx);
+        presets_ui::watch(cx);
         let paths = std::env::args_os()
             .skip(1)
             .filter(|s| !s.to_string_lossy().starts_with("-psn_"))

@@ -1520,6 +1520,13 @@ impl Render for Workspace {
                             Some(_) => self.batch_transforms(cx),
                             None => transforms,
                         };
+                        // #626: presets follow their own subject, hidden
+                        // while Get Info binds the card to another file.
+                        let preset_rows = if inspected.is_some() {
+                            Vec::new()
+                        } else {
+                            self.preset_rows(cx)
+                        };
                         let sections = self.inspector_sections;
                         let title_el = if let Some(current_summary) = &summary {
                             // #331: the dedicated summary card replaces the
@@ -1919,7 +1926,7 @@ impl Render for Workspace {
                                 // Transforms section: rendered only when the
                                 // descriptor offers at least one verb; buttons
                                 // dispatch through the unified command runner.
-                                .when(!transforms.is_empty(), |d| {
+                                .when(!transforms.is_empty() || !preset_rows.is_empty(), |d| {
                                     d.child(self.inspector_section_header(
                                         "transforms",
                                         "Transforms",
@@ -1930,13 +1937,23 @@ impl Render for Workspace {
                                     .when(
                                         sections.transforms,
                                         |d| {
-                                            d.children(transforms.into_iter().map(
-                                                |(label, command)| {
-                                                    div()
+                                            d.children(
+                                                transforms
+                                                    .into_iter()
+                                                    .map(|(label, command)| {
+                                                        (label.to_owned(), command)
+                                                    })
+                                                    .chain(preset_rows)
+                                                    .map(|(label, command)| {
+                                                        div()
                                                         .id(SharedString::from(format!(
                                                             "inspector-transform-{label}"
                                                         )))
-                                                        .mt_1()
+                                                        .debug_selector({
+                                                                let label = label.clone();
+                                                                move || format!("inspector-transform-{label}")
+                                                            })
+                                                            .mt_1()
                                                         .px_2()
                                                         .py_1()
                                                         .rounded_sm()
@@ -1952,8 +1969,8 @@ impl Render for Workspace {
                                                                 this.run(command, w, cx);
                                                             },
                                                         ))
-                                                },
-                                            ))
+                                                }),
+                                            )
                                         },
                                     )
                                 })

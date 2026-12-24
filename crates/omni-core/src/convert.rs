@@ -15,7 +15,7 @@ pub use batch::{
     batch_targets, plan_batch,
 };
 pub use schema::{
-    OptionField, OptionKind, OptionSchema, OptionValue, OptionValues, ValidationError,
+    OptionField, OptionKind, OptionSchema, OptionValue, OptionValues, Secret, ValidationError,
     VisibilityCondition, parse_color_hex, parse_page_range, validate_options, validate_options_for,
 };
 
@@ -1235,7 +1235,38 @@ pub fn wanted_output_path(source: &Path, operation: OperationKind, target: Forma
 /// `Collision::NumberFrom(1)`. Checks `symlink_metadata` so dangling symlinks
 /// and the source file itself are never overwritten.
 pub fn preview_output_path(source: &Path, operation: OperationKind, target: FormatId) -> PathBuf {
-    let wanted = wanted_output_path(source, operation, target);
+    first_free(source, wanted_output_path(source, operation, target))
+}
+
+/// `wanted` with `suffix` appended to its stem (preset output naming, #626).
+pub fn suffixed_path(wanted: &Path, suffix: &str) -> PathBuf {
+    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
+    let name = match wanted.extension() {
+        Some(ext) => format!("{stem}{suffix}.{}", ext.to_string_lossy()),
+        None => format!("{stem}{suffix}"),
+    };
+    wanted.with_file_name(name)
+}
+
+/// [`preview_output_name`] for a form that may carry a naming suffix.
+pub fn preview_suffixed_name(
+    source: &Path,
+    operation: OperationKind,
+    target: FormatId,
+    suffix: Option<&str>,
+) -> String {
+    let Some(suffix) = suffix else {
+        return preview_output_name(source, operation, target);
+    };
+    let wanted = suffixed_path(&wanted_output_path(source, operation, target), suffix);
+    first_free(source, wanted)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn first_free(source: &Path, wanted: PathBuf) -> PathBuf {
     if wanted != source && wanted.symlink_metadata().is_err() {
         return wanted;
     }
@@ -1243,7 +1274,10 @@ pub fn preview_output_path(source: &Path, operation: OperationKind, target: Form
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let ext = target.extension();
+    let ext = wanted
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
     let parent = wanted.parent().unwrap_or_else(|| Path::new(""));
     for n in 1..10_000u32 {
         let candidate = parent.join(format!("{stem}-{n}.{ext}"));

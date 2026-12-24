@@ -642,6 +642,13 @@ fn palette_opened_from_the_sidebar_acts_on_the_sidebar(cx: &mut TestAppContext) 
     assert!(!f.root.join("b copy.txt").exists(), "directory untouched");
 }
 
+/// The palette's rows without the `Run Preset:` projections (#626), which
+/// have no registry entry.
+fn registry_rows(mut rows: Vec<(String, Command)>) -> Vec<(String, Command)> {
+    rows.retain(|(_, command)| !matches!(command, Command::RunPreset(_)));
+    rows
+}
+
 #[gpui::test]
 fn shared_command_gate_evaluates_with_palette_closed(cx: &mut TestAppContext) {
     let f = setup(cx);
@@ -661,7 +668,7 @@ fn shared_command_gate_evaluates_with_palette_closed(cx: &mut TestAppContext) {
                 .filter(|(_, cmd)| gate.allows(cmd))
                 .map(|(label, cmd)| (label.to_owned(), cmd))
                 .collect();
-            assert_eq!(from_gate, ws.palette_matches(window, cx));
+            assert_eq!(from_gate, registry_rows(ws.palette_matches(window, cx)));
             assert!(gate.allows(&Command::NewTab));
             assert!(gate.allows(&Command::DeleteFile));
             assert!(!gate.allows(&Command::Convert));
@@ -687,7 +694,7 @@ fn shared_command_gate_evaluates_with_palette_closed(cx: &mut TestAppContext) {
                 .filter(|(_, cmd)| gate.allows(cmd))
                 .map(|(label, cmd)| (label.to_owned(), cmd))
                 .collect();
-            assert_eq!(from_gate, ws.palette_matches(window, cx));
+            assert_eq!(from_gate, registry_rows(ws.palette_matches(window, cx)));
             assert!(gate.allows(&Command::Convert));
             assert!(gate.allows(&Command::Optimize));
             assert!(!gate.allows(&Command::DeleteFile));
@@ -719,7 +726,7 @@ fn shared_command_gate_evaluates_with_palette_closed(cx: &mut TestAppContext) {
                 .map(|(label, cmd)| (label.to_owned(), cmd))
                 .collect();
             assert_eq!(first_rows, second_rows);
-            assert_eq!(second_rows, ws.palette_matches(window, cx));
+            assert_eq!(second_rows, registry_rows(ws.palette_matches(window, cx)));
             assert!(second.allows(&Command::Convert));
             assert!(second.allows(&Command::Optimize));
             assert!(second.allows(&Command::Viewer(

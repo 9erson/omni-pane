@@ -412,6 +412,7 @@ impl Workspace {
             drag_target: None,
             drag_ui: Default::default(),
             command_mru: Default::default(),
+            preset_manager: Default::default(),
             command_gate_cache: Default::default(),
             toasts: Default::default(),
             jobs: crate::jobs::JobManager::global(cx),
@@ -476,6 +477,7 @@ impl Workspace {
         crate::gestures::register(w, cx);
         this.ensure_visible(w, cx);
         this.focus_current(w, cx);
+        this.watch_preset_errors(cx);
         this.open_paths(paths, w, cx);
         this
     }

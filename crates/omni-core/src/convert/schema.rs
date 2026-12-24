@@ -4,6 +4,29 @@
 use super::SourceInfo;
 use std::collections::BTreeMap;
 
+/// A password or other credential. Held only while a form is open: it has no
+/// serialized form and never prints.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
 /// Typed value held for one [`OptionField`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum OptionValue {
@@ -23,6 +46,7 @@ pub enum OptionValue {
         start_ms: u64,
         end_ms: u64,
     },
+    Secret(Secret),
 }
 
 impl OptionValue {
@@ -174,6 +198,8 @@ pub enum OptionKind {
         default_height: u32,
         default_lock_aspect: bool,
     },
+    /// Asked for on every run and never saved in a preset (#626).
+    Secret,
 }
 
 impl OptionKind {
@@ -184,6 +210,7 @@ impl OptionKind {
             Self::EnumChoice { default, .. } => OptionValue::Choice(default.to_owned()),
             Self::Bool { default } => OptionValue::Bool(default),
             Self::Text { default, .. } => OptionValue::Text(default.to_owned()),
+            Self::Secret => OptionValue::Secret(Secret::default()),
             Self::ColorHex { default } => OptionValue::ColorHex(default.to_owned()),
             Self::PageRange { default, .. } => OptionValue::PageRange(default.to_owned()),
             Self::TimeRange {
@@ -352,6 +379,11 @@ fn validate_field(
             }
         }
         (OptionKind::Bool { .. }, OptionValue::Bool(_)) => {}
+        (OptionKind::Secret, OptionValue::Secret(secret)) => {
+            if field.required && secret.reveal().is_empty() {
+                push(errors, format!("{} is required", field.label));
+            }
+        }
         (OptionKind::Text { max_len, .. }, OptionValue::Text(text)) => {
             if field.required && text.trim().is_empty() {
                 push(errors, format!("{} cannot be empty", field.label));

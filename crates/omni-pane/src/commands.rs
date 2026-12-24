@@ -158,6 +158,8 @@ pub(super) enum Command {
     /// Convert or optimize a multi-file selection (#624).
     BatchConvert,
     BatchOptimize,
+    /// Run a saved or built-in conversion preset (#626), keyed by its id.
+    RunPreset(u64),
     /// Unified global Toggle Hidden Files (#354): flips the single saved
     /// `show_hidden_files` preference and live-syncs the Explorer sidebar
     /// and every directory tab across all open windows via the shared
@@ -1606,6 +1608,7 @@ impl Workspace {
                 let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
                 self.open_batch_sheet(operation, paths, w, cx);
             }
+            Command::RunPreset(key) => self.run_preset(key, w, cx),
             Command::Zen => {
                 self.state.toggle_zen(&mut self.zen);
                 self.ensure_visible(w, cx);
@@ -3512,16 +3515,12 @@ impl Workspace {
                     .map(|(name, i)| (name, Command::File(i)))
                     .collect()
                 }
-                PaletteMode::Commands => palette_matches(query, &self.command_mru)
-                    .into_iter()
-                    .filter(|(_, c)| gate.allows(c))
-                    .collect(),
+                PaletteMode::Commands => {
+                    with_presets(query, &self.command_mru, &gate, self.preset_rows(cx))
+                }
             };
         }
-        palette_matches("", &self.command_mru)
-            .into_iter()
-            .filter(|(_, c)| gate.allows(c))
-            .collect()
+        with_presets("", &self.command_mru, &gate, self.preset_rows(cx))
     }
 }
 
@@ -3628,6 +3627,17 @@ impl CommandGate<'_> {
     }
 }
 
-fn palette_matches(query: &str, mru: &crate::palette::CommandMru) -> Vec<(String, Command)> {
-    crate::palette::rank_matched(query, palette_iter(), &|name: &str| mru.rank(name))
+/// The gated registry rows plus the applicable preset rows, ranked together.
+fn with_presets(
+    query: &str,
+    mru: &crate::palette::CommandMru,
+    gate: &CommandGate<'_>,
+    presets: Vec<(String, Command)>,
+) -> Vec<(String, Command)> {
+    let rows = palette_iter()
+        .filter(|(_, command)| gate.allows(command))
+        .map(|(label, command)| (label.to_owned(), command))
+        .chain(presets)
+        .filter(|(label, _)| crate::palette::fuzzy_matches(label, query));
+    crate::palette::rank_matched(query, rows, &|name: &str| mru.rank(name))
 }

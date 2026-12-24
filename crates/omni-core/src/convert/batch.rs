@@ -271,6 +271,15 @@ impl BatchPlan {
         })
     }
 
+    /// Append a naming suffix to every planned output (#626).
+    pub fn apply_suffix(&mut self, suffix: &str) {
+        for item in &mut self.items {
+            if let ItemPlan::Run { wanted, .. } = &mut item.plan {
+                *wanted = super::suffixed_path(wanted, suffix);
+            }
+        }
+    }
+
     /// Field errors for the values the plan was built with.
     pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
         schema::validate_options(&self.schema, &self.defaulted_values())
