@@ -1,5 +1,4 @@
-//! Read-only metadata reporting for the image Inspector: the bounded full
-//! EXIF dump, and what a Strip Metadata Copy would drop from this source.
+//! Read-only metadata reporting for the image Inspector: what a Strip Metadata Copy would drop from this source.
 //! Nothing here writes.
 
 use crate::media_transforms::{SourceImageFormat, exif_orientation, source_format_for};
@@ -7,10 +6,8 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-/// EXIF rows shown before the dump is cut off, the document outline budget.
+/// Rows one Inspector metadata group shows before it is cut off.
 pub const EXIF_ROW_BUDGET: usize = 40;
-/// Longest value shown; maker notes and similar blobs run to kilobytes.
-const VALUE_CHARS: usize = 120;
 /// Largest file scanned for strippable segments.
 const SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -21,39 +18,6 @@ fn read_exif(path: &Path) -> Option<exif::Exif> {
     exif::Reader::new()
         .read_from_container(&mut BufReader::new(file))
         .ok()
-}
-
-/// Every EXIF field the file carries, bounded at [`EXIF_ROW_BUDGET`] with a
-/// note naming how many stay hidden.
-pub fn exif_dump_rows(path: &Path) -> Rows {
-    let Some(exif) = read_exif(path) else {
-        return Vec::new();
-    };
-    let total = exif.fields().count();
-    let mut rows: Rows = exif
-        .fields()
-        .take(EXIF_ROW_BUDGET)
-        .map(|field| {
-            let ifd = if field.ifd_num == exif::In::THUMBNAIL {
-                "Thumbnail "
-            } else {
-                ""
-            };
-            let value = field.display_value().with_unit(&exif).to_string();
-            let mut short: String = value.chars().take(VALUE_CHARS).collect();
-            if short.len() < value.len() {
-                short.push('…');
-            }
-            (format!("EXIF {ifd}{}", field.tag), short)
-        })
-        .collect();
-    if total > EXIF_ROW_BUDGET {
-        rows.push((
-            "EXIF".into(),
-            format!("… {} more fields not shown", total - EXIF_ROW_BUDGET),
-        ));
-    }
-    rows
 }
 
 /// What [`crate::media_transforms::strip_metadata_image`] would drop from
@@ -198,9 +162,9 @@ mod tests {
     use super::*;
     use crate::media_transforms::strip_metadata_image;
 
-    /// A little-endian TIFF block with Make, `extra` ASCII tags and a GPS IFD.
-    fn exif_block(extra: u16) -> Vec<u8> {
-        let count = 2 + extra;
+    /// A little-endian TIFF block with Make and a GPS IFD.
+    fn exif_block() -> Vec<u8> {
+        let count = 2u16;
         let gps_at = 8 + 2 + u32::from(count) * 12 + 4;
         let mut tiff = b"II*\0\x08\0\0\0".to_vec();
         tiff.extend(count.to_le_bytes());
@@ -211,9 +175,6 @@ mod tests {
             tiff.extend(value);
         };
         entry(&mut tiff, 0x010F, 2, 4, *b"Cam\0");
-        for index in 0..extra {
-            entry(&mut tiff, 0xC000 + index, 2, 2, *b"x\0\0\0");
-        }
         entry(&mut tiff, 0x8825, 4, 1, gps_at.to_le_bytes());
         tiff.extend([0; 4]);
         tiff.extend(1u16.to_le_bytes());
@@ -222,7 +183,7 @@ mod tests {
         tiff
     }
 
-    fn jpeg_with_metadata(path: &Path, extra: u16) {
+    fn jpeg_with_metadata(path: &Path) {
         let mut bytes = Vec::new();
         image::RgbImage::new(4, 4)
             .write_to(
@@ -237,7 +198,7 @@ mod tests {
             out
         };
         let mut exif = b"Exif\0\0".to_vec();
-        exif.extend(exif_block(extra));
+        exif.extend(exif_block());
         let mut with = bytes[..2].to_vec();
         with.extend(segment(0xE1, &exif));
         with.extend(segment(0xE1, b"http://ns.adobe.com/xap/1.0/\0<x/>"));
@@ -250,7 +211,7 @@ mod tests {
     fn strip_rows_name_what_the_transform_removes() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("a.jpg");
-        jpeg_with_metadata(&source, 0);
+        jpeg_with_metadata(&source);
         assert_eq!(
             strippable_rows(&source)[0].1,
             "Comment, EXIF, XMP, GPS location"
@@ -258,7 +219,6 @@ mod tests {
         let clean = dir.path().join("clean.jpg");
         strip_metadata_image(&source, &clean).unwrap();
         assert_eq!(strippable_rows(&clean)[0].1, "No metadata found");
-        assert!(exif_dump_rows(&clean).is_empty());
     }
 
     #[test]
@@ -301,25 +261,5 @@ mod tests {
         let clean = dir.path().join("clean.tiff");
         strip_metadata_image(&tagged, &clean).unwrap();
         assert_eq!(strippable_rows(&clean)[0].1, "No metadata found");
-    }
-
-    #[test]
-    fn dump_lists_gps_and_truncates_with_the_hidden_count() {
-        let dir = tempfile::tempdir().unwrap();
-        let small = dir.path().join("small.jpg");
-        jpeg_with_metadata(&small, 0);
-        let rows = exif_dump_rows(&small);
-        assert!(
-            rows.iter()
-                .any(|(k, v)| k == "EXIF Make" && v.contains("Cam"))
-        );
-        assert!(rows.iter().any(|(k, _)| k == "EXIF GPSLatitudeRef"));
-
-        let big = dir.path().join("big.jpg");
-        jpeg_with_metadata(&big, 50);
-        let rows = exif_dump_rows(&big);
-        assert_eq!(rows.len(), EXIF_ROW_BUDGET + 1);
-        let (_, note) = rows.last().unwrap();
-        assert!(note.contains("more fields not shown"), "{note}");
     }
 }

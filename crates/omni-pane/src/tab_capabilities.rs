@@ -44,6 +44,15 @@ pub(crate) trait TabCapabilities {
         InspectorPreview::from_summary(path, &self.summary(path, cx))
     }
 
+    /// Editable metadata and actions under the Inspector's rows.
+    fn inspector_media(
+        &self,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<crate::media_inspector::InspectorMedia> {
+        None
+    }
+
     /// Refine the summary-derived footer with live state (page, playback
     /// position, selection). A returned error replaces the left side.
     fn footer_detail(

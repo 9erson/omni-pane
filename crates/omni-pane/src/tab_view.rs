@@ -628,6 +628,14 @@ impl TabView {
         self.capabilities().inspector_metadata(cx)
     }
 
+    pub(super) fn inspector_media(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<crate::media_inspector::InspectorMedia> {
+        self.capabilities().inspector_media(window, cx)
+    }
+
     pub(super) fn summary(&self, path: Option<&std::path::Path>, cx: &App) -> TabSummary {
         self.capabilities().summary(path, cx)
     }

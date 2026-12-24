@@ -36,8 +36,11 @@ pub mod html;
 pub mod image_adjust;
 pub mod image_color;
 pub mod image_colorsync;
+mod image_container;
 pub mod image_decoder;
 pub mod image_edit;
+pub mod image_keywords;
+pub mod image_location;
 pub mod image_metadata;
 pub mod image_reps;
 pub mod image_selection;
@@ -47,11 +50,13 @@ pub mod inspector_target;
 pub mod json;
 #[cfg(target_os = "macos")]
 pub mod keychain;
+pub mod keywords;
 pub mod languages;
 mod layout;
 pub mod markdown;
 pub mod marquee;
 pub mod media_transforms;
+pub mod metadata_groups;
 pub mod model3d;
 pub mod nav_gesture;
 pub mod observability;
@@ -62,6 +67,7 @@ pub mod pane_menu;
 pub mod path_bar;
 pub mod pdf_edit;
 pub mod pdf_export;
+pub mod pdf_keywords;
 pub mod pdf_links;
 pub mod pdf_markup;
 pub mod pdf_permissions;
@@ -2751,3 +2757,4 @@ mod editor_view_tests {
         assert_eq!(session.docs()[&scratch].view, None);
     }
 }
+mod xmp;

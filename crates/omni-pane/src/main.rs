@@ -108,6 +108,9 @@ mod json_tree;
 mod large_file;
 mod live_preview;
 mod markdown;
+mod media_inspector;
+#[cfg(test)]
+mod media_inspector_test;
 mod menu_bar;
 #[cfg(test)]
 mod menu_dispatch_test;

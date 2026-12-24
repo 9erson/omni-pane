@@ -1051,6 +1051,7 @@ impl Render for Workspace {
         let mut outline_editor_target: Option<(Id, Id, u64)> = None;
         let mut outline_doc_target: Option<Id> = None;
         let mut folder_stats_card: Option<(crate::files::FolderStats, Option<String>)> = None;
+        let mut media = None;
         let mut folder_stats_loading = false;
         if self.state.inspector() && inspected.is_none() && summary.is_none() {
             if let Some(tab) = self.state.tab(current) {
@@ -1119,6 +1120,7 @@ impl Render for Workspace {
                         .collect();
                     metadata.retain(|(key, _)| !extra.iter().any(|(k, _)| k == key));
                     metadata.extend(extra);
+                    media = view.inspector_media(w, cx);
                     if let Some(preview) = self.previews.get(&current) {
                         metadata.extend(preview.metadata());
                     }
@@ -2066,7 +2068,19 @@ impl Render for Workspace {
                                     // single builder site, so no Inspector
                                     // surface can drift. Heading rows keep
                                     // their pre-#399 stacked style.
-                                    d.children(folder_card).children(metadata.into_iter().enumerate().map(
+                                    let workspace = cx.weak_entity();
+                                    let media = media.map(|media| {
+                                        crate::media_inspector::render(
+                                            media,
+                                            move |command, window, cx| {
+                                                let _ = workspace.update(cx, |this, cx| {
+                                                    this.run(command, window, cx)
+                                                });
+                                            },
+                                            cx,
+                                        )
+                                    });
+                                    d.children(folder_card).children(media).children(metadata.into_iter().enumerate().map(
                                         |(i, (label, value))| {
                                             let style = crate::inspector::metadata_row_style(
                                                 &label, &value,

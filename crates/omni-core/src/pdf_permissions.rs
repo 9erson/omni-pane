@@ -126,6 +126,69 @@ impl PermissionPlan {
     }
 }
 
+/// The Inspector's encryption and permission rows. The security dictionary
+/// is stored in the clear, so a locked document reports too.
+pub fn security_rows(input: &[u8]) -> Vec<(String, String)> {
+    let unknown = || vec![("Encryption".into(), "Unknown".into())];
+    let Ok(doc) = Document::load_mem(input) else {
+        return unknown();
+    };
+    let dictionary = match doc.encryption_state.as_ref() {
+        // lopdf opened an empty-user-password document and dropped /Encrypt.
+        Some(state) => state.encode().ok(),
+        None => doc
+            .trailer
+            .get(b"Encrypt")
+            .ok()
+            .and_then(|entry| doc.dereference(entry).ok())
+            .and_then(|(_, object)| object.as_dict().ok().cloned()),
+    };
+    match dictionary {
+        Some(dictionary) => restriction_rows(&dictionary),
+        None if doc.is_encrypted() || doc.was_encrypted() => unknown(),
+        None => permission_rows("None".into(), None),
+    }
+}
+
+fn restriction_rows(dictionary: &lopdf::Dictionary) -> Vec<(String, String)> {
+    let number = |key: &[u8]| dictionary.get(key).and_then(Object::as_i64).ok();
+    let version = number(b"V").unwrap_or(0);
+    let bits = number(b"Length").unwrap_or(40);
+    let method = dictionary
+        .get(b"CF")
+        .and_then(Object::as_dict)
+        .and_then(|filters| filters.get(b"StdCF"))
+        .and_then(Object::as_dict)
+        .and_then(|filter| filter.get(b"CFM"))
+        .and_then(Object::as_name)
+        .ok();
+    let level = match (version, method) {
+        (5, _) => "AES 256-bit".to_owned(),
+        (4, Some(b"AESV2")) => "AES 128-bit".to_owned(),
+        (4, _) => "RC4 128-bit".to_owned(),
+        (1, _) => "RC4 40-bit".to_owned(),
+        (2 | 3, _) => format!("RC4 {bits}-bit"),
+        _ => "Unrecognized".to_owned(),
+    };
+    permission_rows(level, number(b"P").map(|p| p as u32))
+}
+
+/// `flags` is the security dictionary's `/P`; `None` allows everything.
+fn permission_rows(level: String, flags: Option<u32>) -> Vec<(String, String)> {
+    let allowed = |bit: u32| flags.is_none_or(|p| p & (1 << (bit - 1)) != 0);
+    let state = |on: bool| if on { "Allowed" } else { "Locked" }.to_owned();
+    vec![
+        ("Encryption".into(), level),
+        ("Printing".into(), state(allowed(3))),
+        ("Copying".into(), state(allowed(5))),
+        ("Changing".into(), state(allowed(4))),
+        ("Annotating".into(), state(allowed(6))),
+        // Annotation rights include form filling.
+        ("Form filling".into(), state(allowed(9) || allowed(6))),
+        ("Assembly".into(), state(allowed(11) || allowed(4))),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

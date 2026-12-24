@@ -1,6 +1,7 @@
 mod crop;
 mod draw;
 mod export;
+mod inspect;
 mod markup;
 mod ocr;
 mod permissions;
@@ -1945,6 +1946,8 @@ pub struct PdfView {
     info: DocumentInfo,
     page_info: PageBitmapLru<PageInfo>,
     permission_dialog: Option<permissions::PermissionDialog>,
+    /// Security rows and the Keywords draft (#463).
+    inspect: inspect::Inspect,
     password_input: Entity<InputState>,
     range_input: Entity<InputState>,
     export_format: Option<Format>,
@@ -2213,6 +2216,7 @@ impl PdfView {
             info: DocumentInfo::default(),
             page_info: PageBitmapLru::new(4 * 1024 * 1024),
             permission_dialog: None,
+            inspect: Default::default(),
             password_input,
             range_input,
             export_format: None,
@@ -2333,7 +2337,7 @@ impl PdfView {
                 // spreadsheet viewer — unsaved edits are never silently
                 // discarded. Saving is refused too (the disk stamp moved),
                 // so Revert to Saved is the way back to the external copy.
-                if this.session.is_dirty()
+                if this.is_dirty()
                     || this.page_mutation
                     || this.saving_pdf
                     || this.permission_dialog.is_some()
@@ -2520,6 +2524,8 @@ impl PdfView {
             ));
         }
         rows.push(("Zoom".into(), self.zoom_label()));
+        // Outside the readable-document branch: a locked PDF reports too.
+        rows.extend(self.security_rows());
         rows
     }
 
@@ -2861,7 +2867,7 @@ impl PdfView {
     /// The unsaved-edit flag the tab strip, the close prompts and the
     /// window-close sweep all read through [`TabView::is_dirty`].
     pub fn is_dirty(&self) -> bool {
-        self.session.is_dirty()
+        self.session.is_dirty() || self.keywords_dirty()
     }
 
     /// Whether page history exists to undo (the global ⌘Z mapping gates on
@@ -3294,6 +3300,13 @@ impl PdfView {
     /// nothing is destroyed silently — and the panel's buttons drive the
     /// redacted save paths.
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        if self.keywords_dirty() {
+            return self.save_with_keywords(cx);
+        }
+        self.save_page_edits(cx)
+    }
+
+    fn save_page_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
         if self.session.is_dirty() && !self.pending_redactions().is_empty() {
             self.begin_redaction_confirmation(cx);
             // Not saved yet: a close that asked to save must keep the tab.
@@ -3400,7 +3413,7 @@ impl PdfView {
     /// document from disk. Confirmed with a prompt — a dirty session means
     /// real content is about to be thrown away.
     fn revert_to_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.session.is_dirty() || self.page_mutation {
+        if !self.is_dirty() || self.page_mutation {
             return;
         }
         let response = window.prompt(
@@ -3415,6 +3428,7 @@ impl PdfView {
             if let Ok(0) = response.await {
                 let _ = weak.update_in(cx, |this, w, cx| {
                     if this.shell.watch.fresh(generation) {
+                        this.inspect.keywords.draft.revert();
                         this.reload(w, cx);
                     }
                 });
@@ -4168,10 +4182,10 @@ impl PdfView {
                     cx.notify();
                 }
             }
-            PdfCommand::SaveDocument => {
-                let _ = self.save_edits(cx);
-            }
+            // Detached: a dropped task would cancel the save.
+            PdfCommand::SaveDocument => self.save_edits(cx).detach(),
             PdfCommand::RevertToSaved => self.revert_to_saved(window, cx),
+            PdfCommand::SaveCopy if self.keywords_dirty() => self.save_keywords_copy(cx),
             PdfCommand::SaveCopy => self.save_copy(window, cx),
             PdfCommand::OpenInPreview => {
                 if self.probed && self.error.is_none() {
@@ -4839,6 +4853,7 @@ impl PdfView {
                 this.shell.watch.observe(observed);
                 this.file_size = outcome.file_size;
                 this.probed = true;
+                this.load_inspector_metadata(cx);
                 match outcome.result {
                     Ok(opened) => {
                         if let Some((worker, doc)) = handles {
@@ -7058,7 +7073,18 @@ impl TabCapabilities for gpui::Entity<PdfView> {
             // when the document defines /PageLabels.
             info.left = format!("Page {page}/{total} · {zoom_label}");
         }
+        if let Some(selection) = pdf.selection_readout() {
+            info.prepend(&selection);
+        }
         pdf.footer_error().map(str::to_owned)
+    }
+
+    fn inspector_media(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> Option<crate::media_inspector::InspectorMedia> {
+        inspect::inspector_media(self, window, cx)
     }
 
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {

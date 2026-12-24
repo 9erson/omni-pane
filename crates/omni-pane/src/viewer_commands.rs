@@ -188,6 +188,10 @@ pub(crate) enum ImageViewCommand {
     SaveCopy,
     /// Discard every unsaved image edit (confirmed) and reload from disk.
     RevertToSaved,
+    /// Open Maps at the photo's GPS position (#463); explicit only.
+    ShowLocationInMaps,
+    /// Remove GPS and place names, to a copy or (confirmed) the original.
+    RemoveLocationInfo,
     /// Switch the image tab to the embedded representation at this position
     /// in the viewer's representation list (#434): an ICNS/ICO pixel size or
     /// a HEIC/AVIF auxiliary member (depth, mattes, gain maps). Out-of-range
@@ -348,6 +352,8 @@ impl ImageViewCommand {
             | Self::SaveEdits
             | Self::SaveCopy
             | Self::RevertToSaved
+            | Self::ShowLocationInMaps
+            | Self::RemoveLocationInfo
             | Self::SelectRepresentation(_) => None,
         }
     }

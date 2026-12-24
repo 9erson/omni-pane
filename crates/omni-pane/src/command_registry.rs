@@ -733,6 +733,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Show Location in Maps",
+        img(ImageViewCommand::ShowLocationInMaps),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Remove Location Info…",
+        img(ImageViewCommand::RemoveLocationInfo),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Save Image Copy",
         img(ImageViewCommand::SaveCopy),
         CommandScope::Viewer(ViewerKind::Image),

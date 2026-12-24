@@ -58,6 +58,7 @@ use std::{
 
 pub(crate) mod adjust;
 mod crop;
+mod metadata;
 mod orientation;
 pub(crate) mod profile;
 mod rail;
@@ -230,8 +231,10 @@ impl ImageCacheProvider for TabImageCacheProvider {
 struct ExifMetadata {
     orientation: u8,
     rows: Vec<(String, String)>,
-    /// The full EXIF dump and the strippable-metadata readout.
+    /// The strippable-metadata readout.
     report: Vec<(String, String)>,
+    /// Structured groups, coordinates and keywords (#463).
+    insight: omni_core::metadata_groups::ImageInsight,
 }
 
 struct ProbeOutcome {
@@ -499,6 +502,7 @@ fn read_exif(path: &Path) -> ExifMetadata {
             orientation: 1,
             rows: Vec::new(),
             report: Vec::new(),
+            insight: Default::default(),
         };
     };
     let mut reader = BufReader::new(file);
@@ -507,6 +511,7 @@ fn read_exif(path: &Path) -> ExifMetadata {
             orientation: 1,
             rows: Vec::new(),
             report: Vec::new(),
+            insight: Default::default(),
         };
     };
     let orientation = exif
@@ -569,6 +574,7 @@ fn read_exif(path: &Path) -> ExifMetadata {
         orientation,
         rows,
         report: Vec::new(),
+        insight: Default::default(),
     }
 }
 
@@ -745,6 +751,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
                     orientation: 1,
                     rows: Vec::new(),
                     report: Vec::new(),
+                    insight: Default::default(),
                 },
                 Err(crate::file_watch::short_error(
                     &err.to_string(),
@@ -762,6 +769,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
                 orientation: 1,
                 rows: Vec::new(),
                 report: Vec::new(),
+                insight: Default::default(),
             },
             Err("Not a regular file".into()),
         );
@@ -777,6 +785,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
                 orientation: 1,
                 rows: Vec::new(),
                 report: Vec::new(),
+                insight: Default::default(),
             },
             Err("File is empty".into()),
         );
@@ -792,12 +801,13 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
         // page zero's orientation for the whole document. Use page tags instead.
         ExifMetadata {
             orientation: 1,
+            insight: omni_core::metadata_groups::inspect_file(path),
             ..Default::default()
         }
     } else {
         let mut exif = read_exif(path);
-        exif.report = image_metadata::exif_dump_rows(path);
-        exif.report.extend(image_metadata::strippable_rows(path));
+        exif.report = image_metadata::strippable_rows(path);
+        exif.insight = omni_core::metadata_groups::inspect_file(path);
         exif
     };
     if format == "SVG" {
@@ -1211,6 +1221,7 @@ pub struct ImageView {
     /// The pixels the last Copy/Cut Selection extracted (#449), held in
     /// session memory only — never written to any file.
     selection_clipboard: Option<RgbaImage>,
+    keywords: crate::media_inspector::KeywordState,
     slideshow: slideshow::Slideshow,
     /// The Live Text overlay (#452), valid only for the pixels it was read
     /// from.
@@ -1284,6 +1295,7 @@ impl ImageView {
                 orientation: 1,
                 rows: Vec::new(),
                 report: Vec::new(),
+                insight: Default::default(),
             },
             animation: None,
             transport: Transport::default(),
@@ -1300,6 +1312,7 @@ impl ImageView {
             crop: None,
             selection: selection::SelectionSession::default(),
             selection_clipboard: None,
+            keywords: Default::default(),
             slideshow: Default::default(),
             live_text: None,
             vision_busy: false,
@@ -1434,7 +1447,9 @@ impl ImageView {
             ImageViewCommand::Undo => self.edits.can_undo(),
             ImageViewCommand::Redo => self.edits.can_redo(),
             ImageViewCommand::CycleImageBackground => self.shows_checkerboard(),
-            ImageViewCommand::SaveEdits => self.edits.is_dirty() && self.error.is_none(),
+            ImageViewCommand::SaveEdits => self.is_dirty() && self.error.is_none(),
+            ImageViewCommand::ShowLocationInMaps => self.exif.insight.position.is_some(),
+            ImageViewCommand::RemoveLocationInfo => self.exif.insight.has_location,
             ImageViewCommand::SaveCopy => {
                 self.probed
                     && self.error.is_none()
@@ -1444,7 +1459,7 @@ impl ImageView {
                         SavePlan::InPlace
                     )
             }
-            ImageViewCommand::RevertToSaved => self.edits.is_dirty(),
+            ImageViewCommand::RevertToSaved => self.is_dirty(),
             _ => true,
         }
     }
@@ -1686,6 +1701,9 @@ impl ImageView {
         };
         if self.has_unsaved_svg_draft(cx) {
             return Err("Unsaved SVG source edits: Save Copy or Reset first");
+        }
+        if self.keywords.draft.is_dirty() {
+            return Err("Unsaved keywords: Save or revert them first");
         }
         if self.svg_split {
             self.svg_split = false;
@@ -1931,6 +1949,11 @@ impl ImageView {
         }
         rows.extend(self.exif.rows.iter().cloned());
         rows.extend(self.exif.report.iter().cloned());
+        rows.extend(self.exif.insight.rows.iter().cloned());
+        rows.extend(self.read_only_keywords());
+        if let Some(selection) = self.selection_readout() {
+            rows.push(("Selection".into(), selection));
+        }
         rows
     }
 
@@ -2062,6 +2085,14 @@ impl ImageView {
                 }
             }
             ImageViewCommand::CycleImageBackground => self.backdrop = self.backdrop.cycle(),
+            ImageViewCommand::ShowLocationInMaps => {
+                self.show_location(cx);
+                return;
+            }
+            ImageViewCommand::RemoveLocationInfo => {
+                self.remove_location_info(window, cx);
+                return;
+            }
             ImageViewCommand::SaveCopy => {
                 self.save_copy(cx).detach();
                 return;
@@ -2259,7 +2290,7 @@ impl ImageView {
     /// Whether unsaved image edits exist; drives the tab-strip dot, close
     /// prompts and preview replacement through [`TabEdits`].
     pub fn is_dirty(&self) -> bool {
-        self.edits.is_dirty()
+        self.edits.is_dirty() || self.keywords.draft.is_dirty()
     }
 
     /// The last session notice, for tests and the footer.
@@ -2425,7 +2456,11 @@ impl ImageView {
     /// session starts over clean.
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         if !self.edits.is_dirty() {
-            return Task::ready(Ok(()));
+            return if self.keywords.draft.is_dirty() {
+                self.save_keywords(cx)
+            } else {
+                Task::ready(Ok(()))
+            };
         }
         if let Some(reason) = self.save_blocker() {
             self.edit_notice = Some(reason.clone());
@@ -2437,6 +2472,8 @@ impl ImageView {
         let edits = self.edits.clone();
         let format = self.format.clone();
         let embedded = self.embedded_profile.clone();
+        let words = self.keywords.draft.list().to_vec();
+        let words_changed = self.keywords.draft.is_dirty();
         let plan = crate::save_flow::SavePlan::new(
             "Saving image…".into(),
             "The image tab moved while saving".into(),
@@ -2462,12 +2499,8 @@ impl ImageView {
                     }
                     _ => bytes,
                 };
-                Ok(inject_color_profile(
-                    bytes,
-                    &format,
-                    &edits,
-                    embedded.as_ref(),
-                ))
+                let bytes = inject_color_profile(bytes, &format, &edits, embedded.as_ref());
+                metadata::with_keywords(bytes, &words, words_changed)
             },
             |this, cx, result| match result {
                 Ok(outcome) => {
@@ -2506,6 +2539,7 @@ impl ImageView {
             }
         }
         self.edits.mark_saved();
+        self.adopt_saved_metadata(&outcome.bytes);
         self.crop = None;
         if let Some(saved) = saved {
             self.dimensions = Some(saved);
@@ -2526,6 +2560,11 @@ impl ImageView {
     /// `-edited` sibling in the source's own format. The original file and
     /// the session's dirty state stay untouched.
     pub fn save_copy(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        if !self.edits.is_dirty() && self.keywords.draft.is_dirty() {
+            return self.save_keywords_copy(cx);
+        }
+        let words = self.keywords.draft.list().to_vec();
+        let words_changed = self.keywords.draft.is_dirty();
         let animated = self.animated_source();
         let result = || -> Result<PathBuf, String> {
             match save_plan(&self.format, animated) {
@@ -2557,6 +2596,14 @@ impl ImageView {
             let source = omni_core::media_transforms::decode_upright(&path)?;
             let edited = edits.apply_to_pixels(source, 1.0);
             omni_core::media_transforms::export_rgba(edited, &destination)?;
+            if !words.is_empty() {
+                // The copy was just created by this job; rewriting it in
+                // place can't clobber anything else.
+                let bytes = fs::read(&destination).map_err(|e| e.to_string())?;
+                let bytes = metadata::with_keywords(bytes, &words, words_changed)
+                    .map_err(|failure| failure.message())?;
+                fs::write(&destination, bytes).map_err(|e| e.to_string())?;
+            }
             Ok(destination)
         });
         cx.spawn(async move |weak, cx| {
@@ -2577,7 +2624,7 @@ impl ImageView {
     /// unsaved edits are discarded and the tab re-decodes the file from
     /// disk — the file itself never changed during the session.
     fn revert_to_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.edits.is_dirty() {
+        if !self.is_dirty() {
             return;
         }
         let response = window.prompt(
@@ -2593,6 +2640,7 @@ impl ImageView {
                 let _ = weak.update_in(cx, |this, w, cx| {
                     if this.shell.watch.fresh(generation) {
                         this.edits.revert();
+                        this.keywords.draft.revert();
                         this.after_history_change();
                         this.edit_notice = None;
                         this.reload(w, cx);
@@ -3126,6 +3174,7 @@ impl ImageView {
                 this.format = outcome.format;
                 let orientation = outcome.exif.orientation;
                 this.exif = outcome.exif;
+                this.keywords.draft.load(this.exif.insight.keywords.clone());
                 this.animation = outcome.animation;
                 this.native_info = outcome.native_info;
                 this.raster_alpha = outcome.raster_alpha;
@@ -3620,6 +3669,14 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         self.read(cx).inspector_preview(path)
     }
 
+    fn inspector_media(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> Option<crate::media_inspector::InspectorMedia> {
+        metadata::inspector_media(self, window, cx)
+    }
+
     fn footer_detail(
         &self,
         _: &TabSummary,
@@ -3645,6 +3702,9 @@ impl TabCapabilities for gpui::Entity<ImageView> {
                 image.transport.frame + 1,
                 frames.frame_count()
             ));
+        }
+        if let Some(selection) = image.selection_readout() {
+            info.prepend(&selection);
         }
         image.footer_error().map(str::to_owned)
     }
