@@ -322,7 +322,7 @@ struct OpenOutcome {
     result: Result<OpenedPdf, String>,
 }
 
-struct RasterBitmap {
+pub(crate) struct RasterBitmap {
     width: u32,
     height: u32,
     bgra: Vec<u8>,
@@ -2057,6 +2057,50 @@ impl PdfView {
             file_size: self.file_size,
             has_size: self.file_size > 0 || self.error.is_none(),
         }
+    }
+
+    /// #523: Request a first-page thumbnail bitmap for the Inspector Preview
+    /// card through the pdfium worker's existing `WorkerReq::Raster` seam at
+    /// thumbnail scale, without touching this tab's `page_cache` or
+    /// `thumbnails` LRU. Returns `None` if the document is not loaded yet.
+    pub(crate) fn spawn_inspector_thumbnail(
+        &self,
+    ) -> Option<(oneshot::Receiver<Result<RasterBitmap, String>>, String)> {
+        let doc = self.doc.as_ref()?;
+        let worker = self.worker.as_ref()?;
+        let &(w, h) = self.page_sizes.first()?;
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let max_w = 280.0_f64;
+        let max_h = 240.0_f64;
+        let scale = (max_w / w).min(max_h / h).max(0.05);
+        let pixel_w = (w * scale).round().clamp(16.0, max_w) as u32;
+        let pixel_h = (h * scale).round().clamp(16.0, max_h) as u32;
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Raster {
+                doc_id: doc.id,
+                page_index: 0,
+                pixel_w,
+                pixel_h,
+                expected_gen: 0,
+                active_gen: Arc::new(AtomicU64::new(0)),
+                reply: tx,
+            })
+            .ok()?;
+        let subtitle = format!(
+            "{} page{}",
+            self.page_sizes.len(),
+            if self.page_sizes.len() == 1 { "" } else { "s" }
+        );
+        Some((rx, subtitle))
+    }
+
+    pub(crate) fn bitmap_to_render_image(bitmap: RasterBitmap) -> Option<Arc<RenderImage>> {
+        let buf = RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra)?;
+        Some(Arc::new(RenderImage::new([Frame::new(buf)])))
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {

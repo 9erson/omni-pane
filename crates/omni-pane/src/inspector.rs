@@ -16,15 +16,17 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InspectorSection {
     Preview,
+    Outline,
     Transforms,
     Metadata,
 }
 
-/// Per-window collapse state for the Inspector's three sections. Defaults
+/// Per-window collapse state for the Inspector's four sections. Defaults
 /// fully expanded; runtime-only — never persisted to the session store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InspectorSections {
     pub(crate) preview: bool,
+    pub(crate) outline: bool,
     pub(crate) transforms: bool,
     pub(crate) metadata: bool,
 }
@@ -33,6 +35,7 @@ impl Default for InspectorSections {
     fn default() -> Self {
         Self {
             preview: true,
+            outline: true,
             transforms: true,
             metadata: true,
         }
@@ -45,6 +48,7 @@ impl InspectorSections {
     pub(crate) fn toggle(&mut self, section: InspectorSection) -> bool {
         let slot = match section {
             InspectorSection::Preview => &mut self.preview,
+            InspectorSection::Outline => &mut self.outline,
             InspectorSection::Transforms => &mut self.transforms,
             InspectorSection::Metadata => &mut self.metadata,
         };
@@ -62,6 +66,31 @@ pub(crate) fn inspector_target<'a>(
     active_tab_path: Option<&'a Path>,
 ) -> Option<&'a Path> {
     inspected_override.or(active_tab_path)
+}
+
+/// #513: GPUI-free descriptor for the Inspector quick-actions row
+/// (Show in Finder, Quick Look, Trash). Hidden for pathless scratchpads and
+/// while a multi-selection summary replaces single-target content; disabled
+/// when the resolved target no longer exists on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuickActionsState {
+    pub(crate) target: std::path::PathBuf,
+    pub(crate) enabled: bool,
+}
+
+pub(crate) fn quick_actions_state(
+    inspected_override: Option<&Path>,
+    active_tab_path: Option<&Path>,
+    summary_active: bool,
+) -> Option<QuickActionsState> {
+    if summary_active {
+        return None;
+    }
+    let target = inspected_override.or(active_tab_path)?;
+    Some(QuickActionsState {
+        target: target.to_path_buf(),
+        enabled: fs::symlink_metadata(target).is_ok(),
+    })
 }
 
 /// #331: one inspected item feeding the multi-selection summary card.
@@ -246,6 +275,43 @@ pub(crate) struct DetectedKind {
     stamp: Option<(std::path::PathBuf, std::time::SystemTime, u64)>,
     rows: Vec<(String, String)>,
 }
+
+/// #517: Window-runtime cache for the Inspector's Folder Statistics card,
+/// keyed on `(path, stamp, show_hidden_files)`. Never persisted.
+#[derive(Default)]
+pub(crate) struct InspectorFolderStatsCache {
+    pub(crate) cached: Option<(
+        (std::path::PathBuf, crate::file_watch::Stamp, bool),
+        crate::files::FolderStats,
+        Option<String>,
+    )>,
+    pub(crate) in_flight: Option<(std::path::PathBuf, crate::file_watch::Stamp, bool)>,
+}
+
+/// #518: Window-runtime cache for the Inspector's Git status rows (branch +
+/// per-file state), keyed on `(path, stamp)`. `None` result is cached too so
+/// paths outside any repository never re-run git on repaints. Never persisted.
+#[derive(Default)]
+pub(crate) struct InspectorGitCache {
+    pub(crate) cached: Option<(
+        (std::path::PathBuf, crate::file_watch::Stamp),
+        Option<crate::files::InspectorGitInfo>,
+    )>,
+    pub(crate) in_flight: Option<(std::path::PathBuf, crate::file_watch::Stamp)>,
+}
+
+/// #523: Window-runtime cache for the Inspector's PDF first-page thumbnail,
+/// keyed on `(path, stamp)` so external file changes refresh it while the
+/// PDF tab's own page cache remains untouched. Never persisted.
+#[derive(Default)]
+pub(crate) struct InspectorPdfThumbCache {
+    pub(crate) cached: Option<(
+        (std::path::PathBuf, crate::file_watch::Stamp),
+        std::sync::Arc<gpui::RenderImage>,
+        String,
+    )>,
+    pub(crate) in_flight: Option<(std::path::PathBuf, crate::file_watch::Stamp)>,
+}
 impl DetectedKind {
     pub(crate) fn detect(&mut self, path: &Path) -> Vec<(String, String)> {
         let Ok(meta) = fs::metadata(path) else {
@@ -406,8 +472,16 @@ pub(crate) struct MetadataRowStyle {
     pub(crate) label_truncates: bool,
     /// The value ellipsizes on one line within the remaining width.
     pub(crate) value_truncates: bool,
+    /// #514: standard metadata values copy on click; headings and failure
+    /// notices stay non-copyable so every Inspector surface agrees.
+    pub(crate) copyable: bool,
     /// The full untruncated value text when a hover tooltip is warranted.
     pub(crate) tooltip_text: Option<String>,
+}
+
+/// #514: toast wording when clicking a copyable Inspector metadata value.
+pub(crate) fn metadata_copy_toast(label: &str) -> String {
+    format!("{label} copied")
 }
 
 /// Bounded width of the label column, in px. Fixed-capped so values keep
@@ -462,6 +536,7 @@ pub(crate) fn metadata_row_style(label: &str, value: &str) -> MetadataRowStyle {
         value_class: MetadataTextClass::StrongStandard,
         label_truncates: role == MetadataRowRole::Standard,
         value_truncates,
+        copyable: role == MetadataRowRole::Standard,
         tooltip_text: value_truncates.then(|| value.to_string()),
     }
 }
@@ -496,6 +571,16 @@ pub(crate) fn inspector_file_metadata(path: &Path) -> Vec<(String, String)> {
             if let Some(value) = date.ok().and_then(local_time) {
                 rows.push((key.into(), value));
             }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            rows.push((
+                "Permissions".into(),
+                omni_core::finder_metadata::format_unix_mode(meta.mode()),
+            ));
+            rows.push(("Owner".into(), unix_owner_name(meta.uid())));
+            rows.push(("Group".into(), unix_group_name(meta.gid())));
         }
         #[cfg(unix)]
         if let Ok(name) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
@@ -549,7 +634,44 @@ pub(crate) fn inspector_file_metadata(path: &Path) -> Vec<(String, String)> {
     if let Ok(target) = fs::read_link(path) {
         rows.push(("Link destination".into(), target.display().to_string()));
     }
+    let (tags, comment) = omni_core::finder_metadata::read_finder_xattrs(path);
+    if !tags.is_empty() {
+        rows.push(("Finder tags".into(), tags.join(", ")));
+    }
+    if let Some(comment) = comment {
+        rows.push(("Finder comment".into(), comment));
+    }
     rows
+}
+
+#[cfg(unix)]
+fn unix_owner_name(uid: u32) -> String {
+    // SAFETY: `getpwuid` returns a pointer to static libc storage or null;
+    // we copy `pw_name` immediately before returning.
+    unsafe {
+        let pw = libc::getpwuid(uid);
+        if !pw.is_null() && !(*pw).pw_name.is_null() {
+            return std::ffi::CStr::from_ptr((*pw).pw_name)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    uid.to_string()
+}
+
+#[cfg(unix)]
+fn unix_group_name(gid: u32) -> String {
+    // SAFETY: `getgrgid` returns a pointer to static libc storage or null;
+    // we copy `gr_name` immediately before returning.
+    unsafe {
+        let gr = libc::getgrgid(gid);
+        if !gr.is_null() && !(*gr).gr_name.is_null() {
+            return std::ffi::CStr::from_ptr((*gr).gr_name)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    gid.to_string()
 }
 
 fn local_time(time: std::time::SystemTime) -> Option<String> {
@@ -577,10 +699,18 @@ mod sections_tests {
     #[test]
     fn sections_default_fully_expanded_and_toggle_independently() {
         let mut s = InspectorSections::default();
+        assert!(s.preview && s.outline && s.transforms && s.metadata);
+        assert!(!s.toggle(InspectorSection::Outline));
+        assert!(!s.outline);
         assert!(s.preview && s.transforms && s.metadata);
+        assert!(s.toggle(InspectorSection::Outline));
+        assert!(s.outline);
         assert!(!s.toggle(InspectorSection::Transforms));
         assert!(!s.transforms);
-        assert!(s.preview && s.metadata, "other sections untouched");
+        assert!(
+            s.preview && s.outline && s.metadata,
+            "other sections untouched"
+        );
         assert!(s.toggle(InspectorSection::Transforms));
         assert!(s.transforms);
     }
@@ -1250,6 +1380,7 @@ mod tests {
         assert_eq!(style.label_class, MetadataTextClass::StrongStandard);
         assert!(!style.label_truncates);
         assert!(!style.value_truncates);
+        assert!(!style.copyable);
         assert_eq!(style.tooltip_text, None);
     }
 
@@ -1262,7 +1393,35 @@ mod tests {
         // tooltip, so the count is always fully readable.
         assert_eq!(style.value_class, MetadataTextClass::StrongStandard);
         assert!(!style.value_truncates);
+        assert!(!style.copyable);
         assert_eq!(style.tooltip_text, None);
+    }
+
+    #[test]
+    fn copyability_verdict_lives_in_row_style_descriptor() {
+        assert!(metadata_row_style("Path", "/tmp/a.txt").copyable);
+        assert!(metadata_row_style("SHA-256", "deadbeef").copyable);
+        assert!(!metadata_row_style("3 items selected", "").copyable);
+        assert!(!metadata_row_style(UNREADABLE_METADATA_LABEL, "2").copyable);
+        assert_eq!(metadata_copy_toast("Path"), "Path copied");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_metadata_includes_rwx_permissions_owner_and_group() {
+        let dir = std::env::temp_dir().join(format!("omni-inspector-perm-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        fs::write(&file, b"hello").unwrap();
+        let rows = inspector_file_metadata(&file);
+        assert!(
+            rows.iter()
+                .any(|(k, v)| k == "Permissions" && v.contains('(') && v.len() >= 15),
+            "expected rwx permissions row: {rows:?}"
+        );
+        assert!(rows.iter().any(|(k, v)| k == "Owner" && !v.is_empty()));
+        assert!(rows.iter().any(|(k, v)| k == "Group" && !v.is_empty()));
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1278,6 +1437,40 @@ mod tests {
             rows.iter()
                 .any(|(k, v)| k == "Container" && v.contains("MP4"))
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quick_actions_hide_for_scratchpads_and_disable_for_vanished_targets() {
+        assert_eq!(quick_actions_state(None, None, false), None);
+        let dir = std::env::temp_dir().join(format!("omni-inspector-qa-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let active = dir.join("active.txt");
+        let override_path = dir.join("override.txt");
+        fs::write(&active, b"a").unwrap();
+        fs::write(&override_path, b"b").unwrap();
+
+        // Active tab target resolves enabled.
+        let state = quick_actions_state(None, Some(&active), false).unwrap();
+        assert_eq!(state.target, active);
+        assert!(state.enabled);
+
+        // Inspected override wins over active tab.
+        let state = quick_actions_state(Some(&override_path), Some(&active), false).unwrap();
+        assert_eq!(state.target, override_path);
+        assert!(state.enabled);
+
+        // Multi-selection summary hides single-target quick actions.
+        assert_eq!(
+            quick_actions_state(Some(&override_path), Some(&active), true),
+            None
+        );
+
+        // Vanished target stays resolved but disables buttons.
+        fs::remove_file(&override_path).unwrap();
+        let state = quick_actions_state(Some(&override_path), Some(&active), false).unwrap();
+        assert_eq!(state.target, override_path);
+        assert!(!state.enabled);
         fs::remove_dir_all(&dir).ok();
     }
 }

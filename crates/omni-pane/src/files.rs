@@ -1,4 +1,20 @@
+pub(crate) use folder_sizes::FolderStats;
+pub(crate) use git_status::{InspectorGitInfo, inspector_git_status};
 pub(crate) use operations::delete_confirmation;
+
+/// #517: compute folder statistics (total size + top 5 largest direct children)
+/// and direct item count using the existing bounded FolderSizes and FolderCounts
+/// engines (no new walk budgets).
+pub(crate) fn compute_folder_stats(dir: &Path, hidden: bool) -> (FolderStats, Option<String>) {
+    use folder_counts::CountSource as _;
+    let stats = folder_sizes::walk_folder_stats(dir, &FsSizeSource, folder_sizes::ENTRY_BUDGET, 5);
+    let count = FsCountSource
+        .count_visible(dir, hidden)
+        .ok()
+        .flatten()
+        .map(|c| c.label());
+    (stats, count)
+}
 #[cfg(test)]
 mod batch_open_test;
 mod folder_counts;
@@ -21,6 +37,7 @@ use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 #[cfg(test)]
 pub(crate) use view::QUICK_LOOKED;
+pub(crate) use view::quick_look_path;
 
 /// #355: the path-bar dotfiles eye's tooltip — the next action's label plus
 /// the shortcut resolved live from the window keymap (Settings overrides
@@ -1005,9 +1022,6 @@ impl Files {
             counts.clear();
         }
         self.refresh(cx)
-    }
-    pub(crate) fn git_label(&self, path: &Path) -> Option<String> {
-        self.git_badges.get(path).map(|badge| format!("{badge:?}"))
     }
 
     pub(crate) fn visible_kinds(&self) -> String {

@@ -10,7 +10,7 @@ pub(super) const MAX_ENTRIES: usize = 256;
 pub(super) const ENTRY_BUDGET: usize = 100_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum FolderSize {
+pub(crate) enum FolderSize {
     Bytes(u64),
     OverBudget,
 }
@@ -18,11 +18,102 @@ pub(super) enum FolderSize {
 impl FolderSize {
     /// Format via the centralized `omni_core::tab_footer::format_bytes`;
     /// over-budget folders display an em dash.
-    pub(super) fn format(self) -> String {
+    pub(crate) fn format(self) -> String {
         match self {
             Self::Bytes(bytes) => omni_core::tab_footer::format_bytes(bytes),
             Self::OverBudget => "—".to_owned(),
         }
+    }
+}
+
+/// #517: Folder statistics snapshot computed within the shared `ENTRY_BUDGET`
+/// and symlink-cycle protection: total size plus the largest direct children.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FolderStats {
+    pub(crate) total: FolderSize,
+    pub(crate) largest_children: Vec<(String, FolderSize)>,
+}
+
+/// Walk `root` recursively within `budget` total entries, returning both the
+/// folder's total size and its top `top_n` largest direct children. Uses the
+/// exact same entry budget and visited-set symlink-cycle protection as
+/// [`walk_folder_size`].
+pub(crate) fn walk_folder_stats(
+    root: &Path,
+    source: &dyn SizeSource,
+    budget: usize,
+    top_n: usize,
+) -> FolderStats {
+    let mut visited = HashSet::new();
+    visited.insert(root.to_owned());
+    let Ok(direct) = source.read_entries(root) else {
+        return FolderStats {
+            total: FolderSize::Bytes(0),
+            largest_children: Vec::new(),
+        };
+    };
+
+    let mut seen_entries: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut children: Vec<(String, u64)> = Vec::new();
+
+    for entry in direct {
+        seen_entries += 1;
+        if seen_entries > budget {
+            return FolderStats {
+                total: FolderSize::OverBudget,
+                largest_children: Vec::new(),
+            };
+        }
+        let child_name = entry
+            .path
+            .file_name()
+            .unwrap_or(entry.path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let child_bytes = if entry.is_dir {
+            let mut sub_bytes: u64 = 0;
+            let mut stack = vec![entry.path];
+            while let Some(dir) = stack.pop() {
+                if !visited.insert(dir.clone()) {
+                    continue;
+                }
+                let Ok(sub_entries) = source.read_entries(&dir) else {
+                    continue;
+                };
+                for sub in sub_entries {
+                    seen_entries += 1;
+                    if seen_entries > budget {
+                        return FolderStats {
+                            total: FolderSize::OverBudget,
+                            largest_children: Vec::new(),
+                        };
+                    }
+                    if sub.is_dir {
+                        if !visited.contains(&sub.path) {
+                            stack.push(sub.path);
+                        }
+                    } else {
+                        sub_bytes = sub_bytes.saturating_add(sub.bytes);
+                    }
+                }
+            }
+            sub_bytes
+        } else {
+            entry.bytes
+        };
+        total_bytes = total_bytes.saturating_add(child_bytes);
+        children.push((child_name, child_bytes));
+    }
+
+    children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    children.truncate(top_n);
+    FolderStats {
+        total: FolderSize::Bytes(total_bytes),
+        largest_children: children
+            .into_iter()
+            .map(|(name, bytes)| (name, FolderSize::Bytes(bytes)))
+            .collect(),
     }
 }
 
@@ -384,5 +475,56 @@ mod tests {
             Path::new("/dir/gone"),
             FolderSize::Bytes(10)
         ));
+    }
+
+    #[test]
+    fn walk_folder_stats_ranks_largest_direct_children_and_honors_budget() {
+        let root = PathBuf::from("/root");
+        let sub = root.join("sub");
+        let mut trees = HashMap::new();
+        trees.insert(
+            root.clone(),
+            vec![
+                DirEntryInfo {
+                    path: root.join("small.txt"),
+                    is_dir: false,
+                    bytes: 100,
+                },
+                DirEntryInfo {
+                    path: sub.clone(),
+                    is_dir: true,
+                    bytes: 0,
+                },
+                DirEntryInfo {
+                    path: root.join("medium.bin"),
+                    is_dir: false,
+                    bytes: 500,
+                },
+            ],
+        );
+        trees.insert(
+            sub.clone(),
+            vec![DirEntryInfo {
+                path: sub.join("deep.bin"),
+                is_dir: false,
+                bytes: 900,
+            }],
+        );
+        let src = FakeSource::new(trees);
+        let stats = walk_folder_stats(&root, &src, ENTRY_BUDGET, 2);
+        assert_eq!(stats.total, FolderSize::Bytes(1500));
+        assert_eq!(
+            stats.largest_children,
+            vec![
+                ("sub".to_owned(), FolderSize::Bytes(900)),
+                ("medium.bin".to_owned(), FolderSize::Bytes(500)),
+            ]
+        );
+
+        // Over-budget aborts cleanly to OverBudget with em-dash formatting.
+        let over = walk_folder_stats(&root, &src, 2, 5);
+        assert_eq!(over.total, FolderSize::OverBudget);
+        assert_eq!(over.total.format(), "—");
+        assert!(over.largest_children.is_empty());
     }
 }

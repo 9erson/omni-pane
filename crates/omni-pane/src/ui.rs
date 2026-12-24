@@ -984,7 +984,7 @@ impl Render for Workspace {
         // #309: the ephemeral Get Info override binds the Inspector's
         // metadata to the selected item instead of the active tab, without
         // opening it as a tab. Runtime-only; never persisted.
-        let inspected = self.inspected.clone();
+        let inspected = self.inspected.current().map(std::path::Path::to_path_buf);
         // #331: multi-selection summary. The Get Info override wins while
         // it holds two or more paths; otherwise the live selection
         // of the active directory tab (or the Explorer sidebar) drives the
@@ -1019,24 +1019,68 @@ impl Render for Workspace {
             None
         };
         let mut metadata = Vec::new();
+        let mut outline_data = omni_core::source_info::OutlineData::default();
+        let mut outline_editor_target: Option<(Id, Id, u64)> = None;
+        let mut outline_doc_target: Option<Id> = None;
+        let mut folder_stats_card: Option<(crate::files::FolderStats, Option<String>)> = None;
+        let mut folder_stats_loading = false;
+        if self.state.inspector() && inspected.is_none() && summary.is_none() {
+            if let Some(tab) = self.state.tab(current) {
+                match &tab.resource {
+                    Resource::Editor(id)
+                        if self
+                            .views
+                            .get(&current)
+                            .is_some_and(|v| v.as_editor().is_some()) =>
+                    {
+                        if let Some(buffer) = self.buffers.get(*id) {
+                            let language = self.editor_language(*id);
+                            let data = self.source_info.outline(&language, buffer.text());
+                            if !data.entries.is_empty() {
+                                outline_data = data;
+                                outline_editor_target = Some((current, *id, buffer.revision()));
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(crate::tab_view::TabView::Doc(doc_view)) =
+                            self.views.get(&current)
+                        {
+                            let data = doc_view.read(cx).inspector_outline();
+                            if !data.entries.is_empty() {
+                                outline_data = data;
+                                outline_doc_target = Some(current);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.state.inspector() && self.inspector_sections.metadata {
             if let Some(summary) = &summary {
                 metadata = crate::inspector::summary_rows(summary);
                 metadata.extend(selection_rows);
             } else {
-                let view = self.views.get(&current);
                 let path = inspected.as_ref().or_else(|| self.path(current)).cloned();
                 if let Some(path) = &path {
                     metadata = crate::inspector::inspector_file_metadata(path);
-                    let git = self.explorer.read(cx).git_label(path).or_else(|| {
-                        view.and_then(|v| v.as_directory())
-                            .and_then(|d| d.read(cx).git_label(path))
-                    });
-                    if let Some(status) = git {
-                        metadata.push(("Git".into(), status));
+                    let git_rows = self.inspector_git_rows(path, cx);
+                    if !git_rows.is_empty() {
+                        metadata.extend(git_rows);
                     }
                     metadata.extend(self.inspector_kind.detect(path));
+                    if let Some(checksum_row) = self.inspector_checksum_row(path, cx) {
+                        metadata.push(checksum_row);
+                    }
+                    if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+                        if let Some(stats) = self.inspector_folder_stats(path, cx) {
+                            folder_stats_card = Some(stats);
+                        } else {
+                            folder_stats_loading = true;
+                        }
+                    }
                 }
+                let view = self.views.get(&current);
                 if inspected.is_none()
                     && let Some(view) = view
                 {
@@ -1171,30 +1215,77 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(layout))
                     .when(self.state.inspector(), |d| {
                         let current_id = self.state.current();
-                        let active_path = self.path(current_id).map(|p| p.as_path());
-                        let preview = self
-                            .views
-                            .get(&current_id)
-                            .filter(|_| {
-                                self.inspector_sections.preview
-                                    && inspected.is_none()
-                                    && summary.is_none()
-                            })
-                            .map(|view| {
-                                if let Resource::Editor(doc) =
-                                    &self.state.tabs()[&current_id].resource
-                                    && view.as_editor().is_some()
-                                    && let Some(text) = self.buffers.text(*doc)
-                                    && text.len() > 64 * 1024
-                                {
-                                    return crate::tab_view::InspectorPreview::Card {
-                                        icon: IconName::File,
-                                        badge: self.editor_language(*doc),
-                                        subtitle: format!("{} bytes", text.len()),
-                                    };
-                                }
-                                view.inspector_preview(active_path, cx)
-                            });
+                        let active_path_owned = self.path(current_id).cloned();
+                        let active_path = active_path_owned.as_deref();
+                        // #523: PDF first-page thumbnail (computed via worker
+                        // at thumbnail scale and cached in Inspector runtime
+                        // state, never touching the tab's page cache).
+                        let pdf_entity = match self.views.get(&current_id) {
+                            Some(crate::tab_view::TabView::Pdf(pdf)) => Some(pdf.clone()),
+                            _ => None,
+                        };
+                        let pdf_thumb = if self.inspector_sections.preview
+                            && inspected.is_none()
+                            && summary.is_none()
+                            && let Some(path) = active_path_owned.as_deref()
+                            && let Some(pdf) = pdf_entity
+                        {
+                            self.inspector_pdf_thumbnail(path, &pdf, cx)
+                        } else {
+                            None
+                        };
+                        let preview = if pdf_thumb.is_some() {
+                            pdf_thumb
+                        } else {
+                            self.views
+                                .get(&current_id)
+                                .filter(|_| {
+                                    self.inspector_sections.preview
+                                        && inspected.is_none()
+                                        && summary.is_none()
+                                })
+                                .map(|view| {
+                                    // #524: Editor text excerpt card (including
+                                    // over-64-KiB buffers, which keep their
+                                    // size note inside the excerpt card).
+                                    if let Resource::Editor(doc) =
+                                        &self.state.tabs()[&current_id].resource
+                                        && view.as_editor().is_some()
+                                        && let Some(text) = self.buffers.text(*doc)
+                                    {
+                                        let badge = self.editor_language(*doc);
+                                        let excerpt = omni_core::source_info::text_excerpt(
+                                            text, 8, 400,
+                                        );
+                                        let subtitle = if text.len() > 64 * 1024 {
+                                            format!(
+                                                "{} · > 64 KiB",
+                                                omni_core::tab_footer::format_bytes(
+                                                    text.len() as u64
+                                                )
+                                            )
+                                        } else {
+                                            let lines = text
+                                                .lines()
+                                                .count()
+                                                .max(usize::from(!text.is_empty()));
+                                            format!(
+                                                "{lines} line{} · {}",
+                                                if lines == 1 { "" } else { "s" },
+                                                omni_core::tab_footer::format_bytes(
+                                                    text.len() as u64
+                                                )
+                                            )
+                                        };
+                                        return crate::tab_view::InspectorPreview::TextExcerpt {
+                                            badge,
+                                            excerpt,
+                                            subtitle,
+                                        };
+                                    }
+                                    view.inspector_preview(active_path, cx)
+                                })
+                        };
                         let preview_el = preview.map(|p| match p {
                             crate::tab_view::InspectorPreview::Image { path, subtitle } => div()
                                 .mt_2()
@@ -1264,6 +1355,62 @@ impl Render for Workspace {
                                     })
                                     .into_any_element()
                             }
+                            crate::tab_view::InspectorPreview::TextExcerpt {
+                                badge,
+                                excerpt,
+                                subtitle,
+                            } => div()
+                                .mt_2()
+                                .w_full()
+                                .p_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().muted)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(cx.theme().popover)
+                                                .text_size(px(10.))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .child(badge),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(subtitle),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .max_h(px(110.))
+                                        .overflow_hidden()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(if excerpt.is_empty() {
+                                            cx.theme().muted_foreground
+                                        } else {
+                                            cx.theme().foreground
+                                        })
+                                        .child(if excerpt.is_empty() {
+                                            "(empty)".to_owned()
+                                        } else {
+                                            excerpt
+                                        }),
+                                )
+                                .into_any_element(),
                             crate::tab_view::InspectorPreview::Card {
                                 icon,
                                 badge,
@@ -1430,6 +1577,190 @@ impl Render for Workspace {
                                 })
                                 .into_any_element()
                         };
+                        let quick_actions = crate::inspector::quick_actions_state(
+                            inspected.as_deref(),
+                            active_path,
+                            summary.is_some(),
+                        );
+                        let target_strip =
+                            (self.inspected.has_chrome() && summary.is_none()).then(|| {
+                                let pinned = self.inspected.is_pinned();
+                                let current_target = inspected.clone();
+                                let history = self.inspected.history().to_vec();
+                                div()
+                                    .mt_2()
+                                    .p_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().muted)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .when_some(current_target.clone(), |d, target| {
+                                        let label = target
+                                            .file_name()
+                                            .unwrap_or(target.as_os_str())
+                                            .to_string_lossy()
+                                            .into_owned();
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .child(label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("inspector-target-pin")
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(cx.theme().border)
+                                                        .bg(if pinned {
+                                                            cx.theme().primary
+                                                        } else {
+                                                            cx.theme().popover
+                                                        })
+                                                        .text_color(if pinned {
+                                                            cx.theme().primary_foreground
+                                                        } else {
+                                                            cx.theme().foreground
+                                                        })
+                                                        .text_size(px(11.))
+                                                        .cursor_pointer()
+                                                        .child(if pinned {
+                                                            "Pinned"
+                                                        } else {
+                                                            "Pin"
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.toggle_inspected_pin(cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("inspector-target-clear")
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(cx.theme().border)
+                                                        .bg(cx.theme().popover)
+                                                        .text_size(px(11.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(cx.theme().muted))
+                                                        .child("Clear")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.clear_inspected(cx);
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                                    .when(!history.is_empty(), |d| {
+                                        d.child(div().flex().flex_wrap().gap_1().children(
+                                            history.into_iter().enumerate().map(|(i, path)| {
+                                                let active = current_target.as_ref() == Some(&path);
+                                                let label = path
+                                                    .file_name()
+                                                    .unwrap_or(path.as_os_str())
+                                                    .to_string_lossy()
+                                                    .into_owned();
+                                                div()
+                                                    .id(("inspector-history", i))
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(cx.theme().border)
+                                                    .bg(if active {
+                                                        cx.theme().accent
+                                                    } else {
+                                                        cx.theme().popover
+                                                    })
+                                                    .text_size(px(11.))
+                                                    .max_w(px(120.))
+                                                    .truncate()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(cx.theme().accent))
+                                                    .child(label)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.bind_inspected(path.clone(), cx);
+                                                    }))
+                                            }),
+                                        ))
+                                    })
+                            });
+                        let quick_actions_el = quick_actions.map(|qa| {
+                            let target = qa.target;
+                            let enabled = qa.enabled;
+                            let button =
+                                |id: &'static str,
+                                 label: &'static str,
+                                 cmd: Command,
+                                 target: PathBuf| {
+                                    let mut el = div()
+                                        .id(id)
+                                        .flex_1()
+                                        .px_1p5()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .bg(cx.theme().popover)
+                                        .text_size(px(11.))
+                                        .text_center()
+                                        .truncate()
+                                        .child(label);
+                                    if enabled {
+                                        el = el
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().muted))
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                this.run_with_targets(
+                                                    cmd,
+                                                    Some(vec![target.clone()]),
+                                                    w,
+                                                    cx,
+                                                );
+                                            }));
+                                    } else {
+                                        el = el.opacity(0.45);
+                                    }
+                                    el
+                                };
+                            div()
+                                .mt_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(button(
+                                    "inspector-action-finder",
+                                    "Finder",
+                                    Command::ShowInFinder,
+                                    target.clone(),
+                                ))
+                                .child(button(
+                                    "inspector-action-quick-look",
+                                    "Quick Look",
+                                    Command::QuickLook,
+                                    target.clone(),
+                                ))
+                                .child(button(
+                                    "inspector-action-trash",
+                                    "Trash",
+                                    Command::DeleteFile,
+                                    target,
+                                ))
+                        });
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
                                 .id("inspector-scroll")
@@ -1438,6 +1769,8 @@ impl Render for Workspace {
                                 .w(px(self.state.right()))
                                 .p_3()
                                 .child("Inspector")
+                                .children(target_strip)
+                                .children(quick_actions_el)
                                 // Preview section: typed preview card plus the
                                 // inline-renamable tab title.
                                 .child(self.inspector_section_header(
@@ -1448,6 +1781,97 @@ impl Render for Workspace {
                                     cx,
                                 ))
                                 .when(sections.preview, |d| d.children(preview_el).child(title_el))
+                                // #520/#521/#522: Outline section — hidden
+                                // completely when the active tab has no
+                                // outline entries.
+                                .when(!outline_data.entries.is_empty(), |d| {
+                                    let truncated = outline_data.truncated;
+                                    d.child(self.inspector_section_header(
+                                        "outline",
+                                        "Outline",
+                                        sections.outline,
+                                        crate::inspector::InspectorSection::Outline,
+                                        cx,
+                                    ))
+                                    .when(sections.outline, |d| {
+                                        d.children(outline_data.entries.into_iter().enumerate().map(
+                                            |(i, entry)| {
+                                                let indent =
+                                                    f32::from(entry.level.saturating_sub(1)) * 10.0;
+                                                let editor_target = outline_editor_target;
+                                                let doc_target = outline_doc_target;
+                                                let byte_offset = entry.byte_offset;
+                                                let line = entry.line;
+                                                div()
+                                                    .id(("inspector-outline", i))
+                                                    .mt_0p5()
+                                                    .pl(px(4.0 + indent))
+                                                    .pr_1()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_size(px(12.))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(cx.theme().muted))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(entry.label),
+                                                    )
+                                                    .when(editor_target.is_some(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(px(10.))
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(line.to_string()),
+                                                        )
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, w, cx| {
+                                                            if let Some((tab, doc, rev)) =
+                                                                editor_target
+                                                            {
+                                                                this.jump_to_editor_outline(
+                                                                    tab,
+                                                                    doc,
+                                                                    rev,
+                                                                    byte_offset,
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            } else if let Some(tab) = doc_target {
+                                                                this.jump_to_doc_outline(
+                                                                    tab,
+                                                                    byte_offset,
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
+                                            },
+                                        ))
+                                        .when(truncated, |d| {
+                                            d.child(
+                                                div()
+                                                    .mt_1()
+                                                    .px_1()
+                                                    .text_size(px(11.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(
+                                                        omni_core::source_info::OUTLINE_LIMIT_MARKER,
+                                                    ),
+                                            )
+                                        })
+                                    })
+                                })
                                 // Transforms section: rendered only when the
                                 // descriptor offers at least one verb; buttons
                                 // dispatch through the unified command runner.
@@ -1498,12 +1922,109 @@ impl Render for Workspace {
                                     cx,
                                 ))
                                 .when(sections.metadata, |d| {
+                                    let folder_card = if let Some((stats, count)) =
+                                        folder_stats_card
+                                    {
+                                        let total_str = stats.total.format();
+                                        let items_str =
+                                            count.unwrap_or_else(|| "0".to_owned());
+                                        Some(
+                                            div()
+                                                .mt_2()
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(cx.theme().border)
+                                                .bg(cx.theme().muted)
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Folder Statistics"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .justify_between()
+                                                        .text_size(px(12.))
+                                                        .child("Total size")
+                                                        .child(total_str),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .justify_between()
+                                                        .text_size(px(12.))
+                                                        .child("Items")
+                                                        .child(items_str),
+                                                )
+                                                .when(!stats.largest_children.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .mt_1()
+                                                            .text_size(px(11.))
+                                                            .text_color(
+                                                                cx.theme().muted_foreground,
+                                                            )
+                                                            .child("Largest children"),
+                                                    )
+                                                    .children(
+                                                        stats.largest_children.into_iter().map(
+                                                            |(name, sz)| {
+                                                                div()
+                                                                    .flex()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .text_size(px(11.))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .child(name),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .text_color(
+                                                                                cx.theme()
+                                                                                    .muted_foreground,
+                                                                            )
+                                                                            .child(sz.format()),
+                                                                    )
+                                                            },
+                                                        ),
+                                                    )
+                                                })
+                                                .into_any_element(),
+                                        )
+                                    } else if folder_stats_loading {
+                                        Some(
+                                            div()
+                                                .mt_2()
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(cx.theme().border)
+                                                .bg(cx.theme().muted)
+                                                .text_size(px(11.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Folder Statistics · Calculating…")
+                                                .into_any_element(),
+                                        )
+                                    } else {
+                                        None
+                                    };
                                     // #399: every row resolves its anatomy
                                     // through the pure descriptor at this
                                     // single builder site, so no Inspector
                                     // surface can drift. Heading rows keep
                                     // their pre-#399 stacked style.
-                                    d.children(metadata.into_iter().enumerate().map(
+                                    d.children(folder_card).children(metadata.into_iter().enumerate().map(
                                         |(i, (label, value))| {
                                             let style = crate::inspector::metadata_row_style(
                                                 &label, &value,
@@ -1557,6 +2078,22 @@ impl Render for Workspace {
                                                         Tooltip::new(tip.clone()).build(w, cx)
                                                     },
                                                 );
+                                            }
+                                            if style.copyable {
+                                                let click_label = label.clone();
+                                                let click_value = value.clone();
+                                                value_el = value_el
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(cx.theme().primary))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.copy_inspector_metadata(
+                                                                &click_label,
+                                                                &click_value,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ));
                                             }
                                             div()
                                                 .mt_2()

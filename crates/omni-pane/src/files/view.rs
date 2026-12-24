@@ -171,7 +171,7 @@ impl UniformListDecoration for MarqueeOverlay {
 }
 
 /// Preview `p` with macOS Quick Look, off the UI thread.
-fn quick_look(p: PathBuf, cx: &mut Context<Files>) {
+pub(crate) fn quick_look_path(p: PathBuf, cx: &mut App) {
     #[cfg(test)]
     {
         let _ = cx;
@@ -187,6 +187,11 @@ fn quick_look(p: PathBuf, cx: &mut Context<Files>) {
             })
             .detach();
     }
+}
+
+/// Preview `p` with macOS Quick Look, off the UI thread.
+fn quick_look(p: PathBuf, cx: &mut Context<Files>) {
+    quick_look_path(p, cx);
 }
 
 #[cfg(test)]

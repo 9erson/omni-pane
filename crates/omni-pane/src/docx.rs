@@ -2336,6 +2336,30 @@ impl DocxView {
         cx.notify();
     }
 
+    /// #522: Structured heading outline for the Inspector Outline section,
+    /// sourced from the mapped document model's heading blocks and capped at
+    /// `OUTLINE_CAP`.
+    pub(crate) fn inspector_outline(&self) -> omni_core::source_info::OutlineData {
+        use omni_core::source_info::{OUTLINE_CAP, OutlineData, OutlineEntry};
+        let Some(doc) = &self.doc else {
+            return OutlineData::default();
+        };
+        let all = document_text::outline(&doc.model);
+        let truncated = all.len() > OUTLINE_CAP;
+        let entries = all
+            .into_iter()
+            .take(OUTLINE_CAP)
+            .enumerate()
+            .map(|(idx, entry)| OutlineEntry {
+                label: entry.text,
+                line: idx,
+                byte_offset: idx,
+                level: entry.level.saturating_add(1),
+            })
+            .collect();
+        OutlineData { entries, truncated }
+    }
+
     #[cfg(test)]
     pub(crate) fn panel_for_test(&self) -> Option<DocPanel> {
         self.panel

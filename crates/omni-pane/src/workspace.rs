@@ -91,12 +91,277 @@ impl Workspace {
         self.inspector_sections
     }
 
-    /// The ephemeral Get Info inspected-path override (#309), if set.
+    /// The current Get Info inspected-path override (#309, #519), if set.
     /// Runtime-only: populated by ⌘I / the Explorer menu's Get Info and
-    /// cleared on tab activation or a selection change elsewhere.
+    /// cleared on tab activation or a selection change unless pinned.
     #[allow(dead_code)]
     pub(super) fn inspected(&self) -> Option<&Path> {
-        self.inspected.as_deref()
+        self.inspected.current()
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspected_state(&self) -> &omni_core::inspector_target::InspectorTargetState {
+        &self.inspected
+    }
+
+    pub(super) fn bind_inspected(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.inspected_multi = None;
+        self.inspected.bind(path);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_inspected_pin(&mut self, cx: &mut Context<Self>) -> bool {
+        let pinned = self.inspected.toggle_pin();
+        cx.notify();
+        pinned
+    }
+
+    pub(super) fn clear_inspected(&mut self, cx: &mut Context<Self>) {
+        self.inspected.clear();
+        self.inspected_multi = None;
+        cx.notify();
+    }
+
+    /// #514: copy a standard Inspector metadata value (full untruncated text)
+    /// to the clipboard and raise the standard confirmation pill. Heading and
+    /// notice rows are rejected by the shared `metadata_row_style` descriptor.
+    pub(super) fn copy_inspector_metadata(
+        &mut self,
+        label: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !crate::inspector::metadata_row_style(label, value).copyable {
+            return false;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.to_string()));
+        self.report_toast(crate::inspector::metadata_copy_toast(label), cx);
+        true
+    }
+
+    /// #516: lazy, stamp-keyed, bounded SHA-256 checksum row for regular
+    /// files, computed on the background executor only while the Metadata
+    /// section is expanded.
+    pub(super) fn inspector_checksum_row(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, String)> {
+        use omni_core::checksum::{CHECKSUM_MAX_BYTES, ChecksumDecision, FileStamp};
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let stamp = FileStamp {
+            path: path.to_path_buf(),
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        };
+        match self.inspector_checksum.decide(&stamp, CHECKSUM_MAX_BYTES) {
+            ChecksumDecision::UseCached(digest) => Some(("SHA-256".into(), digest)),
+            ChecksumDecision::Oversize(label) => Some(("SHA-256".into(), label)),
+            ChecksumDecision::InFlight => Some(("SHA-256".into(), "Calculating…".into())),
+            ChecksumDecision::Compute => {
+                self.inspector_checksum.mark_in_flight(stamp.clone());
+                let bg_path = path.to_path_buf();
+                let bg = cx.background_executor().spawn(async move {
+                    omni_core::checksum::sha256_file(&bg_path, CHECKSUM_MAX_BYTES)
+                });
+                cx.spawn(async move |weak, cx| {
+                    let result = bg.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match result {
+                            Some(digest) => this.inspector_checksum.store(stamp, digest),
+                            None => this.inspector_checksum.clear_in_flight(&stamp),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                Some(("SHA-256".into(), "Calculating…".into()))
+            }
+        }
+    }
+
+    /// #517: lazily compute Folder Statistics (total size, item count, largest
+    /// direct children) on the background executor for folder targets.
+    pub(super) fn inspector_folder_stats(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Option<(crate::files::FolderStats, Option<String>)> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        let stamp = crate::file_watch::Stamp::from_metadata(&meta);
+        let hidden = self.settings.show_hidden_files;
+        let key = (path.to_path_buf(), stamp, hidden);
+        if let Some((cached_key, stats, count)) = &self.inspector_folder_stats.cached
+            && cached_key == &key
+        {
+            return Some((stats.clone(), count.clone()));
+        }
+        if self.inspector_folder_stats.in_flight.as_ref() != Some(&key) {
+            self.inspector_folder_stats.in_flight = Some(key.clone());
+            let bg_path = path.to_path_buf();
+            let bg = cx
+                .background_executor()
+                .spawn(async move { crate::files::compute_folder_stats(&bg_path, hidden) });
+            cx.spawn(async move |weak, cx| {
+                let (stats, count) = bg.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.inspector_folder_stats.in_flight.as_ref() == Some(&key) {
+                        this.inspector_folder_stats.in_flight = None;
+                    }
+                    this.inspector_folder_stats.cached = Some((key, stats, count));
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        None
+    }
+
+    /// #520/#521: revision-guarded editor outline jump — activates `tab`
+    /// (including across splits) and moves the editor cursor to `byte_offset`.
+    pub(super) fn jump_to_editor_outline(
+        &mut self,
+        tab: Id,
+        doc: Id,
+        revision: u64,
+        byte_offset: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.current() != tab {
+            self.activate(tab, w, cx);
+        }
+        if self
+            .buffers
+            .get(doc)
+            .is_none_or(|b| b.revision() != revision)
+        {
+            return false;
+        }
+        use gpui_component::RopeExt as _;
+        let Some(input) = self.views.get(&tab).and_then(TabView::as_editor).cloned() else {
+            return false;
+        };
+        let position = input.read(cx).text().offset_to_position(byte_offset);
+        input.update(cx, |input, cx| input.set_cursor_position(position, w, cx));
+        let handle = input.read(cx).focus_handle(cx);
+        w.focus(&handle);
+        true
+    }
+
+    /// #522: document-viewer outline jump — activates `tab` and scrolls the
+    /// DOCX/ODT reading view to the heading's addressable block anchor.
+    pub(super) fn jump_to_doc_outline(
+        &mut self,
+        tab: Id,
+        entry: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.current() != tab {
+            self.activate(tab, w, cx);
+        }
+        let Some(crate::tab_view::TabView::Doc(doc_view)) = self.views.get(&tab) else {
+            return false;
+        };
+        let doc_view = doc_view.clone();
+        doc_view.update(cx, |view, cx| view.open_heading(entry, cx));
+        true
+    }
+
+    /// #518: lazily query git branch and per-file state on the background
+    /// executor; returns empty rows outside repositories or without git.
+    pub(super) fn inspector_git_rows(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, String)> {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return Vec::new();
+        };
+        let stamp = crate::file_watch::Stamp::from_metadata(&meta);
+        let key = (path.to_path_buf(), stamp);
+        if let Some((cached_key, info)) = &self.inspector_git.cached
+            && cached_key == &key
+        {
+            return match info {
+                Some(info) => vec![
+                    ("Git branch".into(), info.branch.clone()),
+                    ("Git status".into(), info.state.label().into()),
+                ],
+                None => Vec::new(),
+            };
+        }
+        if self.inspector_git.in_flight.as_ref() != Some(&key) {
+            self.inspector_git.in_flight = Some(key.clone());
+            let bg_path = path.to_path_buf();
+            let bg = cx
+                .background_executor()
+                .spawn(async move { crate::files::inspector_git_status(&bg_path) });
+            cx.spawn(async move |weak, cx| {
+                let info = bg.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.inspector_git.in_flight.as_ref() == Some(&key) {
+                        this.inspector_git.in_flight = None;
+                    }
+                    this.inspector_git.cached = Some((key, info));
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        Vec::new()
+    }
+
+    /// #523: Return a cached first-page PDF thumbnail for `(path, stamp)`, or
+    /// request one through the pdfium worker at thumbnail scale without
+    /// touching the PDF tab's own page cache.
+    pub(super) fn inspector_pdf_thumbnail(
+        &mut self,
+        path: &Path,
+        pdf: &Entity<crate::pdf::PdfView>,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::tab_view::InspectorPreview> {
+        let meta = std::fs::metadata(path).ok()?;
+        let stamp = crate::file_watch::Stamp::from_metadata(&meta);
+        let key = (path.to_path_buf(), stamp);
+        if let Some((cached_key, image, subtitle)) = &self.inspector_pdf_thumb.cached
+            && cached_key == &key
+        {
+            return Some(crate::tab_view::InspectorPreview::RenderImage {
+                image: image.clone(),
+                subtitle: subtitle.clone(),
+            });
+        }
+        if self.inspector_pdf_thumb.in_flight.as_ref() != Some(&key)
+            && let Some((rx, subtitle)) = pdf.read(cx).spawn_inspector_thumbnail()
+        {
+            self.inspector_pdf_thumb.in_flight = Some(key.clone());
+            let bg = cx.background_executor().spawn(async move {
+                let bitmap = rx.await.ok()?.ok()?;
+                crate::pdf::PdfView::bitmap_to_render_image(bitmap)
+            });
+            cx.spawn(async move |weak, cx| {
+                let image = bg.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.inspector_pdf_thumb.in_flight.as_ref() == Some(&key) {
+                        this.inspector_pdf_thumb.in_flight = None;
+                    }
+                    if let Some(image) = image {
+                        this.inspector_pdf_thumb.cached = Some((key, image, subtitle));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        None
     }
 
     /// Toggle one Inspector section, returning the new expanded flag.
@@ -141,9 +406,13 @@ impl Workspace {
             toasts: Default::default(),
             inline_rename: None,
             inspector_kind: Default::default(),
+            inspector_checksum: Default::default(),
+            inspector_folder_stats: Default::default(),
+            inspector_git: Default::default(),
+            inspector_pdf_thumb: Default::default(),
             source_info: Default::default(),
             inspector_sections: Default::default(),
-            inspected: None,
+            inspected: Default::default(),
             inspected_multi: None,
             open_popovers: Default::default(),
             pane_menu_popover: None,
@@ -231,11 +500,13 @@ impl Workspace {
                     }
                 }
                 FileEvent::Error(msg) => this.report_toast(msg.clone(), cx),
-                // #309: a selection change anywhere drops the ephemeral
+                // #309/#519: a selection change anywhere drops the unpinned
                 // Get Info override so the Inspector follows the context.
                 FileEvent::Selected => {
-                    this.inspected = None;
-                    this.inspected_multi = None;
+                    this.inspected.on_explorer_selection_changed();
+                    if !this.inspected.is_pinned() {
+                        this.inspected_multi = None;
+                    }
                 }
                 FileEvent::Changed => {}
                 // #272: favorites changed on one surface — synchronize every
@@ -678,10 +949,12 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // #309: activating another tab drops the ephemeral Get Info
+        // #309/#519: activating another tab drops the unpinned Get Info
         // override so the Inspector falls back to the now-active tab.
-        self.inspected = None;
-        self.inspected_multi = None;
+        self.inspected.on_tab_activated();
+        if !self.inspected.is_pinned() {
+            self.inspected_multi = None;
+        }
         if let Some(p) = self
             .state
             .layout()
@@ -690,6 +963,10 @@ impl Workspace {
             .find(|p| p.tabs.contains(&id))
         {
             self.state.activate(p.id, id);
+            self.inspected.on_tab_activated();
+            if !self.inspected.is_pinned() {
+                self.inspected_multi = None;
+            }
             self.focus_current_inner(focus, reveal, w, cx);
         }
     }
@@ -717,8 +994,10 @@ impl Workspace {
             return;
         };
         if self.state.duplicate_tab(source, resource).is_some() {
-            self.inspected = None;
-            self.inspected_multi = None;
+            self.inspected.on_tab_activated();
+            if !self.inspected.is_pinned() {
+                self.inspected_multi = None;
+            }
             self.focus_current(w, cx);
         }
     }
@@ -982,6 +1261,10 @@ impl Workspace {
                 );
                 return;
             }
+        }
+        self.inspected.on_tab_activated();
+        if !self.inspected.is_pinned() {
+            self.inspected_multi = None;
         }
         self.focus_current_inner(focus, reveal, w, cx);
         if keep_explorer_focus {
@@ -1301,6 +1584,10 @@ impl Workspace {
             let tab = self.state.insert_tab(resource, false);
             let verdict = self.state.replace_tab(current, tab);
             self.apply_removed_verdict(Some(current), verdict);
+            self.inspected.on_tab_activated();
+            if !self.inspected.is_pinned() {
+                self.inspected_multi = None;
+            }
             self.focus_current_inner(focus, reveal, w, cx);
         } else {
             self.add_with_policies(resource, preview, focus, reveal, w, cx)

@@ -27,6 +27,57 @@ pub enum Badge {
     Untracked,
 }
 
+/// #518: Detailed per-file git state for the Inspector's Git status row,
+/// parsed from the XY porcelain v1 status codes already queried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileGitState {
+    Staged,
+    Unstaged,
+    Both,
+    Untracked,
+    Clean,
+}
+
+impl FileGitState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Staged => "Staged",
+            Self::Unstaged => "Unstaged",
+            Self::Both => "Staged & unstaged",
+            Self::Untracked => "Untracked",
+            Self::Clean => "Clean",
+        }
+    }
+}
+
+/// #518: Inspector git status snapshot for one path inside a repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InspectorGitInfo {
+    pub(crate) branch: String,
+    pub(crate) state: FileGitState,
+}
+
+/// #518: Query branch and per-file git state for `path` using the exact same
+/// read-only subprocess discipline (`rev-parse --show-toplevel` + one
+/// `status --porcelain=v1 -z --untracked-files=all --branch` call).
+/// Returns `None` outside repositories or when git is unavailable.
+pub(crate) fn inspector_git_status(path: &Path) -> Option<InspectorGitInfo> {
+    let dir = if path.is_dir() { path } else { path.parent()? };
+    let work_tree = work_tree_of(dir)?;
+    let output = status_query(&work_tree)?;
+    let (branch, states, _) = parse_porcelain_detailed(&output, &work_tree);
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let state = states
+        .get(&canon)
+        .or_else(|| states.get(path))
+        .copied()
+        .unwrap_or(FileGitState::Clean);
+    Some(InspectorGitInfo {
+        branch: branch.unwrap_or_else(|| "HEAD".to_owned()),
+        state,
+    })
+}
+
 /// The repository files whose changes re-token badges: each distinct work
 /// tree's index (staging, commits) and HEAD reference (checkouts, branch
 /// switches). Roots outside any work tree contribute nothing.
@@ -93,12 +144,18 @@ fn work_tree_of(root: &Path) -> Option<PathBuf> {
 }
 
 /// The NUL-delimited porcelain v1 status bytes for `work_tree`, with
-/// untracked files reported individually.
+/// untracked files reported individually and the branch header included.
 fn status_query(work_tree: &Path) -> Option<Vec<u8>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(work_tree)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--branch",
+        ])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -107,14 +164,37 @@ fn status_query(work_tree: &Path) -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
-/// Parse porcelain v1 `-z` bytes into absolute-path badges relative to
-/// `work_tree`. Entries are NUL-terminated; rename and copy entries carry
-/// a second NUL-terminated original path that is consumed and ignored (the
-/// new path carries the badge).
-fn parse_porcelain(output: &[u8], work_tree: &Path) -> HashMap<PathBuf, Badge> {
+/// Parse the `## <branch>` header emitted by `git status --porcelain=v1 -z --branch`.
+fn parse_branch_header(entry: &[u8]) -> Option<String> {
+    let rest = entry.strip_prefix(b"## ")?;
+    let text = String::from_utf8_lossy(rest);
+    let text = text
+        .strip_prefix("No commits yet on ")
+        .or_else(|| text.strip_prefix("Initial commit on "))
+        .unwrap_or(&text);
+    let branch = text.split("...").next().unwrap_or(text).trim();
+    (!branch.is_empty()).then(|| branch.to_owned())
+}
+
+/// Parse porcelain v1 `-z` bytes (with optional `--branch` header) into the
+/// branch name, detailed per-file states (#518), and explorer badges.
+fn parse_porcelain_detailed(
+    output: &[u8],
+    work_tree: &Path,
+) -> (
+    Option<String>,
+    HashMap<PathBuf, FileGitState>,
+    HashMap<PathBuf, Badge>,
+) {
+    let mut branch = None;
+    let mut states = HashMap::new();
     let mut badges = HashMap::new();
     let mut entries = output.split(|&b| b == 0).filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {
+        if entry.starts_with(b"## ") {
+            branch = parse_branch_header(entry);
+            continue;
+        }
         if entry.len() < 3 || entry[2] != b' ' {
             continue;
         }
@@ -125,6 +205,19 @@ fn parse_porcelain(output: &[u8], work_tree: &Path) -> HashMap<PathBuf, Badge> {
         if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
             entries.next();
         }
+        let abs = work_tree.join(OsStr::from_bytes(path));
+        let state = if x == b'?' && y == b'?' {
+            FileGitState::Untracked
+        } else if x != b' ' && y != b' ' {
+            FileGitState::Both
+        } else if x != b' ' {
+            FileGitState::Staged
+        } else if y != b' ' {
+            FileGitState::Unstaged
+        } else {
+            FileGitState::Clean
+        };
+        states.insert(abs.clone(), state);
         // Deletions produce no badge.
         if x == b'D' || y == b'D' {
             continue;
@@ -134,9 +227,17 @@ fn parse_porcelain(output: &[u8], work_tree: &Path) -> HashMap<PathBuf, Badge> {
         } else {
             Badge::Modified
         };
-        badges.insert(work_tree.join(OsStr::from_bytes(path)), badge);
+        badges.insert(abs, badge);
     }
-    badges
+    (branch, states, badges)
+}
+
+/// Parse porcelain v1 `-z` bytes into absolute-path badges relative to
+/// `work_tree`. Entries are NUL-terminated; rename and copy entries carry
+/// a second NUL-terminated original path that is consumed and ignored (the
+/// new path carries the badge).
+fn parse_porcelain(output: &[u8], work_tree: &Path) -> HashMap<PathBuf, Badge> {
+    parse_porcelain_detailed(output, work_tree).2
 }
 
 #[cfg(test)]
@@ -273,5 +374,97 @@ mod tests {
             assert!(matches!(badge, Badge::Modified | Badge::Untracked));
         }
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn detailed_parse_extracts_branch_and_per_file_states() {
+        let raw = b"## main...origin/main\0M  staged.rs\0 M unstaged.rs\0MM both.rs\0?? new.rs\0";
+        let (branch, states, badges) = parse_porcelain_detailed(raw, Path::new("/repo"));
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(states[Path::new("/repo/staged.rs")], FileGitState::Staged);
+        assert_eq!(
+            states[Path::new("/repo/unstaged.rs")],
+            FileGitState::Unstaged
+        );
+        assert_eq!(states[Path::new("/repo/both.rs")], FileGitState::Both);
+        assert_eq!(states[Path::new("/repo/new.rs")], FileGitState::Untracked);
+        assert_eq!(badges.len(), 4);
+
+        assert_eq!(
+            parse_branch_header(b"## No commits yet on feature/x").as_deref(),
+            Some("feature/x")
+        );
+        assert_eq!(
+            parse_branch_header(b"## HEAD (no branch)").as_deref(),
+            Some("HEAD (no branch)")
+        );
+    }
+
+    #[test]
+    fn inspector_git_status_tracks_stage_commit_branch_switch_and_vanishes_outside_repo() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("omni-git-inspector-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("omni-git-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let outside = outside.canonicalize().unwrap();
+
+        let outside_file = outside.join("plain.txt");
+        std::fs::write(&outside_file, "hello").unwrap();
+        assert_eq!(inspector_git_status(&outside_file), None);
+
+        let run = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        let file = dir.join("work.txt");
+        std::fs::write(&file, "v1\n").unwrap();
+        let info = inspector_git_status(&file).unwrap();
+        assert_eq!(info.branch, "main");
+        assert_eq!(info.state, FileGitState::Untracked);
+
+        run(&["add", "work.txt"]);
+        assert_eq!(
+            inspector_git_status(&file).unwrap().state,
+            FileGitState::Staged
+        );
+
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        assert_eq!(
+            inspector_git_status(&file).unwrap().state,
+            FileGitState::Clean
+        );
+
+        std::fs::write(&file, "v2\n").unwrap();
+        assert_eq!(
+            inspector_git_status(&file).unwrap().state,
+            FileGitState::Unstaged
+        );
+
+        run(&["checkout", "-qb", "topic"]);
+        let info = inspector_git_status(&file).unwrap();
+        assert_eq!(info.branch, "topic");
+        assert_eq!(info.state, FileGitState::Unstaged);
+
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(outside).ok();
     }
 }
