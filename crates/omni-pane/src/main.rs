@@ -116,6 +116,9 @@ mod password_sheet;
 #[cfg(test)]
 mod password_sheet_test;
 mod pdf;
+mod print;
+#[cfg(test)]
+mod print_dispatch_test;
 mod reading;
 #[cfg(test)]
 mod reveal_activation_test;

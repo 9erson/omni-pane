@@ -107,6 +107,10 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             cmd("Save", Command::Save),
             cmd("Save As…", Command::SaveAs),
             SEP,
+            // #459: the unified Print — native macOS printing for Image,
+            // PDF and Browser tabs.
+            cmd("Print…", Command::Print),
+            SEP,
             MenuEntry::OpenWithMenu,
             cmd("Show in Finder", Command::ShowInFinder),
             cmd("Open in Default Browser", Command::OpenInDefaultBrowser),
@@ -242,6 +246,7 @@ mod tests {
                 "Open Folder…",
                 "Save",
                 "Save As…",
+                "Print…",
                 "Show in Finder",
                 "Open in Default Browser",
                 "Close Tab",
@@ -249,14 +254,14 @@ mod tests {
             ]
         );
         assert!(file.items.contains(&MenuEntry::OpenWithMenu));
-        // Separators group the flat entries, including the Open With /
-        // Show in Finder section.
+        // Separators group the flat entries, including the Print and
+        // Open With / Show in Finder sections (#459).
         assert_eq!(
             file.items
                 .iter()
                 .filter(|e| matches!(e, MenuEntry::Separator))
                 .count(),
-            4
+            5
         );
     }
 

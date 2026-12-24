@@ -56,6 +56,7 @@ pub mod pdf_markup;
 pub mod pdf_permissions;
 pub mod pdf_reading;
 pub mod pdf_selection;
+pub mod print_options;
 pub mod python_completions;
 pub mod python_indent;
 pub mod python_run;

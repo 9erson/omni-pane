@@ -3317,6 +3317,11 @@ impl Render for ImageView {
                 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
                 let view = weak_menu.upgrade();
                 let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+                    // #459: the unified Print row rides the image tab's
+                    // context menu alongside the image verbs.
+                    if matches!(c, Command::Print) {
+                        return true;
+                    }
                     let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
                         return false;
                     };

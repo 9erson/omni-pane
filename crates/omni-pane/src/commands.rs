@@ -39,6 +39,10 @@ pub(super) enum Command {
     /// Unified browser navigation verbs (#218): bound in the Browser key
     /// context only, dispatched through the active tab's Browser view.
     BrowserNav(crate::browser::BrowserCommand),
+    /// Unified native printing (#459): one command for Image, PDF and
+    /// Browser tabs — ⌘P, the File menu, the palette and the generated
+    /// context menus all dispatch this. Gated by `CommandScope::Printable`.
+    Print,
     SplitRight,
     SplitDown,
     SplitLeft,
@@ -2187,6 +2191,41 @@ impl Workspace {
                 }
                 if let Some(crate::tab_view::TabView::Browser(browser)) = self.views.get(&current) {
                     browser.update(cx, |browser, cx| browser.run_command(nav, w, cx));
+                }
+            }
+            Command::Print => {
+                // #459: one unified Print for Image, PDF and Browser tabs;
+                // every other surface refuses here (the palette row, File
+                // menu and ⌘P hide through `CommandScope::Printable`).
+                let current = self.state.current();
+                let active = self.state.tab(current);
+                if !command_applies(active, None, None, None, false, &[], &Command::Print) {
+                    return;
+                }
+                match crate::print::print_target(active) {
+                    Some(crate::print::PrintTarget::Browser) => {
+                        if let Some(crate::tab_view::TabView::Browser(browser)) =
+                            self.views.get(&current)
+                        {
+                            browser.update(cx, |browser, cx| {
+                                browser.run_command(crate::browser::BrowserCommand::Print, w, cx)
+                            });
+                        }
+                    }
+                    Some(crate::print::PrintTarget::Image) => {
+                        if let Some(crate::tab_view::TabView::Image(view)) =
+                            self.views.get(&current)
+                        {
+                            let Some(job) = view.read(cx).pixel_job() else {
+                                return;
+                            };
+                            crate::print::print_image(w, cx, job);
+                        }
+                    }
+                    Some(crate::print::PrintTarget::Pdf(path)) => {
+                        crate::print::print_pdf(w, cx, path);
+                    }
+                    None => {}
                 }
             }
             Command::Viewer(viewer_command) => {

@@ -114,6 +114,10 @@ pub(crate) enum CommandScope {
     FileTarget,
     /// Browser navigation verbs (#218): the active tab is a browser tab.
     Browser,
+    /// Unified Print (#459): the active tab is printable — a Browser tab,
+    /// or a media viewer of the Image or Pdf kind. Terminal, Directory and
+    /// the other viewer kinds never show the row.
+    Printable,
     Viewer(ViewerKind),
     /// DOCX-only viewer verbs (#402): the active tab is a doc tab whose file
     /// carries the `.docx` extension, so review panels and Word exports stay
@@ -248,11 +252,6 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         "Export Terminal Selection as Markdown…",
         Command::TerminalExport(true),
         CommandScope::Terminal,
-    ),
-    spec(
-        "Print Page or Save as PDF…",
-        bnav(BrowserCommand::Print),
-        CommandScope::Browser,
     ),
     spec("New Terminal", Command::Terminal, CommandScope::Always),
     spec("New Browser", Command::Browser, CommandScope::Always),
@@ -1957,6 +1956,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         epub(EpubCommand::CycleAppearance),
         CommandScope::Viewer(ViewerKind::Epub),
     ),
+    // Utilities — unified printing (#459). One Print row for the printable
+    // surfaces (Image, PDF, Browser); palette, File menu, ⌘P and the
+    // generated context menus share it. Deliberately away from the
+    // viewer-specific sections above.
+    spec("Print…", Command::Print, CommandScope::Printable),
 ];
 
 /// #395: commands that belong on the Shortcuts cheatsheet despite carrying
@@ -2166,6 +2170,10 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         KEY_CTX_IMAGE,
     ),
     ("cmd-c", img(ImageViewCommand::CopyImage), KEY_CTX_IMAGE),
+    // #459: ⌘P prints through the unified command while a printable
+    // surface is focused; outside them the global ⌘P (Find Workspace File)
+    // stays untouched.
+    ("cmd-p", Command::Print, KEY_CTX_IMAGE),
     // PDF viewer (26)
     // #436: ⌘[ / ⌘] mirror the browser's Go Back / Go Forward glyphs over the
     // PDF's internal jump history; the PDF key context keeps them from
@@ -2252,6 +2260,9 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ),
     ("cmd-shift-g", pdf(PdfCommand::FindPrevious), KEY_CTX_PDF),
     ("escape", pdf(PdfCommand::CloseFind), KEY_CTX_PDF),
+    // #459: unified Print on ⌘P; the non-input form keeps HUD inputs' own
+    // keystrokes untouched.
+    ("cmd-p", Command::Print, KEY_CTX_PDF_NON_INPUT),
     // #438 page-edit session: Delete/Backspace delete the rail selection
     // (or the current page), ⌘A selects all thumbnails, ⌘⇧R/⌘⇧L rotate.
     // Undo/Redo stay global (⌘Z/⌘⇧Z) and map through the same pdf_edit_verb
@@ -2551,6 +2562,9 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         bnav(BrowserCommand::FocusAddressBar),
         KEY_CTX_BROWSER,
     ),
+    // #459: ⌘P prints the page through the unified command (replacing the
+    // browser-only palette row's routing).
+    ("cmd-p", Command::Print, KEY_CTX_BROWSER),
     // #294: ⌘D duplicates the selection through the unified dispatcher so it
     // can never shadow text-editor shortcuts (context-gated like Delete).
     ("cmd-d", Command::Duplicate, KEY_CTX_FILES_NON_INPUT),
@@ -2663,6 +2677,9 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::Duplicate => Some(KEY_CTX_FILES),
         Command::GetInfo => Some(KEY_CTX_FILES),
         Command::BrowserNav(_) => Some(KEY_CTX_BROWSER),
+        // #459: every printable key context binds ⌘P, so any one of them
+        // resolves the row's shortcut hint for menus and tooltips.
+        Command::Print => Some(KEY_CTX_BROWSER),
         _ => None,
     }
 }
@@ -2735,6 +2752,22 @@ pub(crate) fn scope_applies(
                 ..
             })
         ),
+        // #459: one Print row across the printable surfaces — browser tabs
+        // (WebKit's own pipeline) and the Image/PDF media viewers (native
+        // NSPrintOperation bridges).
+        CommandScope::Printable => match tab {
+            Some(Tab {
+                resource: Resource::Browser(_),
+                ..
+            }) => true,
+            Some(Tab {
+                resource: Resource::Media { .. },
+                ..
+            }) => {
+                viewer.is_some_and(|(kind, _)| matches!(kind, ViewerKind::Image | ViewerKind::Pdf))
+            }
+            _ => false,
+        },
         CommandScope::Viewer(kind) => viewer.is_some_and(|(owner, _)| owner == kind),
         CommandScope::EditableDocument => viewer.is_some_and(|(kind, _)| kind == ViewerKind::Doc),
         // #402: a doc tab whose file is a `.docx`. Gate on the tab's own
