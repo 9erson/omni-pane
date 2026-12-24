@@ -4446,7 +4446,7 @@ impl PdfView {
         use crate::viewer_commands::PdfCommand;
         // The loupe owns Escape while it is up (#462); the find bar's own
         // CloseFind binding answers only once the lens is down.
-        if cmd == PdfCommand::CloseFind && loupe::dismiss(self, cx) {
+        if cmd == PdfCommand::CloseFind && loupe::dismiss(self, Some(window), cx) {
             return;
         }
         if self.permission_dialog.is_some() {
@@ -5406,6 +5406,7 @@ impl PdfView {
         for image in self.thumbnails.clear() {
             cx.drop_image(image, Some(window));
         }
+        loupe::invalidate(self, Some(window), cx);
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
         self.probed = false;
@@ -6317,7 +6318,7 @@ impl PdfView {
             }
             return;
         }
-        let loupe_moved = self.loupe_pointer(event.position);
+        let loupe_moved = self.loupe_pointer(event.position, window, cx);
         self.selection_drag_to(event.position, event.dragging());
         if self.probed && self.error.is_none() && !self.page_sizes.is_empty() {
             self.reveal_hud(window, cx);
@@ -8169,7 +8170,7 @@ impl Render for PdfView {
                 |el| el.child(self.render_hud_overlay(window, cx)),
             )
             .when_some(signature_panel, |el, panel| el.child(panel))
-            .children(self.loupe_lens(cx));
+            .children(self.loupe_lens(window, cx));
 
         div()
             .id("pdf-viewer-menu")

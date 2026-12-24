@@ -182,6 +182,7 @@ impl ImageView {
         self.markup.callout = None;
         self.callout_sub = None;
         self.markup.poly_points.clear();
+        self.loupe.mark_stale();
         self.clamp_current_pan();
     }
 

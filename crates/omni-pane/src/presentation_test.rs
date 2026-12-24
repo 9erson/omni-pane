@@ -280,3 +280,127 @@ fn the_registry_carries_the_462_rows_once() {
     assert_eq!(count("Zoom All to Fit"), 1);
     assert_eq!(count("Actual Size on All"), 1);
 }
+
+#[gpui::test]
+fn image_loupe_encodes_bgra_and_applies_edits(cx: &mut TestAppContext) {
+    let h = harness(cx, "loupe-bgra-edits", |dir| {
+        png(&dir.join("a.png"), 40, 20);
+        vec![dir.join("a.png")]
+    });
+    let view = h.views(cx).into_iter().next().expect("image view");
+
+    // Arm the loupe and wait for the background decode.
+    h.run(
+        cx,
+        Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+            ImageViewCommand::ToggleLoupe,
+        )),
+    );
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let source = view.loupe_source_for_test().expect("loupe source decoded");
+                assert_eq!(source.dimensions(), (40, 20));
+                let tex = view.loupe_sample_texture_for_test((0, 0, 8, 8), window, cx);
+                let bytes = tex.as_bytes(0).expect("BGRA bytes");
+                // Source pixel is RGBA [200, 30, 30, 255]; GPUI expects BGRA [30, 30, 200, 255].
+                assert_eq!(&bytes[..4], &[30, 30, 200, 255]);
+                assert!(view.loupe_rendered_for_test().is_some());
+            });
+        })
+        .unwrap();
+
+    // Rotating the image invalidates the loupe and re-decodes with the edit applied.
+    h.run(
+        cx,
+        Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+            ImageViewCommand::RotateViewCw,
+        )),
+    );
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                // Trigger re-decode via render hook.
+                let _ = view.loupe_lens(window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let source = view
+            .read(cx)
+            .loupe_source_for_test()
+            .expect("loupe re-decoded after edit");
+        assert_eq!(
+            source.dimensions(),
+            (20, 40),
+            "loupe source reflects 90-degree rotation"
+        );
+    });
+}
+
+#[gpui::test]
+fn image_loupe_redecodes_after_reload(cx: &mut TestAppContext) {
+    let h = harness(cx, "loupe-reload", |dir| {
+        png(&dir.join("a.png"), 40, 20);
+        vec![dir.join("a.png")]
+    });
+    let view = h.views(cx).into_iter().next().expect("image view");
+    h.run(
+        cx,
+        Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+            ImageViewCommand::ToggleLoupe,
+        )),
+    );
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).loupe_source_for_test().unwrap().dimensions(),
+            (40, 20)
+        );
+    });
+
+    // Replace the file on disk and reload.
+    png(&h.dir.join("a.png"), 24, 36);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.reload(window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let _ = view.loupe_lens(window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx)
+                .loupe_source_for_test()
+                .expect("re-decoded after reload")
+                .dimensions(),
+            (24, 36)
+        );
+    });
+}
+
+#[gpui::test]
+fn slideshow_stops_cleanly_when_only_slide_is_corrupt(cx: &mut TestAppContext) {
+    let h = harness(cx, "slideshow-corrupt", |dir| {
+        let bad = dir.join("broken.png");
+        std::fs::write(&bad, b"not a valid png").unwrap();
+        vec![bad]
+    });
+    h.run(cx, Command::Slideshow(SlideshowCommand::Start));
+    // Give the background decode and heartbeat a moment to run.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(600));
+    cx.run_until_parked();
+    let active = cx.update(|cx| h.workspace.read(cx).slideshow.active());
+    assert!(
+        !active,
+        "slideshow stops cleanly instead of retrying a corrupt image forever"
+    );
+}

@@ -3393,7 +3393,7 @@ impl ImageView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.loupe.invalidate();
+        self.loupe.invalidate(Some(window), cx);
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
         if self.resize_focused(window, cx) {
@@ -3767,7 +3767,7 @@ impl ImageView {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        if event.keystroke.key == "escape" && self.loupe.dismiss(cx) {
+        if event.keystroke.key == "escape" && self.loupe.dismiss(Some(window), cx) {
             cx.stop_propagation();
             return;
         }
@@ -4344,7 +4344,7 @@ impl Render for ImageView {
             .children(self.signature_picker_overlay(cx))
             .children(self.resize_card(cx))
             .children(self.export_card(cx))
-            .children(self.loupe_lens(cx))
+            .children(self.loupe_lens(window, cx))
             .children(self.adjust_card(cx))
             .children(self.profile_card(cx))
             .children(self.edit_toolbar(cx))

@@ -112,6 +112,9 @@ pub(crate) struct SlideShow {
     /// included.
     anchor: Option<Id>,
     slide: Option<SlideFrame>,
+    /// Positions that failed to decode or load so the heartbeat never retries
+    /// a corrupt slide every 250 ms.
+    failed: std::collections::BTreeSet<(usize, usize)>,
     load: Option<Task<()>>,
     tick: Option<gpui::Task<()>>,
     /// When the current slide was shown; auto-advance measures from here.
@@ -133,10 +136,17 @@ impl SlideShow {
             entered_zen: false,
             anchor: None,
             slide: None,
+            failed: std::collections::BTreeSet::new(),
             load: None,
             tick: None,
             shown_at: None,
             focus: cx.focus_handle(),
+        }
+    }
+
+    fn drop_slide(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if let Some(frame) = self.slide.take() {
+            cx.drop_image(frame.image, window);
         }
     }
 }
@@ -339,7 +349,7 @@ impl Workspace {
                 } else {
                     show.position.previous(items, known_pages)
                 };
-                show.slide = None;
+                show.drop_slide(Some(w), cx);
                 show.load = None;
                 show.pan = (0.0, 0.0);
                 show.shown_at = Some(Instant::now());
@@ -381,6 +391,7 @@ impl Workspace {
             })
             .unwrap_or(0);
         let seconds = self.slideshow.seconds;
+        self.slideshow.drop_slide(Some(w), cx);
         let anchor = Some(self.state.current());
         self.slideshow = SlideShow {
             items,
@@ -396,6 +407,7 @@ impl Workspace {
             entered_zen,
             anchor,
             slide: None,
+            failed: std::collections::BTreeSet::new(),
             load: None,
             tick: None,
             shown_at: None,
@@ -419,6 +431,7 @@ impl Workspace {
         if std::mem::take(&mut self.slideshow.entered_zen) {
             self.state.toggle_zen(&mut self.zen);
         }
+        self.slideshow.drop_slide(Some(w), cx);
         self.slideshow = SlideShow::new(cx);
         self.focus_current(w, cx);
         cx.notify();
@@ -449,7 +462,10 @@ impl Workspace {
                         this.stop_slideshow(w, cx);
                         return true;
                     }
-                    if this.slideshow.slide.is_none() {
+                    let pos = this.slideshow.position;
+                    if this.slideshow.slide.is_none()
+                        && !this.slideshow.failed.contains(&(pos.item, pos.page))
+                    {
                         this.load_slideshow_slide(w, cx);
                     }
                     let interval = this.slideshow.seconds;
@@ -471,14 +487,55 @@ impl Workspace {
         })
     }
 
+    /// Record a failed slide position and skip past it (or stop if every
+    /// slide in the deck has failed) so the heartbeat never spins.
+    fn record_slide_failure(
+        &mut self,
+        position: SlidePosition,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.slideshow.failed.insert((position.item, position.page));
+        self.slideshow.drop_slide(Some(w), cx);
+        let item_count = self.slideshow.items.len();
+        if item_count == 0 {
+            self.stop_slideshow(w, cx);
+            return;
+        }
+        // If every item's first page has failed (or the single item failed),
+        // stop cleanly instead of looping forever.
+        let all_items_failed = (0..item_count).all(|i| self.slideshow.failed.contains(&(i, 0)));
+        if all_items_failed {
+            self.report_toast("Slideshow ended: no readable slides", cx);
+            self.stop_slideshow(w, cx);
+            return;
+        }
+        self.report_toast("Skipped unreadable slide", cx);
+        for _ in 0..item_count {
+            self.run_slideshow(SlideshowCommand::Next, w, cx);
+            let next = self.slideshow.position;
+            if !self.slideshow.failed.contains(&(next.item, next.page)) {
+                break;
+            }
+        }
+    }
+
     /// Kick off the background decode of the slide at the current position.
     fn load_slideshow_slide(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.slideshow.load.is_some() {
             return;
         }
+        let position = self.slideshow.position;
+        if self
+            .slideshow
+            .failed
+            .contains(&(position.item, position.page))
+        {
+            return;
+        }
         enum Job {
             Pixels {
-                dpi: Option<f64>,
+                path_for_dpi: PathBuf,
                 decode: Box<dyn FnOnce() -> Result<image::RgbaImage, String> + Send>,
             },
             Pdf {
@@ -486,48 +543,56 @@ impl Workspace {
                 natural_pt: (f64, f64),
             },
         }
-        let position = self.slideshow.position;
-        let Some(item) = self.slideshow.items.get(position.item) else {
+        let Some(item) = self.slideshow.items.get(position.item).cloned() else {
             return;
         };
-        let job = match item {
+        let job = match &item {
             SlideItem::Image { tab, path, .. } => {
                 let page = position.page;
-                let job = match self.views.get(tab) {
-                    Some(crate::tab_view::TabView::Image(view)) => view.read(cx).slide_job(page),
+                let decode = match self.views.get(tab) {
+                    Some(crate::tab_view::TabView::Image(view)) => {
+                        view.read(cx).slide_job(page).map(|job| job.decode)
+                    }
                     _ => None,
                 }
-                .or_else(|| {
+                .unwrap_or_else(|| {
                     // The tab has no view yet (or not that page decoded):
-                    // read the file's own pixels straight from disk.
-                    omni_core::media_transforms::decode_upright(path)
-                        .ok()
-                        .map(|pixels| crate::viewer::PixelJob {
-                            dimensions: pixels.dimensions(),
-                            decode: Box::new(move || Ok(pixels)),
-                        })
+                    // decode straight from disk on the background executor.
+                    let path = path.clone();
+                    Box::new(move || omni_core::media_transforms::decode_upright(&path))
                 });
-                let Some(job) = job else { return };
-                let dpi = presentation::image_dpi(path);
                 Job::Pixels {
-                    dpi,
-                    decode: job.decode,
+                    path_for_dpi: path.clone(),
+                    decode,
                 }
             }
             SlideItem::File(path) => {
                 let path = path.clone();
-                let dpi = presentation::image_dpi(path.as_path());
+                let path_for_dpi = path.clone();
                 Job::Pixels {
-                    dpi,
+                    path_for_dpi,
                     decode: Box::new(move || omni_core::media_transforms::decode_upright(&path)),
                 }
             }
             SlideItem::Pdf { tab, .. } => {
+                if !self.views.contains_key(tab)
+                    && let Some(Resource::Media { path, state }) =
+                        self.state.tab(*tab).map(|t| t.resource.clone())
+                {
+                    let view = crate::tab_view::TabView::media(path, state, *tab, w, cx);
+                    self.views.insert(*tab, view);
+                }
                 let Some(crate::tab_view::TabView::Pdf(view)) = self.views.get(tab) else {
+                    self.record_slide_failure(position, w, cx);
                     return;
                 };
+                if view.read(cx).slide_error().is_some() {
+                    self.record_slide_failure(position, w, cx);
+                    return;
+                }
                 let page = position.page as u32;
                 let Some((rx, natural_pt)) = view.read(cx).spawn_slide_raster(page) else {
+                    // Still probing on the PDF worker; retry on the next tick.
                     return;
                 };
                 Job::Pdf { rx, natural_pt }
@@ -537,18 +602,23 @@ impl Workspace {
         let metrics = display_metrics(w, cx);
         self.slideshow.load = Some(cx.spawn_in(w, async move |weak, cx| {
             let frame = match job {
-                Job::Pixels { dpi, decode } => {
+                Job::Pixels {
+                    path_for_dpi,
+                    decode,
+                } => {
                     let work = cx.background_executor().spawn(async move {
+                        let dpi = presentation::image_dpi(&path_for_dpi);
                         decode().map(|pixels| {
                             let dimensions = pixels.dimensions();
                             (
                                 crate::viewer::rgba_to_render_image(cap_slide(pixels)),
                                 dimensions,
+                                dpi,
                             )
                         })
                     });
                     match work.await {
-                        Ok((image, dimensions)) => {
+                        Ok((image, dimensions, dpi)) => {
                             let unit = image_points_per_pixel(definition, metrics, dpi);
                             Some(SlideFrame {
                                 image,
@@ -571,12 +641,22 @@ impl Workspace {
                     _ => None,
                 },
             };
-            let _ = weak.update_in(cx, |this, _w, cx| {
+            let _ = weak.update_in(cx, |this, w, cx| {
                 this.slideshow.load = None;
                 if this.slideshow.active() && this.slideshow.position == position {
-                    this.slideshow.slide = frame;
-                    this.slideshow.shown_at = Some(Instant::now());
-                    cx.notify();
+                    match frame {
+                        Some(next) => {
+                            this.slideshow.drop_slide(Some(w), cx);
+                            this.slideshow.slide = Some(next);
+                            this.slideshow.shown_at = Some(Instant::now());
+                            cx.notify();
+                        }
+                        None => {
+                            this.record_slide_failure(position, w, cx);
+                        }
+                    }
+                } else if let Some(stale) = frame {
+                    cx.drop_image(stale.image, Some(w));
                 }
             });
         }));

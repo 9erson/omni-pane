@@ -12,6 +12,11 @@ impl PdfView {
             .filter(|count| *count > 0)
     }
 
+    /// The load error once probing has finished, if opening the PDF failed.
+    pub(crate) fn slide_error(&self) -> Option<&str> {
+        self.probed.then_some(self.error.as_deref()).flatten()
+    }
+
     /// A presentation-quality raster of `page`, answered on the pdfium
     /// worker thread, plus the page's size in points. Sized to fill a
     /// typical full-screen slide without hitting the raster budget cap.
