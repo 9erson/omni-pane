@@ -115,6 +115,7 @@ mod pdf;
 mod reading;
 #[cfg(test)]
 mod reveal_activation_test;
+mod rtf_edit;
 mod save_flow;
 mod settings_panel;
 #[cfg(test)]

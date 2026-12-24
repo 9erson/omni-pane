@@ -27,22 +27,43 @@ impl Drop for Fixture {
     }
 }
 
-const FORMATS: [&str; 2] = ["docx", "odt"];
+const FORMATS: [&str; 3] = ["docx", "odt", "rtf"];
 
 /// A document with one body paragraph per text.
 fn write_document(path: &Path, paragraphs: &[&str]) {
-    if path.extension().unwrap() == "odt" {
-        let body: String = paragraphs
-            .iter()
-            .map(|text| format!("<text:p>{text}</text:p>"))
-            .collect();
-        crate::odt_edit::tests::build_odt(path, &body);
-    } else {
-        let body: String = paragraphs
-            .iter()
-            .map(|text| format!(r#"<w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#))
-            .collect();
-        crate::docx_edit::tests::write_body(path, &body, &[]);
+    match path.extension().unwrap().to_str().unwrap() {
+        "odt" => {
+            let body: String = paragraphs
+                .iter()
+                .map(|text| format!("<text:p>{text}</text:p>"))
+                .collect();
+            crate::odt_edit::tests::build_odt(path, &body);
+        }
+        "rtf" => {
+            use omni_core::document_text::{Paragraph as SharedParagraph, Run};
+            let model = Document {
+                blocks: paragraphs
+                    .iter()
+                    .map(|text| {
+                        Block::Paragraph(SharedParagraph {
+                            runs: vec![Run::plain(*text)],
+                            list: None,
+                            source: Default::default(),
+                        })
+                    })
+                    .collect(),
+            };
+            std::fs::write(path, omni_core::rtf::write_rtf(&model).unwrap()).unwrap();
+        }
+        _ => {
+            let body: String = paragraphs
+                .iter()
+                .map(|text| {
+                    format!(r#"<w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#)
+                })
+                .collect();
+            crate::docx_edit::tests::write_body(path, &body, &[]);
+        }
     }
 }
 
@@ -364,10 +385,10 @@ fn list_and_heading_steps_report_where_the_paragraph_landed(cx: &mut TestAppCont
         assert_eq!(kind(&f.draft(cx)), Some(ListKind::Ordered));
         assert!(f.status(cx).contains("numbered"));
         f.run(cx, DocCommand::CycleHeading);
-        let first = if format == "docx" {
-            "title"
-        } else {
+        let first = if format == "odt" {
             "heading 1"
+        } else {
+            "title"
         };
         assert!(f.status(cx).contains(first), "{format}: {}", f.status(cx));
         f.command(cx, Command::Save);
@@ -431,8 +452,108 @@ fn reading_position_survives_reopening_and_restart(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn rtf_opens_read_only_without_any_edit_or_save_verb(cx: &mut TestAppContext) {
+fn rtf_edits_formats_and_saves_in_the_shared_lifecycle(cx: &mut TestAppContext) {
     use crate::docx::{DocFormat, doc_menu_row_applies};
+    let f = Fixture::open(cx, "letter.rtf", |path| {
+        std::fs::write(
+            path,
+            br"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\colortbl;\red192\green0\blue0;}{\stylesheet{\s0 Normal;}{\s1 heading 1;}}\pard\s1 Title\par\pard plain Caf\'e9\par two}",
+        )
+        .unwrap();
+    });
+    let view = f.view(cx);
+    let rows = cx.update(|cx| view.read(cx).metadata());
+    assert!(
+        rows.contains(&(
+            "Editing".into(),
+            "Styled text · formatting is kept when you save · blank lines start new paragraphs"
+                .into()
+        )),
+        "{rows:?}"
+    );
+    assert_eq!(
+        omni_core::document_text::plain_text(&f.on_disk()),
+        "Title\n\nplain Café\n\ntwo"
+    );
+
+    // Shared rows apply on RTF tabs; DOCX-only rows never appear.
+    let palette: Vec<Command> = f
+        .palette(cx)
+        .into_iter()
+        .filter(|row| matches!(row, Command::Viewer(ViewerCommand::Doc(_))))
+        .collect();
+    assert!(palette.contains(&doc(DocCommand::ZoomIn)));
+    for row in &palette {
+        assert!(doc_menu_row_applies(DocFormat::Rtf, row), "{row:?}");
+    }
+    for verb in [DocCommand::ToggleEdit, DocCommand::SaveEdits] {
+        assert!(palette.contains(&doc(verb)), "{verb:?}");
+        assert!(doc_menu_row_applies(DocFormat::Rtf, &doc(verb)));
+    }
+    for verb in [
+        DocCommand::Bold,
+        DocCommand::Italic,
+        DocCommand::CycleHeading,
+    ] {
+        assert!(!palette.contains(&doc(verb)), "{verb:?} waits for Edit");
+    }
+    for verb in [
+        DocCommand::Export(crate::docx::DocExport::Text),
+        DocCommand::Review(crate::docx::DocPanel::Comments),
+        DocCommand::Review(crate::docx::DocPanel::Revisions),
+        DocCommand::Review(crate::docx::DocPanel::Assets),
+        DocCommand::Review(crate::docx::DocPanel::Compare),
+    ] {
+        assert!(!palette.contains(&doc(verb)), "{verb:?}");
+        assert!(!doc_menu_row_applies(DocFormat::Rtf, &doc(verb)));
+    }
+    let _ = DocFormat::from_path(&f.path);
+
+    // The Preview | Edit toolbar shows like the other formats.
+    let toolbar = cx.update(|cx| {
+        let workspace = f.workspace.read(cx);
+        workspace.tab_toolbar_descriptor(workspace.state.current(), cx)
+    });
+    assert!(toolbar.is_some());
+
+    // Edit: type and commit formatting through the shared commands.
+    f.run(cx, DocCommand::ToggleEdit);
+    assert_eq!(f.text(cx), "Title\n\nplain Café\n\ntwo");
+    let palette: Vec<Command> = f
+        .palette(cx)
+        .into_iter()
+        .filter(|row| matches!(row, Command::Viewer(ViewerCommand::Doc(_))))
+        .collect();
+    assert!(palette.contains(&doc(DocCommand::Bold)));
+    f.select(cx, 7..12);
+    f.key(cx, "cmd-b");
+    f.select(cx, 23..23);
+    f.key(cx, "x");
+    assert_eq!(f.text(cx), "Title\n\nplain Café\n\ntwox");
+    assert!(f.dirty(cx), "formatting alone is an unsaved change");
+    f.command(cx, Command::Save);
+    assert_eq!(f.status(cx), "Saved");
+    assert!(!f.dirty(cx));
+    let saved = f.on_disk();
+    assert_eq!(
+        omni_core::document_text::plain_text(&saved),
+        "Title\n\nplain Café\n\ntwox"
+    );
+    assert!(saved.blocks[1].runs().unwrap()[0].style().bold);
+
+    // Reopen shows the saved state.
+    f.command(cx, Command::Close);
+    f.command(cx, Command::ReopenClosedTab);
+    let reopened = f.on_disk();
+    assert_eq!(
+        omni_core::document_text::plain_text(&reopened),
+        "Title\n\nplain Café\n\ntwox"
+    );
+    assert!(reopened.blocks[1].runs().unwrap()[0].style().bold);
+}
+
+#[gpui::test]
+fn rtf_reports_dropped_features_and_refuses_their_saves(cx: &mut TestAppContext) {
     let f = Fixture::open(cx, "letter.rtf", |path| {
         std::fs::write(
             path,
@@ -442,53 +563,32 @@ fn rtf_opens_read_only_without_any_edit_or_save_verb(cx: &mut TestAppContext) {
     });
     let bytes = std::fs::read(&f.path).unwrap();
     let view = f.view(cx);
-    let notice = cx.update(|cx| view.read(cx).metadata());
-    assert!(notice.contains(&("Preview limits".into(), "Not shown: footnotes.".into())));
-    assert!(notice.contains(&("Editing".into(), "Read-only".into())));
+    let rows = cx.update(|cx| view.read(cx).metadata());
+    assert!(rows.contains(&(
+        "Preview limits".into(),
+        "Saving would drop footnotes. Not shown: footnotes.".into()
+    )));
+    assert!(rows.contains(&("Editing".into(), "Save refused".into())));
     assert_eq!(
         omni_core::document_text::plain_text(&f.on_disk()),
         "Café 日\n\ntwo"
     );
 
-    // No Edit toolbar, and only zoom rows in the palette and menu.
-    let toolbar = cx.update(|cx| {
-        let workspace = f.workspace.read(cx);
-        workspace.tab_toolbar_descriptor(workspace.state.current(), cx)
-    });
-    assert!(toolbar.is_none());
-    let rows: Vec<Command> = f
-        .palette(cx)
-        .into_iter()
-        .filter(|row| matches!(row, Command::Viewer(ViewerCommand::Doc(_))))
-        .collect();
-    assert!(rows.contains(&doc(DocCommand::ZoomIn)));
-    for row in &rows {
-        assert!(doc_menu_row_applies(DocFormat::Rtf, row), "{row:?}");
-    }
-    for verb in [
-        DocCommand::ToggleEdit,
-        DocCommand::SaveEdits,
-        DocCommand::Bold,
-        DocCommand::Export(crate::docx::DocExport::Text),
-    ] {
-        assert!(!rows.contains(&doc(verb)), "{verb:?}");
-        assert!(!doc_menu_row_applies(DocFormat::Rtf, &doc(verb)));
-        f.run(cx, verb);
-    }
-    // Even called directly, neither path does anything.
-    f.window
-        .update(cx, |_, window, cx| {
-            view.update(cx, |view, cx| {
-                view.apply_doc_command(DocCommand::ToggleEdit, window, cx);
-                assert!(!view.is_editing());
-                view.apply_doc_command(DocCommand::SaveEdits, window, cx);
-            });
-        })
-        .unwrap();
-    cx.run_until_parked();
-    assert_eq!(f.status(cx), "RTF files are read-only.");
+    // Editing still opens (simplified), but saving refuses and the file
+    // stays untouched, so the close prompt keeps protecting the draft.
+    f.run(cx, DocCommand::ToggleEdit);
+    f.select(cx, 0..5);
+    f.key(cx, "cmd-b");
+    assert!(f.dirty(cx));
     f.command(cx, Command::Save);
+    assert!(f.status(cx).contains("drop"), "{}", f.status(cx));
+    assert!(f.dirty(cx));
     assert_eq!(std::fs::read(&f.path).unwrap(), bytes);
+    // The DOCX-only export rows stay off the RTF tab even in Edit mode.
+    assert!(
+        !f.palette(cx)
+            .contains(&doc(DocCommand::Export(crate::docx::DocExport::Text)))
+    );
 }
 
 #[test]
@@ -529,6 +629,21 @@ fn the_outline_navigates_every_format_and_word_panels_stay_on_word(cx: &mut Test
                         text(2)
                     ),
                 );
+            } else if format == "rtf" {
+                // \s is a paragraph style: every filler \par needs its own
+                // \pard reset, or it inherits the previous heading style.
+                let body = format!(
+                    r"\pard\s1 One\par{}\pard\s3 Two\par{}",
+                    "\\pard\\par".repeat(60),
+                    "\\pard\\par".repeat(60)
+                );
+                std::fs::write(
+                    path,
+                    format!(
+                        r"{{\rtf1\ansi{{\stylesheet{{\s0 Normal;}}{{\s1 heading 1;}}{{\s3 heading 3;}}}}{body}}}"
+                    ),
+                )
+                .unwrap();
             } else {
                 let text = |n: usize| -> String {
                     filler(n)
@@ -771,6 +886,8 @@ fn table_cells_edit_and_save_in_both_formats(cx: &mut TestAppContext) {
                     path,
                     r#"<text:p>x</text:p><table:table xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><table:table-row><table:table-cell><text:p>a</text:p></table:table-cell><table:table-cell><text:p>b</text:p></table:table-cell></table:table-row></table:table>"#,
                 );
+            } else if format == "rtf" {
+                std::fs::write(path, br"{\rtf1\ansi x\par\trowd\intbl a\cell b\cell\row}").unwrap();
             } else {
                 crate::docx_edit::tests::write_body(
                     path,

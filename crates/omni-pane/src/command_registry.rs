@@ -119,8 +119,8 @@ pub(crate) enum CommandScope {
     /// carries the `.docx` extension, so review panels and Word exports stay
     /// off ODT tabs while shared doc rows remain.
     DocxDocument,
-    /// Edit and save verbs (#542): a doc tab in a format that can be
-    /// written. RTF is read-only and never offers them.
+    /// Edit and save verbs (#542): the active tab is a doc tab. Every doc
+    /// format is editable (#402/#404); per-format refusals surface at save.
     EditableDocument,
 }
 
@@ -2566,9 +2566,7 @@ pub(crate) fn scope_applies(
             })
         ),
         CommandScope::Viewer(kind) => viewer.is_some_and(|(owner, _)| owner == kind),
-        CommandScope::EditableDocument => viewer.is_some_and(|(kind, path)| {
-            kind == ViewerKind::Doc && crate::docx::DocFormat::from_path(path).is_editable()
-        }),
+        CommandScope::EditableDocument => viewer.is_some_and(|(kind, _)| kind == ViewerKind::Doc),
         // #402: a doc tab whose file is a `.docx`. Gate on the tab's own
         // extension — the format the viewer loaded — not on the active path.
         CommandScope::DocxDocument => viewer.is_some_and(|(kind, path)| {

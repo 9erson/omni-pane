@@ -172,13 +172,13 @@ pub(crate) struct DocxDocument {
 type Pictures = std::collections::BTreeMap<String, usize>;
 
 /// Which word-processor format a doc tab holds (#402). DOCX keeps its
-/// review panels and Word exports; ODT shares the reading/edit/save
+/// review panels and Word exports; ODT and RTF share the reading/edit/save
 /// lifecycle with per-format gating for the DOCX-only verbs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DocFormat {
     Docx,
     Odt,
-    /// Open-only (#542): no Edit mode and no save path.
+    /// Edits and saves in place through the omni-core RTF writer (#404).
     Rtf,
 }
 
@@ -189,10 +189,6 @@ impl DocFormat {
             Some("RTF") => Self::Rtf,
             _ => Self::Docx,
         }
-    }
-
-    pub(crate) fn is_editable(self) -> bool {
-        self != Self::Rtf
     }
 
     /// Label used in viewer status messages ("Word document"/"ODT document").
@@ -206,8 +202,9 @@ impl DocFormat {
 }
 
 /// #402 per-format applicability for doc viewer menu rows: the shared rows
-/// (zoom, edit/preview toggle, save) apply on every doc tab, while the
-/// DOCX-only review panels and Word exports never appear on ODT tabs.
+/// (zoom, edit/preview toggle, save, formatting) apply on every doc tab,
+/// while the DOCX-only review panels and Word exports never appear on ODT
+/// or RTF tabs.
 pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands::Command) -> bool {
     let crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(cmd)) = command
     else {
@@ -216,8 +213,6 @@ pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands:
     match cmd {
         DocCommand::Review(DocPanel::Outline) => true,
         DocCommand::Review(_) | DocCommand::Export(_) => format == DocFormat::Docx,
-        DocCommand::ToggleEdit | DocCommand::SaveEdits => format.is_editable(),
-        command if command.needs_edit_mode() => format.is_editable(),
         _ => true,
     }
 }
@@ -707,6 +702,10 @@ impl DocxDocument {
         if self.format == DocFormat::Rtf {
             if self.truncated {
                 notes.push("Preview truncated. The rest of this file is not shown.".to_owned());
+            }
+            // A copy-only verdict names what a save would drop (#404).
+            if let Some(refusal) = &self.save_refusal {
+                notes.push(refusal.clone());
             }
             if !self.review.omitted.is_empty() {
                 notes.push(format!("Not shown: {}.", self.review.omitted.join(", ")));
@@ -1547,11 +1546,24 @@ fn load_rtf(path: &Path) -> Result<(DocxDocument, Revision), String> {
         .read_to_end(&mut bytes)
         .map_err(failed)?;
     let rtf = omni_core::rtf::read_rtf(&bytes).map_err(|err| err.to_string())?;
-    let mut doc = doc_document_from_model(DocFormat::Rtf, &rtf.model, &Pictures::new());
-    doc.truncated = rtf.truncated;
-    doc.review.omitted = rtf.omissions;
+    let doc = doc_document_from_rtf(rtf);
     revision.check(path)?;
     Ok((doc, revision))
+}
+
+/// Maps an RTF document into the viewer, with its save verdict and the
+/// omission notices the reader reported (#404).
+fn doc_document_from_rtf(rtf: omni_core::rtf::RtfDocument) -> DocxDocument {
+    let mut doc = doc_document_from_model(DocFormat::Rtf, &rtf.model, &Pictures::new());
+    (doc.mode, doc.save_refusal) = match omni_core::rtf::save_verdict(&rtf) {
+        omni_core::document_text::SaveVerdict::Editable => (EditMode::Styled, None),
+        omni_core::document_text::SaveVerdict::CopyOnly { reason } => {
+            (EditMode::CopyOnly, Some(reason))
+        }
+    };
+    doc.truncated = rtf.truncated;
+    doc.review.omitted = rtf.omissions;
+    doc
 }
 
 /// Loads an `.odt` package through `omni_core::odt` and maps the shared
@@ -1783,8 +1795,6 @@ const BODY_LINE_HEIGHT: f32 = 1.55;
 const IMAGE_MAX_HEIGHT: f32 = 480.;
 const LIST_LEVEL_INDENT: f32 = 20.;
 const LIST_MARKER_WIDTH: f32 = 26.;
-
-const RTF_READ_ONLY: &str = "RTF files are read-only.";
 
 /// The authored size the reading size stands for: Word's default body size.
 const BODY_POINTS: f32 = 11.;
@@ -2799,8 +2809,8 @@ impl DocxView {
         let Some(range) = self.edit_target(window, cx) else {
             return;
         };
-        // ODT has no title level to store.
-        let title = self.format == DocFormat::Docx;
+        // ODT has no title level to store; DOCX and RTF do.
+        let title = self.format != DocFormat::Odt;
         let mut level = None;
         let _ = self.draft.edit(range.clone(), |doc| {
             level = document_text::cycle_heading(doc, range.clone(), title);
@@ -3052,10 +3062,6 @@ impl DocxView {
     }
 
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.format.is_editable() {
-            self.status(RTF_READ_ONLY, cx);
-            return;
-        }
         self.panel = None;
         if !self.editing && !self.edit_loaded {
             let Some(doc) = self.doc.clone() else {
@@ -3111,9 +3117,7 @@ impl DocxView {
                 .clone()
                 .unwrap_or_else(|| format!("Cannot save this {}.", format.label())),
         };
-        let failure = if !self.format.is_editable() {
-            Some(RTF_READ_ONLY.to_owned())
-        } else if self.shell.flow.is_saving() {
+        let failure = if self.shell.flow.is_saving() {
             Some("A save is already in progress.".to_owned())
         } else if !self.edit_loaded || self.basis.is_none() || self.loaded.is_none() {
             Some("Load the document in Edit before saving.".to_owned())
@@ -3168,7 +3172,11 @@ impl DocxView {
                     .map(|(saved, revision)| {
                         (doc_document_from_odt(saved, &basis.pictures), revision)
                     }),
-                    DocFormat::Rtf => Err(RTF_READ_ONLY.to_owned()),
+                    // The guarded RTF save rewrites the file, verifies the
+                    // staged bytes by reparsing them, and hands back the
+                    // saved document (#404).
+                    DocFormat::Rtf => crate::rtf_edit::save_rtf_atomic(&path, expected, &draft)
+                        .map(|(saved, revision)| (doc_document_from_rtf(saved), revision)),
                 };
                 result
                     .map(|(mut doc, revision)| {
@@ -3271,8 +3279,9 @@ impl DocxView {
             rows.push((
                 "Editing".into(),
                 match (self.format, doc.mode) {
-                    (DocFormat::Rtf, _) => "Read-only".into(),
-                    (DocFormat::Odt, EditMode::CopyOnly) => "Save refused".into(),
+                    (_, EditMode::CopyOnly) if self.format != DocFormat::Docx => {
+                        "Save refused".into()
+                    }
                     _ => doc.mode.label().into(),
                 },
             ));
@@ -3885,9 +3894,6 @@ impl TabCapabilities for gpui::Entity<DocxView> {
     ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
         use omni_core::tab_toolbar::ToolbarViewKind;
         let view = self.read(cx);
-        if !view.format.is_editable() {
-            return None;
-        }
         Some((ToolbarViewKind::Word, view.is_editing(), view.is_dirty(cx)))
     }
 
@@ -4099,9 +4105,9 @@ impl Render for DocxView {
         if let Some(doc) = &self.doc {
             if self.editing {
                 // The CopyOnly label's "export a copy" guidance is a DOCX
-                // verb; ODT refusals point at the save-honesty reason.
+                // verb; ODT and RTF refusals point at the save-honesty reason.
                 match (self.format, doc.mode) {
-                    (DocFormat::Odt, EditMode::CopyOnly) => messages
+                    (_, EditMode::CopyOnly) if self.format != DocFormat::Docx => messages
                         .push("Save refused — this document has features that would drop.".into()),
                     _ => messages.push(doc.mode.label().to_string()),
                 }
