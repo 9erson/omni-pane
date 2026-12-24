@@ -1019,8 +1019,43 @@ impl Render for Workspace {
             None
         };
         let mut metadata = Vec::new();
+        let mut outline_data = omni_core::source_info::OutlineData::default();
+        let mut outline_editor_target: Option<(Id, Id, u64)> = None;
+        let mut outline_doc_target: Option<Id> = None;
         let mut folder_stats_card: Option<(crate::files::FolderStats, Option<String>)> = None;
         let mut folder_stats_loading = false;
+        if self.state.inspector() && inspected.is_none() && summary.is_none() {
+            if let Some(tab) = self.state.tab(current) {
+                match &tab.resource {
+                    Resource::Editor(id)
+                        if self
+                            .views
+                            .get(&current)
+                            .is_some_and(|v| v.as_editor().is_some()) =>
+                    {
+                        if let Some(buffer) = self.buffers.get(*id) {
+                            let language = self.editor_language(*id);
+                            let data = self.source_info.outline(&language, buffer.text());
+                            if !data.entries.is_empty() {
+                                outline_data = data;
+                                outline_editor_target = Some((current, *id, buffer.revision()));
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(crate::tab_view::TabView::Doc(doc_view)) =
+                            self.views.get(&current)
+                        {
+                            let data = doc_view.read(cx).inspector_outline();
+                            if !data.entries.is_empty() {
+                                outline_data = data;
+                                outline_doc_target = Some(current);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.state.inspector() && self.inspector_sections.metadata {
             if let Some(summary) = &summary {
                 metadata = crate::inspector::summary_rows(summary);
@@ -1643,6 +1678,97 @@ impl Render for Workspace {
                                     cx,
                                 ))
                                 .when(sections.preview, |d| d.children(preview_el).child(title_el))
+                                // #520/#521/#522: Outline section — hidden
+                                // completely when the active tab has no
+                                // outline entries.
+                                .when(!outline_data.entries.is_empty(), |d| {
+                                    let truncated = outline_data.truncated;
+                                    d.child(self.inspector_section_header(
+                                        "outline",
+                                        "Outline",
+                                        sections.outline,
+                                        crate::inspector::InspectorSection::Outline,
+                                        cx,
+                                    ))
+                                    .when(sections.outline, |d| {
+                                        d.children(outline_data.entries.into_iter().enumerate().map(
+                                            |(i, entry)| {
+                                                let indent =
+                                                    f32::from(entry.level.saturating_sub(1)) * 10.0;
+                                                let editor_target = outline_editor_target;
+                                                let doc_target = outline_doc_target;
+                                                let byte_offset = entry.byte_offset;
+                                                let line = entry.line;
+                                                div()
+                                                    .id(("inspector-outline", i))
+                                                    .mt_0p5()
+                                                    .pl(px(4.0 + indent))
+                                                    .pr_1()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_size(px(12.))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(cx.theme().muted))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(entry.label),
+                                                    )
+                                                    .when(editor_target.is_some(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(px(10.))
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(line.to_string()),
+                                                        )
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, w, cx| {
+                                                            if let Some((tab, doc, rev)) =
+                                                                editor_target
+                                                            {
+                                                                this.jump_to_editor_outline(
+                                                                    tab,
+                                                                    doc,
+                                                                    rev,
+                                                                    byte_offset,
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            } else if let Some(tab) = doc_target {
+                                                                this.jump_to_doc_outline(
+                                                                    tab,
+                                                                    byte_offset,
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
+                                            },
+                                        ))
+                                        .when(truncated, |d| {
+                                            d.child(
+                                                div()
+                                                    .mt_1()
+                                                    .px_1()
+                                                    .text_size(px(11.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(
+                                                        omni_core::source_info::OUTLINE_LIMIT_MARKER,
+                                                    ),
+                                            )
+                                        })
+                                    })
+                                })
                                 // Transforms section: rendered only when the
                                 // descriptor offers at least one verb; buttons
                                 // dispatch through the unified command runner.

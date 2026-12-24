@@ -367,3 +367,95 @@ fn click_to_copy_metadata_writes_full_value_and_toast_but_skips_notice_and_headi
         "clipboard unchanged by non-copyable rows"
     );
 }
+
+#[gpui::test]
+fn outline_jump_activates_split_tab_and_lands_cursor_on_symbol(cx: &mut TestAppContext) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "omni-inspector-outline-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rs_path = dir.join("lib.rs");
+    let source = "struct First;\n\npub fn target_fn() {}\n";
+    std::fs::write(&rs_path, source).unwrap();
+    let rs_path = rs_path.canonicalize().unwrap();
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        cx.set_global(Database(db));
+        crate::commands::install(cx);
+    });
+    let slot: WorkspaceSlot = Default::default();
+    let slot_for_window = slot.clone();
+    let window = cx.add_window(|window, cx| {
+        let workspace = cx.new(|cx| {
+            Workspace::new(
+                1,
+                omni_core::Session::default(),
+                vec![rs_path.clone()],
+                window,
+                cx,
+            )
+        });
+        *slot_for_window.borrow_mut() = Some(workspace.clone());
+        Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = take_workspace(&slot);
+
+    let (rs_tab, rs_doc, rs_rev, target_offset) = cx.update(|cx| {
+        workspace.update(cx, |workspace, _| {
+            let tab = workspace.state.current();
+            let doc = match &workspace.state.tabs()[&tab].resource {
+                omni_core::Resource::Editor(id) => *id,
+                other => panic!("expected editor tab, got {other:?}"),
+            };
+            let buf = workspace.buffers.get(doc).unwrap();
+            let outline = workspace.source_info.outline("rust", buf.text());
+            let entry = outline
+                .entries
+                .iter()
+                .find(|e| e.label == "pub target_fn")
+                .expect("target_fn in outline");
+            (tab, doc, buf.revision(), entry.byte_offset)
+        })
+    });
+
+    // Split right so focus moves to a different pane and tab.
+    run_as_button_does(&window, &workspace, cx, Command::SplitRight);
+    cx.run_until_parked();
+    let current_after_split = cx.update(|cx| workspace.read(cx).state.current());
+    assert_ne!(current_after_split, rs_tab, "split focused the new pane");
+
+    // Clicking the outline entry activates `rs_tab` across the split and lands cursor on line 3.
+    let jumped = window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.jump_to_editor_outline(rs_tab, rs_doc, rs_rev, target_offset, window, cx)
+            })
+        })
+        .unwrap();
+    assert!(jumped);
+    cx.run_until_parked();
+
+    let (active_tab, cursor_line) = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let tab = ws.state.current();
+        let line = ws
+            .views
+            .get(&tab)
+            .and_then(|v| v.as_editor())
+            .map(|input| input.read(cx).cursor_position().line)
+            .unwrap();
+        (tab, line)
+    });
+    assert_eq!(active_tab, rs_tab, "outline jump activated the source tab");
+    assert_eq!(
+        cursor_line, 2,
+        "0-based line 2 == 1-based line 3 (pub fn target_fn)"
+    );
+}

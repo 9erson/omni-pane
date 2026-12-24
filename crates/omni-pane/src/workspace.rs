@@ -223,6 +223,58 @@ impl Workspace {
         None
     }
 
+    /// #520/#521: revision-guarded editor outline jump — activates `tab`
+    /// (including across splits) and moves the editor cursor to `byte_offset`.
+    pub(super) fn jump_to_editor_outline(
+        &mut self,
+        tab: Id,
+        doc: Id,
+        revision: u64,
+        byte_offset: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.current() != tab {
+            self.activate(tab, w, cx);
+        }
+        if self
+            .buffers
+            .get(doc)
+            .is_none_or(|b| b.revision() != revision)
+        {
+            return false;
+        }
+        use gpui_component::RopeExt as _;
+        let Some(input) = self.views.get(&tab).and_then(TabView::as_editor).cloned() else {
+            return false;
+        };
+        let position = input.read(cx).text().offset_to_position(byte_offset);
+        input.update(cx, |input, cx| input.set_cursor_position(position, w, cx));
+        let handle = input.read(cx).focus_handle(cx);
+        w.focus(&handle);
+        true
+    }
+
+    /// #522: document-viewer outline jump — activates `tab` and scrolls the
+    /// DOCX/ODT reading view to the heading's addressable block anchor.
+    pub(super) fn jump_to_doc_outline(
+        &mut self,
+        tab: Id,
+        entry: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.current() != tab {
+            self.activate(tab, w, cx);
+        }
+        let Some(crate::tab_view::TabView::Doc(doc_view)) = self.views.get(&tab) else {
+            return false;
+        };
+        let doc_view = doc_view.clone();
+        doc_view.update(cx, |view, cx| view.open_heading(entry, cx));
+        true
+    }
+
     /// #518: lazily query git branch and per-file state on the background
     /// executor; returns empty rows outside repositories or without git.
     pub(super) fn inspector_git_rows(

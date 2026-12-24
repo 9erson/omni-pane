@@ -16,15 +16,17 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InspectorSection {
     Preview,
+    Outline,
     Transforms,
     Metadata,
 }
 
-/// Per-window collapse state for the Inspector's three sections. Defaults
+/// Per-window collapse state for the Inspector's four sections. Defaults
 /// fully expanded; runtime-only — never persisted to the session store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InspectorSections {
     pub(crate) preview: bool,
+    pub(crate) outline: bool,
     pub(crate) transforms: bool,
     pub(crate) metadata: bool,
 }
@@ -33,6 +35,7 @@ impl Default for InspectorSections {
     fn default() -> Self {
         Self {
             preview: true,
+            outline: true,
             transforms: true,
             metadata: true,
         }
@@ -45,6 +48,7 @@ impl InspectorSections {
     pub(crate) fn toggle(&mut self, section: InspectorSection) -> bool {
         let slot = match section {
             InspectorSection::Preview => &mut self.preview,
+            InspectorSection::Outline => &mut self.outline,
             InspectorSection::Transforms => &mut self.transforms,
             InspectorSection::Metadata => &mut self.metadata,
         };
@@ -682,10 +686,18 @@ mod sections_tests {
     #[test]
     fn sections_default_fully_expanded_and_toggle_independently() {
         let mut s = InspectorSections::default();
+        assert!(s.preview && s.outline && s.transforms && s.metadata);
+        assert!(!s.toggle(InspectorSection::Outline));
+        assert!(!s.outline);
         assert!(s.preview && s.transforms && s.metadata);
+        assert!(s.toggle(InspectorSection::Outline));
+        assert!(s.outline);
         assert!(!s.toggle(InspectorSection::Transforms));
         assert!(!s.transforms);
-        assert!(s.preview && s.metadata, "other sections untouched");
+        assert!(
+            s.preview && s.outline && s.metadata,
+            "other sections untouched"
+        );
         assert!(s.toggle(InspectorSection::Transforms));
         assert!(s.transforms);
     }
