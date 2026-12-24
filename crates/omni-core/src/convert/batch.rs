@@ -12,6 +12,7 @@ use super::{
     base_output_name, exec, fidelity_notes, registry_routes, resolve_route, schema,
 };
 use crate::jobs::{Collision, ConcurrencyClass, Job, JobContext, JobKind, JobStage};
+use crate::media_transforms::size_delta_summary;
 use crate::tools::ToolCapabilities;
 
 /// One selected path, inspected once. `problem` is set when it can never be
@@ -340,9 +341,12 @@ impl BatchPlan {
             }
             _ => "Batch Optimize".to_owned(),
         };
+        let count = self.items.len();
         let sources: Vec<PathBuf> = self.items.iter().map(|i| i.source.clone()).collect();
         let plans: HashMap<PathBuf, ItemPlan> =
             self.items.into_iter().map(|i| (i.source, i.plan)).collect();
+        // Running (files, bytes before, bytes after) of an Optimize batch.
+        let totals = std::sync::Mutex::new((0u64, 0u64, 0u64));
         Job::new(
             JobKind::BatchConvert,
             class,
@@ -354,7 +358,22 @@ impl BatchPlan {
                     provider,
                     wanted,
                     values,
-                }) => run_item(ctx, source, *target, *provider, wanted, values),
+                }) => {
+                    let output = run_item(ctx, source, *target, *provider, wanted, values)?;
+                    if operation == OperationKind::Optimize {
+                        let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+                        let mut totals = totals.lock().unwrap_or_else(|e| e.into_inner());
+                        totals.0 += 1;
+                        totals.1 += len(source);
+                        totals.2 += len(&output);
+                        ctx.completion_message(format!(
+                            "Optimized {} of {count} files ({})",
+                            totals.0,
+                            size_delta_summary(totals.1, totals.2)
+                        ));
+                    }
+                    Ok(())
+                }
                 Some(ItemPlan::Skip(reason)) => {
                     ctx.skip(reason.clone());
                     Ok(())
@@ -372,17 +391,17 @@ fn run_item(
     provider: RouteProvider,
     wanted: &Path,
     values: &OptionValues,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let parent = wanted.parent().unwrap_or_else(|| Path::new("."));
     let name = wanted.file_name().ok_or("Missing file name")?;
     let name = name.to_string_lossy();
     let publish = |staged: &Path| ctx.publish(staged, wanted, Collision::NumberFrom(1));
-    match provider {
+    let output = match provider {
         RouteProvider::Image { target } => {
             let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
             let staged = stage.file(&name);
             exec::execute_image(source, &staged, target, values)?;
-            publish(&staged)?;
+            publish(&staged)?
         }
         RouteProvider::TextExport { export } => {
             let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
@@ -391,12 +410,12 @@ fn run_item(
             let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
             let staged = stage.file(&name);
             std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
-            publish(&staged)?;
+            publish(&staged)?
         }
         RouteProvider::Audio { target } => {
             let (_stage, staged) =
                 exec::execute_audio(source, parent, target, values, &|| ctx.is_cancelled())?;
-            publish(&staged)?;
+            publish(&staged)?
         }
         RouteProvider::Video { target } => {
             let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
@@ -409,7 +428,7 @@ fn run_item(
                 &|| ctx.is_cancelled(),
                 &|fraction| ctx.fraction(fraction),
             )?;
-            publish(&staged)?;
+            publish(&staged)?
         }
         RouteProvider::Ffmpeg { target } => {
             let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
@@ -423,13 +442,13 @@ fn run_item(
                 &|| ctx.is_cancelled(),
                 &|fraction| ctx.fraction(fraction),
             )?;
-            publish(&staged)?;
+            publish(&staged)?
         }
         RouteProvider::PlannedOnly => {
             return Err(format!("{} output is not available yet", target.label()));
         }
-    }
-    Ok(())
+    };
+    Ok(output)
 }
 
 #[cfg(test)]

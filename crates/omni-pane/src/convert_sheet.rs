@@ -1038,7 +1038,10 @@ impl Workspace {
                         .unwrap_or_else(|| format!("output.{}", target.extension()));
                     let staged = stage.file(&name);
                     convert::exec::execute_image(source, &staged, target, &values)?;
-                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                    let output = ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                    if operation == OperationKind::Optimize {
+                        ctx.completion_message(crate::jobs::size_delta_message(source, &output));
+                    }
                     Ok(())
                 },
             ),

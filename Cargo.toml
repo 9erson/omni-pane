@@ -33,3 +33,11 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package."png"]
 opt-level = 3
+[profile.dev.package."oxipng"]
+opt-level = 3
+[profile.dev.package."libdeflate-sys"]
+opt-level = 3
+[profile.dev.package."libwebp-sys"]
+opt-level = 3
+[profile.dev.package."color_quant"]
+opt-level = 3

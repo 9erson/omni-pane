@@ -8,15 +8,17 @@ use crate::audio_edit::convert::{
     Conversion as AudioConversion, Stage as AudioStage, Target as AudioTarget,
 };
 use crate::export::Export;
+use crate::icon_bundle::{ICNS_SIZES, ICO_SIZES, encode_icns, encode_ico};
 use crate::image_encode::{
     ColorSpace, EncodeOptions, FitMode, ImageEncoder, TOO_LARGE, TiffCompression, apply_fit,
     platform_encoder,
 };
 use crate::image_export::{ExportFormat, flatten};
 use crate::media_transforms::{
-    SourceImageFormat, decode_native_image, decode_upright, exceeds_pixel_cap, resize_rgba,
-    source_format_for,
+    SourceImageFormat, decode_native_image, decode_upright, exceeds_pixel_cap, exif_orientation,
+    resize_rgba, source_format_for,
 };
+use crate::raster_optimize::{encode_webp, optimize_png, quantize};
 use image::{DynamicImage, ImageFormat as ImgFmt, RgbaImage};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -51,9 +53,10 @@ fn opt_matte(values: &OptionValues) -> [u8; 3] {
         .unwrap_or([255, 255, 255])
 }
 
-/// Renders an SVG file to straight-alpha pixels at its own size. The renderer
-/// lives in the app crate, which registers it here.
-pub type SvgRasterizer = fn(&Path) -> Result<RgbaImage, String>;
+/// Renders an SVG file to straight-alpha pixels at its own size, scaled up so
+/// the longer side is at least the given length. The renderer lives in the app
+/// crate, which registers it here.
+pub type SvgRasterizer = fn(&Path, u32) -> Result<RgbaImage, String>;
 
 static SVG_RASTERIZER: OnceLock<SvgRasterizer> = OnceLock::new();
 
@@ -144,12 +147,19 @@ pub fn execute_image_with(
     let keep_alpha = opt_bool(values, "keep_alpha", true);
     let matte = opt_matte(values);
     let resize_percent = opt_int(values, "resize_percent", 100).clamp(10, 100) as f64 / 100.0;
+    let icon_sizes = icon_sizes(target, values);
+
+    if let Some(level) = direct_png_level(source, target, values) {
+        let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+        return write_staged(staged, &optimize_png(&bytes, level)?);
+    }
 
     let mut rgba = if FormatId::from_path(source) == Some(FormatId::Svg) {
         let rasterize = SVG_RASTERIZER
             .get()
             .ok_or("SVG rendering is unavailable in this process")?;
-        rasterize(source)?
+        let largest = icon_sizes.iter().flatten().copied().max();
+        rasterize(source, largest.unwrap_or(0))?
     } else if source_format_for(source).is_some_and(SourceImageFormat::is_native_decode_only) {
         decode_native_image(source, None)?.into_rgba8()
     } else {
@@ -173,9 +183,23 @@ pub fn execute_image_with(
         rgba = apply_fit(rgba, size, mode)?;
     }
 
+    if let Some(sizes) = icon_sizes {
+        let bytes = if target == FormatId::Ico {
+            encode_ico(&rgba, &sizes)?
+        } else {
+            encode_icns(&rgba, &sizes)?
+        };
+        return write_staged(staged, &bytes);
+    }
+
     let must_flatten = !target.supports_alpha() || !keep_alpha;
     if must_flatten {
         rgba = flatten(rgba, matte);
+    }
+
+    if target == FormatId::Png && opt_bool(values, "quantize", false) {
+        let colors = opt_int(values, "colors", 256).clamp(2, 256) as usize;
+        rgba = quantize(rgba, colors);
     }
 
     // The built-in encoders stay in charge of PNG and JPEG unless an option
@@ -199,22 +223,21 @@ pub fn execute_image_with(
         None => None,
     };
 
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(staged)
-        .map_err(|e| e.to_string())?;
-    let mut writer = std::io::BufWriter::new(file);
-    let encoded = match target {
-        _ if platform_bytes.is_some() => writer
-            .write_all(&platform_bytes.unwrap_or_default())
-            .map_err(|e| e.to_string()),
+    if let Some(bytes) = platform_bytes {
+        return match png_level(values) {
+            Some(level) if target == FormatId::Png => {
+                write_staged(staged, &optimize_png(&bytes, level)?)
+            }
+            _ => write_staged(staged, &bytes),
+        };
+    }
+
+    let mut writer = std::io::Cursor::new(Vec::new());
+    match target {
         FormatId::Jpeg => {
-            let mut encoder =
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality);
-            encoder
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality)
                 .encode_image(&DynamicImage::ImageRgba8(rgba))
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
         }
         FormatId::Png => {
             let encoder = image::codecs::png::PngEncoder::new_with_quality(
@@ -224,33 +247,88 @@ pub fn execute_image_with(
             );
             DynamicImage::ImageRgba8(rgba)
                 .write_with_encoder(encoder)
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
         }
-        FormatId::WebP => DynamicImage::ImageRgba8(rgba)
-            .write_to(&mut writer, ImgFmt::WebP)
-            .map_err(|e| e.to_string()),
+        FormatId::WebP => {
+            let lossless = opt_bool(values, "lossless", true);
+            return write_staged(staged, &encode_webp(&rgba, lossless, quality)?);
+        }
         FormatId::Bmp => DynamicImage::ImageRgba8(rgba)
             .write_to(&mut writer, ImgFmt::Bmp)
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.to_string())?,
         FormatId::Tiff => DynamicImage::ImageRgba8(rgba)
             .write_to(&mut writer, ImgFmt::Tiff)
-            .map_err(|e| e.to_string()),
-        other => Err(format!(
-            "Built-in image encoder does not support {}",
-            other.label()
-        )),
-    };
-    let result = match encoded {
-        Ok(()) => writer.flush().map_err(|e| e.to_string()).and_then(|()| {
-            let file = writer.into_inner().map_err(|e| e.error().to_string())?;
-            file.sync_all().map_err(|e| e.to_string())
-        }),
-        Err(err) => Err(err),
-    };
-    if result.is_err() {
-        let _ = std::fs::remove_file(staged);
+            .map_err(|e| e.to_string())?,
+        other => {
+            return Err(format!(
+                "Built-in image encoder does not support {}",
+                other.label()
+            ));
+        }
     }
-    result
+    let bytes = writer.into_inner();
+    match png_level(values) {
+        Some(level) if target == FormatId::Png => {
+            write_staged(staged, &optimize_png(&bytes, level)?)
+        }
+        _ => write_staged(staged, &bytes),
+    }
+}
+
+/// oxipng preset, present only on routes that optimize.
+fn png_level(values: &OptionValues) -> Option<u8> {
+    values
+        .get("optimize_level")
+        .and_then(OptionValue::as_int)
+        .map(|level| level.clamp(0, 6) as u8)
+}
+
+/// The level to run oxipng straight on the source bytes, which keeps 16-bit
+/// depth, animation and the colour profile. `None` when any option changes
+/// pixels or the file needs turning upright.
+fn direct_png_level(source: &Path, target: FormatId, values: &OptionValues) -> Option<u8> {
+    let level = png_level(values)?;
+    let untouched = target == FormatId::Png
+        && source_format_for(source) == Some(SourceImageFormat::Png)
+        && exif_orientation(source) == 1
+        && !opt_bool(values, "quantize", false)
+        && opt_bool(values, "keep_alpha", true)
+        && opt_int(values, "resize_percent", 100) >= 100
+        && fit_request(values).is_none()
+        && opt_int(values, "dpi", 0) == 0
+        && opt_choice(values, "color_space", "srgb") == "srgb";
+    let within_cap =
+        image::image_dimensions(source).is_ok_and(|(w, h)| !exceeds_pixel_cap(w.into(), h.into()));
+    (untouched && within_cap).then_some(level)
+}
+
+/// The requested slots of an icon target, `None` for other targets.
+fn icon_sizes(target: FormatId, values: &OptionValues) -> Option<Vec<u32>> {
+    let all: &[u32] = match target {
+        FormatId::Ico => &ICO_SIZES,
+        FormatId::Icns => &ICNS_SIZES,
+        _ => return None,
+    };
+    Some(
+        all.iter()
+            .copied()
+            .filter(|size| opt_bool(values, &format!("size_{size}"), true))
+            .collect(),
+    )
+}
+
+/// Exclusively create `staged` and write `bytes`, leaving nothing on failure.
+fn write_staged(staged: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staged)
+        .map_err(|e| e.to_string())?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(staged);
+        e.to_string()
+    })
 }
 
 /// Convert or optimize text/config `content` into bytes using the registered

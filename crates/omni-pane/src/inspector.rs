@@ -732,7 +732,7 @@ pub(crate) fn inspector_rows(
 /// The applicable Inspector transform rows for the active tab, in registry
 /// order: the text transforms on any editor tab, the JSON and HTML verbs on
 /// those editors, the image transform presets on Image tabs
-/// (`convert_preset_applies` per source format, so no Compress on PNG), the
+/// (`convert_preset_applies` per source format, Compress on JPEG, WebP and PNG), the
 /// PDF merge, permissions and recognition actions, and the WAV edit copy and
 /// technical details on Audio tabs. Marked exports are left to File > Export.
 /// An empty list for every other tab kind hides the Transforms section.
@@ -946,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn png_tab_lists_exactly_the_applicable_presets_no_convert_to_self_no_compress() {
+    fn png_tab_lists_exactly_the_applicable_presets_no_convert_to_self() {
         let rows = inspector_transforms(
             Some(&media("/tmp/a.png", ViewerKind::Image)),
             None,
@@ -964,6 +964,7 @@ mod tests {
                 "Rotate 180°",
                 "Crop Center Square",
                 "Strip Metadata Copy",
+                "Compress",
             ]
         );
     }

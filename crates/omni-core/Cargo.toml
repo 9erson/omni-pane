@@ -53,6 +53,9 @@ crc32fast = "1"
 # typed signatures composite into pixels, so core needs a font rasterizer
 # that works off the main thread without GPUI. Pure Rust, no system libs.
 ab_glyph = "0.2"
+oxipng = { version = "10.2.1", default-features = false, features = ["parallel"] }
+webp = { version = "0.3.1", default-features = false }
+color_quant = "1.1"
 
 [target.'cfg(unix)'.dependencies]
 # Kill an engine's whole process group on cancellation (#619).

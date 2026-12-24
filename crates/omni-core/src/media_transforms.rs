@@ -175,7 +175,11 @@ impl SourceImageFormat {
 }
 
 /// Lossy-compressible source formats.
-const COMPRESSIBLE: [SourceImageFormat; 2] = [SourceImageFormat::Jpeg, SourceImageFormat::WebP];
+const COMPRESSIBLE: [SourceImageFormat; 3] = [
+    SourceImageFormat::Jpeg,
+    SourceImageFormat::WebP,
+    SourceImageFormat::Png,
+];
 
 /// Presets that apply to `source`, in display order. A convert preset is
 /// omitted when the source already has the target format; decode-only formats
@@ -779,22 +783,61 @@ pub fn resize_image(source: &Path, output: &Path, scale: f64) -> Result<(), Stri
     encode_raster(resized, output, format)
 }
 
-/// Re-encode the JPEG or WebP image at `source` at fixed [`COMPRESS_QUALITY`]
-/// into `output` at unchanged dimensions, with EXIF orientation baked into
-/// the pixels. Lossless sources are refused. The
-/// `image` crate's WebP encoder is lossless-only, so WebP re-encodes without
-/// a quality parameter; JPEG uses [`COMPRESS_QUALITY`]. Never touches the
-/// source file.
+/// Shrink the JPEG, WebP or PNG image at `source` into `output` at unchanged
+/// dimensions: JPEG and lossy WebP at quality 75, PNG losslessly through
+/// oxipng. EXIF orientation is baked into the pixels. Never touches the source
+/// file.
 pub fn compress_image(source: &Path, output: &Path) -> Result<(), String> {
+    use crate::raster_optimize::{
+        DEFAULT_PNG_LEVEL, DEFAULT_WEBP_QUALITY, encode_webp, optimize_png,
+    };
+
     let format = source_format_for(source).ok_or("unsupported raster source")?;
     if !COMPRESSIBLE.contains(&format) {
         return Err(format!(
-            "Compress applies only to JPEG and WebP sources, not {format:?}"
+            "Compress applies only to JPEG, WebP and PNG sources, not {format:?}"
         ));
     }
-    let decoded = decode_raster(source)?;
-    let oriented = oriented_rgba(decoded, exif_orientation(source));
-    encode_raster(oriented, output, format)
+    let (width, height) = image::image_dimensions(source).unwrap_or_default();
+    if exceeds_pixel_cap(width.into(), height.into()) {
+        return Err(crate::image_encode::TOO_LARGE.into());
+    }
+    let orientation = exif_orientation(source);
+    let upright = || decode_raster(source).map(|d| oriented_rgba(d, orientation));
+    let bytes = match format {
+        // Straight from the source bytes: keeps bit depth and animation.
+        SourceImageFormat::Png if orientation == 1 => {
+            let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+            optimize_png(&bytes, DEFAULT_PNG_LEVEL)?
+        }
+        SourceImageFormat::Png => optimize_png(&encode_png(upright()?)?, DEFAULT_PNG_LEVEL)?,
+        SourceImageFormat::WebP => encode_webp(&upright()?, false, DEFAULT_WEBP_QUALITY)?,
+        _ => return encode_raster(upright()?, output, format),
+    };
+    let mut file = open_output_exclusive(output)?;
+    file.write_all(&bytes).map_err(|e| {
+        let _ = std::fs::remove_file(output);
+        e.to_string()
+    })
+}
+
+/// "before → after, N% smaller", for the completion message.
+pub fn size_delta_summary(before: u64, after: u64) -> String {
+    fn size(bytes: u64) -> String {
+        match bytes {
+            0..1_000 => format!("{bytes} B"),
+            1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1e3),
+            _ => format!("{:.1} MB", bytes as f64 / 1e6),
+        }
+    }
+    let change = if after == before {
+        "same size".to_owned()
+    } else {
+        let percent = (after.abs_diff(before) as f64 * 100.0 / before.max(1) as f64).round();
+        let word = if after < before { "smaller" } else { "larger" };
+        format!("{percent}% {word}")
+    };
+    format!("{} → {}, {change}", size(before), size(after))
 }
 
 /// Execute an image-transform preset into `output`, which must not exist,
@@ -1397,6 +1440,7 @@ mod tests {
                 MediaPreset::Rotate180,
                 MediaPreset::CropSquare,
                 MediaPreset::StripMetadata,
+                MediaPreset::Compress,
             ]
         );
     }
@@ -1438,11 +1482,7 @@ mod tests {
 
     #[test]
     fn lossless_sources_get_no_compress() {
-        for format in [
-            SourceImageFormat::Png,
-            SourceImageFormat::Bmp,
-            SourceImageFormat::Tiff,
-        ] {
+        for format in [SourceImageFormat::Bmp, SourceImageFormat::Tiff] {
             let presets = presets_for(&raster(format));
             assert!(!presets.contains(&MediaPreset::Compress), "{format:?}");
         }
@@ -2109,11 +2149,11 @@ mod tests {
     #[test]
     fn compress_refuses_lossless_sources() {
         let dir = temp_dir("c-refuse");
-        let source = dir.join("x.png");
+        let source = dir.join("x.bmp");
         image::RgbaImage::new(1, 1)
-            .save_with_format(&source, image::ImageFormat::Png)
+            .save_with_format(&source, image::ImageFormat::Bmp)
             .unwrap();
-        assert!(compress_image(&source, &dir.join("x-compressed.png")).is_err());
+        assert!(compress_image(&source, &dir.join("x-compressed.bmp")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

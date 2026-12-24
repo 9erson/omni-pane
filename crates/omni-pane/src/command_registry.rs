@@ -4928,7 +4928,7 @@ mod tests {
             }))
         };
 
-        // PNG: resizes offered, Compress absent.
+        // PNG: resizes offered, and Compress (oxipng, #629).
         let png = dir.join("p.png");
         image::RgbaImage::new(1, 1)
             .save_with_format(&png, image::ImageFormat::Png)
@@ -4952,7 +4952,7 @@ mod tests {
             &[],
             &resize_or_compress("r25")
         ));
-        assert!(!command_applies(
+        assert!(command_applies(
             Some(&png_tab),
             None,
             None,

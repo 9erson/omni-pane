@@ -7,6 +7,7 @@ use super::schema::{OptionField, OptionKind, OptionSchema, VisibilityCondition};
 use super::{ConversionRoute, EngineTier, FormatId, OperationKind, RouteProvider};
 use crate::audio_edit::convert::Target as AudioTarget;
 use crate::export::Export;
+use crate::raster_optimize::DEFAULT_PNG_LEVEL;
 use crate::tools::ToolId;
 
 const RASTER_BUILTIN_SOURCES: &[FormatId] = &[
@@ -219,6 +220,123 @@ fn native_fields(target: FormatId) -> Vec<OptionField> {
     fields
 }
 
+fn toggle(
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    default: bool,
+) -> OptionField {
+    OptionField {
+        key,
+        label,
+        description,
+        kind: OptionKind::Bool { default },
+        visible_when: VisibilityCondition::Always,
+        required: false,
+    }
+}
+
+/// WebP is lossless or lossy at a chosen quality.
+fn webp_fields(default_lossless: bool, default_quality: i64) -> [OptionField; 2] {
+    [
+        toggle(
+            "lossless",
+            "Lossless",
+            "Keep every pixel exactly. Turn off for much smaller files.",
+            default_lossless,
+        ),
+        OptionField {
+            key: "quality",
+            label: "Quality",
+            description: "Lossy compression quality (1–100).",
+            kind: OptionKind::IntRange {
+                min: 1,
+                max: 100,
+                step: 1,
+                unit: "%",
+                default: default_quality,
+            },
+            visible_when: VisibilityCondition::Equals {
+                key: "lossless",
+                value: "false",
+            },
+            required: true,
+        },
+    ]
+}
+
+fn png_optimize_fields() -> [OptionField; 3] {
+    [
+        OptionField {
+            key: "optimize_level",
+            label: "Optimization Level",
+            description: "Higher is smaller and slower (0–6).",
+            kind: OptionKind::IntRange {
+                min: 0,
+                max: 6,
+                step: 1,
+                unit: "",
+                default: DEFAULT_PNG_LEVEL as i64,
+            },
+            visible_when: VisibilityCondition::Always,
+            required: true,
+        },
+        toggle(
+            "quantize",
+            "Reduce Colors (lossy)",
+            "Quantize to a palette for much smaller web images.",
+            false,
+        ),
+        OptionField {
+            key: "colors",
+            label: "Colors",
+            description: "Palette size.",
+            kind: OptionKind::IntRange {
+                min: 2,
+                max: 256,
+                step: 2,
+                unit: "",
+                default: 256,
+            },
+            visible_when: VisibilityCondition::Equals {
+                key: "quantize",
+                value: "true",
+            },
+            required: true,
+        },
+    ]
+}
+
+/// One switch per icon slot.
+fn icon_schema(target: FormatId) -> OptionSchema {
+    let slots: &[(&str, &str)] = if target == FormatId::Ico {
+        &[
+            ("size_16", "16 px"),
+            ("size_32", "32 px"),
+            ("size_48", "48 px"),
+            ("size_64", "64 px"),
+            ("size_128", "128 px"),
+            ("size_256", "256 px"),
+        ]
+    } else {
+        &[
+            ("size_16", "16 px"),
+            ("size_32", "32 px"),
+            ("size_64", "64 px"),
+            ("size_128", "128 px"),
+            ("size_256", "256 px"),
+            ("size_512", "512 px"),
+            ("size_1024", "1024 px"),
+        ]
+    };
+    OptionSchema::new(
+        slots
+            .iter()
+            .map(|&(key, label)| toggle(key, label, "Include this size in the icon.", true))
+            .collect(),
+    )
+}
+
 fn image_convert_schema(target: FormatId, default_quality: i64) -> OptionSchema {
     let mut fields = Vec::new();
     if matches!(
@@ -282,10 +400,26 @@ fn image_convert_schema(target: FormatId, default_quality: i64) -> OptionSchema 
         required: true,
     });
     fields.extend(fit_fields());
+    if target == FormatId::WebP {
+        fields.extend(webp_fields(true, default_quality));
+    }
     if super::native_macos_available() {
         fields.extend(native_fields(target));
     }
     OptionSchema::new(fields)
+}
+
+fn optimize_schema(target: FormatId) -> OptionSchema {
+    let mut schema = image_convert_schema(target, 75);
+    for field in &mut schema.fields {
+        if field.key == "lossless" {
+            field.kind = OptionKind::Bool { default: false };
+        }
+    }
+    if target == FormatId::Png {
+        schema.fields.extend(png_optimize_fields());
+    }
+    schema
 }
 
 fn text_export_schema(allow_encoding: bool) -> OptionSchema {
@@ -386,7 +520,7 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             required_encoders: &[],
             schema: image_convert_schema(target, 85),
             summary: match target {
-                FormatId::WebP => "Lossless WebP via built-in encoder",
+                FormatId::WebP => "Lossless or lossy WebP via built-in encoder",
                 FormatId::Jpeg => "JPEG via built-in encoder",
                 FormatId::Png => "Lossless PNG via built-in encoder",
                 FormatId::Bmp => "Uncompressed BMP via built-in encoder",
@@ -547,6 +681,58 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
         });
     }
 
+    // --- Image: multi-size icon bundles (#629) ---
+    for (id, sources, target, engine) in [
+        (
+            "image.builtin.ico",
+            RASTER_BUILTIN_SOURCES,
+            FormatId::Ico,
+            EngineTier::BuiltIn,
+        ),
+        (
+            "image.builtin.icns",
+            RASTER_BUILTIN_SOURCES,
+            FormatId::Icns,
+            EngineTier::BuiltIn,
+        ),
+        (
+            "image.macos.ico",
+            RASTER_NATIVE_SOURCES,
+            FormatId::Ico,
+            EngineTier::NativeMacOS,
+        ),
+        (
+            "image.macos.icns",
+            RASTER_NATIVE_SOURCES,
+            FormatId::Icns,
+            EngineTier::NativeMacOS,
+        ),
+        (
+            "image.svg.ico",
+            SVG_SOURCES,
+            FormatId::Ico,
+            EngineTier::BuiltIn,
+        ),
+        (
+            "image.svg.icns",
+            SVG_SOURCES,
+            FormatId::Icns,
+            EngineTier::BuiltIn,
+        ),
+    ] {
+        routes.push(ConversionRoute {
+            id,
+            sources,
+            operation: OperationKind::Convert,
+            target,
+            engine,
+            required_encoders: &[],
+            schema: icon_schema(target),
+            summary: "Multi-size icon bundle; non-square images are padded with transparency",
+            provider: RouteProvider::Image { target },
+        });
+    }
+
     // --- Image: Optimize / Compress (Tier 1 Built-in) ---
     for target in [FormatId::Jpeg, FormatId::Png, FormatId::WebP] {
         let (id, summary) = match target {
@@ -556,11 +742,11 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             ),
             FormatId::Png => (
                 "image.optimize.png",
-                "Re-encode PNG with optional resize (strips metadata)",
+                "Optimize PNG losslessly or reduce colors (strips metadata)",
             ),
             FormatId::WebP => (
                 "image.optimize.webp",
-                "Re-encode lossless WebP with optional resize (strips metadata)",
+                "Re-encode lossy or lossless WebP with optional resize (strips metadata)",
             ),
             _ => unreachable!(),
         };
@@ -576,7 +762,7 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             target,
             engine: EngineTier::BuiltIn,
             required_encoders: &[],
-            schema: image_convert_schema(target, 75),
+            schema: optimize_schema(target),
             summary,
             provider: RouteProvider::Image { target },
         });

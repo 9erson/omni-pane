@@ -121,8 +121,12 @@ fn render_tree(
 }
 
 /// Straight-alpha pixels of the SVG file at `path`, one pixel per SVG unit,
-/// for conversion to a raster file (#628).
-pub(crate) fn rasterize_rgba(path: &std::path::Path) -> Result<image::RgbaImage, String> {
+/// for conversion to a raster file (#628). Smaller drawings are scaled up
+/// until the longer side reaches `min_side` (icon bundles, #629).
+pub(crate) fn rasterize_rgba(
+    path: &std::path::Path,
+    min_side: u32,
+) -> Result<image::RgbaImage, String> {
     let too_big = std::fs::metadata(path).map_err(|e| e.to_string())?.len()
         > omni_core::viewer::MAX_SVG_INSPECT_BYTES as u64;
     if too_big {
@@ -131,7 +135,12 @@ pub(crate) fn rasterize_rgba(path: &std::path::Path) -> Result<image::RgbaImage,
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let tree = usvg::Tree::from_str(&prepare_source(&text)?, &svg_usvg_options())
         .map_err(|err| format!("Unable to parse SVG: {err}"))?;
-    let size = tree.size().to_int_size();
+    let natural = tree.size();
+    let scale = (min_side as f32 / natural.width().max(natural.height())).max(1.0);
+    let size = natural
+        .to_int_size()
+        .scale_by(scale)
+        .ok_or("Invalid SVG raster target")?;
     if omni_core::media_transforms::exceeds_pixel_cap(size.width().into(), size.height().into()) {
         return Err(omni_core::image_encode::TOO_LARGE.into());
     }
@@ -139,7 +148,7 @@ pub(crate) fn rasterize_rgba(path: &std::path::Path) -> Result<image::RgbaImage,
         .ok_or_else(|| "Invalid SVG raster target".to_string())?;
     resvg::render(
         &tree,
-        tiny_skia::Transform::identity(),
+        tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
     Ok(unpremultiplied(pixmap))

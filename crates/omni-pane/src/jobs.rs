@@ -289,10 +289,22 @@ fn transform(ctx: &JobContext, source: &Path, preset: MediaPreset) -> Result<(),
     let staged = stage.file(&name);
     let note = apply_preset(source, &staged, preset)?;
     let output = ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-    if !note.is_empty() {
+    if preset == MediaPreset::Compress {
+        ctx.completion_message(size_delta_message(source, &output));
+    } else if !note.is_empty() {
         ctx.completion_message(format!("Wrote {} ({note})", crate::name(&output)));
     }
     Ok(())
+}
+
+/// "Wrote name (before → after, N% smaller)" for the optimizing operations.
+pub(crate) fn size_delta_message(source: &Path, output: &Path) -> String {
+    let len = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    format!(
+        "Wrote {} ({})",
+        crate::name(output),
+        omni_core::media_transforms::size_delta_summary(len(source), len(output))
+    )
 }
 
 impl Workspace {

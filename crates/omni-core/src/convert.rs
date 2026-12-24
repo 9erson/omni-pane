@@ -5,6 +5,8 @@
 
 mod batch;
 pub mod exec;
+#[cfg(test)]
+mod raster_tests;
 mod routes;
 pub mod schema;
 
@@ -1035,18 +1037,33 @@ pub fn fidelity_notes(
                 ),
             });
         }
-        if target == FormatId::WebP && route.engine == EngineTier::BuiltIn {
+        let flag = |key: &str| values.get(key).and_then(OptionValue::as_bool);
+        if target == FormatId::Png && flag("quantize") == Some(true) {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Colors will be reduced".into(),
+                detail: "Palette quantization changes pixels and can band gradients.".into(),
+            });
+        }
+        if target == FormatId::WebP
+            && route.engine == EngineTier::BuiltIn
+            && flag("lossless") != Some(false)
+        {
             notes.push(FidelityNote {
                 severity: FidelitySeverity::Info,
                 title: "Lossless WebP".into(),
-                detail: "The built-in WebP encoder writes lossless pixels.".into(),
+                detail: "Every pixel is kept exactly. Turn off Lossless for smaller files.".into(),
             });
         }
         if source.format == FormatId::Svg {
             notes.push(FidelityNote {
                 severity: FidelitySeverity::Warning,
                 title: "Vector artwork will be rasterized".into(),
-                detail: "The SVG is drawn once at its own size.".into(),
+                detail: if matches!(target, FormatId::Ico | FormatId::Icns) {
+                    "The SVG is drawn once at the largest icon size.".into()
+                } else {
+                    "The SVG is drawn once at its own size.".into()
+                },
             });
         }
         if target == FormatId::Gif {
