@@ -240,10 +240,6 @@ fn tree_rename_renders_inline_prefills_selects_and_enter_commits(cx: &mut TestAp
         "typing replaces the stem only; the extension survives in the draft"
     );
 
-    // ⌘A still selects the whole name — the extension stays ordinary text.
-    type_keys(&window, cx, &["cmd-a", "z"]);
-    assert_eq!(draft(&files, cx), "z", "⌘A selects the whole name");
-
     // Enter commits and returns keyboard focus to the Explorer list.
     window
         .update(cx, |_, window, cx| {
@@ -259,10 +255,37 @@ fn tree_rename_renders_inline_prefills_selects_and_enter_commits(cx: &mut TestAp
         1,
         "the filler-less root holds exactly one entry"
     );
-    assert!(root.join("z").exists(), "Enter commits the rename on disk");
+    assert_eq!(std::fs::read(root.join("x.txt")).unwrap(), b"hi");
+    assert!(!file.exists());
     assert_eq!(edit(&files, cx), None);
     let (_, explorer_focused) = focused(&files, &window, cx);
     assert!(explorer_focused, "Enter refocuses the Explorer list");
+}
+
+#[gpui::test]
+fn tree_rename_selects_entire_dotted_folder_name(cx: &mut TestAppContext) {
+    let root = temp_tree("dotted-folder", 0);
+    let folder = root.join("project.v2");
+    std::fs::create_dir(&folder).unwrap();
+    let (window, files) = files_window(Rc::default(), vec![root.clone()], None, cx);
+    expand_root(&files, cx, &root);
+
+    start_rename(&files, &window, cx, &folder);
+    assert_eq!(draft(&files, cx), "project.v2");
+    type_keys(&window, cx, &["x"]);
+    assert_eq!(draft(&files, cx), "x");
+}
+
+#[gpui::test]
+fn tree_rename_cmd_a_selects_entire_filename(cx: &mut TestAppContext) {
+    let root = temp_tree("select-all", 0);
+    let (window, files) = files_window(Rc::default(), vec![root.clone()], None, cx);
+    expand_root(&files, cx, &root);
+
+    start_rename(&files, &window, cx, &root.join("note.txt"));
+    // ⌘A still selects the whole name — the extension stays ordinary text.
+    type_keys(&window, cx, &["cmd-a", "z"]);
+    assert_eq!(draft(&files, cx), "z", "⌘A selects the whole name");
 }
 
 #[gpui::test]

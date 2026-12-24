@@ -415,13 +415,13 @@ impl Files {
             // grapheme, not per byte or scalar — multi-scalar
             // graphemes (combining accents, ZWJ emoji, flags) move one
             // step each, matching gpui's shift-left granularity.
-            let stem_graphemes = rename::rename_preselect(&rename_value)
+            let slot = inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows);
+            let is_dir = slot.is_some_and(|i| self.rows[i].folder);
+            let stem_graphemes = rename::rename_preselect(&rename_value, is_dir)
                 .map(|r| rename_value[..r.end].graphemes(true).count())
                 .unwrap_or_else(|| rename_value.graphemes(true).count());
             let shift_lefts = rename_value.graphemes(true).count() - stem_graphemes;
-            if let Some(i) =
-                inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows)
-            {
+            if let Some(i) = slot {
                 self.scroll.scroll_to_item(i, ScrollStrategy::Center);
             }
             if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
