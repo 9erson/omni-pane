@@ -365,3 +365,24 @@ fn resize_dialog_shows_quality_for_jpeg(cx: &mut TestAppContext) {
     let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
     assert_eq!(fields.2.as_deref(), Some("75"));
 }
+
+#[gpui::test]
+fn inspector_reports_strippable_metadata_without_writing(cx: &mut TestAppContext) {
+    let h = harness(cx, "meta", "a.png", folder);
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(&h.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+    let view = h.view(cx);
+    let rows = cx.update(|cx| view.read(cx).metadata());
+    assert!(
+        rows.iter()
+            .any(|(k, v)| k == "Strip removes" && v == "No metadata found")
+    );
+    assert_eq!(listing(), before);
+}

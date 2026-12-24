@@ -26,7 +26,7 @@ use image::{
     codecs::webp::WebPDecoder, imageops,
 };
 use omni_core::{
-    MediaState, Resource, ZoomState,
+    MediaState, Resource, ZoomState, image_metadata,
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
     },
@@ -217,6 +217,8 @@ impl ImageCacheProvider for TabImageCacheProvider {
 struct ExifMetadata {
     orientation: u8,
     rows: Vec<(String, String)>,
+    /// The full EXIF dump and the strippable-metadata readout.
+    report: Vec<(String, String)>,
 }
 
 struct ProbeOutcome {
@@ -364,6 +366,7 @@ fn read_exif(path: &Path) -> ExifMetadata {
         return ExifMetadata {
             orientation: 1,
             rows: Vec::new(),
+            report: Vec::new(),
         };
     };
     let mut reader = BufReader::new(file);
@@ -371,6 +374,7 @@ fn read_exif(path: &Path) -> ExifMetadata {
         return ExifMetadata {
             orientation: 1,
             rows: Vec::new(),
+            report: Vec::new(),
         };
     };
     let orientation = exif
@@ -429,7 +433,11 @@ fn read_exif(path: &Path) -> ExifMetadata {
         rows.push(("Date Taken".into(), taken));
     }
 
-    ExifMetadata { orientation, rows }
+    ExifMetadata {
+        orientation,
+        rows,
+        report: Vec::new(),
+    }
 }
 
 pub(crate) fn px_f64(value: Pixels) -> f64 {
@@ -595,6 +603,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 ExifMetadata {
                     orientation: 1,
                     rows: Vec::new(),
+                    report: Vec::new(),
                 },
                 Err(crate::file_watch::short_error(
                     &err.to_string(),
@@ -611,6 +620,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             ExifMetadata {
                 orientation: 1,
                 rows: Vec::new(),
+                report: Vec::new(),
             },
             Err("Not a regular file".into()),
         );
@@ -625,12 +635,15 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             ExifMetadata {
                 orientation: 1,
                 rows: Vec::new(),
+                report: Vec::new(),
             },
             Err("File is empty".into()),
         );
     }
 
-    let exif = read_exif(path);
+    let mut exif = read_exif(path);
+    exif.report = image_metadata::exif_dump_rows(path);
+    exif.report.extend(image_metadata::strippable_rows(path));
     if format == "SVG" {
         // Inspect, normalize, and rasterize on this background thread (#377).
         // Oversized SVGs never read past the cap; errors land in the standard
@@ -947,6 +960,7 @@ impl ImageView {
             exif: ExifMetadata {
                 orientation: 1,
                 rows: Vec::new(),
+                report: Vec::new(),
             },
             animation: None,
             transport: Transport::default(),
@@ -1390,6 +1404,7 @@ impl ImageView {
             rows.extend(svg.inspector_rows());
         }
         rows.extend(self.exif.rows.iter().cloned());
+        rows.extend(self.exif.report.iter().cloned());
         rows
     }
 
