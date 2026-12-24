@@ -2,7 +2,7 @@ mod export;
 mod ocr;
 use super::{Command, name};
 use crate::file_watch::Stamp;
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use export::{Export, Format};
 use futures::channel::oneshot;
 use gpui::{
@@ -5459,6 +5459,20 @@ impl TabCapabilities for gpui::Entity<PdfView> {
             info.left = format!("Page {page}/{total} · {zoom_label}");
         }
         pdf.footer_error().map(str::to_owned)
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<PdfView> {
+    fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        use crate::viewer_commands::{PdfCommand, ViewerCommand};
+        Some(ViewerCommand::Pdf(match gesture {
+            ZoomGesture::Magnify(factor) => PdfCommand::ZoomBy(factor),
+            ZoomGesture::SmartMagnify => PdfCommand::ZoomFit,
+        }))
     }
 }
 

@@ -4,30 +4,21 @@
 
 use crate::Workspace;
 use crate::commands::Command;
-use crate::viewer_commands::{
-    DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
-};
+use crate::tab_capabilities::ZoomGesture;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{Context, Window};
-use omni_core::{Resource, ViewerKind};
 use std::{cell::RefCell, ptr::NonNull};
-
-#[derive(Clone, Copy, Debug)]
-enum Gesture {
-    Magnify(f64),
-    SmartMagnify,
-}
 
 struct MonitorState {
     _token: objc2::rc::Retained<objc2::runtime::AnyObject>,
-    senders: Vec<mpsc::UnboundedSender<Gesture>>,
+    senders: Vec<mpsc::UnboundedSender<ZoomGesture>>,
 }
 
 thread_local! {
     static MONITOR: RefCell<Option<MonitorState>> = const { RefCell::new(None) };
 }
 
-fn broadcast(gesture: Gesture) {
+fn broadcast(gesture: ZoomGesture) {
     MONITOR.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             state
@@ -52,10 +43,10 @@ fn ensure_monitor() {
                     let delta = ev.magnification();
                     let factor = (1.0 + delta).max(0.01);
                     if factor.is_finite() && (factor - 1.0).abs() >= 1e-4 {
-                        broadcast(Gesture::Magnify(factor));
+                        broadcast(ZoomGesture::Magnify(factor));
                     }
                 }
-                NSEventType::SmartMagnify => broadcast(Gesture::SmartMagnify),
+                NSEventType::SmartMagnify => broadcast(ZoomGesture::SmartMagnify),
                 _ => {}
             }
             ptr
@@ -72,57 +63,22 @@ fn ensure_monitor() {
     });
 }
 
-/// Pure gesture-to-command mapping (issue #217): pinch zooms the active
-/// viewer tab continuously; smart magnify resets Image/PDF to Fit and
-/// Spreadsheet/Word to 100% actual size. `None` for non-zoomable kinds
-/// (Audio) and for no viewer tab at all — a benign no-op at the call site.
-fn gesture_command(gesture: Gesture, kind: Option<ViewerKind>) -> Option<ViewerCommand> {
-    match (gesture, kind) {
-        (Gesture::Magnify(factor), Some(ViewerKind::Image)) => {
-            Some(ViewerCommand::Image(ImageViewCommand::ZoomBy(factor)))
-        }
-        (Gesture::Magnify(factor), Some(ViewerKind::Pdf)) => {
-            Some(ViewerCommand::Pdf(PdfCommand::ZoomBy(factor)))
-        }
-        (Gesture::Magnify(factor), Some(ViewerKind::Sheet)) => {
-            Some(ViewerCommand::Sheet(SheetCommand::ZoomBy(factor)))
-        }
-        (Gesture::Magnify(factor), Some(ViewerKind::Doc)) => {
-            Some(ViewerCommand::Doc(DocCommand::ZoomBy(factor)))
-        }
-        (Gesture::SmartMagnify, Some(ViewerKind::Image)) => {
-            Some(ViewerCommand::Image(ImageViewCommand::ZoomFit))
-        }
-        (Gesture::SmartMagnify, Some(ViewerKind::Pdf)) => {
-            Some(ViewerCommand::Pdf(PdfCommand::ZoomFit))
-        }
-        (Gesture::SmartMagnify, Some(ViewerKind::Sheet)) => {
-            Some(ViewerCommand::Sheet(SheetCommand::ZoomActual))
-        }
-        (Gesture::SmartMagnify, Some(ViewerKind::Doc)) => {
-            Some(ViewerCommand::Doc(DocCommand::ZoomActual))
-        }
-        _ => None,
-    }
-}
-
+/// Ask the active view for its own zoom verb: pinch zooms continuously and
+/// smart magnify returns to the viewer's resting zoom (#217). Views that do
+/// not zoom answer nothing, so the gesture is a benign no-op.
 fn dispatch_gesture(
     this: &mut Workspace,
-    gesture: Gesture,
+    gesture: ZoomGesture,
     w: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
     if !w.is_window_active() {
         return;
     }
-    let kind = this
-        .state
-        .tab(this.state.current())
-        .and_then(|tab| match &tab.resource {
-            Resource::Media { state, .. } => Some(state.kind()),
-            _ => None,
-        });
-    let Some(cmd) = gesture_command(gesture, kind) else {
+    let Some(cmd) = this
+        .active_view()
+        .and_then(|view| view.zoom_command(gesture))
+    else {
         return;
     };
     this.run(Command::Viewer(cmd), w, cx);
@@ -151,74 +107,4 @@ pub(super) fn register(w: &mut Window, cx: &mut Context<Workspace>) {
         }
     })
     .detach();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::viewer_commands::{AudioCommand, ImageViewCommand};
-
-    #[test]
-    fn magnify_maps_to_continuous_zoom_by_per_zoomable_kind() {
-        for (kind, expected) in [
-            (
-                ViewerKind::Image,
-                ViewerCommand::Image(ImageViewCommand::ZoomBy(1.25)),
-            ),
-            (
-                ViewerKind::Pdf,
-                ViewerCommand::Pdf(PdfCommand::ZoomBy(1.25)),
-            ),
-            (
-                ViewerKind::Sheet,
-                ViewerCommand::Sheet(SheetCommand::ZoomBy(1.25)),
-            ),
-            (
-                ViewerKind::Doc,
-                ViewerCommand::Doc(DocCommand::ZoomBy(1.25)),
-            ),
-        ] {
-            assert_eq!(
-                gesture_command(Gesture::Magnify(1.25), Some(kind)),
-                Some(expected)
-            );
-        }
-    }
-
-    #[test]
-    fn smart_magnify_maps_to_fit_for_image_pdf_and_actual_for_sheet_doc() {
-        for (kind, expected) in [
-            (
-                ViewerKind::Image,
-                ViewerCommand::Image(ImageViewCommand::ZoomFit),
-            ),
-            (ViewerKind::Pdf, ViewerCommand::Pdf(PdfCommand::ZoomFit)),
-            (
-                ViewerKind::Sheet,
-                ViewerCommand::Sheet(SheetCommand::ZoomActual),
-            ),
-            (ViewerKind::Doc, ViewerCommand::Doc(DocCommand::ZoomActual)),
-        ] {
-            assert_eq!(
-                gesture_command(Gesture::SmartMagnify, Some(kind)),
-                Some(expected)
-            );
-        }
-    }
-
-    #[test]
-    fn non_zoomable_kinds_and_missing_tabs_are_noops() {
-        // Audio is not zoomable; no tab at all is also a no-op.
-        let audio = gesture_command(
-            Gesture::Magnify(1.5),
-            Some(ViewerCommand::Audio(AudioCommand::PlayPause).kind()),
-        );
-        assert_eq!(audio, None);
-        assert_eq!(
-            gesture_command(Gesture::SmartMagnify, Some(ViewerKind::Audio)),
-            None
-        );
-        assert_eq!(gesture_command(Gesture::Magnify(1.5), None), None);
-        assert_eq!(gesture_command(Gesture::SmartMagnify, None), None);
-    }
 }

@@ -11,9 +11,12 @@ use omni_core::{MediaState, Store, ViewerKind};
 use std::path::{Path, PathBuf};
 
 use crate::commands::Command;
+use crate::tab_capabilities::ZoomGesture;
 use crate::tab_view::{ErrorTab, TabView};
 use crate::terminal::Terminal;
-use crate::viewer_commands::{AudioCommand, SheetCommand, ViewerCommand};
+use crate::viewer_commands::{
+    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+};
 use crate::{Database, Preferences, Workspace};
 
 fn workspace_window(
@@ -334,5 +337,45 @@ fn every_kind_describes_itself_in_the_footer_and_inspector(cx: &mut TestAppConte
             );
         })
         .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn gestures_map_to_the_owning_viewers_zoom_verbs(cx: &mut TestAppContext) {
+    let dir = scratch_dir("gestures");
+    let (window, workspace) = workspace_window(cx, vec![]);
+    let views = window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |_, cx| every_kind(&dir, w, cx))
+        })
+        .unwrap();
+    let mapped = |gesture| -> Vec<(&str, ViewerCommand)> {
+        views
+            .iter()
+            .filter_map(|(name, view)| Some((*name, view.zoom_command(gesture)?)))
+            .collect()
+    };
+    // Every kind missing from these lists ignores the gesture.
+    assert_eq!(
+        mapped(ZoomGesture::Magnify(1.25)),
+        [
+            (
+                "image",
+                ViewerCommand::Image(ImageViewCommand::ZoomBy(1.25))
+            ),
+            ("pdf", ViewerCommand::Pdf(PdfCommand::ZoomBy(1.25))),
+            ("sheet", ViewerCommand::Sheet(SheetCommand::ZoomBy(1.25))),
+            ("doc", ViewerCommand::Doc(DocCommand::ZoomBy(1.25))),
+        ]
+    );
+    assert_eq!(
+        mapped(ZoomGesture::SmartMagnify),
+        [
+            ("image", ViewerCommand::Image(ImageViewCommand::ZoomFit)),
+            ("pdf", ViewerCommand::Pdf(PdfCommand::ZoomFit)),
+            ("sheet", ViewerCommand::Sheet(SheetCommand::ZoomActual)),
+            ("doc", ViewerCommand::Doc(DocCommand::ZoomActual)),
+        ]
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

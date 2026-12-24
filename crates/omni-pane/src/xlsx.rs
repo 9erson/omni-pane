@@ -1,5 +1,5 @@
 use super::{Command, name};
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
 use crate::file_watch::Stamp;
@@ -2903,6 +2903,20 @@ impl TabCapabilities for gpui::Entity<SheetView> {
             info.prepend(&address);
         }
         sheet.footer_error().map(str::to_owned)
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<SheetView> {
+    fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        use crate::viewer_commands::{SheetCommand, ViewerCommand};
+        Some(ViewerCommand::Sheet(match gesture {
+            ZoomGesture::Magnify(factor) => SheetCommand::ZoomBy(factor),
+            ZoomGesture::SmartMagnify => SheetCommand::ZoomActual,
+        }))
     }
 }
 

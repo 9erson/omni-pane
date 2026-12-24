@@ -1,4 +1,4 @@
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Task, Window, div,
     prelude::*,
@@ -404,6 +404,10 @@ impl TabCapabilities for gpui::Entity<Browser> {
         {
             info.left = host.to_owned();
         }
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         None
     }
 }

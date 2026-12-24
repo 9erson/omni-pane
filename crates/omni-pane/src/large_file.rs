@@ -1,5 +1,5 @@
 use crate::file_watch::{FileWatch, Stamp};
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Render, Window,
     div, prelude::*, px,
@@ -359,6 +359,10 @@ impl TabCapabilities for gpui::Entity<LargeFile> {
                 omni_core::tab_footer::format_bytes(*file_size)
             );
         }
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         None
     }
 }

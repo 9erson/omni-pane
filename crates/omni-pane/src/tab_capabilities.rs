@@ -7,6 +7,7 @@
 //! as clean, idle or not applicable.
 
 use crate::tab_view::InspectorPreview;
+use crate::viewer_commands::ViewerCommand;
 use gpui::{App, Task};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::path::Path;
@@ -17,6 +18,9 @@ pub(crate) trait TabCapabilities {
     /// owns edits. Text editors answer `None`: their drafts live in the
     /// shared document buffers, which `Workspace::dirty` consults first.
     fn edits(&self) -> Option<&dyn TabEdits>;
+
+    /// The viewer command surface, or `None` for kinds without viewer verbs.
+    fn viewer(&self) -> Option<&dyn ViewerVerbs>;
 
     /// What the view is doing right now.
     fn activity(&self, cx: &App) -> Activity;
@@ -46,6 +50,22 @@ pub(crate) trait TabCapabilities {
         info: &mut TabFooterInfo,
         cx: &App,
     ) -> Option<String>;
+}
+
+/// What a viewer with its own [`ViewerCommand`] family answers.
+pub(crate) trait ViewerVerbs {
+    /// The viewer's own zoom verb for a trackpad gesture, or `None` when it
+    /// does not zoom and the gesture is a no-op.
+    fn zoom_command(&self, gesture: ZoomGesture) -> Option<ViewerCommand>;
+}
+
+/// A trackpad magnification event (#217).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ZoomGesture {
+    /// Continuous pinch, as a scale factor.
+    Magnify(f64),
+    /// Two-finger double tap: back to the viewer's resting zoom.
+    SmartMagnify,
 }
 
 /// A view's live activity.

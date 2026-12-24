@@ -8,7 +8,7 @@ use crate::Workspace;
 use crate::commands::Command;
 use crate::epub_reader::{ReaderContent, ReaderState};
 use crate::large_file::LargeFile;
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell};
 use gpui::{
@@ -1192,6 +1192,16 @@ impl TabCapabilities for gpui::Entity<EpubView> {
                 omni_core::tab_footer::format_bytes(*file_size)
             );
         }
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<EpubView> {
+    fn zoom_command(&self, _: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
         None
     }
 }

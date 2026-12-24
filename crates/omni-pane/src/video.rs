@@ -1,4 +1,4 @@
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -324,6 +324,16 @@ impl TabCapabilities for gpui::Entity<VideoView> {
         _: &mut TabFooterInfo,
         _: &gpui::App,
     ) -> Option<String> {
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<VideoView> {
+    fn zoom_command(&self, _: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
         None
     }
 }

@@ -1,5 +1,5 @@
 use super::{Command, name};
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
 use crate::tab_view::InspectorPreview;
@@ -1912,6 +1912,20 @@ impl TabCapabilities for gpui::Entity<ImageView> {
             info.prepend(notice);
         }
         image.footer_error().map(str::to_owned)
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<ImageView> {
+    fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+        Some(ViewerCommand::Image(match gesture {
+            ZoomGesture::Magnify(factor) => ImageViewCommand::ZoomBy(factor),
+            ZoomGesture::SmartMagnify => ImageViewCommand::ZoomFit,
+        }))
     }
 }
 

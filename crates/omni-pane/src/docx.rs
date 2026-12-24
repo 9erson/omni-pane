@@ -2,7 +2,7 @@ use super::name;
 use crate::docx_edit::{self, EditMode};
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::DocCommand;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render,
@@ -2618,6 +2618,20 @@ impl TabCapabilities for gpui::Entity<DocxView> {
         let doc = self.read(cx);
         info.prepend(if doc.is_editing() { "Edit" } else { "View" });
         doc.footer_error().map(str::to_owned)
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<DocxView> {
+    fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        use crate::viewer_commands::{DocCommand, ViewerCommand};
+        Some(ViewerCommand::Doc(match gesture {
+            ZoomGesture::Magnify(factor) => DocCommand::ZoomBy(factor),
+            ZoomGesture::SmartMagnify => DocCommand::ZoomActual,
+        }))
     }
 }
 

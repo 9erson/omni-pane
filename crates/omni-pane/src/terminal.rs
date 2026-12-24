@@ -2,7 +2,7 @@ mod input;
 mod paint;
 mod session;
 
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::{env, path::PathBuf, time::Duration};
 
@@ -479,6 +479,10 @@ impl TabCapabilities for gpui::Entity<Terminal> {
         if let Some(status) = self.read(cx).footer_status() {
             info.prepend(status);
         }
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         None
     }
 }

@@ -15,7 +15,7 @@ mod row_style_test;
 mod tree_selection_test;
 mod view;
 use crate::icons;
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
 /// #355: the path-bar dotfiles eye's tooltip — the next action's label plus
@@ -147,6 +147,10 @@ impl TabCapabilities for gpui::Entity<Files> {
         _: &mut TabFooterInfo,
         _: &gpui::App,
     ) -> Option<String> {
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         None
     }
 }

@@ -1,7 +1,7 @@
 mod watch;
 // Targeted imports (replacing the crate-root glob).
 use super::{TabView, Workspace, home};
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use crate::tab_view::ErrorTab;
 use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window};
 use gpui_component::input::{InputEvent, InputState, TabSize};
@@ -46,6 +46,10 @@ impl TabCapabilities for gpui::Entity<InputState> {
         _: &mut TabFooterInfo,
         _: &gpui::App,
     ) -> Option<String> {
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         None
     }
 }

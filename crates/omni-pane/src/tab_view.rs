@@ -1,4 +1,4 @@
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::{
     Workspace, audio::AudioView, browser::Browser, commands::Command, docx::DocxView,
     epub::EpubView, files::Files, json_tree::JsonTreeView, large_file::LargeFile,
@@ -266,6 +266,10 @@ impl TabCapabilities for ErrorTab {
         _: &gpui::App,
     ) -> Option<String> {
         Some(self.0.clone())
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        None
     }
 }
 
@@ -555,6 +559,11 @@ impl TabView {
         cx: &App,
     ) -> InspectorPreview {
         self.capabilities().inspector_preview(path, cx)
+    }
+
+    /// The active viewer's zoom verb for a trackpad gesture.
+    pub(super) fn zoom_command(&self, gesture: ZoomGesture) -> Option<ViewerCommand> {
+        self.capabilities().viewer()?.zoom_command(gesture)
     }
 
     // --- Exhaustive operations across all variants ---

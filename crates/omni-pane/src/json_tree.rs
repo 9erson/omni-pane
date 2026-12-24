@@ -1,5 +1,5 @@
 use super::name;
-use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, Window, div, prelude::*, px,
 };
@@ -301,6 +301,10 @@ impl TabCapabilities for gpui::Entity<JsonTreeView> {
             };
         }
         tree.footer_error().map(str::to_owned)
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        None
     }
 }
 
