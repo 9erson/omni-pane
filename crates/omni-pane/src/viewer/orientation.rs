@@ -24,12 +24,14 @@ pub(crate) struct Turned {
     pub(crate) image: Option<Arc<RenderImage>>,
 }
 
-/// The display rasters hold BGRA bytes (GPUI's metal layout), but the
-/// ColorSync matching passes (#451) need true RGBA channel order.
-fn swap_rb(pixels: &mut RgbaImage) {
+/// The display rasters hold BGRA bytes (GPUI's metal layout), but every
+/// model pass here — the committed-op replay, the #450 preview draft and
+/// the #451 ColorSync matching passes — needs true RGBA channel order.
+fn swap_rb(mut pixels: RgbaImage) -> RgbaImage {
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
+    pixels
 }
 
 /// The #451 display passes over one derived frame: the session's profile
@@ -75,28 +77,66 @@ fn derive_frames(
             size.height.0 as u32,
             source.as_bytes(index)?.to_vec(),
         )?;
+        // The canvas raster is BGRA (see rgba_to_bgra_frame), but the
+        // committed ops, the preview draft and the matching passes all
+        // read true RGBA — exactly the bytes the committed save path
+        // applies — so swap once in and once out, painting BGRA back.
+        let mut pixels = swap_rb(pixels);
         let pixels = edits.apply_to_pixels(pixels, scale);
         let mut pixels = if preview.is_neutral() {
             pixels
         } else {
             preview.apply(pixels)
         };
-        if tag_or_proof_present(edits, proof) {
-            // The matching passes need true channel order; the raster is
-            // BGRA (see rgba_to_bgra_frame), so swap around each pass.
-            swap_rb(&mut pixels);
-            pixels = apply_color_display_passes(pixels, edits, proof);
-            swap_rb(&mut pixels);
-        }
+        pixels = apply_color_display_passes(pixels, edits, proof);
+        let pixels = swap_rb(pixels);
         frames.push(Frame::from_parts(pixels, 0, 0, source.delay(index)));
     }
     Some(Arc::new(RenderImage::new(frames)))
 }
 
-/// Whether any ColorSync display pass has work to do (#451), so clean
-/// derivations never pay for a swap.
-fn tag_or_proof_present(edits: &ImageEdits, proof: Option<&[u8]>) -> bool {
-    edits.session_profile().is_some() || proof.is_some()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewer::rgba_to_render_image;
+
+    /// #450 regression: the preview fold once ran the draft over the
+    /// canvas' BGRA bytes as if they were RGBA, so temperature and tint
+    /// acted on swapped channels. The derived preview must equal the
+    /// model's RGBA `apply` output — exactly what Apply commits —
+    /// repainted in the canvas' BGRA order.
+    #[test]
+    fn preview_matches_the_committed_result_on_bgra_canvas_bytes() {
+        let rgba = RgbaImage::from_fn(2, 1, |x, _| match x {
+            0 => image::Rgba([200, 30, 40, 255]),
+            _ => image::Rgba([30, 40, 200, 255]),
+        });
+        let source = rgba_to_render_image(rgba.clone());
+        let edits = ImageEdits::new(ViewOrientation::default());
+        let preview = ColorAdjustments::default()
+            .with_temperature(1.0)
+            .with_tint(0.5);
+        let derived = derive_frames(&source, &edits, 1.0, &preview, None).unwrap();
+        let expected = swap_rb(preview.apply(rgba));
+        assert_eq!(derived.as_bytes(0).unwrap(), expected.as_raw());
+    }
+
+    /// The committed-op replay is channel-sensitive too: an already-applied
+    /// Adjust Color step folds over the same canvas, so it must hit true
+    /// RGBA as well, or the preview drifts from the committed pixels.
+    #[test]
+    fn committed_adjust_color_replays_on_true_rgba_in_the_preview() {
+        let rgba = RgbaImage::from_fn(2, 1, |_, _| image::Rgba([180, 50, 60, 255]));
+        let source = rgba_to_render_image(rgba.clone());
+        let mut edits = ImageEdits::new(ViewOrientation::default());
+        edits.apply(omni_core::image_edit::ImageEditOp::AdjustColor(
+            ColorAdjustments::default().with_temperature(1.0),
+        ));
+        let derived =
+            derive_frames(&source, &edits, 1.0, &ColorAdjustments::default(), None).unwrap();
+        let expected = swap_rb(edits.apply_to_pixels(rgba, 1.0));
+        assert_eq!(derived.as_bytes(0).unwrap(), expected.as_raw());
+    }
 }
 
 impl ImageView {

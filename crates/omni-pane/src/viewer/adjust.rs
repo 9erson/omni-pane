@@ -573,3 +573,23 @@ fn histogram_of_render_image(raster: &gpui::RenderImage) -> Histogram {
     }
     histogram
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The histogram must read the display frames' BGRA lanes as
+    /// blue-green-red: a pure-red raster bins into the red channel (and its
+    /// Rec. 709 luma), never into blue, or Auto Levels balances off the
+    /// wrong tails.
+    #[test]
+    fn histogram_bins_read_bgra_display_lanes_as_rgb() {
+        let red_rgba = image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 0, 0, 255]));
+        let raster = crate::viewer::rgba_to_render_image(red_rgba);
+        let histogram = histogram_of_render_image(&raster);
+        assert_eq!(histogram.red[200], 8, "red lane bins the red channel");
+        assert_eq!(histogram.blue[0], 8, "the blue lane never saw a blue byte");
+        // Rec. 709 luma of (200, 0, 0) lands near bin 43, not blue's ~14.
+        assert_eq!(histogram.luminance[43], 8);
+    }
+}
