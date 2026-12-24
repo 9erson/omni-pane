@@ -211,7 +211,7 @@ impl PdfView {
             publish_sibling(&path, "keywords", &bytes)
         });
         cx.spawn(async move |weak, cx| {
-            let result = work.await;
+            let result = crate::import_copy::place_copy(work.await, cx).await;
             let _ = weak.update(cx, |this, cx| {
                 this.edit_status = Some(match result {
                     Ok(copy) => format!("Saved copy · {}", name(&copy)),

@@ -2601,7 +2601,7 @@ impl Workspace {
         // #460: an unsaved clipboard import has no folder to step through —
         // its staged file's directory is internal staging, not a source
         // folder, and the ordinary file-backed semantics do not apply.
-        if self.clipboard_imports.contains_key(&id) {
+        if self.is_import(id) {
             return;
         }
         let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
@@ -2829,10 +2829,15 @@ impl Workspace {
             return;
         };
         let suggested = image_export::default_destination(&source, settings.format);
-        let directory = source
-            .parent()
-            .unwrap_or(std::path::Path::new("/"))
-            .to_path_buf();
+        // An unsaved import's own folder is internal staging (#460).
+        let directory = if self.is_import(id) {
+            crate::home()
+        } else {
+            source
+                .parent()
+                .unwrap_or(std::path::Path::new("/"))
+                .to_path_buf()
+        };
         let name = suggested.file_name().unwrap_or_default().to_string_lossy();
         let answer = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn_in(w, async move |this, cx| {
@@ -2924,6 +2929,12 @@ impl Workspace {
         cx: &mut Context<Self>,
         job: impl FnOnce() -> Result<String, String> + Send + 'static,
     ) {
+        // These jobs write beside the source, which for an unsaved import is
+        // a hidden folder the user would never find.
+        if self.is_import(self.state.current()) {
+            self.report_toast("Save this tab first, then export beside it", cx);
+            return;
+        }
         let work = cx.background_executor().spawn(async move { job() });
         cx.spawn_in(w, async move |this, cx| {
             let result = work.await;

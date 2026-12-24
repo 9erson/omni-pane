@@ -388,7 +388,7 @@ impl Workspace {
                                 return;
                             };
                             let tab = this.state.tabs()[&target].clone();
-                            let file_backed = this.path(target).is_some();
+                            let file_backed = this.copyable_active_path(target).is_some();
                             let descriptor = crate::tab_menu::build_tab_menu(
                                 &tab,
                                 target,

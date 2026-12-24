@@ -53,6 +53,8 @@ pub(super) enum Output {
 pub(super) struct Export {
     pub scans: Option<Arc<Vec<ocr::Scan>>>,
     pub source: PathBuf,
+    /// Where the output lands; `None` is beside `source`.
+    pub folder: Option<PathBuf>,
     pub stamp: Stamp,
     pub pages: Vec<u32>,
     pub format: Format,
@@ -92,7 +94,11 @@ impl Export {
             .ok_or("Missing PDF name")?
             .to_os_string();
         file_name.push(suffix);
-        publish_copy(&self.source.with_file_name(file_name), |file| {
+        let requested = match &self.folder {
+            Some(folder) => folder.join(file_name),
+            None => self.source.with_file_name(file_name),
+        };
+        publish_copy(&requested, |file| {
             encode(file)?;
             self.check()
         })

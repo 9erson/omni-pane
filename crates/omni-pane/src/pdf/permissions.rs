@@ -195,6 +195,11 @@ impl PdfView {
             let result = rx
                 .await
                 .unwrap_or_else(|_| Err("PDF worker unavailable".into()));
+            let result = if copy {
+                crate::import_copy::place_copy(result, cx).await
+            } else {
+                result
+            };
             let _ = weak.update_in(cx, |this, w, cx| {
                 this.saving_pdf = false;
                 if !this.shell.watch.fresh(generation) {

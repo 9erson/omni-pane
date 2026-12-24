@@ -2783,7 +2783,7 @@ impl ImageView {
             Ok(destination)
         });
         cx.spawn(async move |weak, cx| {
-            let result = work.await;
+            let result = crate::import_copy::place_copy(work.await, cx).await;
             let outcome = result.as_ref().map(|_| ()).map_err(|e: &String| e.clone());
             let _ = weak.update(cx, |this, cx| {
                 this.edit_notice = Some(match &result {

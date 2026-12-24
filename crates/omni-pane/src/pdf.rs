@@ -5,6 +5,8 @@ mod export;
 #[cfg(test)]
 mod form_window_tests;
 mod forms;
+#[cfg(test)]
+mod import_tests;
 mod inspect;
 mod loupe;
 mod markup;
@@ -3955,6 +3957,7 @@ impl PdfView {
             } else {
                 Err("PDF engine unavailable".into())
             };
+            let result = crate::import_copy::place_copy(result, cx).await;
             let _ = weak.update(cx, |this, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -4346,6 +4349,7 @@ impl PdfView {
             } else {
                 Err("PDF engine unavailable".into())
             };
+            let result = crate::import_copy::place_copy(result, cx).await;
             let _ = weak.update(cx, |this, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -4862,6 +4866,41 @@ impl PdfView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // An unsaved import (#460) has no folder of its own to export into.
+        if format == Format::Recognize || !omni_core::clipboard_import::is_staged(&self.path) {
+            self.start_export_in(None, format, pages, append, w, cx);
+            return;
+        }
+        let generation = self.shell.watch.generation();
+        let response = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Export Here".into()),
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            if let Ok(Ok(Some(folders))) = response.await
+                && let Some(folder) = folders.into_iter().next()
+            {
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    if this.shell.watch.fresh(generation) {
+                        this.start_export_in(Some(folder), format, pages, append, w, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_export_in(
+        &mut self,
+        folder: Option<PathBuf>,
+        format: Format,
+        pages: Vec<u32>,
+        append: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_export(cx) {
             return;
         }
@@ -4892,6 +4931,7 @@ impl PdfView {
         let export = Export {
             scans: self.scans.take(),
             source: self.path.clone(),
+            folder,
             stamp: self.info.stamp,
             pages,
             format,
@@ -9223,6 +9263,7 @@ mod tests {
             let export = Export {
                 scans: None,
                 source: pdf_path.clone(),
+                folder: None,
                 stamp: opened.info.stamp,
                 pages,
                 format,
@@ -9366,6 +9407,7 @@ mod tests {
         let export = Export {
             scans: None,
             source: pdf_path,
+            folder: None,
             stamp: opened.info.stamp,
             pages: plan.page_indices,
             format: Format::Png,
@@ -9434,6 +9476,7 @@ mod tests {
             let export = Export {
                 scans: None,
                 source: pdf_path.clone(),
+                folder: None,
                 stamp: opened.info.stamp,
                 pages,
                 format: Format::Pdf,

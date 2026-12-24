@@ -16,6 +16,8 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::viewer::ViewerKind;
 
@@ -116,11 +118,73 @@ pub struct StagedImport {
     pub flavor: MediaFlavor,
 }
 
-/// The directory staged imports live in; a dedicated sibling of the
-/// system temp dir so folder-scoped viewer behaviors never see arbitrary
-/// temp files.
+static STAGING_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Point staging at durable storage. The app calls this once at launch with
+/// a folder in Application Support, because a staged file is the only copy
+/// of an unsaved import and macOS may purge the temp directory between
+/// launches. Later calls are ignored.
+pub fn set_staging_dir(dir: PathBuf) {
+    let _ = STAGING_DIR.set(dir);
+}
+
+/// The directory staged imports live in. It holds nothing else, so a tab
+/// over a file in here is by definition an unsaved import; see
+/// [`is_staged`]. Tests never set it and stage under the temp directory.
 pub fn staging_dir() -> PathBuf {
-    std::env::temp_dir().join("omni-clipboard")
+    STAGING_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::temp_dir().join("omni-clipboard"))
+}
+
+/// Whether `path` is a staged import, which makes its tab unsaved. The
+/// location is the marker, so it survives a relaunch with the session.
+pub fn is_staged(path: &Path) -> bool {
+    path.parent() == Some(staging_dir().as_path())
+}
+
+/// Write the staged file's bytes to `destination`, which the user has just
+/// picked (and confirmed replacing) in a save panel. The bytes land in a
+/// temp file beside it and are renamed into place, so a failure leaves both
+/// the staged file and whatever was at the destination untouched. The
+/// staged file is never removed here.
+pub fn publish_staged(staged: &Path, destination: &Path) -> std::io::Result<()> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    // Follow a link to the file it names rather than replacing the link.
+    let destination = destination
+        .canonicalize()
+        .unwrap_or_else(|_| destination.to_owned());
+    let staging = staging_dir();
+    let folder = destination.parent().unwrap_or(Path::new("/"));
+    if folder == staging || folder.canonicalize().ok() == staging.canonicalize().ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "choose a folder outside Omni Pane's own storage",
+        ));
+    }
+    let bytes = std::fs::read(staged)?;
+    let temp = destination.with_file_name(format!(
+        ".omni-import-{}-{}.tmp",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(&bytes)?;
+        if let Ok(meta) = std::fs::metadata(&destination) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&temp, &destination)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 /// The untitled file name a staged import carries: `Untitled.png`, or
@@ -146,15 +210,25 @@ pub fn staged_file_name(flavor: MediaFlavor, taken: &dyn Fn(&str) -> bool) -> St
 pub fn stage(flavor: MediaFlavor, bytes: &[u8]) -> std::io::Result<StagedImport> {
     let dir = staging_dir();
     std::fs::create_dir_all(&dir)?;
-    let name = staged_file_name(flavor, &|name: &str| dir.join(name).exists());
-    let path = dir.join(name);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(StagedImport { path, flavor })
+    loop {
+        let name = staged_file_name(flavor, &|name: &str| dir.join(name).exists());
+        let path = dir.join(name);
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            // Another window took the name since the check: number past it.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        return Ok(StagedImport { path, flavor });
+    }
 }
 
 /// Delete a staged file left behind by a discarded or promoted import.
@@ -326,6 +400,38 @@ mod tests {
                 remove_staged(path);
                 assert!(!path.exists());
             }
+        });
+    }
+
+    #[test]
+    fn only_files_directly_in_the_staging_folder_are_unsaved_imports() {
+        assert!(is_staged(&staging_dir().join("Untitled.png")));
+        assert!(!is_staged(&staging_dir()));
+        assert!(!is_staged(&staging_dir().join("nested/Untitled.png")));
+        assert!(!is_staged(Path::new("/Users/me/Untitled.png")));
+    }
+
+    #[test]
+    fn publishing_replaces_the_destination_and_keeps_the_staged_file() {
+        with_clean_staging(&["Untitled.pdf"], || {
+            let dir = std::env::temp_dir().join(format!("omni-460-publish-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let staged = stage(MediaFlavor::Pdf, PDF_BYTES).unwrap().path;
+            let destination = dir.join("kept.pdf");
+            std::fs::write(&destination, b"older").unwrap();
+
+            publish_staged(&staged, &destination).unwrap();
+            assert_eq!(std::fs::read(&destination).unwrap(), PDF_BYTES);
+            assert!(staged.exists(), "removal is the caller's last step");
+
+            // Failures leave the staged copy alone and no debris behind.
+            assert!(publish_staged(&staged, &dir.join("missing/out.pdf")).is_err());
+            assert!(publish_staged(&staged, &staging_dir().join("other.pdf")).is_err());
+            assert!(staged.exists());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            remove_staged(&staged);
+            std::fs::remove_dir_all(&dir).unwrap();
         });
     }
 

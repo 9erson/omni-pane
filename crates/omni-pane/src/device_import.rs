@@ -99,6 +99,19 @@ pub(crate) fn request_screen_capture_permission() -> ScreenCapturePermission {
 /// thread. Under `cfg(test)` the fixture answers instead.
 pub(crate) fn capture_to_file(target: CaptureTarget, output: &std::path::Path) -> CaptureResult {
     let arguments = omni_core::device_import::capture_arguments(target, output);
+    // `screencapture` does not create folders, and nothing has made the
+    // staging folder before a first import.
+    if let Some(folder) = output.parent()
+        && let Err(error) = std::fs::create_dir_all(folder)
+    {
+        omni_core::observability::error(
+            "omni_pane::device_import",
+            "capture_folder_error",
+            format!("Cannot create the capture folder: {error}"),
+            None,
+        );
+        return CaptureResult::Failed;
+    }
     #[cfg(test)]
     {
         let fixture = NEXT_CAPTURE
@@ -143,6 +156,16 @@ pub(crate) fn capture_to_file(target: CaptureTarget, output: &std::path::Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capture_creates_its_missing_output_folder() {
+        let dir = std::env::temp_dir().join(format!("omni-461-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        capture_fixture(CaptureFixture::Captured);
+        let result = capture_to_file(CaptureTarget::EntireScreen, &dir.join("shot.png"));
+        assert_eq!(result, CaptureResult::Captured);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_fixture_records_arguments_and_outcomes() {

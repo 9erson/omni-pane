@@ -267,7 +267,8 @@ impl ImageView {
             publish_sibling(&path, suffix, &bytes)
         });
         cx.spawn(async move |weak, cx| {
-            let result: Result<PathBuf, String> = work.await;
+            let result: Result<PathBuf, String> =
+                crate::import_copy::place_copy(work.await, cx).await;
             let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
             let _ = weak.update(cx, |this, cx| {
                 this.edit_notice = Some(match &result {

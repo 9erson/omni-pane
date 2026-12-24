@@ -108,6 +108,9 @@ mod image_representations_test;
 mod image_view_test;
 #[cfg(test)]
 mod image_vision_test;
+mod import_copy;
+#[cfg(test)]
+mod import_lifecycle_test;
 mod inspector;
 #[cfg(test)]
 mod inspector_dispatch_test;
@@ -336,12 +339,6 @@ struct Workspace {
     /// fallback for the native AppKit popup). Runtime-only, never persisted;
     /// its lifecycle drives [`Self::open_popovers`].
     pane_menu_popover: Option<crate::pane_popover::PaneMenuPopover>,
-    /// New from Clipboard imports (#460): tab id → the staged file backing
-    /// it. An import tab is dirty from birth (Save As promotes it to a
-    /// normal file-backed tab; close prompts Save/Cancel/Discard), so this
-    /// state is runtime-only, never persisted. The staged file is deleted
-    /// when the tab closes unsaved.
-    clipboard_imports: HashMap<Id, std::path::PathBuf>,
     /// Full-screen Slideshow session (#462). Ephemeral, never persisted.
     slideshow: crate::slideshow::SlideShow,
 }
@@ -501,6 +498,8 @@ fn main() {
                 Default::default()
             }
         };
+        // #460: an unsaved import's only copy must outlive a quit.
+        omni_core::clipboard_import::set_staging_dir(support().join("Unsaved Imports"));
         omni_core::observability::init(omni_core::observability::LogConfig {
             level: settings.log_level,
             log_to_file: settings.log_to_file,
