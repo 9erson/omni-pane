@@ -382,6 +382,8 @@ mod tests {
             missing,
             kind: String::new(),
             size: String::new(),
+            bytes: None,
+            modified: None,
             date: String::new(),
             placeholder: false,
             item_count: None,
