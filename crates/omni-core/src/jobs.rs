@@ -14,7 +14,7 @@ mod queue;
 mod run;
 mod stage;
 
-pub use activity::JobPill;
+pub use activity::{JobPill, format_elapsed, quit_prompt_copy};
 pub use guard::{Budget, BudgetExceeded, BudgetGuard, CancelToken};
 pub use queue::{JobQueue, JobRecord};
 pub use run::{JobContext, JobReport, JobRun};

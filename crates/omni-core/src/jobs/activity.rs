@@ -105,6 +105,45 @@ fn active_label(record: &JobRecord, others: usize) -> String {
     label
 }
 
+/// Format an elapsed duration compactly for the Activity Popover.
+pub fn format_elapsed(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3600 {
+        format!("{}m {:02}s", total_secs / 60, total_secs % 60)
+    } else {
+        format!("{}h {:02}m", total_secs / 3600, (total_secs % 3600) / 60)
+    }
+}
+
+/// Title and detail text for the active-job quit confirmation prompt (#620).
+/// Coordinates cleanly with any unsaved editor or viewer edits.
+pub fn quit_prompt_copy(
+    active_count: usize,
+    has_dirty_editor: bool,
+    has_dirty_viewer: bool,
+) -> (String, String) {
+    let title = if active_count == 1 {
+        "1 background job is still running".to_owned()
+    } else {
+        format!("{active_count} background jobs are still running")
+    };
+    let mut detail = if active_count == 1 {
+        "Quitting now will cancel this job and clean up its temporary staging files.".to_owned()
+    } else {
+        "Quitting now will cancel these jobs and clean up their temporary staging files.".to_owned()
+    };
+    if has_dirty_editor {
+        detail.push_str(" Unsaved text and imports will be recovered at next launch.");
+    }
+    if has_dirty_viewer {
+        detail
+            .push_str(" Unsaved DOCX, spreadsheet, audio, image, or PDF edits will be discarded.");
+    }
+    (title, detail)
+}
+
 fn finished_label(record: &JobRecord) -> String {
     use super::JobItemOutcome::{Failed, Skipped, Written};
     let title = record.title();
@@ -253,5 +292,30 @@ mod tests {
         assert_eq!(labels(&queue), ["Second cancelled"]);
         assert!(queue.acknowledge_newest());
         assert_eq!(labels(&queue), ["All done"]);
+    }
+
+    #[test]
+    fn elapsed_formatting_is_compact_and_readable() {
+        assert_eq!(format_elapsed(0), "0s");
+        assert_eq!(format_elapsed(999), "0s");
+        assert_eq!(format_elapsed(12_400), "12s");
+        assert_eq!(format_elapsed(65_000), "1m 05s");
+        assert_eq!(format_elapsed(3_720_000), "1h 02m");
+    }
+
+    #[test]
+    fn quit_prompt_copy_names_count_and_unsaved_context() {
+        let (title, detail) = quit_prompt_copy(1, false, false);
+        assert_eq!(title, "1 background job is still running");
+        assert!(detail.contains("cancel this job"));
+        assert!(!detail.contains("Unsaved"));
+
+        let (title, detail) = quit_prompt_copy(3, true, false);
+        assert_eq!(title, "3 background jobs are still running");
+        assert!(detail.contains("cancel these jobs"));
+        assert!(detail.contains("recovered at next launch"));
+
+        let (_, detail) = quit_prompt_copy(2, false, true);
+        assert!(detail.contains("will be discarded"));
     }
 }

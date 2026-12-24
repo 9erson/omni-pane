@@ -43,7 +43,6 @@ impl JobManager {
         jobs
     }
 
-    #[cfg(test)]
     pub(crate) fn queue(&self) -> &JobQueue {
         &self.queue
     }
@@ -75,6 +74,18 @@ impl JobManager {
         !self.queue.active().is_empty()
     }
 
+    pub(crate) fn active_count(&self) -> usize {
+        self.queue.active_count()
+    }
+
+    pub(crate) fn has_completed(&self) -> bool {
+        self.queue.has_completed()
+    }
+
+    pub(crate) fn has_retryable_failure(&self) -> bool {
+        self.queue.has_retryable_failure()
+    }
+
     pub(crate) fn pills(&self) -> Vec<JobPill> {
         self.queue.pills()
     }
@@ -103,6 +114,23 @@ impl JobManager {
     pub(crate) fn cancel_all(&mut self, cx: &mut Context<Self>) {
         self.queue.cancel_all(crate::epoch_ms());
         self.settle(cx);
+    }
+
+    pub(crate) fn retry_failed(&mut self, id: JobId, cx: &mut Context<Self>) -> Option<JobId> {
+        let job = self.queue.retry_failed(id)?;
+        Some(self.submit(job, cx))
+    }
+
+    pub(crate) fn retry_last_failed(&mut self, cx: &mut Context<Self>) -> Option<JobId> {
+        let id = self.queue.last_failed_id()?;
+        self.retry_failed(id, cx)
+    }
+
+    pub(crate) fn clear_completed(&mut self, cx: &mut Context<Self>) {
+        if self.queue.has_completed() {
+            self.queue.clear_completed();
+            cx.notify();
+        }
     }
 
     pub(crate) fn dismiss(&mut self, id: JobId, cx: &mut Context<Self>) {
@@ -231,6 +259,13 @@ impl Workspace {
         } = pill;
         let row = div()
             .id(if active { "job-active" } else { "job-finished" })
+            .debug_selector(move || {
+                if active {
+                    "job-active".into()
+                } else {
+                    "job-finished".into()
+                }
+            })
             .flex()
             .items_center()
             .gap_2()
@@ -243,6 +278,7 @@ impl Workspace {
             .border_color(cx.theme().border)
             .text_color(cx.theme().foreground)
             .shadow_md()
+            .cursor_pointer()
             .max_w(gpui::relative(0.7))
             .when(active, |row| {
                 row.child(if crate::drag::reduce_motion() {
@@ -258,11 +294,13 @@ impl Workspace {
                     row.child(
                         pill_button("job-cancel", "Cancel", cx).on_click(cx.listener(
                             move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.jobs.update(cx, |jobs, cx| jobs.cancel(job, cx));
                             },
                         )),
                     )
                 })
+                .on_click(cx.listener(|this, _, w, cx| this.open_jobs_popover(w, cx)))
                 .into_any_element();
         }
         let single = (outputs.len() == 1).then(|| outputs[0].clone());
@@ -285,7 +323,13 @@ impl Workspace {
                 },
             )))
         })
-        .on_click(cx.listener(move |this, _, _, cx| this.finish_pill(job, cx)))
+        .child(
+            pill_button("job-dismiss", "×", cx).on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.finish_pill(job, cx);
+            })),
+        )
+        .on_click(cx.listener(|this, _, w, cx| this.open_jobs_popover(w, cx)))
         .into_any_element()
     }
 

@@ -118,6 +118,7 @@ mod inspector;
 #[cfg(test)]
 mod inspector_dispatch_test;
 mod jobs;
+mod jobs_popover;
 #[cfg(test)]
 mod jobs_test;
 mod json_tree;
@@ -315,6 +316,8 @@ struct Workspace {
     toasts: omni_core::ToastStack,
     /// The app-scoped background job manager, shared by every window.
     jobs: Entity<jobs::JobManager>,
+    /// Guards against stacking duplicate active-job quit confirmation prompts (#620).
+    quit_prompt_open: bool,
     /// Active inline rename editor for either the active tab title or the inspector.
     inline_rename: Option<InlineRename>,
     /// Per-window Inspector section collapse state (Preview, Transforms,

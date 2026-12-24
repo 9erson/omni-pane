@@ -64,11 +64,27 @@ impl JobRecord {
         &self.report.outcomes
     }
 
+    /// Number of source items submitted with the job.
+    pub fn item_count(&self) -> usize {
+        self.items
+    }
+
+    /// Whether the job may be cancelled now.
+    pub fn can_cancel(&self) -> bool {
+        self.state.is_active() && !self.is_cancelling()
+    }
+
+    /// Whether the job has failed items whose original work closure is still
+    /// available to retry.
+    pub fn can_retry(&self) -> bool {
+        !self.state.is_active() && self.job.is_some() && !self.report.failed_items.is_empty()
+    }
+
     pub fn summary(&self) -> JobSummary {
         JobSummary::new(&self.report.outcomes, self.state == JobState::Cancelled)
     }
 
-    pub(super) fn message(&self) -> Option<&str> {
+    pub fn message(&self) -> Option<&str> {
         self.report.message.as_deref()
     }
 
@@ -315,6 +331,25 @@ impl JobQueue {
     /// Queued and running jobs in submission order.
     pub fn active(&self) -> &[JobRecord] {
         &self.active
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn has_completed(&self) -> bool {
+        !self.recent.is_empty()
+    }
+
+    /// Newest finished job that still has retryable failed items.
+    pub fn last_failed_id(&self) -> Option<JobId> {
+        self.recent()
+            .find(|record| record.can_retry())
+            .map(JobRecord::id)
+    }
+
+    pub fn has_retryable_failure(&self) -> bool {
+        self.last_failed_id().is_some()
     }
 
     /// Finished jobs, newest first.
@@ -707,6 +742,76 @@ mod tests {
         queue.clear_completed();
         assert_eq!(queue.recent().count(), 0);
         assert!(queue.get(running).is_some());
+    }
+
+    #[test]
+    fn last_failed_id_tracks_only_retryable_failures_newest_first() {
+        let mut queue = queue();
+        assert_eq!(queue.last_failed_id(), None);
+        assert!(!queue.has_completed());
+        assert!(!queue.has_retryable_failure());
+
+        let first_fail = queue.enqueue(
+            Job::new(
+                JobKind::Convert,
+                CpuBounded,
+                "First",
+                vec!["a".into()],
+                |_, _| Err("boom".into()),
+            ),
+            0,
+        );
+        let run = queue.start_ready(0).remove(0);
+        finish(&mut queue, run, 1);
+        assert_eq!(queue.last_failed_id(), Some(first_fail));
+        assert!(queue.has_retryable_failure());
+        assert!(queue.has_completed());
+
+        // A succeeding job after a failure leaves the failed job as last retryable.
+        let ok = queue.enqueue(skip_job(CpuBounded), 2);
+        let run = queue.start_ready(2).remove(0);
+        finish(&mut queue, run, 3);
+        assert_eq!(queue.last_failed_id(), Some(first_fail));
+        assert!(!queue.get(ok).unwrap().can_retry());
+
+        let second_fail = queue.enqueue(
+            Job::new(
+                JobKind::Convert,
+                CpuBounded,
+                "Second",
+                vec!["b".into()],
+                |_, _| Err("nope".into()),
+            ),
+            4,
+        );
+        let run = queue.start_ready(4).remove(0);
+        finish(&mut queue, run, 5);
+        assert_eq!(queue.last_failed_id(), Some(second_fail));
+
+        queue.clear_completed();
+        assert_eq!(queue.last_failed_id(), None);
+        assert!(!queue.has_completed());
+    }
+
+    #[test]
+    fn active_count_and_can_cancel_reflect_lifecycle() {
+        let mut queue = queue();
+        assert_eq!(queue.active_count(), 0);
+        let id = queue.enqueue(skip_job(HeavyExclusive), 0);
+        assert_eq!(queue.active_count(), 1);
+        assert!(queue.get(id).unwrap().can_cancel());
+
+        let run = queue.start_ready(0).remove(0);
+        assert_eq!(queue.active_count(), 1);
+        assert!(queue.get(id).unwrap().can_cancel());
+
+        assert!(queue.cancel(id, 1));
+        assert!(!queue.get(id).unwrap().can_cancel());
+        assert_eq!(queue.active_count(), 1);
+
+        finish(&mut queue, run, 2);
+        assert_eq!(queue.active_count(), 0);
+        assert!(!queue.get(id).unwrap().can_cancel());
     }
 
     #[test]

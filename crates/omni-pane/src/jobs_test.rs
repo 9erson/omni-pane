@@ -286,3 +286,399 @@ fn chatty_progress_does_not_flood_repaints(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(repaints.get() <= 4, "{} repaints", repaints.get());
 }
+
+#[gpui::test]
+fn activity_pill_and_show_jobs_open_popover_and_hide_native_surfaces(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    assert!(omni_core::browser_visibility::browser_visible(
+        h.workspace.read_with(cx, |ws, _| ws.has_overlay()),
+        false,
+        0
+    ));
+
+    // Open via Show Active Jobs command.
+    h.dispatch(cx, Command::ShowJobs);
+    assert!(h.workspace.read_with(cx, |ws, _| {
+        matches!(ws.overlay(), Some(crate::commands::Overlay::Jobs(_)))
+    }));
+    assert!(!omni_core::browser_visibility::browser_visible(
+        h.workspace.read_with(cx, |ws, _| ws.has_overlay()),
+        false,
+        0
+    ));
+
+    // Escape closes the popover and restores native browser/video visibility.
+    cx.simulate_keystrokes(h.window.into(), "escape");
+    assert!(h.workspace.read_with(cx, |ws, _| !ws.has_overlay()));
+    assert!(omni_core::browser_visibility::browser_visible(
+        h.workspace.read_with(cx, |ws, _| ws.has_overlay()),
+        false,
+        0
+    ));
+
+    // Clicking active pill opens the popover; clicking Cancel stops without opening.
+    let held = cx.update(|cx| {
+        let job = Job::new(
+            JobKind::PdfOcr,
+            ConcurrencyClass::HeavyExclusive,
+            "Held OCR",
+            vec!["a.pdf".into()],
+            |_, _| Ok(()),
+        );
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.start_held(job, cx))
+    });
+    cx.run_until_parked();
+    h.click(cx, "job-active");
+    assert!(h.workspace.read_with(cx, |ws, _| {
+        matches!(ws.overlay(), Some(crate::commands::Overlay::Jobs(_)))
+    }));
+    cx.simulate_keystrokes(h.window.into(), "escape");
+    assert!(h.workspace.read_with(cx, |ws, _| !ws.has_overlay()));
+
+    h.click(cx, "job-cancel");
+    assert!(
+        h.workspace.read_with(cx, |ws, _| !ws.has_overlay()),
+        "Cancel must not open the popover"
+    );
+    assert_eq!(labels(cx), ["Cancelling"]);
+    let (id, report) = (held.id(), held.run());
+    cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.finish_held(id, report, cx));
+    });
+    assert_eq!(labels(cx), ["Held OCR cancelled"]);
+
+    // Clicking finished pill opens the popover; clicking dismiss closes only the pill.
+    h.click(cx, "job-finished");
+    assert!(h.workspace.read_with(cx, |ws, _| {
+        matches!(ws.overlay(), Some(crate::commands::Overlay::Jobs(_)))
+    }));
+    cx.simulate_keystrokes(h.window.into(), "escape");
+    h.click(cx, "job-dismiss");
+    assert!(h.workspace.read_with(cx, |ws, _| !ws.has_overlay()));
+    assert!(labels(cx).is_empty());
+}
+
+#[gpui::test]
+fn palette_commands_gate_dynamically_with_job_state(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    // Idle: only Show Active Jobs is offered.
+    assert!(h.offers(cx, "Show Active Jobs"));
+    assert!(!h.offers(cx, "Cancel Current Job"));
+    assert!(!h.offers(cx, "Cancel All Jobs"));
+    assert!(!h.offers(cx, "Retry Last Failed Job"));
+    assert!(!h.offers(cx, "Clear Completed Jobs"));
+
+    // Active: Show + Cancel commands are offered.
+    let held = cx.update(|cx| {
+        let job = Job::new(
+            JobKind::Convert,
+            ConcurrencyClass::HeavyExclusive,
+            "Slow",
+            vec!["a.bin".into()],
+            |_, _| Err("disk full".into()),
+        );
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.start_held(job, cx))
+    });
+    assert!(h.offers(cx, "Show Active Jobs"));
+    assert!(h.offers(cx, "Cancel Current Job"));
+    assert!(h.offers(cx, "Cancel All Jobs"));
+    assert!(!h.offers(cx, "Retry Last Failed Job"));
+    assert!(!h.offers(cx, "Clear Completed Jobs"));
+
+    // Failed: Show + Retry Last Failed Job + Clear Completed Jobs.
+    let (id, report) = (held.id(), held.run());
+    cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.finish_held(id, report, cx));
+    });
+    assert!(h.offers(cx, "Show Active Jobs"));
+    assert!(!h.offers(cx, "Cancel Current Job"));
+    assert!(!h.offers(cx, "Cancel All Jobs"));
+    assert!(h.offers(cx, "Retry Last Failed Job"));
+    assert!(h.offers(cx, "Clear Completed Jobs"));
+
+    // Cleared: back to idle gating.
+    h.dispatch(cx, Command::ClearCompletedJobs);
+    assert!(h.offers(cx, "Show Active Jobs"));
+    assert!(!h.offers(cx, "Retry Last Failed Job"));
+    assert!(!h.offers(cx, "Clear Completed Jobs"));
+}
+
+#[gpui::test]
+fn popover_bounded_history_evicts_oldest_and_clears_completed(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let cap = omni_core::jobs::JobQueue::HISTORY_CAP;
+    let first_id = cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| {
+            let first = jobs.submit(
+                Job::new(
+                    JobKind::Convert,
+                    ConcurrencyClass::CpuBounded,
+                    "Oldest",
+                    vec!["old".into()],
+                    |ctx, _| {
+                        ctx.skip("done");
+                        Ok(())
+                    },
+                ),
+                cx,
+            );
+            for i in 0..(cap + 4) {
+                jobs.submit(
+                    Job::new(
+                        JobKind::Convert,
+                        ConcurrencyClass::CpuBounded,
+                        format!("Job {i}"),
+                        vec!["x".into()],
+                        |ctx, _| {
+                            ctx.skip("done");
+                            Ok(())
+                        },
+                    ),
+                    cx,
+                );
+            }
+            first
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let jobs = JobManager::global(cx).read(cx);
+        assert_eq!(jobs.queue().recent().count(), cap);
+        assert!(jobs.queue().get(first_id).is_none());
+    });
+
+    h.dispatch(cx, Command::ShowJobs);
+    h.click(cx, "jobs-clear-completed");
+    cx.update(|cx| {
+        let jobs = JobManager::global(cx).read(cx);
+        assert_eq!(jobs.queue().recent().count(), 0);
+    });
+}
+
+#[gpui::test]
+fn expanding_batch_job_shows_outcomes_copy_reveal_and_open(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let base = h.dir.path().canonicalize().unwrap();
+    let good = base.join("good.txt");
+    let skip = base.join("skip.txt");
+    let bad = base.join("bad.txt");
+    std::fs::write(&good, b"hello").unwrap();
+    std::fs::write(&skip, b"skip").unwrap();
+    std::fs::write(&bad, b"bad").unwrap();
+    let expected_out = base.join("good.out");
+
+    cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| {
+            jobs.submit(
+                Job::new(
+                    JobKind::BatchConvert,
+                    ConcurrencyClass::CpuBounded,
+                    "Mixed Batch",
+                    vec![good.clone(), skip.clone(), bad.clone()],
+                    move |ctx, source| {
+                        let name = source.file_name().unwrap().to_string_lossy();
+                        if name == "good.txt" {
+                            let stage = omni_core::jobs::JobStage::beside(source)
+                                .map_err(|e| e.to_string())?;
+                            let staged = stage.file("good.out");
+                            std::fs::copy(source, &staged).map_err(|e| e.to_string())?;
+                            ctx.publish(
+                                &staged,
+                                &source.with_extension("out"),
+                                omni_core::jobs::Collision::NumberFrom(1),
+                            )?;
+                            Ok(())
+                        } else if name == "skip.txt" {
+                            ctx.skip("Already up to date");
+                            Ok(())
+                        } else {
+                            Err("Permission denied: bad.txt".into())
+                        }
+                    },
+                ),
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+
+    h.dispatch(cx, Command::ShowJobs);
+    h.click(cx, "jobs-expand-Mixed Batch");
+
+    let mut visual = VisualTestContext::from_window(h.window.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear());
+    assert!(visual.debug_bounds("jobs-outcomes-list").is_some());
+    assert!(visual.debug_bounds("job-outcome-written-0").is_some());
+    assert!(visual.debug_bounds("job-outcome-skipped-1").is_some());
+    assert!(visual.debug_bounds("job-outcome-failed-2").is_some());
+    drop(visual);
+
+    // Click-to-copy error reason copies exact diagnostic to clipboard.
+    h.click(cx, "job-outcome-copy-2");
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("Permission denied: bad.txt"));
+
+    // Per-item Reveal in Finder routes through unified reveal seam.
+    crate::finder_reveal::begin_reveal_capture();
+    h.click(cx, "job-outcome-reveal-0");
+    assert_eq!(
+        crate::finder_reveal::take_reveal_capture(),
+        [expected_out.clone()]
+    );
+
+    // Per-item Open Output closes popover and opens file in workspace tab.
+    h.click(cx, "job-outcome-open-0");
+    cx.run_until_parked();
+    assert!(h.workspace.read_with(cx, |ws, _| !ws.has_overlay()));
+    let active = cx.update(|cx| {
+        let workspace = h.workspace.read(cx);
+        workspace.path(workspace.state.current()).cloned()
+    });
+    assert_eq!(active, Some(expected_out));
+}
+
+#[gpui::test]
+fn retry_failed_button_and_command_requeue_strictly_failed_items(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let base = h.dir.path().canonicalize().unwrap();
+    let a = base.join("a.txt");
+    let bad = base.join("bad.txt");
+    let c = base.join("c.txt");
+    std::fs::write(&a, b"ok").unwrap();
+    std::fs::write(&bad, b"fail").unwrap();
+    std::fs::write(&c, b"ok").unwrap();
+
+    let runs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let runs_ref = runs.clone();
+    cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| {
+            jobs.submit(
+                Job::new(
+                    JobKind::BatchConvert,
+                    ConcurrencyClass::CpuBounded,
+                    "Partial Batch",
+                    vec![a.clone(), bad.clone(), c.clone()],
+                    move |ctx, source| {
+                        let name = source.file_name().unwrap().to_string_lossy().into_owned();
+                        runs_ref.lock().unwrap().push(name);
+                        let data = std::fs::read(source).map_err(|e| e.to_string())?;
+                        if data == b"fail" {
+                            return Err("Bad input".into());
+                        }
+                        let stage =
+                            omni_core::jobs::JobStage::beside(source).map_err(|e| e.to_string())?;
+                        let staged = stage.file("out");
+                        std::fs::write(&staged, &data).map_err(|e| e.to_string())?;
+                        ctx.publish(
+                            &staged,
+                            &source.with_extension("out"),
+                            omni_core::jobs::Collision::NumberFrom(1),
+                        )?;
+                        Ok(())
+                    },
+                ),
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        runs.lock().unwrap().as_slice(),
+        ["a.txt", "bad.txt", "c.txt"]
+    );
+    assert!(h.offers(cx, "Retry Last Failed Job"));
+
+    // First retry via popover button: fails again (still "fail"), only bad.txt re-runs.
+    h.dispatch(cx, Command::ShowJobs);
+    h.click(cx, "jobs-popover-retry");
+    cx.run_until_parked();
+    assert_eq!(
+        runs.lock().unwrap().as_slice(),
+        ["a.txt", "bad.txt", "c.txt", "bad.txt"]
+    );
+
+    // Repair bad.txt and retry via Retry Last Failed Job command in palette.
+    std::fs::write(&bad, b"fixed").unwrap();
+    h.dispatch(cx, Command::RetryLastFailedJob);
+    cx.run_until_parked();
+    assert_eq!(
+        runs.lock().unwrap().as_slice(),
+        ["a.txt", "bad.txt", "c.txt", "bad.txt", "bad.txt"]
+    );
+    assert!(base.join("bad.out").exists());
+    assert!(!base.join("a-1.out").exists());
+    assert!(!base.join("c-1.out").exists());
+}
+
+#[gpui::test]
+fn quit_guard_prompts_with_active_count_and_cancels_on_confirm(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let stage_path: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>> = Default::default();
+    let held_first = cx.update(|cx| {
+        let job = Job::new(
+            JobKind::Convert,
+            ConcurrencyClass::HeavyExclusive,
+            "Active One",
+            vec!["one.bin".into()],
+            move |ctx, _| {
+                if ctx.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                Ok(())
+            },
+        );
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.start_held(job, cx))
+    });
+    // Queue a second job behind HeavyExclusive so active_count == 2.
+    let queued_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let queued_flag = queued_ran.clone();
+    submit(cx, ConcurrencyClass::HeavyExclusive, move |ctx, _| {
+        queued_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        ctx.skip("ran");
+        Ok(())
+    });
+    cx.update(|cx| {
+        assert_eq!(JobManager::global(cx).read(cx).active_count(), 2);
+    });
+
+    // Attempting to quit while 2 jobs are active prompts first.
+    h.dispatch(cx, Command::Quit);
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Wait");
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(JobManager::global(cx).read(cx).active_count(), 2);
+    });
+
+    // Confirming "Cancel Jobs & Quit" cancels queued immediately and flags running.
+    let stage = omni_core::jobs::JobStage::beside(&h.dir.path().join("x")).unwrap();
+    *stage_path.lock().unwrap() = Some(stage.path().to_path_buf());
+    let stage_dir = stage.path().to_path_buf();
+    assert!(stage_dir.exists());
+
+    h.dispatch(cx, Command::Quit);
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel Jobs & Quit");
+    cx.run_until_parked();
+
+    assert!(!queued_ran.load(std::sync::atomic::Ordering::Relaxed));
+    cx.update(|cx| {
+        let jobs = JobManager::global(cx).read(cx);
+        assert_eq!(jobs.active_count(), 1);
+        assert!(jobs.queue().current().unwrap().is_cancelling());
+    });
+
+    // Simulate worker noticing cancellation and dropping its staging dir before exit.
+    let (id, report) = (held_first.id(), held_first.run());
+    drop(stage);
+    assert!(!stage_dir.exists());
+    cx.update(|cx| {
+        JobManager::global(cx).update(cx, |jobs, cx| jobs.finish_held(id, report, cx));
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(50));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(JobManager::global(cx).read(cx).active_count(), 0);
+    });
+}

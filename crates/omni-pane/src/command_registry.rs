@@ -442,6 +442,18 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::CancelAllJobs,
         CommandScope::Always,
     ),
+    // #620: Job Activity Popover & queue history commands.
+    spec("Show Active Jobs", Command::ShowJobs, CommandScope::Always),
+    spec(
+        "Retry Last Failed Job",
+        Command::RetryLastFailedJob,
+        CommandScope::Always,
+    ),
+    spec(
+        "Clear Completed Jobs",
+        Command::ClearCompletedJobs,
+        CommandScope::Always,
+    ),
     // #622: `Workspace::palette_matches` gates these through `omni_core::convert`.
     spec("Convert…", Command::Convert, CommandScope::Always),
     spec(
@@ -2646,6 +2658,9 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::SpeakSlower,
     Command::CancelCurrentJob,
     Command::CancelAllJobs,
+    Command::ShowJobs,
+    Command::RetryLastFailedJob,
+    Command::ClearCompletedJobs,
     Command::Convert,
     Command::Optimize,
 ];

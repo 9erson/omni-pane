@@ -414,6 +414,7 @@ impl Workspace {
             command_mru: Default::default(),
             toasts: Default::default(),
             jobs: crate::jobs::JobManager::global(cx),
+            quit_prompt_open: false,
             inline_rename: None,
             inspector_kind: Default::default(),
             inspector_checksum: Default::default(),
@@ -450,7 +451,33 @@ impl Workspace {
             // #464: quitting stops speech alongside the persist.
             crate::speech::stop_speaking();
             this.persist(cx);
-            async {}
+            // #620: cancel any active background jobs and wait briefly so
+            // JobStage directories drop cleanly before exit.
+            let jobs = this.jobs.clone();
+            let had_active = jobs.read(cx).has_active();
+            if had_active {
+                jobs.update(cx, |jobs, cx| jobs.cancel_all(cx));
+            }
+            let executor = cx.background_executor().clone();
+            let async_app = cx.to_async();
+            async move {
+                if !had_active {
+                    return;
+                }
+                const POLL_MS: u64 = 25;
+                const MAX_WAIT_MS: u64 = 500;
+                let mut waited = 0u64;
+                while waited < MAX_WAIT_MS {
+                    let still_active = async_app
+                        .update(|cx| jobs.read(cx).has_active())
+                        .unwrap_or(false);
+                    if !still_active {
+                        break;
+                    }
+                    executor.timer(Duration::from_millis(POLL_MS)).await;
+                    waited += POLL_MS;
+                }
+            }
         })
         .detach();
         let weak = cx.weak_entity();
@@ -2799,6 +2826,75 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// Request application quit (#620). When any background job is queued or
+    /// running, prompt before cancelling active tokens and waiting briefly for
+    /// staging cleanup. Coordinates cleanly with unsaved editor/viewer state.
+    pub(crate) fn request_quit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let active_count = self.jobs.read(cx).active_count();
+        if active_count == 0 {
+            cx.quit();
+            return;
+        }
+        if self.quit_prompt_open {
+            return;
+        }
+        self.quit_prompt_open = true;
+        let has_dirty_viewer = self.state.tabs().keys().any(|&i| {
+            !matches!(self.state.tabs()[&i].resource, Resource::Editor(_))
+                && self.views.get(&i).is_some_and(|v| v.is_dirty(cx))
+        });
+        let has_dirty_editor = self.state.tabs().keys().any(|&i| {
+            matches!(self.state.tabs()[&i].resource, Resource::Editor(_)) && self.dirty(i, cx)
+        });
+        let (title, detail) =
+            omni_core::jobs::quit_prompt_copy(active_count, has_dirty_editor, has_dirty_viewer);
+        let response = w.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &["Wait", "Cancel Jobs & Quit"],
+            cx,
+        );
+        cx.spawn_in(w, async move |weak, cx| {
+            let answer = response.await;
+            let cancel_and_quit = matches!(answer, Ok(1));
+            let jobs = weak
+                .update(cx, |this, cx| {
+                    this.quit_prompt_open = false;
+                    if cancel_and_quit {
+                        this.jobs.update(cx, |jobs, cx| jobs.cancel_all(cx));
+                        Some(this.jobs.clone())
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(jobs) = jobs {
+                const POLL_MS: u64 = 25;
+                const MAX_WAIT_MS: u64 = 1_500;
+                let mut waited = 0u64;
+                while waited < MAX_WAIT_MS {
+                    let still_active = cx
+                        .update(|_, cx| jobs.read(cx).has_active())
+                        .unwrap_or(false);
+                    if !still_active {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(POLL_MS))
+                        .await;
+                    waited += POLL_MS;
+                }
+                let _ = weak.update(cx, |this, cx| {
+                    this.persist(cx);
+                    cx.quit();
+                });
+            }
+        })
+        .detach();
     }
 
     pub(super) fn close_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {

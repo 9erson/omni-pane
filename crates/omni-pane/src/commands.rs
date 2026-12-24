@@ -145,6 +145,12 @@ pub(super) enum Command {
     CancelCurrentJob,
     /// Cancel every queued and running background job (#618).
     CancelAllJobs,
+    /// Open the runtime-only Job Activity Popover (#620).
+    ShowJobs,
+    /// Re-queue strictly the failed items of the most recent retryable job (#620).
+    RetryLastFailedJob,
+    /// Clear finished jobs from the in-memory session history (#620).
+    ClearCompletedJobs,
     /// Open the schema-driven Convert sheet for the active tab (#622).
     Convert,
     /// Open the schema-driven Optimize / Compress sheet for the active tab (#622).
@@ -465,6 +471,8 @@ pub(super) enum Overlay {
     Password(crate::password_sheet::PasswordSheet),
     /// #622: the runtime-only schema-driven Convert & Optimize sheet.
     Convert(crate::convert_sheet::ConvertSheet),
+    /// #620: the runtime-only Job Activity Popover.
+    Jobs(crate::jobs_popover::JobsPopover),
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
@@ -1192,7 +1200,8 @@ impl Workspace {
             Command::NewWindow => open_window(None, vec![], cx),
             // Closing the window deletes clean sessions. Quit instead lets each
             // workspace persist its layout through its on_app_quit callback.
-            Command::Quit => cx.quit(),
+            // #620: guard against quitting silently while background jobs run.
+            Command::Quit => self.request_quit(w, cx),
             Command::SaveAs => self.save(self.state.current(), true, false, w, cx),
             Command::FolderManifest(json) => {
                 let Some(files) = self
@@ -1562,6 +1571,15 @@ impl Workspace {
             Command::ZoomAll(kind) => self.zoom_all(kind, w, cx),
             Command::CancelCurrentJob => self.jobs.update(cx, |jobs, cx| jobs.cancel_current(cx)),
             Command::CancelAllJobs => self.jobs.update(cx, |jobs, cx| jobs.cancel_all(cx)),
+            Command::ShowJobs => self.open_jobs_popover(w, cx),
+            Command::RetryLastFailedJob => {
+                self.jobs.update(cx, |jobs, cx| {
+                    jobs.retry_last_failed(cx);
+                });
+            }
+            Command::ClearCompletedJobs => {
+                self.jobs.update(cx, |jobs, cx| jobs.clear_completed(cx));
+            }
             Command::Convert => {
                 self.open_convert_sheet(omni_core::convert::OperationKind::Convert, w, cx);
             }
@@ -3084,6 +3102,7 @@ impl Workspace {
             Overlay::Conflict { .. } => "Extraction Collisions",
             Overlay::Password { .. } => "Archive Password",
             Overlay::Convert(sheet) => sheet.operation.label(),
+            Overlay::Jobs(_) => "Background Jobs",
         };
         div()
             .absolute()
@@ -3138,6 +3157,11 @@ impl Workspace {
                             self, overlay, w, cx,
                         ))
                     })
+                    .when(matches!(overlay, Overlay::Jobs(_)), |el| {
+                        el.child(crate::jobs_popover::render_overlay_jobs(
+                            self, overlay, w, cx,
+                        ))
+                    })
                     .when_some(
                         match overlay {
                             Overlay::Palette { .. } => Some(()),
@@ -3160,6 +3184,8 @@ impl Workspace {
                                     this.password_cancelled(w, cx);
                                 } else if matches!(this.overlay, Some(Overlay::Convert { .. })) {
                                     this.convert_sheet_cancel(w, cx);
+                                } else if matches!(this.overlay, Some(Overlay::Jobs(_))) {
+                                    this.close_jobs_popover(w, cx);
                                 } else {
                                     this.dismiss_overlay();
                                     this.focus_current(w, cx);
@@ -3235,6 +3261,9 @@ impl Workspace {
                     Command::CancelCurrentJob | Command::CancelAllJobs => {
                         self.jobs.read(cx).has_active()
                     }
+                    Command::ShowJobs => true,
+                    Command::RetryLastFailedJob => self.jobs.read(cx).has_retryable_failure(),
+                    Command::ClearCompletedJobs => self.jobs.read(cx).has_completed(),
                     Command::Convert => convert_source
                         .as_ref()
                         .is_some_and(omni_core::convert::supports_convert),
