@@ -33,6 +33,10 @@ pub(crate) struct ConflictSheet {
     /// When set, a per-row answer applies to every collision at once
     /// and the run starts immediately.
     pub(crate) apply_to_all: bool,
+    /// The tab's verified session password (#416), captured so the run
+    /// the sheet starts extracts encrypted members too. Memory-only,
+    /// dropped with the sheet.
+    pub(crate) password: Option<String>,
 }
 
 impl ConflictSheet {
@@ -155,7 +159,7 @@ impl Workspace {
             sheet.selection,
             policy,
             decisions,
-            None,
+            sheet.password,
             w,
             cx,
         );
@@ -172,6 +176,7 @@ impl Workspace {
         selection: Vec<String>,
         guard: OperationGuard,
         collisions: Vec<String>,
+        password: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.set_overlay(Overlay::Conflict(ConflictSheet {
@@ -183,6 +188,7 @@ impl Workspace {
             collisions: collisions.clone(),
             decisions: ConflictSheet::new_decisions(&collisions),
             apply_to_all: false,
+            password,
         }));
         cx.notify();
     }

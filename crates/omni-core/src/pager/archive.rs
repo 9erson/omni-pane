@@ -369,13 +369,10 @@ fn sevenz_locked(path: &Path) -> bool {
     // A failed open of an already signature-checked 7z means the header is
     // encrypted; otherwise any encrypted entry locks the listing's content.
     match ArchiveReader::new(file, Password::empty()) {
-        Ok(reader) => reader
-            .archive()
-            .clone()
-            .files
-            .iter()
-            .enumerate()
-            .any(|(i, _)| reader.archive().is_file_encrypted(i)),
+        Ok(reader) => {
+            let archive = reader.archive();
+            (0..archive.files.len()).any(|i| archive.is_file_encrypted(i))
+        }
         Err(_) => true,
     }
 }
@@ -424,11 +421,6 @@ fn zip_verify(path: &Path, password: &str) -> Result<bool> {
         match read {
             Ok(_) if bytes.len() as u64 == size => {}
             _ => return Ok(false),
-        }
-        // Both the ZipCrypto check byte and the trailing CRC refuse a wrong
-        // password; a short read means the member never decrypted fully.
-        if bytes.len() as u64 != size {
-            return Ok(false);
         }
     }
     Ok(true)

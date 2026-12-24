@@ -247,3 +247,152 @@ fn collision_sheet_gates_the_run_and_answers_drive_it(cx: &mut TestAppContext) {
         .unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// #416 meets #415: a tab unlocked with a session password must keep that
+/// password when the collision sheet gates the run. Replace writes the
+/// encrypted member; Skip keeps the existing file and says so honestly —
+/// neither path degrades into a passwordless "Encrypted" skip.
+#[gpui::test]
+fn collision_sheet_run_keeps_the_session_password(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "omni-conflict-password-{}-{}",
+        std::process::id(),
+        crate::epoch_ms()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("vault.7z");
+    let source = include_bytes!("../../omni-core/src/pager/testdata/encrypted.7z");
+    fs::write(&path, source).unwrap();
+    // The collision: an existing vault.txt in the destination.
+    fs::write(dir.join("vault.txt"), b"old").unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let capture = slot.clone();
+    let window = cx.add_window(move |w, cx| {
+        let workspace = cx.new(|cx| Workspace::new(1, Session::default(), vec![path], w, cx));
+        *capture.borrow_mut() = Some(workspace.clone());
+        Root::new(workspace, w, cx)
+    });
+    let workspace = slot.take().unwrap();
+    cx.run_until_parked();
+
+    // Unlock the tab's session the way the password card does.
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(Command::UnlockArchive, w, cx);
+                let crate::commands::Overlay::Password(sheet) = ws.overlay().unwrap() else {
+                    panic!("the password card is open");
+                };
+                sheet
+                    .input
+                    .update(cx, |input, cx| input.set_value("secret", w, cx));
+                ws.password_verify_clicked(w, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, _, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.overlay().is_none());
+                let view = ws.archive_listing_active(cx).unwrap();
+                assert_eq!(view.read(cx).password.as_deref(), Some("secret"));
+            })
+        })
+        .unwrap();
+
+    // Extract Here into the colliding destination: the sheet opens, and
+    // its run must carry the session password.
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.run(Command::ExtractHere, w, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(matches!(
+                    ws.overlay,
+                    Some(crate::commands::Overlay::Conflict(_))
+                ));
+                ws.conflict_replace_all_clicked(true, w, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // Replace: the encrypted member is really written, not skipped as
+    // "Encrypted", and the tab stays unlocked — no card re-offer.
+    assert_eq!(fs::read(dir.join("vault.txt")).unwrap(), b"hush hush");
+    window
+        .update(cx, |_, _, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.overlay.is_none());
+                let texts: Vec<String> =
+                    ws.toasts.toasts().iter().map(|t| t.text.clone()).collect();
+                assert!(
+                    ws.toasts
+                        .toasts()
+                        .iter()
+                        .any(|t| t.text.contains("Extracted 1 file")
+                            && !t.text.contains("Encrypted")),
+                    "toasts: {texts:?}"
+                );
+                assert!(!matches!(
+                    ws.overlay(),
+                    Some(crate::commands::Overlay::Password(_))
+                ));
+            })
+        })
+        .unwrap();
+
+    // Skip All: the existing file stays and the toast accounts for the
+    // collision honestly instead of reporting an encrypted skip.
+    fs::write(dir.join("vault.txt"), b"old").unwrap();
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.run(Command::ExtractHere, w, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(matches!(
+                    ws.overlay,
+                    Some(crate::commands::Overlay::Conflict(_))
+                ));
+                ws.conflict_replace_all_clicked(false, w, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(dir.join("vault.txt")).unwrap(), b"old");
+    window
+        .update(cx, |_, _, cx| {
+            workspace.update(cx, |ws, cx| {
+                let texts: Vec<String> =
+                    ws.toasts.toasts().iter().map(|t| t.text.clone()).collect();
+                assert!(
+                    ws.toasts.toasts().iter().any(|t| {
+                        t.text.contains("1 name already existed")
+                            && t.text.contains("1 skipped")
+                            && !t.text.contains("Encrypted")
+                    }),
+                    "toasts: {texts:?}"
+                );
+                assert!(!matches!(
+                    ws.overlay(),
+                    Some(crate::commands::Overlay::Password(_))
+                ));
+            })
+        })
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
