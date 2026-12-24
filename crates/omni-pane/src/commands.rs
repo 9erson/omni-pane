@@ -141,6 +141,10 @@ pub(super) enum Command {
     /// (Image, PDF, Sheet, Doc) in this window at once, tabs behind splits
     /// and unmaterialized tabs included.
     ZoomAll(crate::slideshow::ZoomAll),
+    /// Cancel the background job the Activity Pill shows (#618).
+    CancelCurrentJob,
+    /// Cancel every queued and running background job (#618).
+    CancelAllJobs,
     /// Unified global Toggle Hidden Files (#354): flips the single saved
     /// `show_hidden_files` preference and live-syncs the Explorer sidebar
     /// and every directory tab across all open windows via the shared
@@ -1532,6 +1536,8 @@ impl Workspace {
                 self.run_slideshow(command, w, cx);
             }
             Command::ZoomAll(kind) => self.zoom_all(kind, w, cx),
+            Command::CancelCurrentJob => self.jobs.update(cx, |jobs, cx| jobs.cancel_current(cx)),
+            Command::CancelAllJobs => self.jobs.update(cx, |jobs, cx| jobs.cancel_all(cx)),
             Command::Zen => {
                 self.state.toggle_zen(&mut self.zen);
                 self.ensure_visible(w, cx);
@@ -2463,7 +2469,7 @@ impl Workspace {
                 if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command
                     && let Some(preset) = image_cmd.preset()
                 {
-                    self.run_image_transform(preset, w, cx);
+                    self.run_image_transform(preset, cx);
                     return;
                 }
                 let current = self.state.current();
@@ -2874,15 +2880,13 @@ impl Workspace {
     }
 
     /// Run an image transform preset end to end: gate on the source format,
-    /// refuse over-cap sources with a clear pill, then decode/encode on the
-    /// background executor and report the sibling output path. The source
-    /// file is never modified; an occupied name picks the next numbered
-    /// sibling via `output_path`. Execution dispatches through
-    /// `media_transforms::apply_preset`.
+    /// refuse over-cap sources with a clear pill, then submit a managed job
+    /// (#618) that outlives the tab and reports in the Activity Pill. The
+    /// source file is never modified and an occupied name picks the next
+    /// numbered sibling.
     fn run_image_transform(
         &mut self,
         preset: omni_core::media_transforms::MediaPreset,
-        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = self.state.current();
@@ -2901,14 +2905,8 @@ impl Workspace {
             );
             return;
         }
-        let Some(output) = omni_core::media_transforms::output_path(&path, preset) else {
-            return;
-        };
-        let source = path.clone();
-        let written = output.clone();
-        self.spawn_transform(preset.slug(), written, w, cx, move || {
-            omni_core::media_transforms::apply_preset(&source, &output, preset)
-        });
+        let job = crate::jobs::image_transform(path.clone(), preset);
+        self.jobs.update(cx, |jobs, cx| jobs.submit(job, cx));
     }
 
     /// Run a sibling-writing job off the main thread and report it in a pill.
@@ -3161,6 +3159,9 @@ impl Workspace {
                     }
                     Command::Slideshow(_) => self.slideshow.active(),
                     Command::ZoomAll(_) => self.has_media_tabs(),
+                    Command::CancelCurrentJob | Command::CancelAllJobs => {
+                        self.jobs.read(cx).has_active()
+                    }
                     _ => true,
                 }
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)

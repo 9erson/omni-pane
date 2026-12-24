@@ -297,10 +297,15 @@ pub fn log(
     message: impl Into<String>,
     fields: Option<Value>,
 ) {
-    let ev = LogEvent::new(level, target, event, message, fields);
+    emit(LogEvent::new(level, target, event, message, fields));
+}
+
+/// Send an already built event to the process-wide logger. Before [`init`],
+/// warnings and errors still reach stderr.
+pub fn emit(ev: LogEvent) {
     if let Some(logger) = GLOBAL.get() {
         logger.emit(&ev);
-    } else if level <= LogLevel::Warn {
+    } else if ev.level <= LogLevel::Warn {
         let line = format_jsonl(&ev);
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "{line}");

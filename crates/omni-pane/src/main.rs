@@ -108,6 +108,9 @@ mod image_vision_test;
 mod inspector;
 #[cfg(test)]
 mod inspector_dispatch_test;
+mod jobs;
+#[cfg(test)]
+mod jobs_test;
 mod json_tree;
 mod large_file;
 mod live_preview;
@@ -299,6 +302,8 @@ struct Workspace {
     command_mru: palette::CommandMru,
     /// Per-window floating toast pill stack (runtime-only).
     toasts: omni_core::ToastStack,
+    /// The app-scoped background job manager, shared by every window.
+    jobs: Entity<jobs::JobManager>,
     /// Active inline rename editor for either the active tab title or the inspector.
     inline_rename: Option<InlineRename>,
     /// Per-window Inspector section collapse state (Preview, Transforms,

@@ -413,6 +413,7 @@ impl Workspace {
             drag_ui: Default::default(),
             command_mru: Default::default(),
             toasts: Default::default(),
+            jobs: crate::jobs::JobManager::global(cx),
             inline_rename: None,
             inspector_kind: Default::default(),
             inspector_checksum: Default::default(),
@@ -428,6 +429,7 @@ impl Workspace {
             clipboard_imports: HashMap::new(),
             slideshow: crate::slideshow::SlideShow::new(cx),
         };
+        cx.observe(&this.jobs, |_, _, cx| cx.notify()).detach();
         cx.observe_window_appearance(w, |_, w, cx| {
             crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
         })

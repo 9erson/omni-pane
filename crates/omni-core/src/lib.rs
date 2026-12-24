@@ -49,6 +49,7 @@ pub mod image_selection;
 pub mod image_view;
 pub mod image_vision;
 pub mod inspector_target;
+pub mod jobs;
 pub mod json;
 #[cfg(target_os = "macos")]
 pub mod keychain;

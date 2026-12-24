@@ -239,15 +239,21 @@ pub fn exceeds_pixel_cap(width: u64, height: u64) -> bool {
 /// take deterministic suffixes; occupied paths get numeric `-1`, `-2`, ...
 /// suffixes. The source path itself is never returned.
 pub fn output_path(source_path: &Path, preset: MediaPreset) -> Option<PathBuf> {
+    let candidate = output_name(source_path, preset)?;
+    let parent = source_path.parent().unwrap_or(Path::new(""));
+    Some(avoid_collision(parent, candidate, source_path))
+}
+
+/// The file name `preset` gives its output before any collision numbering.
+pub fn output_name(source_path: &Path, preset: MediaPreset) -> Option<String> {
     let file_name = source_path.file_name()?.to_str()?;
     let stem = Path::new(file_name)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(file_name);
-    let parent = source_path.parent().unwrap_or(Path::new(""));
 
     let same_ext = same_format_ext(source_path, file_name);
-    let candidate = match preset {
+    Some(match preset {
         MediaPreset::ConvertToPng | MediaPreset::ConvertToJpeg | MediaPreset::ConvertToWebP => {
             let ext = preset.target_format().expect("convert preset").extension();
             format!("{stem}.{ext}")
@@ -262,9 +268,7 @@ pub fn output_path(source_path: &Path, preset: MediaPreset) -> Option<PathBuf> {
         MediaPreset::StripMetadata => format!("{stem}-clean.{same_ext}"),
         MediaPreset::ExportPageAsPng { page } => format!("{stem}-page-{page}.png"),
         MediaPreset::ExportAllPagesAsPng => format!("{stem}-pages.png"),
-    };
-
-    Some(avoid_collision(parent, candidate, source_path))
+    })
 }
 
 /// Extension matching the actual encoder for same-format operations: when the
@@ -786,49 +790,40 @@ pub fn compress_image(source: &Path, output: &Path) -> Result<(), String> {
     encode_raster(oriented, output, format)
 }
 
-/// Execute an image-transform preset into a sibling copy at `output`,
-/// dispatching to the per-operation functions. Returns the completion
-/// toast message. PDF export presets are executed by the PDF viewer and
-/// are not valid input here.
-pub fn apply_preset(source: &Path, output: &Path, preset: MediaPreset) -> Result<String, String> {
-    let wrote = || format!("Wrote {}", output.display());
+/// Execute an image-transform preset into `output`, which must not exist,
+/// dispatching to the per-operation functions. Returns a note about how the
+/// output was made, empty when there is nothing to add. PDF export presets
+/// are executed by the PDF viewer and are not valid input here.
+pub fn apply_preset(
+    source: &Path,
+    output: &Path,
+    preset: MediaPreset,
+) -> Result<&'static str, String> {
     match preset {
-        MediaPreset::ConvertToPng => {
-            convert_image(source, output, ImageFormat::Png).map(|()| wrote())
+        MediaPreset::ConvertToPng => convert_image(source, output, ImageFormat::Png)?,
+        MediaPreset::ConvertToJpeg => convert_image(source, output, ImageFormat::Jpeg)?,
+        MediaPreset::ConvertToWebP => convert_image(source, output, ImageFormat::WebP)?,
+        MediaPreset::Resize50 => resize_image(source, output, 0.5)?,
+        MediaPreset::Resize25 => resize_image(source, output, 0.25)?,
+        MediaPreset::Rotate90Cw => rotate_image(source, output, RotateAngle::Cw90)?,
+        MediaPreset::Rotate90Ccw => rotate_image(source, output, RotateAngle::Ccw90)?,
+        MediaPreset::Rotate180 => rotate_image(source, output, RotateAngle::Deg180)?,
+        MediaPreset::CropSquare => crop_center_square(source, output)?,
+        MediaPreset::StripMetadata => {
+            return strip_metadata_image(source, output).map(|outcome| {
+                if outcome.lossless {
+                    "lossless, metadata stripped"
+                } else {
+                    "upright copy, metadata stripped"
+                }
+            });
         }
-        MediaPreset::ConvertToJpeg => {
-            convert_image(source, output, ImageFormat::Jpeg).map(|()| wrote())
-        }
-        MediaPreset::ConvertToWebP => {
-            convert_image(source, output, ImageFormat::WebP).map(|()| wrote())
-        }
-        MediaPreset::Resize50 => resize_image(source, output, 0.5).map(|()| wrote()),
-        MediaPreset::Resize25 => resize_image(source, output, 0.25).map(|()| wrote()),
-        MediaPreset::Rotate90Cw => {
-            rotate_image(source, output, RotateAngle::Cw90).map(|()| wrote())
-        }
-        MediaPreset::Rotate90Ccw => {
-            rotate_image(source, output, RotateAngle::Ccw90).map(|()| wrote())
-        }
-        MediaPreset::Rotate180 => {
-            rotate_image(source, output, RotateAngle::Deg180).map(|()| wrote())
-        }
-        MediaPreset::CropSquare => crop_center_square(source, output).map(|()| wrote()),
-        MediaPreset::StripMetadata => strip_metadata_image(source, output).map(|outcome| {
-            if outcome.lossless {
-                format!("Wrote {} (lossless, metadata stripped)", output.display())
-            } else {
-                format!(
-                    "Wrote {} (upright copy, metadata stripped)",
-                    output.display()
-                )
-            }
-        }),
-        MediaPreset::Compress => compress_image(source, output).map(|()| wrote()),
+        MediaPreset::Compress => compress_image(source, output)?,
         MediaPreset::ExportPageAsPng { .. } | MediaPreset::ExportAllPagesAsPng => {
-            Err("PDF export presets are executed by the PDF viewer".to_owned())
+            return Err("PDF export presets are executed by the PDF viewer".to_owned());
         }
     }
+    Ok("")
 }
 
 /// Orthogonal clockwise rotation angles for safe rotate presets.

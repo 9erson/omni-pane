@@ -431,6 +431,17 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::Slideshow(crate::slideshow::SlideshowCommand::CycleInterval),
         CommandScope::Always,
     ),
+    // #618: `Workspace::palette_matches` hides these while no job is active.
+    spec(
+        "Cancel Current Job",
+        Command::CancelCurrentJob,
+        CommandScope::Always,
+    ),
+    spec(
+        "Cancel All Jobs",
+        Command::CancelAllJobs,
+        CommandScope::Always,
+    ),
     spec(
         "Zoom All In",
         Command::ZoomAll(crate::slideshow::ZoomAll::In),
@@ -2561,6 +2572,8 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::StopSpeaking,
     Command::SpeakFaster,
     Command::SpeakSlower,
+    Command::CancelCurrentJob,
+    Command::CancelAllJobs,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like

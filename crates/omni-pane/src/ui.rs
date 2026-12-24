@@ -1221,6 +1221,8 @@ impl Render for Workspace {
                 }
                 if this.toasts.dismiss_newest() {
                     cx.notify();
+                } else {
+                    this.jobs.update(cx, |jobs, cx| jobs.dismiss_newest(cx));
                 }
             }))
             .on_mouse_up(
@@ -2541,6 +2543,7 @@ impl Workspace {
             .items_center()
             .gap_1()
             .children(pills)
+            .children(self.activity_pills(cx))
             .into_any_element()
     }
 
