@@ -6,7 +6,7 @@ A fresh window opens a numbered scratch editor with both sidebars collapsed. Ret
 
 File > Open Recent lists up to ten recently opened files, newest first, leaving out any that no longer exist.
 
-Duplicate Tab (palette or tab menu, no default key) opens a permanent copy right beside the active tab, pinned if the original is. A text file copy starts with the same unsaved edits, saved baseline, cursor and scroll; a scratch copy is a new scratch with the same text. Recents and Reopen Closed Tab are untouched.
+Duplicate Tab (palette or tab menu, no default key) opens a permanent copy right beside the active tab, pinned if the original is. A text file copy starts with the same unsaved edits, saved baseline, cursor and scroll; a scratch copy is a new scratch with the same text. A folder reopens on the same path, a terminal is a fresh shell in the same working directory, a browser loads the same URL, and media keeps zoom, page, sheet, playback position and speed. Recents and Reopen Closed Tab are untouched.
 
 Shortcut changes apply immediately, whether saved in Settings or edited in `settings.toml`; clearing a Settings field restores that command's default. An edit that does not parse is ignored.
 

@@ -701,7 +701,15 @@ impl Workspace {
         };
         let resource = match tab.resource {
             Resource::Editor(doc) => self.duplicate_document(source, doc, cx),
-            _ => return,
+            // Every other kind reopens from what its view reports now: the
+            // folder, the shell's working directory, the URL, or the media
+            // path with its zoom, page, sheet and playback state.
+            ref stored => Some(
+                self.views
+                    .get(&source)
+                    .and_then(|view| view.live_resource(cx))
+                    .unwrap_or_else(|| stored.clone()),
+            ),
         };
         let Some(resource) = resource else {
             return;

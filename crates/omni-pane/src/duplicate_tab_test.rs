@@ -148,3 +148,59 @@ fn a_scratch_clone_is_a_new_scratch_with_the_same_text(cx: &mut TestAppContext) 
         ));
     });
 }
+
+/// #512: every other kind clones its live resource; recents and the closed
+/// stack stay untouched.
+#[gpui::test]
+fn other_kinds_clone_their_live_resource(cx: &mut TestAppContext) {
+    use omni_core::{MediaState, viewer::ZoomState};
+    let fx = Fixture::new(cx);
+    let image = fx.dir.join("dot.png");
+    std::fs::write(&image, b"not really a png").unwrap();
+    let sound = fx.dir.join("tone.wav");
+    std::fs::write(&sound, b"not really a wav").unwrap();
+    let resources = [
+        Resource::Directory(fx.dir.clone()),
+        Resource::Terminal(fx.dir.clone()),
+        Resource::Media {
+            path: image,
+            state: MediaState::Image {
+                zoom: ZoomState::default(),
+            },
+        },
+        Resource::Media {
+            path: sound,
+            state: MediaState::Audio {
+                position_ms: 1500,
+                speed: 1.5,
+            },
+        },
+    ];
+    for resource in resources {
+        fx.update(cx, |ws, w, cx| ws.add(resource.clone(), false, w, cx));
+        let source = fx.tabs(cx).1;
+        let before = fx.workspace.read_with(cx, |ws, cx| {
+            (
+                ws.views[&source].live_resource(cx),
+                ws.state.recents().to_vec(),
+                ws.state.closed().len(),
+            )
+        });
+        fx.update(cx, |ws, w, cx| ws.run(Command::DuplicateTab, w, cx));
+        let (tabs, current) = fx.tabs(cx);
+        let at = tabs.iter().position(|&t| t == source).unwrap();
+        assert_eq!(tabs[at + 1], current, "{resource:?}");
+        fx.workspace.read_with(cx, |ws, cx| {
+            let tab = ws.state.tab(current).unwrap();
+            assert!(!tab.preview);
+            assert_ne!(current, source);
+            assert_eq!(
+                ws.views[&current].live_resource(cx),
+                before.0,
+                "{resource:?}"
+            );
+            assert_eq!(ws.state.recents(), before.1);
+            assert_eq!(ws.state.closed().len(), before.2);
+        });
+    }
+}

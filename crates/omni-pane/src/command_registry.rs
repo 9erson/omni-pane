@@ -286,7 +286,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ConvertTimestamp,
         CommandScope::Editor,
     ),
-    spec("Duplicate Tab", Command::DuplicateTab, CommandScope::Editor),
+    spec("Duplicate Tab", Command::DuplicateTab, CommandScope::Always),
     spec("Close Tab", Command::Close, CommandScope::Always),
     spec("Pin Tab", Command::Pin, CommandScope::Always),
     spec("Zen Mode", Command::Zen, CommandScope::Always),

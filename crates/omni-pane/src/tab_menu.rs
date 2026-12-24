@@ -109,9 +109,7 @@ pub(crate) fn build_tab_menu(
         rename_item.activates_target = false;
         entries.push(MenuEntry::Item(rename_item));
     }
-    if matches!(tab.resource, omni_core::Resource::Editor(_))
-        && let Some(label) = crate::command_registry::palette_label(&Command::DuplicateTab)
-    {
+    if let Some(label) = crate::command_registry::palette_label(&Command::DuplicateTab) {
         let mut item = MenuItem::pane(
             label.to_owned(),
             resolve_shortcut(&Command::DuplicateTab, label),
