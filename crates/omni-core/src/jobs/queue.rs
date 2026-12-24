@@ -318,6 +318,15 @@ impl JobQueue {
         }
     }
 
+    /// Raw cancellation flag for an active job, so callers sharing progress
+    /// chrome with [`JobQueue`] observe the same token.
+    pub fn cancel_flag(&self, id: JobId) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.active
+            .iter()
+            .find(|record| record.id == id)
+            .map(|record| record.cancel.flag())
+    }
+
     /// The job "Cancel Current Job" acts on and the active pill shows: the
     /// longest-running one, else the next in line.
     pub fn current(&self) -> Option<&JobRecord> {

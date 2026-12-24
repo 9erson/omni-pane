@@ -396,3 +396,145 @@ fn collision_sheet_run_keeps_the_session_password(cx: &mut TestAppContext) {
         .unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[gpui::test]
+fn extraction_runs_on_job_manager_with_no_password_leak(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "omni-job-extract-{}-{}",
+        std::process::id(),
+        crate::epoch_ms()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("vault.7z");
+    let source = include_bytes!("../../omni-core/src/pager/testdata/encrypted.7z");
+    fs::write(&path, source).unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let capture = slot.clone();
+    let window = cx.add_window(move |w, cx| {
+        let workspace = cx.new(|cx| Workspace::new(1, Session::default(), vec![path], w, cx));
+        *capture.borrow_mut() = Some(workspace.clone());
+        Root::new(workspace, w, cx)
+    });
+    let workspace = slot.take().unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(Command::UnlockArchive, w, cx);
+                let crate::commands::Overlay::Password(sheet) = ws.overlay().unwrap() else {
+                    panic!("password card open");
+                };
+                sheet
+                    .input
+                    .update(cx, |input, cx| input.set_value("secret", w, cx));
+                ws.password_verify_clicked(w, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(Command::ExtractHere, w, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(dir.join("vault.txt")).unwrap(), b"hush hush");
+    cx.update(|cx| {
+        let jobs = crate::jobs::JobManager::global(cx);
+        let queue = jobs.read(cx).queue();
+        assert!(!jobs.read(cx).has_active());
+        let record = queue
+            .recent()
+            .find(|r| r.kind() == omni_core::jobs::JobKind::ArchiveExtract)
+            .expect("finished archive job in history");
+        assert_eq!(record.state(), omni_core::jobs::JobState::Succeeded);
+        assert!(!record.title().contains("secret"));
+        assert!(!record.progress().label.contains("secret"));
+        assert!(
+            jobs.read(cx)
+                .pills()
+                .iter()
+                .any(|p| p.label.contains("Extracted 1 file") && !p.label.contains("secret"))
+        );
+    });
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn bzip2_xz_and_zstd_archives_open_and_extract_via_job_manager(cx: &mut TestAppContext) {
+    // Tiny fixtures produced with `bzip2 -1`, `xz -1`, and `zstd -1`.
+    const BZ2: &[u8] = &[
+        0x42, 0x5a, 0x68, 0x31, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0xdf, 0xe2, 0xbe, 0x28, 0x00,
+        0x00, 0x01, 0x19, 0x80, 0x40, 0x00, 0x10, 0x00, 0x10, 0x08, 0x80, 0x10, 0x20, 0x00, 0x22,
+        0x18, 0x68, 0x30, 0x04, 0x52, 0x98, 0x5d, 0xc9, 0x14, 0xe1, 0x42, 0x43, 0x7f, 0x8a, 0xf8,
+        0xa0,
+    ];
+    const XZ: &[u8] = &[
+        0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x04, 0xe6, 0xd6, 0xb4, 0x46, 0x04, 0xc0, 0x09,
+        0x05, 0x21, 0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x09,
+        0x3b, 0x6a, 0x01, 0x00, 0x04, 0x78, 0x7a, 0x20, 0x6f, 0x6b, 0x00, 0x00, 0x00, 0x00, 0xc9,
+        0x2c, 0x44, 0x70, 0x74, 0xbd, 0x18, 0xa4, 0x00, 0x01, 0x25, 0x05, 0x43, 0x91, 0x1f, 0xb8,
+        0x1f, 0xb6, 0xf3, 0x7d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x59, 0x5a,
+    ];
+    const ZST: &[u8] = &[
+        0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x48, 0x31, 0x00, 0x00, 0x7a, 0x73, 0x74, 0x20, 0x6f, 0x6b,
+        0x7b, 0x41, 0xc2, 0xe6,
+    ];
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    for (filename, bytes, out_name, expected) in [
+        ("note.txt.bz2", BZ2, "note.txt", b"bz2 ok".as_slice()),
+        ("note.txt.xz", XZ, "note.txt", b"xz ok".as_slice()),
+        ("note.txt.zst", ZST, "note.txt", b"zst ok".as_slice()),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "omni-stream-{filename}-{}-{}",
+            std::process::id(),
+            crate::epoch_ms()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(filename);
+        fs::write(&path, bytes).unwrap();
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture = slot.clone();
+        let window = cx.add_window(move |w, cx| {
+            let workspace = cx.new(|cx| Workspace::new(1, Session::default(), vec![path], w, cx));
+            *capture.borrow_mut() = Some(workspace.clone());
+            Root::new(workspace, w, cx)
+        });
+        let workspace = slot.take().unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, w, cx| {
+                workspace.update(cx, |ws, cx| {
+                    assert!(
+                        ws.archive_listing_active(cx).is_some(),
+                        "{filename} should open as archive listing"
+                    );
+                    ws.run(Command::ExtractHere, w, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            fs::read(dir.join(out_name)).unwrap(),
+            expected,
+            "{filename}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -29,12 +29,155 @@ pub(crate) fn is_sevenz(head: &[u8]) -> bool {
 pub(crate) fn is_rar(head: &[u8]) -> bool {
     head.starts_with(b"Rar!\x1a\x07")
 }
+pub(crate) fn is_gzip(head: &[u8]) -> bool {
+    head.starts_with(&[0x1f, 0x8b])
+}
+pub(crate) fn is_bzip2(head: &[u8]) -> bool {
+    head.len() >= 4 && head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3])
+}
+pub(crate) fn is_xz(head: &[u8]) -> bool {
+    head.starts_with(b"\xFD7zXZ\x00")
+}
+pub(crate) fn is_zstd(head: &[u8]) -> bool {
+    head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+}
+
+/// Compressed single-stream container formats that may wrap either a TAR
+/// archive or a single payload file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamKind {
+    Gzip,
+    Bzip2,
+    Xz,
+    Zstd,
+}
+
+impl StreamKind {
+    pub(crate) fn from_head(head: &[u8]) -> Option<Self> {
+        if is_gzip(head) {
+            Some(Self::Gzip)
+        } else if is_bzip2(head) {
+            Some(Self::Bzip2)
+        } else if is_xz(head) {
+            Some(Self::Xz)
+        } else if is_zstd(head) {
+            Some(Self::Zstd)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn decoder(self, file: File) -> Result<Box<dyn Read>> {
+        match self {
+            Self::Gzip => Ok(Box::new(MultiGzDecoder::new(file))),
+            Self::Bzip2 => Ok(Box::new(bzip2::read::MultiBzDecoder::new(file))),
+            // Match sevenz-rust2's 128 MiB per-block decoder memory cap.
+            Self::Xz => Ok(Box::new(lzma_rust2::XzReader::new_mem_limit(
+                file,
+                true,
+                128 * 1024,
+            ))),
+            Self::Zstd => Ok(Box::new(ZstdMultiReader::new(file)?)),
+        }
+    }
+
+    fn container_names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Gzip => ("TGZ", "Gzip"),
+            Self::Bzip2 => ("TBZ2", "Bzip2"),
+            Self::Xz => ("TXZ", "XZ"),
+            Self::Zstd => ("TZST", "Zstd"),
+        }
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            Self::Gzip => "DEFLATE",
+            Self::Bzip2 => "BZIP2",
+            Self::Xz => "LZMA2",
+            Self::Zstd => "ZSTD",
+        }
+    }
+
+    fn payload_name(self) -> &'static str {
+        match self {
+            Self::Gzip => "Gzip payload",
+            Self::Bzip2 => "Bzip2 payload",
+            Self::Xz => "XZ payload",
+            Self::Zstd => "Zstd payload",
+        }
+    }
+}
+
+/// Decodes one or more concatenated Zstandard frames from a seekable reader
+/// using pure-Rust `ruzstd` (which enforces its own window-size cap).
+struct ZstdMultiReader<R> {
+    source: R,
+    decoder: ruzstd::decoding::FrameDecoder,
+    frame_start: u64,
+}
+
+impl<R: Read + Seek> ZstdMultiReader<R> {
+    fn new(mut source: R) -> Result<Self> {
+        let frame_start = source.stream_position()?;
+        let mut decoder = ruzstd::decoding::FrameDecoder::new();
+        decoder
+            .init(&mut source)
+            .map_err(|e| anyhow::anyhow!("Invalid zstd stream: {e}"))?;
+        Ok(Self {
+            source,
+            decoder,
+            frame_start,
+        })
+    }
+}
+
+impl<R: Read + Seek> Read for ZstdMultiReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.decoder.can_collect() > 0 {
+                return self.decoder.read(buf);
+            }
+            if self.decoder.is_finished() {
+                let next_offset = self
+                    .frame_start
+                    .saturating_add(self.decoder.bytes_read_from_source());
+                self.source.seek(SeekFrom::Start(next_offset))?;
+                let mut probe = [0u8; 4];
+                match self.source.read(&mut probe)? {
+                    0 => return Ok(0),
+                    n => {
+                        if n < 4 || !is_zstd(&probe) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "Trailing garbage or truncated frame in zstd stream",
+                            ));
+                        }
+                        self.source.seek(SeekFrom::Start(next_offset))?;
+                        self.frame_start = next_offset;
+                        self.decoder
+                            .reset(&mut self.source)
+                            .map_err(std::io::Error::other)?;
+                    }
+                }
+            } else {
+                self.decoder
+                    .decode_blocks(
+                        &mut self.source,
+                        ruzstd::decoding::BlockDecodingStrategy::UptoBlocks(1),
+                    )
+                    .map_err(std::io::Error::other)?;
+            }
+        }
+    }
+}
+
 pub(crate) fn recognized(head: &[u8]) -> bool {
     is_zip(head)
         || is_tar(head)
         || is_sevenz(head)
         || is_rar(head)
-        || head.starts_with(&[0x1f, 0x8b])
+        || StreamKind::from_head(head).is_some()
 }
 
 /// Decode one RAR5 variable-length integer, returning its value and the
@@ -288,7 +431,7 @@ pub(crate) fn sevenz_error(error: sevenz_rust2::Error) -> anyhow::Error {
 
 // Name the RAR password cases plainly for the error card, mirroring
 // [`sevenz_error`] (#416).
-fn rar_error(error: unrar::error::UnrarError) -> anyhow::Error {
+pub(crate) fn rar_error(error: unrar::error::UnrarError) -> anyhow::Error {
     match error.code {
         unrar::error::Code::MissingPassword => {
             anyhow::anyhow!("RAR archive is password protected")
@@ -552,30 +695,36 @@ fn tar_index(reader: impl Read, member: Option<&str>, cancelled: &AtomicBool) ->
     Ok(index)
 }
 
-fn gzip_index(
+fn stream_index(
+    kind: StreamKind,
     file: File,
     member: Option<&str>,
     cancelled: &AtomicBool,
 ) -> Result<(&'static str, Index)> {
-    let mut decoder = MultiGzDecoder::new(file);
+    let mut decoder = kind.decoder(file)?;
     let mut head = Vec::new();
     decoder.by_ref().take(512).read_to_end(&mut head)?;
+    let (tar_fmt, single_fmt) = kind.container_names();
     if is_tar(&head) {
         return Ok((
-            "TGZ",
+            tar_fmt,
             tar_index(Cursor::new(head).chain(decoder), member, cancelled)?,
         ));
     }
     let mut bytes = head;
-    decoder.take(MEMBER + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MEMBER, "Gzip member exceeds 8 MiB");
+    let remaining = (MEMBER + 1).saturating_sub(bytes.len() as u64);
+    decoder.take(remaining).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MEMBER,
+        "{single_fmt} member exceeds 8 MiB"
+    );
     let mut index = Index::default();
     if index.add(
         Member {
-            name: "Gzip payload".into(),
+            name: kind.payload_name().into(),
             size: bytes.len() as u64,
             packed: None,
-            method: "DEFLATE".into(),
+            method: kind.method().into(),
             encrypted: false,
             regular: true,
             unsafe_path: false,
@@ -584,7 +733,7 @@ fn gzip_index(
     )? {
         index.selected = Some(bytes);
     }
-    Ok(("Gzip", index))
+    Ok((single_fmt, index))
 }
 
 /// Build the bounded listing index for a RAR archive through the vendored
@@ -610,6 +759,10 @@ fn rar_index(
         for entry in &mut listing {
             ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
             let entry = entry?;
+            ensure!(
+                !entry.is_split(),
+                "Split or multi-volume RAR archives are not supported"
+            );
             let name = entry.filename.to_string_lossy().into_owned();
             index.add(
                 Member {
@@ -629,10 +782,6 @@ fn rar_index(
                 },
                 member,
             )?;
-            ensure!(
-                !entry.is_split(),
-                "Split or multi-volume RAR archives are not supported"
-            );
         }
     }
     if let Some(name) = member {
@@ -694,8 +843,9 @@ pub(super) fn browse(
         );
         ("RAR", rar_index(path, selected, password, cancelled)?, None)
     } else {
-        ensure!(head.starts_with(&[0x1f, 0x8b]), "Archive type changed");
-        let (fmt, index) = gzip_index(file, selected, cancelled)?;
+        let kind =
+            StreamKind::from_head(head).ok_or_else(|| anyhow::anyhow!("Archive type changed"))?;
+        let (fmt, index) = stream_index(kind, file, selected, cancelled)?;
         (fmt, index, None)
     };
     // Bounded OFD page plan (#435); unrecognized packages keep the generic

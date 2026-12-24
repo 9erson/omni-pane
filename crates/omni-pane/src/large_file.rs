@@ -58,9 +58,6 @@ pub struct LargeFile {
 impl Drop for LargeFile {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        if let Some(progress) = &self.extraction {
-            progress.cancelled.store(true, Ordering::Relaxed);
-        }
     }
 }
 
@@ -519,7 +516,10 @@ impl Render for LargeFile {
                 .child(
                     button("Cancel Extraction", cx, |this, _, cx| {
                         if let Some(progress) = &this.extraction {
+                            let job_id = progress.job_id;
                             progress.cancelled.store(true, Ordering::Relaxed);
+                            crate::jobs::JobManager::global(cx)
+                                .update(cx, |jobs, cx| jobs.cancel(job_id, cx));
                             cx.notify();
                         }
                     })

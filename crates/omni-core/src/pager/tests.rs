@@ -263,6 +263,217 @@ fn tar_tgz_gzip_and_expansion_limit() -> Result<()> {
     Ok(())
 }
 
+fn bzip2_bytes(data: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    encoder.write_all(data)?;
+    Ok(encoder.finish()?)
+}
+
+fn xz_bytes(data: &[u8]) -> Result<Vec<u8>> {
+    let options = lzma_rust2::XzOptions::with_preset(1);
+    let mut writer = lzma_rust2::XzWriter::new(Vec::new(), options)?;
+    writer.write_all(data)?;
+    Ok(writer.finish()?)
+}
+
+fn zstd_bytes(data: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+fn raw_tar_bytes(members: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in members {
+        let (bytes, kind) = match data {
+            Some(bytes) => (*bytes, b'0'),
+            None => (&[][..], b'5'),
+        };
+        let mut header = vec![0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size = format!("{:011o}\0", bytes.len());
+        header[124..136].copy_from_slice(size.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = kind;
+        header[257..262].copy_from_slice(b"ustar");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].fill(b' ');
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend(header);
+        out.extend_from_slice(bytes);
+        let pad = (512 - bytes.len() % 512) % 512;
+        out.extend(std::iter::repeat_n(0u8, pad));
+    }
+    out.extend(std::iter::repeat_n(0u8, 1024));
+    out
+}
+
+#[test]
+fn bzip2_xz_zstd_sniff_list_preview_unsafe_and_limits() -> Result<()> {
+    let dir = tempdir()?;
+    let tar = raw_tar_bytes(&[
+        ("logs/test.txt", Some(b"abc")),
+        ("../escape", Some(b"evil")),
+        ("/abs.txt", Some(b"evil")),
+        ("C:\\win.txt", Some(b"evil")),
+        ("bad\x01name", Some(b"evil")),
+        ("docs/", None),
+    ]);
+    let over_member = vec![b'z'; (8 << 20) + 1];
+    let cases = [
+        (
+            "TBZ2",
+            "Bzip2",
+            "BZIP2",
+            "Bzip2 payload",
+            bzip2_bytes(&tar)?,
+            bzip2_bytes(b"hello bz2")?,
+            bzip2_bytes(&over_member)?,
+        ),
+        (
+            "TXZ",
+            "XZ",
+            "LZMA2",
+            "XZ payload",
+            xz_bytes(&tar)?,
+            xz_bytes(b"hello xz")?,
+            xz_bytes(&over_member)?,
+        ),
+        (
+            "TZST",
+            "Zstd",
+            "ZSTD",
+            "Zstd payload",
+            zstd_bytes(&tar),
+            zstd_bytes(b"hello zst"),
+            zstd_bytes(&over_member),
+        ),
+    ];
+    // Use an unrelated extension so recognition proves magic-byte sniffing.
+    let p = dir.path().join("archive.bin");
+    for (tar_fmt, single_fmt, method, payload_name, tar_data, single_data, bomb_data) in cases {
+        fs::write(&p, &tar_data)?;
+        let view = preview(&p, Request::default())?;
+        assert!(
+            view.metadata
+                .iter()
+                .any(|(k, v)| k == "Container" && v == tar_fmt),
+            "expected container {tar_fmt}, got {:?}",
+            view.metadata
+        );
+        assert_eq!(view.choices[0].1, "logs/test.txt");
+        let unsafe_count = view
+            .choices
+            .iter()
+            .filter(|(label, key)| key.is_empty() && label.contains("Unsafe path"))
+            .count();
+        assert_eq!(unsafe_count, 4, "{tar_fmt}: {:?}", view.choices);
+        let selected = preview(
+            &p,
+            Request {
+                mode: Mode::Archive(Some("logs/test.txt".into())),
+                ..Request::default()
+            },
+        )?;
+        assert_eq!(selected.text, "abc");
+        assert_eq!(&*selected.outputs[0].data, b"abc");
+        assert!(
+            preview(
+                &p,
+                Request {
+                    mode: Mode::Archive(Some("../escape".into())),
+                    ..Request::default()
+                },
+            )
+            .is_err()
+        );
+
+        // Single-stream payload listing + preview.
+        fs::write(&p, &single_data)?;
+        let single = preview(&p, Request::default())?;
+        assert!(
+            single
+                .metadata
+                .iter()
+                .any(|(k, v)| k == "Container" && v == single_fmt)
+        );
+        assert_eq!(single.choices.len(), 1);
+        assert!(single.choices[0].0.contains(method));
+        assert_eq!(single.choices[0].1, payload_name);
+        let payload = preview(
+            &p,
+            Request {
+                mode: Mode::Archive(Some(payload_name.into())),
+                ..Request::default()
+            },
+        )?;
+        assert!(payload.text.starts_with("hello "));
+
+        // Single-stream member bomb guard (> 8 MiB).
+        fs::write(&p, &bomb_data)?;
+        assert!(
+            preview(&p, Request::default()).is_err(),
+            "{single_fmt} must enforce 8 MiB MEMBER cap"
+        );
+    }
+
+    // Concatenated multi-stream / multi-frame archives decode all frames.
+    let mut multi_bz2 = bzip2_bytes(b"first ")?;
+    multi_bz2.extend(bzip2_bytes(b"second")?);
+    let mut multi_xz = xz_bytes(b"first ")?;
+    multi_xz.extend(xz_bytes(b"second")?);
+    let mut multi_zst = zstd_bytes(b"first ");
+    multi_zst.extend(zstd_bytes(b"second"));
+    for (data, payload_name) in [
+        (multi_bz2, "Bzip2 payload"),
+        (multi_xz, "XZ payload"),
+        (multi_zst, "Zstd payload"),
+    ] {
+        fs::write(&p, data)?;
+        let picked = preview(
+            &p,
+            Request {
+                mode: Mode::Archive(Some(payload_name.into())),
+                ..Request::default()
+            },
+        )?;
+        assert_eq!(picked.text, "first second");
+    }
+
+    // Plain text starting with "BZh" followed by a non-digit must not sniff as bzip2.
+    assert!(!super::archive::is_bzip2(b"BZhhello"));
+    assert!(super::archive::is_bzip2(b"BZh9"));
+    assert!(super::archive::is_xz(b"\xFD7zXZ\x00"));
+    assert!(super::archive::is_zstd(&[0x28, 0xb5, 0x2f, 0xfd]));
+
+    // Entry-count bomb guard (> ENTRIES) on tar.zst.
+    let mut many_tar = Vec::new();
+    for i in 0..(super::archive::ENTRIES + 1) {
+        let name = format!("f{i}.txt");
+        let mut header = vec![0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(b"00000000000\0");
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = b'0';
+        header[257..262].copy_from_slice(b"ustar");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].fill(b' ');
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        many_tar.extend(header);
+    }
+    many_tar.extend(std::iter::repeat_n(0u8, 1024));
+    fs::write(&p, zstd_bytes(&many_tar))?;
+    assert!(preview(&p, Request::default()).is_err());
+
+    Ok(())
+}
+
 // Tiny committed fixtures generated once with sevenz-rust2's encoder; 7z
 // cannot be synthesized without its codecs. basic: folder "docs", files
 // "notes.txt" ("seven notes") and "docs/readme.md" ("# readme") stored with

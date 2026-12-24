@@ -1,17 +1,22 @@
 use super::LargeFile;
-use crate::{Workspace, files::OperationGuard, tab_view::TabView};
-use futures::{StreamExt, channel::mpsc};
+use crate::{Workspace, files::OperationGuard, jobs::JobManager, tab_view::TabView};
+use futures::{
+    StreamExt,
+    channel::{mpsc, oneshot},
+};
 use gpui::{App, Context, Entity, PathPromptOptions, Window};
 use omni_core::{
-    archive_extract::{self, Budget, ConflictDecisions, ConflictPolicy},
+    archive_extract::{self, Budget, ConflictDecisions, ConflictPolicy, Outcome},
+    jobs::{ConcurrencyClass, Job, JobId, JobItemOutcome, JobKind},
     pager::{Mode, Request},
 };
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 pub(super) struct Progress {
+    pub(super) job_id: JobId,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) completed: usize,
 }
@@ -303,9 +308,10 @@ impl Workspace {
         );
     }
 
-    /// The one extraction seam (#415): `policy` + `decisions` carry the
-    /// collision sheet's answers (or the Numbered default) into the same
-    /// background run, progress plumbing and completion toast.
+    /// The one extraction seam (#415, #623): `policy` + `decisions` carry
+    /// the collision sheet's answers (or the Numbered default) into a
+    /// `JobManager` background job with live progress, cancellation cleanup
+    /// and zero password retention.
     pub(crate) fn start_extraction_with(
         &mut self,
         view: Entity<LargeFile>,
@@ -320,75 +326,202 @@ impl Workspace {
     ) {
         let path = view.read(cx).watch.path().to_owned();
         let unlocked = password.is_some();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let filename = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let title = if selection.is_empty() {
+            format!("Extract {filename}")
+        } else {
+            format!("Extract selected from {filename}")
+        };
+        // Wrap the password so it is taken and wiped immediately on run,
+        // never lingering inside `JobRecord::job` if an item fails.
+        let password_slot = Arc::new(Mutex::new(password));
+        // Hold the exclusive file-op guard inside the job until it finishes
+        // or is dropped on queue cancellation.
+        let guard_slot = Arc::new(Mutex::new(Some(guard)));
+        // Coalesce progress when the UI is busy. Never queue an update per file.
+        let (tx, mut rx) = mpsc::channel(1);
+        let progress_tx = Arc::new(Mutex::new(tx));
+        let (done_tx, done_rx) = oneshot::channel();
+        let result_tx = Arc::new(Mutex::new(Some(done_tx)));
+        let job_dest = destination.clone();
+        let job = Job::new(
+            JobKind::ArchiveExtract,
+            ConcurrencyClass::CpuBounded,
+            title,
+            vec![path.clone()],
+            move |ctx, source| {
+                let password = password_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let cancel_flag = ctx.cancel_token().flag();
+                let result = archive_extract::extract_with_progress(
+                    source,
+                    &job_dest,
+                    &selection,
+                    policy,
+                    password.as_deref(),
+                    Budget::default(),
+                    &cancel_flag,
+                    &mut |name| decisions.resolve(name),
+                    &mut |done| {
+                        ctx.step(format!("{done} processed"));
+                        let _ = progress_tx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .try_send(done);
+                    },
+                );
+                if let Some(pw) = password {
+                    let mut bytes = pw.into_bytes();
+                    bytes.fill(0);
+                }
+                let job_result = match &result {
+                    Ok(run) => {
+                        for outcome in &run.outcomes {
+                            match outcome {
+                                Outcome::Written { name, bytes } => {
+                                    let output = archive_extract::target_path(&job_dest, name)
+                                        .unwrap_or_else(|| job_dest.join(name));
+                                    ctx.record(JobItemOutcome::Written {
+                                        source: source.to_path_buf(),
+                                        output,
+                                        bytes: *bytes,
+                                    });
+                                }
+                                Outcome::Skipped { name, reason } => {
+                                    ctx.record(JobItemOutcome::Skipped {
+                                        source: source.to_path_buf(),
+                                        reason: format!("{name}: {}", reason.label()),
+                                    });
+                                }
+                                Outcome::Failed { name, message } => {
+                                    ctx.record(JobItemOutcome::Failed {
+                                        source: source.to_path_buf(),
+                                        message: format!("{name}: {message}"),
+                                    });
+                                }
+                            }
+                        }
+                        ctx.completion_message(archive_extract::completion_message(run));
+                        if run.cancelled && ctx.is_cancelled() {
+                            Err("Cancelled".into())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+                let guard = guard_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(sender) = result_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = sender.send((result, guard));
+                }
+                job_result
+            },
+        );
+        let jobs = JobManager::global(cx);
+        let job_id = jobs.update(cx, |jobs, cx| jobs.submit(job, cx));
+        let cancelled = jobs
+            .read(cx)
+            .queue()
+            .cancel_flag(job_id)
+            .unwrap_or_default();
         view.update(cx, |this, cx| {
             this.extraction = Some(Progress {
-                cancelled: cancelled.clone(),
+                job_id,
+                cancelled,
                 completed: 0,
             });
             cx.notify();
         });
         let view = view.downgrade();
-        // Coalesce progress when the UI is busy. Never queue an update per file.
-        let (mut tx, mut rx) = mpsc::channel(1);
-        let work = cx.background_executor().spawn(async move {
-            // Empty selection: the whole-listing run; otherwise only the
-            // selected members, under the sheet's policy or Numbered.
-            let result = archive_extract::extract_with_progress(
-                &path,
-                &destination,
-                &selection,
-                policy,
-                password.as_deref(),
-                Budget::default(),
-                &cancelled,
-                &mut |name| decisions.resolve(name),
-                &mut |done| {
-                    let _ = tx.try_send(done);
-                },
-            );
-            (result, guard)
-        });
         cx.spawn_in(w, async move |weak, cx| {
-            while let Some(completed) = rx.next().await {
-                let _ = view.update(cx, |this, cx| {
-                    if let Some(progress) = &mut this.extraction {
-                        progress.completed = completed;
-                        cx.notify();
+            let mut rx = rx;
+            let mut done_rx = done_rx;
+            loop {
+                futures::select! {
+                    completed = rx.next() => match completed {
+                        Some(completed) => {
+                            let _ = view.update(cx, |this, cx| {
+                                if let Some(progress) = &mut this.extraction {
+                                    progress.completed = completed;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        None => break,
+                    },
+                    done = done_rx => {
+                        let _ = view.update(cx, |this, cx| {
+                            this.extraction = None;
+                            cx.notify();
+                        });
+                        if let Ok((result, _guard)) = done {
+                            let _ = weak.update_in(cx, |this, w, cx| {
+                                let message = match &result {
+                                    Ok(run) => archive_extract::completion_message(run),
+                                    Err(e) => format!("Extraction stopped · {e}"),
+                                };
+                                this.report_toast(message, cx);
+                                for files in this.favorites_surfaces() {
+                                    files.update(cx, |files, cx| files.refresh(cx));
+                                }
+                                // #416: a run that skipped encrypted entries without a
+                                // session password offers the unlock card once.
+                                if let Ok(run) = &result
+                                    && !unlocked
+                                    && run.outcomes.iter().any(|outcome| {
+                                        matches!(
+                                            outcome,
+                                            archive_extract::Outcome::Skipped {
+                                                reason: archive_extract::SkipReason::Encrypted,
+                                                ..
+                                            }
+                                        )
+                                    })
+                                {
+                                    this.offer_password_sheet(w, cx);
+                                }
+                            });
+                        }
+                        return;
                     }
-                });
+                }
             }
-            let (result, _guard) = work.await;
             let _ = view.update(cx, |this, cx| {
                 this.extraction = None;
                 cx.notify();
             });
-            let _ = weak.update_in(cx, |this, w, cx| {
-                let message = match &result {
-                    Ok(run) => archive_extract::completion_message(run),
-                    Err(e) => format!("Extraction stopped · {e}"),
-                };
-                this.report_toast(message, cx);
-                for files in this.favorites_surfaces() {
-                    files.update(cx, |files, cx| files.refresh(cx));
-                }
-                // #416: a run that skipped encrypted entries without a
-                // session password offers the unlock card once.
-                if let Ok(run) = &result
-                    && !unlocked
-                    && run.outcomes.iter().any(|outcome| {
-                        matches!(
-                            outcome,
-                            archive_extract::Outcome::Skipped {
-                                reason: archive_extract::SkipReason::Encrypted,
-                                ..
-                            }
-                        )
-                    })
-                {
-                    this.offer_password_sheet(w, cx);
-                }
-            });
+            if let Ok((result, _guard)) = done_rx.await {
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    let message = match &result {
+                        Ok(run) => archive_extract::completion_message(run),
+                        Err(e) => format!("Extraction stopped · {e}"),
+                    };
+                    this.report_toast(message, cx);
+                    for files in this.favorites_surfaces() {
+                        files.update(cx, |files, cx| files.refresh(cx));
+                    }
+                    if let Ok(run) = &result
+                        && !unlocked
+                        && run.outcomes.iter().any(|outcome| {
+                            matches!(
+                                outcome,
+                                archive_extract::Outcome::Skipped {
+                                    reason: archive_extract::SkipReason::Encrypted,
+                                    ..
+                                }
+                            )
+                        })
+                    {
+                        this.offer_password_sheet(w, cx);
+                    }
+                });
+            }
         })
         .detach();
     }

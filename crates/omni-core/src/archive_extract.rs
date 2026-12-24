@@ -313,20 +313,29 @@ pub fn collisions(
             !listing::rar_split(&head),
             "Split or multi-volume RAR archives are not supported"
         );
-        let mut headers = unrar::Archive::new(archive).open_for_listing()?;
+        let rar = match password {
+            Some(password) => unrar::Archive::with_password(archive, password),
+            None => unrar::Archive::new(archive),
+        };
+        let mut headers = rar.open_for_listing().map_err(listing::rar_error)?;
         for entry in &mut headers {
-            let entry = entry?;
+            let entry = entry.map_err(listing::rar_error)?;
+            ensure!(
+                !entry.is_split(),
+                "Split or multi-volume RAR archives are not supported"
+            );
             let name = entry.filename.to_string_lossy().into_owned();
             consider(&name, !entry.is_directory(), entry.is_encrypted());
         }
     } else if listing::is_tar(&head) {
         scan_tar(tar::Archive::new(source), &mut consider)?;
     } else {
-        ensure!(head.starts_with(&[0x1f, 0x8b]), "Archive type changed");
-        // The run's own recognition order: a gzip that hides a TAR (TGZ)
-        // scans its member names; plain gzip scans its one synthetic
-        // stem member. The stream is bounded by the run's expanded budget.
-        let mut decoder = flate2::read::MultiGzDecoder::new(source);
+        let kind = listing::StreamKind::from_head(&head)
+            .ok_or_else(|| anyhow::anyhow!("Archive type changed"))?;
+        // The run's own recognition order: a compressed stream that hides a
+        // TAR (TGZ/TBZ2/TXZ/TZST) scans its member names; plain streams scan
+        // their one synthetic stem member. Bounded by the expanded budget.
+        let mut decoder = kind.decoder(source)?;
         let mut inner = Vec::new();
         std::io::Read::by_ref(&mut decoder)
             .take(512)
@@ -347,12 +356,15 @@ pub fn collisions(
 }
 
 // Header-only TAR walk for [`collisions`]: over a seekable source entries
-// seek past member data; over the bounded TGZ decoder it reads through.
+// seek past member data; over bounded compressed decoders it reads through.
 fn scan_tar<R: Read>(
     mut tar: tar::Archive<R>,
     consider: &mut dyn FnMut(&str, bool, bool),
 ) -> Result<()> {
+    let mut count = 0usize;
     for entry in tar.entries()? {
+        count += 1;
+        ensure!(count <= DEFAULT_ENTRIES, "Too many TAR entries");
         let entry = entry?;
         let path_bytes = entry.path_bytes();
         let name = std::str::from_utf8(&path_bytes)?;
@@ -708,13 +720,26 @@ fn extract_sevenz(source: fs::File, runner: &mut Runner<'_>) -> Result<()> {
 }
 
 fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
-    let archive = match runner.password {
+    let open = || match runner.password {
         Some(password) => unrar::Archive::with_password(path, password),
         None => unrar::Archive::new(path),
     };
+    // Preflight headers so a split volume lacking the main-header flag is
+    // still refused before creating or writing anything.
+    {
+        let mut headers = open().open_for_listing().map_err(listing::rar_error)?;
+        for entry in &mut headers {
+            let entry = entry.map_err(listing::rar_error)?;
+            ensure!(
+                !entry.is_split(),
+                "Split or multi-volume RAR archives are not supported"
+            );
+        }
+    }
+    fs::create_dir_all(runner.destination)?;
     // Never let UnRAR choose output paths. Decode to bytes only after the gate.
-    let mut stream = archive.open_for_processing()?;
-    while let Some(cursor) = stream.read_header()? {
+    let mut stream = open().open_for_processing().map_err(listing::rar_error)?;
+    while let Some(cursor) = stream.read_header().map_err(listing::rar_error)? {
         let entry = cursor.entry();
         ensure!(
             !entry.is_split(),
@@ -724,22 +749,29 @@ fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
         let size = entry.unpacked_size;
         match runner.gate(&name, size, !entry.is_directory(), entry.is_encrypted()) {
             Gate::Write => {
-                let (bytes, rest) = cursor
-                    .read()
-                    .map_err(|e| anyhow::anyhow!("RAR member {name}: {e}"))?;
-                if bytes.len() as u64 != size {
-                    runner.fail(&name, "Member size mismatch".into());
-                } else if !runner.place(&name, &bytes)? {
-                    break;
+                match cursor.read() {
+                    Ok((bytes, rest)) => {
+                        if bytes.len() as u64 != size {
+                            runner.fail(&name, "Member size mismatch".into());
+                        } else if !runner.place(&name, &bytes)? {
+                            break;
+                        }
+                        stream = rest;
+                        continue;
+                    }
+                    Err(e) => {
+                        // `cursor.read()` consumes the archive handle on error,
+                        // so record the per-entry failure and stop cleanly.
+                        runner.fail(&name, listing::rar_error(e).to_string());
+                        break;
+                    }
                 }
-                stream = rest;
-                continue;
             }
             Gate::Skip(reason) => runner.mark(&name, reason),
             Gate::Unselected => {}
             Gate::Stop => break,
         }
-        stream = cursor.skip()?;
+        stream = cursor.skip().map_err(listing::rar_error)?;
     }
     Ok(())
 }
@@ -865,7 +897,6 @@ fn run(
     on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
     progress: &mut dyn FnMut(usize),
 ) -> Result<Extraction> {
-    fs::create_dir_all(destination)?;
     let mut source = fs::File::open(archive)?;
     let packed = source.metadata()?.len();
     ensure!(packed <= listing::PACKED, "Archive exceeds 128 MiB on disk");
@@ -903,6 +934,7 @@ fn run(
         let count = listing::zip_count(&mut bounded)?;
         let mut zip = zip::ZipArchive::new(bounded)?;
         ensure!(zip.len() == count, "Duplicate or inconsistent ZIP entries");
+        fs::create_dir_all(runner.destination)?;
         for index in 0..count {
             let (name, size, regular, encrypted) = {
                 let entry = zip.by_index_raw(index)?;
@@ -931,6 +963,7 @@ fn run(
             }
         }
     } else if listing::is_sevenz(&head) {
+        fs::create_dir_all(runner.destination)?;
         extract_sevenz(source, &mut runner)?;
     } else if listing::is_rar(&head) {
         ensure!(
@@ -939,22 +972,34 @@ fn run(
         );
         extract_rar(archive, &mut runner)?;
     } else if listing::is_tar(&head) {
+        fs::create_dir_all(runner.destination)?;
         extract_tar(&mut tar::Archive::new(source), &mut runner)?;
     } else {
-        ensure!(head.starts_with(&[0x1f, 0x8b]), "Archive type changed");
-        // The listing's own recognition order: gzip may still hide a TAR
-        // (TGZ), which extracts under the same per-entry rules.
-        let mut decoder = flate2::read::MultiGzDecoder::new(source);
+        let kind = listing::StreamKind::from_head(&head)
+            .ok_or_else(|| anyhow::anyhow!("Archive type changed"))?;
+        // The listing's own recognition order: a compressed stream may still
+        // hide a TAR (TGZ/TBZ2/TXZ/TZST), which extracts under the same rules.
+        let mut decoder = kind.decoder(source)?;
         let mut inner = Vec::new();
         std::io::Read::by_ref(&mut decoder)
             .take(512)
             .read_to_end(&mut inner)?;
+        fs::create_dir_all(runner.destination)?;
         if listing::is_tar(&inner) {
-            let mut tar = tar::Archive::new(std::io::Cursor::new(inner).chain(decoder));
+            // Hard cap on decompressed TAR stream bytes (payload budget plus
+            // header/padding overhead) so trailing padding bombs halt cleanly.
+            let stream_cap = runner
+                .budget
+                .expanded
+                .saturating_add((runner.budget.entries as u64 + 2).saturating_mul(1024))
+                .saturating_add(1024);
+            let remaining = stream_cap.saturating_sub(inner.len() as u64);
+            let mut tar =
+                tar::Archive::new(std::io::Cursor::new(inner).chain(decoder.take(remaining)));
             extract_tar(&mut tar, &mut runner)?;
         } else {
-            // Plain gzip: one synthetic member named after the archive
-            // stem, so outcomes and the written file agree.
+            // Plain compressed stream: one synthetic member named after the
+            // archive stem, so outcomes and the written file agree.
             let name = archive
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -968,11 +1013,13 @@ fn run(
                 .is_some_and(|set| !set.contains(name.as_str()))
             {
                 // Not selected: nothing to do.
+            } else if runner.used_entries >= runner.budget.entries {
+                runner.out.truncated = true;
             } else {
                 // The sniffed head is already decompressed output: keep it.
                 // Bound the rest by what the budget could still admit; a
                 // payload past it truncates the run without writing.
-                let remaining = runner.budget.expanded - runner.used_bytes;
+                let remaining = runner.budget.expanded.saturating_sub(runner.used_bytes);
                 let mut bytes = inner;
                 let had = bytes.len() as u64;
                 if had > remaining {
@@ -982,6 +1029,8 @@ fn run(
                     if bytes.len() as u64 > remaining {
                         runner.out.truncated = true;
                     } else {
+                        runner.used_entries += 1;
+                        runner.used_bytes += bytes.len() as u64;
                         runner.take(&name);
                         if !runner.place(&name, &bytes)? {
                             runner.out.cancelled = true;
@@ -2163,6 +2212,272 @@ mod tests {
             &mut |_| {},
         )?;
         assert_eq!(wrong.failed(), 1);
+        Ok(())
+    }
+
+    fn bzip2_bytes(data: &[u8]) -> Vec<u8> {
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn xz_bytes(data: &[u8]) -> Vec<u8> {
+        let options = lzma_rust2::XzOptions::with_preset(1);
+        let mut writer = lzma_rust2::XzWriter::new(Vec::new(), options).unwrap();
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap()
+    }
+
+    fn zstd_bytes(data: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    fn raw_tar_bytes(members: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data) in members {
+            out.extend(match data {
+                Some(bytes) => raw_tar_entry(name, bytes, b'0'),
+                None => raw_tar_entry(name, &[], b'5'),
+            });
+        }
+        out.extend(std::iter::repeat_n(0u8, 1024));
+        out
+    }
+
+    #[test]
+    fn bzip2_xz_zstd_extract_all_selected_collisions_and_nested_opacity() -> Result<()> {
+        let dir = tempdir()?;
+        let inner_zip_path = dir.path().join("inner.zip");
+        zip_fixture(&inner_zip_path, &[("nested.txt", b"stay opaque".to_vec())]);
+        let inner_zip = fs::read(&inner_zip_path)?;
+        let tar = raw_tar_bytes(&[
+            ("notes.txt", Some(b"hello")),
+            ("docs/", None),
+            ("sub/deep.md", Some(b"md")),
+            ("inner.zip", Some(&inner_zip)),
+            ("../evil.txt", Some(b"x")),
+            ("/abs.txt", Some(b"x")),
+            ("C:\\win.txt", Some(b"x")),
+            ("ok\\..\\x", Some(b"x")),
+            ("bad\x01name", Some(b"x")),
+        ]);
+
+        for (tar_ext, single_ext, compress) in [
+            ("tar.bz2", "bz2", bzip2_bytes as fn(&[u8]) -> Vec<u8>),
+            ("tar.xz", "xz", xz_bytes),
+            ("tar.zst", "zst", zstd_bytes),
+        ] {
+            let archive = dir.path().join(format!("bundle.{tar_ext}"));
+            fs::write(&archive, compress(&tar))?;
+            let dest = dir.path().join(format!("out-{tar_ext}"));
+            let run = extract_all(&archive, &dest);
+
+            assert_eq!(fs::read(dest.join("notes.txt"))?, b"hello");
+            assert_eq!(fs::read(dest.join("sub/deep.md"))?, b"md");
+            // Nested archive comes out opaque, never re-extracted.
+            assert_eq!(fs::read(dest.join("inner.zip"))?, inner_zip);
+            assert!(!dest.join("nested.txt").exists());
+            // Hostile traversal paths never write outside destination.
+            assert!(!dir.path().join("evil.txt").exists());
+            assert!(!dir.path().join("abs.txt").exists());
+            assert_eq!(run.extracted(), 3, "{tar_ext}: {:?}", run.outcomes);
+            let unsafe_skips = run
+                .outcomes
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        o,
+                        Outcome::Skipped {
+                            reason: SkipReason::UnsafePath,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(unsafe_skips, 5, "{tar_ext}: {:?}", run.outcomes);
+
+            // Selected extraction writes only chosen member.
+            let sel_dest = dir.path().join(format!("sel-{tar_ext}"));
+            let sel = extract_selected(
+                &archive,
+                &sel_dest,
+                &["sub/deep.md".into()],
+                None,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )?;
+            assert_eq!(sel.extracted(), 1);
+            assert_eq!(fs::read(sel_dest.join("sub/deep.md"))?, b"md");
+            assert!(!sel_dest.join("notes.txt").exists());
+
+            // Collision scan sees existing safe regular entries only.
+            let coll_dest = dir.path().join(format!("coll-{tar_ext}"));
+            fs::create_dir_all(coll_dest.join("docs"))?;
+            fs::write(coll_dest.join("notes.txt"), b"old")?;
+            assert_eq!(collisions(&archive, &coll_dest, &[], None)?, ["notes.txt"]);
+
+            // Single-stream extraction writes the archive stem.
+            let single = dir.path().join(format!("payload.txt.{single_ext}"));
+            fs::write(&single, compress(b"stream data"))?;
+            let single_dest = dir.path().join(format!("out-{single_ext}"));
+            let single_run = extract_all(&single, &single_dest);
+            assert_eq!(single_run.extracted(), 1);
+            assert_eq!(fs::read(single_dest.join("payload.txt"))?, b"stream data");
+            fs::write(single_dest.join("payload.txt"), b"old")?;
+            assert_eq!(
+                collisions(&single, &single_dest, &[], None)?,
+                ["payload.txt"]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bzip2_xz_zstd_enforce_entry_and_expanded_budgets() -> Result<()> {
+        let dir = tempdir()?;
+        let tar = raw_tar_bytes(&[
+            ("a.txt", Some(b"1234567890")),
+            ("b.txt", Some(b"1234567890")),
+        ]);
+        for (ext, single_ext, compress) in [
+            ("tar.bz2", "bz2", bzip2_bytes as fn(&[u8]) -> Vec<u8>),
+            ("tar.xz", "xz", xz_bytes),
+            ("tar.zst", "zst", zstd_bytes),
+            ("tar.gz", "gz", gzip_bytes),
+        ] {
+            let archive = dir.path().join(format!("budget.{ext}"));
+            fs::write(&archive, compress(&tar))?;
+            let run = extract(
+                &archive,
+                &dir.path().join(format!("e-{ext}")),
+                &[],
+                ConflictPolicy::SkipAll,
+                None,
+                Budget {
+                    entries: 1,
+                    ..Budget::default()
+                },
+                &AtomicBool::new(false),
+                &mut no_conflicts(),
+            )?;
+            assert_eq!(run.extracted(), 1, "{ext}");
+            assert!(run.truncated, "{ext}");
+
+            let by_bytes = extract(
+                &archive,
+                &dir.path().join(format!("b-{ext}")),
+                &[],
+                ConflictPolicy::SkipAll,
+                None,
+                Budget {
+                    expanded: 15,
+                    ..Budget::default()
+                },
+                &AtomicBool::new(false),
+                &mut no_conflicts(),
+            )?;
+            assert_eq!(by_bytes.extracted(), 1, "{ext}");
+            assert!(by_bytes.truncated, "{ext}");
+
+            // Single-stream obeys both entries: 0 and expanded byte cap.
+            let single = dir.path().join(format!("one.txt.{single_ext}"));
+            fs::write(&single, compress(b"0123456789"))?;
+            let zero_entries = extract(
+                &single,
+                &dir.path().join(format!("z-{single_ext}")),
+                &[],
+                ConflictPolicy::SkipAll,
+                None,
+                Budget {
+                    entries: 0,
+                    ..Budget::default()
+                },
+                &AtomicBool::new(false),
+                &mut no_conflicts(),
+            )?;
+            assert_eq!(zero_entries.extracted(), 0, "{single_ext}");
+            assert!(zero_entries.truncated, "{single_ext}");
+
+            let over_bytes = extract(
+                &single,
+                &dir.path().join(format!("o-{single_ext}")),
+                &[],
+                ConflictPolicy::SkipAll,
+                None,
+                Budget {
+                    expanded: 5,
+                    ..Budget::default()
+                },
+                &AtomicBool::new(false),
+                &mut no_conflicts(),
+            )?;
+            assert_eq!(over_bytes.extracted(), 0, "{single_ext}");
+            assert!(over_bytes.truncated, "{single_ext}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rar_selected_traversal_and_split_refusal_never_write_outside_or_create_dest() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pager/fixtures");
+        // Selected extraction on RAR4 and RAR5.
+        for (fixture, member, expected) in [
+            ("basic.rar", "docs/note.txt", "hello rar\n"),
+            ("basic5.rar", "docs/note.txt", "hello rar\n"),
+        ] {
+            let dir = tempdir()?;
+            let dest = dir.path().join("sel");
+            let run = extract_selected(
+                &fixtures.join(fixture),
+                &dest,
+                &[member.into()],
+                None,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )?;
+            assert_eq!(run.extracted(), 1);
+            assert_eq!(fs::read_to_string(dest.join(member))?, expected);
+        }
+        assert!(
+            !tempdir()?.path().join("readme.md").exists(),
+            "sanity check"
+        );
+
+        // Hostile traversal entry in folders.rar is skipped, never escapes.
+        let dir = tempdir()?;
+        let dest = dir.path().join("out");
+        let run = extract_all(&fixtures.join("folders.rar"), &dest);
+        assert!(!dir.path().join("outside.txt").exists());
+        assert!(run.outcomes.iter().any(|o| matches!(
+            o,
+            Outcome::Skipped {
+                name,
+                reason: SkipReason::UnsafePath
+            } if name.contains("outside.txt")
+        )));
+        assert!(dest.join("docs/deep.txt").exists());
+
+        // Split/multi-volume RAR4 and RAR5 refuse before creating destination.
+        for split in ["split.rar", "split5.rar"] {
+            let dir = tempdir()?;
+            let dest = dir.path().join("never-created");
+            let err = extract(
+                &fixtures.join(split),
+                &dest,
+                &[],
+                ConflictPolicy::Numbered,
+                None,
+                Budget::default(),
+                &AtomicBool::new(false),
+                &mut no_conflicts(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("Split or multi-volume RAR"),
+                "{split}: {err}"
+            );
+            assert!(!dest.exists(), "{split} must not create destination");
+        }
         Ok(())
     }
 }
