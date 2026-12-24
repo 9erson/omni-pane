@@ -525,12 +525,33 @@ impl SourceInfo {
         Some(info)
     }
 
+    /// Extension-only [`SourceInfo`] with zero disk I/O for palette gating.
+    pub fn from_path_hint(path: &Path) -> Option<Self> {
+        let ext = path.extension().and_then(|e| e.to_str())?;
+        let format = FormatId::from_extension(ext)?;
+        Some(Self::new(format).with_path(path))
+    }
+
     /// Source metadata for an open text editor tab (including unsaved scratchpads).
     pub fn for_editor(path: Option<&Path>, is_json_text: bool) -> Self {
         let format = if is_json_text {
             FormatId::Json
         } else {
             path.and_then(FormatId::from_path)
+                .unwrap_or(FormatId::PlainText)
+        };
+        let mut info = Self::new(format).with_json_text(is_json_text);
+        info.path = path.map(Path::to_path_buf);
+        info
+    }
+
+    /// Extension-only editor [`SourceInfo`] with zero disk I/O for palette gating.
+    pub fn for_editor_hint(path: Option<&Path>, is_json_text: bool) -> Self {
+        let format = if is_json_text {
+            FormatId::Json
+        } else {
+            path.and_then(|p| p.extension().and_then(|e| e.to_str()))
+                .and_then(FormatId::from_extension)
                 .unwrap_or(FormatId::PlainText)
         };
         let mut info = Self::new(format).with_json_text(is_json_text);
@@ -933,10 +954,16 @@ pub fn fidelity_notes(
                 ),
             });
         }
-        if values
-            .get("strip_metadata")
-            .and_then(OptionValue::as_bool)
-            .unwrap_or(false)
+        let has_strip_toggle = route
+            .schema
+            .fields
+            .iter()
+            .any(|f| f.key == "strip_metadata");
+        if !has_strip_toggle
+            || values
+                .get("strip_metadata")
+                .and_then(OptionValue::as_bool)
+                .unwrap_or(false)
         {
             notes.push(FidelityNote {
                 severity: FidelitySeverity::Info,

@@ -120,21 +120,16 @@ fn convert_sheet_validates_live_and_dispatches_image_job_matching_preview(cx: &m
     assert!(h.offers(cx, "Optimize / Compress…"));
 
     h.run(cx, Command::Convert);
-    let preview = h
-        .window
+    h.window
         .update(cx, |_, window, cx| {
             workspace_select_target(&h.workspace, FormatId::Jpeg, window, cx);
             let Some(Overlay::Convert(sheet)) = h.workspace.read(cx).overlay() else {
                 panic!("ConvertSheet did not open");
             };
             assert_eq!(sheet.operation, OperationKind::Convert);
-            let preview = sheet.preview_name().unwrap();
-            assert_eq!(preview, "photo-1.jpg");
-            // Live validation: out-of-range quality blocks dispatch.
-            preview
+            assert_eq!(sheet.preview_name(), Some("photo-1.jpg"));
         })
         .unwrap();
-    let _ = preview;
 
     h.window
         .update(cx, |_, window, cx| {
@@ -256,7 +251,7 @@ fn optimize_command_opens_sheet_for_jpeg_and_escape_dismisses_cleanly(cx: &mut T
                 panic!("expected Optimize ConvertSheet");
             };
             assert_eq!(sheet.operation, OperationKind::Optimize);
-            assert_eq!(sheet.preview_name().as_deref(), Some("pic-compressed.jpg"));
+            assert_eq!(sheet.preview_name(), Some("pic-compressed.jpg"));
             // Fuzzy filter keeps JPEG visible.
             let filter = sheet.filter.clone();
             filter.update(cx, |input, cx| input.set_value("jp", window, cx));
@@ -355,6 +350,232 @@ fn convert_sheet_hides_browser_and_video_surfaces_while_open(cx: &mut TestAppCon
         false,
         0
     ));
+}
+
+#[gpui::test]
+fn convert_sheet_keeps_parse_error_when_editing_sibling_and_guards_up_down(
+    cx: &mut TestAppContext,
+) {
+    let h = harness(
+        cx,
+        &[("notes.md", b"# Hello\n".to_vec())],
+        ToolCapabilities::default(),
+    );
+    h.run(cx, Command::Convert);
+
+    // Inject a route schema containing TimeRange + Dimensions so sibling error
+    // retention and up/down focus guarding are exercised directly.
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                let Some(Overlay::Convert(sheet)) = ws.overlay_mut() else {
+                    panic!("expected ConvertSheet");
+                };
+                sheet.schema = omni_core::convert::OptionSchema::new(vec![
+                    omni_core::convert::OptionField {
+                        key: "trim",
+                        label: "Trim",
+                        description: "",
+                        kind: omni_core::convert::OptionKind::TimeRange {
+                            default_start_ms: 0,
+                            default_end_ms: 1000,
+                        },
+                        visible_when: omni_core::convert::VisibilityCondition::Always,
+                        required: false,
+                    },
+                    omni_core::convert::OptionField {
+                        key: "size",
+                        label: "Size",
+                        description: "",
+                        kind: omni_core::convert::OptionKind::Dimensions {
+                            min: 1,
+                            max: 4000,
+                            default_width: 100,
+                            default_height: 100,
+                            default_lock_aspect: false,
+                        },
+                        visible_when: omni_core::convert::VisibilityCondition::Always,
+                        required: false,
+                    },
+                ]);
+                sheet.values = sheet.schema.defaults(&sheet.source.info);
+                let inputs = {
+                    let schema = sheet.schema.clone();
+                    let values = sheet.values.clone();
+                    crate::convert_sheet::build_field_inputs_for_test(&schema, &values, window, cx)
+                };
+                let Some(Overlay::Convert(sheet)) = ws.overlay_mut() else {
+                    panic!("expected ConvertSheet");
+                };
+                sheet.field_inputs = inputs;
+                // Focus a numeric field input: up/down target stepping must be blocked.
+                let start_input = sheet.field_inputs.get("trim").unwrap().primary.clone();
+                start_input.update(cx, |input, cx| input.focus(window, cx));
+                assert!(!ws.convert_target_stepping_allowed(window, cx));
+            });
+        })
+        .unwrap();
+
+    // Invalid start_ms, then valid end_ms -> error must persist.
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("expected ConvertSheet");
+                };
+                let start = sheet.field_inputs.get("trim").unwrap().primary.clone();
+                let end = sheet
+                    .field_inputs
+                    .get("trim")
+                    .unwrap()
+                    .secondary
+                    .clone()
+                    .unwrap();
+                start.update(cx, |input, cx| input.set_value("abc", window, cx));
+                end.update(cx, |input, cx| input.set_value("500", window, cx));
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.window
+        .update(cx, |_, _window, cx| {
+            let Some(Overlay::Convert(sheet)) = h.workspace.read(cx).overlay() else {
+                panic!("expected ConvertSheet");
+            };
+            assert!(sheet.error_for("trim").is_some());
+            assert!(!sheet.can_run());
+        })
+        .unwrap();
+
+    // Fixing start_ms clears the error.
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("expected ConvertSheet");
+                };
+                let start = sheet.field_inputs.get("trim").unwrap().primary.clone();
+                start.update(cx, |input, cx| input.set_value("100", window, cx));
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.window
+        .update(cx, |_, _window, cx| {
+            let Some(Overlay::Convert(sheet)) = h.workspace.read(cx).overlay() else {
+                panic!("expected ConvertSheet");
+            };
+            assert!(sheet.error_for("trim").is_none());
+        })
+        .unwrap();
+
+    // Invalid width, then valid height -> error must persist until width is fixed.
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("expected ConvertSheet");
+                };
+                let w = sheet.field_inputs.get("size").unwrap().primary.clone();
+                let ht = sheet
+                    .field_inputs
+                    .get("size")
+                    .unwrap()
+                    .secondary
+                    .clone()
+                    .unwrap();
+                w.update(cx, |input, cx| input.set_value("bad", window, cx));
+                ht.update(cx, |input, cx| input.set_value("200", window, cx));
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.window
+        .update(cx, |_, _window, cx| {
+            let Some(Overlay::Convert(sheet)) = h.workspace.read(cx).overlay() else {
+                panic!("expected ConvertSheet");
+            };
+            assert!(sheet.error_for("size").is_some());
+        })
+        .unwrap();
+
+    // Pressing down while a numeric input is focused must NOT change selected_target.
+    let before = h
+        .window
+        .update(cx, |_, _window, cx| {
+            let Some(Overlay::Convert(sheet)) = h.workspace.read(cx).overlay() else {
+                panic!("expected ConvertSheet");
+            };
+            sheet.selected_target
+        })
+        .unwrap();
+    cx.simulate_keystrokes(h.window.into(), "down");
+    cx.run_until_parked();
+    let after = h
+        .window
+        .update(cx, |_, _window, cx| {
+            let Some(Overlay::Convert(sheet)) = h.workspace.read(cx).overlay() else {
+                panic!("expected ConvertSheet");
+            };
+            sheet.selected_target
+        })
+        .unwrap();
+    assert_eq!(before, after);
+}
+
+#[gpui::test]
+fn convert_sheet_background_scan_populates_local_engines(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("a.md");
+    std::fs::write(&path, b"# Scan\n").unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        // Intentionally do NOT seed LocalEngines so has_scanned starts false.
+        crate::commands::install(cx);
+    });
+    let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Default::default();
+    let captured = slot.clone();
+    let window = cx.add_window(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, omni_core::Session::default(), vec![path], window, cx));
+        *captured.borrow_mut() = Some(workspace.clone());
+        Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = slot.borrow().clone().unwrap();
+
+    assert!(!cx.update(|cx| crate::engines::has_scanned(cx)));
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.run(Command::Convert, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update(|cx| crate::engines::has_scanned(cx)));
+}
+
+#[gpui::test]
+fn convert_sheet_renders_multiple_enum_choice_fields_without_id_collision(cx: &mut TestAppContext) {
+    let h = harness(
+        cx,
+        &[("notes.md", b"# Choices\n".to_vec())],
+        ToolCapabilities::default(),
+    );
+    h.run(cx, Command::Convert);
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                // Markdown -> Plain Text exposes both line_endings and encoding EnumChoice fields.
+                ws.convert_select_target(FormatId::PlainText, window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(h.window.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear());
+    assert!(visual.debug_bounds("convert-output-preview").is_some());
 }
 
 #[allow(dead_code)]

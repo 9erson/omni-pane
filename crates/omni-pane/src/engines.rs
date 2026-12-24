@@ -85,6 +85,14 @@ pub(crate) fn scan_if_needed(cx: &mut App) {
     }
 }
 
+/// Persist a finished scan result into [`LocalEngines`] and refresh windows.
+pub(crate) fn store_scan(found: ToolCapabilities, cx: &mut App) {
+    let engines = cx.default_global::<LocalEngines>();
+    engines.found = Some(found);
+    engines.scanning = false;
+    cx.refresh_windows();
+}
+
 /// Detect every engine again in the background. The previous results stay
 /// visible until the new ones arrive.
 pub(crate) fn rescan(cx: &mut App) {
@@ -99,12 +107,7 @@ pub(crate) fn rescan(cx: &mut App) {
     cx.refresh_windows();
     cx.spawn(async move |cx| {
         let found = scan.await;
-        let _ = cx.update(|cx| {
-            let engines = cx.default_global::<LocalEngines>();
-            engines.found = Some(found);
-            engines.scanning = false;
-            cx.refresh_windows();
-        });
+        let _ = cx.update(|cx| store_scan(found, cx));
     })
     .detach();
 }

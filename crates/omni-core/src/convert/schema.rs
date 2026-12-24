@@ -394,15 +394,29 @@ fn validate_field(
 /// Parse `#RRGGBB` or `RRGGBB` into RGB bytes.
 pub fn parse_color_hex(text: &str) -> Option<[u8; 3]> {
     let digits = text.trim().strip_prefix('#').unwrap_or(text.trim());
-    if digits.len() != 6 || !digits.is_ascii() {
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let byte = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
     Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
+fn parse_positive_page(raw: &str) -> Result<usize, String> {
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid page number '{raw}'"));
+    }
+    let page: usize = s
+        .parse()
+        .map_err(|_| format!("invalid page number '{raw}'"))?;
+    if page == 0 {
+        return Err("page numbers start at 1".into());
+    }
+    Ok(page)
+}
+
 /// Validate and parse a 1-based page range such as `"1-3, 5"`.
-/// Rejects zero, reversed ranges (`5-2`), empty segments, and non-digits.
+/// Rejects zero, reversed ranges (`5-2`), empty segments, signs, and non-digits.
 pub fn parse_page_range(text: &str) -> Result<Vec<(usize, usize)>, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -415,28 +429,14 @@ pub fn parse_page_range(text: &str) -> Result<Vec<(usize, usize)>, String> {
             return Err("empty page segment".into());
         }
         if let Some((a, b)) = segment.split_once('-') {
-            let start: usize = a
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid page number '{a}'"))?;
-            let end: usize = b
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid page number '{b}'"))?;
-            if start == 0 || end == 0 {
-                return Err("page numbers start at 1".into());
-            }
+            let start = parse_positive_page(a)?;
+            let end = parse_positive_page(b)?;
             if start > end {
                 return Err(format!("reversed range {start}-{end}"));
             }
             ranges.push((start, end));
         } else {
-            let page: usize = segment
-                .parse()
-                .map_err(|_| format!("invalid page number '{segment}'"))?;
-            if page == 0 {
-                return Err("page numbers start at 1".into());
-            }
+            let page = parse_positive_page(segment)?;
             ranges.push((page, page));
         }
     }

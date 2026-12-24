@@ -46,7 +46,8 @@ fn opt_matte(values: &OptionValues) -> [u8; 3] {
 }
 
 /// Convert or optimize a raster image at `source` into `staged` using the
-/// validated option values. Never modifies `source`.
+/// validated option values. Re-encodes decoded pixels, so EXIF/XMP/IPTC
+/// metadata are always stripped. Never modifies `source`.
 pub fn execute_image(
     source: &Path,
     staged: &Path,

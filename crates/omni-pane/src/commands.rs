@@ -3210,6 +3210,7 @@ impl Workspace {
             .get(&self.state.current())
             .is_some_and(|v| v.is_large());
         let md_toolbar = self.markdown_toolbar_state(self.state.current());
+        let convert_source = self.convert_source_info(cx);
         let gate = |command: &Command| {
             (*command != Command::CloseReading || self.readings.contains_key(&self.state.current()))
                 // #394: Copy Selection only exists while a chapter selection
@@ -3234,12 +3235,12 @@ impl Workspace {
                     Command::CancelCurrentJob | Command::CancelAllJobs => {
                         self.jobs.read(cx).has_active()
                     }
-                    Command::Convert => self
-                        .convert_source_info(cx)
-                        .is_some_and(|info| omni_core::convert::supports_convert(&info)),
-                    Command::Optimize => self
-                        .convert_source_info(cx)
-                        .is_some_and(|info| omni_core::convert::supports_optimize(&info)),
+                    Command::Convert => convert_source
+                        .as_ref()
+                        .is_some_and(omni_core::convert::supports_convert),
+                    Command::Optimize => convert_source
+                        .as_ref()
+                        .is_some_and(omni_core::convert::supports_optimize),
                     _ => true,
                 }
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)

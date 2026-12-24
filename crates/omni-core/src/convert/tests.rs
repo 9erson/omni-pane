@@ -297,10 +297,17 @@ fn fidelity_notes_update_dynamically_with_source_and_options() {
         .with_animated(true);
 
     let jpg = resolve_route(&png, OperationKind::Convert, FormatId::Jpeg, None, &caps).unwrap();
+    // Image routes re-encode from pixels and must not advertise a no-op strip_metadata toggle.
+    assert!(
+        !jpg.route
+            .schema
+            .fields
+            .iter()
+            .any(|f| f.key == "strip_metadata")
+    );
     let mut vals = jpg.route.schema.defaults(&png);
     vals.insert("matte".into(), OptionValue::ColorHex("#000000".into()));
     vals.insert("quality".into(), OptionValue::Int(60));
-    vals.insert("strip_metadata".into(), OptionValue::Bool(true));
     let notes = fidelity_notes(&jpg.route, &png, &vals);
     assert!(
         notes
@@ -315,14 +322,23 @@ fn fidelity_notes_update_dynamically_with_source_and_options() {
     );
     assert!(notes.iter().any(|n| n.title.contains("Metadata stripped")));
 
+    // Audio routes still expose strip_metadata because FFmpeg honors it.
+    let mp3 = SourceInfo::new(FormatId::Mp3);
+    let flac = resolve_route(&mp3, OperationKind::Convert, FormatId::Flac, None, &caps).unwrap();
+    assert!(
+        flac.route
+            .schema
+            .fields
+            .iter()
+            .any(|f| f.key == "strip_metadata")
+    );
+
     // WebP built-in discloses lossless output.
     let webp = resolve_route(&png, OperationKind::Convert, FormatId::WebP, None, &caps).unwrap();
     let notes = fidelity_notes(&webp.route, &png, &webp.route.schema.defaults(&png));
     assert!(notes.iter().any(|n| n.title.contains("Lossless WebP")));
 
     // Lossy MP3 -> lossless FLAC warns honesty.
-    let mp3 = SourceInfo::new(FormatId::Mp3);
-    let flac = resolve_route(&mp3, OperationKind::Convert, FormatId::Flac, None, &caps).unwrap();
     let notes = fidelity_notes(&flac.route, &mp3, &flac.route.schema.defaults(&mp3));
     assert!(notes.iter().any(|n| n.title.contains("Lossy source")));
 
@@ -395,4 +411,60 @@ fn execute_image_and_text_preserve_source_and_apply_options() {
     let html_str = String::from_utf8(html).unwrap();
     assert!(html_str.contains("<h1>Hi</h1>"));
     assert!(html_str.contains("\r\n"));
+}
+
+#[test]
+fn validators_reject_plus_prefixed_hex_colors_and_page_ranges() {
+    assert_eq!(parse_color_hex("#00ffaa"), Some([0x00, 0xff, 0xaa]));
+    assert_eq!(parse_color_hex("AABBCC"), Some([0xaa, 0xbb, 0xcc]));
+    assert_eq!(parse_color_hex("#+1+2+3"), None);
+    assert_eq!(parse_color_hex("+12345"), None);
+    assert_eq!(parse_color_hex("# 12345"), None);
+
+    assert_eq!(parse_page_range("1-3, 5").unwrap(), vec![(1, 3), (5, 5)]);
+    assert!(parse_page_range("+1").is_err());
+    assert!(parse_page_range("+1-3").is_err());
+    assert!(parse_page_range("1-+3").is_err());
+}
+
+#[test]
+fn path_hints_avoid_disk_io_and_image_exec_strips_jpeg_comment() {
+    let fake_png = Path::new("/nonexistent/dir/photo.png");
+    let info = SourceInfo::from_path_hint(fake_png).unwrap();
+    assert_eq!(info.format, FormatId::Png);
+    assert!(supports_convert(&info));
+    assert!(supports_optimize(&info));
+
+    let editor = SourceInfo::for_editor_hint(Some(Path::new("/nonexistent/notes.md")), false);
+    assert_eq!(editor.format, FormatId::Markdown);
+    assert!(supports_convert(&editor));
+
+    // Inject a JPEG COM comment segment (0xFF 0xFE) and verify execute_image drops it.
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.jpg");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]))
+        .save(&plain)
+        .unwrap();
+    let mut raw = std::fs::read(&plain).unwrap();
+    let comment = b"SECRET_META";
+    let mut seg = vec![0xFF, 0xFE, 0x00, (comment.len() + 2) as u8];
+    seg.extend_from_slice(comment);
+    raw.splice(2..2, seg);
+    let tagged = dir.path().join("tagged.jpg");
+    std::fs::write(&tagged, &raw).unwrap();
+    assert!(
+        std::fs::read(&tagged)
+            .unwrap()
+            .windows(comment.len())
+            .any(|w| w == comment)
+    );
+
+    let out = dir.path().join("out.jpg");
+    exec::execute_image(&tagged, &out, FormatId::Jpeg, &OptionValues::new()).unwrap();
+    assert!(
+        !std::fs::read(&out)
+            .unwrap()
+            .windows(comment.len())
+            .any(|w| w == comment)
+    );
 }

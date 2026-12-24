@@ -145,14 +145,6 @@ fn image_convert_schema(target: FormatId, default_quality: i64) -> OptionSchema 
         visible_when: VisibilityCondition::Always,
         required: true,
     });
-    fields.push(OptionField {
-        key: "strip_metadata",
-        label: "Strip Metadata",
-        description: "Write clean pixels without EXIF, XMP, or IPTC tags.",
-        kind: OptionKind::Bool { default: false },
-        visible_when: VisibilityCondition::Always,
-        required: false,
-    });
     OptionSchema::new(fields)
 }
 
@@ -338,15 +330,15 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
         let (id, summary) = match target {
             FormatId::Jpeg => (
                 "image.optimize.jpeg",
-                "Re-encode JPEG with chosen quality, optional resize and metadata strip",
+                "Re-encode JPEG with chosen quality and optional resize (strips metadata)",
             ),
             FormatId::Png => (
                 "image.optimize.png",
-                "Re-encode PNG with optional resize and metadata strip",
+                "Re-encode PNG with optional resize (strips metadata)",
             ),
             FormatId::WebP => (
                 "image.optimize.webp",
-                "Re-encode lossless WebP with optional resize and metadata strip",
+                "Re-encode lossless WebP with optional resize (strips metadata)",
             ),
             _ => unreachable!(),
         };

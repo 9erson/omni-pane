@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, App, Context, Entity, FontWeight, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, Focusable, FontWeight, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme, Disableable as _, Sizable,
     button::{Button, ButtonVariants as _},
@@ -52,11 +52,14 @@ pub(crate) struct ConvertSheet {
     pub(crate) source: ConvertSource,
     pub(crate) filter: Entity<InputState>,
     pub(crate) targets: Vec<TargetOption>,
+    pub(crate) target_focus: BTreeMap<FormatId, gpui::FocusHandle>,
     pub(crate) selected_target: Option<FormatId>,
     pub(crate) schema: OptionSchema,
     pub(crate) values: OptionValues,
     pub(crate) field_inputs: BTreeMap<&'static str, FieldInputs>,
+    pub(crate) parse_errors: BTreeMap<(&'static str, u8), String>,
     pub(crate) errors: Vec<ValidationError>,
+    pub(crate) preview_name: Option<String>,
 }
 
 impl ConvertSheet {
@@ -94,13 +97,14 @@ impl ConvertSheet {
             && self.errors.is_empty()
     }
 
-    pub(crate) fn preview_name(&self) -> Option<String> {
-        let opt = self.selected_option()?;
-        Some(convert::preview_output_name(
-            &self.source.base_path,
-            self.operation,
-            opt.target,
-        ))
+    pub(crate) fn preview_name(&self) -> Option<&str> {
+        self.preview_name.as_deref()
+    }
+
+    fn refresh_preview_name(&mut self) {
+        self.preview_name = self.selected_option().map(|opt| {
+            convert::preview_output_name(&self.source.base_path, self.operation, opt.target)
+        });
     }
 
     fn revalidate(&mut self) {
@@ -109,6 +113,16 @@ impl ConvertSheet {
                 Ok(()) => Vec::new(),
                 Err(errs) => errs,
             };
+        for (&(key, _slot), message) in &self.parse_errors {
+            if let Some(existing) = self.errors.iter_mut().find(|err| err.key == key) {
+                existing.message = message.clone();
+            } else {
+                self.errors.push(ValidationError {
+                    key,
+                    message: message.clone(),
+                });
+            }
+        }
     }
 
     pub(crate) fn select_target(
@@ -124,8 +138,37 @@ impl ConvertSheet {
         self.schema = opt.schema;
         self.values = self.schema.defaults(&self.source.info);
         self.field_inputs = build_field_inputs(&self.schema, &self.values, window, cx);
+        self.parse_errors.clear();
         self.revalidate();
+        self.refresh_preview_name();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn build_field_inputs_for_test(
+    schema: &OptionSchema,
+    values: &OptionValues,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> BTreeMap<&'static str, FieldInputs> {
+    build_field_inputs(schema, values, window, cx)
+}
+
+fn build_target_focus(
+    targets: &[TargetOption],
+    existing: &BTreeMap<FormatId, gpui::FocusHandle>,
+    cx: &mut Context<Workspace>,
+) -> BTreeMap<FormatId, gpui::FocusHandle> {
+    targets
+        .iter()
+        .map(|opt| {
+            let handle = existing
+                .get(&opt.target)
+                .cloned()
+                .unwrap_or_else(|| cx.focus_handle());
+            (opt.target, handle)
+        })
+        .collect()
 }
 
 fn build_field_inputs(
@@ -311,8 +354,8 @@ fn make_input(
 }
 
 impl Workspace {
-    /// Resolve the active conversion source (active editor, active media tab,
-    /// or single Explorer selection) for `Convert…` / `Optimize / Compress…`.
+    /// Resolve the active conversion source cheaply (extension-only, zero disk
+    /// I/O) for command-palette gating of `Convert…` / `Optimize / Compress…`.
     pub(crate) fn convert_source_info(&self, _cx: &App) -> Option<SourceInfo> {
         let tab = self.state.tab(self.state.current())?;
         match &tab.resource {
@@ -320,9 +363,9 @@ impl Workspace {
                 let path = self.state.docs().get(doc).and_then(|d| d.path.as_deref());
                 let (sniffed, pathed) = self.json_gate_languages(*doc);
                 let is_json = sniffed == "json" || pathed == "json";
-                Some(SourceInfo::for_editor(path, is_json))
+                Some(SourceInfo::for_editor_hint(path, is_json))
             }
-            omni_core::Resource::Media { path, .. } => SourceInfo::from_path(path),
+            omni_core::Resource::Media { path, .. } => SourceInfo::from_path_hint(path),
             _ => None,
         }
     }
@@ -392,6 +435,9 @@ impl Workspace {
                 .spawn(async move { registry.rescan() });
             cx.spawn_in(window, async move |weak, cx| {
                 let found = scan.await;
+                let _ = cx.update(|_w, cx| {
+                    crate::engines::store_scan(found.clone(), cx);
+                });
                 let _ = weak.update_in(cx, |this, w, cx| {
                     let Some(sheet) = this.convert_sheet_mut() else {
                         return;
@@ -403,11 +449,15 @@ impl Workspace {
                     );
                     let keep = sheet.selected_target;
                     sheet.targets = targets;
+                    sheet.target_focus =
+                        build_target_focus(&sheet.targets, &sheet.target_focus, cx);
                     if let Some(target) = keep
                         .filter(|t| sheet.targets.iter().any(|opt| opt.target == *t))
                         .or_else(|| sheet.targets.first().map(|opt| opt.target))
                     {
                         sheet.select_target(target, w, cx);
+                    } else {
+                        sheet.preview_name = None;
                     }
                     cx.notify();
                 });
@@ -447,16 +497,20 @@ impl Workspace {
             .find(|t| t.is_available() && !matches!(t.provider, RouteProvider::PlannedOnly))
             .or_else(|| targets.first())
             .map(|t| t.target);
+        let target_focus = build_target_focus(&targets, &BTreeMap::new(), cx);
         let mut sheet = ConvertSheet {
             operation,
             source,
             filter,
             targets,
+            target_focus,
             selected_target: None,
             schema: OptionSchema::empty(),
             values: OptionValues::new(),
             field_inputs: BTreeMap::new(),
+            parse_errors: BTreeMap::new(),
             errors: Vec::new(),
+            preview_name: None,
         };
         if let Some(target) = initial_target {
             sheet.select_target(target, window, cx);
@@ -491,6 +545,19 @@ impl Workspace {
             sheet.select_target(next, window, cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn convert_target_stepping_allowed(&self, window: &Window, cx: &App) -> bool {
+        let Some(Overlay::Convert(sheet)) = &self.overlay else {
+            return false;
+        };
+        !sheet.field_inputs.values().any(|inputs| {
+            inputs.primary.read(cx).focus_handle(cx).is_focused(window)
+                || inputs
+                    .secondary
+                    .as_ref()
+                    .is_some_and(|sec| sec.read(cx).focus_handle(cx).is_focused(window))
+        })
     }
 
     pub(crate) fn convert_step_target(
@@ -554,20 +621,17 @@ impl Workspace {
         };
         match text.trim().parse::<i64>() {
             Ok(v) => {
+                sheet.parse_errors.remove(&(key, 0));
                 sheet.values.insert(key.to_owned(), OptionValue::Int(v));
-                sheet.revalidate();
             }
             Err(_) => {
                 sheet.values.remove(key);
-                sheet.revalidate();
-                if !sheet.errors.iter().any(|e| e.key == key) {
-                    sheet.errors.push(ValidationError {
-                        key,
-                        message: "Enter a whole number".into(),
-                    });
-                }
+                sheet
+                    .parse_errors
+                    .insert((key, 0), "Enter a whole number".into());
             }
         }
+        sheet.revalidate();
         cx.notify();
     }
 
@@ -577,20 +641,17 @@ impl Workspace {
         };
         match text.trim().parse::<f64>() {
             Ok(v) if v.is_finite() => {
+                sheet.parse_errors.remove(&(key, 0));
                 sheet.values.insert(key.to_owned(), OptionValue::Float(v));
-                sheet.revalidate();
             }
             _ => {
                 sheet.values.remove(key);
-                sheet.revalidate();
-                if !sheet.errors.iter().any(|e| e.key == key) {
-                    sheet.errors.push(ValidationError {
-                        key,
-                        message: "Enter a valid number".into(),
-                    });
-                }
+                sheet
+                    .parse_errors
+                    .insert((key, 0), "Enter a valid number".into());
             }
         }
+        sheet.revalidate();
         cx.notify();
     }
 
@@ -604,12 +665,14 @@ impl Workspace {
         let Some(sheet) = self.convert_sheet_mut() else {
             return;
         };
+        let slot = u8::from(!is_start);
         let (mut start_ms, mut end_ms) = match sheet.values.get(key) {
             Some(OptionValue::TimeRange { start_ms, end_ms }) => (*start_ms, *end_ms),
             _ => (0, 0),
         };
         match text.trim().parse::<u64>() {
             Ok(v) => {
+                sheet.parse_errors.remove(&(key, slot));
                 if is_start {
                     start_ms = v;
                 } else {
@@ -618,18 +681,14 @@ impl Workspace {
                 sheet
                     .values
                     .insert(key.to_owned(), OptionValue::TimeRange { start_ms, end_ms });
-                sheet.revalidate();
             }
             Err(_) => {
-                sheet.revalidate();
-                if !sheet.errors.iter().any(|e| e.key == key) {
-                    sheet.errors.push(ValidationError {
-                        key,
-                        message: "Enter milliseconds (0 or higher)".into(),
-                    });
-                }
+                sheet
+                    .parse_errors
+                    .insert((key, slot), "Enter milliseconds (0 or higher)".into());
             }
         }
+        sheet.revalidate();
         cx.notify();
     }
 
@@ -643,6 +702,7 @@ impl Workspace {
         let Some(sheet) = self.convert_sheet_mut() else {
             return;
         };
+        let slot = u8::from(!is_width);
         let (mut width, mut height, lock_aspect) = match sheet.values.get(key) {
             Some(OptionValue::Dimensions {
                 width,
@@ -653,6 +713,7 @@ impl Workspace {
         };
         match text.trim().parse::<u32>() {
             Ok(v) => {
+                sheet.parse_errors.remove(&(key, slot));
                 if is_width {
                     width = v;
                 } else {
@@ -666,18 +727,14 @@ impl Workspace {
                         lock_aspect,
                     },
                 );
-                sheet.revalidate();
             }
             Err(_) => {
-                sheet.revalidate();
-                if !sheet.errors.iter().any(|e| e.key == key) {
-                    sheet.errors.push(ValidationError {
-                        key,
-                        message: "Enter pixel dimensions".into(),
-                    });
-                }
+                sheet
+                    .parse_errors
+                    .insert((key, slot), "Enter pixel dimensions".into());
             }
         }
+        sheet.revalidate();
         cx.notify();
     }
 
@@ -793,18 +850,24 @@ pub(crate) fn render_overlay_convert(
     let filtered = sheet.filtered_targets(cx);
     let selected = sheet.selected_option();
     let can_run = sheet.can_run();
-    let preview = sheet.preview_name();
+    let preview = sheet.preview_name().map(str::to_owned);
 
     let target_chips: Vec<_> = filtered
         .into_iter()
-        .map(|opt| {
+        .enumerate()
+        .map(|(chip_idx, opt)| {
             let target = opt.target;
             let is_selected = sheet.selected_target == Some(target);
             let available =
                 opt.is_available() && !matches!(opt.provider, RouteProvider::PlannedOnly);
+            let focus = sheet.target_focus.get(&target).cloned();
             div()
                 .id(("convert-target", target as usize))
                 .debug_selector(move || format!("convert-target-{}", target.extension()))
+                .when_some(focus, |el, handle| {
+                    el.track_focus(&handle.tab_stop(true).tab_index((10 + chip_idx) as isize))
+                        .focusable()
+                })
                 .px_2()
                 .py(px(3.))
                 .rounded(px(5.))
@@ -822,6 +885,12 @@ pub(crate) fn render_overlay_convert(
                     cx.theme().background
                 })
                 .when(!available, |el| el.text_color(muted))
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, w, cx| {
+                    if event.keystroke.key == "space" {
+                        this.convert_select_target(target, w, cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.convert_select_target(target, w, cx);
                 }))
@@ -859,7 +928,8 @@ pub(crate) fn render_overlay_convert(
 
     let form_rows: Vec<_> = visible_fields
         .into_iter()
-        .map(|field| render_option_field(field, sheet, cx))
+        .enumerate()
+        .map(|(row_idx, field)| render_option_field(field, (100 + row_idx * 2) as isize, sheet, cx))
         .collect();
 
     let fidelity_notes = selected.map(|opt| {
@@ -894,12 +964,16 @@ pub(crate) fn render_overlay_convert(
                     cx.stop_propagation();
                 }
                 "down" => {
-                    this.convert_step_target(1, w, cx);
-                    cx.stop_propagation();
+                    if this.convert_target_stepping_allowed(w, cx) {
+                        this.convert_step_target(1, w, cx);
+                        cx.stop_propagation();
+                    }
                 }
                 "up" => {
-                    this.convert_step_target(-1, w, cx);
-                    cx.stop_propagation();
+                    if this.convert_target_stepping_allowed(w, cx) {
+                        this.convert_step_target(-1, w, cx);
+                        cx.stop_propagation();
+                    }
                 }
                 _ => {}
             }
@@ -917,7 +991,7 @@ pub(crate) fn render_overlay_convert(
                 )))
                 .children(engine_badge),
         )
-        .child(Input::new(&sheet.filter))
+        .child(Input::new(&sheet.filter).tab_index(1))
         .child(div().flex().flex_wrap().gap_1().children(target_chips))
         .when_some(selected, |el, opt| {
             el.child(
@@ -975,6 +1049,7 @@ pub(crate) fn render_overlay_convert(
                 .child(
                     Button::new("convert-cancel")
                         .small()
+                        .tab_index(900)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.convert_sheet_cancel(w, cx);
@@ -984,6 +1059,7 @@ pub(crate) fn render_overlay_convert(
                     Button::new("convert-run")
                         .small()
                         .primary()
+                        .tab_index(901)
                         .disabled(!can_run)
                         .label(if sheet.operation == OperationKind::Optimize {
                             "Optimize"
@@ -1000,6 +1076,7 @@ pub(crate) fn render_overlay_convert(
 
 fn render_option_field(
     field: OptionField,
+    base_tab_index: isize,
     sheet: &ConvertSheet,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
@@ -1014,6 +1091,7 @@ fn render_option_field(
         OptionKind::Bool { default } => {
             let checked = value.and_then(OptionValue::as_bool).unwrap_or(default);
             Checkbox::new(gpui::SharedString::from(format!("convert-opt-{key}")))
+                .tab_index(base_tab_index)
                 .label(field.label)
                 .checked(checked)
                 .on_click(cx.listener(move |this, next: &bool, _, cx| {
@@ -1029,7 +1107,9 @@ fn render_option_field(
                 .map(|(idx, &(choice_id, label))| {
                     let selected = current == choice_id;
                     div()
-                        .id(("convert-choice", idx))
+                        .id(gpui::SharedString::from(format!(
+                            "convert-choice-{key}-{idx}"
+                        )))
                         .px_2()
                         .py(px(2.))
                         .rounded(px(4.))
@@ -1081,7 +1161,13 @@ fn render_option_field(
                         .items_center()
                         .gap_1()
                         .w(px(140.))
-                        .child(div().flex_1().child(Input::new(&inputs.primary).xsmall()))
+                        .child(
+                            div().flex_1().child(
+                                Input::new(&inputs.primary)
+                                    .tab_index(base_tab_index)
+                                    .xsmall(),
+                            ),
+                        )
                         .when(!unit.is_empty(), |el| {
                             el.child(div().text_size(px(11.)).text_color(muted).child(unit))
                         }),
@@ -1120,7 +1206,13 @@ fn render_option_field(
                                     .bg(color),
                             )
                         })
-                        .child(div().flex_1().child(Input::new(&inputs.primary).xsmall())),
+                        .child(
+                            div().flex_1().child(
+                                Input::new(&inputs.primary)
+                                    .tab_index(base_tab_index)
+                                    .xsmall(),
+                            ),
+                        ),
                 )
                 .into_any_element()
         }
@@ -1135,9 +1227,11 @@ fn render_option_field(
                 .gap_2()
                 .child(div().text_size(px(12.)).child(field.label))
                 .child(
-                    div()
-                        .w(px(200.))
-                        .child(Input::new(&inputs.primary).xsmall()),
+                    div().w(px(200.)).child(
+                        Input::new(&inputs.primary)
+                            .tab_index(base_tab_index)
+                            .xsmall(),
+                    ),
                 )
                 .into_any_element()
         }
@@ -1157,10 +1251,19 @@ fn render_option_field(
                         .items_center()
                         .gap_1()
                         .w(px(200.))
-                        .child(div().flex_1().child(Input::new(&inputs.primary).xsmall()))
+                        .child(
+                            div().flex_1().child(
+                                Input::new(&inputs.primary)
+                                    .tab_index(base_tab_index)
+                                    .xsmall(),
+                            ),
+                        )
                         .when_some(inputs.secondary.as_ref(), |el, sec| {
-                            el.child(div().text_color(muted).child("–"))
-                                .child(div().flex_1().child(Input::new(sec).xsmall()))
+                            el.child(div().text_color(muted).child("–")).child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(sec).tab_index(base_tab_index + 1).xsmall()),
+                            )
                         }),
                 )
                 .into_any_element()
