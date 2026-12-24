@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::commands::{Command, Run};
 use crate::tab_view::TabView;
-use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+use crate::viewer_commands::{EpubCommand, ImageViewCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type Window = gpui::WindowHandle<gpui_component::Root>;
@@ -252,4 +252,62 @@ fn pdf_rows_appear_once_the_document_loads_and_leave_the_inspector(cx: &mut Test
     assert!(inspector.contains(&"Edit Permissions…"), "{inspector:?}");
     assert!(inspector.contains(&"Review PDF OCR…"), "{inspector:?}");
     assert!(inspector.iter().all(|label| !label.starts_with("Export")));
+}
+
+fn choose_from_submenu(window: &Window, command: Command, cx: &mut TestAppContext) {
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(Run { command }), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, dir) = setup(cx);
+    let mut file = std::fs::File::create(dir.join("note.docx")).unwrap();
+    crate::docx_edit::simplified_copy(&mut file, "Hello Omni").unwrap();
+    drop(file);
+    std::fs::write(dir.join("note.rtf"), "{\\rtf1 Hello}").unwrap();
+    crate::epub_dispatch_test::write_epub(&dir.join("book.epub"));
+
+    open(&window, &workspace, dir.join("note.docx"), cx);
+    assert_eq!(
+        export_labels(&window, &workspace, cx),
+        [
+            "Extract Text from Word…",
+            "Save Simplified Copy of Word Document…",
+            "Export Word as Markdown…",
+            "Export Word as HTML…",
+            "Export Word Tables as CSV…",
+            "Export Word Media as ZIP…",
+        ]
+    );
+    open(&window, &workspace, dir.join("note.rtf"), cx);
+    assert!(export_labels(&window, &workspace, cx).is_empty());
+
+    open(&window, &workspace, dir.join("book.epub"), cx);
+    assert_eq!(
+        export_labels(&window, &workspace, cx),
+        [
+            "Export Book as PDF…",
+            "Export Book as Text…",
+            "Export Book as Markdown…",
+            "Export Chapter as Text…",
+            "Export Chapter as Markdown…",
+        ]
+    );
+    assert!(inspector_labels(&workspace, cx).is_empty());
+
+    let out = dir.join("book-out.pdf");
+    let chosen = out.clone();
+    choose_from_submenu(
+        &window,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf)),
+        cx,
+    );
+    cx.simulate_new_path_selection(move |_| Some(chosen));
+    wait_for(cx, "the book PDF", |_| out.exists());
 }

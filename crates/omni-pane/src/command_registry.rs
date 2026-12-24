@@ -1921,32 +1921,32 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         doc(DocCommand::Review(crate::docx::DocPanel::Compare)),
         CommandScope::DocxDocument,
     ),
-    spec(
+    export(
         "Extract Text from Word…",
         doc(DocCommand::Export(crate::docx::DocExport::Text)),
         CommandScope::DocxDocument,
     ),
-    spec(
+    export(
         "Save Simplified Copy of Word Document…",
         doc(DocCommand::Export(crate::docx::DocExport::Simplified)),
         CommandScope::DocxDocument,
     ),
-    spec(
+    export(
         "Export Word as Markdown…",
         doc(DocCommand::Export(crate::docx::DocExport::Markdown)),
         CommandScope::DocxDocument,
     ),
-    spec(
+    export(
         "Export Word as HTML…",
         doc(DocCommand::Export(crate::docx::DocExport::Html)),
         CommandScope::DocxDocument,
     ),
-    spec(
+    export(
         "Export Word Tables as CSV…",
         doc(DocCommand::Export(crate::docx::DocExport::Csv)),
         CommandScope::DocxDocument,
     ),
-    spec(
+    export(
         "Export Word Media as ZIP…",
         doc(DocCommand::Export(crate::docx::DocExport::Media)),
         CommandScope::DocxDocument,
@@ -2471,7 +2471,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         epub(EpubCommand::NextChapter),
         CommandScope::Viewer(ViewerKind::Epub),
     ),
-    spec(
+    export(
         "Export Book as PDF…",
         epub(EpubCommand::ExportPdf),
         CommandScope::Viewer(ViewerKind::Epub),
@@ -2491,22 +2491,22 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         epub(EpubCommand::ToggleFocusedReading),
         CommandScope::Viewer(ViewerKind::Epub),
     ),
-    spec(
+    export(
         "Export Book as Text…",
         epub(EpubCommand::ExportText(EpubExportScope::Book)),
         CommandScope::Viewer(ViewerKind::Epub),
     ),
-    spec(
+    export(
         "Export Book as Markdown…",
         epub(EpubCommand::ExportMarkdown(EpubExportScope::Book)),
         CommandScope::Viewer(ViewerKind::Epub),
     ),
-    spec(
+    export(
         "Export Chapter as Text…",
         epub(EpubCommand::ExportText(EpubExportScope::Chapter)),
         CommandScope::Viewer(ViewerKind::Epub),
     ),
-    spec(
+    export(
         "Export Chapter as Markdown…",
         epub(EpubCommand::ExportMarkdown(EpubExportScope::Chapter)),
         CommandScope::Viewer(ViewerKind::Epub),
