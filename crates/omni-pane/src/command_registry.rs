@@ -2063,6 +2063,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         audio(AudioCommand::ExportOpus),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
+    spec(
+        "Convert Audio…",
+        audio(AudioCommand::ConvertWithOptions),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
     export(
         "Extract AAC Stream",
         audio(AudioCommand::ExtractAac),

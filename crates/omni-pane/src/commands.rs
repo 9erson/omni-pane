@@ -2597,6 +2597,14 @@ impl Workspace {
                 ) {
                     return;
                 }
+                if viewer_command
+                    == crate::viewer_commands::ViewerCommand::Audio(
+                        crate::viewer_commands::AudioCommand::ConvertWithOptions,
+                    )
+                {
+                    self.open_convert_sheet(omni_core::convert::OperationKind::Convert, w, cx);
+                    return;
+                }
                 if let crate::viewer_commands::ViewerCommand::Video(verb) = viewer_command
                     && self.run_video_edit(verb, w, cx)
                 {

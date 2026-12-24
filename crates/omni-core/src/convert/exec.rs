@@ -4,9 +4,8 @@
 
 use super::FormatId;
 use super::schema::{OptionValue, OptionValues, parse_color_hex};
-use crate::audio_edit::convert::{
-    Conversion as AudioConversion, Stage as AudioStage, Target as AudioTarget,
-};
+use crate::audio_edit::convert::{Stage as AudioStage, Target as AudioTarget, export_with_options};
+use crate::audio_edit::options::AudioExportOptions;
 use crate::export::Export;
 use crate::icon_bundle::{ICNS_SIZES, ICO_SIZES, encode_icns, encode_ico};
 use crate::image_encode::{
@@ -376,30 +375,9 @@ pub fn execute_audio(
     values: &OptionValues,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(AudioStage, PathBuf), String> {
-    let target = match base_target {
-        AudioTarget::Wav(_) => {
-            let depth = opt_choice(values, "bit_depth", "16")
-                .parse::<u32>()
-                .unwrap_or(16);
-            AudioTarget::Wav(depth)
-        }
-        other => other,
-    };
-    let bitrate_kbps = values
-        .get("bitrate")
-        .and_then(OptionValue::as_choice)
-        .and_then(|s| s.parse::<u32>().ok());
-    let strip_metadata = opt_bool(values, "strip_metadata", true);
+    let options = AudioExportOptions::from_values(base_target, values)?;
     let stage = AudioStage::new(parent).map_err(|e| format!("{e:#}"))?;
-    let conversion = AudioConversion {
-        target,
-        stream: 0,
-        solo: None,
-        range_ms: None,
-        tags: None,
-    };
-    let staged = conversion
-        .execute_with_options(source, &stage, bitrate_kbps, strip_metadata, cancelled)
-        .map_err(|e| format!("{e:#}"))?;
+    let staged =
+        export_with_options(source, &stage, &options, cancelled).map_err(|e| format!("{e:#}"))?;
     Ok((stage, staged))
 }

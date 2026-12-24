@@ -321,7 +321,11 @@ pub fn validate_options_for(
     for field in schema.visible_fields(source, values) {
         validate_field(field, values.get(field.key), &mut errors);
     }
-    for error in crate::video_convert::bounds_errors(schema, source, values) {
+    let audio = crate::audio_edit::options::bounds_errors(schema, source, values);
+    for error in crate::video_convert::bounds_errors(schema, source, values)
+        .into_iter()
+        .chain(audio)
+    {
         if !errors.iter().any(|e| e.key == error.key) {
             errors.push(error);
         }

@@ -836,6 +836,13 @@ impl TabView {
 
     /// The video view, for the #408 host-policy sync: the workspace
     /// delivers tab-active/pane-visible inputs to every live video tab.
+    pub(super) fn as_audio(&self) -> Option<&Entity<AudioView>> {
+        match self {
+            Self::Audio(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub(super) fn as_video(&self) -> Option<&Entity<VideoView>> {
         match self {
             Self::Video(view) => Some(view),

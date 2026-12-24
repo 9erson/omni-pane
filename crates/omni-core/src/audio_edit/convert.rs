@@ -1,6 +1,7 @@
 //! Optional local FFmpeg adapter over the shared [`crate::tools`] discovery and
 //! runner. No input playlists or user-supplied filter expressions. Write into a private staging directory
 //! and publish by hard link so existing files can never be replaced.
+use super::options::AudioExportOptions;
 use crate::jobs::{Collision, JobStage, publish_no_clobber};
 use crate::tools::{self, ToolCommand, ToolError, ToolId, ToolLimits, ToolOutput};
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +26,11 @@ pub enum Target {
     Vorbis,
     Aiff,
     Caf,
+    Alac,
+    M4r,
+    Wma,
+    Ac3,
+    Amr,
     ExtractAac,
     RemuxM4a,
     Artwork,
@@ -42,6 +48,11 @@ impl Target {
             Self::Vorbis => "ogg",
             Self::Aiff => "aiff",
             Self::Caf => "caf",
+            Self::Alac => "m4a",
+            Self::M4r => "m4r",
+            Self::Wma => "wma",
+            Self::Ac3 => "ac3",
+            Self::Amr => "amr",
             Self::ExtractAac => "aac",
             Self::Artwork => "png",
             Self::Json => "json",
@@ -81,7 +92,7 @@ pub fn publish(staged: &Path, source: &Path, target: Target) -> Result<PathBuf> 
 }
 
 /// Demuxers audio jobs may open, which rules out playlists.
-const INPUT_FORMATS: &str = "wav,flac,mp3,ogg,mov,aac,aiff,caf";
+const INPUT_FORMATS: &str = "wav,flac,mp3,ogg,mov,aac,aiff,caf,asf,ac3,amr";
 
 pub fn available() -> bool {
     tool(ToolId::Ffmpeg).is_ok()
@@ -238,6 +249,53 @@ pub fn probe(source: &Path, cancelled: &dyn Fn() -> bool) -> Result<serde_json::
     Ok(serde_json::from_slice(&report.stdout)?)
 }
 
+/// Largest file an export may write.
+const MAX_EXPORT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Run one export with validated [`AudioExportOptions`] into `stage`.
+pub fn export_with_options(
+    source: &Path,
+    stage: &Stage,
+    options: &AudioExportOptions,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf> {
+    let ffmpeg = tool(ToolId::Ffmpeg)?;
+    // `loudnorm` upsamples, so an "Original" rate has to be read back.
+    let source_rate = if options.loudness_lufs.is_some() && options.sample_rate.is_none() {
+        probe(source, cancelled)?["streams"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+            .and_then(|s| s["sample_rate"].as_str()?.parse().ok())
+    } else {
+        None
+    };
+    let args = options
+        .ffmpeg_args(&probe_encoders(), source_rate)
+        .map_err(anyhow::Error::msg)?;
+    let output = stage
+        .0
+        .path()
+        .join(format!("audio.{}", options.target.extension()));
+    let command = ffmpeg
+        .args(["-format_whitelist", INPUT_FORMATS])
+        .args(["-n", "-xerror"])
+        .args(args.input)
+        .arg("-i")
+        .arg(source.canonicalize()?)
+        .args(["-map", "0:a:0"])
+        .args(args.output)
+        .args(["-bitexact", "-fs"])
+        .arg(MAX_EXPORT_BYTES.to_string())
+        .arg(&output)
+        .output(&output);
+    run(command, MAX_EXPORT_BYTES, cancelled)?;
+    ensure!(
+        (1..MAX_EXPORT_BYTES).contains(&fs::metadata(&output)?.len()),
+        "Empty or oversized audio result"
+    );
+    Ok(output)
+}
+
 /// Collects arguments across the branches below.
 #[derive(Default)]
 struct Args(Vec<OsString>);
@@ -269,17 +327,6 @@ impl Conversion {
         stage: &Stage,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<PathBuf> {
-        self.execute_with_options(source, stage, None, true, cancelled)
-    }
-
-    pub fn execute_with_options(
-        &self,
-        source: &Path,
-        stage: &Stage,
-        bitrate_kbps: Option<u32>,
-        strip_metadata: bool,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<PathBuf> {
         let ffmpeg = tool(ToolId::Ffmpeg)?;
         let mut cmd = Args::default();
         let output = stage
@@ -289,7 +336,7 @@ impl Conversion {
         let limit = if self.target == Target::EditWav {
             super::MAX_EDIT_BYTES
         } else {
-            512 * 1024 * 1024
+            MAX_EXPORT_BYTES
         };
         cmd.args(["-format_whitelist", INPUT_FORMATS])
             .args(["-n", "-xerror", "-i"])
@@ -323,14 +370,6 @@ impl Conversion {
                 _ => bail!("Unsupported audio conversion"),
             };
             cmd.args(["-c:a", encoder]);
-            if let Some(kbps) = bitrate_kbps
-                && matches!(
-                    self.target,
-                    Target::Mp3 | Target::Aac | Target::Opus | Target::Vorbis
-                )
-            {
-                cmd.args(["-b:a"]).arg(format!("{kbps}k"));
-            }
             if self.target == Target::RemuxM4a {
                 cmd.args(["-bsf:a", "aac_adtstoasc"]);
             }
@@ -341,9 +380,7 @@ impl Conversion {
                 cmd.arg("-metadata").arg(format!("{key}={value}"));
             }
         }
-        if strip_metadata {
-            cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
-        }
+        cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
         cmd.args(["-bitexact", "-fs"])
             .arg(limit.to_string())
             .arg(&output);

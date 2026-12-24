@@ -896,6 +896,8 @@ pub(crate) enum AudioCommand {
     EditTags,
     ExportTaggedFlac,
     ExportArtwork,
+    /// `ConvertSheet` with every encoding option, trimmed to the selection.
+    ConvertWithOptions,
     CopyDetails,
     NextTrack,
     NextChannel,

@@ -191,6 +191,7 @@ fn every_audio_command_is_registered_in_palette_and_menu_order() {
         AudioCommand::EditTags,
         AudioCommand::ExportTaggedFlac,
         AudioCommand::ExportArtwork,
+        AudioCommand::ConvertWithOptions,
         AudioCommand::CopyDetails,
         AudioCommand::NextTrack,
         AudioCommand::NextChannel,
@@ -575,4 +576,53 @@ async fn switching_channel_mid_save_still_completes_the_save(cx: &mut TestAppCon
     run_audio_cmd(fade, &workspace, &window, cx);
     let save = cx.update(|cx| audio.update(cx, |audio, cx| audio.save_edits(cx)));
     assert_eq!(save.await, Ok(()), "the next save sees no false conflict");
+}
+
+/// #631: `Convert Audio…` opens the options sheet with the trim range taken
+/// from the active selection, and with the whole file without one.
+#[gpui::test]
+fn convert_audio_prefills_the_trim_range_from_the_selection(cx: &mut TestAppContext) {
+    use omni_core::convert::OptionValue;
+    let (window, _path, workspace) = wav_workspace(cx, "convert-options");
+    let trim = |cx: &mut TestAppContext| {
+        let value = workspace.read_with(cx, |ws, _| match &ws.overlay {
+            Some(crate::commands::Overlay::Convert(sheet)) => sheet.values.get("trim").cloned(),
+            _ => panic!("Convert sheet is not open"),
+        });
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |ws, cx| ws.convert_sheet_cancel(window, cx))
+            })
+            .unwrap();
+        value
+    };
+
+    run_audio_cmd(
+        audio_cmd(AudioCommand::ConvertWithOptions),
+        &workspace,
+        &window,
+        cx,
+    );
+    assert_eq!(
+        trim(cx),
+        Some(OptionValue::TimeRange {
+            start_ms: 0,
+            end_ms: 0
+        })
+    );
+
+    run_audio_cmd(audio_cmd(AudioCommand::SelectAll), &workspace, &window, cx);
+    run_audio_cmd(
+        audio_cmd(AudioCommand::ConvertWithOptions),
+        &workspace,
+        &window,
+        cx,
+    );
+    assert_eq!(
+        trim(cx),
+        Some(OptionValue::TimeRange {
+            start_ms: 0,
+            end_ms: 500
+        })
+    );
 }

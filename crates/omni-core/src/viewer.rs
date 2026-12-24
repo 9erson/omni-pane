@@ -1359,6 +1359,14 @@ pub fn audio_format_from_extension(path: &Path) -> Option<&'static str> {
         Some("M4A")
     } else if ext.eq_ignore_ascii_case("aac") {
         Some("AAC")
+    } else if ext.eq_ignore_ascii_case("m4r") {
+        Some("M4R")
+    } else if ext.eq_ignore_ascii_case("wma") {
+        Some("WMA")
+    } else if ext.eq_ignore_ascii_case("ac3") {
+        Some("AC3")
+    } else if ext.eq_ignore_ascii_case("amr") {
+        Some("AMR")
     } else {
         None
     }

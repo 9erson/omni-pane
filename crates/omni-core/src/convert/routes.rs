@@ -6,6 +6,7 @@
 use super::schema::{OptionField, OptionKind, OptionSchema, VisibilityCondition};
 use super::{ConversionRoute, EngineTier, FormatId, OperationKind, RouteProvider};
 use crate::audio_edit::convert::Target as AudioTarget;
+use crate::audio_edit::options::{GAIN_RANGE, LOUDNESS_RANGE};
 use crate::export::Export;
 use crate::raster_optimize::DEFAULT_PNG_LEVEL;
 use crate::tools::ToolId;
@@ -28,6 +29,10 @@ const AUDIO_SOURCES: &[FormatId] = &[
     FormatId::Ogg,
     FormatId::Aiff,
     FormatId::Caf,
+    FormatId::M4r,
+    FormatId::Wma,
+    FormatId::Ac3,
+    FormatId::Amr,
 ];
 const TEXT_MARKDOWN_SOURCES: &[FormatId] = &[FormatId::Markdown];
 const TEXT_HTML_SOURCES: &[FormatId] = &[FormatId::Html];
@@ -78,13 +83,29 @@ const TEXT_ENCODINGS: &[(&str, &str)] = &[("utf8", "UTF-8"), ("utf16le", "UTF-16
 const WAV_DEPTHS: &[(&str, &str)] = &[
     ("16", "16-bit PCM"),
     ("24", "24-bit PCM"),
-    ("32", "32-bit PCM"),
+    ("32f", "32-bit float"),
 ];
 const AUDIO_BITRATES: &[(&str, &str)] = &[
+    ("64", "64 kbps"),
+    ("96", "96 kbps"),
     ("128", "128 kbps"),
     ("192", "192 kbps"),
     ("256", "256 kbps"),
     ("320", "320 kbps"),
+];
+const RATE_MODES: &[(&str, &str)] = &[("cbr", "Constant bitrate"), ("vbr", "Variable (VBR)")];
+const VBR_QUALITIES: &[(&str, &str)] = &[("high", "High"), ("medium", "Medium"), ("low", "Low")];
+const CHANNEL_LAYOUTS: &[(&str, &str)] = &[
+    ("original", "Original"),
+    ("mono", "Mono"),
+    ("stereo", "Stereo"),
+];
+const ALL_RATES: &[(&str, &str)] = &[
+    ("original", "Original"),
+    ("22050", "22.05 kHz"),
+    ("44100", "44.1 kHz"),
+    ("48000", "48 kHz"),
+    ("96000", "96 kHz"),
 ];
 
 const FIT_MODES: &[(&str, &str)] = &[
@@ -451,44 +472,164 @@ fn text_export_schema(allow_encoding: bool) -> OptionSchema {
 }
 
 fn audio_schema(target: FormatId) -> OptionSchema {
+    let choice = |key, label, description, choices, default| OptionField {
+        key,
+        label,
+        description,
+        kind: OptionKind::EnumChoice { choices, default },
+        visible_when: VisibilityCondition::Always,
+        required: true,
+    };
+    let toggle = |key, label, description, default| OptionField {
+        key,
+        label,
+        description,
+        kind: OptionKind::Bool { default },
+        visible_when: VisibilityCondition::Always,
+        required: false,
+    };
+    let number = |key, label, description, (min, max), unit, default| OptionField {
+        key,
+        label,
+        description,
+        kind: OptionKind::FloatRange {
+            min,
+            max,
+            step: 1.0,
+            unit,
+            default,
+        },
+        visible_when: VisibilityCondition::Always,
+        required: true,
+    };
     let mut fields = Vec::new();
-    match target {
-        FormatId::Wav => {
-            fields.push(OptionField {
-                key: "bit_depth",
-                label: "Bit Depth",
-                description: "Linear PCM sample depth for WAV output.",
-                kind: OptionKind::EnumChoice {
-                    choices: WAV_DEPTHS,
-                    default: "16",
-                },
-                visible_when: VisibilityCondition::Always,
-                required: true,
-            });
-        }
-        FormatId::Mp3 | FormatId::M4a | FormatId::Opus | FormatId::Ogg => {
-            fields.push(OptionField {
-                key: "bitrate",
-                label: "Bitrate",
-                description: "Target lossy audio bitrate.",
-                kind: OptionKind::EnumChoice {
-                    choices: AUDIO_BITRATES,
-                    default: "192",
-                },
-                visible_when: VisibilityCondition::Always,
-                required: true,
-            });
-        }
-        _ => {}
+    let quality = matches!(
+        target,
+        FormatId::Mp3 | FormatId::M4a | FormatId::M4r | FormatId::Ogg
+    );
+    if quality {
+        fields.push(choice(
+            "rate_mode",
+            "Bitrate Mode",
+            "Constant bitrate, or variable at a chosen quality.",
+            RATE_MODES,
+            "cbr",
+        ));
+        let mut vbr = choice(
+            "vbr_quality",
+            "VBR Quality",
+            "Encoder quality level.",
+            VBR_QUALITIES,
+            "high",
+        );
+        vbr.visible_when = VisibilityCondition::Equals {
+            key: "rate_mode",
+            value: "vbr",
+        };
+        fields.push(vbr);
     }
+    if quality || matches!(target, FormatId::Opus | FormatId::Wma | FormatId::Ac3) {
+        let mut bitrate = choice(
+            "bitrate",
+            "Bitrate",
+            "Target lossy audio bitrate.",
+            AUDIO_BITRATES,
+            "192",
+        );
+        if quality {
+            bitrate.visible_when = VisibilityCondition::Equals {
+                key: "rate_mode",
+                value: "cbr",
+            };
+        }
+        fields.push(bitrate);
+    }
+    if target == FormatId::Wav {
+        fields.push(choice(
+            "bit_depth",
+            "Bit Depth",
+            "Linear PCM sample depth for WAV output.",
+            WAV_DEPTHS,
+            "16",
+        ));
+    }
+    // Only the rates each codec can write; AMR is fixed at 8 kHz mono.
+    let rates: Option<&'static [(&str, &str)]> = match target {
+        FormatId::Amr => None,
+        FormatId::Opus => Some(&[("original", "Original"), ("48000", "48 kHz")]),
+        FormatId::Mp3 | FormatId::Wma => Some(&[
+            ("original", "Original"),
+            ("22050", "22.05 kHz"),
+            ("44100", "44.1 kHz"),
+            ("48000", "48 kHz"),
+        ]),
+        FormatId::Ac3 => Some(&[
+            ("original", "Original"),
+            ("44100", "44.1 kHz"),
+            ("48000", "48 kHz"),
+        ]),
+        _ => Some(ALL_RATES),
+    };
+    if let Some(rates) = rates {
+        fields.push(choice(
+            "sample_rate",
+            "Sample Rate",
+            "Output sample rate.",
+            rates,
+            "original",
+        ));
+        fields.push(choice(
+            "channels",
+            "Channels",
+            "Keep the layout or mix to mono or stereo.",
+            CHANNEL_LAYOUTS,
+            "original",
+        ));
+    }
+    fields.push(toggle(
+        "loudness",
+        "Normalize Loudness",
+        "EBU R128 loudness normalization.",
+        false,
+    ));
+    let mut lufs = number(
+        "lufs",
+        "Target Loudness",
+        "Integrated loudness; -16 suits stereo podcasts, -19 mono.",
+        LOUDNESS_RANGE,
+        " LUFS",
+        -16.0,
+    );
+    lufs.visible_when = VisibilityCondition::Equals {
+        key: "loudness",
+        value: "true",
+    };
+    fields.push(lufs);
+    fields.push(number(
+        "gain_db",
+        "Gain",
+        "Volume change applied after normalization.",
+        GAIN_RANGE,
+        " dB",
+        0.0,
+    ));
     fields.push(OptionField {
-        key: "strip_metadata",
-        label: "Strip Metadata",
-        description: "Remove embedded tags and chapters in the output copy.",
-        kind: OptionKind::Bool { default: true },
+        key: "trim",
+        label: "Trim Range",
+        description: "Start and end in milliseconds.",
+        kind: OptionKind::TimeRange {
+            default_start_ms: 0,
+            default_end_ms: 0,
+        },
         visible_when: VisibilityCondition::Always,
         required: false,
     });
+    fields.push(toggle(
+        "strip_metadata",
+        "Strip Metadata",
+        "Remove embedded tags and chapters in the output copy.",
+        true,
+    ));
     OptionSchema::new(fields)
 }
 
@@ -1092,6 +1233,41 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             AudioTarget::Caf,
             &["pcm_s16le"],
             "Encode Apple Core Audio Format via FFmpeg",
+        ),
+        (
+            "audio.ffmpeg.alac",
+            FormatId::Alac,
+            AudioTarget::Alac,
+            &["alac"],
+            "Encode Apple Lossless in M4A via FFmpeg",
+        ),
+        (
+            "audio.ffmpeg.m4r",
+            FormatId::M4r,
+            AudioTarget::M4r,
+            &["aac"],
+            "Encode an iOS ringtone (AAC) via FFmpeg",
+        ),
+        (
+            "audio.ffmpeg.wma",
+            FormatId::Wma,
+            AudioTarget::Wma,
+            &["wmav2"],
+            "Encode Windows Media Audio via FFmpeg",
+        ),
+        (
+            "audio.ffmpeg.ac3",
+            FormatId::Ac3,
+            AudioTarget::Ac3,
+            &["ac3"],
+            "Encode Dolby Digital (AC-3) via FFmpeg",
+        ),
+        (
+            "audio.ffmpeg.amr",
+            FormatId::Amr,
+            AudioTarget::Amr,
+            &["libopencore_amrnb"],
+            "Encode AMR speech audio via FFmpeg (libopencore_amrnb)",
         ),
     ];
     for &(id, target, audio_target, encoders, summary) in audio_targets {

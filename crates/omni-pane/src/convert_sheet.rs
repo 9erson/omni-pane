@@ -529,10 +529,20 @@ impl Workspace {
                 })
             }
             omni_core::Resource::Media { path, .. } => {
-                let info = SourceInfo::from_path(path)?;
+                let mut info = SourceInfo::from_path(path)?;
                 let display_name = crate::name(path);
+                let mut prefill = self.video_prefill(info.duration_ms, _cx);
+                if let Some((start_ms, end_ms, duration)) = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_audio())
+                    .and_then(|v| v.read(_cx).convert_prefill())
+                {
+                    info.duration_ms = Some(duration);
+                    prefill.insert("trim".into(), OptionValue::TimeRange { start_ms, end_ms });
+                }
                 Some(ConvertSource {
-                    prefill: self.video_prefill(info.duration_ms, _cx),
+                    prefill,
                     info,
                     display_name,
                     base_path: path.clone(),
@@ -554,6 +564,14 @@ impl Workspace {
             self.report_toast("No convertible file in the active tab", cx);
             return;
         };
+        if self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_audio())
+            .is_some_and(|v| v.read(cx).is_dirty())
+        {
+            self.report_toast("Unsaved audio edits are not included; save them first", cx);
+        }
         let caps = crate::engines::capabilities(cx);
         let targets = convert::available_targets_for_source(&source.info, operation, &caps);
         self.rescan_engines_for_sheet(window, cx);

@@ -1634,6 +1634,14 @@ impl AudioView {
         .detach();
     }
 
+    /// The active selection as `ConvertSheet` trim values, with the timeline
+    /// it was made on. Unsaved edits are not in the file being converted, so
+    /// their timeline is never applied to it.
+    pub(crate) fn convert_prefill(&self) -> Option<(u64, u64, u64)> {
+        let (start, end) = self.selection.range_ms().filter(|(a, b)| b > a)?;
+        (!self.is_dirty()).then(|| (start, end, self.timeline_ms().max(end)))
+    }
+
     /// The audio player's own command surface, matched exhaustively over
     /// its sub-enum — no wildcard fallthrough over foreign viewer verbs.
     /// Whether the probed source can serve `command`: stream copies need AAC
@@ -1666,6 +1674,8 @@ impl AudioView {
             ExportMp3 => self.export(Target::Mp3, window, cx),
             ExportOpus => self.export(Target::Opus, window, cx),
             ExportArtwork => self.export(Target::Artwork, window, cx),
+            // Opens a workspace sheet, so `Workspace::run` handles it.
+            ConvertWithOptions => {}
             ExportTags => self.export(Target::Json, window, cx),
             EditTags | ExportTaggedFlac => {
                 if self.tag_fields.is_none() {

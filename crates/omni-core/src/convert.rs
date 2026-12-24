@@ -90,6 +90,11 @@ pub enum FormatId {
     Ogg,
     Aiff,
     Caf,
+    Alac,
+    M4r,
+    Wma,
+    Ac3,
+    Amr,
     // Text / Config / Markup / Web
     Markdown,
     Html,
@@ -149,6 +154,11 @@ impl FormatId {
         Self::Ogg,
         Self::Aiff,
         Self::Caf,
+        Self::Alac,
+        Self::M4r,
+        Self::Wma,
+        Self::Ac3,
+        Self::Amr,
         Self::Markdown,
         Self::Html,
         Self::PlainText,
@@ -204,7 +214,12 @@ impl FormatId {
             | Self::Opus
             | Self::Ogg
             | Self::Aiff
-            | Self::Caf => FormatCategory::Audio,
+            | Self::Caf
+            | Self::Alac
+            | Self::M4r
+            | Self::Wma
+            | Self::Ac3
+            | Self::Amr => FormatCategory::Audio,
             Self::Html => FormatCategory::Web,
             Self::Markdown
             | Self::PlainText
@@ -259,6 +274,11 @@ impl FormatId {
             Self::Ogg => "OGG",
             Self::Aiff => "AIFF",
             Self::Caf => "CAF",
+            Self::Alac => "ALAC",
+            Self::M4r => "M4R Ringtone",
+            Self::Wma => "WMA",
+            Self::Ac3 => "AC3",
+            Self::Amr => "AMR",
             Self::Markdown => "Markdown",
             Self::Html => "HTML",
             Self::PlainText => "Plain Text",
@@ -320,6 +340,12 @@ impl FormatId {
             Self::Ogg => &["ogg"],
             Self::Aiff => &["aiff", "aif"],
             Self::Caf => &["caf"],
+            // Listed after M4A in `ALL`, so `.m4a` keeps resolving to M4A.
+            Self::Alac => &["m4a"],
+            Self::M4r => &["m4r"],
+            Self::Wma => &["wma"],
+            Self::Ac3 => &["ac3"],
+            Self::Amr => &["amr"],
             Self::Markdown => &["md", "markdown"],
             Self::Html => &["html", "htm", "xhtml"],
             Self::PlainText => &["txt"],
@@ -422,11 +448,18 @@ impl FormatId {
                 | Self::Aac
                 | Self::Opus
                 | Self::Ogg
+                | Self::M4r
+                | Self::Wma
+                | Self::Ac3
+                | Self::Amr
         )
     }
 
     pub fn is_lossless_audio(self) -> bool {
-        matches!(self, Self::Wav | Self::Flac | Self::Aiff | Self::Caf)
+        matches!(
+            self,
+            Self::Wav | Self::Flac | Self::Aiff | Self::Caf | Self::Alac
+        )
     }
 }
 
@@ -1123,18 +1156,47 @@ pub fn fidelity_notes(
                 ),
             });
         } else if target.is_lossy() {
-            let bitrate = values
-                .get("bitrate")
-                .and_then(OptionValue::as_choice)
-                .unwrap_or("192");
+            let rate = match values.get("rate_mode").and_then(OptionValue::as_choice) {
+                Some("vbr") => "variable bitrate".to_owned(),
+                _ if target == FormatId::Amr => "target 12.2 kbps".to_owned(),
+                _ => format!(
+                    "target {} kbps",
+                    values
+                        .get("bitrate")
+                        .and_then(OptionValue::as_choice)
+                        .unwrap_or("192")
+                ),
+            };
             notes.push(FidelityNote {
                 severity: FidelitySeverity::Warning,
                 title: "Lossy audio encoding".into(),
-                detail: format!(
-                    "{} output uses lossy compression (target {bitrate} kbps).",
-                    target.label()
-                ),
+                detail: format!("{} output uses lossy compression ({rate}).", target.label()),
             });
+        }
+        let mut info = |title: &str, detail: &str| {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Info,
+                title: title.into(),
+                detail: detail.into(),
+            });
+        };
+        if target == FormatId::Amr {
+            info(
+                "Voice quality",
+                "AMR is written as 8 kHz mono speech audio.",
+            );
+        }
+        if target == FormatId::M4r {
+            info(
+                "Ringtone length",
+                "iOS ignores ringtones longer than 40 seconds; set a trim range.",
+            );
+        }
+        if values.get("loudness").and_then(OptionValue::as_bool) == Some(true) {
+            info(
+                "Loudness normalization",
+                "One-pass EBU R128; the result can differ slightly from the target.",
+            );
         }
     }
 
