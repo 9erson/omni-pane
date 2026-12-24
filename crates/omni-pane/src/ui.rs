@@ -453,6 +453,14 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .key_context(crate::command_registry::KEY_CTX_EDITOR)
+                        .capture_key_down({
+                            let tab = pane.active;
+                            cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+                                if this.auto_pair(tab, &event.keystroke, w, cx) {
+                                    cx.stop_propagation();
+                                }
+                            })
+                        })
                         .children(self.find_bar(pane.active, cx))
                         .child(
                             div().flex_1().min_h_0().child(

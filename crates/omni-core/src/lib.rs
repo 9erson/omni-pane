@@ -3,6 +3,7 @@ pub mod add_folder;
 pub mod address_bar;
 pub mod archive_extract;
 pub mod audio_edit;
+pub mod auto_pair;
 pub mod browser_visibility;
 pub mod buffers;
 pub mod bundles;

@@ -236,6 +236,8 @@ struct Workspace {
     previews: HashMap<Id, live_preview::Preview>,
     /// Open editor find bars by tab. Runtime-only.
     find_bars: HashMap<Id, editor_find::FindBar>,
+    /// Skippable auto-inserted closers by editor tab (#507).
+    auto_pairs: HashMap<Id, omni_core::auto_pair::AutoPairs>,
     visible: Vec<Id>,
     drag_target: Option<(Id, Option<(bool, bool)>)>,
     drag_ui: std::cell::RefCell<drag::DragUiState>,

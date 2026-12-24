@@ -132,6 +132,7 @@ impl Workspace {
             pending: None,
             previews: HashMap::new(),
             find_bars: HashMap::new(),
+            auto_pairs: HashMap::new(),
             visible: vec![],
             drag_target: None,
             drag_ui: Default::default(),
@@ -706,6 +707,7 @@ impl Workspace {
             self.readings.remove(&tab);
             self.views.remove(&tab);
             self.previews.remove(&tab);
+            self.auto_pairs.remove(&tab);
         }
         for doc in verdict.orphaned_docs {
             self.buffers.remove(doc);

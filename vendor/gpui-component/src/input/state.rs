@@ -841,8 +841,14 @@ impl InputState {
     /// Omni patch: place the caret at a saved byte offset without taking
     /// focus or scrolling.
     pub fn restore_cursor(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let offset = offset.min(self.text.len());
-        self.selected_range = (offset..offset).into();
+        self.restore_selection(offset..offset, cx);
+    }
+
+    /// Omni patch: select a byte range without taking focus or scrolling.
+    pub fn restore_selection(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let len = self.text.len();
+        self.selected_range = (range.start.min(len)..range.end.min(len)).into();
+        self.selection_reversed = false;
         cx.notify();
     }
 

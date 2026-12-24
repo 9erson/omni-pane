@@ -377,6 +377,65 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// #507: give a typed bracket or quote its pair before the input sees
+    /// the key. The pair is one replacement, so one change and one undo
+    /// entry. Returns true when the keystroke was consumed.
+    pub(super) fn auto_pair(
+        &mut self,
+        tab: Id,
+        key: &gpui::Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key.modifiers.platform || key.modifiers.control || self.has_overlay() {
+            return false;
+        }
+        let Some(typed) = key.key_char.as_deref().and_then(|s| {
+            let mut chars = s.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        }) else {
+            return false;
+        };
+        let Some((input, _)) = self.editor_tab(tab) else {
+            return false;
+        };
+        // The find fields share the editor wrapper; only the text pairs.
+        if !gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(w) {
+            return false;
+        }
+        let pairs = self.auto_pairs.entry(tab).or_default();
+        input.update(cx, |input, cx| {
+            if input.marked_text_range(w, cx).is_some() {
+                return false;
+            }
+            let Some(selected) = input.selected_text_range(true, w, cx) else {
+                return false;
+            };
+            let text = input.value();
+            let byte = |utf16: usize| {
+                let mut units = 0;
+                text.char_indices()
+                    .find(|(_, c)| {
+                        let found = units >= utf16;
+                        units += c.len_utf16();
+                        found
+                    })
+                    .map_or(text.len(), |(at, _)| at)
+            };
+            let selection = byte(selected.range.start)..byte(selected.range.end);
+            let Some(edit) = pairs.type_char(&text, selection, typed) else {
+                return false;
+            };
+            if !edit.insert.is_empty() {
+                input.replace_text_in_range(Some(selected.range), &edit.insert, w, cx);
+            }
+            input.restore_selection(edit.select, cx);
+            true
+        })
+    }
+}
+
 /// The position an editor view would be restored to.
 pub(super) fn view_of(input: &InputState) -> EditorView {
     let scroll = input.scroll_offset();

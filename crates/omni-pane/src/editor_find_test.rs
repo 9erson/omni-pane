@@ -238,3 +238,35 @@ fn zoom_rows_are_editor_scoped_and_on_the_cheatsheet() {
         );
     }
 }
+
+#[gpui::test]
+fn typed_pairs_are_one_undo_step_wrap_and_skip(cx: &mut TestAppContext) {
+    let (window, workspace, tab, _) = setup("abc", cx);
+    let text = |cx: &mut TestAppContext| {
+        workspace.read_with(cx, |ws, _| {
+            let (_, doc) = ws.editor_tab(tab).unwrap();
+            ws.buffers.text(doc).unwrap().to_owned()
+        })
+    };
+    keys(&window, "(", cx);
+    assert_eq!(text(cx), "()abc");
+    keys(&window, "x )", cx);
+    assert_eq!(text(cx), "(x)abc", "the closer is skipped, not doubled");
+    keys(&window, "[", cx);
+    assert_eq!(text(cx), "(x)[]abc");
+    keys(&window, "cmd-z", cx);
+    assert_eq!(text(cx), "(x)abc", "opener and closer undo together");
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let (input, _) = ws.editor_tab(tab).unwrap();
+                input.update(cx, |input, cx| {
+                    input.focus(w, cx);
+                    input.restore_selection(3..6, cx);
+                });
+            })
+        })
+        .unwrap();
+    keys(&window, "\"", cx);
+    assert_eq!(text(cx), "(x)\"abc\"");
+}
