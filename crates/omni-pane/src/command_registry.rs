@@ -1337,6 +1337,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec("Format HTML", Command::FormatHtml, CommandScope::HtmlEditor),
     spec(
+        "Encode HTML Entities",
+        Command::HtmlEntityEncode,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
+        "Decode HTML Entities",
+        Command::HtmlEntityDecode,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
+        "Toggle HTML Outline",
+        Command::ToggleHtmlOutline,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
         "Preview HTML",
         Command::PreviewHtml,
         CommandScope::HtmlEditor,

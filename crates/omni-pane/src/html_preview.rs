@@ -151,6 +151,12 @@ impl HtmlSurface {
         }
     }
 
+    pub(crate) fn scroll_to_heading(&self, row: usize, cx: &mut Context<Workspace>) {
+        let _ = self.web.read(cx).raw().evaluate_script(&format!(
+            "document.querySelectorAll('h1,h2,h3,h4,h5,h6')[{row}]?.scrollIntoView()"
+        ));
+    }
+
     fn load_url(&self, url: &str, cx: &mut Context<Workspace>) {
         let _ = self.web.read(cx).raw().load_url(url);
     }

@@ -759,6 +759,7 @@ impl TabView {
             ToolbarAction::HtmlPreview => Command::PreviewHtml,
             ToolbarAction::HtmlEdit => Command::EditHtmlSource,
             ToolbarAction::HtmlSplit => Command::SplitHtml,
+            ToolbarAction::HtmlToggleOutline => Command::ToggleHtmlOutline,
             ToolbarAction::WordToggleEdit => {
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))
             }

@@ -685,6 +685,72 @@ fn convert(text: &str, markdown: bool) -> String {
     out
 }
 
+/// The outline's row budget, matching the editor outline.
+pub const HEADING_BUDGET: usize = 40;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Heading {
+    /// Byte offset of the heading's `<`.
+    pub byte: usize,
+    pub level: u8,
+    pub title: String,
+}
+
+#[derive(Debug, Default)]
+pub struct HeadingIndex {
+    pub headings: Vec<Heading>,
+    pub truncated: bool,
+}
+
+impl HeadingIndex {
+    /// The first [`HEADING_BUDGET`] `h1`–`h6` elements in source order.
+    pub fn new(text: &str) -> Self {
+        let tokens = tokenize(text);
+        let mut index = Self::default();
+        let mut i = 0;
+        while i < tokens.len() {
+            let token = &tokens[i];
+            i += 1;
+            let Kind::Open { name, .. } = &token.kind else {
+                continue;
+            };
+            let Some(level) = heading_level(name) else {
+                continue;
+            };
+            if index.headings.len() == HEADING_BUDGET {
+                index.truncated = true;
+                break;
+            }
+            // The title ends at any heading tag, so an unclosed one cannot
+            // swallow the page.
+            let mut title = Writer::default();
+            while let Some(next) = tokens.get(i) {
+                match &next.kind {
+                    Kind::Open { name, .. } | Kind::Close { name }
+                        if heading_level(name).is_some() =>
+                    {
+                        break;
+                    }
+                    Kind::Text if title.out.len() < 120 => title.text(&decode_lossy(next.raw)),
+                    _ => {}
+                }
+                i += 1;
+            }
+            let mut title = title.out;
+            if let Some((end, _)) = title.char_indices().nth(120) {
+                title.truncate(end);
+                title.push('…');
+            }
+            index.headings.push(Heading {
+                byte: token.start,
+                level: level as u8,
+                title,
+            });
+        }
+        index
+    }
+}
+
 /// The readable text of a page. Lossy by design.
 pub fn to_plain_text(text: &str) -> String {
     convert(text, false)
@@ -780,6 +846,29 @@ mod tests {
         );
         assert_eq!(to_markdown("<blockquote><p>q</p></blockquote>"), "> q\n");
         assert_eq!(to_markdown("<b></b><h2></h2>ok"), "ok\n");
+    }
+
+    #[test]
+    fn heading_index_has_levels_offsets_and_titles() {
+        let src = "<h1>One &amp; <em>two</em></h1>\n<!-- <h2>no</h2> --><script>'<h3>'</script><H6 id=x>\n Six\n</H6><h2>open<h3>next</h3><hr>";
+        let index = HeadingIndex::new(src);
+        let rows: Vec<_> = index
+            .headings
+            .iter()
+            .map(|h| (h.level, h.title.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [(1, "One & two"), (6, "Six"), (2, "open"), (3, "next")]
+        );
+        for heading in &index.headings {
+            assert!(src[heading.byte..].to_ascii_lowercase().starts_with("<h"));
+        }
+        assert!(!index.truncated);
+
+        let many = HeadingIndex::new(&"<h2>x</h2>".repeat(HEADING_BUDGET + 1));
+        assert_eq!(many.headings.len(), HEADING_BUDGET);
+        assert!(many.truncated);
     }
 
     #[test]

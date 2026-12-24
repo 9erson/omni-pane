@@ -200,6 +200,9 @@ pub(super) enum Command {
     SplitMarkdown,
     PreviewHtml,
     FormatHtml,
+    ToggleHtmlOutline,
+    HtmlEntityEncode,
+    HtmlEntityDecode,
     EditHtmlSource,
     SplitHtml,
     ToggleMarkdownOutline,
@@ -1880,6 +1883,30 @@ impl Workspace {
                     });
                 })
                 .detach();
+            }
+            Command::ToggleHtmlOutline => self.toggle_html_outline(cx),
+            Command::HtmlEntityEncode | Command::HtmlEntityDecode => {
+                if !self
+                    .path(self.state.current())
+                    .is_some_and(|p| omni_core::viewer::is_html_path(p))
+                {
+                    return;
+                }
+                if cmd == Command::HtmlEntityEncode {
+                    self.apply_transform(
+                        "HTML entities encoded",
+                        |text, range| Ok(omni_core::transforms::html_entity_encode(text, range)),
+                        w,
+                        cx,
+                    );
+                } else {
+                    self.apply_transform(
+                        "HTML entities decoded",
+                        omni_core::transforms::html_entity_decode,
+                        w,
+                        cx,
+                    );
+                }
             }
             // Best effort by contract: it never fails and reports nothing.
             Command::FormatHtml => {

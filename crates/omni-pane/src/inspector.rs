@@ -628,6 +628,8 @@ pub(crate) fn inspector_transforms(
                     | Command::UrlDecode
                     | Command::ConvertTimestamp
                     | Command::FormatHtml
+                    | Command::HtmlEntityEncode
+                    | Command::HtmlEntityDecode
                     | Command::FormatJson
                     | Command::MinifyJson
                     | Command::CheckSchema
@@ -737,7 +739,11 @@ mod tests {
                 &TEXT_TRANSFORMS[..8],
                 &["Export HTML as Plain Text…", "Export HTML as Markdown…"],
                 &TEXT_TRANSFORMS[8..],
-                &["Format HTML"],
+                &[
+                    "Format HTML",
+                    "Encode HTML Entities",
+                    "Decode HTML Entities"
+                ],
             ]
             .concat()
         );

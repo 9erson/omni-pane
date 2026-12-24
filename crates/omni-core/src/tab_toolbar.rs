@@ -37,6 +37,8 @@ pub enum ToolbarAction {
     /// Edit HTML source in place (same tab/buffer identity).
     HtmlEdit,
     HtmlSplit,
+    /// Toggle the HTML heading outline drawer.
+    HtmlToggleOutline,
     /// Toggle Word document preview/edit.
     WordToggleEdit,
     /// Toggle spreadsheet view/edit.
@@ -168,6 +170,20 @@ impl TabToolbar {
                 } else {
                     "Follow active heading in preview"
                 },
+                enabled: true,
+            });
+        }
+        self
+    }
+
+    /// The HTML heading outline toggle, offered only when headings exist.
+    pub fn html_outline(mut self, has_outline: bool, open: bool) -> Self {
+        if has_outline {
+            self.left.push(ToolbarButton {
+                label: if open { "Hide Outline" } else { "Outline" },
+                icon: ToolbarIcon::Outline,
+                action: ToolbarAction::HtmlToggleOutline,
+                tooltip: if open { "Hide outline" } else { "Show outline" },
                 enabled: true,
             });
         }

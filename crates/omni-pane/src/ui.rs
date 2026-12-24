@@ -1670,7 +1670,10 @@ impl Workspace {
                 .markdown_controls(md_state);
         }
         if kind == ToolbarViewKind::Html {
-            toolbar = toolbar.view_mode(self.preview_only(tab) || !edit_mode, self.html_split(tab));
+            let (has_outline, open) = self.html_outline_state(tab);
+            toolbar = toolbar
+                .view_mode(self.preview_only(tab) || !edit_mode, self.html_split(tab))
+                .html_outline(has_outline, open);
         }
         (!toolbar.is_empty()).then_some(toolbar)
     }

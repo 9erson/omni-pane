@@ -9,11 +9,13 @@ use crate::{
 };
 use gpui::{
     AnyElement, Context, Focusable, ScrollHandle, ScrollStrategy, Subscription, Task,
-    UniformListScrollHandle, Window, div, prelude::*,
+    UniformListScrollHandle, Window, div, prelude::*, px,
 };
 use gpui_component::{ActiveTheme, input::RopeExt};
 use omni_core::{
-    Id, Resource, markdown,
+    Id, Resource,
+    html::HeadingIndex,
+    markdown,
     source_preview::{JsonIndex, MarkdownIndex},
     tab_footer::TabFooterInfo,
 };
@@ -60,6 +62,9 @@ pub(super) struct Preview {
     pub html_load: Option<HtmlLoad>,
     pub html_seq: u64,
     html_key: Option<(PathBuf, u64, bool)>,
+    /// Headings of the text in `html_load`, and its buffer revision.
+    pub html_headings: HeadingIndex,
+    html_revision: u64,
     pub html: Option<HtmlSurface>,
 }
 
@@ -443,6 +448,8 @@ impl Workspace {
                 html_load: None,
                 html_seq: 0,
                 html_key: None,
+                html_headings: Default::default(),
+                html_revision: 0,
                 html: None,
                 _cursor_observer: cx.observe(input, move |this, input, cx| {
                     if let Some(p) = this.previews.get_mut(&tab) {
@@ -477,12 +484,15 @@ impl Workspace {
                             return;
                         };
                         let load = HtmlLoad::new(path, *dirty, buffer.text());
+                        let headings = HeadingIndex::new(buffer.text());
                         if let Some(p) = this
                             .previews
                             .get_mut(&tab)
                             .filter(|p| p.doc == doc && p.html_key.as_ref() == Some(&key))
                         {
                             p.html_load = load;
+                            p.html_headings = headings;
+                            p.html_revision = *revision;
                             p.html_seq += 1;
                             cx.notify();
                         }
@@ -557,6 +567,108 @@ impl Workspace {
         }
     }
 
+    /// `(has headings, drawer open)` for a rendered HTML tab.
+    pub(super) fn html_outline_state(&self, tab: Id) -> (bool, bool) {
+        self.previews
+            .get(&tab)
+            .filter(|p| p.kind == Kind::Html && p.mode != Mode::Source)
+            .map_or((false, false), |p| {
+                (!p.html_headings.headings.is_empty(), p.outline)
+            })
+    }
+
+    pub(super) fn toggle_html_outline(&mut self, cx: &mut Context<Self>) {
+        let tab = self.state.current();
+        if let Some(p) = self
+            .previews
+            .get_mut(&tab)
+            .filter(|p| p.kind == Kind::Html && p.mode != Mode::Source)
+        {
+            p.outline = !p.outline;
+            cx.notify();
+        }
+    }
+
+    /// Outline jump: move the editor cursor to the heading's line, and bring
+    /// the same heading into view in the page. A row built from text the
+    /// buffer has since left does nothing.
+    pub(super) fn jump_to_html_heading(
+        &mut self,
+        tab: Id,
+        row: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((doc, revision, byte)) = self.previews.get(&tab).and_then(|p| {
+            let heading = p.html_headings.headings.get(row)?;
+            Some((p.doc, p.html_revision, heading.byte))
+        }) else {
+            return;
+        };
+        if self.state.current() != tab {
+            self.activate(tab, w, cx);
+        }
+        if self
+            .buffers
+            .get(doc)
+            .is_none_or(|b| b.revision() != revision)
+        {
+            return;
+        }
+        if let Some(input) = self.views.get(&tab).and_then(TabView::as_editor) {
+            let position = input.read(cx).text().offset_to_position(byte);
+            input.update(cx, |input, cx| input.set_cursor_position(position, w, cx));
+        }
+        if let Some(surface) = self.previews.get(&tab).and_then(|p| p.html.as_ref()) {
+            surface.scroll_to_heading(row, cx);
+        }
+    }
+
+    fn html_outline(&self, tab: Id, p: &Preview, cx: &mut Context<Self>) -> AnyElement {
+        let mut outline = div()
+            .id(("html-outline-rows", tab))
+            .max_h(px(180.))
+            .overflow_y_scroll()
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_size(px(12.))
+            .bg(cx.theme().muted)
+            .border_b_1()
+            .border_color(cx.theme().border);
+        for (row, heading) in p.html_headings.headings.iter().enumerate() {
+            outline = outline.child(
+                div()
+                    .id(("html-heading", row))
+                    .pl(px(f32::from(heading.level - 1) * 12.0))
+                    .py_0p5()
+                    .px_1()
+                    .rounded_sm()
+                    .truncate()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().background))
+                    .child(if heading.title.is_empty() {
+                        "(untitled)".to_owned()
+                    } else {
+                        heading.title.clone()
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.jump_to_html_heading(tab, row, w, cx)
+                    })),
+            );
+        }
+        if p.html_headings.truncated {
+            outline = outline.child(
+                div()
+                    .text_color(cx.theme().warning)
+                    .child("Outline truncated"),
+            );
+        }
+        outline.into_any_element()
+    }
+
     pub(super) fn jump_to_source(
         &mut self,
         tab: Id,
@@ -603,6 +715,9 @@ impl Workspace {
         };
         let mut panel = div().size_full().flex().flex_col().overflow_hidden();
         if p.kind == Kind::Html {
+            if p.outline && !p.html_headings.headings.is_empty() {
+                panel = panel.child(self.html_outline(tab, p, cx));
+            }
             if let Some(error) = &p.error {
                 panel = panel.child(
                     div()

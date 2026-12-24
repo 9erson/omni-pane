@@ -873,3 +873,58 @@ fn format_html_is_one_undo_step_and_free_when_unchanged(cx: &mut TestAppContext)
     cx.run_until_parked();
     assert_eq!(state(cx).0, "<div><p>x</p></div>");
 }
+
+#[gpui::test]
+fn html_outline_jumps_the_cursor_and_entity_commands_transform(cx: &mut TestAppContext) {
+    use omni_core::tab_toolbar::ToolbarAction;
+    let (window, _path, workspace) = workspace_window(cx, "outline.html", |p| {
+        std::fs::write(p, "<h1>A</h1>\n<p>x</p>\n  <h2>B &amp; C</h2>\n").unwrap()
+    });
+    let has_toggle = |cx: &mut TestAppContext| {
+        descriptor_of(&workspace, cx).is_some_and(|t| {
+            t.left_buttons()
+                .iter()
+                .any(|b| b.action == ToolbarAction::HtmlToggleOutline)
+        })
+    };
+    advance(cx, 200);
+    assert!(has_toggle(cx));
+    run(cx, &window, &workspace, Command::ToggleHtmlOutline);
+    let tab = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let tab = ws.state.current();
+        assert_eq!(ws.html_outline_state(tab), (true, true));
+        tab
+    });
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.jump_to_html_heading(tab, 1, w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let cursor = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            let p = ws.views[&tab].as_editor().unwrap().read(cx);
+            let p = p.cursor_position();
+            (p.line, p.character)
+        })
+    };
+    assert_eq!(cursor(cx), (2, 2));
+
+    run(cx, &window, &workspace, Command::EditHtmlSource);
+    assert!(!has_toggle(cx), "source view has no drawer");
+    let text = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            let omni_core::Resource::Editor(doc) = ws.state.tabs()[&tab].resource else {
+                panic!()
+            };
+            ws.buffers.get(doc).unwrap().text().to_owned()
+        })
+    };
+    run(cx, &window, &workspace, Command::HtmlEntityDecode);
+    assert_eq!(text(cx), "<h1>A</h1>\n<p>x</p>\n  <h2>B & C</h2>\n");
+    run(cx, &window, &workspace, Command::HtmlEntityEncode);
+    assert!(text(cx).starts_with("&lt;h1&gt;A&lt;/h1&gt;"));
+}
