@@ -546,6 +546,9 @@ impl Workspace {
                 Some(SourceInfo::for_editor_hint(path, is_json))
             }
             omni_core::Resource::Media { path, .. } => SourceInfo::from_path_hint(path),
+            // The archive listing (#649); other large files offer nothing.
+            omni_core::Resource::File(path) => SourceInfo::from_path_hint(path)
+                .filter(|info| info.format.category() == FormatCategory::Archive),
             _ => None,
         }
     }
@@ -608,6 +611,15 @@ impl Workspace {
                     editor_snapshot: draft.map(|text| ("svg".to_owned(), text)),
                 })
             }
+            omni_core::Resource::File(path) => Some(ConvertSource {
+                info: SourceInfo::from_path(path)
+                    .filter(|info| info.format.category() == FormatCategory::Archive)?,
+                display_name: crate::name(path),
+                base_path: path.clone(),
+                editor_snapshot: None,
+                prefill: OptionValues::new(),
+                page: None,
+            }),
             _ => None,
         }
     }
@@ -1587,6 +1599,17 @@ impl Workspace {
                     None => return,
                 }
             }
+            RouteProvider::Archive { target } => Job::new(
+                JobKind::Convert,
+                ConcurrencyClass::CpuBounded,
+                title,
+                vec![base_path],
+                move |ctx, source| {
+                    omni_core::archive_convert::publish_repack(
+                        ctx, source, target, &values, &wanted,
+                    )
+                },
+            ),
             RouteProvider::WebPdf
             | RouteProvider::Capture
             | RouteProvider::Website

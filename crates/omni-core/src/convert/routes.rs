@@ -85,6 +85,20 @@ const WEB_TEXT_SOURCES: &[FormatId] = &[
     FormatId::Vtt,
     FormatId::Python,
 ];
+const ARCHIVE_SOURCES: &[FormatId] = &[
+    FormatId::Zip,
+    FormatId::SevenZ,
+    FormatId::Tar,
+    FormatId::TarGz,
+    FormatId::TarBz2,
+    FormatId::TarXz,
+    FormatId::TarZst,
+    FormatId::Rar,
+    FormatId::Gzip,
+    FormatId::Bzip2,
+    FormatId::Xz,
+    FormatId::Zstd,
+];
 const SVG_SOURCES: &[FormatId] = &[FormatId::Svg];
 
 const POSTSCRIPT_SOURCES: &[FormatId] = &[FormatId::Eps, FormatId::Ps, FormatId::Ai];
@@ -1787,5 +1801,54 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
 
     routes.extend(crate::video_convert::routes());
 
+    routes.extend(archive_routes());
     routes
+}
+
+/// Archive repack (#649): every readable archive into every writable one.
+fn archive_routes() -> Vec<ConversionRoute> {
+    let password = |key, label, description| OptionField {
+        key,
+        label,
+        description,
+        kind: OptionKind::Secret,
+        visible_when: VisibilityCondition::Always,
+        required: false,
+    };
+    [
+        (FormatId::Zip, "archive.zip", "Repack as ZIP"),
+        (FormatId::SevenZ, "archive.7z", "Repack as 7Z"),
+        (FormatId::Tar, "archive.tar", "Repack as TAR"),
+        (FormatId::TarGz, "archive.targz", "Repack as TAR.GZ"),
+        (FormatId::TarBz2, "archive.tarbz2", "Repack as TAR.BZ2"),
+        (FormatId::TarXz, "archive.tarxz", "Repack as TAR.XZ"),
+        (FormatId::TarZst, "archive.tarzst", "Repack as TAR.ZST"),
+    ]
+    .into_iter()
+    .map(|(target, id, summary)| {
+        let mut fields = vec![password(
+            crate::archive_convert::SOURCE_PASSWORD,
+            "Source password",
+            "Only for an encrypted source. Never saved.",
+        )];
+        if crate::archive_convert::container(target).is_some_and(|f| f.takes_password()) {
+            fields.push(password(
+                crate::archive_convert::PASSWORD,
+                "New password",
+                "Optional AES-256 encryption of the new archive. Never saved.",
+            ));
+        }
+        ConversionRoute {
+            id,
+            sources: ARCHIVE_SOURCES,
+            operation: OperationKind::Convert,
+            target,
+            engine: EngineTier::BuiltIn,
+            required_encoders: &[],
+            schema: OptionSchema::new(fields),
+            summary,
+            provider: RouteProvider::Archive { target },
+        }
+    })
+    .collect()
 }

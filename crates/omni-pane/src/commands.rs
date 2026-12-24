@@ -290,6 +290,8 @@ pub(super) enum Command {
     ExtractHere,
     ExtractSelected,
     ExtractSelectedHere,
+    /// #649: `Convert…` on the active archive listing.
+    ConvertArchive,
     /// #416: open the masked password recovery card on the active archive
     /// listing. A verified password lives only in that tab's session.
     UnlockArchive,
@@ -1297,6 +1299,9 @@ impl Workspace {
                 self.extract_selected_archive(cmd == Command::ExtractSelectedHere, w, cx);
             }
             Command::UnlockArchive => self.offer_password_sheet(w, cx),
+            Command::ConvertArchive => {
+                self.open_convert_sheet(omni_core::convert::OperationKind::Convert, w, cx);
+            }
             Command::CloseReading => {
                 self.readings.remove(&self.state.current());
                 cx.notify();
@@ -3566,6 +3571,7 @@ impl Workspace {
                 ))
             }
             Resource::Media { path, .. } => omni_core::convert::SourceInfo::from_path_hint(path),
+            Resource::File(_) => self.convert_source_info(cx),
             _ => None,
         });
         let path_facts = self.command_gate_cache.borrow_mut().path_facts(active);

@@ -397,8 +397,10 @@ use std::{
     collections::HashSet,
     fs,
     io::{Read, Seek, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// What the gate decided about one entry before anything touches disk.
@@ -427,12 +429,18 @@ struct Runner<'a> {
     progress: &'a mut dyn FnMut(usize),
     used_entries: usize,
     used_bytes: u64,
+    /// Set for a repack (#649): folders are created too, and each member's
+    /// mode and modification time are kept to restore afterwards.
+    stamps: Option<Vec<(String, Stamp)>>,
 }
+
+/// A member's Unix permission bits and modification time, when recorded.
+type Stamp = (Option<u32>, Option<SystemTime>);
 
 impl<'a> Runner<'a> {
     // Cancellation is consulted before anything else so a cancelled run
     // never even indexes the next member.
-    fn gate(&mut self, name: &str, size: u64, regular: bool, encrypted: bool) -> Gate {
+    fn gate(&mut self, name: &str, size: u64, kind: Kind, encrypted: bool) -> Gate {
         if self.cancelled.load(Ordering::Relaxed) {
             self.out.cancelled = true;
             return Gate::Stop;
@@ -449,7 +457,10 @@ impl<'a> Runner<'a> {
         self.used_entries += 1;
         self.used_bytes += size;
         self.take(name);
-        if !regular {
+        if kind == Kind::Directory && self.stamps.is_some() {
+            return self.folder(name);
+        }
+        if kind != Kind::File {
             return Gate::Skip(SkipReason::NotRegular);
         }
         if !listing::safe(name) {
@@ -459,6 +470,25 @@ impl<'a> Runner<'a> {
             return Gate::Skip(SkipReason::Encrypted);
         }
         Gate::Write
+    }
+
+    /// Create a folder member inside a repack's private stage, which holds
+    /// no links.
+    fn folder(&mut self, name: &str) -> Gate {
+        if name.trim_end_matches('/') == "." {
+            return Gate::Unselected;
+        }
+        match target_path(self.destination, name) {
+            Some(path) if fs::create_dir_all(&path).is_ok() => Gate::Unselected,
+            Some(_) => Gate::Skip(SkipReason::Collision),
+            None => Gate::Skip(SkipReason::UnsafePath),
+        }
+    }
+
+    fn stamp(&mut self, name: &str, mode: Option<u32>, modified: Option<SystemTime>) {
+        if let Some(stamps) = &mut self.stamps {
+            stamps.push((name.to_owned(), (mode, modified)));
+        }
     }
 
     fn take(&mut self, name: &str) {
@@ -576,6 +606,61 @@ impl<'a> Runner<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    Directory,
+    /// Links, devices and everything else that is never written.
+    Other,
+}
+
+impl Kind {
+    fn new(directory: bool, regular: bool) -> Self {
+        match (directory, regular) {
+            (true, _) => Self::Directory,
+            (false, true) => Self::File,
+            (false, false) => Self::Other,
+        }
+    }
+}
+
+/// Whether Unix mode bits, when there are any, name a symbolic link.
+fn is_link(mode: u32) -> bool {
+    mode & 0o170000 == 0o120000
+}
+
+/// A calendar date as stored by ZIP, read back as UTC like
+/// [`crate::archive_create`] writes it.
+fn civil_time(date: (u16, u8, u8), time: (u8, u8, u8)) -> Option<SystemTime> {
+    let (year, month, day) = (i64::from(date.0), i64::from(date.1), i64::from(date.2));
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    let seconds =
+        days * 86_400 + i64::from(time.0) * 3600 + i64::from(time.1) * 60 + i64::from(time.2);
+    Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).ok()?))
+}
+
+/// 7Z keeps Unix modes in the high half of the Windows attributes.
+fn sevenz_mode(entry: &sevenz_rust2::ArchiveEntry) -> Option<u32> {
+    (entry.has_windows_attributes && entry.windows_attributes & 0x8000 != 0)
+        .then(|| entry.windows_attributes >> 16)
+}
+
+fn sevenz_stamp(entry: &sevenz_rust2::ArchiveEntry, runner: &mut Runner<'_>) -> Kind {
+    let mode = sevenz_mode(entry);
+    let modified = entry
+        .has_last_modified_date
+        .then(|| SystemTime::from(entry.last_modified_date));
+    runner.stamp(entry.name(), mode, modified);
+    Kind::new(
+        entry.is_directory(),
+        !entry.is_anti_item() && !mode.is_some_and(is_link),
+    )
+}
+
 // Bound every read by the member's declared size so a lying directory
 // entry cannot expand past what the budget vetted. A size mismatch is a
 // per-entry failure, not a run abort.
@@ -619,8 +704,18 @@ fn extract_tar<R: Read>(archive: &mut tar::Archive<R>, runner: &mut Runner<'_>) 
         let mut entry = entry?;
         let name = std::str::from_utf8(&entry.path_bytes())?.to_owned();
         let size = entry.size();
-        let regular = entry.header().entry_type().is_file();
-        match runner.gate(&name, size, regular, false) {
+        let kind = entry.header().entry_type();
+        // Archive-wide metadata (as `git archive` writes), not a member.
+        if kind.is_pax_global_extensions() {
+            continue;
+        }
+        let modified = entry.header().mtime().ok();
+        runner.stamp(
+            &name,
+            entry.header().mode().ok(),
+            modified.map(|s| UNIX_EPOCH + Duration::from_secs(s)),
+        );
+        match runner.gate(&name, size, Kind::new(kind.is_dir(), kind.is_file()), false) {
             Gate::Write => {
                 let mut bytes = Vec::new();
                 let read = (&mut entry)
@@ -671,8 +766,8 @@ fn extract_sevenz(source: fs::File, runner: &mut Runner<'_>) -> Result<()> {
             .for_each_entries_with_decision(|entry, stream| {
                 let name = entry.name();
                 let size = entry.size();
-                let regular = !entry.is_directory() && !entry.is_anti_item();
-                match runner.gate(name, size, regular, false) {
+                let kind = sevenz_stamp(entry, runner);
+                match runner.gate(name, size, kind, false) {
                     Gate::Write => {
                         let mut bytes = Vec::new();
                         stream.take(size + 1).read_to_end(&mut bytes)?;
@@ -695,13 +790,8 @@ fn extract_sevenz(source: fs::File, runner: &mut Runner<'_>) -> Result<()> {
         let entry = &reader.archive().files[index];
         let name = entry.name().to_owned();
         let size = entry.size();
-        let regular = !entry.is_directory() && !entry.is_anti_item();
-        match runner.gate(
-            &name,
-            size,
-            regular,
-            reader.archive().is_file_encrypted(index),
-        ) {
+        let kind = sevenz_stamp(entry, runner);
+        match runner.gate(&name, size, kind, reader.archive().is_file_encrypted(index)) {
             Gate::Write => match reader.read_file(&name) {
                 Ok(bytes) if bytes.len() as u64 == size => {
                     if !runner.place(&name, &bytes)? {
@@ -747,7 +837,24 @@ fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
         );
         let name = entry.filename.to_string_lossy().into_owned();
         let size = entry.unpacked_size;
-        match runner.gate(&name, size, !entry.is_directory(), entry.is_encrypted()) {
+        // Unix hosts store the mode here; DOS attributes are far smaller.
+        let mode = (entry.file_attr & 0o170000 != 0).then_some(entry.file_attr);
+        let (date, time) = (entry.file_time >> 16, entry.file_time & 0xffff);
+        let modified = civil_time(
+            (
+                1980 + (date >> 9) as u16,
+                (date >> 5 & 15) as u8,
+                (date & 31) as u8,
+            ),
+            (
+                (time >> 11) as u8,
+                (time >> 5 & 63) as u8,
+                (time & 31) as u8 * 2,
+            ),
+        );
+        runner.stamp(&name, mode, modified);
+        let kind = Kind::new(entry.is_directory(), !mode.is_some_and(is_link));
+        match runner.gate(&name, size, kind, entry.is_encrypted()) {
             Gate::Write => {
                 match cursor.read() {
                     Ok((bytes, rest)) => {
@@ -886,6 +993,57 @@ pub fn extract_selected(
     )
 }
 
+/// Everything safe in `archive`, folders included, into the private and empty
+/// `destination`, restoring permissions and times (#649). A name that appears
+/// twice keeps the first and reports the rest.
+pub(crate) fn extract_for_repack(
+    archive: &Path,
+    destination: &Path,
+    password: Option<&str>,
+    cancelled: &AtomicBool,
+) -> Result<Extraction> {
+    run_stamped(
+        archive,
+        destination,
+        &[],
+        ConflictPolicy::SkipAll,
+        password,
+        Budget::default(),
+        cancelled,
+        &mut |_| ConflictChoice::Skip,
+        &mut |_| {},
+        Some(Vec::new()),
+    )
+}
+
+/// Put back what extraction's private temp files do not carry. Best effort:
+/// a member that was skipped has nothing to restore.
+fn restore(destination: &Path, stamps: &[(String, Stamp)], run: &Extraction) {
+    let written: HashSet<&str> = run
+        .outcomes
+        .iter()
+        .filter_map(|o| match o {
+            Outcome::Written { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut done = HashSet::new();
+    // The first of equal names is the one that was written.
+    for (name, (mode, modified)) in stamps {
+        if !written.contains(name.as_str()) || !done.insert(name) {
+            continue;
+        }
+        let Some(path) = target_path(destination, name) else {
+            continue;
+        };
+        if let (Some(time), Ok(file)) = (modified, fs::File::open(&path)) {
+            let _ = file.set_modified(*time);
+        }
+        let mode = mode.map(|m| m & 0o777).filter(|m| *m != 0).unwrap_or(0o644);
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o400));
+    }
+}
+
 fn run(
     archive: &Path,
     destination: &Path,
@@ -896,6 +1054,33 @@ fn run(
     cancelled: &AtomicBool,
     on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
     progress: &mut dyn FnMut(usize),
+) -> Result<Extraction> {
+    run_stamped(
+        archive,
+        destination,
+        selection,
+        policy,
+        password,
+        budget,
+        cancelled,
+        on_conflict,
+        progress,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stamped(
+    archive: &Path,
+    destination: &Path,
+    selection: &[String],
+    policy: ConflictPolicy,
+    password: Option<&str>,
+    budget: Budget,
+    cancelled: &AtomicBool,
+    on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
+    progress: &mut dyn FnMut(usize),
+    stamps: Option<Vec<(String, Stamp)>>,
 ) -> Result<Extraction> {
     let mut source = fs::File::open(archive)?;
     let packed = source.metadata()?.len();
@@ -924,6 +1109,7 @@ fn run(
         progress,
         used_entries: 0,
         used_bytes: 0,
+        stamps,
     };
 
     if listing::is_zip(&head) {
@@ -936,16 +1122,23 @@ fn run(
         ensure!(zip.len() == count, "Duplicate or inconsistent ZIP entries");
         fs::create_dir_all(runner.destination)?;
         for index in 0..count {
-            let (name, size, regular, encrypted) = {
+            let (name, size, kind, encrypted) = {
                 let entry = zip.by_index_raw(index)?;
+                let modified = entry.last_modified().and_then(|t| {
+                    civil_time(
+                        (t.year(), t.month(), t.day()),
+                        (t.hour(), t.minute(), t.second()),
+                    )
+                });
+                runner.stamp(entry.name(), entry.unix_mode(), modified);
                 (
                     entry.name().to_owned(),
                     entry.size(),
-                    zip_entry_regular(&entry),
+                    Kind::new(entry.is_dir(), zip_entry_regular(&entry)),
                     entry.encrypted(),
                 )
             };
-            match runner.gate(&name, size, regular, encrypted) {
+            match runner.gate(&name, size, kind, encrypted) {
                 Gate::Write => {
                     let outcome = read_member(&mut zip, index, size, runner.password, encrypted);
                     match outcome {
@@ -1046,6 +1239,9 @@ fn run(
         for name in missing {
             runner.fail(name, "Not present in archive".into());
         }
+    }
+    if let Some(stamps) = &runner.stamps {
+        restore(destination, stamps, &runner.out);
     }
     Ok(runner.out)
 }

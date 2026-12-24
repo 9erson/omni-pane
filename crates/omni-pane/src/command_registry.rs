@@ -574,6 +574,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::ArchiveListing,
     ),
     spec(
+        "Convert Archive…",
+        Command::ConvertArchive,
+        CommandScope::ArchiveListing,
+    ),
+    spec(
         "Unlock with Password…",
         Command::UnlockArchive,
         CommandScope::ArchiveListing,

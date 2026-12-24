@@ -134,6 +134,19 @@ pub enum FormatId {
     Mpeg,
     ThreeGp,
     Ts,
+    // Archives (#649): the first seven can be written, the rest only read.
+    Zip,
+    SevenZ,
+    Tar,
+    TarGz,
+    TarBz2,
+    TarXz,
+    TarZst,
+    Rar,
+    Gzip,
+    Bzip2,
+    Xz,
+    Zstd,
 }
 
 impl FormatId {
@@ -200,6 +213,18 @@ impl FormatId {
         Self::Mpeg,
         Self::ThreeGp,
         Self::Ts,
+        Self::Zip,
+        Self::SevenZ,
+        Self::Tar,
+        Self::TarGz,
+        Self::TarBz2,
+        Self::TarXz,
+        Self::TarZst,
+        Self::Rar,
+        Self::Gzip,
+        Self::Bzip2,
+        Self::Xz,
+        Self::Zstd,
     ];
 
     pub fn category(self) -> FormatCategory {
@@ -260,6 +285,18 @@ impl FormatId {
             | Self::Mpeg
             | Self::ThreeGp
             | Self::Ts => FormatCategory::Video,
+            Self::Zip
+            | Self::SevenZ
+            | Self::Tar
+            | Self::TarGz
+            | Self::TarBz2
+            | Self::TarXz
+            | Self::TarZst
+            | Self::Rar
+            | Self::Gzip
+            | Self::Bzip2
+            | Self::Xz
+            | Self::Zstd => FormatCategory::Archive,
         }
     }
 
@@ -327,6 +364,18 @@ impl FormatId {
             Self::Mpeg => "MPEG",
             Self::ThreeGp => "3GP",
             Self::Ts => "MPEG-TS",
+            Self::Zip => "ZIP",
+            Self::SevenZ => "7Z",
+            Self::Tar => "TAR",
+            Self::TarGz => "TAR.GZ",
+            Self::TarBz2 => "TAR.BZ2",
+            Self::TarXz => "TAR.XZ",
+            Self::TarZst => "TAR.ZST",
+            Self::Rar => "RAR",
+            Self::Gzip => "GZ",
+            Self::Bzip2 => "BZ2",
+            Self::Xz => "XZ",
+            Self::Zstd => "ZST",
         }
     }
 
@@ -399,6 +448,18 @@ impl FormatId {
             Self::Mpeg => &["mpg", "mpeg"],
             Self::ThreeGp => &["3gp"],
             Self::Ts => &["ts", "m2ts", "mts"],
+            Self::Zip => &["zip"],
+            Self::SevenZ => &["7z"],
+            Self::Tar => &["tar"],
+            Self::TarGz => &["tar.gz", "tgz"],
+            Self::TarBz2 => &["tar.bz2", "tbz2"],
+            Self::TarXz => &["tar.xz", "txz"],
+            Self::TarZst => &["tar.zst", "tzst"],
+            Self::Rar => &["rar"],
+            Self::Gzip => &["gz"],
+            Self::Bzip2 => &["bz2"],
+            Self::Xz => &["xz"],
+            Self::Zstd => &["zst"],
         }
     }
 
@@ -433,6 +494,9 @@ impl FormatId {
                 "SVG" => Some(Self::Svg),
                 _ => None,
             };
+        }
+        if let Some(format) = crate::archive_convert::compound_format(path) {
+            return Some(format);
         }
         let ext = path
             .extension()
@@ -675,7 +739,10 @@ impl SourceInfo {
     /// Extension-only [`SourceInfo`] with zero disk I/O for palette gating.
     pub fn from_path_hint(path: &Path) -> Option<Self> {
         let ext = path.extension().and_then(|e| e.to_str())?;
-        let format = FormatId::from_extension(ext)?;
+        let format = match crate::archive_convert::compound_format(path) {
+            Some(format) => format,
+            None => FormatId::from_extension(ext)?,
+        };
         Some(Self::new(format).with_path(path))
     }
 
@@ -768,6 +835,10 @@ pub enum RouteProvider {
     /// Print through the app's WebKit seam (#595). Runs only on the desktop
     /// app, which owns the web view.
     WebPdf,
+    /// Archive repack (#649).
+    Archive {
+        target: FormatId,
+    },
     /// WebKit page screenshot (#633). Built by [`crate::capture::targets`];
     /// no registry route uses it.
     Capture,
@@ -1380,11 +1451,10 @@ pub fn fidelity_notes(
 
 /// First base output filename (before collision numbering) for `(source, operation, target)`.
 pub fn base_output_name(source: &Path, operation: OperationKind, target: FormatId) -> String {
-    let stem = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("output");
+    let (mut stem, _) = crate::archive_convert::split_name(source);
+    if stem.is_empty() {
+        stem = "output".into();
+    }
     let ext = target.extension();
     match operation {
         OperationKind::Optimize => format!("{stem}-compressed.{ext}"),
@@ -1423,9 +1493,9 @@ pub fn preview_output_path(source: &Path, operation: OperationKind, target: Form
 
 /// `wanted` with `suffix` appended to its stem (preset output naming, #626).
 pub fn suffixed_path(wanted: &Path, suffix: &str) -> PathBuf {
-    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
-    let name = match wanted.extension() {
-        Some(ext) => format!("{stem}{suffix}.{}", ext.to_string_lossy()),
+    let (stem, extension) = crate::archive_convert::split_name(wanted);
+    let name = match extension {
+        Some(ext) => format!("{stem}{suffix}.{ext}"),
         None => format!("{stem}{suffix}"),
     };
     wanted.with_file_name(name)
@@ -1453,14 +1523,8 @@ fn first_free(source: &Path, wanted: PathBuf) -> PathBuf {
     if wanted != source && wanted.symlink_metadata().is_err() {
         return wanted;
     }
-    let stem = wanted
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    let ext = wanted
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default();
+    let (stem, ext) = crate::archive_convert::split_name(&wanted);
+    let ext = ext.unwrap_or_default();
     let parent = wanted.parent().unwrap_or_else(|| Path::new(""));
     for n in 1..10_000u32 {
         let candidate = parent.join(format!("{stem}-{n}.{ext}"));

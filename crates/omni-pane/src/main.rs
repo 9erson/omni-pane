@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod archive_convert_test;
+#[cfg(test)]
 mod archive_dispatch_test;
 #[cfg(test)]
 mod archive_selection_test;

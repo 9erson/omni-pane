@@ -176,6 +176,12 @@ The archive is saved beside the selection, named after a single item or `Archive
 
 A batch conversion can **Pack outputs into ZIP archive**: the converted files go into one `Converted.zip` instead of loose files.
 
+## Archive conversion
+
+**Convert…** repacks a ZIP, 7Z, RAR, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, gzip, bzip2, XZ or Zstd file as ZIP, 7Z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ or TAR.ZST in one job. It is in `⌘K`, on the archive listing as **Convert Archive…**, and in the Explorer and directory-tab context menus, where several archives repack as one batch. The new archive is saved beside the source with a number added when the name is taken, and the source is only read. An encrypted source needs its password in **Source password**; ZIP and 7Z output take an optional new one. Neither is saved, and the command line does not accept them.
+
+Folders, `.DS_Store` and other hidden files, permissions and file times are kept (folder times are not). Unsafe paths, links and other non-regular entries, and repeated names are left out and listed on the job. A wrong password, a damaged member or the extraction caps (2,048 entries, 2 GiB expanded, 128 MiB on disk for the source) stop that file with nothing written. RAR cannot be created, and split archives are refused.
+
 ## Command line (`omni-convert`)
 
 An optional binary runs the app's converters from Terminal or a macOS Shortcuts "Run Shell Script" action. It is not part of the app bundle; build it with `cargo build --release -p omni-core --bin omni-convert`.

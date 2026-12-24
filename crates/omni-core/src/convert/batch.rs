@@ -271,8 +271,8 @@ pub fn claim_free(wanted: &Path, taken: &mut BTreeSet<PathBuf>) -> PathBuf {
     let free = |p: &PathBuf| !taken.contains(p) && p.symlink_metadata().is_err();
     let mut output = wanted.to_path_buf();
     if !free(&output) {
-        let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
-        let ext = wanted.extension().unwrap_or_default().to_string_lossy();
+        let (stem, ext) = crate::archive_convert::split_name(wanted);
+        let ext = ext.unwrap_or_default();
         if let Some(numbered) = (1..10_000u32)
             .map(|n| wanted.with_file_name(format!("{stem}-{n}.{ext}")))
             .find(|p| free(p))
@@ -658,6 +658,9 @@ pub(crate) fn produce(
                 [only] => std::fs::rename(only, staged).map_err(|e| e.to_string()),
                 _ => Err("A multi-page result cannot feed a pipeline step".into()),
             }
+        }
+        RouteProvider::Archive { target } => {
+            crate::archive_convert::repack(ctx, source, target, values, staged).map(drop)
         }
         RouteProvider::WebPdf => return Err("Export to PDF one file at a time".into()),
         RouteProvider::Capture | RouteProvider::Website => {
