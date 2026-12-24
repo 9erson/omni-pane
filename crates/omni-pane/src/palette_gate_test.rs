@@ -326,3 +326,52 @@ fn palette_paste_transfers_into_the_focused_directory(cx: &mut TestAppContext) {
     );
     assert!(source.exists());
 }
+
+fn select(f: &Fixture, files: &Entity<files::Files>, paths: &[PathBuf], cx: &mut TestAppContext) {
+    let paths = paths.to_vec();
+    f.window
+        .update(cx, |_, _, cx| {
+            files.update(cx, |files, _| files.select_paths_for_test(&paths))
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn palette_selection_verbs_act_on_the_directory_selection(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = focus_directory(&f, cx);
+    select(&f, &dir, std::slice::from_ref(&f.b), cx);
+
+    run_from_palette(&f, Command::QuickLook, cx);
+    let previewed = files::QUICK_LOOKED.with_borrow(Clone::clone);
+    assert_eq!(previewed, vec![f.b.clone()]);
+
+    focus_directory(&f, cx);
+    run_from_palette(&f, Command::CopyName, cx);
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("b.txt"));
+
+    for (command, kind) in [
+        (Command::RenameFile, files::EditKind::Rename),
+        (Command::MoveToFolder, files::EditKind::Move),
+    ] {
+        focus_directory(&f, cx);
+        select(&f, &dir, std::slice::from_ref(&f.b), cx);
+        run_from_palette(&f, command, cx);
+        let edit = cx.update(|cx| dir.read(cx).inline_edit_for_test());
+        assert_eq!(edit, Some((kind, f.b.clone())));
+    }
+}
+
+#[gpui::test]
+fn rows_follow_the_context_menus_enablement(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = focus_directory(&f, cx);
+    select(&f, &dir, &[f.a.clone(), f.b.clone()], cx);
+    let labels = palette_labels(&f, cx);
+    assert!(has_row(&labels, "Move to Folder…") && has_row(&labels, "Copy Name"));
+    assert!(
+        !has_row(&labels, "Rename…") && !has_row(&labels, "Quick Look"),
+        "single-item verbs hide on a multi-selection: {labels:?}"
+    );
+}

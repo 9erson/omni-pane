@@ -99,6 +99,9 @@ pub(super) enum Command {
     NewFile,
     NewFolder,
     PasteFiles,
+    QuickLook,
+    RenameFile,
+    MoveToFolder,
     /// Unified Duplicate (⌘D): duplicate the Explorer/directory-tab selection
     /// with copy-style naming through the shared Files operation runner.
     /// Dispatched from shortcuts, palette and the Explorer row menu.
@@ -700,6 +703,8 @@ fn explorer_table_action(command: &Command) -> Option<&'static str> {
     match command {
         Command::NewFolder => Some("New Folder"),
         Command::PasteFiles => Some("Paste"),
+        Command::QuickLook => Some("Quick Look"),
+        Command::RenameFile => Some("Rename"),
         _ => None,
     }
 }
@@ -1348,6 +1353,19 @@ impl Workspace {
                 files.update(cx, |files, cx| {
                     let folder = files.current_folder();
                     files.run_verb(cmd, folder, w, cx)
+                });
+            }
+            Command::QuickLook | Command::RenameFile | Command::MoveToFolder => {
+                let Some(files) = self.selection_files(w, cx) else {
+                    return;
+                };
+                files.update(cx, |files, cx| {
+                    let Some(path) = files.selected_paths().first().cloned() else {
+                        return;
+                    };
+                    if files.selection_allows(&cmd) {
+                        files.run_verb(cmd, path, w, cx)
+                    }
                 });
             }
             Command::Duplicate => {
@@ -2111,7 +2129,13 @@ impl Workspace {
             self.overlay = None;
         } else {
             self.overlay = None;
-            self.run(cmd, w, cx);
+            // The row is gated on the Explorer selection, so it names that
+            // selection rather than the active tab's file.
+            let targets = (cmd == Command::CopyName)
+                .then(|| self.selection_files(w, cx))
+                .flatten()
+                .map(|files| files.read(cx).selected_paths());
+            self.run_with_targets(cmd, targets, w, cx);
         }
         if self.overlay.is_none() {
             self.palette_files_focus = None;
@@ -2241,8 +2265,9 @@ impl Workspace {
         // Duplicate / GetInfo dispatch arms act on — a focused directory
         // tab's selection first, else the visible sidebar's — so palette
         // rows and dispatch can never disagree about applicability (#306).
-        let explorer_selection = self
-            .selection_files(w, cx)
+        let selection_files = self.selection_files(w, cx);
+        let explorer_selection = selection_files
+            .as_ref()
             .is_some_and(|files| !files.read(cx).selected_paths().is_empty());
         let files_gate = crate::command_registry::FilesGate {
             selection: explorer_selection,
@@ -2262,6 +2287,9 @@ impl Workspace {
                 && (*command != Command::CopyEpubSelection || self.epub_selection_live(cx))
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
+                && selection_files
+                    .as_ref()
+                    .is_none_or(|files| files.read(cx).selection_allows(command))
                 && !(paged && crate::command_registry::requires_loaded_view(command))
                 && command_applies(
                     active,

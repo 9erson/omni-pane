@@ -170,6 +170,31 @@ impl UniformListDecoration for MarqueeOverlay {
     }
 }
 
+/// Preview `p` with macOS Quick Look, off the UI thread.
+fn quick_look(p: PathBuf, cx: &mut Context<Files>) {
+    #[cfg(test)]
+    {
+        let _ = cx;
+        QUICK_LOOKED.with_borrow_mut(|log| log.push(p));
+    }
+    #[cfg(not(test))]
+    {
+        let mut command = std::process::Command::new("/usr/bin/qlmanage");
+        command.arg("-p").arg(p);
+        cx.background_executor()
+            .spawn(async move {
+                let _ = command.status();
+            })
+            .detach();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Paths handed to Quick Look; tests never spawn the previewer.
+    pub(crate) static QUICK_LOOKED: std::cell::RefCell<Vec<PathBuf>> = Default::default();
+}
+
 impl Files {
     /// #335: batch open of a multi-selection. Applies only when `p` belongs
     /// to a selection of two or more items; returning false lets single-item
@@ -246,13 +271,8 @@ impl Files {
             return;
         }
         match cmd {
-            // #273: the Add Folder flow opens the dedicated dialog card in
-            // the header region instead of the old inline input strip.
-            Add => self.open_add_dialog(w, cx),
             // #275/#277: Location is handled by the early return above.
             Location => {}
-            Rename => self.begin_edit(EditKind::Rename, p, w, cx),
-            Move => self.begin_edit(EditKind::Move, p, w, cx),
             // #228: a sidebar-originated open keeps Explorer focus and skips
             // the reveal; directory tabs keep the ordinary open policies.
             // #335: Open on a multi-selection opens every selected item as
@@ -267,15 +287,6 @@ impl Files {
                 }
             }
             Terminal => cx.emit(FileEvent::Terminal(folder)),
-            QuickLook => {
-                let mut command = std::process::Command::new("/usr/bin/qlmanage");
-                command.arg("-p").arg(p);
-                cx.background_executor()
-                    .spawn(async move {
-                        let _ = command.status();
-                    })
-                    .detach();
-            }
             // #333: the internal clipboard holds the whole multi-selection
             // (visual order) when the command targets a selected row, else
             // the single row — ⌘C/⌘X transfer the entire selection.
@@ -455,6 +466,9 @@ impl Files {
         match cmd {
             Verb::NewFile => self.begin_edit(EditKind::NewFile, p, w, cx),
             Verb::NewFolder => self.begin_edit(EditKind::NewFolder, p, w, cx),
+            Verb::RenameFile => self.begin_edit(EditKind::Rename, p, w, cx),
+            Verb::MoveToFolder => self.begin_edit(EditKind::Move, p, w, cx),
+            Verb::QuickLook => quick_look(p, cx),
             Verb::PasteFiles => {
                 let folder = containing(&p);
                 if let Some((from, cut)) = CLIP.with_borrow(Clone::clone) {
@@ -736,7 +750,7 @@ impl Files {
                     }
                     // #373: Enter on a single selected file starts the
                     // in-row rename edit (same path as the context menu).
-                    self.command(Command::Rename, p, w, cx);
+                    self.run_verb(crate::commands::Command::RenameFile, p, w, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -790,7 +804,10 @@ impl Files {
         if !background {
             items.extend([
                 ("Open in Tab", TableCommand::Private(Open)),
-                ("Quick Look", TableCommand::Private(QuickLook)),
+                (
+                    "Quick Look",
+                    TableCommand::Unified(crate::commands::Command::QuickLook),
+                ),
             ]);
             if self.roots.contains(&p) {
                 items.push(("Remove from Workspace", TableCommand::Private(Remove)))
@@ -805,9 +822,15 @@ impl Files {
                 ))
             }
             items.extend([
-                ("Rename…", TableCommand::Private(Rename)),
+                (
+                    "Rename…",
+                    TableCommand::Unified(crate::commands::Command::RenameFile),
+                ),
                 ("Duplicate", TableCommand::Private(Duplicate)),
-                ("Move to Folder…", TableCommand::Private(Move)),
+                (
+                    "Move to Folder…",
+                    TableCommand::Unified(crate::commands::Command::MoveToFolder),
+                ),
                 ("Copy", TableCommand::Private(Copy)),
                 ("Cut", TableCommand::Private(Cut)),
             ]);
@@ -851,7 +874,8 @@ impl Files {
             for &(label, cmd) in &items {
                 if matches!(
                     cmd,
-                    TableCommand::Private(Open) | TableCommand::Private(Rename)
+                    TableCommand::Private(Open)
+                        | TableCommand::Unified(crate::commands::Command::RenameFile)
                 ) {
                     menu = menu.separator()
                 }
@@ -1841,18 +1865,7 @@ impl Files {
         } else {
             vec![p.to_path_buf()]
         };
-        let targets: Vec<ExplorerTarget> = ordered
-            .iter()
-            .map(|path| {
-                let is_folder = path.is_dir();
-                ExplorerTarget::for_path(
-                    path,
-                    is_folder,
-                    self.roots.contains(path),
-                    self.favorites.contains(path),
-                )
-            })
-            .collect();
+        let targets = self.explorer_targets(&ordered);
         // #324: the Open With submenu rows are discovered across the whole
         // slice, intersected so only handlers for every member list.
         let open_with_apps: Vec<String> = crate::open_with::discover_apps(&ordered)
@@ -1870,6 +1883,43 @@ impl Files {
             &mut |action, hint| explorer_menu_hint(action, hint, w),
         );
         self.present_explorer_menu(descriptor, p, at, w, cx);
+    }
+
+    /// Per-item menu metadata for `paths`.
+    fn explorer_targets(&self, paths: &[PathBuf]) -> Vec<ExplorerTarget> {
+        paths
+            .iter()
+            .map(|path| {
+                ExplorerTarget::for_path(
+                    path,
+                    path.is_dir(),
+                    self.roots.contains(path),
+                    self.favorites.contains(path),
+                )
+            })
+            .collect()
+    }
+
+    /// Whether the current selection's context menu would enable the item a
+    /// unified command mirrors, so palette rows apply exactly when it does.
+    /// Commands without such an item are always allowed.
+    pub(crate) fn selection_allows(&self, cmd: &crate::commands::Command) -> bool {
+        use crate::commands::Command as Verb;
+        let action = match cmd {
+            Verb::RenameFile => ExplorerMenuAction::Rename,
+            Verb::MoveToFolder => ExplorerMenuAction::MoveToFolder,
+            Verb::QuickLook => ExplorerMenuAction::QuickLook,
+            _ => return true,
+        };
+        build_explorer_menu_multi(
+            ExplorerSurface::Sidebar,
+            &self.explorer_targets(&self.selected_paths()),
+            self.explorer_menu_flags(),
+            &[],
+            &mut |_, _| None,
+        )
+        .items()
+        .any(|item| item.command == action && item.enabled)
     }
 
     /// Live capability flags shared by the row and background menus (#310).
@@ -2141,9 +2191,13 @@ impl Files {
                 );
                 cx.notify()
             }
-            ExplorerMenuAction::Rename => self.command(Rename, p.to_owned(), w, cx),
+            ExplorerMenuAction::Rename => {
+                self.run_verb(crate::commands::Command::RenameFile, p.to_owned(), w, cx)
+            }
             ExplorerMenuAction::Duplicate => self.command(Duplicate, p.to_owned(), w, cx),
-            ExplorerMenuAction::QuickLook => self.command(QuickLook, p.to_owned(), w, cx),
+            ExplorerMenuAction::QuickLook => {
+                self.run_verb(crate::commands::Command::QuickLook, p.to_owned(), w, cx)
+            }
             ExplorerMenuAction::NewFile => {
                 self.run_verb(crate::commands::Command::NewFile, p.to_owned(), w, cx)
             }
@@ -2154,7 +2208,9 @@ impl Files {
                 self.command(Pin, p.to_owned(), w, cx)
             }
             ExplorerMenuAction::RemoveFromWorkspace => self.command(Remove, p.to_owned(), w, cx),
-            ExplorerMenuAction::MoveToFolder => self.command(Move, p.to_owned(), w, cx),
+            ExplorerMenuAction::MoveToFolder => {
+                self.run_verb(crate::commands::Command::MoveToFolder, p.to_owned(), w, cx)
+            }
             ExplorerMenuAction::Copy => self.command(Copy, p.to_owned(), w, cx),
             ExplorerMenuAction::Cut => self.command(Cut, p.to_owned(), w, cx),
             ExplorerMenuAction::Paste => {

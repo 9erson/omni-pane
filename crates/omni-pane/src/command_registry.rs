@@ -309,6 +309,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec("Paste", Command::PasteFiles, CommandScope::FilesSurface),
     spec(
+        "Quick Look",
+        Command::QuickLook,
+        CommandScope::ExplorerSelection,
+    ),
+    spec(
+        "Rename…",
+        Command::RenameFile,
+        CommandScope::ExplorerSelection,
+    ),
+    spec(
+        "Move to Folder…",
+        Command::MoveToFolder,
+        CommandScope::ExplorerSelection,
+    ),
+    spec(
+        "Copy Name",
+        Command::CopyName,
+        CommandScope::ExplorerSelection,
+    ),
+    spec(
         "Delete File",
         Command::DeleteFile,
         CommandScope::ExplorerSelection,
@@ -3016,6 +3036,21 @@ mod palette_parity_tests {
             assert!(!applies(&command, FilesGate::default()));
         }
         assert!(!applies(&Command::DeleteFile, surface));
+    }
+
+    /// #495: the selection verbs gate on an Explorer selection.
+    #[test]
+    fn selection_verbs_gate_on_an_explorer_selection() {
+        for (label, command) in [
+            ("Quick Look", Command::QuickLook),
+            ("Rename…", Command::RenameFile),
+            ("Move to Folder…", Command::MoveToFolder),
+            ("Copy Name", Command::CopyName),
+        ] {
+            assert_eq!(palette_label(&command), Some(label));
+            assert!(applies(&command, true.into()));
+            assert!(!applies(&command, false.into()));
+        }
     }
 }
 

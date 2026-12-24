@@ -199,7 +199,12 @@ fn start_rename(
     window
         .update(cx, |_, window, cx| {
             files.update(cx, |f, cx| {
-                f.command_for_test(Command::Rename, target.to_path_buf(), window, cx)
+                f.run_verb(
+                    crate::commands::Command::RenameFile,
+                    target.to_path_buf(),
+                    window,
+                    cx,
+                )
             });
         })
         .unwrap();

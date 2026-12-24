@@ -253,7 +253,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "space",
         "Quick Look",
-        Some(TableCommand::Private(FilesCommand::QuickLook)),
+        Some(TableCommand::Unified(Command::QuickLook)),
         true,
     ),
     // #374: F2 is retired — Enter (↩) starts the in-row rename on a single

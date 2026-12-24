@@ -15,6 +15,8 @@ mod row_style_test;
 mod tree_selection_test;
 mod view;
 use crate::icons;
+#[cfg(test)]
+pub(crate) use view::QUICK_LOOKED;
 
 /// #355: the path-bar dotfiles eye's tooltip — the next action's label plus
 /// the shortcut resolved live from the window keymap (Settings overrides
@@ -224,13 +226,10 @@ pub(crate) enum TableCommand {
 pub(crate) enum Command {
     Location,
     Duplicate,
-    Rename,
-    Move,
     Copy,
     Cut,
     Undo,
     Terminal,
-    QuickLook,
     Pin,
     Remove,
     Open,
@@ -238,7 +237,6 @@ pub(crate) enum Command {
     Back,
     Forward,
     Up,
-    Add,
 }
 
 pub struct Files {
