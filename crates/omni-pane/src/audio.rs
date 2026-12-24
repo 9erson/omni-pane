@@ -1,5 +1,6 @@
 use super::{Command, name};
 use crate::file_watch::Stamp;
+use crate::save_flow::{SaveFailure, SavePlan};
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, FocusHandle, Focusable, MouseButton,
@@ -1169,8 +1170,8 @@ pub struct AudioView {
     markers: Vec<u64>,
     spectrum: bool,
     exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
-    saving: bool,
     refresh_after_save: bool,
+
     edit_baseline: Option<(Stamp, u64)>,
     edit_peaks: Vec<f32>,
     edit_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -1242,7 +1243,6 @@ impl AudioView {
             markers: vec![],
             spectrum: false,
             exporting: None,
-            saving: false,
             refresh_after_save: false,
             edit_baseline: None,
             edit_peaks: vec![],
@@ -1779,7 +1779,7 @@ impl AudioView {
     /// saving gate, fixed-timeline gating, status readout and #369 analysis
     /// sync behave identically everywhere.
     fn edit_verb(&mut self, cmd: AudioCommand, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.shell.flow.is_saving() {
             return;
         }
         let (label, fade_in) = match cmd {
@@ -1848,7 +1848,7 @@ impl AudioView {
     }
 
     fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.shell.flow.is_saving() {
             return;
         }
         if self.editing {
@@ -2088,7 +2088,7 @@ impl AudioView {
             cx.notify();
             return Task::ready(Err(reason));
         };
-        if self.saving {
+        if self.shell.flow.is_saving() {
             return Task::ready(Err("WAV save already in progress".into()));
         }
         if !buf.is_dirty() {
@@ -2110,44 +2110,57 @@ impl AudioView {
             }
             _ => (),
         }
-        self.saving = true;
+        // The byte-exact in-place save rides the shared save flow (spec
+        // #473): the flow owns the conflict guard, the unique no-clobber
+        // temp publish, the completion-time generation re-check and the
+        // watch-stamp observation. The baseline's full-content fingerprint
+        // re-verification rides the flow's pre-rename hook, so an interior
+        // rewrite with a stable mtime is still refused.
         let snapshot = buf.snapshot();
         let path = self.path.clone();
-        let destination = path.clone();
-        let work = cx.background_executor().spawn(async move {
-            let bytes = snapshot.encode_wav_pcm16().map_err(|e| e.to_string())?;
-            save_via_unique_temp(&destination, "wav", &bytes, Some(expected))
-                .map_err(|err| err.to_string())?;
-            Ok::<_, String>((Stamp::read(&destination), fingerprint(&bytes)))
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = work.await;
-            weak.update(cx, |this, cx| {
-                this.saving = false;
-                cx.notify();
-                match result {
-                    Ok(revision) if this.path == path && this.edit_baseline == Some(expected) => {
-                        this.shell.watch.observe(revision.0);
-                        this.file_size = revision.0.len;
-                        this.edit_baseline = Some(revision);
-                        if let Some(buf) = this.edit_buffer.as_mut() {
-                            buf.clear_dirty();
-                        }
-                        this.refresh_after_save = !this.editing;
-                        this.edit_status = Some("Saved WAV".into());
-                        Ok(())
-                    }
-                    other => {
-                        let reason = other
-                            .err()
-                            .unwrap_or_else(|| "Audio changed during save".into());
-                        this.edit_status = Some(format!("Save failed · {reason}"));
-                        Err(reason)
-                    }
+        let verify = baseline_reverify(
+            &path,
+            expected,
+            "WAV changed on disk. Export a copy to keep both versions.",
+        );
+        let plan = SavePlan::new(
+            "WAV save already in progress".into(),
+            "Audio changed during save".into(),
+            "Audio viewer closed during save".into(),
+        )
+        .with_reverify(verify);
+        self.shell.run_save(
+            cx,
+            |this| &mut this.shell,
+            Some(expected.0),
+            plan,
+            move || {
+                let bytes = snapshot
+                    .encode_wav_pcm16()
+                    .map_err(|e| SaveFailure::failed(e.to_string()))?;
+                if bytes.len() as u64 > MAX_EDIT_BYTES {
+                    return Err(SaveFailure::failed("Edited WAV exceeds the 128 MiB limit"));
                 }
-            })
-            .map_err(|e| e.to_string())?
-        })
+                Ok(bytes)
+            },
+            |this, _cx, result| match result {
+                Ok(outcome) => {
+                    this.file_size = outcome.stamp.len;
+                    this.edit_baseline = Some((outcome.stamp, fingerprint(&outcome.bytes)));
+                    if let Some(buf) = this.edit_buffer.as_mut() {
+                        buf.clear_dirty();
+                    }
+                    this.refresh_after_save = !this.editing;
+                    this.edit_status = Some("Saved WAV".into());
+                    Ok(())
+                }
+                Err(failure) => {
+                    let reason = failure.message();
+                    this.edit_status = Some(format!("Save failed · {reason}"));
+                    Err(reason)
+                }
+            },
+        )
     }
 
     /// Conflict-checked atomic in-place save for `InPlaceFfmpeg` formats
@@ -2166,10 +2179,10 @@ impl AudioView {
             cx.notify();
             return Task::ready(Err(reason));
         };
-        if self.saving {
+        if self.shell.flow.is_saving() {
             return Task::ready(Err("Save already in progress".into()));
         }
-        self.saving = true;
+        self.shell.flow.try_begin("Save already in progress").ok();
         let snapshot = buf.snapshot();
         let format = self.format.clone();
         let path = self.path.clone();
@@ -2182,7 +2195,7 @@ impl AudioView {
         cx.spawn(async move |weak, cx| {
             let result = work.await;
             weak.update(cx, |this, cx| {
-                this.saving = false;
+                this.shell.flow.finish();
                 cx.notify();
                 match result {
                     Ok(revision) if this.path == path && this.edit_baseline == Some(expected) => {
@@ -2575,7 +2588,7 @@ impl AudioView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_dirty() && !self.saving {
+        if !self.is_dirty() && !self.shell.flow.is_saving() {
             self.edit_buffer = None;
             self.tag_fields = None;
             self.show_tags = false;
@@ -3689,51 +3702,28 @@ fn unique_temp_path(path: &Path, label: &str) -> PathBuf {
     ))
 }
 
-/// Write `bytes` to `path` atomically: create a unique temp file exclusively
-/// (no-clobber), write, then rename over `path`. The temp is removed if any
-/// step fails.
-fn save_via_unique_temp(
+/// The load-baseline re-verification both in-place save paths ride the
+/// flow's pre-rename hook (spec #473): the target must still be editable,
+/// the load-time `Stamp` must hold, and the full-content fingerprint must
+/// match — so an interior rewrite with a stable mtime and size is still
+/// refused. Returns the hook the `SavePlan` carries.
+fn baseline_reverify(
     path: &Path,
-    label: &str,
-    bytes: &[u8],
-    expected: Option<(Stamp, u64)>,
-) -> anyhow::Result<()> {
-    let tmp = unique_temp_path(path, label);
-    let mut options = fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.write(true).create_new(true).open(&tmp)?;
-    let result = (|| {
-        anyhow::ensure!(
-            bytes.len() as u64 <= MAX_EDIT_BYTES,
-            "Edited WAV exceeds the 128 MiB limit"
-        );
-        file.write_all(bytes)?;
-        if expected.is_some() {
-            file.set_permissions(fs::metadata(path)?.permissions())?;
+    expected: (Stamp, u64),
+    mismatch: &'static str,
+) -> std::sync::Arc<dyn Fn() -> Result<(), SaveFailure> + Send + Sync> {
+    let path = path.to_path_buf();
+    std::sync::Arc::new(move || {
+        editable_info(&path).map_err(|e| SaveFailure::failed(e.to_string()))?;
+        crate::file_watch::check_save_conflict(&path, Some(expected.0))
+            .map_err(SaveFailure::Conflict)?;
+        if fingerprint(&read_edit_bytes(&path).map_err(|e| SaveFailure::failed(e.to_string()))?)
+            != expected.1
+        {
+            return Err(SaveFailure::Conflict(mismatch.into()));
         }
-        file.sync_all()?;
-        if let Some((stamp, hash)) = expected {
-            editable_info(path)?;
-            crate::file_watch::check_save_conflict(path, Some(stamp))
-                .map_err(anyhow::Error::msg)?;
-            anyhow::ensure!(
-                fingerprint(&read_edit_bytes(path)?) == hash,
-                "WAV changed on disk. Export a copy to keep both versions."
-            );
-            crate::file_watch::check_save_conflict(path, Some(stamp))
-                .map_err(anyhow::Error::msg)?;
-        }
-        fs::rename(&tmp, path)?;
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    })
 }
 
 #[cfg(test)]
@@ -3741,19 +3731,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wav_save_temp_names_are_unique_and_leave_no_debris() {
+    fn wav_saves_publish_through_the_shared_flow_and_leave_no_debris() {
         let dir = std::env::temp_dir().join(format!("omni-audio-tmp-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clip.wav");
-        // Per-invocation names never collide, so overlapping saves cannot
-        // truncate each other's temp file.
-        assert_ne!(
-            unique_temp_path(&path, "wav"),
-            unique_temp_path(&path, "wav")
+        let baseline = (Stamp::read(&path), fingerprint(b""));
+        let verify = baseline_reverify(
+            &path,
+            baseline,
+            "WAV changed on disk. Export a copy to keep both versions.",
         );
-        save_via_unique_temp(&path, "wav", b"first", None).unwrap();
-        save_via_unique_temp(&path, "wav", b"second", None).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"second");
+        // Baseline (0, empty) vs a missing file: the stamp guard refuses
+        // before any temp file exists.
+        assert!(
+            crate::save_flow::publish_bytes(
+                &path,
+                b"first".to_vec(),
+                Some(baseline.0),
+                Some(&*verify)
+            )
+            .is_err()
+        );
+        assert!(!path.exists());
+        assert!(
+            !dir.read_dir().unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp")),
+            "a refused save must not leave temp debris"
+        );
+        fs::write(&path, &rising_sine_wav_bytes()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let baseline = (Stamp::read(&path), fingerprint(&original));
+        let verify = baseline_reverify(
+            &path,
+            baseline,
+            "WAV changed on disk. Export a copy to keep both versions.",
+        );
+        // A real WAV publishes byte-exactly through the flow.
+        crate::save_flow::publish_bytes(&path, original.clone(), Some(baseline.0), Some(&*verify))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
         let leftovers = fs::read_dir(&dir).unwrap().count();
         assert_eq!(leftovers, 1, "temp files must not outlive the save");
         fs::remove_dir_all(dir).unwrap();
@@ -3922,10 +3941,31 @@ mod tests {
         let mut watch = crate::file_watch::FileWatch::for_path(path.clone());
         watch.observe(Stamp::read(&path));
         let encoded = buffer.encode_wav_pcm16().unwrap();
-        assert!(save_via_unique_temp(&path, "wav", &encoded, Some(baseline)).is_err());
+        let verify = baseline_reverify(
+            &path,
+            baseline,
+            "WAV changed on disk. Export a copy to keep both versions.",
+        );
+        assert!(
+            crate::save_flow::publish_bytes(
+                &path,
+                encoded.clone(),
+                Some(baseline.0),
+                Some(&*verify)
+            )
+            .is_err()
+        );
         // Even a matching mtime and head/tail fingerprint cannot hide an interior change.
         let same_metadata = (Stamp::read(&path), baseline.1);
-        assert!(save_via_unique_temp(&path, "wav", &encoded, Some(same_metadata)).is_err());
+        let verify = baseline_reverify(
+            &path,
+            same_metadata,
+            "WAV changed on disk. Export a copy to keep both versions.",
+        );
+        assert!(
+            crate::save_flow::publish_bytes(&path, encoded, Some(same_metadata.0), Some(&*verify))
+                .is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), original);
         assert!(buffer.is_dirty());
     }
