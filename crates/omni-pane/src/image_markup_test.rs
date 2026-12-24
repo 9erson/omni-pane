@@ -337,3 +337,35 @@ fn signatures_place_from_the_shared_encrypted_library(cx: &mut TestAppContext) {
         assert_eq!(view.markup_test_items().len(), 1);
     });
 }
+
+#[gpui::test]
+fn undo_clears_open_callout_editor_before_commit(cx: &mut TestAppContext) {
+    let h = harness(cx, "callout-undo");
+    let first = MarkupItem::text(DEFAULT_COLOR, (0.1, 0.1, 0.3, 0.2), "first").unwrap();
+    let second = MarkupItem::text(PALETTE[1], (0.4, 0.4, 0.3, 0.2), "second").unwrap();
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.markup_test_place(first.clone(), window, cx);
+                view.markup_test_place(second, window, cx);
+                view.markup_test_open_callout(1, window, cx);
+                assert!(view.markup_test_callout_open());
+            });
+        })
+        .unwrap();
+
+    h.run(cx, ImageViewCommand::Undo);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(
+                    !view.markup_test_callout_open(),
+                    "history change drops the stale callout editor"
+                );
+                view.commit_callout(window, cx);
+                assert_eq!(view.markup_test_items(), vec![first]);
+            });
+        })
+        .unwrap();
+}

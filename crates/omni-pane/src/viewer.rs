@@ -27,7 +27,7 @@ use image::{DynamicImage, Frame, ImageReader, Rgba, RgbaImage, imageops};
 use omni_core::{
     Id, MediaState, Resource, ZoomState,
     image_edit::{
-        DEFAULT_IMAGE_DPI, ImageBackdrop, ImageEditOp, ImageEdits, SavePlan, png_is_animated,
+        DEFAULT_IMAGE_DPI, ImageBackdrop, ImageEditOp, ImageEdits, SavePlan, png_file_is_animated,
         save_plan,
     },
     image_export::{ExportFormat, ExportSettings},
@@ -452,6 +452,56 @@ fn inject_color_profile(
         }
     }
     bytes
+}
+
+/// Encode edited pixels in `format` with session DPI override, ICC color
+/// profile tag, and pending keyword edits. Shared by `save_edits` and
+/// `save_copy` so both paths preserve identical metadata.
+fn encode_edited_bytes(
+    edited: RgbaImage,
+    format: &str,
+    edits: &ImageEdits,
+    embedded: Option<&(String, Vec<u8>)>,
+    words: &[String],
+    words_changed: bool,
+) -> Result<Vec<u8>, crate::save_flow::SaveFailure> {
+    let bytes = encode_image_bytes(edited, format)?;
+    let bytes = match edits.dpi_override() {
+        // A resolution-only edit rides along in the bytes when
+        // the format can carry it; otherwise the pixels already
+        // tell the whole story.
+        Some(dpi) if omni_core::image_edit::resolution_writable(format) => {
+            inject_resolution(bytes, format, dpi).map_err(crate::save_flow::SaveFailure::failed)?
+        }
+        _ => bytes,
+    };
+    let bytes = inject_color_profile(bytes, format, edits, embedded);
+    metadata::with_keywords(bytes, words, words_changed)
+}
+
+/// Write `bytes` to `destination` without overwriting an existing file;
+/// removes the partially created file if writing fails.
+fn write_bytes_exclusive(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "Refusing to overwrite an existing output: {}",
+                    destination.display()
+                )
+            } else {
+                e.to_string()
+            }
+        })?;
+    use std::io::Write as _;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        let _ = fs::remove_file(destination);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 fn load_oriented_render_image(
@@ -2600,13 +2650,10 @@ impl ImageView {
     }
 
     /// Whether the file is an animated PNG: the animation probe covers GIF
-    /// and WebP only, so PNG bytes are checked for the `acTL` chunk
-    /// directly. A full read, so this runs only on explicit save paths.
+    /// and WebP only, so PNG chunk headers are scanned up to `IDAT` for
+    /// `acTL` without reading pixel payloads.
     fn animated_png(&self) -> bool {
-        self.format == "PNG"
-            && fs::read(&self.path)
-                .map(|bytes| png_is_animated(&bytes))
-                .unwrap_or(false)
+        self.format == "PNG" && png_file_is_animated(&self.path)
     }
 
     /// Explicit save (⌘S / Save Image, #447): decode the file's current
@@ -2651,19 +2698,14 @@ impl ImageView {
                 let source = omni_core::media_transforms::decode_upright(&path)
                     .map_err(crate::save_flow::SaveFailure::failed)?;
                 let edited = edits.apply_to_pixels(source, 1.0);
-                let bytes = encode_image_bytes(edited, &format)?;
-                let bytes = match edits.dpi_override() {
-                    // A resolution-only edit rides along in the bytes when
-                    // the format can carry it; otherwise the pixels already
-                    // tell the whole story.
-                    Some(dpi) if omni_core::image_edit::resolution_writable(&format) => {
-                        inject_resolution(bytes, &format, dpi)
-                            .map_err(crate::save_flow::SaveFailure::failed)?
-                    }
-                    _ => bytes,
-                };
-                let bytes = inject_color_profile(bytes, &format, &edits, embedded.as_ref());
-                metadata::with_keywords(bytes, &words, words_changed)
+                encode_edited_bytes(
+                    edited,
+                    &format,
+                    &edits,
+                    embedded.as_ref(),
+                    &words,
+                    words_changed,
+                )
             },
             |this, cx, result| match result {
                 Ok(outcome) => {
@@ -2731,13 +2773,13 @@ impl ImageView {
         let words = self.keywords.draft.list().to_vec();
         let words_changed = self.keywords.draft.is_dirty();
         let animated = self.animated_source();
+        let flattens =
+            self.edits.removes_background() && !omni_core::image_edit::alpha_writable(&self.format);
         let result = || -> Result<PathBuf, String> {
             match save_plan(&self.format, animated) {
                 SavePlan::InPlace => {}
                 SavePlan::CopyOnly { reason } => return Err(reason.to_owned()),
             }
-            let flattens = self.edits.removes_background()
-                && !omni_core::image_edit::alpha_writable(&self.format);
             if flattens {
                 omni_core::media_transforms::edited_png_copy_path(&self.path)
             } else {
@@ -2757,6 +2799,12 @@ impl ImageView {
         cx.notify();
         let path = self.path.clone();
         let edits = self.edits.clone();
+        let out_format = if flattens {
+            "PNG".to_owned()
+        } else {
+            self.format.clone()
+        };
+        let embedded = self.embedded_profile.clone();
         // A multi-page TIFF's session edits belong to the page on screen, so
         // the copy carries that one page's edited pixels — the same "shown
         // view, source untouched" semantics as an animation frame copy.
@@ -2771,15 +2819,17 @@ impl ImageView {
                 None => omni_core::media_transforms::decode_upright(&path)?,
             };
             let edited = edits.apply_to_pixels(source, 1.0);
-            omni_core::media_transforms::export_rgba(edited, &destination)?;
-            if !words.is_empty() {
-                // The copy was just created by this job; rewriting it in
-                // place can't clobber anything else.
-                let bytes = fs::read(&destination).map_err(|e| e.to_string())?;
-                let bytes = metadata::with_keywords(bytes, &words, words_changed)
-                    .map_err(|failure| failure.message())?;
-                fs::write(&destination, bytes).map_err(|e| e.to_string())?;
-            }
+            omni_core::media_transforms::plan_export(&destination, edited.dimensions())?;
+            let bytes = encode_edited_bytes(
+                edited,
+                &out_format,
+                &edits,
+                embedded.as_ref(),
+                &words,
+                words_changed,
+            )
+            .map_err(|failure| failure.message())?;
+            write_bytes_exclusive(&destination, &bytes)?;
             Ok(destination)
         });
         cx.spawn(async move |weak, cx| {

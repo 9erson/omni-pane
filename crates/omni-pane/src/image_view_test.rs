@@ -254,17 +254,21 @@ fn checkerboard_follows_the_alpha_signal(cx: &mut TestAppContext) {
     assert!(!cx.update(|cx| view.read(cx).shows_checkerboard()));
 }
 
-/// The decoded dimensions of a PNG on the clipboard, if any.
-fn clipboard_png(cx: &mut TestAppContext) -> Option<(u32, u32)> {
+/// The decoded RGBA image of a PNG on the clipboard, if any.
+fn clipboard_rgba(cx: &mut TestAppContext) -> Option<image::RgbaImage> {
     let item = cx.read_from_clipboard()?;
     item.entries().iter().find_map(|entry| match entry {
         gpui::ClipboardEntry::Image(image) => {
             assert_eq!(image.format, gpui::ImageFormat::Png);
-            let decoded = image::load_from_memory(&image.bytes).unwrap();
-            Some((decoded.width(), decoded.height()))
+            Some(image::load_from_memory(&image.bytes).unwrap().to_rgba8())
         }
         _ => None,
     })
+}
+
+/// The decoded dimensions of a PNG on the clipboard, if any.
+fn clipboard_png(cx: &mut TestAppContext) -> Option<(u32, u32)> {
+    clipboard_rgba(cx).map(|img| img.dimensions())
 }
 
 #[gpui::test]
@@ -1476,6 +1480,90 @@ fn save_copy_writes_a_sibling_and_keeps_the_session_dirty(cx: &mut TestAppContex
     assert!(h.dir.join("a-edited-1.png").exists());
 }
 
+#[gpui::test]
+fn save_copy_preserves_dpi_override_and_icc_profile(cx: &mut TestAppContext) {
+    let h = harness(cx, "edit-copy-meta", "a.png", |dir| {
+        png(&dir.join("a.png"), 40, 30);
+    });
+    let p3 = omni_core::image_colorsync::named_space_icc_data("kCGColorSpaceDisplayP3")
+        .expect("host Display P3 profile");
+    let profiles = h.dir.join("p3-profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(profiles.join("Display P3.icc"), &p3).unwrap();
+    h.run(
+        cx,
+        ImageViewCommand::ResizeTo {
+            width: 40,
+            height: 30,
+            resample: false,
+            dpi: 144,
+        },
+    );
+    let view = h.view(cx);
+    cx.update(|cx| {
+        view.update(cx, |image, cx| {
+            image.open_profile_picker_from(
+                crate::viewer_commands::ProfileMode::Assign,
+                &[profiles],
+                cx,
+            );
+        });
+    });
+    h.run(
+        cx,
+        ImageViewCommand::CommitProfile {
+            mode: crate::viewer_commands::ProfileMode::Assign,
+            index: 0,
+        },
+    );
+    h.run(cx, ImageViewCommand::SaveCopy);
+    let bytes = std::fs::read(h.dir.join("a-edited.png")).unwrap();
+    let at = bytes
+        .windows(4)
+        .position(|w| w == b"pHYs")
+        .expect("the saved copy carries a pHYs chunk");
+    let meters = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+    assert_eq!(meters, 5669, "144 dpi ≈ 5669 px/m");
+    let (name, extracted) =
+        omni_core::image_color::png_extract_icc(&bytes).expect("the saved copy carries an ICC tag");
+    assert!(
+        name.contains("Display P3"),
+        "unexpected profile name: {name}"
+    );
+    assert_eq!(extracted, p3);
+}
+
+#[gpui::test]
+fn adjust_size_opens_with_displayed_dimensions_and_session_dpi(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize-displayed", "a.png", |dir| {
+        png(&dir.join("a.png"), 40, 30)
+    });
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    h.run(
+        cx,
+        ImageViewCommand::ResizeTo {
+            width: 30,
+            height: 40,
+            resample: false,
+            dpi: 144,
+        },
+    );
+    h.run(cx, ImageViewCommand::OpenResize);
+    let view = h.view(cx);
+    let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
+    assert_eq!(
+        fields,
+        (
+            "30".into(),
+            "40".into(),
+            "px".into(),
+            "144".into(),
+            true,
+            true
+        )
+    );
+}
+
 // --- #449: selection tools ---
 
 impl Harness {
@@ -1760,6 +1848,35 @@ fn copy_selection_puts_the_selected_pixels_on_the_clipboard(cx: &mut TestAppCont
     assert_eq!(cx.update(|cx| view.read(cx).selection_bounds()), None);
     h.run(cx, ImageViewCommand::Undo);
     assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+}
+
+#[gpui::test]
+fn cut_selection_copies_original_opaque_pixels_and_clears_canvas(cx: &mut TestAppContext) {
+    let h = harness(cx, "sel-cut-pixels", "a.png", |dir| {
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 30, 40, 255]))
+            .save(dir.join("a.png"))
+            .unwrap();
+    });
+    h.run(cx, ImageViewCommand::SelectRectangle);
+    h.drag(cx, (5.0, 5.0), (15.0, 15.0));
+    h.run(cx, ImageViewCommand::CutSelection);
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    let copied = clipboard_rgba(cx).expect("cut populates clipboard PNG");
+    assert_eq!(copied.dimensions(), (10, 10));
+    assert!(
+        copied.pixels().all(|p| p.0 == [200, 30, 40, 255]),
+        "cut must extract the original opaque pixels, not cleared alpha-0 pixels"
+    );
+    h.run(cx, ImageViewCommand::SaveEdits);
+    let saved = image::open(h.dir.join("a.png")).unwrap().to_rgba8();
+    assert_eq!(saved.get_pixel(8, 8).0[3], 0, "selection area is cleared");
+    assert_eq!(
+        saved.get_pixel(0, 0).0,
+        [200, 30, 40, 255],
+        "pixels outside selection stay opaque"
+    );
 }
 
 // --- #450: Adjust Color panel ---

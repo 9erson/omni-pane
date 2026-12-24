@@ -179,6 +179,8 @@ impl ImageView {
         self.markup.selected = None;
         self.markup.drag = None;
         self.markup.draft = None;
+        self.markup.callout = None;
+        self.callout_sub = None;
         self.markup.poly_points.clear();
         self.clamp_current_pan();
     }

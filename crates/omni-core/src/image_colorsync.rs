@@ -131,7 +131,9 @@ fn source_space(source: Option<&[u8]>) -> Option<CFRetained<CGColorSpace>> {
 /// Draw `rgba` (tagged `source`) into a bitmap context in `target`, with
 /// the fixed relative-colorimetric intent. The context layout mirrors the
 /// decode path: RGBA8, big-endian, premultiplied-last — memory-order
-/// R,G,B,A bytes.
+/// R,G,B,A bytes. Because `RgbaImage` holds straight alpha, match with
+/// alpha forced opaque (no premultiply rounding loss, no alpha=0 div-by-zero)
+/// and restore each pixel's original alpha afterward.
 #[cfg(target_os = "macos")]
 fn draw_through(
     rgba: &RgbaImage,
@@ -142,9 +144,14 @@ fn draw_through(
     if width == 0 || height == 0 {
         return None;
     }
+    let alphas: Vec<u8> = rgba.pixels().map(|p| p[3]).collect();
+    let mut opaque = rgba.as_raw().clone();
+    for pixel in opaque.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
     let bitmap_bits = CGImageByteOrderInfo::Order32Big.0 | CGImageAlphaInfo::PremultipliedLast.0;
     let bitmap_info = CGBitmapInfo::from_bits_retain(bitmap_bits);
-    let provider_data = CFData::from_bytes(rgba.as_raw());
+    let provider_data = CFData::from_bytes(&opaque);
     let provider = CGDataProvider::with_cf_data(Some(&provider_data));
     // SAFETY: the provider outlives the image (owned by `provider`), and
     // the null decode array means "no decode mapping".
@@ -184,12 +191,17 @@ fn draw_through(
     let out_width = CGBitmapContextGetWidth(Some(&context));
     let out_height = CGBitmapContextGetHeight(Some(&context));
     let data = CGBitmapContextGetData(Some(&context));
-    if out_width == 0 || out_height == 0 || data.is_null() {
+    if out_width == 0 || out_height == 0 || data.is_null() || out_width * out_height != alphas.len()
+    {
         return None;
     }
-    let bytes =
-        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), out_width * out_height * 4) };
-    RgbaImage::from_raw(out_width as u32, out_height as u32, bytes.to_vec())
+    let mut bytes =
+        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), out_width * out_height * 4) }
+            .to_vec();
+    for (pixel, alpha) in bytes.chunks_exact_mut(4).zip(alphas) {
+        pixel[3] = alpha;
+    }
+    RgbaImage::from_raw(out_width as u32, out_height as u32, bytes)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -298,6 +310,39 @@ mod tests {
             red[0] >= 245 && red[1] <= 30 && red[2] <= 60,
             "the match should land near sRGB red, got {red:?}"
         );
+    }
+
+    #[test]
+    fn semi_transparent_pixels_match_opaque_rgb_and_keep_alpha() {
+        // Straight-alpha semi-transparent pixels must match the exact same
+        // RGB as opaque pixels across every ColorSync entry point, with
+        // alpha preserved untouched and alpha=0 safe (no NaN/div-by-zero).
+        let p3 = p3_icc();
+        let mut source = RgbaImage::new(4, 1);
+        source.put_pixel(0, 0, image::Rgba([234, 51, 35, 255]));
+        source.put_pixel(1, 0, image::Rgba([234, 51, 35, 128]));
+        source.put_pixel(2, 0, image::Rgba([234, 51, 35, 16]));
+        source.put_pixel(3, 0, image::Rgba([234, 51, 35, 0]));
+
+        for (label, matched) in [
+            ("to_srgb", to_srgb(&source, Some(&p3)).expect("to_srgb")),
+            (
+                "convert_pixels",
+                convert_pixels(&source, None, &p3).expect("convert_pixels"),
+            ),
+            ("soft_proof", soft_proof(&source, &p3).expect("soft_proof")),
+        ] {
+            let opaque = pixel(&matched, 0, 0);
+            for (x, expected_alpha) in [(1, 128), (2, 16), (3, 0)] {
+                let got = pixel(&matched, x, 0);
+                assert_eq!(got[3], expected_alpha, "{label} pixel {x} alpha");
+                assert_eq!(
+                    &got[..3],
+                    &opaque[..3],
+                    "{label} pixel {x} straight RGB must match opaque {opaque:?}, got {got:?}"
+                );
+            }
+        }
     }
 
     #[test]

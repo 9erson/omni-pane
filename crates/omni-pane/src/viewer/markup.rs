@@ -970,4 +970,18 @@ impl ImageView {
     pub(crate) fn markup_test_items(&self) -> Vec<MarkupItem> {
         self.markup_items()
     }
+
+    /// Open the inline callout editor on `index` (test seam).
+    pub(crate) fn markup_test_open_callout(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_callout_editor(index, window, cx);
+    }
+
+    pub(crate) fn markup_test_callout_open(&self) -> bool {
+        self.markup.callout.is_some()
+    }
 }

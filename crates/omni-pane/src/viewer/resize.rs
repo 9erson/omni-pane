@@ -51,10 +51,11 @@ impl ImageView {
         if !self.can_resize() {
             return;
         }
-        let Some(original) = self.dimensions else {
+        let Some(displayed) = self.display_dimensions() else {
             return;
         };
-        let sheet = AdjustSize::new(original, DEFAULT_IMAGE_DPI);
+        let dpi = self.edits.dpi_override().unwrap_or(DEFAULT_IMAGE_DPI);
+        let sheet = AdjustSize::new(displayed, dpi);
         let field = |value: String, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut state = InputState::new(window, cx);

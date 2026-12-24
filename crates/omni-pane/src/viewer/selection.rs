@@ -198,6 +198,10 @@ impl ImageView {
         let Some(selection) = self.selection.committed.clone() else {
             return;
         };
+        let Some(job) = self.pixel_job() else {
+            return;
+        };
+        let edits = self.edits.clone();
         if cut {
             self.apply_edit(
                 omni_core::image_edit::ImageEditOp::ClearSelection(selection.clone()),
@@ -206,10 +210,6 @@ impl ImageView {
             );
             self.selection.committed = None;
         }
-        let Some(job) = self.pixel_job() else {
-            return;
-        };
-        let edits = self.edits.clone();
         let work = cx.background_executor().spawn(async move {
             let pixels = (job.decode)()?;
             let pixels = edits.apply_to_pixels(pixels, 1.0);

@@ -154,6 +154,24 @@ pub(crate) mod native {
     const ONE_COMPONENT_8: u32 = u32::from_be_bytes(*b"L008");
     const ONE_COMPONENT_32_FLOAT: u32 = u32::from_be_bytes(*b"L00f");
 
+    /// Format an Objective-C out-error, if Vision populated one.
+    ///
+    /// # Safety
+    /// If non-null, `error` must point to a valid `NSError` in the current
+    /// autorelease pool.
+    unsafe fn format_ns_error(error: *mut NSError, fallback: &str) -> String {
+        if error.is_null() {
+            return fallback.to_owned();
+        }
+        // SAFETY: caller guarantees `error` is a live autoreleased `NSError`.
+        let description = unsafe { (*error).localizedDescription() }.to_string();
+        if description.is_empty() {
+            fallback.to_owned()
+        } else {
+            format!("{fallback}: {description}")
+        }
+    }
+
     /// A request handler over an in-memory PNG of `pixels`.
     ///
     /// # Safety
@@ -164,7 +182,9 @@ pub(crate) mod native {
         let options = NSDictionary::<NSString, AnyObject>::new();
         unsafe {
             let allocated: Allocated<AnyObject> = msg_send![class!(VNImageRequestHandler), alloc];
-            Ok(msg_send![allocated, initWithData: &*data, options: &*options])
+            let handler: Option<Retained<AnyObject>> =
+                msg_send![allocated, initWithData: &*data, options: &*options];
+            handler.ok_or_else(|| "Vision could not open this image".into())
         }
     }
 
@@ -178,9 +198,17 @@ pub(crate) mod native {
     ) -> Result<Vec<Retained<AnyObject>>, String> {
         unsafe {
             let requests = NSArray::from_slice(&[request]);
-            let ok: bool = msg_send![handler, performRequests: &*requests, error: std::ptr::null_mut::<*mut NSError>()];
+            let mut error: *mut NSError = std::ptr::null_mut();
+            let ok: bool = msg_send![
+                handler,
+                performRequests: &*requests,
+                error: std::ptr::from_mut(&mut error)
+            ];
             if !ok {
-                return Err("Vision could not analyze this image".into());
+                return Err(format_ns_error(
+                    error,
+                    "Vision could not analyze this image",
+                ));
             }
             let results: Option<Retained<NSArray<AnyObject>>> = msg_send![request, results];
             Ok(results.map(|results| results.to_vec()).unwrap_or_default())
@@ -205,14 +233,18 @@ pub(crate) mod native {
             if count == 0 {
                 return Ok(None);
             }
+            let mut error: *mut NSError = std::ptr::null_mut();
             let buffer: *mut CVBuffer = msg_send![
                 &*observation,
                 generateScaledMaskForImageForInstances: &*instances,
                 fromRequestHandler: &*handler,
-                error: std::ptr::null_mut::<*mut NSError>()
+                error: std::ptr::from_mut(&mut error)
             ];
             if buffer.is_null() {
-                return Err("Vision could not build the foreground mask".into());
+                return Err(format_ns_error(
+                    error,
+                    "Vision could not build the foreground mask",
+                ));
             }
             let mask = copy_mask(buffer);
             CVPixelBufferRelease(buffer);

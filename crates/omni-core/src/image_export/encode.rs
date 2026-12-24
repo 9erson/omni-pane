@@ -102,15 +102,9 @@ pub fn encode(sequence: Sequence, settings: ExportSettings, tag: &Tag) -> Result
 }
 
 /// Color-match into sRGB, leaving alpha exactly as it was.
-fn to_srgb(mut pixels: RgbaImage, profile: &[u8]) -> Result<RgbaImage, String> {
-    let alpha: Vec<u8> = pixels.pixels().map(|p| p[3]).collect();
-    pixels.pixels_mut().for_each(|p| p[3] = 255);
-    let mut matched = crate::image_colorsync::to_srgb(&pixels, Some(profile))
-        .ok_or("Could not convert the colour profile to sRGB")?;
-    for (pixel, alpha) in matched.pixels_mut().zip(alpha) {
-        pixel[3] = alpha;
-    }
-    Ok(matched)
+fn to_srgb(pixels: RgbaImage, profile: &[u8]) -> Result<RgbaImage, String> {
+    crate::image_colorsync::to_srgb(&pixels, Some(profile))
+        .ok_or_else(|| "Could not convert the colour profile to sRGB".into())
 }
 
 #[cfg(target_os = "macos")]

@@ -534,16 +534,6 @@ impl ImageEdits {
             .any(|op| matches!(op, ImageEditOp::AddMarkup(_)))
     }
 
-    /// Whether the session recorded a color-manipulating edit (an Adjust
-    /// Color commit): the on-disk pixels no longer describe the file's
-    /// original tagged values, so an embedded profile must not be
-    /// preserved into a save.
-    pub fn color_edits_recorded(&self) -> bool {
-        self.done
-            .iter()
-            .any(|op| matches!(op, ImageEditOp::AdjustColor(_)))
-    }
-
     /// The resolution override the session records, if any: the dpi of the
     /// most recent non-resampling size change.
     pub fn dpi_override(&self) -> Option<u32> {
@@ -633,6 +623,40 @@ pub fn save_plan(format_label: &str, animated: bool) -> SavePlan {
 /// declares a single frame: rewriting such a file would drop the chunk.
 pub fn png_is_animated(bytes: &[u8]) -> bool {
     crate::viewer::apng_control(bytes).is_some()
+}
+
+/// Header-only APNG check on a file: reads the 8-byte PNG signature and
+/// walks chunk headers (seeking past chunk payloads and CRCs) until `acTL`,
+/// `IDAT`, `IEND`, EOF, or a chunk bound. Never loads pixel payloads.
+pub fn png_file_is_animated(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const MAX_CHUNKS: usize = 10_000;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut signature = [0u8; 8];
+    if file.read_exact(&mut signature).is_err() || &signature != PNG_SIGNATURE {
+        return false;
+    }
+    let mut header = [0u8; 8];
+    for _ in 0..MAX_CHUNKS {
+        if file.read_exact(&mut header).is_err() {
+            return false;
+        }
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let kind = &header[4..8];
+        if kind == b"acTL" {
+            return true;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        if file.seek(SeekFrom::Current(i64::from(length) + 4)).is_err() {
+            return false;
+        }
+    }
+    false
 }
 
 /// Which part of the crop rectangle a mouse press grabbed (#448): the four
@@ -1424,6 +1448,51 @@ mod tests {
         assert!(!png_is_animated(b"GIF89a whatever"));
     }
 
+    #[test]
+    fn png_file_is_animated_scans_headers_without_reading_idat() {
+        let dir = tempfile::tempdir().unwrap();
+        let signature: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let chunk = |kind: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut bytes = (data.len() as u32).to_be_bytes().to_vec();
+            bytes.extend_from_slice(kind);
+            bytes.extend_from_slice(data);
+            bytes.extend_from_slice(&[0, 0, 0, 0]);
+            bytes
+        };
+        let ihdr = chunk(b"IHDR", &[0; 13]);
+        let actl = chunk(b"acTL", &[0; 8]);
+        let idat = chunk(b"IDAT", &[1, 2, 3, 4]);
+
+        let animated_path = dir.path().join("anim.png");
+        let mut animated = signature.to_vec();
+        animated.extend_from_slice(&ihdr);
+        animated.extend_from_slice(&actl);
+        animated.extend_from_slice(&idat);
+        std::fs::write(&animated_path, &animated).unwrap();
+        assert!(png_file_is_animated(&animated_path));
+
+        let still_path = dir.path().join("still.png");
+        let mut still = signature.to_vec();
+        still.extend_from_slice(&ihdr);
+        still.extend_from_slice(&idat);
+        std::fs::write(&still_path, &still).unwrap();
+        assert!(!png_file_is_animated(&still_path));
+
+        // An `acTL` after `IDAT` is ignored just like `apng_control`.
+        let late_path = dir.path().join("late.png");
+        let mut late = signature.to_vec();
+        late.extend_from_slice(&ihdr);
+        late.extend_from_slice(&idat);
+        late.extend_from_slice(&actl);
+        std::fs::write(&late_path, &late).unwrap();
+        assert!(!png_file_is_animated(&late_path));
+
+        let other_path = dir.path().join("other.bin");
+        std::fs::write(&other_path, b"GIF89a whatever").unwrap();
+        assert!(!png_file_is_animated(&other_path));
+        assert!(!png_file_is_animated(&dir.path().join("missing.png")));
+    }
+
     // --- #448: crop geometry ---
 
     const CANVAS: (u32, u32) = (100, 80);
@@ -2000,12 +2069,8 @@ mod tests {
             crate::image_adjust::ColorAdjustments::default().with_exposure(0.5),
         ));
         assert_eq!(edits.session_profile().map(|(name, _)| name), Some("P3"));
-        assert!(
-            edits.color_edits_recorded(),
-            "the color edit disqualifies embedded-profile preservation"
-        );
         edits.undo();
-        assert!(!edits.color_edits_recorded());
+        assert_eq!(edits.session_profile().map(|(name, _)| name), Some("P3"));
     }
 
     // --- #454: markup as session ops ---
