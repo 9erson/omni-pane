@@ -286,3 +286,143 @@ fn structural_delete_captures_edited_cells_and_undo_restores_them(cx: &mut TestA
         "the restored edit keeps the sheet dirty"
     );
 }
+
+fn key(cx: &mut TestAppContext, window: &RootHandle, keys: &[&str]) {
+    for key in keys {
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+fn focus_grid(
+    cx: &mut TestAppContext,
+    window: &RootHandle,
+    sheet: &Entity<crate::xlsx::SheetView>,
+) {
+    window
+        .update(cx, |_, window, cx| {
+            window.focus(&sheet.read(cx).grid_focus_for_test());
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+async fn save(
+    cx: &mut TestAppContext,
+    sheet: &Entity<crate::xlsx::SheetView>,
+    path: &PathBuf,
+) -> String {
+    let task = cx.update(|cx| sheet.update(cx, |sheet, cx| sheet.save_edits(cx)));
+    task.await.expect("save");
+    cx.run_until_parked();
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[gpui::test]
+async fn structural_edits_save_and_cmd_z_redo_round_trip(cx: &mut TestAppContext) {
+    let original = "id,name\r\n1,\"Ann, B\"\r\n2,Cy";
+    let (window, path, workspace) = workspace_window(cx, "save.csv", original.as_bytes());
+    let sheet = sheet_view(cx, &workspace);
+    focus_grid(cx, &window, &sheet);
+
+    // Insert above row 2, fill it, insert a column, drop the last row.
+    key(cx, &window, &["down", "down"]);
+    sheet_cmd(cx, &window, &workspace, SheetCommand::InsertRow);
+    key(cx, &window, &["9", "enter", "up"]);
+    sheet_cmd(cx, &window, &workspace, SheetCommand::InsertColumn);
+    key(cx, &window, &["cmd-down"]);
+    sheet_cmd(cx, &window, &workspace, SheetCommand::DeleteRow);
+    let edited = ",id,name\r\n,1,\"Ann, B\"\r\n,9,";
+    assert_eq!(save(cx, &sheet, &path).await, edited);
+    assert!(!cx.update(|cx| sheet.read(cx).is_dirty()));
+
+    // The Source panel reads through the same mapping.
+    window
+        .update(cx, |_, window, cx| {
+            sheet.update(cx, |sheet, cx| sheet.toggle_source_for_test(window, cx));
+        })
+        .unwrap();
+    key(cx, &window, &["cmd-up", "down", "down"]);
+
+    // ⌘Z on the grid walks all four steps back to the loaded bytes.
+    key(cx, &window, &["cmd-z", "cmd-z", "cmd-z", "cmd-z"]);
+    assert!(!cx.update(|cx| sheet.read(cx).can_undo()));
+    assert_eq!(cx.update(|cx| sheet.read(cx).grid_shape_for_test()), (3, 2));
+    assert_eq!(save(cx, &sheet, &path).await, original);
+
+    // ⌘⇧Z applies every step exactly once.
+    key(
+        cx,
+        &window,
+        &["cmd-shift-z", "cmd-shift-z", "cmd-shift-z", "cmd-shift-z"],
+    );
+    assert_eq!(cx.update(|cx| sheet.read(cx).undo_step_count_for_test()), 4);
+    assert_eq!(cx.update(|cx| sheet.read(cx).grid_shape_for_test()), (3, 3));
+    assert_eq!(save(cx, &sheet, &path).await, edited);
+}
+
+#[gpui::test]
+fn structural_verbs_follow_the_sorted_row_and_protect_open_edits(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = workspace_window(cx, "sorted.csv", b"3\n1\n2\n");
+    let sheet = sheet_view(cx, &workspace);
+    focus_grid(cx, &window, &sheet);
+    let value = |cx: &TestAppContext, r| cx.update(|cx| sheet.read(cx).cell_value_for_test(r, 0));
+    let at = |cx: &TestAppContext| cx.update(|cx| sheet.read(cx).selection_source_for_test());
+
+    // Nothing selected: nothing is deleted.
+    sheet_cmd(cx, &window, &workspace, SheetCommand::DeleteRow);
+    assert_eq!(cx.update(|cx| sheet.read(cx).grid_shape_for_test()), (3, 1));
+
+    // Sorted 1,2,3: deleting the first visible row moves on to 2.
+    cx.update(|cx| sheet.update(cx, |sheet, _| sheet.sort_column_for_test(0, false)));
+    key(cx, &window, &["cmd-up"]);
+    assert_eq!(at(cx), Some((1, 0)));
+    sheet_cmd(cx, &window, &workspace, SheetCommand::DeleteRow);
+    assert_eq!((value(cx, 0), value(cx, 1)), ("3".into(), "2".into()));
+    assert_eq!(at(cx), Some((1, 0)), "the selection sits on 2");
+
+    // The last column and row stay.
+    sheet_cmd(cx, &window, &workspace, SheetCommand::DeleteColumn);
+    sheet_cmd(cx, &window, &workspace, SheetCommand::DeleteRow);
+    sheet_cmd(cx, &window, &workspace, SheetCommand::DeleteRow);
+    assert_eq!(cx.update(|cx| sheet.read(cx).grid_shape_for_test()), (1, 1));
+
+    // An open cell edit commits before the structure changes.
+    key(cx, &window, &["7"]);
+    sheet_cmd(cx, &window, &workspace, SheetCommand::InsertRow);
+    assert_eq!(value(cx, 1), "7");
+}
+
+#[gpui::test]
+async fn structural_edits_on_a_refused_workbook_leave_it_untouched(cx: &mut TestAppContext) {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let ws = book.add_worksheet();
+    ws.write_string(0, 0, "a").unwrap();
+    ws.write_string(1, 0, "b").unwrap();
+    let bytes = book.save_to_buffer().unwrap();
+    let (window, path, workspace) = workspace_window(cx, "book.xlsx", &bytes);
+    let sheet = sheet_view(cx, &workspace);
+    sheet_cmd(cx, &window, &workspace, SheetCommand::InsertRow);
+    let task = cx.update(|cx| sheet.update(cx, |sheet, cx| sheet.save_edits(cx)));
+    assert!(task.await.is_err());
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(cx.update(|cx| sheet.read(cx).is_dirty()));
+
+    // Discarding exported edits brings the original structure back too.
+    window
+        .update(cx, |_, window, cx| {
+            sheet.update(cx, |sheet, cx| sheet.discard_exported_for_test(window, cx));
+        })
+        .unwrap();
+    assert_eq!(cx.update(|cx| sheet.read(cx).grid_shape_for_test()), (2, 1));
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).cell_value_for_test(0, 0)),
+        "a"
+    );
+    assert!(!cx.update(|cx| sheet.read(cx).is_dirty()));
+}

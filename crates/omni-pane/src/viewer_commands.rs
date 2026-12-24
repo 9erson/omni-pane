@@ -214,6 +214,10 @@ pub(crate) enum SheetCommand {
     /// refocus the grid (#417). Bound to Escape while the cell-edit input
     /// is focused.
     CancelCellEdit,
+    /// Undo one cell edit, paste or structural change (⌘Z on the grid).
+    Undo,
+    /// Redo it (⌘⇧Z on the grid).
+    Redo,
     /// Insert a row above the selection head's row (#529). No default
     /// keybinding.
     InsertRow,

@@ -676,6 +676,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         sheet(SheetCommand::SaveEdits),
         CommandScope::Viewer(ViewerKind::Sheet),
     ),
+    spec(
+        "Undo Sheet Edit",
+        sheet(SheetCommand::Undo),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Redo Sheet Edit",
+        sheet(SheetCommand::Redo),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
     // #529: structural verbs. Registry rows so palette, shortcuts sheet
     // and the generated context menu share one truth (ADR-0001); no
     // default keybindings anywhere.

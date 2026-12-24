@@ -143,3 +143,70 @@ fn filter_chips_narrow_and_un_narrow_visible_rows(cx: &mut TestAppContext) {
     );
     let _ = &window;
 }
+
+#[gpui::test]
+fn editing_a_chip_and_filtered_out_edits_keep_a_valid_selection(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = workspace_window(cx, "edit.csv", b"5\n150\n250\n350\n450\n");
+    let sheet = sheet_view(cx, &workspace);
+    sheet.update(cx, |sheet, _| {
+        sheet.add_filter_for_test(0, FilterOp::Gt, "100");
+    });
+    window
+        .update(cx, |_, window, cx| {
+            sheet.update(cx, |sheet, cx| {
+                sheet.edit_filter_for_test(0, "200", window, cx);
+            });
+        })
+        .unwrap();
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).filter_chips_for_test()),
+        vec!["A > 200".to_string()]
+    );
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).visual_order_for_test()),
+        [2, 3, 4]
+    );
+
+    let key = |cx: &mut TestAppContext, key: &str| {
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    window
+        .update(cx, |_, window, cx| {
+            sheet.update(cx, |sheet, cx| {
+                sheet.apply_sheet_command(
+                    crate::viewer_commands::SheetCommand::ToggleEdit,
+                    window,
+                    cx,
+                );
+            });
+            window.focus(&sheet.read(cx).grid_focus_for_test());
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // The edit filters its own row out: Enter lands on the row now there.
+    key(cx, "cmd-down");
+    key(cx, "up");
+    for k in ["7", "enter"] {
+        key(cx, k);
+    }
+    let at = |cx: &TestAppContext| cx.update(|cx| sheet.read(cx).selection_source_for_test());
+    assert_eq!(at(cx), Some((4, 0)));
+    // The last visible row leaves too; the selection stays inside the grid.
+    for k in ["7", "enter"] {
+        key(cx, k);
+    }
+    assert_eq!(at(cx), Some((2, 0)));
+    assert!(cx.update(|cx| sheet.read(cx).selection_label()).is_some());
+    // Undo brings the rows back into view.
+    key(cx, "cmd-z");
+    key(cx, "cmd-z");
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).visual_order_for_test()),
+        [2, 3, 4]
+    );
+}

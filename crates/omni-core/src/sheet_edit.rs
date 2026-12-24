@@ -29,6 +29,64 @@ impl StructureOp {
             StructureOp::DeleteRows { .. } | StructureOp::DeleteCols { .. }
         )
     }
+
+    /// The op that puts every surviving cell back where it was.
+    pub fn inverse(self) -> Self {
+        match self {
+            StructureOp::InsertRows { at, count } => StructureOp::DeleteRows { at, count },
+            StructureOp::DeleteRows { at, count } => StructureOp::InsertRows { at, count },
+            StructureOp::InsertCols { at, count } => StructureOp::DeleteCols { at, count },
+            StructureOp::DeleteCols { at, count } => StructureOp::InsertCols { at, count },
+        }
+    }
+
+    /// Where a cell lands after this op, or `None` when it is deleted.
+    pub fn map(self, coord: CellCoord) -> Option<CellCoord> {
+        let insert = |i: usize, at: usize, count: usize| if i >= at { i + count } else { i };
+        let delete = |i: usize, at: usize, count: usize| {
+            if i < at {
+                Some(i)
+            } else {
+                (i >= at + count).then(|| i - count)
+            }
+        };
+        let CellCoord { row, col } = coord;
+        Some(match self {
+            StructureOp::InsertRows { at, count } => CellCoord {
+                row: insert(row, at, count),
+                col,
+            },
+            StructureOp::DeleteRows { at, count } => CellCoord {
+                row: delete(row, at, count)?,
+                col,
+            },
+            StructureOp::InsertCols { at, count } => CellCoord {
+                row,
+                col: insert(col, at, count),
+            },
+            StructureOp::DeleteCols { at, count } => CellCoord {
+                row,
+                col: delete(col, at, count)?,
+            },
+        })
+    }
+}
+
+type CellMap = BTreeMap<(usize, CellCoord), String>;
+
+/// Move one sheet's keys through `op`, returning the entries it deleted.
+fn shift_cells(map: &mut CellMap, sheet: usize, op: StructureOp) -> Vec<(CellCoord, String)> {
+    let mut removed = Vec::new();
+    for ((sh, coord), value) in std::mem::take(map) {
+        if sh != sheet {
+            map.insert((sh, coord), value);
+        } else if let Some(moved) = op.map(coord) {
+            map.insert((sh, moved), value);
+        } else {
+            removed.push((coord, value));
+        }
+    }
+    removed
 }
 
 /// What one undo or redo step did (#527/#529): a single cell edit, or a
@@ -56,13 +114,14 @@ struct UndoEntry {
     revision: u64,
 }
 
-/// A structural history step (#529): the op plus the overrides a delete
-/// destroyed, restored on undo.
+/// A structural history step (#529): the op plus the overrides and
+/// baselines a delete destroyed, restored on undo.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct StructEntry {
     sheet: usize,
     op: StructureOp,
     removed: Vec<(CellCoord, String)>,
+    removed_baselines: Vec<(CellCoord, String)>,
     revision: u64,
 }
 
@@ -88,8 +147,8 @@ impl UndoStep {
 /// Editable overlays stored on top of an immutable baseline sheet snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SheetEdits {
-    baselines: BTreeMap<(usize, CellCoord), String>,
-    overrides: BTreeMap<(usize, CellCoord), String>,
+    baselines: CellMap,
+    overrides: CellMap,
     undo: Vec<UndoStep>,
     redo: Vec<UndoStep>,
     /// The in-flight batch staging (#527): `set_cell` entries between
@@ -237,7 +296,6 @@ impl SheetEdits {
     pub fn begin_batch(&mut self) {
         if self.batch.is_none() {
             self.batch = Some(Vec::new());
-            self.redo.clear();
         }
     }
 
@@ -249,13 +307,8 @@ impl SheetEdits {
             && !entries.is_empty()
         {
             self.undo.push(UndoStep::Batch(entries));
+            self.redo.clear();
         }
-    }
-
-    /// Discard the open batch without pushing anything (the aborted
-    /// paste-confirm path); values already written stay as ordinary edits.
-    pub fn cancel_batch(&mut self) {
-        self.batch = None;
     }
 
     /// How many history steps exist (a folded batch counts once, #527).
@@ -307,13 +360,13 @@ impl SheetEdits {
                 last
             }
             UndoStep::Struct(entry) => {
-                self.unapply_structure(entry.sheet, &entry.op, &entry.removed);
-                // The redo re-applies the original op forward; the removed
-                // set is recaptured there, so mirroring the entry is enough.
+                self.unapply_structure(entry);
+                // The redo recaptures the removed cells when it re-applies.
                 self.redo.push(UndoStep::Struct(StructEntry {
                     sheet: entry.sheet,
                     op: entry.op,
-                    removed: entry.removed.clone(),
+                    removed: Vec::new(),
+                    removed_baselines: Vec::new(),
                     revision: self.revision,
                 }));
                 Some(EditOutcome::Structure {
@@ -369,10 +422,9 @@ impl SheetEdits {
                 last
             }
             UndoStep::Struct(entry) => {
-                // Re-apply forward; the removed set is recaptured live —
-                // undo restored exactly those overrides, so the capture
-                // matches.
-                let _ = self.apply_structure(entry.sheet, entry.op);
+                // Re-apply forward without touching the rest of the redo
+                // stack; the removed cells are recaptured live.
+                self.shift_structure(entry.sheet, entry.op);
                 Some(EditOutcome::Structure {
                     sheet: entry.sheet,
                     op: entry.op,
@@ -385,115 +437,37 @@ impl SheetEdits {
 
     /// Apply a structural op (#529): overlays in deleted bands are
     /// captured, keys past the boundary shift, and one history entry is
-    /// recorded. Returns the captured `(coord, value)` overrides a delete
-    /// removed (empty for inserts).
-    pub fn apply_structure(&mut self, sheet: usize, op: StructureOp) -> Vec<(CellCoord, String)> {
-        let mut removed = Vec::new();
-        let mut new_overrides = BTreeMap::new();
-        for (key, value) in std::mem::take(&mut self.overrides) {
-            let (sh, mut coord) = key;
-            match op {
-                StructureOp::InsertRows { at, count } => {
-                    if coord.row >= at {
-                        coord.row += count;
-                    }
-                }
-                StructureOp::DeleteRows { at, count } => {
-                    if coord.row >= at + count {
-                        coord.row -= count;
-                    } else if coord.row >= at {
-                        if sh == sheet {
-                            removed.push((coord, value));
-                        } else {
-                            new_overrides.insert(key, value);
-                        }
-                        continue;
-                    }
-                }
-                StructureOp::InsertCols { at, count } => {
-                    if coord.col >= at {
-                        coord.col += count;
-                    }
-                }
-                StructureOp::DeleteCols { at, count } => {
-                    if coord.col >= at + count {
-                        coord.col -= count;
-                    } else if coord.col >= at {
-                        if sh == sheet {
-                            removed.push((coord, value));
-                        } else {
-                            new_overrides.insert(key, value);
-                        }
-                        continue;
-                    }
-                }
-            }
-            new_overrides.insert((sh, coord), value);
-        }
-        self.overrides = new_overrides;
-        removed.sort_by(|a, b| (a.0.row, a.0.col).cmp(&(b.0.row, b.0.col)));
+    /// recorded.
+    pub fn apply_structure(&mut self, sheet: usize, op: StructureOp) {
+        self.shift_structure(sheet, op);
+        self.redo.clear();
+        self.advance_revision();
+    }
+
+    fn shift_structure(&mut self, sheet: usize, op: StructureOp) {
+        let removed = shift_cells(&mut self.overrides, sheet, op);
+        let removed_baselines = shift_cells(&mut self.baselines, sheet, op);
         self.undo.push(UndoStep::Struct(StructEntry {
             sheet,
             op,
-            removed: removed.clone(),
+            removed,
+            removed_baselines,
             revision: self.revision,
         }));
-        self.redo.clear();
-        self.advance_revision();
-        removed
     }
 
     /// The inverse shift of a structural step (undo, #529): inserts shrink
-    /// back, deletes regrow and restore their captured overrides.
-    pub fn unapply_structure(
-        &mut self,
-        sheet: usize,
-        op: &StructureOp,
-        removed: &[(CellCoord, String)],
-    ) {
-        let mut new_overrides = BTreeMap::new();
-        for (key, value) in std::mem::take(&mut self.overrides) {
-            let (sh, mut coord) = key;
-            match *op {
-                StructureOp::InsertRows { at, count } => {
-                    // Rows at..at+count stop existing.
-                    if coord.row >= at + count {
-                        coord.row -= count;
-                    } else if coord.row >= at {
-                        continue;
-                    }
-                }
-                StructureOp::DeleteRows { at, count } => {
-                    // Rows past the gap grow back.
-                    if coord.row >= at {
-                        coord.row += count;
-                    }
-                }
-                StructureOp::InsertCols { at, count } => {
-                    if coord.col >= at + count {
-                        coord.col -= count;
-                    } else if coord.col >= at {
-                        continue;
-                    }
-                }
-                StructureOp::DeleteCols { at, count } => {
-                    if coord.col >= at {
-                        coord.col += count;
-                    }
-                }
-            }
-            new_overrides.insert((sh, coord), value);
-        }
-        // A delete's destroyed overrides come back at their coordinates.
-        if matches!(
-            op,
-            StructureOp::DeleteRows { .. } | StructureOp::DeleteCols { .. }
-        ) {
+    /// back, deletes regrow and restore their captured cells.
+    fn unapply_structure(&mut self, entry: &StructEntry) {
+        for (map, removed) in [
+            (&mut self.overrides, &entry.removed),
+            (&mut self.baselines, &entry.removed_baselines),
+        ] {
+            shift_cells(map, entry.sheet, entry.op.inverse());
             for (coord, value) in removed {
-                new_overrides.insert((sheet, *coord), value.clone());
+                map.insert((entry.sheet, *coord), value.clone());
             }
         }
-        self.overrides = new_overrides;
     }
 
     pub fn override_count(&self) -> usize {
@@ -507,6 +481,9 @@ impl SheetEdits {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnWidths {
     widths: Vec<f64>,
+    /// `starts[c]` is the sum of the widths before `c`, one entry longer
+    /// than `widths`: scrolling math stays constant-time on wide sheets.
+    starts: Vec<f64>,
     default_width: f64,
 }
 
@@ -515,9 +492,22 @@ pub const SHEET_COL_MAX_WIDTH: f64 = 400.0;
 
 impl ColumnWidths {
     pub fn new(count: usize, default_width: f64) -> Self {
-        Self {
+        let mut this = Self {
             widths: vec![default_width; count],
+            starts: Vec::new(),
             default_width,
+        };
+        this.index();
+        this
+    }
+
+    fn index(&mut self) {
+        self.starts.clear();
+        self.starts.push(0.0);
+        let mut x = 0.0;
+        for w in &self.widths {
+            x += w;
+            self.starts.push(x);
         }
     }
 
@@ -539,6 +529,7 @@ impl ColumnWidths {
             self.widths.resize(col + 1, self.default_width);
         }
         self.widths[col] = width;
+        self.index();
     }
 
     /// Autofit a column to its content width, clamped to the same bounds.
@@ -551,15 +542,22 @@ impl ColumnWidths {
         for w in &mut self.widths {
             *w = self.default_width;
         }
+        self.index();
     }
 
-    /// Track structural changes (#529): new columns appear at the default.
-    pub fn set_count(&mut self, count: usize) {
-        if count > self.widths.len() {
-            self.widths.resize(count, self.default_width);
-        } else {
-            self.widths.truncate(count);
-        }
+    /// Insert default-width columns at `at` (structure changes, #529).
+    pub fn insert_columns(&mut self, at: usize, count: usize) {
+        let at = at.min(self.widths.len());
+        self.widths
+            .splice(at..at, std::iter::repeat_n(self.default_width, count));
+        self.index();
+    }
+
+    /// Drop the widths of deleted columns (structure changes, #529).
+    pub fn remove_columns(&mut self, at: usize, count: usize) {
+        let len = self.widths.len();
+        self.widths.drain(at.min(len)..(at + count).min(len));
+        self.index();
     }
 
     /// Content width of columns `range`, for layout and scrolling math.
@@ -568,7 +566,8 @@ impl ColumnWidths {
     }
 
     pub fn total(&self, cols: usize) -> f64 {
-        (0..cols).map(|c| self.width(c)).sum()
+        let known = cols.min(self.widths.len());
+        self.starts[known] + (cols - known) as f64 * self.default_width
     }
 
     /// The content-space x where column `col` starts.
@@ -579,18 +578,16 @@ impl ColumnWidths {
     /// The column at content-space `x`, or `None` before the first column
     /// and past the last one.
     pub fn col_at(&self, x: f64, cols: usize) -> Option<usize> {
-        if x < 0.0 {
+        if x < 0.0 || x >= self.total(cols) {
             return None;
         }
-        let mut acc = 0.0;
-        for c in 0..cols {
-            let w = self.width(c);
-            if x < acc + w {
-                return Some(c);
-            }
-            acc += w;
-        }
-        None
+        let known = cols.min(self.widths.len());
+        let past = self.starts[..=known].partition_point(|&start| start <= x);
+        Some(if past <= known {
+            past - 1
+        } else {
+            (known + ((x - self.starts[known]) / self.default_width) as usize).min(cols - 1)
+        })
     }
 }
 
@@ -648,11 +645,13 @@ mod column_width_tests {
         assert_eq!(widths.col_at(200.0, 3), Some(2));
         assert_eq!(widths.col_at(244.0, 3), None, "past the last column");
         assert_eq!(widths.col_at(-1.0, 3), None);
-        // Structural growth appends default-width columns.
-        widths.set_count(4);
-        assert_eq!(widths.width(3), 72.0);
-        widths.set_count(2);
-        assert_eq!(widths.total(2), 172.0);
+        assert_eq!(widths.col_at(250.0, 4), Some(3), "past the list");
+        // Structural changes carry each width with its column.
+        widths.insert_columns(0, 1);
+        assert_eq!((widths.width(0), widths.width(1)), (72.0, 100.0));
+        widths.remove_columns(0, 1);
+        assert_eq!(widths.width(0), 100.0);
+        assert_eq!(widths.total(3), 244.0);
     }
 }
 
@@ -795,11 +794,6 @@ impl FilterOp {
                 FilterOp::Ge => x >= y,
                 FilterOp::Eq => x == y,
             },
-            // Substring fallback: only "contains" is meaningful, whatever
-            // the operator glyph says — today's matching survives per column.
-            (FilterValue::Text(cell_text), FilterValue::Text(operand)) => {
-                cell_text.to_lowercase().contains(&operand.to_lowercase())
-            }
             // Type mismatch (e.g. `> 100` against a text cell): the row is
             // not a match, like a spreadsheet's typed filter.
             _ => false,
@@ -851,8 +845,12 @@ impl SheetFilter {
 
     /// The type-aware verdict for one cell value.
     pub fn matches_value(&self, value: &str) -> bool {
-        self.op
-            .verdict(&filter_value(value), &filter_value(&self.operand))
+        match filter_value(&self.operand) {
+            // Substring fallback: only "contains" is meaningful, whatever
+            // the operator glyph says and whatever type the cell has.
+            FilterValue::Text(operand) => value.to_lowercase().contains(&operand.to_lowercase()),
+            operand => self.op.verdict(&filter_value(value), &operand),
+        }
     }
 }
 
@@ -888,6 +886,13 @@ impl SheetFilters {
         }
     }
 
+    /// Edit the predicate at `index` in place, keeping its position.
+    pub fn replace(&mut self, index: usize, filter: SheetFilter) {
+        if let Some(slot) = self.predicates.get_mut(index) {
+            *slot = filter;
+        }
+    }
+
     /// Remove the predicate at `index`; out-of-range is a no-op.
     pub fn remove(&mut self, index: usize) {
         if index < self.predicates.len() {
@@ -907,9 +912,7 @@ impl SheetFilters {
         }
     }
 
-    /// Shift columns at or after `at` right (structure changes, #529);
-    /// predicates past the sheet's column count are dropped by the caller
-    /// via [`SheetFilters::clamp_columns`].
+    /// Shift columns at or after `at` right (structure changes, #529).
     pub fn insert_columns(&mut self, at: usize, count: usize) {
         for f in &mut self.predicates {
             if f.col >= at {
@@ -918,14 +921,9 @@ impl SheetFilters {
         }
     }
 
-    /// Drop predicates pointing past the sheet's last column.
-    pub fn clamp_columns(&mut self, cols: usize) {
-        self.predicates.retain(|f| f.col < cols);
-    }
-
-    /// Whether `row` satisfies every predicate, compared over effective
+    /// Whether a row satisfies every predicate, compared over effective
     /// cell values (unsaved edits included) via the `value` accessor.
-    pub fn matches<'a>(&self, row: usize, value: impl Fn(usize) -> &'a str) -> bool {
+    pub fn matches<'a>(&self, value: impl Fn(usize) -> &'a str) -> bool {
         self.predicates
             .iter()
             .all(|f| f.matches_value(value(f.col)))
@@ -946,16 +944,22 @@ pub fn visible_order<'a>(
     value: impl Fn(usize, usize) -> &'a str,
 ) -> Vec<usize> {
     let mut order: Vec<_> = (0..rows)
-        .filter(|&r| {
-            (header && r == 0) || filters.is_empty() || filters.matches(r, |c| value(r, c))
-        })
+        .filter(|&r| (header && r == 0) || filters.is_empty() || filters.matches(|c| value(r, c)))
         .collect();
     if let Some((c, desc)) = sort.filter(|(c, _)| *c < cols) {
         let first = usize::from(header && rows != 0);
-        order[first..].sort_by(|&a, &b| {
-            let result = typed_compare(value(a, c), value(b, c));
+        // Classify each cell once, not once per comparison.
+        let mut keyed: Vec<_> = order[first..]
+            .iter()
+            .map(|&r| (sort_key(value(r, c)), r))
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| {
+            let result = compare_keys(a, b);
             if desc { result.reverse() } else { result }
         });
+        for (slot, (_, r)) in order[first..].iter_mut().zip(keyed) {
+            *slot = r;
+        }
     }
     order
 }
@@ -1693,23 +1697,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_batch_pushes_nothing_and_cancel_drops_staging() {
+    fn empty_batch_pushes_nothing_and_keeps_redo() {
         let mut edits = SheetEdits::new();
         edits.begin_batch();
         edits.commit_batch();
         assert_eq!(edits.undo_step_count(), 0, "an empty batch pushes nothing");
         assert!(!edits.can_undo());
 
-        // Cancel drops the staging without pushing.
-        edits.begin_batch();
+        // An empty batch leaves the redo history alone too.
         assert!(edits.set_cell(0, 0, 0, "a", "b".into()));
-        edits.cancel_batch();
-        assert_eq!(edits.undo_step_count(), 0);
-        assert_eq!(edits.cell_value(0, 0, 0, "a"), "b", "the write stays");
-        assert!(edits.is_dirty(), "the written value keeps dirty tracking");
-        // Undo still reaches the orphaned write as an ordinary step? No:
-        // it has no entry, so undo is empty.
-        assert!(!edits.can_undo());
+        edits.undo();
+        edits.begin_batch();
+        assert!(!edits.set_cell(0, 0, 0, "a", "a".into()));
+        edits.commit_batch();
+        assert!(edits.can_redo());
     }
 
     #[test]
@@ -1813,6 +1814,64 @@ mod tests {
             "undo restores the deleted column's overlay"
         );
         assert_eq!(edits.cell_value(0, 0, 3, "y"), "colD");
+    }
+
+    #[test]
+    fn structural_redo_shifts_once_and_keeps_the_rest_of_the_redo_stack() {
+        let mut edits = SheetEdits::new();
+        assert!(edits.set_cell(0, 0, 0, "a", "x".into()));
+        edits.apply_structure(0, StructureOp::InsertRows { at: 0, count: 1 });
+        edits.apply_structure(0, StructureOp::InsertRows { at: 0, count: 1 });
+        assert!(edits.set_cell(0, 0, 0, "", "top".into()));
+        let done = edits.clone();
+        while edits.undo().is_some() {}
+        assert!(!edits.is_dirty());
+        assert_eq!(edits.cell_value(0, 0, 0, "a"), "a");
+        for _ in 0..4 {
+            assert!(edits.redo().is_some());
+        }
+        assert!(!edits.can_redo());
+        assert_eq!(edits.undo_step_count(), 4);
+        assert_eq!(edits.overrides, done.overrides);
+        assert_eq!(edits.revision(), done.revision());
+    }
+
+    #[test]
+    fn structure_moves_baselines_with_their_cells_and_spares_other_sheets() {
+        let mut edits = SheetEdits::new();
+        assert!(edits.set_cell(1, 0, 0, "s", "other sheet".into()));
+        assert!(edits.set_cell(0, 0, 0, "a", "x".into()));
+        edits.apply_structure(0, StructureOp::InsertRows { at: 0, count: 1 });
+        assert_eq!(edits.cell_value(1, 0, 0, "s"), "other sheet");
+        // The new row's cell is blank; typing the old cell's original value
+        // into it is still an edit that undo must bring back.
+        assert!(edits.set_cell(0, 0, 0, "", "a".into()));
+        assert!(edits.set_cell(0, 0, 0, "", "b".into()));
+        edits.undo();
+        assert_eq!(edits.cell_value(0, 0, 0, ""), "a");
+        edits.undo();
+        edits.undo();
+        edits.undo();
+        assert_eq!(edits.cell_value(0, 0, 0, "a"), "a");
+        edits.redo();
+        // A deleted cell's baseline comes back with it.
+        edits.apply_structure(0, StructureOp::DeleteRows { at: 0, count: 1 });
+        edits.undo();
+        edits.undo();
+        assert_eq!(edits.cell_value(0, 0, 0, "a"), "a");
+        assert_eq!(edits.override_count(), 1, "only the other sheet's edit");
+    }
+
+    #[test]
+    fn text_operands_match_numeric_and_date_cells_by_substring() {
+        let filter = |operand: &str| SheetFilter {
+            col: 0,
+            op: FilterOp::Gt,
+            operand: operand.into(),
+        };
+        assert!(filter("2024-").matches_value("2024-01-05"));
+        assert!(!filter("2025-").matches_value("2024-01-05"));
+        assert!(filter("E").matches_value("1e5"));
     }
 
     #[test]
