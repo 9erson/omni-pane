@@ -270,3 +270,22 @@ fn typed_pairs_are_one_undo_step_wrap_and_skip(cx: &mut TestAppContext) {
     keys(&window, "\"", cx);
     assert_eq!(text(cx), "(x)\"abc\"");
 }
+
+/// Clicking the replace field must keep focus there, not in the editor.
+#[gpui::test]
+fn clicking_the_replace_field_focuses_it(cx: &mut TestAppContext) {
+    let (window, workspace, tab, _) = setup("a\n", cx);
+    keys(&window, "cmd-f a", cx);
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    let bounds = visual
+        .debug_bounds("editor-replace")
+        .expect("replace field");
+    visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    keys(&window, "b", cx);
+    workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.find_bars[&tab].replacement.read(cx).value(), "b");
+        let (_, doc) = ws.editor_tab(tab).unwrap();
+        assert_eq!(ws.buffers.text(doc), Some("a\n"));
+    });
+}

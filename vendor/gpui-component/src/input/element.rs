@@ -1350,7 +1350,15 @@ impl Element for TextElement {
         // Paint selections
         if window.is_window_active() {
             let secondary_selection = cx.theme().selection.saturation(0.1);
+            // Omni patch: app matches need to read on light themes, where
+            // the desaturated selection color is nearly invisible.
+            let app_matches = !self.state.read(cx).match_highlights().0.is_empty();
             for (path, is_active) in prepaint.search_match_paths.iter() {
+                if app_matches {
+                    let strength = if *is_active { 0.6 } else { 0.25 };
+                    window.paint_path(path.clone(), cx.theme().warning.opacity(strength));
+                    continue;
+                }
                 window.paint_path(path.clone(), secondary_selection);
 
                 if *is_active {

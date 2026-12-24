@@ -291,6 +291,7 @@ impl Workspace {
             .child(
                 gpui::div()
                     .w(gpui::px(240.))
+                    .debug_selector(|| "editor-replace".into())
                     .child(Input::new(&bar.replacement).small()),
             )
             .child(button("find-replace", FindVerb::Replace, cx).label("Replace"))
@@ -327,6 +328,25 @@ impl Workspace {
                 .py_1()
                 .border_b_1()
                 .border_color(cx.theme().border)
+                // The pane body's mouse-down refocuses the editor, which
+                // would take focus back from a clicked find field.
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(pane) = this
+                            .state
+                            .layout()
+                            .panes()
+                            .into_iter()
+                            .find(|p| p.tabs.contains(&tab))
+                            .map(|p| p.id)
+                        {
+                            this.state.activate(pane, tab);
+                            this.changed(cx);
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(find_row)
                 .child(replace_row)
                 .into_any_element(),
